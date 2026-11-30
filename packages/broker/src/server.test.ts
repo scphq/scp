@@ -617,19 +617,28 @@ describe("broker, hardening", () => {
     w.socket.pause()
     const a = await agent(broker, "busy")
     const summary = "s".repeat(150)
+    const pushes = spyOn(LineWriter.prototype, "push")
+    cleanups.push(() => pushes.mockRestore())
+    const lagged = () => pushes.mock.calls.some(([value]) => (value as { params?: { type?: unknown } }).params?.type === "lagged")
+    const burst = () => Promise.all(Array.from({ length: 30 }, () => a.client.request("event", { kind: "tool", tool: "Bash", summary })))
     let sent = 0
-    for (let batch = 0; batch < 200; batch++) {
-      await Promise.all(Array.from({ length: 30 }, () => a.client.request("event", { kind: "tool", tool: "Bash", summary })))
+    while (!lagged() && sent < 6000) {
+      await burst()
       sent += 30
     }
-    const before = w.state.text.length
+    expect(lagged()).toBe(true)
+    const tail = 300
+    for (let n = 0; n < tail; n += 30) await burst()
+    sent += tail
     w.socket.resume()
     await w.until(() => w.lines().some((line) => line.params?.type === "lagged"))
     await Bun.sleep(100)
     const events = w.lines().filter((line) => line.method === "fleet")
+    const lag = events.findIndex((line) => line.params?.type === "lagged")
     expect(events.filter((line) => line.params?.type === "lagged")).toHaveLength(1)
-    expect(events.length).toBeLessThan(sent / 2)
-    expect(w.state.text.length - before).toBeLessThan(sent * 100)
+    expect(lag).toBe(events.length - 1)
+    expect(events[lag]!.params!.queued_bytes as number).toBeLessThanOrEqual(cap)
+    expect(events.filter((line) => line.params?.type === "activity").length).toBeLessThanOrEqual(sent - tail)
     w.socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "watch" })}\n`)
     expect(await w.until(() => w.lines().some((line) => line.id === 3))).toBe(true)
     await a.client.request("event", { kind: "note", summary: "after the lag" })
