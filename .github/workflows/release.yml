@@ -1,7 +1,8 @@
 name: Release
 
 # Pending changesets: open or update a "chore: release" PR (version bumps and
-# CHANGELOGs). No pending changesets: run the checks and publish packages.
+# CHANGELOGs) and run CI on it. No pending changesets and a version npm does not
+# have yet: run the checks and publish packages. Neither: nothing runs.
 on:
   push:
     branches: [main]
@@ -19,16 +20,34 @@ jobs:
     permissions:
       contents: read
     outputs:
+      versioning: ${{ steps.pending.outputs.versioning }}
       publishing: ${{ steps.pending.outputs.publishing }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Detect pending changesets
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: Detect pending changesets and unpublished versions
         id: pending
         run: |
           count=$(find .changeset -maxdepth 1 -name '*.md' ! -name 'README.md' | wc -l | tr -d ' ')
-          echo "publishing=$([ "$count" -eq 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ "$count" -gt 0 ]; then
+            echo "versioning=true" >> "$GITHUB_OUTPUT"
+            echo "publishing=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          unpublished=$(bun scripts/check-publish-targets.ts --unpublished)
+          if [ -n "$unpublished" ]; then
+            echo "Not on npm yet:"
+            echo "$unpublished"
+            echo "publishing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Every version is on npm: nothing to publish."
+            echo "publishing=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "versioning=false" >> "$GITHUB_OUTPUT"
 
   native:
     needs: gate
@@ -39,11 +58,12 @@ jobs:
 
   release:
     needs: [gate, native]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.native.result == 'success' || needs.native.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.gate.outputs.versioning == 'true' || needs.gate.outputs.publishing == 'true') && (needs.native.result == 'success' || needs.native.result == 'skipped') }}
     name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      actions: write
       contents: write
       pull-requests: write
       id-token: write # OIDC trusted publishing and provenance
@@ -138,6 +158,7 @@ jobs:
         run: bun scripts/pin-workspace-deps.ts
 
       - name: Release PR or publish
+        id: changesets
         uses: changesets/action@v1.9.0
         with:
           version: bun run version-packages
@@ -151,3 +172,11 @@ jobs:
           # has a trusted publisher; see docs/RELEASING.md.
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: "true"
+
+      # A pull_request run of a PR GITHUB_TOKEN opened waits for an approval and
+      # expires; a dispatch from GITHUB_TOKEN runs, and reports on the PR's head.
+      - name: Run CI on the release PR
+        if: steps.changesets.outputs.pullRequestNumber != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref changeset-release/main
