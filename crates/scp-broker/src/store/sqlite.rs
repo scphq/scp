@@ -224,4 +224,3 @@ impl Drop for SqliteTransaction {
         }
     }
 }
-
