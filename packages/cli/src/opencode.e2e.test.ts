@@ -24,10 +24,37 @@ function opencodeBin(): string | undefined {
 
 const bin = opencodeBin()
 
-const cleanups: (() => void)[] = []
-afterEach(() => {
-  for (const fn of cleanups.splice(0)) fn()
-})
+const cleanups: (() => void | Promise<void>)[] = []
+afterEach(async () => {
+  for (const fn of cleanups.splice(0)) await fn()
+}, 60_000)
+
+/** the server's resident memory cap: past it the server is killed, so a runaway fails this test instead of starving the machine */
+const SERVER_RSS_KB = 6 * 1024 * 1024
+let overrun: string | undefined
+
+/** SIGTERM, then SIGKILL after `graceMs`; resolves once `child` has exited */
+async function stop(child: ChildProcess, graceMs = 5000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))
+  child.kill("SIGTERM")
+  const timer = setTimeout(() => child.kill("SIGKILL"), graceMs)
+  await exited
+  clearTimeout(timer)
+}
+
+/** kills `child` once its resident memory passes {@link SERVER_RSS_KB}; returns the watcher's stop */
+function capMemory(child: ChildProcess): () => void {
+  const timer = setInterval(() => {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+    const rss = Number(spawnSync("ps", ["-o", "rss=", "-p", String(child.pid)], { encoding: "utf8" }).stdout.trim())
+    if (rss > SERVER_RSS_KB) {
+      overrun = `opencode serve passed ${SERVER_RSS_KB} KiB resident (${rss} KiB) and was killed`
+      child.kill("SIGKILL")
+    }
+  }, 1000)
+  return () => clearInterval(timer)
+}
 
 type Chat = { messages: { role: string; content?: unknown }[]; tools?: { function?: { name?: string } }[] }
 
@@ -63,6 +90,7 @@ function mockModel() {
 async function until<T>(probe: () => T | undefined | Promise<T | undefined>, ms: number, what: string): Promise<T> {
   const end = Date.now() + ms
   while (Date.now() < end) {
+    if (overrun) throw new Error(overrun)
     const value = await probe()
     if (value !== undefined) return value
     await Bun.sleep(200)
@@ -119,15 +147,17 @@ test.skipIf(!bin).each([
     expect(swarm("hooks", "install", "--harness", "opencode", "--scope", "user", "--write").status).toBe(0)
     expect(existsSync(join(config, "opencode", "plugin", "scp.ts"))).toBe(true)
 
-    let server: ChildProcess | undefined
-    cleanups.push(() => {
-      server?.kill()
-      swarm("daemon", "stop")
-    })
-    server = spawn(bin!, ["serve", "--port", "0", "--hostname", "127.0.0.1"], {
+    overrun = undefined
+    const server = spawn(bin!, ["serve", "--port", "0", "--hostname", "127.0.0.1"], {
       cwd: project,
       env: { ...env, SCP_NAME: "ocdemo" },
       stdio: ["ignore", "pipe", "ignore"],
+    })
+    const uncap = capMemory(server)
+    cleanups.push(async () => {
+      uncap()
+      await stop(server)
+      swarm("daemon", "stop")
     })
     let out = ""
     server.stdout!.on("data", (data) => (out += String(data)))
