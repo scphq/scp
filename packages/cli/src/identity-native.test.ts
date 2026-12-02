@@ -140,7 +140,11 @@ describe.skipIf(!nativeBin)("native shim identity", () => {
     mkdirSync(join(config, "daemon"), { recursive: true })
     const launch = { mode: "resume", sessionId: "/x/aaaa-bbbb.jsonl", fork: true }
     const roster = (source: string) => ({ proto: 1, workers: { "11111111": { pid: 7, sessionId: SESSION, dispatch: { source, sessionId: SESSION, launch } } } })
-    const plan = { harness: "claude" as const, args: ["--bg-spare", join(root, "gone.claim.sock")], env: { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_CONFIG_DIR: config } }
+    const plan = {
+      harness: "claude" as const,
+      args: ["--bg-spare", join(root, "gone.claim.sock")],
+      env: { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_CONFIG_DIR: config },
+    }
     writeFileSync(join(config, "daemon", "roster.json"), JSON.stringify(roster("slash")))
     expect(await same(plan, true)).toMatchObject({ harness_session: SESSION, harness_origin: "aaaa-bbbb", harness_handoff: true })
     writeFileSync(join(config, "daemon", "roster.json"), JSON.stringify(roster("shell")))

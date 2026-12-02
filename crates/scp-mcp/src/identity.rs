@@ -1158,9 +1158,7 @@ mod tests {
             fs::write(root.join("daemon/roster.json"), roster.to_string()).unwrap();
             root.to_str().unwrap().to_string()
         };
-        let moved = |source: &str, fork: bool, resumed: &str| {
-            serde_json::json!({"source": source, "sessionId": NEW, "launch": {"mode": "resume", "sessionId": resumed, "fork": fork}})
-        };
+        let moved = |source: &str, fork: bool, resumed: &str| serde_json::json!({"source": source, "sessionId": NEW, "launch": {"mode": "resume", "sessionId": resumed, "fork": fork}});
         let claim = |args: &str, root: &str| {
             let mut with = input(
                 env(&[("CLAUDECODE", "1"), ("CLAUDE_CONFIG_DIR", root)]),
@@ -1187,7 +1185,10 @@ mod tests {
         let fresh = claim(&fork, &config("fresh", NEW, moved("slash", true, OLD)));
         assert_eq!(fresh["harness_origin"], OLD);
         assert_eq!(fresh["harness_handoff"], true);
-        let claimed = claim(spare, &config("spare", NEW, moved("slash", true, &transcript)));
+        let claimed = claim(
+            spare,
+            &config("spare", NEW, moved("slash", true, &transcript)),
+        );
         assert_eq!(claimed["harness_session"], NEW);
         assert_eq!(claimed["harness_origin"], OLD);
         assert_eq!(claimed["harness_handoff"], true);
@@ -1201,7 +1202,9 @@ mod tests {
         let unforked = config("unforked", NEW, moved("slash", false, OLD));
         assert!(!claim(spare, &unforked).contains_key("harness_origin"));
         let terminal = config("terminal", NEW, moved("slash", true, OLD));
-        assert!(!claim(&format!("claude --resume {OLD}"), &terminal).contains_key("harness_origin"));
+        assert!(
+            !claim(&format!("claude --resume {OLD}"), &terminal).contains_key("harness_origin")
+        );
 
         assert_eq!(
             claude_dispatch(&env(&[("CLAUDE_CONFIG_DIR", &terminal)]), NEW),
