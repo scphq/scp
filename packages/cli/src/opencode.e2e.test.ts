@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { opencodeIdleWake } from "./test-setup"
+import { opencodeE2e } from "./test-setup"
 
 const cli = join(import.meta.dir, "cli.ts")
 
@@ -100,10 +100,11 @@ async function until<T>(probe: () => T | undefined | Promise<T | undefined>, ms:
 }
 
 /**
- * Quarantined in CI: with the scp MCP server configured, an idle `opencode serve` grows to several gigabytes during bootstrap and the
- * message never arrives. SCP_OPENCODE_IDLE_WAKE=1 runs it anyway.
+ * Quarantined in CI: with the scp MCP server configured, `opencode serve` grows to several gigabytes during bootstrap and the message
+ * never arrives. SCP_OPENCODE_E2E=1 runs it anyway.
  */
-const idleWakeQuarantined = process.env.CI !== undefined && !opencodeIdleWake
+const skipped = !bin || (process.env.CI !== undefined && !opencodeE2e)
+const SKIPPED = "skipped without the opencode-ai devDependency, and in CI unless SCP_OPENCODE_E2E=1"
 
 async function turn(opened: boolean) {
   const root = mkdtempSync(join(tmpdir(), "scp-opencode-"))
@@ -194,14 +195,10 @@ async function turn(opened: boolean) {
   expect(last.split("<relay-message").length - 1).toBe(1)
 }
 
-test.skipIf(!bin || idleWakeQuarantined)(
-  "a message to an idle OpenCode session wakes it to run a turn and reply, shown once (skipped without the opencode-ai devDependency, and in CI unless SCP_OPENCODE_IDLE_WAKE=1)",
-  () => turn(true),
-  180_000,
-)
+test.skipIf(skipped)(`a message to an idle OpenCode session wakes it to run a turn and reply, shown once (${SKIPPED})`, () => turn(true), 180_000)
 
-test.skipIf(!bin)(
-  "a message to an OpenCode server with no session yet opens one to run a turn and reply, shown once (skipped without the opencode-ai devDependency)",
+test.skipIf(skipped)(
+  `a message to an OpenCode server with no session yet opens one to run a turn and reply, shown once (${SKIPPED})`,
   () => turn(false),
   180_000,
 )
