@@ -556,7 +556,9 @@ impl Core {
         }
         guard.runner_job = None;
         guard.hub_job = None;
-        let mut result = guard.dispatch(conn, &method, &params).await?;
+        let (held, result) = Self::dispatch_judged(&shared, guard, conn, &method, &params).await;
+        guard = held;
+        let mut result = result?;
         if let Some(job) = guard.hub_job.take() {
             drop(guard);
             return job.finish(&shared, result).await;
@@ -620,7 +622,59 @@ impl Core {
     }
 }
 
+/// how many times a send is judged off the core before it is refused for a state that kept moving
+const JUDGE_ROUNDS: usize = 3;
+
 impl Core {
+    /// Dispatches `method`. A send, ask or adopt whose judge must ask the model leaves those calls: they run with the core released, and the
+    /// request is dispatched again with their answers, every check and scope read anew, so what commits is judged against the state it
+    /// commits to. A send whose targets or policy moved meanwhile asks again; past [`JUDGE_ROUNDS`] it is refused. A shadow judgement
+    /// of a delivered send is audited once its answers are in.
+    pub(crate) async fn dispatch_judged(
+        shared: &SharedCore,
+        mut guard: OwnedMutexGuard<Self>,
+        conn: ConnectionId,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> (OwnedMutexGuard<Self>, Result<Value, RpcError>) {
+        let defer = matches!(method, "send" | "ask" | "adopt");
+        let mut round = 0;
+        let mut charged = Vec::new();
+        loop {
+            guard.judge.begin_round(defer, std::mem::take(&mut charged));
+            let result = guard.dispatch(conn, method, params).await;
+            charged = guard.judge.take_charged();
+            let calls = guard.judge.take_pending();
+            let shadow = guard.judge.shadow.take();
+            guard.judge.end_round();
+            if calls.is_empty() {
+                return (guard, result);
+            }
+            if round + 1 >= JUDGE_ROUNDS && shadow.is_none() {
+                guard.judge.abandon(calls);
+                guard.judge.refund(charged);
+                return (
+                    guard,
+                    Err(RpcError::new(
+                        ErrorCode::Unavailable,
+                        "the recipients or the policy kept changing while the relay judge ran: send again",
+                    )),
+                );
+            }
+            drop(guard);
+            let answers = futures_util::future::join_all(calls.iter().map(|c| c.ask())).await;
+            guard = shared.clone().lock_owned().await;
+            took(method);
+            guard.judge.deposit(calls, answers);
+            if let Some(shadow) = shadow {
+                let audited = guard.finish_shadow(shadow).await;
+                guard.judge.end_round();
+                return (guard, audited.and(result));
+            }
+            round += 1;
+        }
+    }
+
     /// A listing: admitted and settled under the core, then read off it from a replica over a pinned read of the store, which holds
     /// what the core holds at the release. Without a free reader it reads under the core.
     async fn read_off_core(
