@@ -713,18 +713,56 @@ export function forkOrigin(args: string | undefined): string | undefined {
     const word = words[i]!
     const value = word.startsWith("--resume=") ? word.slice("--resume=".length) : word === "--resume" || word === "-r" ? words[i + 1] : undefined
     if (value === undefined || value.startsWith("-")) continue
-    const id = basename(value).replace(/\.jsonl$/, "")
-    return HARNESS_SESSION.test(id) ? id : undefined
+    return resumedSession(value)
+  }
+  return undefined
+}
+
+/** the session a resume value names: an id, or the id of a `<id>.jsonl` transcript path */
+function resumedSession(value: string): string | undefined {
+  const id = basename(value).replace(/\.jsonl$/, "")
+  return HARNESS_SESSION.test(id) ? id : undefined
+}
+
+/** what Claude Code's daemon was asked to start a background session with: who asked (`source`) and the session a forking resume continues */
+export interface ClaudeDispatch {
+  source?: string
+  origin?: string
+}
+
+/**
+ * the dispatch of background session `session` in Claude Code's daemon roster (`daemon/roster.json` under $CLAUDE_CONFIG_DIR, else
+ * ~/.claude). Its `source` is what Claude Code also passes as `CLAUDE_BG_SOURCE`, and the command line of a session that claimed a spare
+ * keeps naming the spare, so this is where both outlive the environment Claude Code no longer hands its hooks and shells
+ */
+export function claudeDispatch(env: Env, session: string): ClaudeDispatch | undefined {
+  const root = env.CLAUDE_CONFIG_DIR || (env.HOME ? join(env.HOME, ".claude") : undefined)
+  if (!root) return undefined
+  let workers: unknown
+  try {
+    workers = (JSON.parse(readOwnedFile(join(root, "daemon", "roster.json"))) as { workers?: unknown }).workers
+  } catch {
+    return undefined
+  }
+  if (!workers || typeof workers !== "object") return undefined
+  for (const worker of Object.values(workers as Record<string, unknown>)) {
+    const { sessionId, dispatch } = (worker ?? {}) as { sessionId?: unknown; dispatch?: unknown }
+    if (sessionId !== session || !dispatch || typeof dispatch !== "object") continue
+    const { source, launch } = dispatch as { source?: unknown; launch?: unknown }
+    const { mode, fork, sessionId: resumed } = (launch && typeof launch === "object" ? launch : {}) as Record<string, unknown>
+    const origin = mode === "resume" && fork === true && typeof resumed === "string" ? resumedSession(resumed) : undefined
+    return { ...(typeof source === "string" ? { source } : {}), ...(origin ? { origin } : {}) }
   }
   return undefined
 }
 
 /**
  * whether this Claude Code session is the background session its terminal session was moved to (the daemon-hosted fork a session's own
- * `/bg` starts), a hand-off of that session's endpoint rather than a parallel fork
+ * `/bg` starts), a hand-off of that session's endpoint rather than a parallel fork: its environment says so, or its daemon `dispatch`, as
+ * Claude Code may drop those variables from what its hooks and shells inherit
  */
-export function backgroundHandoff(env: Env): boolean {
-  return env.CLAUDE_CODE_SESSION_KIND === "bg" && env.CLAUDE_BG_SOURCE === "slash"
+export function backgroundHandoff(env: Env, dispatch?: ClaudeDispatch): boolean {
+  return (env.CLAUDE_CODE_SESSION_KIND === "bg" && env.CLAUDE_BG_SOURCE === "slash") || dispatch?.source === "slash"
 }
 
 /**
@@ -799,7 +837,10 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
         ? [input.harnessSession, input.env.CODEX_THREAD_ID, input.env.SCP_CODEX_THREAD].find((id) => id !== undefined && CODEX_THREAD.test(id))
         : undefined
   const resumed = input.harnessOrigin !== undefined && HARNESS_SESSION.test(input.harnessOrigin) ? input.harnessOrigin : undefined
-  const forked = provider === "claude-code" ? (forkOrigin(ps()?.get(pid)?.args) ?? resumed) : undefined
+  const args = provider === "claude-code" ? ps()?.get(pid)?.args : undefined
+  const background = harnessSession !== undefined && (backgroundSpare(args) || forkOrigin(args) !== undefined)
+  const dispatch = background ? claudeDispatch(input.env, harnessSession) : undefined
+  const forked = provider === "claude-code" ? (forkOrigin(args) ?? dispatch?.origin ?? resumed) : undefined
   const origin = forked !== harnessSession ? forked : undefined
   const threaded =
     harnessSession !== undefined &&
@@ -821,6 +862,6 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
     ...(grant ? { grant } : {}),
     ...(given === undefined ? { derived: true } : {}),
     ...(harnessSession ? { harness_session: harnessSession } : {}),
-    ...(origin ? { harness_origin: origin, ...(backgroundHandoff(input.env) ? { harness_handoff: true } : {}) } : {}),
+    ...(origin ? { harness_origin: origin, ...(backgroundHandoff(input.env, dispatch) ? { harness_handoff: true } : {}) } : {}),
   }
 }
