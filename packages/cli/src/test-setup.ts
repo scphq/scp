@@ -13,8 +13,8 @@ process.env.CODEX_HOME = join(home, ".codex")
 process.env.GEMINI_CLI_HOME = home
 /** a native `swarm` for the tests that run it, read before the SCP variables are cleared */
 export const swarmBinary = process.env.SCP_SWARM_BIN
-/** SCP_OPENCODE_IDLE_WAKE=1 runs the OpenCode idle-wake e2e that CI quarantines, read before the SCP variables are cleared */
-export const opencodeIdleWake = process.env.SCP_OPENCODE_IDLE_WAKE === "1"
+/** SCP_OPENCODE_E2E=1 runs the OpenCode e2e that CI quarantines, read before the SCP variables are cleared */
+export const opencodeE2e = process.env.SCP_OPENCODE_E2E === "1"
 const nativeMcp = process.env.SCP_MCP_BIN
 /** with SCP_CLI_NATIVE=1, every CLI the tests start routes the verbs the native `swarm` registers to it, logging to SCP_ROUTE_LOG */
 export const nativeCli = process.env.SCP_CLI_NATIVE === "1" && swarmBinary !== undefined
