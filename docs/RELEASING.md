@@ -7,10 +7,12 @@ A package is published once it drops `private: true`; until then `changeset publ
 
 Run `bun changeset` in a PR that changes a published package and commit the generated `.changeset/*.md`.
 On every push to `main`, `.github/workflows/release.yml` either opens or updates the `chore: release` PR (while changesets are pending)
-or, with none pending, runs the checks, builds `dist/`, pins `workspace:*` ranges and runs `changeset publish`, which publishes every
-public package whose version is not on npm yet, with provenance.
+or, with none pending and a version npm does not have yet, runs the checks, builds `dist/`, pins `workspace:*` ranges and runs
+`changeset publish`, which publishes every public package whose version is not on npm yet, with provenance. A push with no pending
+changeset and nothing new to publish runs no release job.
 
-The release PR is opened with `GITHUB_TOKEN`, so CI does not run on it by itself; close and reopen it, or push to its branch, to run the checks.
+The release PR is opened with `GITHUB_TOKEN`, so its `pull_request` runs wait for an approval and expire. The release job instead
+dispatches `ci.yml` on `changeset-release/main`, whose checks then report on the PR's head commit.
 
 ## One-time setup
 
@@ -56,7 +58,7 @@ The CLI has five exact optional dependencies, generated outside the workspaces a
 Bootstrap each name once with a manual publish or the temporary `NPM_TOKEN` described above, then register
 `release.yml` as its trusted publisher with no environment. The same owner and repository settings apply.
 
-With no pending changesets, `release.yml` builds native artifacts before its release job, verifies their checksums,
+When it publishes, `release.yml` builds native artifacts before its release job, verifies their checksums,
 and publishes missing native versions with provenance before running changesets publish. Release PR runs skip native builds.
 `version-packages` runs `scripts/native-version.ts sync` after changesets, pinning all five dependencies to the CLI version.
 The generated packages and the Rust client's version read that same manifest; tests reject drift. Native packages are
