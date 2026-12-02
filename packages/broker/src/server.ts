@@ -359,6 +359,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     privateDir(dirname(socket))
     db = openDatabase(join(dir, "relay.db"))
     db.exec("PRAGMA journal_mode = WAL")
+    db.exec("PRAGMA synchronous = NORMAL")
     db.exec("PRAGMA busy_timeout = 5000")
     db.exec("PRAGMA cache_size = -65536")
     db.exec("PRAGMA mmap_size = 268435456")

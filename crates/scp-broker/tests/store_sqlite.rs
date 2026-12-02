@@ -218,7 +218,7 @@ async fn opens_with_reference_pragmas_and_private_file_modes() {
     for (pragma, expected) in [
         ("journal_mode", SqlValue::Text("wal".into())),
         ("busy_timeout", SqlValue::Int(5000)),
-        ("synchronous", SqlValue::Int(2)),
+        ("synchronous", SqlValue::Int(1)),
         ("foreign_keys", SqlValue::Int(0)),
         ("cache_size", SqlValue::Int(-65536)),
         ("mmap_size", SqlValue::Int(268435456)),

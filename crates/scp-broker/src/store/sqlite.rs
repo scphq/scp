@@ -9,7 +9,7 @@ use sqlx::{
     Column, Connection, Row as _, SqliteConnection, SqlitePool, TransactionManager, TypeInfo,
     ValueRef,
     sqlite::{
-        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
         SqliteTransactionManager,
     },
 };
@@ -60,6 +60,7 @@ impl SqliteStore {
                     .filename(&self.path)
                     .foreign_keys(false)
                     .busy_timeout(Duration::from_secs(5))
+                    .synchronous(SqliteSynchronous::Normal)
                     .pragma("cache_size", "-65536")
                     .pragma("mmap_size", "268435456")
                     .statement_cache_capacity(512);

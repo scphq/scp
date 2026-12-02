@@ -310,6 +310,7 @@ impl TursoStore {
                 ) {
                     return Err(database("the database did not switch to WAL"));
                 }
+                writer.execute("PRAGMA synchronous = NORMAL", &[])?;
                 private(&wal).await?;
                 let readers = (0..READERS)
                     .map(|_| Session::new(&opened, true).map(Mutex::new))
