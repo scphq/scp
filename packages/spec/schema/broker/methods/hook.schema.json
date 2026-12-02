@@ -48,6 +48,9 @@
             "CLAUDE_CODE_WORKSPACE_HOST_PATHS": {
               "type": "string"
             },
+            "CLAUDE_CONFIG_DIR": {
+              "type": "string"
+            },
             "CLAUDE_PID": {
               "type": "string"
             },

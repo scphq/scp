@@ -77,7 +77,7 @@ jobs:
       - name: Test
         run: bun run test
 
-      # Alone, after the parallel suite: the OpenCode server it drives can take gigabytes.
+      # Alone, after the parallel suite: it drives a real OpenCode server.
       - name: OpenCode end-to-end
         run: bun run test:opencode
 

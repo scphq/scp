@@ -1,5 +1,8 @@
-import { describe, expect, test } from "bun:test"
-import { forkOrigin, type PsCommTable, relayIdentity } from "./identity"
+import { afterAll, describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { claudeDispatch, forkOrigin, type PsCommTable, relayIdentity } from "./identity"
 
 const OLD = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 const NEW = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"
@@ -59,6 +62,72 @@ describe("relayIdentity", () => {
     const moved = { CLAUDE_CODE_SESSION_KIND: "bg", CLAUDE_BG_SOURCE: "slash" }
     expect(claim(fork, NEW, moved)).toMatchObject({ harness_session: NEW, harness_origin: OLD, harness_handoff: true })
     expect(claim(`claude --resume ${OLD}`, NEW, moved).harness_handoff).toBeUndefined()
+  })
+
+  describe("with a Claude Code that keeps CLAUDE_CODE_SESSION_KIND and CLAUDE_BG_SOURCE from its hooks and shells", () => {
+    const dirs: string[] = []
+    afterAll(() => {
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+    })
+    const config = (dispatch: Record<string, unknown>, session = NEW) => {
+      const dir = mkdtempSync(join(tmpdir(), "scp-claude-config-"))
+      dirs.push(dir)
+      mkdirSync(join(dir, "daemon"))
+      const worker = { pid: 7, sessionId: session, dispatch: { short: session.slice(0, 8), sessionId: session, ...dispatch } }
+      writeFileSync(join(dir, "daemon", "roster.json"), JSON.stringify({ proto: 1, workers: { [session.slice(0, 8)]: worker } }))
+      return { CLAUDE_CONFIG_DIR: dir }
+    }
+    const moved = { mode: "resume", sessionId: OLD, fork: true }
+    const fork = `claude --session-id ${NEW} --fork-session --resume ${OLD}`
+    const spare = "claude bg-spare --bg-spare /tmp/cc-daemon/spare/a.claim.sock"
+
+    test("a session /bg started fresh claims a hand-off of the session its command line forks", () => {
+      expect(claim(fork, NEW, config({ source: "slash", launch: moved }))).toMatchObject({
+        harness_session: NEW,
+        harness_origin: OLD,
+        harness_handoff: true,
+      })
+    })
+
+    test("a session /bg moved into a waiting spare claims a hand-off of the session its dispatch resumes", () => {
+      const transcript = { ...moved, sessionId: `/home/u/.claude/projects/p/${OLD}.jsonl` }
+      expect(claim(spare, NEW, config({ source: "slash", launch: transcript }))).toMatchObject({
+        harness_session: NEW,
+        harness_origin: OLD,
+        harness_handoff: true,
+      })
+    })
+
+    test("a background fork dispatched from a shell, or a session the roster does not hold, is a parallel fork", () => {
+      expect(claim(fork, NEW, config({ source: "shell", launch: moved })).harness_handoff).toBeUndefined()
+      expect(claim(spare, NEW, config({ source: "shell", launch: moved }))).toMatchObject({ harness_origin: OLD })
+      expect(claim(spare, NEW, config({ source: "shell", launch: moved })).harness_handoff).toBeUndefined()
+      expect(claim(fork, NEW, config({ source: "slash", launch: moved }, OLD)).harness_handoff).toBeUndefined()
+      expect(claim(spare, NEW, config({ source: "slash", launch: { ...moved, fork: false } })).harness_origin).toBeUndefined()
+    })
+
+    test("a terminal session takes nothing from the roster", () => {
+      expect(claim(`claude --resume ${OLD}`, NEW, config({ source: "slash", launch: moved }))).not.toHaveProperty("harness_origin")
+    })
+
+    test("claudeDispatch reads $CLAUDE_CONFIG_DIR, else ~/.claude, and is none for a missing or malformed roster", () => {
+      const env = config({ source: "slash", launch: moved })
+      expect(claudeDispatch(env, NEW)).toEqual({ source: "slash", origin: OLD })
+      const home = mkdtempSync(join(tmpdir(), "scp-claude-home-"))
+      dirs.push(home)
+      mkdirSync(join(home, ".claude"))
+      expect(claudeDispatch({ HOME: home }, NEW)).toBeUndefined()
+      rmSync(join(home, ".claude"), { recursive: true })
+      writeFileSync(join(home, ".claude"), "")
+      expect(claudeDispatch({ HOME: home }, NEW)).toBeUndefined()
+      rmSync(join(home, ".claude"))
+      mkdirSync(join(home, ".claude", "daemon"), { recursive: true })
+      writeFileSync(join(home, ".claude", "daemon", "roster.json"), "{")
+      expect(claudeDispatch({ HOME: home }, NEW)).toBeUndefined()
+      writeFileSync(join(home, ".claude", "daemon", "roster.json"), JSON.stringify({ workers: { a: { sessionId: NEW, dispatch: { source: "slash" } } } }))
+      expect(claudeDispatch({ HOME: home }, NEW)).toEqual({ source: "slash" })
+      expect(claudeDispatch({}, NEW)).toBeUndefined()
+    })
   })
 
   test("a fork run from a terminal, or started in the background by other means, is a parallel fork", () => {
