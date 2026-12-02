@@ -56,9 +56,47 @@ jobs:
     permissions:
       contents: read
 
+  # The suite runs as in CI's Checks job: a read-only token, no OIDC token, no
+  # persisted credentials and no registry .npmrc. The publishing job's
+  # credentials never reach test code.
+  verify:
+    needs: gate
+    if: needs.gate.outputs.publishing == 'true'
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type check
+        run: bun run typecheck
+
+      - name: Test
+        run: bun run test
+
+      - name: OpenCode end-to-end
+        run: bun run test:opencode
+
   release:
-    needs: [gate, native]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.gate.outputs.versioning == 'true' || needs.gate.outputs.publishing == 'true') && (needs.native.result == 'success' || needs.native.result == 'skipped') }}
+    needs: [gate, native, verify]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.gate.outputs.versioning == 'true' || needs.gate.outputs.publishing == 'true') && (needs.native.result == 'success' || needs.native.result == 'skipped') && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -89,18 +127,6 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: Type check
-        if: needs.gate.outputs.publishing == 'true'
-        run: bun run typecheck
-
-      - name: Test
-        if: needs.gate.outputs.publishing == 'true'
-        run: bun run test
-
-      - name: OpenCode end-to-end
-        if: needs.gate.outputs.publishing == 'true'
-        run: bun run test:opencode
 
       - name: Build packages
         if: needs.gate.outputs.publishing == 'true'
