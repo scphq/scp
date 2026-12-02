@@ -452,3 +452,115 @@ async fn a_batch_that_starts_with_a_select_still_counts_as_a_write() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+async fn ids(store: &dyn Storage) -> Vec<String> {
+    store
+        .all("SELECT id FROM endpoints ORDER BY id", &[])
+        .await
+        .expect("ids")
+        .into_iter()
+        .filter_map(|row| match row.get("id") {
+            Some(SqlValue::Text(id)) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pinned_read_never_sees_uncommitted_rolled_back_or_later_writes() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    insert(store.as_ref(), "a").await;
+    let before = store.pinned().await.expect("pin").expect("a free reader");
+    let base = ids(store.as_ref()).await;
+    assert!(base.contains(&"a".to_owned()));
+    assert!(before.begin().await.is_err());
+    assert!(
+        before
+            .all("INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('x', 'x', 'agent', 1)", &[])
+            .await
+            .is_err()
+    );
+
+    let refused = transaction(store.clone(), async {
+        insert(store.as_ref(), "b").await;
+        let outside = store.clone();
+        let seen = tokio::spawn(async move {
+            let pinned = outside.pinned().await.expect("pin").expect("a free reader");
+            ids(pinned.as_ref()).await
+        })
+        .await
+        .expect("reader task");
+        assert_eq!(seen, base);
+        assert_eq!(ids(before.as_ref()).await, base);
+        Err::<(), _>(StoreError::Database("refused".into()))
+    })
+    .await;
+    assert!(refused.is_err());
+    let after = store.pinned().await.expect("pin").expect("a free reader");
+    assert_eq!(ids(after.as_ref()).await, base);
+
+    insert(store.as_ref(), "c").await;
+    assert_eq!(ids(before.as_ref()).await, base);
+    assert_eq!(ids(after.as_ref()).await, base);
+    let now = store.pinned().await.expect("pin").expect("a free reader");
+    let mut grown = base.clone();
+    grown.push("c".to_owned());
+    grown.sort();
+    assert_eq!(ids(now.as_ref()).await, grown);
+    drop((before, after, now));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_frozen_table_matches_the_live_one_and_keeps_it_while_writes_go_on() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    insert(store.as_ref(), "a").await;
+    let endpoints = Endpoints::track(store.as_ref()).await;
+    cached(&endpoints, store.as_ref()).await;
+    insert(store.as_ref(), "b").await;
+    let pinned = store.pinned().await.expect("pin").expect("a free reader");
+    let frozen = endpoints
+        .frozen(store.as_ref(), pinned.as_ref())
+        .await
+        .expect("freeze")
+        .expect("a tracked table");
+    let (rows, epoch) = cached(&frozen, pinned.as_ref()).await;
+    assert_eq!(rows, table(store.as_ref()).await);
+    assert_eq!(rows, table(pinned.as_ref()).await);
+
+    insert(store.as_ref(), "c").await;
+    store
+        .all(
+            "UPDATE endpoints SET parent_ep = 'a', tree = 'a' WHERE id = 'b'",
+            &[],
+        )
+        .await
+        .expect("link");
+    let (still, same) = cached(&frozen, pinned.as_ref()).await;
+    assert_eq!((still, same), (rows.clone(), epoch));
+    assert_eq!(table(pinned.as_ref()).await, rows);
+    let (live, _) = cached(&endpoints, store.as_ref()).await;
+    assert!(live.contains_key("c"));
+    assert_eq!(live, table(store.as_ref()).await);
+
+    let refused = transaction(store.clone(), async {
+        insert(store.as_ref(), "d").await;
+        assert!(
+            endpoints
+                .frozen(store.as_ref(), pinned.as_ref())
+                .await?
+                .is_none()
+        );
+        Err::<(), _>(StoreError::Database("refused".into()))
+    })
+    .await;
+    assert!(refused.is_err());
+    drop(pinned);
+    let _ = std::fs::remove_dir_all(dir);
+}

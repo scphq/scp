@@ -126,6 +126,11 @@ impl Wakers {
         .collect()
     }
 
+    /// the same configuration with no runner attached: kicks go nowhere
+    pub fn detached(&self) -> Self {
+        Self::new(self.path.clone(), self.builtin.clone())
+    }
+
     pub fn set_builtin(&mut self, builtin: WakerConfigs) {
         self.builtin = builtin;
     }
