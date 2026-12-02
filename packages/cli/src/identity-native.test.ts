@@ -135,6 +135,20 @@ describe.skipIf(!nativeBin)("native shim identity", () => {
     expect(resumed).toMatchObject({ harness_session: SESSION, harness_origin: "aaaa-bbbb" })
   })
 
+  test("a background hand-off into a spare, from the daemon roster without the bg environment", async () => {
+    const config = join(root, "claude-config")
+    mkdirSync(join(config, "daemon"), { recursive: true })
+    const launch = { mode: "resume", sessionId: "/x/aaaa-bbbb.jsonl", fork: true }
+    const roster = (source: string) => ({ proto: 1, workers: { "11111111": { pid: 7, sessionId: SESSION, dispatch: { source, sessionId: SESSION, launch } } } })
+    const plan = { harness: "claude" as const, args: ["--bg-spare", join(root, "gone.claim.sock")], env: { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_CONFIG_DIR: config } }
+    writeFileSync(join(config, "daemon", "roster.json"), JSON.stringify(roster("slash")))
+    expect(await same(plan, true)).toMatchObject({ harness_session: SESSION, harness_origin: "aaaa-bbbb", harness_handoff: true })
+    writeFileSync(join(config, "daemon", "roster.json"), JSON.stringify(roster("shell")))
+    const shell = await same(plan, true)
+    expect(shell).toMatchObject({ harness_origin: "aaaa-bbbb" })
+    expect(shell.harness_handoff).toBeUndefined()
+  })
+
   test("names, grants and labels from the environment", async () => {
     const env = {
       CLAUDECODE: "1",

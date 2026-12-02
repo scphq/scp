@@ -650,16 +650,63 @@ pub fn fork_origin(args: Option<&str>) -> Option<String> {
         let Some(value) = value.filter(|v| !v.starts_with('-')) else {
             continue;
         };
-        let base = basename(value);
-        let id = base.strip_suffix(".jsonl").unwrap_or(base);
-        return session_shaped(id).then(|| id.to_string());
+        return resumed_session(value);
     }
     None
 }
 
-/// whether this Claude Code session is the background session its terminal session was moved to
-pub fn background_handoff(env: &Env) -> bool {
-    is(env, "CLAUDE_CODE_SESSION_KIND", "bg") && is(env, "CLAUDE_BG_SOURCE", "slash")
+/// the session a resume value names: an id, or the id of a `<id>.jsonl` transcript path
+fn resumed_session(value: &str) -> Option<String> {
+    let base = basename(value);
+    let id = base.strip_suffix(".jsonl").unwrap_or(base);
+    session_shaped(id).then(|| id.to_string())
+}
+
+/// what Claude Code's daemon was asked to start a background session with: who asked (`source`) and the session a forking resume
+/// continues
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeDispatch {
+    pub source: Option<String>,
+    pub origin: Option<String>,
+}
+
+/// the dispatch of background session `session` in Claude Code's daemon roster (`daemon/roster.json` under `$CLAUDE_CONFIG_DIR`, else
+/// `~/.claude`). Its `source` is what Claude Code also passes as `CLAUDE_BG_SOURCE`, and the command line of a session that claimed a spare
+/// keeps naming the spare, so this is where both outlive the environment Claude Code no longer hands its hooks and shells
+pub fn claude_dispatch(env: &Env, session: &str) -> Option<ClaudeDispatch> {
+    let root = match truthy(env, "CLAUDE_CONFIG_DIR") {
+        Some(dir) => dir.to_string(),
+        None => join(&[truthy(env, "HOME")?, ".claude"]),
+    };
+    let text = read_owned_file(&join(&[&root, "daemon", "roster.json"])).ok()?;
+    let roster: Value = serde_json::from_str(&text).ok()?;
+    let dispatch = roster
+        .get("workers")?
+        .as_object()?
+        .values()
+        .filter(|w| w.get("sessionId").and_then(Value::as_str) == Some(session))
+        .find_map(|w| w.get("dispatch")?.as_object())?;
+    let launch = dispatch.get("launch");
+    let field = |key: &str| launch.and_then(|l| l.get(key));
+    let origin = (field("mode").and_then(Value::as_str) == Some("resume")
+        && field("fork").and_then(Value::as_bool) == Some(true))
+    .then(|| field("sessionId").and_then(Value::as_str))
+    .flatten()
+    .and_then(resumed_session);
+    Some(ClaudeDispatch {
+        source: dispatch
+            .get("source")
+            .and_then(Value::as_str)
+            .map(String::from),
+        origin,
+    })
+}
+
+/// whether this Claude Code session is the background session its terminal session was moved to: its environment says so, or its daemon
+/// `dispatch`, as Claude Code may drop those variables from what its hooks and shells inherit
+pub fn background_handoff(env: &Env, dispatch: Option<&ClaudeDispatch>) -> bool {
+    (is(env, "CLAUDE_CODE_SESSION_KIND", "bg") && is(env, "CLAUDE_BG_SOURCE", "slash"))
+        || dispatch.is_some_and(|d| d.source.as_deref() == Some("slash"))
 }
 
 /// whether a hook's or a join's claim only joins what its session owns: a daemon-hosted Claude Code session's hook has the daemon's environment
@@ -792,12 +839,25 @@ pub fn relay_identity(input: &IdentityInput) -> Claim {
         _ => None,
     };
     let args_of = |at: i64| ps().and_then(|t| t.get(&at).map(|e| e.args.clone()));
+    let claude_args = if provider == "claude-code" {
+        args_of(pid)
+    } else {
+        None
+    };
+    let dispatch = harness_session.as_deref().and_then(|session| {
+        let args = claude_args.as_deref();
+        (background_spare(args) || fork_origin(args).is_some())
+            .then(|| claude_dispatch(env, session))
+            .flatten()
+    });
     let forked = if provider == "claude-code" {
-        fork_origin(args_of(pid).as_deref()).or_else(|| {
-            truthy(env, "SCP_HARNESS_ORIGIN")
-                .filter(|id| session_shaped(id))
-                .map(String::from)
-        })
+        fork_origin(claude_args.as_deref())
+            .or_else(|| dispatch.as_ref().and_then(|d| d.origin.clone()))
+            .or_else(|| {
+                truthy(env, "SCP_HARNESS_ORIGIN")
+                    .filter(|id| session_shaped(id))
+                    .map(String::from)
+            })
     } else {
         None
     };
@@ -852,7 +912,7 @@ pub fn relay_identity(input: &IdentityInput) -> Claim {
     }
     if let Some(origin) = origin {
         claim.insert("harness_origin".into(), Value::String(origin));
-        if background_handoff(env) {
+        if background_handoff(env, dispatch.as_ref()) {
             claim.insert("harness_handoff".into(), Value::Bool(true));
         }
     }
@@ -1082,6 +1142,93 @@ mod tests {
         assert_eq!(resumed("sess-1")["harness_origin"], "sess-1");
         assert!(!resumed("sess-2").contains_key("harness_origin"));
         assert!(!resumed("-bad").contains_key("harness_origin"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn background_hand_off_without_the_bg_environment() {
+        use crate::ps::PsEntry;
+        const OLD: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        const NEW: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c";
+        let dir = std::env::temp_dir().join(format!("scp-mcp-bg-{}", std::process::id()));
+        let config = |name: &str, session: &str, dispatch: Value| {
+            let root = dir.join(name);
+            fs::create_dir_all(root.join("daemon")).unwrap();
+            let roster = serde_json::json!({"proto": 1, "workers": {"w": {"pid": 7, "sessionId": session, "dispatch": dispatch}}});
+            fs::write(root.join("daemon/roster.json"), roster.to_string()).unwrap();
+            root.to_str().unwrap().to_string()
+        };
+        let moved = |source: &str, fork: bool, resumed: &str| {
+            serde_json::json!({"source": source, "sessionId": NEW, "launch": {"mode": "resume", "sessionId": resumed, "fork": fork}})
+        };
+        let claim = |args: &str, root: &str| {
+            let mut with = input(
+                env(&[("CLAUDECODE", "1"), ("CLAUDE_CONFIG_DIR", root)]),
+                "/",
+            );
+            with.harness_session = Some(NEW.into());
+            let args = args.to_string();
+            with.ps_table = Some(Rc::new(move || {
+                Some(Rc::new(PsCommTable::from([(
+                    4242,
+                    PsEntry {
+                        ppid: 1,
+                        start: "x".into(),
+                        args: args.clone(),
+                    },
+                )])))
+            }));
+            relay_identity(&with)
+        };
+        let fork = format!("claude --session-id {NEW} --fork-session --resume {OLD}");
+        let spare = "claude bg-spare --bg-spare /tmp/cc-daemon/spare/a.claim.sock";
+        let transcript = format!("/home/u/.claude/projects/p/{OLD}.jsonl");
+
+        let fresh = claim(&fork, &config("fresh", NEW, moved("slash", true, OLD)));
+        assert_eq!(fresh["harness_origin"], OLD);
+        assert_eq!(fresh["harness_handoff"], true);
+        let claimed = claim(spare, &config("spare", NEW, moved("slash", true, &transcript)));
+        assert_eq!(claimed["harness_session"], NEW);
+        assert_eq!(claimed["harness_origin"], OLD);
+        assert_eq!(claimed["harness_handoff"], true);
+
+        let shell = config("shell", NEW, moved("shell", true, OLD));
+        assert!(!claim(&fork, &shell).contains_key("harness_handoff"));
+        assert_eq!(claim(spare, &shell)["harness_origin"], OLD);
+        assert!(!claim(spare, &shell).contains_key("harness_handoff"));
+        let other = config("other", OLD, moved("slash", true, OLD));
+        assert!(!claim(&fork, &other).contains_key("harness_handoff"));
+        let unforked = config("unforked", NEW, moved("slash", false, OLD));
+        assert!(!claim(spare, &unforked).contains_key("harness_origin"));
+        let terminal = config("terminal", NEW, moved("slash", true, OLD));
+        assert!(!claim(&format!("claude --resume {OLD}"), &terminal).contains_key("harness_origin"));
+
+        assert_eq!(
+            claude_dispatch(&env(&[("CLAUDE_CONFIG_DIR", &terminal)]), NEW),
+            Some(ClaudeDispatch {
+                source: Some("slash".into()),
+                origin: Some(OLD.into()),
+            })
+        );
+        let home = dir.join("home");
+        fs::create_dir_all(home.join(".claude/daemon")).unwrap();
+        let home_env = env(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(claude_dispatch(&home_env, NEW), None);
+        fs::write(home.join(".claude/daemon/roster.json"), "{").unwrap();
+        assert_eq!(claude_dispatch(&home_env, NEW), None);
+        fs::write(
+            home.join(".claude/daemon/roster.json"),
+            serde_json::json!({"workers": {"a": {"sessionId": NEW, "dispatch": {"source": "slash"}}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_dispatch(&home_env, NEW),
+            Some(ClaudeDispatch {
+                source: Some("slash".into()),
+                origin: None,
+            })
+        );
+        assert_eq!(claude_dispatch(&Env::new(), NEW), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 
