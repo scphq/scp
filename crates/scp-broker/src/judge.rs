@@ -190,6 +190,16 @@ impl Core {
                 let tree = text(&sender, "tree").unwrap_or(endpoint);
                 let detail = if self.judge.spend(endpoint, tree, now_ms()).is_ok() {
                     let verdict = self.judge.judge(body, &address(&sender), &groups).await;
+                    if self.judge.has_pending() {
+                        self.judge.shadow = Some(runtime::Shadow {
+                            endpoint: endpoint.to_owned(),
+                            message: result["id"].as_str().map(str::to_owned),
+                            body: body.to_owned(),
+                            from: address(&sender),
+                            groups,
+                        });
+                        return Ok(result);
+                    }
                     judge_detail(&verdict, body, &groups)
                 } else {
                     json!({"side":"local","boundary":groups.iter().map(|g|g.0.as_str()).collect::<Vec<_>>().join(" | "),"prompt_version":PROMPT_VERSION,"categories":[],"sha256":hash(body),"verdict":"skipped","reason":"rate_limited","to":groups.iter().flat_map(|g|g.1.clone()).collect::<Vec<_>>()})
@@ -235,6 +245,12 @@ impl Core {
             now_ms(),
         )?;
         let verdict = self.judge.judge(body, &address(&sender), &groups).await;
+        if self.judge.has_pending() {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the relay judge answers once the core is released",
+            ));
+        }
         let mut detail = judge_detail(&verdict, body, &groups);
         match verdict.verdict.as_str() {
             "refuse" => {
@@ -305,6 +321,30 @@ impl Core {
                 Ok(result)
             }
         }
+    }
+
+    /// audits the shadow verdict a delivered send owed, from the answers its calls got off the core
+    pub(crate) async fn finish_shadow(&mut self, shadow: runtime::Shadow) -> Result<(), RpcError> {
+        self.judge.begin_round(true, Vec::new());
+        let verdict = self
+            .judge
+            .judge(&shadow.body, &shadow.from, &shadow.groups)
+            .await;
+        let calls = self.judge.take_pending();
+        self.judge.end_round();
+        let detail = if calls.is_empty() {
+            judge_detail(&verdict, &shadow.body, &shadow.groups)
+        } else {
+            self.judge.abandon(calls);
+            json!({"side":"local","boundary":shadow.groups.iter().map(|g|g.0.as_str()).collect::<Vec<_>>().join(" | "),"prompt_version":PROMPT_VERSION,"categories":[],"sha256":hash(&shadow.body),"verdict":"skipped","reason":"policy_changed","to":shadow.groups.iter().flat_map(|g|g.1.clone()).collect::<Vec<_>>()})
+        };
+        self.audit(
+            "judge_shadow",
+            Some(&shadow.endpoint),
+            shadow.message.as_deref(),
+            detail,
+        )
+        .await
     }
 
     async fn judge_seen(

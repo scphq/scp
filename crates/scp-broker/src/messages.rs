@@ -1405,7 +1405,9 @@ impl Core {
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
         let wait = wait_seconds(params.get("wait_s"), guard.limit("waitMaxS", 50))?;
-        let mut result = guard.dispatch(conn, method, params).await?;
+        let (held, result) = Self::dispatch_judged(&shared, guard, conn, method, params).await;
+        guard = held;
+        let mut result = result?;
         let finished = |method: &str, result: &Value| {
             if method == "inbox" {
                 !result["messages"].as_array().is_some_and(Vec::is_empty)

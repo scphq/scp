@@ -138,6 +138,38 @@ impl JudgeBreaker {
     }
 }
 
+/// One model call a judgement needs: what to ask, and what [`JudgeGate::settle`] needs to read the answer.
+pub struct Call {
+    key: String,
+    prompt: String,
+    timeout: Duration,
+    client: Arc<dyn JudgeClient>,
+    admission: Admission,
+    scope: String,
+    fail: String,
+    model: Option<String>,
+    body: String,
+    started: i64,
+}
+
+impl Call {
+    /// the model's answer within the policy's timeout; it needs no broker state, so it runs off the core
+    pub async fn ask(&self) -> Result<String, ProviderError> {
+        tokio::time::timeout(self.timeout, self.client.judge(&self.prompt))
+            .await
+            .unwrap_or(Err(ProviderError::Outage))
+    }
+}
+
+/// A shadow verdict a delivered send still owes the audit once its model calls are answered.
+pub struct Shadow {
+    pub endpoint: String,
+    pub message: Option<String>,
+    pub body: String,
+    pub from: String,
+    pub groups: Vec<(String, Vec<String>)>,
+}
+
 #[derive(Default)]
 pub struct JudgeGate {
     pub(crate) policy: Option<Value>,
@@ -148,6 +180,14 @@ pub struct JudgeGate {
     cache: VerdictCache,
     breaker: JudgeBreaker,
     spent: HashMap<String, Vec<i64>>,
+    /// set while a request may leave its model calls for after the core is released
+    deferring: bool,
+    pending: Vec<Call>,
+    /// verdicts answered off the core for the request judged again now, by call key
+    answers: HashMap<String, Verdict>,
+    /// the budget entries this request's last judgement charged, refunded when it is judged again
+    charged: Vec<(String, i64)>,
+    pub(crate) shadow: Option<Shadow>,
 }
 
 impl JudgeGate {
@@ -185,6 +225,67 @@ impl JudgeGate {
     pub(crate) fn sweep(&mut self, now: i64) {
         self.spent
             .retain(|_, times| times.last().is_some_and(|at| *at > now - 3_600_000));
+    }
+
+    /// starts a round of a request: with `defer`, model calls wait for [`Self::take_pending`]; `refund` is what an earlier round of
+    /// the same request charged, given back so this round is charged against the budgets as they stand now
+    pub(crate) fn begin_round(&mut self, defer: bool, refund: Vec<(String, i64)>) {
+        self.deferring = defer;
+        self.refund(refund);
+        self.charged.clear();
+        self.pending.clear();
+        self.shadow = None;
+    }
+
+    pub(crate) fn refund(&mut self, charges: Vec<(String, i64)>) {
+        for (key, at) in charges {
+            if let Some(spent) = self.spent.get_mut(&key)
+                && let Some(i) = spent.iter().rposition(|t| *t == at)
+            {
+                spent.remove(i);
+            }
+        }
+    }
+
+    /// what this round charged the budgets
+    pub(crate) fn take_charged(&mut self) -> Vec<(String, i64)> {
+        std::mem::take(&mut self.charged)
+    }
+
+    /// ends a round: answers it did not use are dropped, so no later request reads them
+    pub(crate) fn end_round(&mut self) {
+        self.deferring = false;
+        self.answers.clear();
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Vec<Call> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// lets go of calls that will not be made, so a breaker probe among them does not stay taken
+    pub(crate) fn abandon(&mut self, calls: Vec<Call>) {
+        for call in calls {
+            if call.fail == "prefilter" {
+                self.breaker.release(&call.scope, call.admission);
+            }
+        }
+    }
+
+    /// reads the answers of calls made off the core into verdicts the next round uses in place of calling again
+    pub(crate) fn deposit(
+        &mut self,
+        calls: Vec<Call>,
+        answers: Vec<Result<String, ProviderError>>,
+    ) {
+        for (call, answer) in calls.into_iter().zip(answers) {
+            let key = call.key.clone();
+            let verdict = self.settle(call, answer);
+            self.answers.insert(key, verdict);
+        }
     }
 
     pub(crate) fn spend(&mut self, from: &str, tree: &str, now: i64) -> Result<(), RpcError> {
@@ -228,7 +329,8 @@ impl JudgeGate {
             }
         }
         for (key, _, _, _) in budgets {
-            self.spent.entry(key).or_default().push(now);
+            self.spent.entry(key.clone()).or_default().push(now);
+            self.charged.push((key, now));
         }
         Ok(())
     }
@@ -289,6 +391,9 @@ impl JudgeGate {
             ])
             .to_string(),
         );
+        if let Some(answered) = self.answers.remove(&key) {
+            return answered;
+        }
         if let Some(mut cached) = self.cache.get(&key, started) {
             cached.source = "cache".into();
             cached.ms = Some(now_ms() - started);
@@ -319,11 +424,40 @@ impl JudgeGate {
         if admission == Admission::Open {
             return pre.verdict(" (judge_unavailable)");
         }
-        let prompt = prompt(body, boundary, from, to, &pre);
-        let timeout = Duration::from_secs(policy["timeout_s"].as_u64().unwrap_or(12));
-        let result = tokio::time::timeout(timeout, client.judge(&prompt))
-            .await
-            .unwrap_or(Err(ProviderError::Outage));
+        let call = Call {
+            key,
+            prompt: prompt(body, boundary, from, to, &pre),
+            timeout: Duration::from_secs(policy["timeout_s"].as_u64().unwrap_or(12)),
+            client,
+            admission,
+            scope,
+            fail,
+            model,
+            body: body.to_owned(),
+            started,
+        };
+        if self.deferring {
+            self.pending.push(call);
+            return pre.verdict(" (judge_pending)");
+        }
+        let result = call.ask().await;
+        self.settle(call, result)
+    }
+
+    /// the verdict of a model call's answer, minding the breaker and the cache as the call's own run would
+    fn settle(&mut self, call: Call, result: Result<String, ProviderError>) -> Verdict {
+        let Call {
+            key,
+            admission,
+            scope,
+            fail,
+            model,
+            body,
+            started,
+            ..
+        } = call;
+        let body = body.as_str();
+        let pre = prefilter(body);
         if fail == "prefilter" {
             match &result {
                 Ok(_) => self.breaker.success(&scope, admission),
