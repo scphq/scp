@@ -4,7 +4,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { opencodeE2e } from "./test-setup"
 
 const cli = join(import.meta.dir, "cli.ts")
 
@@ -25,13 +24,24 @@ function opencodeBin(): string | undefined {
 
 const bin = opencodeBin()
 
+/**
+ * marks `dir`'s @opencode-ai/plugin as installed: OpenCode otherwise installs it, with its peer dependencies, into a config directory with
+ * plugins before the first session can start, in process, taking minutes and gigabytes resident; the scp plugin imports none of it
+ */
+function lockPluginDependency(dir: string) {
+  const dependencies = { "@opencode-ai/plugin": "*" }
+  mkdirSync(join(dir, "node_modules"), { recursive: true })
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies }))
+  writeFileSync(join(dir, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": { dependencies } } }))
+}
+
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
   for (const fn of cleanups.splice(0)) await fn()
 }, 60_000)
 
 /** the server's resident memory cap: past it the server is killed, so a runaway fails this test instead of starving the machine */
-const SERVER_RSS_KB = 6 * 1024 * 1024
+const SERVER_RSS_KB = 2 * 1024 * 1024
 let overrun: string | undefined
 
 /** SIGTERM, then SIGKILL after `graceMs`; resolves once `child` has exited */
@@ -99,13 +109,6 @@ async function until<T>(probe: () => T | undefined | Promise<T | undefined>, ms:
   throw new Error(`timed out waiting for ${what}`)
 }
 
-/**
- * Quarantined in CI: with the scp MCP server configured, `opencode serve` grows to several gigabytes during bootstrap and the message
- * never arrives. SCP_OPENCODE_E2E=1 runs it anyway.
- */
-const skipped = !bin || (process.env.CI !== undefined && !opencodeE2e)
-const SKIPPED = "skipped without the opencode-ai devDependency, and in CI unless SCP_OPENCODE_E2E=1"
-
 async function turn(opened: boolean) {
   const root = mkdtempSync(join(tmpdir(), "scp-opencode-"))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
@@ -130,6 +133,7 @@ async function turn(opened: boolean) {
       mcp: { scp: { type: "local", command: ["swarm", "mcp", "--harness", "opencode"], enabled: true } },
     }),
   )
+  lockPluginDependency(join(config, "opencode"))
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
     PATH: `${tools}:${process.env.PATH ?? ""}`,
@@ -195,10 +199,14 @@ async function turn(opened: boolean) {
   expect(last.split("<relay-message").length - 1).toBe(1)
 }
 
-test.skipIf(skipped)(`a message to an idle OpenCode session wakes it to run a turn and reply, shown once (${SKIPPED})`, () => turn(true), 180_000)
+test.skipIf(!bin)(
+  "a message to an idle OpenCode session wakes it to run a turn and reply, shown once (skipped without the opencode-ai devDependency)",
+  () => turn(true),
+  180_000,
+)
 
-test.skipIf(skipped)(
-  `a message to an OpenCode server with no session yet opens one to run a turn and reply, shown once (${SKIPPED})`,
+test.skipIf(!bin)(
+  "a message to an OpenCode server with no session yet opens one to run a turn and reply, shown once (skipped without the opencode-ai devDependency)",
   () => turn(false),
   180_000,
 )
