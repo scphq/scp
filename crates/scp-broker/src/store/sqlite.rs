@@ -17,6 +17,9 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 use super::{Row, SqlValue, Storage, StoreError, StoreResult, Writes};
 
+/// the reader pool's size: at most this many pinned reads run at once
+const READERS: u32 = 4;
+
 pub struct SqliteStore {
     path: PathBuf,
     connections: OnceCell<Connections>,
@@ -70,7 +73,7 @@ impl SqliteStore {
                 .await
                 .map_err(database)?;
                 let readers = SqlitePoolOptions::new()
-                    .max_connections(4)
+                    .max_connections(READERS)
                     .connect_lazy_with(options.read_only(true));
                 Ok(Connections {
                     writer: Arc::new(Mutex::new(writer)),
@@ -182,8 +185,53 @@ impl Storage for SqliteStore {
         Ok(Box::new(transaction))
     }
 
+    async fn pinned(&self) -> StoreResult<Option<Arc<dyn Storage>>> {
+        if super::active(self).is_some() {
+            return Ok(None);
+        }
+        let readers = &self.connections().await?.readers;
+        let mut transaction = match readers.try_begin().await.map_err(database)? {
+            Some(transaction) => transaction,
+            None if readers.size() < READERS => readers.begin().await.map_err(database)?,
+            None => return Ok(None),
+        };
+        query("SELECT COUNT(*) FROM sqlite_master", &[])
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(database)?;
+        Ok(Some(Arc::new(Pinned(Mutex::new(transaction)))))
+    }
+
     fn writes(&self) -> Option<u64> {
         Some(self.writes.now())
+    }
+}
+
+/// a read transaction on one reader connection: every statement sees the database as it was committed when it began
+struct Pinned(Mutex<sqlx::Transaction<'static, sqlx::Sqlite>>);
+
+#[async_trait]
+impl Storage for Pinned {
+    async fn all(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+        let mut transaction = self.0.lock().await;
+        rows(
+            query(statement, params)
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(database)?,
+        )
+    }
+
+    async fn read(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+        self.all(statement, params).await
+    }
+
+    async fn begin(&self) -> StoreResult<Box<dyn super::Transaction>> {
+        Err(database("a pinned read does not write"))
+    }
+
+    fn writes(&self) -> Option<u64> {
+        Some(0)
     }
 }
 

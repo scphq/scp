@@ -99,6 +99,11 @@ pub trait Storage: Send + Sync {
     async fn read(&self, query: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>>;
     /// owns the writer until commit or rollback on drop
     async fn begin(&self) -> StoreResult<Box<dyn Transaction>>;
+    /// a read-only store over what is committed now, kept as of this call until dropped; `None` when no reader is free, or the
+    /// store has no such reads. It never waits for a reader.
+    async fn pinned(&self) -> StoreResult<Option<Arc<dyn Storage>>> {
+        Ok(None)
+    }
     /// a count that moves after every statement on the writer that may change data and after every commit or rollback;
     /// a store that does not keep one answers `None`
     fn writes(&self) -> Option<u64> {
