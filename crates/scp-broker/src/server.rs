@@ -919,4 +919,117 @@ mod tests {
         reopened.close().await.expect("close reopened store");
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
+
+    #[tokio::test]
+    async fn listings_off_the_core_match_the_core_and_keep_their_snapshot_while_writes_go_on() {
+        let dir =
+            std::env::temp_dir().join(format!("scp-off-core-{:032x}", rand::random::<u128>()));
+        tokio::fs::create_dir(&dir).await.expect("directory");
+        let paths = Paths::new(dir.clone());
+        let store = Arc::new(SqliteStore::open(&paths.database).expect("store"));
+        let core = Core::new(
+            store.clone(),
+            Limits::default(),
+            paths,
+            dir.join("policy.json"),
+        )
+        .await
+        .expect("core");
+        let core = Arc::new(Mutex::new(core));
+        let (_stop, stopping) = watch::channel(false);
+        let open = || {
+            let (server, client) = UnixStream::pair().expect("socket pair");
+            tokio::spawn(serve_connection(
+                server,
+                core.clone(),
+                stopping.clone(),
+                None,
+                false,
+            ));
+            client
+        };
+        let mut agents = Vec::new();
+        for i in 0..4 {
+            let mut agent = open();
+            let hello = call(
+                &mut agent,
+                1,
+                "hello",
+                json!({"protocol":"scp/1","claim":{"handle":format!("worker-{i}")}}),
+            )
+            .await;
+            assert!(hello.get("result").is_some(), "{hello}");
+            let status = call(&mut agent, 2, "status", json!({"state":"working"})).await;
+            assert!(status.get("result").is_some(), "{status}");
+            agents.push(agent);
+        }
+        let mut human = open();
+        let hello = call(
+            &mut human,
+            1,
+            "hello",
+            json!({"protocol":"scp/1","human":true}),
+        )
+        .await;
+        assert!(hello.get("result").is_some(), "{hello}");
+        let methods = ["list", "peers", "agents"];
+        let none = Map::new();
+        let (conn, locked, mut replica) = {
+            let mut core = core.lock().await;
+            let conn = core
+                .state
+                .connections
+                .values()
+                .find(|c| matches!(c.mode, crate::state::Mode::Human { .. }))
+                .map(|c| c.id)
+                .expect("the human's connection");
+            let mut locked = Vec::new();
+            for method in methods {
+                locked.push(core.read_listing(conn, method, &none).await.expect(method));
+            }
+            let replica = core
+                .replica(conn)
+                .await
+                .expect("replica")
+                .expect("a free reader");
+            (conn, locked, replica)
+        };
+        let mut late = open();
+        let hello = call(
+            &mut late,
+            1,
+            "hello",
+            json!({"protocol":"scp/1","claim":{"handle":"late"}}),
+        )
+        .await;
+        assert!(hello.get("result").is_some(), "{hello}");
+        let status = call(
+            &mut agents[0],
+            3,
+            "status",
+            json!({"state":"waiting","note":"moved"}),
+        )
+        .await;
+        assert!(status.get("result").is_some(), "{status}");
+        for (method, locked) in methods.iter().zip(&locked) {
+            let read = replica
+                .read_listing(conn, method, &none)
+                .await
+                .expect(method);
+            assert_eq!(&read, locked, "{method}");
+            assert!(!read.to_string().contains("me/late"), "{method}");
+        }
+        drop(replica);
+        for (id, method) in methods.iter().enumerate() {
+            let answer = call(&mut human, 10 + id as u64, method, json!({})).await;
+            let result = answer.get("result").expect("a listing");
+            assert!(result.to_string().contains("me/late"), "{method}: {answer}");
+            let fresh = {
+                let mut core = core.lock().await;
+                core.read_listing(conn, method, &none).await.expect(method)
+            };
+            assert_eq!(result, &fresh, "{method}");
+        }
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
 }

@@ -178,6 +178,37 @@ impl Endpoints {
         Ok(world)
     }
 
+    /// a copy of the table as it is now, for a reader over `store`, which holds the same committed state and never writes: its
+    /// snapshots run no statement. `None` for a store without the change triggers. Take it outside any transaction.
+    pub async fn frozen(
+        &self,
+        writer: &dyn Storage,
+        store: &dyn Storage,
+    ) -> StoreResult<Option<Self>> {
+        if !self.tracked || crate::store::active(writer).is_some() {
+            return Ok(None);
+        }
+        let Snapshot { rows, scope, epoch } = self.snapshot(writer).await?;
+        let derived = self
+            .derived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Ok(Some(Self {
+            tracked: true,
+            cache: Mutex::new(Cache {
+                loaded: true,
+                rows,
+                scope,
+                epoch,
+                unsure: HashSet::new(),
+                scope_unsure: false,
+                current: store.writes(),
+            }),
+            derived: std::sync::Mutex::new(derived),
+        }))
+    }
+
     /// one endpoint's row, as [`Self::snapshot`] holds it
     pub async fn row(&self, store: &dyn Storage, id: &str) -> StoreResult<Option<Arc<Row>>> {
         if !self.tracked {

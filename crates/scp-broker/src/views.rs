@@ -209,8 +209,6 @@ impl Core {
         params: &Map<String, Value>,
         viewer: Option<&str>,
     ) -> Result<Value, RpcError> {
-        self.end_exited().await?;
-        self.settle_offline().await?;
         let mut world = None;
         if let Some(viewer) = viewer {
             let w = self.world().await?;
@@ -488,8 +486,15 @@ impl Core {
         conn: ConnectionId,
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
+        self.settle_listed().await?;
         let viewer = self.viewer_of(conn);
         self.list_endpoints(params, viewer.as_deref()).await
+    }
+
+    /// the writes a listing settles first: agents whose process exited end, and offline ones drop a stale status
+    pub async fn settle_listed(&self) -> Result<(), RpcError> {
+        self.end_exited().await?;
+        self.settle_offline().await
     }
 
     /// the local agents' facts for the human, retired and in-process subagent rows aside
@@ -621,6 +626,7 @@ impl Core {
                 filters.insert(key.into(), Value::Bool(true));
             }
         }
+        self.settle_listed().await?;
         let endpoints =
             self.list_endpoints(&filters, viewer.as_deref()).await?["endpoints"].clone();
         let world = self.world().await?;

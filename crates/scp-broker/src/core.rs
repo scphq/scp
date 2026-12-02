@@ -127,6 +127,16 @@ impl Core {
         if method == "hello" {
             return self.hello(conn, params).await;
         }
+        let connection = self.admit_call(conn, method).await?;
+        self.route_call(conn, method, params, connection).await
+    }
+
+    /// checks that the connection may call `method` and notes the caller's endpoint as seen
+    async fn admit_call(
+        &mut self,
+        conn: ConnectionId,
+        method: &str,
+    ) -> Result<crate::state::Connection, RpcError> {
         let connection = self.connection(conn)?;
         if !connection.bound() {
             return Err(RpcError::new(ErrorCode::Unauthorized, "call hello first"));
@@ -177,10 +187,20 @@ impl Core {
                 "the wake ticket is spent: its run ended",
             ));
         }
-        let endpoint = connection.endpoint.clone().unwrap_or_default();
-        if !endpoint.is_empty() {
-            self.touch(&endpoint).await?;
+        if let Some(endpoint) = connection.endpoint.as_deref().filter(|e| !e.is_empty()) {
+            self.touch(endpoint).await?;
         }
+        Ok(connection)
+    }
+
+    async fn route_call(
+        &mut self,
+        conn: ConnectionId,
+        method: &str,
+        params: &Map<String, Value>,
+        connection: crate::state::Connection,
+    ) -> Result<Value, RpcError> {
+        let endpoint = connection.endpoint.clone().unwrap_or_default();
         match method {
             "whoami" => {
                 let row = self.must_endpoint(&endpoint).await?;
@@ -525,6 +545,9 @@ impl Core {
         params: Map<String, Value>,
     ) -> Result<Value, RpcError> {
         took(&method);
+        if OFF_CORE_METHODS.contains(&method.as_str()) {
+            return Self::read_off_core(shared, guard, conn, &method, &params).await;
+        }
         if matches!(method.as_str(), "inbox" | "ask" | "ask_wait") {
             return Self::poll(shared, guard, conn, &method, &params).await;
         }
@@ -596,6 +619,157 @@ impl Core {
         }
     }
 }
+
+impl Core {
+    /// A listing: admitted and settled under the core, then read off it from a replica over a pinned read of the store, which holds
+    /// what the core holds at the release. Without a free reader it reads under the core.
+    async fn read_off_core(
+        shared: SharedCore,
+        mut guard: OwnedMutexGuard<Self>,
+        conn: ConnectionId,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        guard.admit_call(conn, method).await?;
+        if method == "list" {
+            guard.settle_listed().await?;
+        }
+        let others = crate::bridge::others_moved();
+        let mut held = Some(guard);
+        if let Some(mut replica) = held.as_ref().expect("held core").replica(conn).await? {
+            held = None;
+            let read = Self::read_with(&mut replica, conn, method, params).await;
+            drop(replica);
+            if others == crate::bridge::others_moved() {
+                return Self::finish_listing(&shared, read?).await;
+            }
+        }
+        let mut guard = match held {
+            Some(guard) => guard,
+            None => {
+                let mut guard = shared.clone().lock_owned().await;
+                took(method);
+                guard.admit_call(conn, method).await?;
+                guard
+            }
+        };
+        let read = Self::read_with(&mut guard, conn, method, params).await;
+        drop(guard);
+        Self::finish_listing(&shared, read?).await
+    }
+
+    async fn read_with(
+        core: &mut Self,
+        conn: ConnectionId,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<
+        (
+            Value,
+            Option<crate::runners::Job>,
+            Arc<crate::runners::Service>,
+        ),
+        RpcError,
+    > {
+        let result = core.read_listing(conn, method, params).await?;
+        let job = core.listing_job(method, &result).await?;
+        Ok((result, job, core.runners.clone()))
+    }
+
+    async fn finish_listing(
+        shared: &SharedCore,
+        (mut result, job, runners): (
+            Value,
+            Option<crate::runners::Job>,
+            Arc<crate::runners::Service>,
+        ),
+    ) -> Result<Value, RpcError> {
+        if let Some(job) = job {
+            job.finish(shared, &runners, &mut result).await;
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn read_listing(
+        &mut self,
+        conn: ConnectionId,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "list" => {
+                let viewer = self.viewer_of(conn);
+                self.list_endpoints(params, viewer.as_deref()).await
+            }
+            "peers" => self.peers(conn, params).await,
+            _ => self.agents(conn).await,
+        }
+    }
+
+    async fn listing_job(
+        &self,
+        method: &str,
+        result: &Value,
+    ) -> Result<Option<crate::runners::Job>, RpcError> {
+        if method == "list" {
+            self.list_job(result).await
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// A core that reads what this one holds now, for `conn`, over a pinned read of the store: it shares no state with this one and
+    /// cannot write. `None` when the store has no free reader or no tracked endpoint table.
+    pub async fn replica(&self, conn: ConnectionId) -> Result<Option<Self>, RpcError> {
+        let Some(store) = self.store.pinned().await? else {
+            return Ok(None);
+        };
+        let Some(endpoints) = self
+            .endpoints
+            .frozen(self.store.as_ref(), store.as_ref())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut state = State::default();
+        if let Some(connection) = self.state.connections.get(&conn) {
+            state.connections.insert(conn, connection.clone());
+        }
+        state.addresses.clone_from(&self.state.addresses);
+        let federation = crate::bridge::Federation {
+            machine: self.federation.machine.clone(),
+            account: self.federation.account.clone(),
+            aliases: self.federation.aliases.clone(),
+            bridge: self.federation.bridge.clone(),
+            observed: self.federation.observed.clone(),
+            env: self.federation.env.clone(),
+            restart: self.federation.restart.clone(),
+        };
+        Ok(Some(Self {
+            store,
+            endpoints,
+            limits: self.limits.clone(),
+            policy: self.policy.clone(),
+            procs: Procs::new(),
+            state,
+            paths: self.paths.clone(),
+            policy_file: self.policy_file.clone(),
+            policy_error: self.policy_error.clone(),
+            judge: crate::judge::JudgeGate::default(),
+            policy_text: self.policy_text.clone(),
+            policy_binds: self.policy_binds.clone(),
+            noise: Default::default(),
+            federation,
+            wakers: self.wakers.detached(),
+            runners: self.runners.clone(),
+            runner_job: None,
+            hub_job: None,
+        }))
+    }
+}
+
+/// read-only listings, served off the core
+const OFF_CORE_METHODS: [&str; 3] = ["list", "peers", "agents"];
 
 const OBSERVER_METHODS: [&str; 8] = [
     "list",
