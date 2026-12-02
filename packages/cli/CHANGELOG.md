@@ -1,5 +1,14 @@
 # @scp-dev/cli
 
+## 1.8.8
+
+### Patch Changes
+
+- 6f9ca82: Both brokers write `relay.db` with `PRAGMA synchronous = NORMAL` in WAL mode, so most commits skip the fsync of the WAL. The database stays intact through a crash or a power loss; a power loss can lose the last transactions before it.
+- Updated dependencies [6f9ca82]
+  - @scp-dev/broker@0.13.18
+  - @scp-dev/mcp@0.5.27
+
 ## 1.8.7
 
 ### Patch Changes
