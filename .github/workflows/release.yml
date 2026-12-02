@@ -98,6 +98,10 @@ jobs:
         if: needs.gate.outputs.publishing == 'true'
         run: bun run test
 
+      - name: OpenCode end-to-end
+        if: needs.gate.outputs.publishing == 'true'
+        run: bun run test:opencode
+
       - name: Build packages
         if: needs.gate.outputs.publishing == 'true'
         run: bun run build:packages
