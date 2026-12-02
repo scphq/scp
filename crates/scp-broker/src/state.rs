@@ -73,11 +73,43 @@ impl Connection {
     }
 }
 
+/// Every endpoint's address by id, shared copy-on-write: a replica takes it without a copy, and a write that changes nothing copies nothing.
+#[derive(Clone, Default)]
+pub struct Addresses(Arc<HashMap<String, String>>);
+
+impl std::ops::Deref for Addresses {
+    type Target = HashMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Addresses {
+    pub fn insert(&mut self, id: String, address: String) {
+        if self.0.get(&id) != Some(&address) {
+            Arc::make_mut(&mut self.0).insert(id, address);
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        if self.0.contains_key(id) {
+            Arc::make_mut(&mut self.0).remove(id);
+        }
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&String, &String) -> bool) {
+        if !self.0.iter().all(|(id, address)| keep(id, address)) {
+            Arc::make_mut(&mut self.0).retain(|id, address| keep(id, address));
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub connections: HashMap<ConnectionId, Connection>,
     pub presence: HashMap<String, usize>,
-    pub addresses: HashMap<String, String>,
+    pub addresses: Addresses,
     pub waiters: HashMap<String, Arc<Notify>>,
     pub closing: bool,
     pub stopping: Arc<Notify>,

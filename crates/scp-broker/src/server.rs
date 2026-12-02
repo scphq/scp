@@ -1032,4 +1032,107 @@ mod tests {
         }
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
+
+    struct BusyReads {
+        inner: Arc<dyn Storage>,
+    }
+
+    struct Busy;
+
+    #[async_trait]
+    impl Storage for Busy {
+        async fn all(&self, _statement: &str, _params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(Vec::new())
+        }
+
+        async fn read(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+            self.all(statement, params).await
+        }
+
+        async fn begin(&self) -> StoreResult<Box<dyn Transaction>> {
+            Err(crate::store::StoreError::Database("read only".into()))
+        }
+
+        fn writes(&self) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    #[async_trait]
+    impl Storage for BusyReads {
+        async fn all(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+            match crate::store::active(self) {
+                Some(transaction) => transaction.lock().await.all(statement, params).await,
+                None => self.inner.all(statement, params).await,
+            }
+        }
+
+        async fn read(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+            self.inner.read(statement, params).await
+        }
+
+        async fn begin(&self) -> StoreResult<Box<dyn Transaction>> {
+            self.inner.begin().await
+        }
+
+        async fn pinned(&self) -> StoreResult<Option<Arc<dyn Storage>>> {
+            Ok(Some(Arc::new(Busy)))
+        }
+
+        fn writes(&self) -> Option<u64> {
+            self.inner.writes()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_queued_behind_a_listing_takes_the_core_before_the_listing_is_built() {
+        let dir = std::env::temp_dir().join(format!("scp-handoff-{:032x}", rand::random::<u128>()));
+        tokio::fs::create_dir(&dir).await.expect("directory");
+        let paths = Paths::new(dir.clone());
+        let inner: Arc<dyn Storage> = Arc::new(SqliteStore::open(&paths.database).expect("store"));
+        let store: Arc<dyn Storage> = Arc::new(BusyReads { inner });
+        let core = Core::new(store, Limits::default(), paths, dir.join("policy.json"))
+            .await
+            .expect("core");
+        let core = Arc::new(Mutex::new(core));
+        let conn = {
+            let mut core = core.lock().await;
+            let conn = core.state.connect();
+            let hello = core
+                .dispatch(
+                    conn,
+                    "hello",
+                    &json!({"protocol":"scp/1","human":true})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+                .await;
+            assert!(hello.is_ok(), "{hello:?}");
+            conn
+        };
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = core.clone().lock_owned().await;
+        let listing = tokio::spawn({
+            let (core, order) = (core.clone(), order.clone());
+            async move {
+                let result = Core::execute(core, guard, conn, "agents".into(), Map::new()).await;
+                order.lock().expect("order").push("listing");
+                result
+            }
+        });
+        let queued = tokio::spawn({
+            let (core, order) = (core.clone(), order.clone());
+            async move {
+                let _core = core.lock_owned().await;
+                order.lock().expect("order").push("queued");
+            }
+        });
+        let listed = listing.await.expect("listing task");
+        queued.await.expect("queued task");
+        assert!(listed.is_ok(), "{listed:?}");
+        assert_eq!(*order.lock().expect("order"), ["queued", "listing"]);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
 }

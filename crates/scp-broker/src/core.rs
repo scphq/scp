@@ -692,6 +692,7 @@ impl Core {
         let mut held = Some(guard);
         if let Some(mut replica) = held.as_ref().expect("held core").replica(conn).await? {
             held = None;
+            tokio::task::yield_now().await;
             let read = Self::read_with(&mut replica, conn, method, params).await;
             drop(replica);
             if others == crate::bridge::others_moved() {
@@ -789,7 +790,7 @@ impl Core {
         if let Some(connection) = self.state.connections.get(&conn) {
             state.connections.insert(conn, connection.clone());
         }
-        state.addresses.clone_from(&self.state.addresses);
+        state.addresses = self.state.addresses.clone();
         let federation = crate::bridge::Federation {
             machine: self.federation.machine.clone(),
             account: self.federation.account.clone(),
