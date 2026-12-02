@@ -64,7 +64,7 @@
     },
     "packages/cli": {
       "name": "@scp-dev/cli",
-      "version": "1.8.8",
+      "version": "1.8.9",
       "bin": {
         "swarm": "./dist/cli.js",
       },
@@ -82,11 +82,11 @@
         "tsup": "^8.5.1",
       },
       "optionalDependencies": {
-        "@scp-dev/native-darwin-arm64": "1.8.8",
-        "@scp-dev/native-darwin-x64": "1.8.8",
-        "@scp-dev/native-linux-arm64-gnu": "1.8.8",
-        "@scp-dev/native-linux-x64-gnu": "1.8.8",
-        "@scp-dev/native-linux-x64-musl": "1.8.8",
+        "@scp-dev/native-darwin-arm64": "1.8.9",
+        "@scp-dev/native-darwin-x64": "1.8.9",
+        "@scp-dev/native-linux-arm64-gnu": "1.8.9",
+        "@scp-dev/native-linux-x64-gnu": "1.8.9",
+        "@scp-dev/native-linux-x64-musl": "1.8.9",
       },
     },
     "packages/conformance": {
@@ -164,7 +164,7 @@
     },
     "packages/spec": {
       "name": "@scp-dev/spec",
-      "version": "0.6.21",
+      "version": "0.6.22",
     },
   },
   "packages": {
