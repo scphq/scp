@@ -286,4 +286,19 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     expect(cost("bridge mirror full resync").statements).toBeLessThan(PER_MACHINE / 2)
     expect(cost("bridge mirror one change").statements).toBeLessThan(10)
   })
+
+  test("a fleet event is encoded once however many connections watch", async () => {
+    const stringify = JSON.stringify
+    let encodes = 0
+    JSON.stringify = ((...args: Parameters<typeof stringify>) => {
+      encodes++
+      return stringify(...args)
+    }) as typeof JSON.stringify
+    try {
+      await org.rpc(org.client, "status", { state: "waiting", note: "on review" })
+    } finally {
+      JSON.stringify = stringify
+    }
+    expect(encodes).toBeLessThan(20)
+  })
 })

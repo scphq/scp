@@ -2394,7 +2394,12 @@ export class RelayHub {
 
   private fleet(event: Record<string, unknown>): void {
     const at = new Date(this.now()).toISOString()
-    for (const socket of this.deps.sockets()) if (socket.conn.watching) this.write(socket, { jsonrpc: "2.0", method: "fleet", params: { at, ...event } })
+    let frame: string | null = null
+    for (const socket of this.deps.sockets()) {
+      if (!socket.conn.watching) continue
+      frame ??= JSON.stringify({ jsonrpc: "2.0", method: "fleet", params: { at, ...event } })
+      this.writeText(socket, frame)
+    }
     const dash = this.deps.dashboard ? dashboardEvent(event, at) : null
     if (dash) this.dash(dash)
   }
