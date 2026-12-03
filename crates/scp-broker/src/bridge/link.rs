@@ -114,13 +114,30 @@ pub fn backoff(min: Duration, max: Duration, attempt: u32, random: f64) -> Durat
     Duration::from_secs_f64(base / 2.0 + random * (base / 2.0))
 }
 
-/// what a peer can still reach: not offline, a human, active within historicAfterS, or woken by a message
-pub fn reachable(view: &Value) -> bool {
-    view["kind"] != "agent"
-        || view["presence"] != "offline"
+/// how long after its last activity a historic agent that a message can still wake is mirrored
+pub const WAKEABLE_MIRROR_MS: i64 = 86_400_000;
+
+/// what a peer can still reach: a human, a live agent, one active within historicAfterS, or one a message wakes that was active within a day
+pub fn reachable(view: &Value, now: i64) -> bool {
+    if view["kind"] != "agent"
+        || matches!(view["presence"].as_str(), Some("online" | "idle"))
         || view["historic"] != true
+    {
+        return true;
+    }
+    let wakeable = view["presence"] == "hibernated"
         || view["revivable"] == true
-        || !matches!(view.get("wake"), None | Some(Value::Null)) && view["wake"] != "none"
+        || !matches!(view.get("wake"), None | Some(Value::Null)) && view["wake"] != "none";
+    wakeable
+        && super::rows::parse_time(view.get("active_at"))
+            .is_some_and(|at| at >= now - WAKEABLE_MIRROR_MS)
+}
+
+/// a row sent once more as it leaves the mirror: one asleep shows offline, so the hub stops showing it hibernated
+fn retire(view: &mut Value) {
+    if view["presence"] == "hibernated" {
+        view["presence"] = json!("offline");
+    }
 }
 
 /// the handles of its machine a view names: its parent, and the endpoints its caps were granted by or reach through
@@ -1637,9 +1654,10 @@ impl Bridge {
                 local.entry(address.to_owned()).or_insert(i);
             }
         }
+        let now = now_ms();
         let mut all: Vec<(Row, Value)> = Vec::new();
         let mut walked: HashSet<String> = HashSet::new();
-        for (_, view) in rows.iter().filter(|(_, view)| reachable(view)) {
+        for (_, view) in rows.iter().filter(|(_, view)| reachable(view, now)) {
             let mut at = view["parent"].as_str().map(str::to_owned);
             while let Some(address) = at.take() {
                 if !walked.insert(address.clone()) {
@@ -1675,7 +1693,7 @@ impl Bridge {
         let mut sent: Vec<(bool, usize)> = Vec::new();
         let mut queued: HashSet<(bool, usize)> = HashSet::new();
         for (i, (_, view)) in rows.iter().enumerate() {
-            if !reachable(view) {
+            if !reachable(view, now) {
                 if known.contains(handle_in(view["address"].as_str().unwrap_or("")))
                     && queued.insert((true, i))
                 {
@@ -1704,11 +1722,15 @@ impl Bridge {
         for key in &kept {
             known.insert(handle_in(get(*key).1["address"].as_str().unwrap_or("")).to_owned());
         }
+        let kept: HashSet<(bool, usize)> = kept.into_iter().collect();
         let mut views = Vec::new();
         let mut prints = HashMap::new();
         for key in sent {
             let (row, view) = get(key);
-            let out = core.outward(&world, row, view, self.config.redact).await?;
+            let mut out = core.outward(&world, row, view, self.config.redact).await?;
+            if !kept.contains(&key) {
+                retire(&mut out);
+            }
             prints.insert(
                 text(row, "id").unwrap_or_default().to_owned(),
                 fingerprint(&out),
@@ -1732,7 +1754,7 @@ impl Bridge {
         }
         let view = core.view(&row).await?;
         let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
-        let reach = reachable(&view);
+        let reach = reachable(&view, now_ms());
         {
             let mut link = self.link();
             if reach {
@@ -1770,7 +1792,10 @@ impl Bridge {
         }
         let mut out = Vec::new();
         for (row, view) in &chain {
-            let wire = core.outward(&world, row, view, self.config.redact).await?;
+            let mut wire = core.outward(&world, row, view, self.config.redact).await?;
+            if !reach {
+                retire(&mut wire);
+            }
             self.link().sent.insert(
                 text(row, "id").unwrap_or_default().to_owned(),
                 fingerprint(&wire),
@@ -1957,8 +1982,10 @@ impl Bridge {
             let moved = {
                 let link = self.link();
                 match link.sent.get(&id) {
-                    Some(sent) => *sent != print,
-                    None => reachable(&view) || link.known.contains(known),
+                    Some(sent) => {
+                        *sent != print || reachable(&view, now_ms()) && !link.known.contains(known)
+                    }
+                    None => reachable(&view, now_ms()) || link.known.contains(known),
                 }
             };
             if !moved {
@@ -2259,21 +2286,79 @@ mod tests {
 
     #[test]
     fn historic_offline_agents_without_a_wake_are_not_reachable() {
+        let now = now_ms();
         let agent = |extra: Value| {
-            let mut view = json!({"kind": "agent", "presence": "offline", "historic": true});
+            let mut view = json!({"kind": "agent", "presence": "offline", "historic": true, "active_at": timestamp(now - 7_200_000)});
             for (k, v) in extra.as_object().unwrap() {
                 view[k] = v.clone();
             }
             view
         };
-        assert!(!reachable(&agent(json!({}))));
-        assert!(!reachable(&agent(json!({"wake": "none"}))));
-        assert!(reachable(&agent(json!({"wake": "channels"}))));
-        assert!(reachable(&agent(json!({"presence": "idle"}))));
-        assert!(reachable(&agent(json!({"historic": null}))));
+        assert!(!reachable(&agent(json!({})), now));
+        assert!(!reachable(&agent(json!({"wake": "none"})), now));
+        assert!(reachable(&agent(json!({"wake": "channels"})), now));
+        assert!(reachable(&agent(json!({"presence": "idle"})), now));
+        assert!(reachable(&agent(json!({"historic": null})), now));
         assert!(reachable(
-            &json!({"kind": "human", "presence": "offline", "historic": true})
+            &json!({"kind": "human", "presence": "offline", "historic": true}),
+            now
         ));
+    }
+
+    #[test]
+    fn a_wakeable_historic_agent_is_reachable_for_a_day_after_its_last_activity() {
+        let now = now_ms();
+        let agent = |extra: Value, ago: i64| {
+            let mut view = json!({"kind": "agent", "presence": "hibernated", "historic": true, "wake": "hook:claude-bg", "revivable": true, "active_at": timestamp(now - ago)});
+            for (k, v) in extra.as_object().unwrap() {
+                view[k] = v.clone();
+            }
+            view
+        };
+        let day = WAKEABLE_MIRROR_MS;
+        assert!(reachable(&agent(json!({}), day - 60_000), now));
+        assert!(reachable(
+            &agent(json!({"wake": null, "revivable": null}), day - 60_000),
+            now
+        ));
+        assert!(reachable(
+            &agent(
+                json!({"presence": "offline", "wake": null, "revivable": true}),
+                day - 60_000
+            ),
+            now
+        ));
+        assert!(!reachable(
+            &agent(
+                json!({"presence": "offline", "wake": null, "revivable": null}),
+                day - 60_000
+            ),
+            now
+        ));
+        assert!(!reachable(&agent(json!({}), day + 60_000), now));
+        assert!(!reachable(
+            &agent(
+                json!({"presence": "offline", "wake": "channels", "revivable": null}),
+                day + 60_000
+            ),
+            now
+        ));
+        assert!(!reachable(&agent(json!({"active_at": null}), 0), now));
+        assert!(reachable(
+            &agent(json!({"presence": "idle"}), 30 * day),
+            now
+        ));
+        assert!(reachable(&agent(json!({"historic": null}), 30 * day), now));
+    }
+
+    #[test]
+    fn a_row_leaving_the_mirror_asleep_goes_out_offline() {
+        let mut asleep = json!({"presence": "hibernated", "wake": "hook:claude-bg"});
+        retire(&mut asleep);
+        assert_eq!(asleep["presence"], "offline");
+        let mut idle = json!({"presence": "idle"});
+        retire(&mut idle);
+        assert_eq!(idle["presence"], "idle");
     }
 
     #[test]

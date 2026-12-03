@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { type EndpointView, type Envelope, LIMITS, PROTOCOL, RelayError, type SendResult, wrapMessage } from "@scp-dev/core"
 import { type DashboardEvent, HUB_LIMITS, type HubLimits } from "@scp-dev/hub"
-import { relaySocketUrl } from "./bridge"
+import { reachable, relaySocketUrl, WAKEABLE_MIRROR_MS } from "./bridge"
 import { RelayClient } from "./client"
 import { type Broker, startBroker } from "./server"
 import { type FakeHubServer, startFakeHubServer } from "./testing"
@@ -680,6 +680,67 @@ describe("bridge", () => {
     await waitFor(() => fresh() === 50, "a's 50 live endpoints on b")
     expect(b.core.remoteViews().filter((v) => v.machine === "a" && v.address.includes("/old"))).toEqual([])
     expect(a.bridge!.status().last_error).toBeNull()
+  })
+
+  test("a full mirror keeps a hibernated agent active within a day and leaves out one asleep for longer", async () => {
+    const clock = { now: Date.now() }
+    const fake = hubServer()
+    const a = await machine(fake, "a", { now: () => clock.now })
+    const b = await machine(fake, "b", { token: OTHER_TOKEN })
+    const sleep = (handle: string) => {
+      const id = a.core.claim({ handle, harness: "claude-code" }).endpoint.id
+      a.core.disconnect(id)
+      a.core.brokerHibernate(id, { wake: "local-sleep" })
+      return id
+    }
+    sleep("stale")
+    clock.now += WAKEABLE_MIRROR_MS
+    sleep("fresh")
+    const later = sleep("later")
+    clock.now += 2 * LIMITS.historicAfterS * 1000
+    const relink = async () => {
+      const before = a.bridge!.status().since
+      fake.drop("ada", "a")
+      await waitFor(() => a.bridge!.status().since !== before && a.bridge!.status().connected, "a to relink")
+    }
+    await relink()
+    const on = (handle: string) => b.core.remoteViews().find((v) => v.machine === "a" && v.address.endsWith(`/${handle}`))
+    expect((await waitFor(() => on("fresh"), "the fresh sleeper on b")).presence).toBe("hibernated")
+    expect((await waitFor(() => on("later"), "the later sleeper on b")).presence).toBe("hibernated")
+    expect(on("stale")).toBeUndefined()
+    clock.now += WAKEABLE_MIRROR_MS
+    a.bridge!.changed(later)
+    expect(await waitFor(() => (on("later")?.presence === "offline" ? true : undefined), "the later sleeper offline on b")).toBe(true)
+    a.bridge!.resync()
+    expect(await waitFor(() => (on("fresh")?.presence === "offline" ? true : undefined), "the fresh sleeper offline on b")).toBe(true)
+  })
+
+  test("a historic agent is reachable while live, or while a message wakes it and it was active within a day", () => {
+    const now = Date.now()
+    const view = (extra: Partial<EndpointView>, ago: number) =>
+      ({
+        kind: "agent",
+        presence: "hibernated",
+        historic: true,
+        wake: "hook:claude-bg",
+        active_at: new Date(now - ago).toISOString(),
+        ...extra,
+      }) as EndpointView
+    const day = WAKEABLE_MIRROR_MS
+    expect(reachable(view({}, day - 60_000), now)).toBe(true)
+    expect(reachable(view({}, day + 60_000), now)).toBe(false)
+    expect(reachable(view({ wake: null }, day - 60_000), now)).toBe(true)
+    expect(reachable(view({ presence: "offline", wake: null, revivable: true }, day - 60_000), now)).toBe(true)
+    expect(reachable(view({ presence: "offline", wake: null }, day - 60_000), now)).toBe(false)
+    expect(reachable(view({ revivable: true }, day + 60_000), now)).toBe(false)
+    expect(reachable(view({ presence: "offline", wake: "channels" }, day + 60_000), now)).toBe(false)
+    expect(reachable(view({ presence: "offline", wake: null }, 7_200_000), now)).toBe(false)
+    expect(reachable(view({ presence: "offline", wake: "channels" }, 7_200_000), now)).toBe(true)
+    expect(reachable(view({ active_at: null }, 0), now)).toBe(false)
+    expect(reachable(view({ presence: "idle" }, 30 * day), now)).toBe(true)
+    const { historic: _, ...recent } = view({}, 30 * day)
+    expect(reachable(recent as EndpointView, now)).toBe(true)
+    expect(reachable(view({ kind: "human", presence: "offline" }, 30 * day), now)).toBe(true)
   })
 
   test("a historic agent that comes back is mirrored again, and a resync keeps leaving out the rest", async () => {
