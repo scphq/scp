@@ -256,7 +256,7 @@ export interface Delivery {
 
 const machinePart = (remote: string): string => remote.slice(0, remote.indexOf("/"))
 /** the bounds of every text that starts with `prefix`, so a range on an indexed column finds them without a scan */
-const prefixRange = (prefix: string): [string, string] => [prefix, prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1)]
+export const prefixRange = (prefix: string): [string, string] => [prefix, prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1)]
 /** a stand-in for another account's sender, `@<account>/...`: never a machine of this account */
 const isForeign = (remote: string): boolean => remote.startsWith("@")
 const foreignOf = (remote: string): string => remote.slice(1, remote.indexOf("/"))
@@ -453,7 +453,7 @@ export class FederatedCore extends RelayCore {
     return (
       !this.isLocalUser(part) &&
       ACCOUNT_HANDLE.test(part) &&
-      one(this.sql, `SELECT 1 FROM endpoints WHERE substr(remote, 1, ?) = ? LIMIT 1`, part.length + 2, `@${part}/`) !== undefined
+      one(this.sql, `SELECT 1 FROM endpoints WHERE remote >= ? AND remote < ? LIMIT 1`, ...prefixRange(`@${part}/`)) !== undefined
     )
   }
 
@@ -813,9 +813,8 @@ export class FederatedCore extends RelayCore {
       }
       if (options.full) {
         const missing = this.sql.all<FederatedRow>(
-          `SELECT * FROM endpoints WHERE substr(remote, 1, ?) = ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')`,
-          machine.length + 1,
-          `${machine}/`,
+          `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')`,
+          ...prefixRange(`${machine}/`),
         )
         for (const row of missing.filter((r) => !seen.has(r.remote!))) {
           if (row.mirrored_presence === "hibernated")
@@ -1040,9 +1039,8 @@ export class FederatedCore extends RelayCore {
       machine === undefined
         ? this.sql.all<{ id: string }>(`UPDATE endpoints SET waking_until = NULL WHERE waking_until <= ? RETURNING id`, now)
         : this.sql.all<{ id: string }>(
-            `UPDATE endpoints SET waking_until = NULL WHERE waking_until IS NOT NULL AND substr(remote, 1, ?) = ? RETURNING id`,
-            machine.length + 1,
-            `${machine}/`,
+            `UPDATE endpoints SET waking_until = NULL WHERE waking_until IS NOT NULL AND remote >= ? AND remote < ? RETURNING id`,
+            ...prefixRange(`${machine}/`),
           )
     return rows.flatMap((row) => {
       const found = this.byId(row.id) as FederatedRow | undefined
@@ -1063,10 +1061,9 @@ export class FederatedCore extends RelayCore {
 
   markOffline(machine: string): MirrorChange[] {
     const rows = this.sql.all<{ id: string }>(
-      `UPDATE endpoints SET connections = 0, last_seen = ? WHERE substr(remote, 1, ?) = ? AND token_hash IS NULL AND connections > 0 RETURNING id`,
+      `UPDATE endpoints INDEXED BY endpoints_remote SET connections = 0, last_seen = ? WHERE remote >= ? AND remote < ? AND token_hash IS NULL AND connections > 0 RETURNING id`,
       this.now(),
-      machine.length + 1,
-      `${machine}/`,
+      ...prefixRange(`${machine}/`),
     )
     return rows.map((row) => ({ view: this.remoteView(this.byId(row.id)!), added: false, presence: true, status: false }))
   }
@@ -1078,14 +1075,13 @@ export class FederatedCore extends RelayCore {
    */
   dropMachine(machine: string, options: { queue?: boolean } = {}): number {
     const rows = this.sql.all<{ id: string }>(
-      `UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE substr(remote, 1, ?) = ? RETURNING id`,
+      `UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE remote >= ? AND remote < ? RETURNING id`,
       GONE_PREFIX,
-      machine.length + 1,
-      `${machine}/`,
+      ...prefixRange(`${machine}/`),
     )
     if (options.queue && this.xinbox) {
       this.xfloor()
-      this.sql.all(`DELETE FROM xinbox WHERE substr(endpoint, 1, ?) = ?`, machine.length + 1, `${machine}/`)
+      this.sql.all(`DELETE FROM xinbox WHERE endpoint >= ? AND endpoint < ?`, ...prefixRange(`${machine}/`))
     }
     if (options.queue) {
       for (const { id } of rows) {
@@ -1115,8 +1111,8 @@ export class FederatedCore extends RelayCore {
       const now = this.now()
       const rows = this.sql.all<{ id: string }>(
         `UPDATE endpoints SET token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END
-         WHERE substr(remote, 1, ?) = ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,
-        ...[machine.length + 1, `${machine}/`, ...(endpoint ? [endpoint] : [])],
+         WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,
+        ...[...prefixRange(`${machine}/`), ...(endpoint ? [endpoint] : [])],
       )
       const adopted: { seq: number; endpoint: string }[] = []
       for (const { id } of rows) {
@@ -1355,10 +1351,9 @@ export class FederatedCore extends RelayCore {
   pending(machine: string, after: number, limit = 200, xafter = after): Delivery[] {
     const deliveries = this.sql
       .all<MessageRow & { seq: number; recipient: string; remote: string }>(
-        `SELECT m.*, d.seq AS seq, d.endpoint AS recipient, e.remote AS remote FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN endpoints e ON e.id = d.endpoint
-         WHERE substr(e.remote, 1, ?) = ? AND e.token_hash IS NULL AND d.acked_at IS NULL AND d.expires_at > ? AND d.seq > ? ORDER BY d.seq LIMIT ?`,
-        machine.length + 1,
-        `${machine}/`,
+        `SELECT m.*, d.seq AS seq, d.endpoint AS recipient, e.remote AS remote FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN endpoints e INDEXED BY endpoints_remote ON e.id = d.endpoint
+         WHERE e.remote >= ? AND e.remote < ? AND e.token_hash IS NULL AND d.acked_at IS NULL AND d.expires_at > ? AND d.seq > ? ORDER BY d.seq LIMIT ?`,
+        ...prefixRange(`${machine}/`),
         this.now(),
         after,
         limit,
@@ -1373,7 +1368,7 @@ export class FederatedCore extends RelayCore {
         }),
       )
     if (!this.xinbox) return deliveries
-    const others = this.xinboxPage(`substr(x.endpoint, 1, ?) = ? AND x.seq > ?`, [machine.length + 1, `${machine}/`, xafter], limit)
+    const others = this.xinboxPage(`x.endpoint >= ? AND x.endpoint < ? AND x.seq > ?`, [...prefixRange(`${machine}/`), xafter], limit)
     return others.length ? [...deliveries, ...others].sort((a, b) => a.seq - b.seq).slice(0, limit) : deliveries
   }
 
@@ -1643,10 +1638,9 @@ export class FederatedCore extends RelayCore {
     return (
       one<{ endpoint: string }>(
         this.sql,
-        `SELECT x.endpoint AS endpoint FROM xinbox x WHERE x.seq = ? AND substr(x.endpoint, 1, ?) = ? AND x.seq > COALESCE((SELECT acked_seq FROM xcursor WHERE endpoint = x.endpoint), 0)`,
+        `SELECT x.endpoint AS endpoint FROM xinbox x WHERE x.seq = ? AND x.endpoint >= ? AND x.endpoint < ? AND x.seq > COALESCE((SELECT acked_seq FROM xcursor WHERE endpoint = x.endpoint), 0)`,
         seq,
-        machine.length + 1,
-        `${machine}/`,
+        ...prefixRange(`${machine}/`),
       )?.endpoint ?? null
     )
   }
@@ -1716,10 +1710,9 @@ export class FederatedCore extends RelayCore {
     return one(
       this.sql,
       `SELECT d.endpoint AS endpoint, d.message_id AS message_id, m.from_ep AS from_ep, m.hop AS hop FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN endpoints e ON e.id = d.endpoint
-       WHERE d.seq = ? AND d.acked_at IS NULL AND substr(e.remote, 1, ?) = ? AND e.token_hash IS NULL`,
+       WHERE d.seq = ? AND d.acked_at IS NULL AND e.remote >= ? AND e.remote < ? AND e.token_hash IS NULL`,
       seq,
-      machine.length + 1,
-      `${machine}/`,
+      ...prefixRange(`${machine}/`),
     )
   }
 

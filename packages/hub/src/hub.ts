@@ -55,7 +55,7 @@ import {
   type XRelease,
   xlimits,
 } from "@scp-dev/core"
-import { FederatedCore, MACHINE_NAME, type MirrorChange, type RemoteView, type XEndpoint } from "./federation"
+import { FederatedCore, MACHINE_NAME, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
 import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits } from "./judge-gate"
 
 export interface McpRequest {
@@ -2691,17 +2691,15 @@ export class RelayHub {
       if (live.has(name)) continue
       const queued = one(
         this.deps.sql,
-        `SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint WHERE substr(e.remote, 1, ?) = ? AND d.acked_at IS NULL AND d.expires_at > ? LIMIT 1`,
-        name.length + 1,
-        `${name}/`,
+        `SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint WHERE e.remote >= ? AND e.remote < ? AND d.acked_at IS NULL AND d.expires_at > ? LIMIT 1`,
+        ...prefixRange(`${name}/`),
         now,
       )
       const asking = one(
         this.deps.sql,
-        `SELECT 1 FROM messages m JOIN endpoints e ON e.id = m.from_ep WHERE substr(e.remote, 1, ?) = ? AND m.kind = 'request' AND m.expires_at > ?
+        `SELECT 1 FROM messages m JOIN endpoints e ON e.id = m.from_ep WHERE e.remote >= ? AND e.remote < ? AND m.kind = 'request' AND m.expires_at > ?
          AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.kind = 'reply') LIMIT 1`,
-        name.length + 1,
-        `${name}/`,
+        ...prefixRange(`${name}/`),
         now,
       )
       if (queued || asking) continue
@@ -2722,7 +2720,7 @@ export class RelayHub {
     const forgotten = this.tx(() => {
       const names = this.deps.sql.all<{ name: string }>(
         `DELETE FROM machine_tombstones WHERE at <= ? AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint
-         WHERE substr(e.remote, 1, length(machine_tombstones.name) + 1) = machine_tombstones.name || '/' AND d.acked_at IS NULL AND d.expires_at > ?)
+         WHERE e.remote >= machine_tombstones.name || '/' AND e.remote < machine_tombstones.name || '0' AND d.acked_at IS NULL AND d.expires_at > ?)
          RETURNING name`,
         now - (LIMITS.ttlMaxS + LIMITS.purgeAfterS) * 1000,
         now,

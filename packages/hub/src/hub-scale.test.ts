@@ -272,4 +272,10 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     expect(cost("next alarm").steps).toContain("SEARCH endpoints USING INDEX endpoints_waking (waking_until>?)")
     expect(cost("client watch").steps).toContain("SEARCH deliveries USING INDEX deliveries_unacked (expires_at>?)")
   })
+
+  test("a machine's bridge paths and every one-endpoint call read only the rows they touch, never every endpoint", () => {
+    const ops = ["bridge subscribe", "bridge close", "bridge mirror full resync", "bridge mirror one change", "bridge reconnect hello"]
+    ops.push("bridge event", "bridge forward", "client send", "client status", "client inbox", "next alarm")
+    for (const op of ops) expect([op, cost(op).steps.filter((step) => /^SCAN endpoints($| USING INDEX)|token_hash=\?/.test(step))]).toEqual([op, []])
+  })
 })
