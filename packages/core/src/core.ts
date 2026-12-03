@@ -5037,7 +5037,12 @@ export class RelayCore {
     }>(
       `SELECT * FROM activity WHERE id > ? ${options.endpoint ? "AND endpoint = ?" : ""} ${visible ? `AND endpoint IN (SELECT value FROM json_each(?))` : ""}
        ORDER BY id ${options.since ? "ASC" : "DESC"} LIMIT ?`,
-      ...([Math.max(0, Math.floor(options.since ?? 0)), ...(options.endpoint ? [options.endpoint] : []), ...(visible ? [JSON.stringify(visible)] : []), limit] as SqlValue[]),
+      ...([
+        Math.max(0, Math.floor(options.since ?? 0)),
+        ...(options.endpoint ? [options.endpoint] : []),
+        ...(visible ? [JSON.stringify(visible)] : []),
+        limit,
+      ] as SqlValue[]),
     )
     const names = this.names()
     const ordered = options.since ? rows : rows.reverse()
