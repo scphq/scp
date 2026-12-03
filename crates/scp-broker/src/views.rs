@@ -327,12 +327,10 @@ impl Core {
         Ok(())
     }
     pub async fn touch(&self, id: &str) -> Result<(), RpcError> {
-        self.store
-            .all(
-                "UPDATE endpoints SET last_seen = ? WHERE id = ?",
-                &[SqlValue::Int(now_ms()), opt(Some(id))],
-            )
-            .await?;
+        let at = now_ms();
+        if self.store.touch(id, at).await? {
+            self.endpoints.seen(id, at).await;
+        }
         Ok(())
     }
     pub async fn audit_log(

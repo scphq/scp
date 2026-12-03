@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -20,10 +21,15 @@ use super::{Row, SqlValue, Storage, StoreError, StoreResult, Writes};
 /// the reader pool's size: at most this many pinned reads run at once
 const READERS: u32 = 4;
 
+/// how many kept touches one statement writes
+const TOUCHES_PER_WRITE: usize = 200;
+
 pub struct SqliteStore {
     path: PathBuf,
     connections: OnceCell<Connections>,
     writes: Writes,
+    /// `last_seen` by endpoint id, not yet written
+    touches: std::sync::Mutex<HashMap<String, i64>>,
 }
 
 struct Connections {
@@ -41,7 +47,66 @@ impl SqliteStore {
             path: path.to_owned(),
             connections: OnceCell::new(),
             writes: Writes::default(),
+            touches: std::sync::Mutex::default(),
         })
+    }
+
+    fn touches(&self) -> std::sync::MutexGuard<'_, HashMap<String, i64>> {
+        self.touches.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// writes the kept touches on `writer`, which the caller holds outside any transaction; each stays kept until it is written
+    async fn write_touches(&self, writer: &mut SqliteConnection) -> StoreResult<()> {
+        let touches: Vec<(String, i64)> = self
+            .touches()
+            .iter()
+            .map(|(id, at)| (id.clone(), *at))
+            .collect();
+        if touches.is_empty() {
+            return Ok(());
+        }
+        let _bump = self.writes.guard();
+        for chunk in touches.chunks(TOUCHES_PER_WRITE) {
+            let statement = format!(
+                "UPDATE endpoints SET last_seen = CASE id {} END WHERE id IN ({})",
+                vec!["WHEN ? THEN ?"; chunk.len()].join(" "),
+                vec!["?"; chunk.len()].join(",")
+            );
+            let mut params: Vec<SqlValue> = chunk
+                .iter()
+                .flat_map(|(id, at)| [SqlValue::Text(id.clone()), SqlValue::Int(*at)])
+                .collect();
+            params.extend(chunk.iter().map(|(id, _)| SqlValue::Text(id.clone())));
+            query(&statement, &params)
+                .execute(&mut *writer)
+                .await
+                .map_err(database)?;
+            let mut kept = self.touches();
+            for (id, at) in chunk {
+                if kept.get(id) == Some(at) {
+                    kept.remove(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// gives endpoint rows the touches kept for them
+    fn overlay(touches: &HashMap<String, i64>, rows: &mut [Row]) {
+        if touches.is_empty() {
+            return;
+        }
+        for row in rows {
+            let at = match row.get("id") {
+                Some(SqlValue::Text(id)) if row.contains_key("last_seen") => {
+                    touches.get(id).copied()
+                }
+                _ => None,
+            };
+            if let Some(at) = at {
+                row.insert("last_seen".to_owned(), SqlValue::Int(at));
+            }
+        }
     }
 
     async fn connections(&self) -> StoreResult<&Connections> {
@@ -150,16 +215,22 @@ impl Storage for SqliteStore {
             return transaction.lock().await.all(statement, params).await;
         }
         let mut writer = self.connections().await?.writer.lock().await;
+        if statement.contains("last_seen") {
+            self.write_touches(&mut writer).await?;
+        }
         let _bump = self.writes.after(statement);
-        rows(
+        let mut rows = rows(
             query(statement, params)
                 .fetch_all(&mut *writer)
                 .await
                 .map_err(database)?,
-        )
+        )?;
+        Self::overlay(&self.touches(), &mut rows);
+        Ok(rows)
     }
 
     async fn read(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+        self.flush().await?;
         let connections = self.connections().await?;
         rows(
             query(statement, params)
@@ -170,7 +241,8 @@ impl Storage for SqliteStore {
     }
 
     async fn begin(&self) -> StoreResult<Box<dyn super::Transaction>> {
-        let writer = self.connections().await?.writer.clone().lock_owned().await;
+        let mut writer = self.connections().await?.writer.clone().lock_owned().await;
+        self.write_touches(&mut writer).await?;
         let mut transaction = SqliteTransaction {
             writer: Mutex::new(writer),
             open: true,
@@ -189,6 +261,7 @@ impl Storage for SqliteStore {
         if super::active(self).is_some() {
             return Ok(None);
         }
+        self.flush().await?;
         let readers = &self.connections().await?.readers;
         let mut transaction = match readers.try_begin().await.map_err(database)? {
             Some(transaction) => transaction,
@@ -204,6 +277,30 @@ impl Storage for SqliteStore {
 
     fn writes(&self) -> Option<u64> {
         Some(self.writes.now())
+    }
+
+    async fn touch(&self, id: &str, at: i64) -> StoreResult<bool> {
+        if let Some(transaction) = super::active(self) {
+            transaction
+                .lock()
+                .await
+                .all(
+                    "UPDATE endpoints SET last_seen = ? WHERE id = ?",
+                    &[SqlValue::Int(at), SqlValue::Text(id.to_owned())],
+                )
+                .await?;
+            return Ok(false);
+        }
+        self.touches().insert(id.to_owned(), at);
+        Ok(true)
+    }
+
+    async fn flush(&self) -> StoreResult<()> {
+        if super::active(self).is_some() || self.touches().is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.connections().await?.writer.lock().await;
+        self.write_touches(&mut writer).await
     }
 }
 
