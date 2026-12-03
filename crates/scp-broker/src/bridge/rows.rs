@@ -963,11 +963,15 @@ impl Core {
         }
         let now = now_ms();
         let mut parsed: Vec<ParsedView> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
         for view in views {
             let view = parse_view(view, now)?;
-            match parsed.iter().position(|p| p.handle == view.handle) {
-                Some(i) => parsed[i] = view,
-                None => parsed.push(view),
+            match at.get(&view.handle) {
+                Some(&i) => parsed[i] = view,
+                None => {
+                    at.insert(view.handle.clone(), parsed.len());
+                    parsed.push(view);
+                }
             }
         }
         let store = self.store.clone();

@@ -375,6 +375,10 @@ impl Storage for TursoStore {
     fn writes(&self) -> Option<u64> {
         Some(self.writes.now())
     }
+
+    fn rollbacks(&self) -> Option<u64> {
+        Some(self.writes.rollbacks())
+    }
 }
 
 struct TursoTransaction {
@@ -388,7 +392,10 @@ impl super::Transaction for TursoTransaction {
     async fn all(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
         let mut writer = self.writer.lock().await;
         let _bump = self.writes.after(statement);
-        writer.execute(statement, params)
+        let unsettled = self.writes.unsettled();
+        let rows = writer.execute(statement, params)?;
+        unsettled.settled();
+        Ok(rows)
     }
 
     async fn commit(&mut self) -> StoreResult<()> {
@@ -403,7 +410,7 @@ impl Drop for TursoTransaction {
     fn drop(&mut self) {
         if self.open {
             self.writer.get_mut().abandoned = true;
-            self.writes.bump();
+            self.writes.rolled_back();
         }
     }
 }
