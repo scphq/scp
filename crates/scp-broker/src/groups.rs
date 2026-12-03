@@ -13,7 +13,7 @@ use crate::rules::{
 use crate::state::ConnectionId;
 use crate::store::{Row, SqlValue};
 use crate::views::address;
-use crate::world::{Group, GroupRules, World, caps_of};
+use crate::world::{Defaults, Group, GroupRules, World, caps_of};
 use scp_core::protocol::ErrorCode;
 use scp_core::protocol::{ScopeCap, ScopePreset};
 use scp_core::scope::{ScopeCaps, ScopeRules, preset_lists};
@@ -936,26 +936,35 @@ impl Core {
         depth: i64,
         rules: &Value,
     ) -> Result<(), RpcError> {
-        let world = self.world().await?;
         let id = row_id(row).to_owned();
         let mut caps = ScopeCaps::default();
         if let Some(grant) = grant {
             caps.caps.extend(grant_caps(grant));
         }
         let own: ScopeRules = serde_json::from_value(rules.clone()).unwrap_or_default();
+        let ruled = DIRS.iter().any(|dir| rule_get(&own, *dir).is_some());
+        let defaults = Defaults::of(self.policy.as_ref());
+        let preset = defaults
+            .child_default
+            .parse::<ScopePreset>()
+            .ok()
+            .and_then(preset_lists)
+            .filter(|_| parent.is_some() && caps.caps.is_empty());
+        let world = if ruled || preset.is_some() {
+            Some(self.world().await?)
+        } else {
+            None
+        };
         let mut bound = ScopeRules::default();
-        for dir in DIRS {
-            if let Some(list) = rule_get(&own, dir) {
-                set_rule(&world, &mut bound, dir, Some(list.clone()));
+        if let Some(world) = &world {
+            for dir in DIRS {
+                if let Some(list) = rule_get(&own, dir) {
+                    set_rule(world, &mut bound, dir, Some(list.clone()));
+                }
             }
         }
-        let child = world.defaults.child_default.clone();
-        if parent.is_some()
-            && caps.caps.is_empty()
-            && let Ok(preset) = child.parse::<ScopePreset>()
-            && let Some(list) = preset_lists(preset)
-        {
-            for dir in world.defaults.preset_dirs() {
+        if let (Some(world), Some(list)) = (&world, preset) {
+            for dir in defaults.preset_dirs() {
                 caps.caps.push(ScopeCap {
                     id: cap_id(),
                     dir: *dir,
@@ -972,11 +981,13 @@ impl Core {
                 &[crate::views::opt(tree.as_deref()), crate::views::opt(parent.map(row_id)), SqlValue::Int(depth), rules_json(&bound), caps_json(&mut caps), s(&id)],
             )
             .await?;
-        let world = self.world().await?;
-        let placed = world.row(&id).cloned().ok_or_else(RpcError::internal)?;
-        for dir in DIRS {
-            if let Some(list) = rule_get(&own, dir) {
-                self.need_groups(&world, &placed, list, false)?;
+        if ruled {
+            let world = self.world().await?;
+            let placed = world.row(&id).cloned().ok_or_else(RpcError::internal)?;
+            for dir in DIRS {
+                if let Some(list) = rule_get(&own, dir) {
+                    self.need_groups(&world, &placed, list, false)?;
+                }
             }
         }
         if let Some(grant) = grant {

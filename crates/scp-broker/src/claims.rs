@@ -260,11 +260,14 @@ impl Core {
         Ok(found.and_then(|r| text(r, "id")).map(str::to_owned))
     }
     pub async fn end_exited(&self) -> Result<(), RpcError> {
-        let rows=self.store.all("SELECT DISTINCT process FROM endpoints WHERE kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND process IS NOT NULL",&[]).await?;
+        let processes = match self.endpoints.hooked(self.store.as_ref()).await? {
+            Some(processes) => processes,
+            None => self.store.all("SELECT DISTINCT process FROM endpoints WHERE kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND process IS NOT NULL",&[]).await?.iter().filter_map(|row| text(row, "process").map(str::to_owned)).collect(),
+        };
         let mut alive = std::collections::HashMap::new();
-        for row in rows {
-            let Some(pid) = text(&row, "process")
-                .and_then(|key| key.strip_prefix("pid:"))
+        for process in processes {
+            let Some(pid) = process
+                .strip_prefix("pid:")
                 .and_then(|key| key.split(':').next())
                 .filter(|pid| {
                     !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()) && *pid != "0"
@@ -281,7 +284,7 @@ impl Core {
                 }
             };
             if !running {
-                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = NULL WHERE kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND process = ?", &[SqlValue::Int(now_ms()),opt(text(&row,"process"))]).await?;
+                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = NULL WHERE kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND process = ?", &[SqlValue::Int(now_ms()),opt(Some(&process))]).await?;
             }
         }
         Ok(())

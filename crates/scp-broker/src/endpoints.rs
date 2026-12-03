@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::store::{Row, SqlValue, Storage, StoreResult};
 use crate::world::{Derived, Tables, World};
@@ -118,6 +118,8 @@ struct Cache {
     scope_unsure: bool,
     /// the store's write count once the last refresh was done: while it holds, the rows are current
     current: Option<u64>,
+    /// the process of every row [`hooked`] holds, by id
+    hooked: HashMap<String, String>,
 }
 
 /// The endpoint rows, current as of the last snapshot, and the scope derived from them.
@@ -188,7 +190,7 @@ impl Endpoints {
         if !self.tracked || crate::store::active(writer).is_some() {
             return Ok(None);
         }
-        let Snapshot { rows, scope, epoch } = self.snapshot(writer).await?;
+        let cache = self.current(writer).await?;
         let derived = self
             .derived
             .lock()
@@ -198,12 +200,13 @@ impl Endpoints {
             tracked: true,
             cache: Mutex::new(Cache {
                 loaded: true,
-                rows,
-                scope,
-                epoch,
+                rows: cache.rows.clone(),
+                scope: cache.scope.clone(),
+                epoch: cache.epoch,
                 unsure: HashSet::new(),
                 scope_unsure: false,
                 current: store.writes(),
+                hooked: cache.hooked.clone(),
             }),
             derived: std::sync::Mutex::new(derived),
         }))
@@ -242,6 +245,26 @@ impl Endpoints {
     }
 
     pub async fn snapshot(&self, store: &dyn Storage) -> StoreResult<Snapshot> {
+        let cache = self.current(store).await?;
+        Ok(Snapshot {
+            rows: cache.rows.clone(),
+            scope: cache.scope.clone(),
+            epoch: cache.epoch,
+        })
+    }
+
+    /// the distinct processes of the agent rows a hook saw that no connection holds, in order; `None` for a store without the change
+    /// triggers, which would read the whole table for them
+    pub async fn hooked(&self, store: &dyn Storage) -> StoreResult<Option<Vec<String>>> {
+        if !self.tracked {
+            return Ok(None);
+        }
+        let cache = self.current(store).await?;
+        let processes: std::collections::BTreeSet<&String> = cache.hooked.values().collect();
+        Ok(Some(processes.into_iter().cloned().collect()))
+    }
+
+    async fn current(&self, store: &dyn Storage) -> StoreResult<MutexGuard<'_, Cache>> {
         let mut cache = self.cache.lock().await;
         let writes = store.writes();
         let open = crate::store::active(store).is_some();
@@ -251,11 +274,7 @@ impl Endpoints {
             && writes == cache.current
             && (open || (cache.unsure.is_empty() && !cache.scope_unsure))
         {
-            return Ok(Snapshot {
-                rows: cache.rows.clone(),
-                scope: cache.scope.clone(),
-                epoch: cache.epoch,
-            });
+            return Ok(cache);
         }
         cache.current = None;
         if !self.tracked || !cache.loaded {
@@ -268,17 +287,18 @@ impl Endpoints {
                     .filter_map(|row| Some((id_of(&row)?, Arc::new(row))))
                     .collect(),
             );
+            cache.hooked = cache
+                .rows
+                .iter()
+                .filter_map(|(id, row)| Some((id.clone(), hooked(row)?)))
+                .collect();
             cache.scope = Arc::new(scope_rows(store).await?);
             cache.loaded = !open;
             cache.unsure.clear();
             cache.scope_unsure = false;
             cache.epoch += 1;
             cache.current = writes.map(|writes| writes + 1);
-            return Ok(Snapshot {
-                rows: cache.rows.clone(),
-                scope: cache.scope.clone(),
-                epoch: cache.epoch,
-            });
+            return Ok(cache);
         }
         cache.loaded = false;
         let notes = store
@@ -318,16 +338,28 @@ impl Endpoints {
                     }
                 }
             }
-            let Cache { rows, epoch, .. } = &mut *cache;
+            let Cache {
+                rows,
+                epoch,
+                hooked: held,
+                ..
+            } = &mut *cache;
             let rows = Arc::make_mut(rows);
             let mut moved = false;
             for id in ids {
                 match fresh.remove(&id) {
                     Some(row) => {
                         moved |= rows.get(&id).is_none_or(|old| !same_scope(old, &row));
+                        match hooked(&row) {
+                            Some(process) => held.insert(id.clone(), process),
+                            None => held.remove(&id),
+                        };
                         rows.insert(id, Arc::new(row));
                     }
-                    None => moved |= rows.remove(&id).is_some(),
+                    None => {
+                        held.remove(&id);
+                        moved |= rows.remove(&id).is_some();
+                    }
                 }
             }
             if moved {
@@ -336,12 +368,28 @@ impl Endpoints {
         }
         cache.loaded = true;
         cache.current = writes.map(|writes| writes + 1);
-        Ok(Snapshot {
-            rows: cache.rows.clone(),
-            scope: cache.scope.clone(),
-            epoch: cache.epoch,
-        })
+        Ok(cache)
     }
+}
+
+/// the process of an agent row a hook saw that no connection holds: `kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND
+/// process IS NOT NULL`
+fn hooked(row: &Row) -> Option<String> {
+    let process = match row.get("process") {
+        Some(SqlValue::Text(process)) => process,
+        _ => return None,
+    };
+    let idle = match row.get("connections") {
+        Some(SqlValue::Int(n)) => *n == 0,
+        Some(SqlValue::Real(n)) => *n == 0.0,
+        _ => false,
+    };
+    (idle
+        && matches!(row.get("kind"), Some(SqlValue::Text(kind)) if kind == "agent")
+        && row
+            .get("hook_seen")
+            .is_some_and(|seen| *seen != SqlValue::Null))
+    .then(|| process.clone())
 }
 
 async fn scope_rows(store: &dyn Storage) -> StoreResult<ScopeRows> {
