@@ -2437,6 +2437,12 @@ export class RelayCore {
     }
   }
 
+  /** rows the current read pass already read, so its lookups by id take them instead of reading each again */
+  protected known(rows: EndpointRow[]): void {
+    const memo = this.passMemo
+    if (memo) for (const row of rows) memo.rows.set(row.id, row)
+  }
+
   /** the user's own inbox */
   humanId(): string {
     return this.byHandle(HUMAN_HANDLE)!.id

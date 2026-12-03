@@ -224,4 +224,8 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     for (const op of ["next alarm", "client send", "client status", "client inbox", "bridge event", "bridge forward", "bridge mirror one change"])
       expect(cost(op).statements).toBeLessThan(40)
   })
+
+  test("a bridge hello reads every row it lists in one statement, not one per row", () => {
+    for (const op of ["bridge reconnect hello", "new bridge hello"]) expect(cost(op).statements).toBeLessThan(50)
+  })
 })
