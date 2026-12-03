@@ -55,7 +55,7 @@ import {
   type XRelease,
   xlimits,
 } from "@scp-dev/core"
-import { FederatedCore, MACHINE_NAME, type MirrorChange, type RemoteView, type XEndpoint } from "./federation"
+import { FederatedCore, MACHINE_NAME, type MirrorChange, type XEndpoint } from "./federation"
 import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits } from "./judge-gate"
 
 export interface McpRequest {
@@ -1220,7 +1220,7 @@ export class RelayHub {
         this.release(other, true)
       }
       core.record("bridge", null, machine, { machine })
-      return { ...base, endpoints: core.remoteViews({ except: machine, reachable: true }), others: this.othersOf(conn.grant, machine) }
+      return { ...base, endpoints: core.remoteViews({ except: machine }), others: this.othersOf(conn.grant, machine) }
     }
 
     if (one<{ kind: string }>(this.deps.sql, `SELECT kind FROM machines WHERE name = ?`, machine)?.kind === "bridge") {
@@ -2302,8 +2302,7 @@ export class RelayHub {
   private announce(machine: string, changes: MirrorChange[], full: boolean): void {
     if (changes.some((c) => c.presence && c.view.presence === "hibernated")) this.forgetWakeHold(machine)
     if (full || changes.length) {
-      const moved = changes.map((c) => (c.was === undefined ? c.view : { ...c.view, was: c.was }))
-      const endpoints = full ? this.fullRows(machine, moved) : moved
+      const endpoints = full ? this.relay.remoteRowsOf(machine) : changes.map((c) => (c.was === undefined ? c.view : { ...c.view, was: c.was }))
       this.toBridges(machine, { machine, endpoints, full })
     }
     for (const change of changes) {
@@ -2313,11 +2312,6 @@ export class RelayHub {
       if (change.status && !change.added) this.fleet({ type: "status", machine, endpoint: view.address, status: view.status })
     }
     if (full || changes.some((c) => c.added || c.was !== undefined)) this.dash({ type: "endpoints", at: new Date(this.now()).toISOString(), machine })
-  }
-
-  /** what a full announcement of `machine` carries: its rows a peer can reach and every row this mirror changed, so a peer learns one went offline, with their parents */
-  private fullRows(machine: string, moved: RemoteView[]): RemoteView[] {
-    return this.relay.remoteViews({ machine, reachable: true, keep: new Set(moved.map((view) => view.id)) })
   }
 
   /** a direct client's endpoint changed: the other bridges mirror it */
@@ -2331,16 +2325,10 @@ export class RelayHub {
   /** `own` tells each bridge whether a bound machine is its member's own device */
   private toBridges(machine: string, params: Record<string, unknown>): void {
     const bound = one<{ actor_id: string | null }>(this.deps.sql, `SELECT actor_id FROM machines WHERE name = ?`, machine)
-    const frames = new Map<boolean | undefined, string>()
     for (const socket of this.deps.sockets()) {
       if (socket.conn.role !== "bridge" || socket.conn.machine === machine) continue
-      const own = bound ? (bound.actor_id ?? null) === (socket.conn.grant.actorId ?? null) : undefined
-      let frame = frames.get(own)
-      if (frame === undefined) {
-        frame = JSON.stringify({ jsonrpc: "2.0", method: "endpoints", params: { ...params, ...(own === undefined ? {} : { own }) } })
-        frames.set(own, frame)
-      }
-      this.writeText(socket, frame)
+      const own = bound ? { own: (bound.actor_id ?? null) === (socket.conn.grant.actorId ?? null) } : {}
+      this.write(socket, { jsonrpc: "2.0", method: "endpoints", params: { ...params, ...own } })
     }
   }
 
@@ -2368,13 +2356,8 @@ export class RelayHub {
 
   private write(socket: HubSocket, value: unknown): void {
     if (this.gone.has(socket.conn.id)) return
-    this.writeText(socket, JSON.stringify(value))
-  }
-
-  private writeText(socket: HubSocket, text: string): void {
-    if (this.gone.has(socket.conn.id)) return
     try {
-      socket.send(text)
+      socket.send(JSON.stringify(value))
     } catch {
       this.deps.log?.("relay_send_failed", { account: this.account, machine: socket.conn.machine })
     }

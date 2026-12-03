@@ -177,14 +177,10 @@ impl AccountHub {
             for key in replaced {
                 self.closed(&key, true).await;
             }
-            let others: Vec<Endpoint> = endpoints
-                .iter()
-                .filter(|e| !e.machine.is_empty() && e.machine != machine)
-                .cloned()
-                .collect();
             info["endpoints"] = json!(
-                self.reachable_rows(&others, |_| false)
-                    .into_iter()
+                endpoints
+                    .iter()
+                    .filter(|e| !e.machine.is_empty() && e.machine != machine)
                     .map(|e| self.view(e))
                     .collect::<Vec<_>>()
             );
