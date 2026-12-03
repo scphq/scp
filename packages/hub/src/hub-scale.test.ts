@@ -281,4 +281,9 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     for (const op of ["bridge subscribe", "bridge close", "bridge mirror full resync"])
       expect(cost(op).steps).toContain("SEARCH endpoints USING INDEX endpoints_remote (remote>? AND remote<?)")
   })
+
+  test("a full mirror reads the rows it names in one statement, not each again per row", () => {
+    expect(cost("bridge mirror full resync").statements).toBeLessThan(PER_MACHINE / 2)
+    expect(cost("bridge mirror one change").statements).toBeLessThan(10)
+  })
 })

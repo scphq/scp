@@ -291,6 +291,8 @@ export class FederatedCore extends RelayCore {
   private xfrom: Set<string> | null = null
   /** per row, the latest activity this relay saw of another machine's endpoint; lost on restart, a full mirror refills it */
   private readonly observed = new Map<string, number>()
+  /** while a mirror applies: the rows it read or wrote, by remote (null when there is none) and by id, kept current with its writes */
+  private applying: { byRemote: Map<string, FederatedRow | null>; byId: Map<string, FederatedRow> } | null = null
 
   constructor(sql: ConstructorParameters<typeof RelayCore>[0], options: FederatedOptions) {
     super(sql, options)
@@ -757,71 +759,87 @@ export class FederatedCore extends RelayCore {
       const seen = options.seen ?? new Set<string>()
       const batch: { view: ParsedView; id: string; before: FederatedRow | undefined }[] = []
       const renamed = new Map<string, string>()
-      const added = parsed.filter(
-        (view) => !this.byRemote(`${machine}/${view.handle}`) && (view.was === null || !this.byRemote(`${machine}/${view.was}`)),
-      ).length
-      if (added) this.checkCap(added)
-      for (const view of parsed) {
-        const remote = `${machine}/${view.handle}`
-        seen.add(remote)
-        let before = this.byRemote(remote)
-        const old = !before && view.was !== null ? this.byRemote(`${machine}/${view.was}`) : undefined
-        if (old && old.token_hash === null) {
-          this.sql.all(`UPDATE endpoints SET remote = ? WHERE id = ?`, remote, old.id)
-          this.sql.all(`UPDATE endpoints SET parent_addr = ? WHERE parent_addr = ?`, remote, `${machine}/${view.was}`)
-          before = this.byId(old.id) as FederatedRow
-          renamed.set(old.id, view.was!)
+      this.applying = this.applyingRows(machine, parsed)
+      try {
+        const added = parsed.filter(
+          (view) => !this.byRemote(`${machine}/${view.handle}`) && (view.was === null || !this.byRemote(`${machine}/${view.was}`)),
+        ).length
+        if (added) this.checkCap(added)
+        for (const view of parsed) {
+          const remote = `${machine}/${view.handle}`
+          seen.add(remote)
+          let before = this.byRemote(remote)
+          const old = !before && view.was !== null ? this.byRemote(`${machine}/${view.was}`) : undefined
+          if (old && old.token_hash === null) {
+            this.sql.all(`UPDATE endpoints SET remote = ? WHERE id = ?`, remote, old.id)
+            this.sql.all(`UPDATE endpoints SET parent_addr = ? WHERE parent_addr = ?`, remote, `${machine}/${view.was}`)
+            this.applying = null
+            before = this.byId(old.id) as FederatedRow
+            renamed.set(old.id, view.was!)
+            this.applying = this.applyingRows(machine, parsed)
+          }
+          if (before && before.token_hash !== null) continue
+          if (!before) this.checkCap()
+          const id = before?.id ?? this.insertRemote(remote, view.kind, view.harness, auth, now)
+          if (!before) this.applied(super.byId(id) as FederatedRow)
+          batch.push({ view, id, before })
         }
-        if (before && before.token_hash !== null) continue
-        if (!before) this.checkCap()
-        batch.push({ view, id: before?.id ?? this.insertRemote(remote, view.kind, view.harness, auth, now), before })
-      }
-      const place = this.placer(machine, batch)
-      for (const { view, id, before } of batch) {
-        const row = before ?? (this.byId(id) as FederatedRow)
-        if (before && view.kind === "agent") this.dropEarlierHolder(before, view.scope.incarnation)
-        const live = view.presence !== "offline" && view.presence !== "hibernated"
-        const next: Partial<FederatedRow> = {
-          kind: view.kind,
-          harness: view.harness,
-          model: view.model,
-          cwd: view.cwd,
-          labels: view.labels,
-          status_state: view.status?.state ?? null,
-          status_note: view.status?.note ?? null,
-          token_hash: null,
-          connections: live ? 1 : 0,
-          mirrored_presence: view.presence,
-          waking_until: view.presence === "hibernated" ? row.waking_until : null,
-          last_seen: view.lastSeen ?? (live ? now : (before?.last_seen ?? null)),
-          mirrored_active: view.activeAt,
-          auth: auth ?? row.auth,
-          ...(view.kind === "agent" ? this.scopeColumns(machine, view.scope, row, place(view.handle)) : {}),
+        const place = this.placer(machine, batch)
+        for (const { view, id, before } of batch) {
+          const row = before ?? (this.byId(id) as FederatedRow)
+          if (before && view.kind === "agent") this.dropEarlierHolder(before, view.scope.incarnation)
+          const live = view.presence !== "offline" && view.presence !== "hibernated"
+          const next: Partial<FederatedRow> = {
+            kind: view.kind,
+            harness: view.harness,
+            model: view.model,
+            cwd: view.cwd,
+            labels: view.labels,
+            status_state: view.status?.state ?? null,
+            status_note: view.status?.note ?? null,
+            token_hash: null,
+            connections: live ? 1 : 0,
+            mirrored_presence: view.presence,
+            waking_until: view.presence === "hibernated" ? row.waking_until : null,
+            last_seen: view.lastSeen ?? (live ? now : (before?.last_seen ?? null)),
+            mirrored_active: view.activeAt,
+            auth: auth ?? row.auth,
+            ...(view.kind === "agent" ? this.scopeColumns(machine, view.scope, row, place(view.handle)) : {}),
+          }
+          const columns = Object.entries(next).filter(([column, value]) => row[column as keyof FederatedRow] !== value)
+          const was = renamed.get(id)
+          if (!columns.length && was === undefined) continue
+          if (columns.length) {
+            this.sql.all(
+              `UPDATE endpoints SET ${columns.map(([column]) => `${column} = ?`).join(", ")} WHERE id = ?`,
+              ...columns.map(([, value]) => value as SqlValue),
+              id,
+            )
+            this.applied({ ...row, ...Object.fromEntries(columns) })
+          }
+          const change = this.diff(before, this.byId(id)!)
+          if (was !== undefined) changes.push({ ...(change ?? { view: this.remoteView(this.byId(id)!), added: false, presence: true, status: false }), was })
+          else if (change) changes.push(change)
         }
-        const columns = Object.entries(next).filter(([column, value]) => row[column as keyof FederatedRow] !== value)
-        const was = renamed.get(id)
-        if (!columns.length && was === undefined) continue
-        if (columns.length)
-          this.sql.all(
-            `UPDATE endpoints SET ${columns.map(([column]) => `${column} = ?`).join(", ")} WHERE id = ?`,
-            ...columns.map(([, value]) => value as SqlValue),
-            id,
-          )
-        const change = this.diff(before, this.byId(id)!)
-        if (was !== undefined) changes.push({ ...(change ?? { view: this.remoteView(this.byId(id)!), added: false, presence: true, status: false }), was })
-        else if (change) changes.push(change)
-      }
-      if (options.full) {
-        const missing = this.sql.all<FederatedRow>(
-          `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')`,
-          ...prefixRange(`${machine}/`),
-        )
-        for (const row of missing.filter((r) => !seen.has(r.remote!))) {
-          if (row.mirrored_presence === "hibernated")
-            this.sql.all(`UPDATE endpoints SET connections = 0, mirrored_presence = 'offline', waking_until = NULL WHERE id = ?`, row.id)
-          else this.sql.all(`UPDATE endpoints SET connections = 0, last_seen = ? WHERE id = ?`, now, row.id)
-          changes.push({ view: this.remoteView(this.byId(row.id)!), added: false, presence: true, status: false })
+        if (options.full) {
+          const missing = this.sql
+            .all<FederatedRow>(
+              `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')`,
+              ...prefixRange(`${machine}/`),
+            )
+            .filter((row) => !seen.has(row.remote!))
+          for (const row of missing) this.applied(this.applying?.byId.get(row.id) ?? row)
+          for (const row of missing) {
+            const hibernated = row.mirrored_presence === "hibernated"
+            if (hibernated) this.sql.all(`UPDATE endpoints SET connections = 0, mirrored_presence = 'offline', waking_until = NULL WHERE id = ?`, row.id)
+            else this.sql.all(`UPDATE endpoints SET connections = 0, last_seen = ? WHERE id = ?`, now, row.id)
+            const after = { ...row, connections: 0, ...(hibernated ? { mirrored_presence: "offline" as const, waking_until: null } : { last_seen: now }) }
+            this.applied(after)
+            changes.push({ view: this.remoteView(after), added: false, presence: true, status: false })
+          }
         }
+      } finally {
+        this.applying = null
       }
       return changes
     })
@@ -2046,7 +2064,36 @@ export class FederatedCore extends RelayCore {
   }
 
   private byRemote(remote: string): FederatedRow | undefined {
+    const known = this.applying?.byRemote.get(remote)
+    if (known !== undefined) return known ?? undefined
     return one<FederatedRow>(this.sql, `SELECT * FROM endpoints WHERE remote = ?`, remote)
+  }
+
+  protected override byId(id: string): EndpointRow | undefined {
+    return this.applying?.byId.get(id) ?? super.byId(id)
+  }
+
+  /** the rows a mirror of `views` looks up by remote (each view's own, its former handle's and its parent's), read in one statement */
+  private applyingRows(machine: string, views: ParsedView[]): NonNullable<FederatedCore["applying"]> {
+    const keys = new Set<string>()
+    for (const view of views) {
+      keys.add(`${machine}/${view.handle}`)
+      if (view.was !== null) keys.add(`${machine}/${view.was}`)
+      if (typeof view.scope.parent === "string" && validHandle(view.scope.parent)) keys.add(`${machine}/${view.scope.parent}`)
+    }
+    const applying = { byRemote: new Map<string, FederatedRow | null>([...keys].map((key) => [key, null])), byId: new Map<string, FederatedRow>() }
+    for (const row of this.sql.all<FederatedRow>(`SELECT * FROM endpoints WHERE remote IN (SELECT value FROM json_each(?))`, JSON.stringify([...keys]))) {
+      applying.byRemote.set(row.remote!, row)
+      applying.byId.set(row.id, row)
+    }
+    return applying
+  }
+
+  /** `row` as a mirror just wrote it */
+  private applied(row: FederatedRow): void {
+    if (!this.applying) return
+    if (row.remote) this.applying.byRemote.set(row.remote, row)
+    this.applying.byId.set(row.id, row)
   }
 
   /** a judge status notice to `endpoint` from the relay; its delivery seq */
