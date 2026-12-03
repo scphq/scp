@@ -75,13 +75,14 @@ interface WorkerModules {
   authenticate(db: unknown, header: string): Promise<{ ok: true; grant: { orgId: string; userId: string } } | { ok: false; reason: string }>;
   hubGrant(cred: unknown, now: number): Grant;
   grantValid(db: unknown, grant: Grant, now: number): Promise<boolean>;
+  grantChecker(db: unknown, now: number): (grant: Grant) => Promise<boolean>;
 }
 
 /** Worker source, loaded by path so the test typecheck (Bun types) does not pull in the Workers types */
 async function workerModules(): Promise<WorkerModules> {
   const paths = ["../src/credentials", "../src/hub/grant"];
   const [credentials, grant] = await Promise.all(paths.map((p) => import(p)));
-  return { authenticate: credentials.authenticate, hubGrant: grant.hubGrant, grantValid: grant.grantValid };
+  return { authenticate: credentials.authenticate, hubGrant: grant.hubGrant, grantValid: grant.grantValid, grantChecker: grant.grantChecker };
 }
 
 type Inbox = { messages: Envelope[] };
@@ -209,6 +210,45 @@ describe("org hub", () => {
       expect(await grantValid(db, grant, Date.now())).toBe(true);
       expect(await grantValid(db, { ...grant, scoped: !grant.scoped }, Date.now())).toBe(false);
     }
+  });
+
+  test("the alarm's checks of many credentials share one D1 query per credential kind and agree with one-by-one checks", async () => {
+    const { authenticate, grantChecker, grantValid, hubGrant } = await workerModules();
+    const owner = new Browser(relay);
+    await owner.signIn("batch-owner@example.com");
+    await owner.post("/orgs", { handle: "batchco" });
+    await owner.get("/orgs/batchco");
+    const devices = [];
+    for (let i = 0; i < 4; i++) devices.push(await deviceLogin(owner, `box-${i}`));
+    await owner.get("/orgs/batchco/tokens");
+    const token = /scp_t_[A-Za-z0-9_-]{43}/.exec(await (await owner.post("/orgs/batchco/tokens", { name: "ci" })).text())![0];
+    const db = await relay.mf.getD1Database("DB");
+    const grants: Grant[] = [];
+    for (const secret of [...devices, token]) {
+      const auth = await authenticate(db, `Bearer ${secret}`);
+      if (!auth.ok) throw new Error(auth.reason);
+      grants.push(hubGrant(auth.grant, Date.now()));
+    }
+    await db.prepare("UPDATE device_credentials SET revoked_at = ? WHERE id = ?").bind(Date.now(), grants[1]!.tokenId).run();
+    grants.push({ ...grants[2]!, role: "admin" }, { ...grants[0]!, tokenId: "missing" });
+    let queries = 0;
+    const counted = new Proxy(db, {
+      get(target, key) {
+        if (key === "prepare")
+          return (sql: string) => {
+            queries++;
+            return target.prepare(sql);
+          };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const now = Date.now();
+    const check = grantChecker(counted, now);
+    const batched = await Promise.all(grants.map((g) => check(g)));
+    expect(queries).toBe(2);
+    expect(batched).toEqual(await Promise.all(grants.map((g) => grantValid(db, g, now))));
+    expect(batched).toEqual([true, false, true, true, true, false, false]);
   });
 
   test("the hub refuses a missing or unknown bearer", async () => {

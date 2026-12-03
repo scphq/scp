@@ -61,7 +61,10 @@ const SELECT = {
 const TABLE = { device: "device_credentials", token: "api_tokens" } as const;
 
 async function lookup(db: D1Database, kind: HubGrant["kind"], by: "token_hash" | "id", value: string, now: number): Promise<AuthResult> {
-  const row = await db.prepare(`${SELECT[kind]}${by} = ?`).bind(value).first<Row>();
+  return checked(kind, await db.prepare(`${SELECT[kind]}${by} = ?`).bind(value).first<Row>(), now);
+}
+
+function checked(kind: HubGrant["kind"], row: Row | null, now: number): AuthResult {
   if (!row) return { ok: false, reason: "invalid" };
   if (row.revoked_at !== null || row.role === null) return { ok: false, reason: "revoked" };
   if (row.expires_at !== null && row.expires_at <= now) return { ok: false, reason: "expired" };
@@ -108,4 +111,17 @@ export async function authenticate(db: D1Database, header: string | null, now = 
 /** re-reads a grant's credential, for the hub's periodic revalidation of open sockets */
 export async function revalidate(db: D1Database, grant: Pick<HubGrant, "kind" | "credentialId">, now = Date.now()): Promise<AuthResult> {
   return lookup(db, grant.kind, "id", grant.credentialId, now);
+}
+
+/** {@link revalidate} for many credentials in one D1 query per kind, so the count of open credentials never meets the per-invocation query cap */
+export async function revalidateAll(db: D1Database, grants: Pick<HubGrant, "kind" | "credentialId">[], now = Date.now()): Promise<Map<string, AuthResult>> {
+  const results = new Map<string, AuthResult>();
+  for (const kind of ["device", "token"] as const) {
+    const ids = [...new Set(grants.filter((g) => g.kind === kind).map((g) => g.credentialId))];
+    if (!ids.length) continue;
+    const { results: rows } = await db.prepare(`${SELECT[kind]}id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(ids)).all<Row>();
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    for (const id of ids) results.set(`${kind}:${id}`, checked(kind, byId.get(id) ?? null, now));
+  }
+  return results;
 }

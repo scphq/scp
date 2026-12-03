@@ -2,7 +2,7 @@ import { LIMITS, RelayError, sha256Hex, type Sql, type SqlValue, stripControl } 
 import { GRAPH_MINUTES, type HubConn, type HubLimits, type HubSocket, parseHubLimits, RelayHub } from "@scp-dev/hub";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
-import { DASH_HEADER, GRANT_HEADER, grantValid, ORG_HEADER, parseGrant } from "./grant";
+import { DASH_HEADER, GRANT_HEADER, grantChecker, ORG_HEADER, parseGrant } from "./grant";
 import { JUDGE_HEADER, judgeSetup } from "./judge";
 
 export const HUB_TAG = "hub";
@@ -277,7 +277,7 @@ export class OrgHub extends DurableObject<Env> {
   /** revalidates every socket's grant against D1, sweeps, and deletes the storage of an org idle long enough */
   override async alarm(): Promise<void> {
     if (!(await this.ready())) return;
-    const next = await this.hub.alarm((grant) => grantValid(this.env.DB, grant, Date.now()));
+    const next = await this.hub.alarm(grantChecker(this.env.DB, Date.now()));
     if (this.hub.purgeDue()) {
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();

@@ -924,6 +924,7 @@ export class RelayHub {
     this.xcounters?.trueUp()
     const checks = new Map<string, Promise<boolean | null>>()
     const erroring = new Set<string>()
+    const open: { socket: HubSocket; check: Promise<boolean | null> }[] = []
     for (const socket of [...this.deps.sockets()]) {
       const grant = socket.conn.grant
       if (grant.expiresAt <= now) {
@@ -939,6 +940,10 @@ export class RelayHub {
         })
         checks.set(key, check)
       }
+      open.push({ socket, check })
+    }
+    for (const { socket, check } of open) {
+      const grant = socket.conn.grant
       const valid = await check
       if (valid === false) {
         this.kick(socket, "the token is no longer valid")

@@ -1,5 +1,5 @@
 import type { HubGrant } from "@scp-dev/hub";
-import { type HubGrant as Credential, revalidate } from "../credentials";
+import { type AuthResult, type HubGrant as Credential, revalidate, revalidateAll } from "../credentials";
 
 /** what the Worker proved about the bearer, set by the Worker only */
 export const GRANT_HEADER = "x-scp-hub-grant";
@@ -55,8 +55,53 @@ export function parseGrant(raw: string | null): HubGrant | null {
 export async function grantValid(db: D1Database, grant: HubGrant, now: number): Promise<boolean> {
   if (grant.expiresAt <= now) return false;
   if (grant.tokenId.startsWith("oauth_")) return true;
-  const auth = await revalidate(db, { kind: grant.scoped ? "token" : "device", credentialId: grant.tokenId }, now);
-  if (!auth.ok) return false;
+  return holds(grant, await revalidate(db, credentialOf(grant), now), now);
+}
+
+const credentialOf = (grant: HubGrant) => ({ kind: grant.scoped ? ("token" as const) : ("device" as const), credentialId: grant.tokenId });
+
+function holds(grant: HubGrant, auth: AuthResult | undefined, now: number): boolean {
+  if (!auth?.ok) return false;
   const fresh = hubGrant(auth.grant, now);
   return fresh.userId === grant.userId && fresh.actorId === grant.actorId && fresh.role === grant.role && fresh.scoped === grant.scoped;
+}
+
+/**
+ * {@link grantValid} for the hub's alarm: the grants asked about in one tick are checked together, with one D1 query per credential
+ * kind, so an org's count of open credentials never meets the per-invocation query cap
+ */
+export function grantChecker(db: D1Database, now: number): (grant: HubGrant) => Promise<boolean> {
+  type Ask = { grant: HubGrant; resolve: (valid: boolean) => void; reject: (error: unknown) => void };
+  let queue: Ask[] | null = null;
+  const flush = async (batch: Ask[]) => {
+    try {
+      const results = await revalidateAll(
+        db,
+        batch.map((entry) => credentialOf(entry.grant)),
+        now,
+      );
+      for (const { grant, resolve } of batch) {
+        const { kind, credentialId } = credentialOf(grant);
+        resolve(holds(grant, results.get(`${kind}:${credentialId}`), now));
+      }
+    } catch (error) {
+      for (const { reject } of batch) reject(error);
+    }
+  };
+  return (grant) => {
+    if (grant.expiresAt <= now) return Promise.resolve(false);
+    if (grant.tokenId.startsWith("oauth_")) return Promise.resolve(true);
+    return new Promise((resolve, reject) => {
+      let batch = queue;
+      if (!batch) {
+        const open: Ask[] = [];
+        batch = queue = open;
+        queueMicrotask(() => {
+          queue = null;
+          void flush(open);
+        });
+      }
+      batch.push({ grant, resolve, reject });
+    });
+  };
 }
