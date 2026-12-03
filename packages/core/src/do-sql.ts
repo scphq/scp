@@ -59,7 +59,14 @@ export function doSql(inner: Sql, options: { limits?: typeof DO_SQL_LIMITS; plan
     let plan = planned.get(query)
     if (!plan) {
       const rows = /^\s*(SELECT|UPDATE|DELETE|WITH)\b/i.test(query) ? inner.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...params) : []
-      const steps = rows.flatMap((row) => (watched!.test(row.detail) ? [row.detail] : []))
+      const aliases = new Map<string, string>()
+      for (const [, table, alias] of query.matchAll(/\b(?:FROM|JOIN)\s+(\w+)\s+(?:AS\s+)?(\w+)/gi))
+        if (!/^(WHERE|ON|JOIN|LEFT|INNER|CROSS|INDEXED|NOT|GROUP|ORDER|LIMIT|SET|USING|WHEN|UNION|AND|OR)$/i.test(alias!)) aliases.set(alias!, table!)
+      const named = (detail: string) => detail.replace(/^(SCAN|SEARCH) (\w+)/, (_, verb: string, name: string) => `${verb} ${aliases.get(name) ?? name}`)
+      const steps = rows.flatMap((row) => {
+        const detail = named(row.detail)
+        return watched!.test(detail) ? [detail] : []
+      })
       const text = query.replace(/\s+/g, " ").trim().slice(0, 160)
       plan = { steps, scans: steps.flatMap((step) => (step.startsWith("SCAN ") ? [`${step.split(" ")[1]}: ${text}`] : [])) }
       planned.set(query, plan)
