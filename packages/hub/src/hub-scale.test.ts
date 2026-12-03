@@ -11,6 +11,8 @@ const UNREAD = 2000
 const START = 1_800_000_000_000
 const HOUR = 3_600_000
 
+let sentTotal = 0
+
 class Socket implements HubSocket {
   frames: any[] = []
   bytes = 0
@@ -21,6 +23,7 @@ class Socket implements HubSocket {
   ) {}
   send(text: string): void {
     this.bytes += text.length
+    sentTotal += text.length
     this.largest = Math.max(this.largest, text.length)
     const frame = JSON.parse(text)
     if (frame.id !== undefined) this.frames.push(frame)
@@ -103,8 +106,8 @@ async function scaleOrg() {
   }
   const mirror = async (socket: Socket, machine: string, views: unknown[], per = 100) => {
     const parts = Math.ceil(views.length / per)
-    for (let p = 0; p < parts; p++)
-      await rpc(socket, "mirror", { endpoints: views.slice(p * per, (p + 1) * per), sync: { id: `sync_${machine}_${nextId}`, part: p + 1, parts } })
+    const id = `sync_${machine}_${nextId}`
+    for (let p = 0; p < parts; p++) await rpc(socket, "mirror", { endpoints: views.slice(p * per, (p + 1) * per), sync: { id, part: p + 1, parts } })
   }
   const bridges = new Map<string, Socket>()
   const bridge = async (machine: string) => {
@@ -134,7 +137,7 @@ async function scaleOrg() {
   }
   db.transaction(() => {
     db.run(
-      `INSERT INTO messages SELECT m.id || '_' || n.i, m.thread || '_' || n.i, NULL, m.kind, m.from_ep, m.to_addr, m.body, m.mime, m.data_class, m.attachments, m.hop,
+      `INSERT INTO messages SELECT m.id || '~' || n.i, m.thread || '~' || n.i, NULL, m.kind, m.from_ep, m.to_addr, m.body, m.mime, m.data_class, m.attachments, m.hop,
          m.created_at, m.expires_at, m.sender_tty, m.require_reply, m.link_parent
        FROM messages m, (WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?) SELECT i FROM c) n`,
       [Math.ceil(MESSAGES / 200) - 1],
@@ -142,7 +145,7 @@ async function scaleOrg() {
     db.run(
       `INSERT INTO deliveries (message_id, endpoint, acked_at, expires_at)
        SELECT m.id, d.endpoint, CASE WHEN m.rowid % ? = 0 THEN NULL ELSE m.created_at END, m.expires_at
-       FROM messages m JOIN deliveries d ON d.message_id = substr(m.id, 1, instr(m.id, '_') - 1) WHERE instr(m.id, '_') > 0`,
+       FROM messages m JOIN deliveries d ON d.message_id = substr(m.id, 1, instr(m.id, '~') - 1) WHERE instr(m.id, '~') > 0`,
       [Math.max(1, Math.floor(MESSAGES / UNREAD))],
     )
     db.run(
@@ -161,21 +164,29 @@ async function scaleOrg() {
     )
   })()
   clock.now = START
+  const seeded = db.query(`SELECT COUNT(*) AS n, COUNT(*) - COUNT(acked_at) AS unread FROM deliveries`).get() as { n: number; unread: number }
+  if (seeded.n < MESSAGES || seeded.unread < UNREAD / 2) throw new Error(`seeded ${seeded.n} deliveries, ${seeded.unread} unread`)
   const client = connect("tok_cli")
   await rpc(client, "hello", { protocol: PROTOCOL, machine: "cli", claim: { handle: "lead" } })
+  for (let i = 0; i < 100; i++) {
+    const worker = connect("tok_cli")
+    await rpc(worker, "hello", { protocol: PROTOCOL, machine: "cli", claim: { handle: `w${i}` } })
+    if (i < 50) await rpc(worker, "watch")
+  }
+  for (let i = 0; i < 20; i++) await rpc(bridges.get(names[i % MACHINES]!)!, "forward", { from: "a0", params: { to: "cli/lead", body: `for the lead ${i}` } })
 
   type Cost = Omit<SqlStats, "scans"> & { op: string; ms: number; sentBytes: number; largestFrame: number; scans: string[] }
   const costs: Cost[] = []
   /** runs `fn` and records the SQL it ran and the bytes every socket was sent meanwhile */
   const measure = async <T>(op: string, fn: () => Promise<T> | T): Promise<T> => {
     for (const socket of live) socket.largest = 0
-    const before = [...live].reduce((n, s) => n + s.bytes, 0)
+    const before = sentTotal
     sql.reset()
     const started = performance.now()
     const result = await fn()
     const ms = performance.now() - started
     const stats = sql.reset()
-    const sentBytes = [...live].reduce((n, s) => n + s.bytes, 0) - before
+    const sentBytes = sentTotal - before
     costs.push({ op, ms: Math.round(ms), ...stats, sentBytes, largestFrame: Math.max(0, ...[...live].map((s) => s.largest)) })
     return result
   }
@@ -204,7 +215,9 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     await measure("client machines", () => rpc(client, "machines"))
     await measure("client send", () => rpc(client, "send", { to: "m1/a20", body: "hello" }))
     await measure("client status", () => rpc(client, "status", { state: "working", note: "busy" }))
-    await measure("client inbox", () => rpc(client, "inbox", { wait_s: 0 }))
+    const inbox = await measure("client inbox", () => rpc(client, "inbox", { wait_s: 0 }))
+    expect(inbox.messages.length).toBeGreaterThan(0)
+    expect(org.costs.at(-1)!.statements).toBeLessThan(10 * inbox.messages.length)
     await measure("bridge watch", () => rpc(m0, "watch"))
     await measure("bridge list", () => rpc(m0, "list"))
     await measure("bridge event", () => rpc(m0, "event", { from: "a10", kind: "tool", tool: "Bash", summary: "ls" }))
@@ -223,24 +236,31 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
       org.live.delete(m0)
     })
     await measure("bridge reconnect hello", () => bridge("m0"))
-    await measure("new bridge hello", () => bridge(`m${names.length}`))
+    const fresh = await measure("new bridge hello", () => bridge(`m${names.length}`))
+    expect(fresh.frames[0].result.endpoints.length).toBeGreaterThanOrEqual(MACHINES * (PER_MACHINE / 2))
     await measure("dashboard overview", () => hub.overview())
     await measure("dashboard graph", () => hub.graph(GRAPH_MINUTES_MAX))
     await measure("dashboard graph historic", () => hub.graph(GRAPH_MINUTES_MAX, { historic: true }))
     org.clock.now += 86_400_000
     await measure("alarm with sweep", () => hub.alarm(async () => true))
     if (process.env.SCALE_REPORT) {
-      console.table(org.costs.map(({ scans, ...c }) => ({ ...c, scans: scans.length })))
+      console.table(org.costs.map(({ scans, steps: _, ...c }) => ({ ...c, scans: scans.length })))
       for (const c of org.costs) for (const scan of c.scans) console.log(`${c.op} scans ${scan}`)
+      for (const c of org.costs) if (process.env.SCALE_REPORT === c.op) console.log(c.op, c.steps)
+      for (const c of org.costs) for (const step of c.steps) if (step.includes("token_hash=?")) console.log(`${c.op} walks ${step}`)
     }
   }, 120_000)
 
   test("a call about one endpoint runs a bounded number of statements however big the org", () => {
-    for (const op of ["next alarm", "client send", "client status", "client inbox", "bridge event", "bridge forward", "bridge mirror one change"])
+    for (const op of ["next alarm", "client send", "client status", "bridge event", "bridge forward", "bridge mirror one change"]) {
       expect(cost(op).statements).toBeLessThan(40)
+    }
   })
 
   test("a bridge hello reads every row it lists in one statement, not one per row", () => {
-    for (const op of ["bridge reconnect hello", "new bridge hello"]) expect(cost(op).statements).toBeLessThan(50)
+    for (const op of ["bridge reconnect hello", "new bridge hello"]) {
+      expect(cost(op).statements).toBeLessThan(50)
+      expect(cost(op).rows).toBeGreaterThanOrEqual(MACHINES * PER_MACHINE)
+    }
   })
 })
