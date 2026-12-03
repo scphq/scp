@@ -230,8 +230,10 @@ async function main() {
   }
   const startMs = await launch();
   const pid = Number(readFileSync(join(dir, "broker.lock"), "utf8").split(":")[0]) || child!.pid;
-  const procs = [{ pid: process.pid, ppid: process.ppid, start: "bench", args: "bun bench", comm: "bun" }];
-  const sessions: { handle: string; conn?: Conn; address?: string }[] = Array.from({ length: clients }, (_, i) => ({ handle: `load-${i}` }));
+  const sessions: { handle: string; start: string; conn?: Conn; address?: string }[] = Array.from({ length: clients }, (_, i) => ({
+    handle: `load-${i}`,
+    start: `bench-${i}`,
+  }));
 
   const cpu: number[] = [];
   const rss: number[] = [];
@@ -283,7 +285,7 @@ async function main() {
         origin,
         ends: origin + 3500,
         ppid: process.pid,
-        procs,
+        procs: [{ pid: process.pid, ppid: process.ppid, start: session.start, args: "bun bench", comm: "bun" }],
       });
       const result = ran.result as { stdout?: string; commit?: string } | undefined;
       if (result?.stdout && result.commit) await timed("hook_commit", conn, "hook_commit", { commit: result.commit });
