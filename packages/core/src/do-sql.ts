@@ -27,21 +27,33 @@ const bytes = (value: string): number => new TextEncoder().encode(value).length
 
 const freshStats = (): SqlStats => ({ statements: 0, rows: 0, maxParams: 0, maxStatementBytes: 0, maxValueBytes: 0, scans: [], steps: [] })
 
-/** the `?` placeholders of `query` outside string literals and comments, each with whether a LIKE or GLOB pattern binds it */
-function placeholders(query: string): boolean[] {
+/**
+ * the `?` placeholders of `query` outside string literals and comments, each with whether a LIKE or GLOB pattern binds it; null when the
+ * query numbers or names its parameters, which this does not map
+ */
+function placeholders(query: string): boolean[] | null {
   const marks: boolean[] = []
+  let code = ""
   for (let i = 0; i < query.length; i++) {
-    const c = query[i]
+    const c = query[i]!
     if (c === "'" || c === '"') {
       const end = query.indexOf(c, i + 1)
       i = end < 0 ? query.length : end
+      code += " 0 "
     } else if (c === "-" && query[i + 1] === "-") {
       const end = query.indexOf("\n", i)
       i = end < 0 ? query.length : end
+      code += " "
     } else if (c === "/" && query[i + 1] === "*") {
       const end = query.indexOf("*/", i + 2)
       i = end < 0 ? query.length : end + 1
-    } else if (c === "?") marks.push(/\b(LIKE|GLOB)\s*$/i.test(query.slice(Math.max(0, i - 16), i)))
+      code += " "
+    } else if (c === "?") {
+      if (/\d/.test(query[i + 1] ?? "")) return null
+      marks.push(/\b(LIKE|GLOB)[\s(]*$/i.test(code))
+      code += c
+    } else if ((c === ":" || c === "@" || c === "$") && /[A-Za-z_]/.test(query[i + 1] ?? "")) return null
+    else code += c
   }
   return marks
 }
@@ -92,14 +104,16 @@ export function doSql(inner: Sql, options: { limits?: typeof DO_SQL_LIMITS; plan
       if (params.length > limits.params) fail(`${params.length} bound parameters, at most ${limits.params}`, query)
       if (length > limits.statementBytes) fail(`a ${length} byte statement, at most ${limits.statementBytes}`, query)
       const like = placeholders(query)
+      if (!like) fail("numbered or named parameters, which doSql cannot check", query)
       let largest = 0
       params.forEach((param, i) => {
         const size = valueBytes(param)
         largest = Math.max(largest, size)
         if (size > limits.valueBytes) fail(`a ${size} byte parameter, at most ${limits.valueBytes}`, query)
-        if (like[i] && size > limits.likePatternBytes) fail(`a ${size} byte LIKE pattern, at most ${limits.likePatternBytes}`, query)
+        if (like![i] && size > limits.likePatternBytes) fail(`a ${size} byte LIKE pattern, at most ${limits.likePatternBytes}`, query)
       })
       const rows = inner.all<T>(query, ...params)
+      if (/^\s*(CREATE|DROP|ALTER)\b/i.test(query)) planned.clear()
       for (const row of rows as Record<string, unknown>[])
         for (const value of Object.values(row)) {
           const size = valueBytes(value)
