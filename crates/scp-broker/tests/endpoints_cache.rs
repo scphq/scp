@@ -564,3 +564,92 @@ async fn a_frozen_table_matches_the_live_one_and_keeps_it_while_writes_go_on() {
     drop(pinned);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+const HOOKED: &str = "SELECT DISTINCT process FROM endpoints WHERE kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND process IS NOT NULL ORDER BY process";
+
+async fn hooked(endpoints: &Endpoints, store: &dyn Storage) -> (Vec<String>, Vec<String>) {
+    let cached = endpoints
+        .hooked(store)
+        .await
+        .expect("hooked")
+        .expect("tracked");
+    let read = store
+        .all(HOOKED, &[])
+        .await
+        .expect("rows")
+        .into_iter()
+        .map(|row| match row.get("process") {
+            Some(SqlValue::Text(process)) => process.clone(),
+            _ => panic!("row without process"),
+        })
+        .collect();
+    (cached, read)
+}
+
+async fn set(store: &dyn Storage, statement: &str) {
+    store.all(statement, &[]).await.expect("write");
+}
+
+#[tokio::test]
+async fn the_hooked_processes_match_the_table_through_writes_transactions_and_rollbacks() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    for id in ["a", "b", "c", "d"] {
+        insert(store.as_ref(), id).await;
+    }
+    set(
+        store.as_ref(),
+        "UPDATE endpoints SET hook_seen = 1, process = 'pid:9:x' WHERE id IN ('a', 'b')",
+    )
+    .await;
+    let endpoints = Endpoints::track(store.as_ref()).await;
+    let (cached, read) = hooked(&endpoints, store.as_ref()).await;
+    assert_eq!(cached, vec!["pid:9:x".to_owned()]);
+    assert_eq!(cached, read);
+
+    let steps = [
+        "UPDATE endpoints SET hook_seen = 2, process = 'pid:7:y' WHERE id = 'c'",
+        "UPDATE endpoints SET connections = 1 WHERE id = 'a'",
+        "UPDATE endpoints SET hook_seen = NULL WHERE id = 'b'",
+        "UPDATE endpoints SET kind = 'human' WHERE id = 'c'",
+        "UPDATE endpoints SET kind = 'agent', connections = 0 WHERE id IN ('a', 'c')",
+        "UPDATE endpoints SET hook_seen = 3, process = NULL WHERE id = 'd'",
+        "UPDATE endpoints SET process = 'pid:5' WHERE id = 'd'",
+        "UPDATE endpoints SET id = 'e', handle = 'e' WHERE id = 'd'",
+        "DELETE FROM endpoints WHERE id = 'a'",
+    ];
+    for step in steps {
+        set(store.as_ref(), step).await;
+        let (cached, read) = hooked(&endpoints, store.as_ref()).await;
+        assert_eq!(cached, read, "after {step}");
+    }
+    assert_eq!(
+        hooked(&endpoints, store.as_ref()).await.0,
+        vec!["pid:5".to_owned(), "pid:7:y".to_owned()]
+    );
+
+    let refused = transaction(store.clone(), async {
+        set(
+            store.as_ref(),
+            "UPDATE endpoints SET hook_seen = 4, process = 'pid:3:z' WHERE id = 'b'",
+        )
+        .await;
+        set(
+            store.as_ref(),
+            "UPDATE endpoints SET connections = 2 WHERE id = 'c'",
+        )
+        .await;
+        let (cached, read) = hooked(&endpoints, store.as_ref()).await;
+        assert_eq!(cached, read);
+        assert_eq!(cached, vec!["pid:3:z".to_owned(), "pid:5".to_owned()]);
+        Err::<(), _>(StoreError::Database("refused".into()))
+    })
+    .await;
+    assert!(refused.is_err());
+    let (cached, read) = hooked(&endpoints, store.as_ref()).await;
+    assert_eq!(cached, read);
+    assert_eq!(cached, vec!["pid:5".to_owned(), "pid:7:y".to_owned()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
