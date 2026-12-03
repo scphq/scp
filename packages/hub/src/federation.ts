@@ -810,14 +810,12 @@ export class FederatedCore extends RelayCore {
       }
       if (options.full) {
         const missing = this.sql.all<FederatedRow>(
-          `SELECT * FROM endpoints WHERE substr(remote, 1, ?) = ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')`,
+          `SELECT * FROM endpoints WHERE substr(remote, 1, ?) = ? AND token_hash IS NULL AND connections > 0`,
           machine.length + 1,
           `${machine}/`,
         )
         for (const row of missing.filter((r) => !seen.has(r.remote!))) {
-          if (row.mirrored_presence === "hibernated")
-            this.sql.all(`UPDATE endpoints SET connections = 0, mirrored_presence = 'offline', waking_until = NULL WHERE id = ?`, row.id)
-          else this.sql.all(`UPDATE endpoints SET connections = 0, last_seen = ? WHERE id = ?`, now, row.id)
+          this.sql.all(`UPDATE endpoints SET connections = 0, last_seen = ? WHERE id = ?`, now, row.id)
           changes.push({ view: this.remoteView(this.byId(row.id)!), added: false, presence: true, status: false })
         }
       }
@@ -978,36 +976,12 @@ export class FederatedCore extends RelayCore {
     })
   }
 
-  /** every live row of other machines (or of one machine), as views with their machine; with `reachable`, not the ones no peer can reach unless `keep` names one or a kept row sits under it */
-  remoteViews(filter: { except?: string; machine?: string; reachable?: boolean; keep?: Set<string> } = {}): RemoteView[] {
-    const now = this.now()
-    const rows =
-      filter.machine === undefined
-        ? this.sql.all<FederatedRow>(`SELECT * FROM endpoints WHERE remote IS NOT NULL ORDER BY remote`)
-        : this.sql.all<FederatedRow>(`SELECT * FROM endpoints WHERE substr(remote, 1, ?) = ? ORDER BY remote`, filter.machine.length + 1, `${filter.machine}/`)
-    const listed = rows.filter(
-      (row) => (!filter.except || machinePart(row.remote!) !== filter.except) && (!filter.machine || machinePart(row.remote!) === filter.machine),
-    )
-    if (!filter.reachable) return listed.map((row) => this.remoteView(row))
-    const byId = new Map(listed.map((row) => [row.id, row]))
-    const kept = new Set<string>()
-    for (const row of listed) {
-      if (this.unreachable(row, now) && !filter.keep?.has(row.id)) continue
-      for (let at: FederatedRow | undefined = row; at && !kept.has(at.id); at = at.parent_ep ? byId.get(at.parent_ep) : undefined) kept.add(at.id)
-    }
-    return listed.filter((row) => kept.has(row.id)).map((row) => this.remoteView(row))
-  }
-
-  /** a mirrored agent its machine no longer shows reachable: historic, offline, not hibernated and with no wake, as a full mirror leaves one out */
-  private unreachable(row: FederatedRow, now: number): boolean {
-    return (
-      row.kind === "agent" &&
-      row.token_hash === null &&
-      row.connections === 0 &&
-      row.mirrored_presence !== "hibernated" &&
-      (row.wake === null || row.wake === undefined || row.wake === "none" || HOOK_WAKE.test(row.wake)) &&
-      this.historic(row, now)
-    )
+  /** every live row of other machines (or of one machine), as views with their machine */
+  remoteViews(filter: { except?: string; machine?: string } = {}): RemoteView[] {
+    return this.sql
+      .all<FederatedRow>(`SELECT * FROM endpoints WHERE remote IS NOT NULL ORDER BY remote`)
+      .filter((row) => (!filter.except || machinePart(row.remote!) !== filter.except) && (!filter.machine || machinePart(row.remote!) === filter.machine))
+      .map((row) => this.remoteView(row))
   }
 
   remoteRowsOf(machine: string): RemoteView[] {
