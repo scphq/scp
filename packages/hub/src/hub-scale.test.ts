@@ -64,8 +64,18 @@ function view(machine: string, i: number): Record<string, unknown> {
 async function scaleOrg() {
   const clock = { now: START - 60_000 }
   const db = new Database(":memory:")
-  const raw = { all: <T>(query: string, ...params: any[]) => db.query(query).all(...params) as T[] }
-  const sql = doSql(raw)
+  const raw = {
+    all: <T>(query: string, ...params: any[]) => {
+      if (!query.startsWith("EXPLAIN")) return db.query(query).all(...params) as T[]
+      const statement = db.prepare(query)
+      try {
+        return statement.all(...params) as T[]
+      } finally {
+        statement.finalize()
+      }
+    },
+  }
+  const sql = doSql(raw, { plans: ["endpoints", "deliveries", "messages", "activity", "audit"] })
   const live = new Set<Socket>()
   const hub = new RelayHub({
     sql,
@@ -154,7 +164,7 @@ async function scaleOrg() {
   const client = connect("tok_cli")
   await rpc(client, "hello", { protocol: PROTOCOL, machine: "cli", claim: { handle: "lead" } })
 
-  type Cost = SqlStats & { op: string; ms: number; sentBytes: number; largestFrame: number }
+  type Cost = Omit<SqlStats, "scans"> & { op: string; ms: number; sentBytes: number; largestFrame: number; scans: string[] }
   const costs: Cost[] = []
   /** runs `fn` and records the SQL it ran and the bytes every socket was sent meanwhile */
   const measure = async <T>(op: string, fn: () => Promise<T> | T): Promise<T> => {
@@ -208,8 +218,10 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
       ),
     )
     await measure("bridge subscribe", () => rpc(m0, "subscribe", { after: 0 }))
-    hub.closed(m0)
-    org.live.delete(m0)
+    await measure("bridge close", () => {
+      hub.closed(m0)
+      org.live.delete(m0)
+    })
     await measure("bridge reconnect hello", () => bridge("m0"))
     await measure("new bridge hello", () => bridge(`m${names.length}`))
     await measure("dashboard overview", () => hub.overview())
@@ -217,7 +229,10 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     await measure("dashboard graph historic", () => hub.graph(GRAPH_MINUTES_MAX, { historic: true }))
     org.clock.now += 86_400_000
     await measure("alarm with sweep", () => hub.alarm(async () => true))
-    if (process.env.SCALE_REPORT) console.table(org.costs)
+    if (process.env.SCALE_REPORT) {
+      console.table(org.costs.map(({ scans, ...c }) => ({ ...c, scans: scans.length })))
+      for (const c of org.costs) for (const scan of c.scans) console.log(`${c.op} scans ${scan}`)
+    }
   }, 120_000)
 
   test("a call about one endpoint runs a bounded number of statements however big the org", () => {
