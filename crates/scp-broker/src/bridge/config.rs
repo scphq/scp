@@ -9,6 +9,16 @@ use scp_core::protocol::CLI_NAME;
 pub const DEFAULT_RELAY: &str = "https://app.scp.dev";
 /// a policy's rule cap, which the mirror selectors share
 const MIRROR_SELECTORS: usize = 256;
+const PARKED: Duration = Duration::from_secs(300);
+const PARKED_ENV: &str = "SCP_BRIDGE_PARKED_MS";
+
+/// `$SCP_BRIDGE_PARKED_MS`, a whole number of ms from 1 to 2147483647, else 300 s
+fn parked_interval(env: &BTreeMap<String, String>) -> Duration {
+    env.get(PARKED_ENV)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| (1..=2_147_483_647).contains(ms))
+        .map_or(PARKED, Duration::from_millis)
+}
 
 /// how the broker links to the hub, from the cloud file beside the relay selection and the credential store
 #[derive(Clone, Debug)]
@@ -24,6 +34,8 @@ pub struct BridgeConfig {
     pub local_flush: Duration,
     pub backoff_min: Duration,
     pub backoff_max: Duration,
+    /// how often a bridge the hub turned away tries again
+    pub parked: Duration,
     pub forward_wait: Duration,
     pub inject_backoff: Duration,
     pub env: BTreeMap<String, String>,
@@ -43,6 +55,7 @@ impl BridgeConfig {
             local_flush: Duration::from_secs(1),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
+            parked: PARKED,
             forward_wait: Duration::from_secs(30),
             inject_backoff: Duration::from_secs(1),
             env: BTreeMap::new(),
@@ -264,6 +277,7 @@ pub fn daemon_bridge(env: &BTreeMap<String, String>, log: impl Fn(&str)) -> Opti
     config.redact = file.redact == Some(true);
     config.private_ok = file.private_ok == Some(true);
     config.mirror_local = file.mirror_local != Some(false);
+    config.parked = parked_interval(env);
     config.env = env.clone();
     Some(config)
 }
@@ -306,6 +320,16 @@ pub fn startup_bridge(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_parked_retry_reads_a_positive_whole_number_of_ms() {
+        let with = |value: &str| BTreeMap::from([(PARKED_ENV.to_owned(), value.to_owned())]);
+        assert_eq!(parked_interval(&BTreeMap::new()), PARKED);
+        assert_eq!(parked_interval(&with("250")), Duration::from_millis(250));
+        for bad in ["0", "-1", "1.5", "soon", "2147483648"] {
+            assert_eq!(parked_interval(&with(bad)), PARKED, "{bad}");
+        }
+    }
 
     fn env(dir: &std::path::Path) -> BTreeMap<String, String> {
         BTreeMap::from([("XDG_CONFIG_HOME".into(), dir.display().to_string())])

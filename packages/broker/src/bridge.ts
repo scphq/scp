@@ -62,6 +62,8 @@ export interface BridgeConfig {
   webSocket?: WebSocketWithHeaders | undefined
   /** reconnect backoff bounds (default 1 s to 60 s) */
   backoff?: { minMs: number; maxMs: number } | undefined
+  /** how often a bridge the hub turned away tries again (default 300 s) */
+  parkedMs?: number | undefined
   /** how long a forward cut off by a dropped connection waits for the next one (default 30 s) */
   forwardWaitMs?: number | undefined
   /** the wait before a failed inject is tried again, doubling for each later try (default 1 s) */
@@ -79,8 +81,8 @@ export interface BridgeOptions extends BridgeConfig {
   outbox?: Outbox | undefined
 }
 
-/** `updating`: the hub is rolling out an update and the bridge links again once it is done (SPEC section 14.2) */
-export type BridgeState = "linked" | "connecting" | "updating" | "stopped"
+/** `updating`: the hub is rolling out an update and the bridge links again once it is done; `parked`: the hub turned it away and it tries again every parkedMs (SPEC section 14.2) */
+export type BridgeState = "linked" | "connecting" | "updating" | "parked"
 
 export interface BridgeStatus {
   enabled: true
@@ -180,6 +182,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   const selectors = options.mirror ?? ["*"]
   const minMs = options.backoff?.minMs ?? 1000
   const maxMs = options.backoff?.maxMs ?? 60_000
+  const parkedMs = options.parkedMs ?? 300_000
   const forwardWaitMs = options.forwardWaitMs ?? 30_000
   const injectBackoffMs = options.injectBackoffMs ?? 1000
   const replyTimeoutMs = options.replyTimeoutMs ?? 15_000
@@ -192,8 +195,13 @@ export function startBridge(options: BridgeOptions): Bridge {
   let connected = false
   /** hello went through on the current socket: deltas may go out */
   let ready = false
-  /** the hub turned this bridge away, or the broker stopped it: no more retries until relink */
-  let stopped = false
+  /** the hub turned this bridge away: it tries again every parkedMs, keeping that state message until it links */
+  let parked = false
+  /** replaced by a newer bridge: its hellos say `yield`, so they bind only while no other bridge holds the machine */
+  let yielding = false
+  /** a relink came while an attempt was under way: once it ends, the next one starts at once */
+  let relinked = false
+  let credentialError: string | null = null
   let shutDown = false
   let lastError: string | null = options.token ? null : (options.tokenError ?? "no hub credential; the broker runs local-only")
   let since = new Date().toISOString()
@@ -235,6 +243,13 @@ export function startBridge(options: BridgeOptions): Bridge {
     }
     connected = up
     lastError = error
+  }
+
+  /** an attempt failed; a parked link keeps the refusal that parked it as its state */
+  const down = (error: string, park: boolean) => {
+    if (parked) return
+    parked = park
+    setState(false, error)
   }
 
   function request<T>(method: string, params: object = {}): Promise<T> {
@@ -279,17 +294,18 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   function connect() {
-    if (stopped || !token || ws) return
+    if (shutDown || !token || ws) return
     let socket: WebSocket
     try {
       socket = new Socket(relaySocketUrl(options.url), { headers: { Authorization: `Bearer ${token}` } })
     } catch (error) {
-      setState(false, `cannot open the hub socket (${error instanceof Error ? error.message : String(error)})`)
+      down(`cannot open the hub socket (${error instanceof Error ? error.message : String(error)})`, false)
       return retry()
     }
     ws = socket
     revokedReason = null
     let handshakeError: string | null = null
+    let refused = false
     const timer = setTimeout(() => {
       if (socket.readyState === 0) socket.close()
     }, CONNECT_TIMEOUT_MS)
@@ -299,7 +315,7 @@ export function startBridge(options: BridgeOptions): Bridge {
         if (ws !== socket) return
         const relay = error instanceof RelayError ? error : null
         if (relay && (relay.code === "unauthorized" || relay.code === "invalid_params")) {
-          stopped = true
+          refused = true
           handshakeError = `the hub refused this bridge: ${relay.message}`
         } else if (relay?.code === "too_large") {
           handshakeError = `the hub refused this bridge for now, retrying: ${relay.message}`
@@ -328,51 +344,66 @@ export function startBridge(options: BridgeOptions): Bridge {
         enterUpdating(notice ?? { ...ROLLOUT_DEFAULTS })
         return
       }
-      const terminal = close.code === 1008 || close.code === 4000 || close.code === 4001
+      const terminal = close.code === 1008 || close.code === 4000 || close.code === 4001 || refused
       if (!terminal && (updating || (wasUp && (ABNORMAL_CLOSES.has(close.code) || hungUp === socket)))) {
         const fallback = handshakeError ?? (wasUp ? `disconnected (${why})` : `cannot connect to ${options.url} (${why})`)
         void recheck(() => {
-          setState(false, fallback)
+          down(fallback, false)
           retry()
         })
         return
       }
       if (terminal) leaveUpdating()
       if (close.code === 1008) {
-        stopped = true
-        setState(false, `revoked or unauthorized: ${revokedReason ?? (close.reason || "the hub closed the bridge")}`)
+        down(`revoked or unauthorized: ${revokedReason ?? (close.reason || "the hub closed the bridge")}`, true)
       } else if (close.code === 4000) {
-        stopped = true
-        setState(false, `replaced: ${close.reason || "another bridge connected for this machine"}`)
+        yielding = true
+        down(`replaced: ${close.reason || "another bridge connected for this machine"}`, true)
       } else if (close.code === 4001) {
-        setState(false, `the credential expired, reconnecting (${why})`)
+        down(`the credential expired, reconnecting (${why})`, false)
       } else {
-        setState(false, handshakeError ?? (wasUp ? `disconnected (${why})` : `cannot connect to ${options.url} (${why})`))
+        down(handshakeError ?? (wasUp ? `disconnected (${why})` : `cannot connect to ${options.url} (${why})`), refused)
+      }
+      if (relinked) {
+        relinked = false
+        parked = false
+        yielding = false
+        attempt = 0
+        void reconnect()
+        return
       }
       retry()
     })
   }
 
   function retry() {
-    if (stopped) return
+    if (shutDown) return
     const base = Math.min(maxMs, minMs * 2 ** Math.min(attempt, 16))
     attempt++
-    retryTimer = setTimeout(reconnect, base / 2 + Math.random() * (base / 2))
+    retryTimer = setTimeout(reconnect, parked ? parkedMs : base / 2 + Math.random() * (base / 2))
   }
 
   async function reconnect() {
-    if (options.credentials && !stopped) {
+    if (options.credentials && !shutDown) {
       try {
         token = (await options.credentials()) ?? token
+        credentialError = null
       } catch (error) {
-        log(`relay bridge: the credential could not be read again: ${error instanceof Error ? error.message : String(error)}`)
+        const why = error instanceof Error ? error.message : String(error)
+        if (why !== credentialError) log(`relay bridge: the credential could not be read again: ${why}`)
+        credentialError = why
       }
     }
     connect()
   }
 
   async function handshake(socket: WebSocket) {
-    const hello = await request<{ account: string; endpoints: RemoteView[]; others?: string[] }>("hello", { protocol: PROTOCOL, machine, bridge: true })
+    const hello = await request<{ account: string; endpoints: RemoteView[]; others?: string[] }>("hello", {
+      protocol: PROTOCOL,
+      machine,
+      bridge: true,
+      ...(yielding ? { yield: true } : {}),
+    })
     account = hello.account
     core.setAliases([account])
     core.setOthers(account, Array.isArray(hello.others) ? hello.others.filter((name): name is string => typeof name === "string") : [])
@@ -386,6 +417,9 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (ws !== socket) return
     attempt = 0
     leaveUpdating()
+    parked = false
+    yielding = false
+    relinked = false
     setState(true, null)
     for (const fn of waitingForLink.splice(0)) fn()
     void flush()
@@ -798,7 +832,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   /** resolves when the link is up, false when `ms` passed or the bridge stopped first */
   function linkUp(ms: number): Promise<boolean> {
     if (connected && ws?.readyState === 1) return Promise.resolve(true)
-    if (stopped) return Promise.resolve(false)
+    if (shutDown || parked) return Promise.resolve(false)
     return new Promise((resolve) => {
       const done = (up: boolean) => {
         clearTimeout(timer)
@@ -1109,25 +1143,28 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   function status(): BridgeStatus {
-    const state: BridgeState = connected ? "linked" : updating ? "updating" : stopped ? "stopped" : "connecting"
+    const state: BridgeState = connected ? "linked" : updating ? "updating" : parked ? "parked" : "connecting"
     const rollout = updating ? { id: updating.notice.id, since: updating.since } : null
     return { enabled: true, machine, url: options.url, connected, state, rollout, last_error: lastError, since }
   }
 
   function relink() {
     if (shutDown) return
-    stopped = false
+    parked = false
+    yielding = false
     attempt = 0
     clearTimeout(retryTimer)
     leaveUpdating()
-    if (ws) return
+    if (ws) {
+      if (!connected) relinked = true
+      return
+    }
     void reconnect().then(() => {
       if (!token && !ws) setState(false, "no hub credential; log in again")
     })
   }
 
   async function stop() {
-    stopped = true
     shutDown = true
     clearTimeout(retryTimer)
     clearTimeout(localTimer)

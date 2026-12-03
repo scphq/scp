@@ -1245,6 +1245,7 @@ export class RelayHub {
     const held = this.bindable(machine, conn.grant)
 
     if (bridge) {
+      if (params.yield === true && this.liveBridge(machine, conn.id)) throw new RelayError("unavailable", `a newer bridge for machine ${machine} is connected`)
       if (!this.admitHandshake(conn.id, machine)) {
         this.turnAway(socket, this.handshakeNotice())
         throw new RelayError("unavailable", "the hub is busy linking other bridges; wait for the rollout notice")
@@ -2537,6 +2538,11 @@ export class RelayHub {
     this.release(socket, false)
   }
 
+  /** whether a bridge other than the connection `except` holds `machine` */
+  private liveBridge(machine: string, except: string): boolean {
+    return this.deps.sockets().some((s) => s.conn.id !== except && s.conn.role === "bridge" && s.conn.machine === machine && !this.gone.has(s.conn.id))
+  }
+
   private release(socket: HubSocket, replaced: boolean): void {
     const conn = socket.conn
     if (this.gone.has(conn.id)) return
@@ -2557,10 +2563,7 @@ export class RelayHub {
       this.fleet({ type: "presence", machine: conn.machine, endpoint: view.address, presence: view.presence })
       this.announceEndpoint(endpoint)
     } else if (conn.role === "bridge" && conn.machine) {
-      const newer = this.deps
-        .sockets()
-        .some((s) => s.conn.id !== conn.id && s.conn.role === "bridge" && s.conn.machine === conn.machine && !this.gone.has(s.conn.id))
-      if (!replaced && !newer) this.announce(conn.machine, core.markOffline(conn.machine), false)
+      if (!replaced && !this.liveBridge(conn.machine, conn.id)) this.announce(conn.machine, core.markOffline(conn.machine), false)
     }
     if (bound) this.deps.sql.all(`UPDATE machines SET last_seen = ? WHERE name = ?`, this.now(), bound)
     conn.role = "new"

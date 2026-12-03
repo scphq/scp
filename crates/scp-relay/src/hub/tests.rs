@@ -793,3 +793,48 @@ mod limit_tests;
 mod rollout_tests;
 #[path = "xacct_tests.rs"]
 mod xacct_tests;
+async fn bridge_hello(
+    hub: &Hub,
+    g: &Grant,
+    machine: &str,
+    yielding: bool,
+) -> (Value, watch::Receiver<Option<Closure>>) {
+    let account = hub.account(g).await;
+    let id = crate::random("socket_");
+    let (texts, _rx) = mpsc::channel(1024);
+    let (close, closing) = watch::channel(None);
+    account.lock().await.connections.insert(
+        id.clone(),
+        Connection {
+            grant: Some(g.clone()),
+            socket: Some(SocketHandle { texts, close }),
+            ..Connection::default()
+        },
+    );
+    let mut params = json!({"protocol":"scp/1","bridge":true,"machine":machine});
+    if yielding {
+        params["yield"] = json!(true);
+    }
+    let answer = hub
+        .call(&account, &id, request(1, "hello", params), false)
+        .await;
+    (answer, closing)
+}
+#[tokio::test]
+async fn a_yielding_bridge_binds_only_a_machine_no_other_bridge_holds() {
+    let (hub, g) = fixture().await;
+    let (first, older) = bridge_hello(&hub, &g, "desk", false).await;
+    assert!(first.get("error").is_none(), "{first}");
+    let (newer, newer_closing) = bridge_hello(&hub, &g, "desk", false).await;
+    assert!(newer.get("error").is_none(), "{newer}");
+    assert_eq!(older.borrow().as_ref().unwrap().code, 4000);
+    let (refused, refused_closing) = bridge_hello(&hub, &g, "desk", true).await;
+    assert_eq!(refused["error"]["data"]["code"], "unavailable", "{refused}");
+    assert!(newer_closing.borrow().is_none());
+    assert!(refused_closing.borrow().is_none());
+    let (free, _) = bridge_hello(&hub, &g, "laptop", true).await;
+    assert!(free.get("error").is_none(), "{free}");
+    let (taken, _) = bridge_hello(&hub, &g, "desk", false).await;
+    assert!(taken.get("error").is_none(), "{taken}");
+    assert_eq!(newer_closing.borrow().as_ref().unwrap().code, 4000);
+}

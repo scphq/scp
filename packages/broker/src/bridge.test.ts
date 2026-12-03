@@ -50,6 +50,7 @@ async function machine(
     credentials?: () => Promise<string | null>
     root?: string
     historicAfterS?: number
+    parkedMs?: number
   } = {},
 ): Promise<Broker> {
   const root = options.root ?? mkdtempSync(join(tmpdir(), `relay-bridge-${name}-`))
@@ -75,6 +76,7 @@ async function machine(
       localFlushMs: 20,
       forwardWaitMs: options.forwardWaitMs,
       credentials: options.credentials,
+      parkedMs: options.parkedMs,
     },
   })
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
@@ -449,7 +451,7 @@ describe("bridge", () => {
     expect(activity.map((row) => [row.endpoint, row.tool])).toContainEqual(["me/b/review", "Bash"])
   })
 
-  test("a second token naming a bound machine is refused and the bridge stops", async () => {
+  test("a second token naming a bound machine is refused and the bridge parks", async () => {
     const fake = hubServer()
     await machine(fake, "a")
     const raw = await rawSocket(fake, OTHER_TOKEN)
@@ -460,7 +462,7 @@ describe("bridge", () => {
     expect(status.last_error).toContain("bound to another token")
   })
 
-  test("revalidation errors past the grace period close the bridge with 1013 and it reconnects; a revoke's 1008 stops it", async () => {
+  test("revalidation errors past the grace period close the bridge with 1013 and it reconnects; a revoke's 1008 parks it", async () => {
     let now = Date.now()
     const fake = hubServer(() => now)
     const a = await machine(fake, "a")
@@ -487,6 +489,32 @@ describe("bridge", () => {
     const stopped = await waitFor(() => (a.bridge!.status().connected ? null : a.bridge!.status()), "the revoke")
     expect(stopped.last_error).toContain("revoked or unauthorized")
     await Bun.sleep(300)
+    expect(a.bridge!.status().connected).toBe(false)
+  })
+
+  test("a bridge replaced with 4000 yields while the newer one is connected, and links once it is gone", async () => {
+    const fake = hubServer()
+    const a = await machine(fake, "a", { parkedMs: 100 })
+    const newer = await machine(fake, "a")
+    const replaced = await waitFor(() => (a.bridge!.status().connected ? null : a.bridge!.status()), "the replace")
+    expect(replaced.last_error).toStartWith("replaced: ")
+    await Bun.sleep(600)
+    expect(newer.bridge!.status().connected).toBe(true)
+    expect(a.bridge!.status()).toMatchObject({ connected: false, last_error: replaced.last_error })
+    const raw = await rawSocket(fake, TOKEN)
+    expect((await raw("hello", { protocol: PROTOCOL, machine: "a", bridge: true, yield: true })).error?.data?.code).toBe("unavailable")
+    expect(newer.bridge!.status().connected).toBe(true)
+    await newer.stop()
+    await waitFor(() => a.bridge!.status().connected, "a to link once the machine is free", 3000)
+  })
+
+  test("a replaced bridge with the default parked interval does not take the machine back on its own", async () => {
+    const fake = hubServer()
+    const a = await machine(fake, "a")
+    const newer = await machine(fake, "a")
+    await waitFor(() => !a.bridge!.status().connected, "the replace")
+    await newer.stop()
+    await Bun.sleep(1000)
     expect(a.bridge!.status().connected).toBe(false)
   })
 
