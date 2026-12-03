@@ -254,6 +254,7 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
   test("a call about one endpoint runs a bounded number of statements however big the org", () => {
     for (const op of ["next alarm", "client send", "client status", "bridge event", "bridge forward", "bridge mirror one change"]) {
       expect(cost(op).statements).toBeLessThan(40)
+      expect(cost(op).rows).toBeLessThan(40)
     }
   })
 
@@ -275,7 +276,9 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
 
   test("a machine's bridge paths and every one-endpoint call read only the rows they touch, never every endpoint", () => {
     const ops = ["bridge subscribe", "bridge close", "bridge mirror full resync", "bridge mirror one change", "bridge reconnect hello"]
-    ops.push("bridge event", "bridge forward", "client send", "client status", "client inbox", "next alarm")
-    for (const op of ops) expect([op, cost(op).steps.filter((step) => /^SCAN endpoints($| USING INDEX)|token_hash=\?/.test(step))]).toEqual([op, []])
+    ops.push("bridge event", "bridge forward", "client send", "client status", "client inbox")
+    for (const op of ops) expect([op, cost(op).steps.filter((step) => /^SCAN endpoints|token_hash=\?/.test(step))]).toEqual([op, []])
+    for (const op of ["bridge subscribe", "bridge close", "bridge mirror full resync"])
+      expect(cost(op).steps).toContain("SEARCH endpoints USING INDEX endpoints_remote (remote>? AND remote<?)")
   })
 })

@@ -2360,7 +2360,7 @@ export class RelayHub {
   private announceEndpoint(endpoint: string): void {
     const machine = this.relay.machineOf(endpoint)
     if (!machine) return
-    const view = this.relay.remoteRowsOf(machine).find((v) => v.id === endpoint)
+    const view = this.relay.remoteRowOf(machine, endpoint)
     if (view) this.toBridges(machine, { machine, endpoints: [view], full: false })
   }
 

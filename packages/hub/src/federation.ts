@@ -1021,6 +1021,14 @@ export class FederatedCore extends RelayCore {
     return this.remoteViews({ machine })
   }
 
+  /** the row `endpoint` as {@link remoteRowsOf} shows it among `machine`'s rows, or null */
+  remoteRowOf(machine: string, endpoint: string): RemoteView | null {
+    return this.pass(() => {
+      const row = this.byId(endpoint) as FederatedRow | undefined
+      return row?.remote && machinePart(row.remote) === machine ? this.remoteView(row) : null
+    })
+  }
+
   /** a bridge went away: its mirrored rows show offline */
   /** shows the mirrored hibernated row `id` waking until `until`; false when the row is not, or no longer, mirrored hibernated */
   markWaking(id: string, until: number): boolean {
