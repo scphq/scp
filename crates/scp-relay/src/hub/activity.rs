@@ -134,12 +134,26 @@ pub(super) fn activity_view(e: &Event) -> Value {
 
 impl AccountHub {
     pub(super) fn observe(&mut self, id: &str, now: i64) {
-        self.observed_activity
-            .entry(id.into())
-            .and_modify(|at| *at = (*at).max(now))
-            .or_insert(now);
+        let was = self.observed_activity.get(id).copied();
+        if was.is_some_and(|at| at >= now) {
+            return;
+        }
+        let quiet = was.is_none_or(|at| {
+            self.limits.cap("historicAfterS").is_some_and(|s| {
+                crate::now_ms().saturating_sub(at)
+                    >= i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX)
+            })
+        });
+        if quiet {
+            self.touched.entry(id.into()).or_insert(was);
+        }
+        self.observed_activity.insert(id.into(), now);
     }
     pub(super) fn active_at(&self, e: &Endpoint, now: i64) -> i64 {
+        self.active_at_seen(e, now, self.observed_activity.get(&e.id).copied())
+    }
+    /// the activity of `e` had this hub seen it only up to `seen`
+    pub(super) fn active_at_seen(&self, e: &Endpoint, now: i64, seen: Option<i64>) -> i64 {
         let f = fields(e);
         let mirrored = f["active_at"]
             .as_str()
@@ -152,17 +166,15 @@ impl AccountHub {
         } else {
             mirrored.or(e.last_seen).unwrap_or(e.created_at)
         };
-        own.max(
-            self.observed_activity
-                .get(&e.id)
-                .copied()
-                .unwrap_or(i64::MIN),
-        )
+        own.max(seen.unwrap_or(i64::MIN))
     }
     pub(super) fn historic(&self, e: &Endpoint, now: i64) -> bool {
+        self.historic_seen(e, now, self.observed_activity.get(&e.id).copied())
+    }
+    pub(super) fn historic_seen(&self, e: &Endpoint, now: i64, seen: Option<i64>) -> bool {
         e.kind == "agent"
             && self.limits.cap("historicAfterS").is_some_and(|s| {
-                now.saturating_sub(self.active_at(e, now))
+                now.saturating_sub(self.active_at_seen(e, now, seen))
                     >= i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX)
             })
     }

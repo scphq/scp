@@ -429,6 +429,7 @@ impl AccountHub {
         for e in &recipients {
             self.observe(&e.id, now);
         }
+        self.surface().await?;
         if let Some(values) = result["deliveries"].as_array_mut() {
             for (v, d) in values.iter_mut().zip(&deliveries) {
                 v["seq"] = json!(d.seq);

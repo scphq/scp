@@ -231,6 +231,75 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("a historic agent hello left out reaches the other bridges with its parents before the message it sends, once", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const old = "2026-01-01T00:00:00.000Z";
+      const a = await bridge("alpha", [
+        view("live", { last_seen: old, active_at: old }),
+        view("lead", { presence: "offline", last_seen: old, active_at: old }),
+        view("quiet", { presence: "offline", last_seen: old, active_at: old, tree: "lead", parent_ep: "lead", depth: 1 }),
+        view("hooked", { presence: "offline", wake: "hook:claude-bg", last_seen: old, active_at: old }),
+        view("still", { presence: "offline", last_seen: old, active_at: old }),
+      ]);
+      const b = await connect();
+      const hello = await b.hello({ machine: "beta", bridge: true });
+      await b.result("mirror", { endpoints: [view("review")], full: true });
+      await b.result("subscribe", { after: 0 });
+      const short = (row: Row) => row.address.slice(account.length + 1);
+      expect((hello.endpoints as Row[]).map(short)).toEqual(["alpha/live"]);
+      const surfaced = () => announcements(b, "alpha").flatMap((frame) => frame.endpoints.map((row) => [short(row), frame.full]));
+      await delivered(b, (await forward(a, "beta/review", {}, "live")).id);
+      expect(surfaced()).toEqual([]);
+      const sent = await forward(a, "beta/review", {}, "quiet");
+      await delivered(b, sent.id);
+      expect(surfaced()).toEqual([
+        ["alpha/lead", false],
+        ["alpha/quiet", false],
+      ]);
+      const at = (match: (frame: Frame) => boolean) => b.frames.findIndex(match);
+      expect(at((frame) => frame.method === "endpoints")).toBeLessThan(
+        at((frame) => frame.method === "deliver" && (frame.params as Delivery).message.id === sent.id),
+      );
+      await delivered(b, (await forward(a, "beta/review", {}, "quiet")).id);
+      await delivered(b, (await forward(a, "beta/review", {}, "hooked")).id);
+      expect(surfaced()).toEqual([
+        ["alpha/lead", false],
+        ["alpha/quiet", false],
+        ["alpha/hooked", false],
+      ]);
+      expect((await rows(b)).find((row) => short(row) === "alpha/quiet")).toMatchObject({ depth: 1, parent: `${account}/alpha/lead` });
+      expect((await forward(b, "alpha/hooked", {}, "review")).id).toBeString();
+    });
+  });
+
+  test("an event of a historic agent mirrored with only its last_seen surfaces it, and many agents active at once surface in bounded deltas", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const old = "2026-01-01T00:00:00.000Z";
+      const many = Array.from({ length: 600 }, (_, i) => `w${i}`);
+      const a = await bridge("alpha", [
+        view("evented", { presence: "offline", last_seen: old }),
+        view("still", { presence: "offline", last_seen: old }),
+        ...many.map((handle) => ({ address: `me/${handle}`, kind: "agent", presence: "offline", last_seen: old, active_at: old, depth: 0 })),
+      ]);
+      const b = await connect();
+      expect((await b.hello({ machine: "beta", bridge: true })).endpoints).toEqual([]);
+      const short = (row: Row) => row.address.slice(account.length + 1);
+      await a.result("event", { from: "evented", kind: "tool", tool: "Bash" });
+      await waitFor(() => announcements(b, "alpha").length === 1, "the evented agent on beta");
+      expect(announcements(b, "alpha").map((frame) => [frame.endpoints.map(short), frame.full])).toEqual([[["alpha/evented"], false]]);
+      await a.result("local_events", {
+        events: Array.from({ length: 10 }, (_, i) => ({ from: many[i * 60], to: many.slice(i * 60 + 1, i * 60 + 60), kind: "message", at: Date.now() })),
+      });
+      await waitFor(() => announcements(b, "alpha").flatMap((frame) => frame.endpoints).length === 601, "the 600 agents on beta");
+      const frames = announcements(b, "alpha").slice(1);
+      expect(frames.map((frame) => [frame.endpoints.length, frame.full])).toEqual([
+        [512, false],
+        [88, false],
+      ]);
+      expect(new Set(frames.flatMap((frame) => frame.endpoints.map(short)))).toEqual(new Set(many.map((handle) => `alpha/${handle}`)));
+    });
+  });
+
   test("endpoint announcements mark a different member's machine own false", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
       const b = await bridge("beta");

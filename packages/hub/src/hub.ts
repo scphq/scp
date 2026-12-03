@@ -357,6 +357,8 @@ const HUB_MIGRATION = [
 
 /** kinds a bridge reports for a delivery its broker made on its own machine */
 export const LOCAL_EVENT_KINDS = ["message", "request", "reply", "status", "handback", "spawn"] as const
+/** the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes */
+const SURFACE_FRAME_ROWS = 512
 /** events per `local_events` frame, recipients per event, and how far back an event's `at` may lie */
 export const LOCAL_EVENTS = { perFrame: 200, recipients: 64, maxAgeMs: 300_000 } as const
 const LOCAL_KEEP_MS = 3_600_000
@@ -637,6 +639,7 @@ export class RelayHub {
       return
     }
     const response = await this.handle(socket, request as Request)
+    this.surface()
     if (response) this.write(socket, response)
   }
 
@@ -1510,8 +1513,8 @@ export class RelayHub {
       }
       case "event": {
         const sender = core.remoteEndpoint(machine, params.from)
-        const row = core.event(sender, params)
         core.observe(sender)
+        const row = core.event(sender, params)
         this.fleet({ type: "activity", machine, ...row })
         return row
       }
@@ -1632,6 +1635,7 @@ export class RelayHub {
     }
     this.xcounters.check(contact, me.remote, address, thread)
     const refund = this.xcounters.sent(contact, me.remote, address, thread)
+    core.observe(sender)
     let delivered: XDelivered
     try {
       delivered = await link.deliver(contact, msg)
@@ -1745,6 +1749,7 @@ export class RelayHub {
     })
     if (seq === null) return raced()!
     core.observe(target.id)
+    this.surface()
     this.stash(stored)
     let pushed = false
     for (const socket of this.deps.sockets()) {
@@ -1905,10 +1910,9 @@ export class RelayHub {
   private delivered(from: string, result: SendResult, kind: string): void {
     const core = this.relay
     core.observe(from)
-    for (const delivery of result.deliveries) {
-      core.observe(delivery.endpoint)
-      this.route(delivery.seq, delivery.endpoint)
-    }
+    for (const delivery of result.deliveries) core.observe(delivery.endpoint)
+    this.surface()
+    for (const delivery of result.deliveries) this.route(delivery.seq, delivery.endpoint)
     this.fleet({
       type: "message",
       machine: core.machineOf(from),
@@ -2356,6 +2360,13 @@ export class RelayHub {
     if (full || changes.some((c) => c.added || c.was !== undefined)) this.dash({ type: "endpoints", at: new Date(this.now()).toISOString(), machine })
   }
 
+  /** the other bridges learn the mirrored agents activity made reachable, which hello and full announcements did not show them */
+  private surface(): void {
+    for (const [machine, endpoints] of this.relay.surfaced())
+      for (let i = 0; i < endpoints.length; i += SURFACE_FRAME_ROWS)
+        this.toBridges(machine, { machine, endpoints: endpoints.slice(i, i + SURFACE_FRAME_ROWS), full: false })
+  }
+
   /** what a full announcement of `machine` carries: its rows a peer can reach and every row this mirror changed, so a peer learns one went offline, with their parents */
   private fullRows(machine: string, moved: RemoteView[]): RemoteView[] {
     return this.relay.remoteViews({ machine, reachable: true, keep: new Set(moved.map((view) => view.id)) })
@@ -2789,7 +2800,9 @@ export class RelayHub {
       ...(msg.reply_to ? { reply_to: msg.reply_to } : {}),
       ttl_s: Math.min(left, LIMITS.ttlMaxS),
     }
-    return this.xsend(hold.sender, send, { tty: msg.from.human, hop: msg.hop, judged: true, clientId: msg.client_id, id: hold.hold_id })
+    const result = await this.xsend(hold.sender, send, { tty: msg.from.human, hop: msg.hop, judged: true, clientId: msg.client_id, id: hold.hold_id })
+    this.surface()
+    return result
   }
 
   /** a status message from the relay to one of this account's endpoints (a held message's sender), pushed to its bridge */

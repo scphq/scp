@@ -293,6 +293,8 @@ export class FederatedCore extends RelayCore {
   private readonly observed = new Map<string, number>()
   /** while a mirror applies: the rows it read or wrote, by remote (null when there is none) and by id, kept current with its writes */
   private applying: { byRemote: Map<string, FederatedRow | null>; byId: Map<string, FederatedRow> } | null = null
+  /** the mirrored agents observe() moved that were unreachable then, until surfaced() reads them */
+  private readonly touched = new Set<string>()
 
   constructor(sql: ConstructorParameters<typeof RelayCore>[0], options: FederatedOptions) {
     super(sql, options)
@@ -350,7 +352,45 @@ export class FederatedCore extends RelayCore {
 
   /** records activity of another machine's row seen here: a message routed from or to it, or an event naming it */
   observe(endpoint: string, at = this.now()): void {
-    if ((this.observed.get(endpoint) ?? 0) < at) this.observed.set(endpoint, at)
+    const was = this.observed.get(endpoint)
+    if ((was ?? 0) >= at) return
+    const now = this.now()
+    if (!this.touched.has(endpoint) && (was === undefined || now - was >= this.historicAfterS * 1000)) {
+      const row = this.byId(endpoint) as FederatedRow | undefined
+      if (row?.remote && !isForeign(row.remote) && this.unreachable(row, now)) this.touched.add(endpoint)
+    }
+    this.observed.set(endpoint, at)
+  }
+
+  /**
+   * the mirrored agents that activity seen here made reachable since the last call, which hello and full announcements left out until
+   * then: by machine, each after its parents on that machine
+   */
+  surfaced(): Map<string, RemoteView[]> {
+    const out = new Map<string, RemoteView[]>()
+    if (!this.touched.size) return out
+    const now = this.now()
+    const listed = new Set<string>()
+    for (const id of this.touched) {
+      const row = this.byId(id) as FederatedRow | undefined
+      if (!row?.remote || this.unreachable(row, now)) continue
+      const machine = machinePart(row.remote)
+      const chain: FederatedRow[] = []
+      for (
+        let at: FederatedRow | undefined = row;
+        at?.remote && machinePart(at.remote) === machine && !listed.has(at.id) && !chain.some((r) => r.id === at!.id);
+        at = at.parent_ep ? (this.byId(at.parent_ep) as FederatedRow | undefined) : undefined
+      )
+        chain.unshift(at)
+      const views = out.get(machine) ?? []
+      for (const link of chain) {
+        listed.add(link.id)
+        views.push(this.remoteView(link))
+      }
+      out.set(machine, views)
+    }
+    this.touched.clear()
+    return out
   }
 
   /**

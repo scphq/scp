@@ -675,6 +675,38 @@ describe("bridge", () => {
     expect(on("sleeper")?.presence).toBe("online")
   })
 
+  test("an agent the hub left out of a machine's hello as historic is reachable there for new sends once it sends, and one that never sent is not", async () => {
+    const fake = hubServer()
+    const raw = await rawSocket(fake, TOKEN)
+    expect((await raw("hello", { protocol: PROTOCOL, machine: "a", bridge: true })).error).toBeUndefined()
+    const old = new Date(Date.now() - 2 * LIMITS.historicAfterS * 1000).toISOString()
+    const stale = (handle: string) => ({
+      address: `me/${handle}`,
+      kind: "agent",
+      harness: "claude-code",
+      parent_ep: null,
+      depth: 0,
+      presence: "offline",
+      active_at: old,
+    })
+    const mirror = {
+      endpoints: [{ ...stale("live"), presence: "online" }, stale("quiet"), { ...stale("hooked"), wake: "hook:claude-bg" }, stale("still")],
+      full: true,
+    }
+    expect((await raw("mirror", mirror)).error).toBeUndefined()
+    const b = await machine(fake, "b")
+    const review = await agent(b, "review")
+    for (const handle of ["quiet", "hooked"]) {
+      expect((await raw("forward", { from: handle, params: { to: "b/review", body: `from ${handle}` } })).error).toBeUndefined()
+      const got = (await review.request<Inbox>("inbox", { wait_s: 5 })).messages
+      expect(got.map((m) => m.from.address)).toEqual([`me/a/${handle}`])
+      await review.request("ack", { seqs: [got[0]!.seq] })
+      expect(await code(review.request("send", { to: `a/${handle}`, body: "a new thread" }))).toBeUndefined()
+      expect(await code(review.request("send", { to: got[0]!.from.address, body: "to the sender's address" }))).toBeUndefined()
+    }
+    expect(await code(review.request("send", { to: "a/still", body: "never sent" }))).toBe("not_found")
+  })
+
   test("a historic child that comes back is mirrored after its historic parent, so the hub places it under it", async () => {
     const fake = hubServer()
     const a = await machine(fake, "a", { historicAfterS: 1 })
