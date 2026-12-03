@@ -687,6 +687,19 @@ describe("links across machines", () => {
     expect(code(() => hub.send(app!, { to: "laptop/lead", body: "x" }))).toBe("not_found")
   })
 
+  test("a mirror reports each changed row as stored, though a rename later in the same mirror moved its link", () => {
+    const { hub } = pair()
+    hub.mirror("desk", [view("me/old"), view("me/kid", { parent_addr: "desk/old" })])
+    expect(hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/kid")?.parent_addr).toBe("desk/old")
+    const changes = hub.mirror("desk", [
+      view("me/kid", { parent_addr: "desk/old", status: { state: "working", note: "" } }),
+      view("me/lead", { was: "old" }),
+    ])
+    const stored = hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/kid")!
+    expect(stored.parent_addr).toBe("desk/lead")
+    expect(changes.find((c) => c.view.address === "ada/desk/kid")?.view).toEqual(stored)
+  })
+
   test("a mirror whose link closes a cycle is stored without parent_addr, and a malformed one is refused", () => {
     const { hub } = pair()
     hub.mirror("desk", [view("me/app", { parent_ep: null, depth: 0, parent_addr: "laptop/lead" })])

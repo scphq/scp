@@ -823,7 +823,7 @@ export class FederatedCore extends RelayCore {
               ...columns.map(([, value]) => value as SqlValue),
               id,
             )
-            this.applied({ ...row, ...Object.fromEntries(columns) })
+            this.applied({ ...(this.applying?.byId.get(id) ?? row), ...Object.fromEntries(columns) })
           }
           const change = this.diff(before, this.byId(id)!)
           if (was !== undefined) changes.push({ ...(change ?? { view: this.remoteView(this.byId(id)!), added: false, presence: true, status: false }), was })
