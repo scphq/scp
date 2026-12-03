@@ -242,6 +242,7 @@ const HOT_INDEXES = [
   `CREATE INDEX IF NOT EXISTS endpoints_revive ON endpoints (wake_tried) WHERE hibernate IS NOT NULL AND revive IS NOT NULL AND wake_ticket IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS messages_expires ON messages (expires_at)`,
   `CREATE INDEX IF NOT EXISTS endpoints_harness_session ON endpoints (harness_session) WHERE harness_session IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS deliveries_unacked ON deliveries (expires_at, endpoint) WHERE acked_at IS NULL`,
 ]
 
 export interface EndpointRow {
@@ -5069,7 +5070,7 @@ export class RelayCore {
     const viewer = options.viewer === undefined ? undefined : this.mustEndpoint(options.viewer)
     const unread: Record<string, number> = {}
     for (const { endpoint, n } of this.sql.all<{ endpoint: string; n: number }>(
-      `SELECT endpoint, COUNT(*) AS n FROM deliveries WHERE acked_at IS NULL AND expires_at > ? GROUP BY endpoint`,
+      `SELECT endpoint, COUNT(*) AS n FROM deliveries INDEXED BY deliveries_unacked WHERE acked_at IS NULL AND expires_at > ? GROUP BY endpoint`,
       this.now(),
     )) {
       const row = this.byId(endpoint)

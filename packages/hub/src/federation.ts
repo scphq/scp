@@ -314,6 +314,7 @@ export class FederatedCore extends RelayCore {
     if (!columns.includes("waking_until")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN waking_until INTEGER`)
     if (!columns.includes("mirrored_active")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN mirrored_active INTEGER`)
     this.sql.all(`CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL`)
+    this.sql.all(`CREATE INDEX IF NOT EXISTS endpoints_waking ON endpoints (waking_until) WHERE waking_until IS NOT NULL`)
     if (this.xinbox) for (const statement of XACCT_MIGRATION) this.sql.all(statement)
   }
 
@@ -1054,7 +1055,8 @@ export class FederatedCore extends RelayCore {
     return (
       one<{ at: number | null }>(
         this.sql,
-        `SELECT MIN(waking_until) AS at FROM endpoints WHERE waking_until IS NOT NULL AND remote IS NOT NULL AND token_hash IS NULL AND mirrored_presence = 'hibernated'`,
+        `SELECT MIN(waking_until) AS at FROM endpoints INDEXED BY endpoints_waking
+         WHERE waking_until IS NOT NULL AND remote IS NOT NULL AND token_hash IS NULL AND mirrored_presence = 'hibernated'`,
       )?.at ?? null
     )
   }

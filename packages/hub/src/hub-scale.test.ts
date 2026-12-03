@@ -263,4 +263,13 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
       expect(cost(op).rows).toBeGreaterThanOrEqual(MACHINES * PER_MACHINE)
     }
   })
+
+  test("the alarm check after every call and a watch's unread counts read only waking rows and unread deliveries", () => {
+    const walks = (op: string) =>
+      cost(op).steps.filter((step) => /endpoints_token \(token_hash=\?\)|^SEARCH deliveries USING INDEX deliveries_expires|deliveries_inbox$/.test(step))
+    expect(walks("next alarm")).toEqual([])
+    expect(walks("client watch")).toEqual([])
+    expect(cost("next alarm").steps).toContain("SEARCH endpoints USING INDEX endpoints_waking (waking_until>?)")
+    expect(cost("client watch").steps).toContain("SEARCH deliveries USING INDEX deliveries_unacked (expires_at>?)")
+  })
 })
