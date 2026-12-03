@@ -17,11 +17,13 @@ export interface SqlStats {
   maxParams: number
   maxStatementBytes: number
   maxValueBytes: number
+  /** with `plans`, each statement that walks a whole table (`table: statement`), once per statement text */
+  scans: string[]
 }
 
 const bytes = (value: string): number => new TextEncoder().encode(value).length
 
-const freshStats = (): SqlStats => ({ statements: 0, rows: 0, maxParams: 0, maxStatementBytes: 0, maxValueBytes: 0 })
+const freshStats = (): SqlStats => ({ statements: 0, rows: 0, maxParams: 0, maxStatementBytes: 0, maxValueBytes: 0, scans: [] })
 
 /** the `?` placeholders of `query` outside string literals and comments, each with whether a LIKE or GLOB pattern binds it */
 function placeholders(query: string): boolean[] {
@@ -44,9 +46,25 @@ function placeholders(query: string): boolean[] {
 
 /**
  * wraps `inner` so a statement Durable Object SQLite would refuse throws here too: more than 100 bound parameters, a statement over
- * 100 KB, a bound or returned value over the value cap, or a LIKE pattern over 50 bytes. `stats` counts what ran since the last reset.
+ * 100 KB, a bound or returned value over the value cap, or a LIKE pattern over 50 bytes. `stats` counts what ran since the last reset;
+ * with `plans`, it also names the statements whose query plan scans one of those tables.
  */
-export function doSql(inner: Sql, limits: typeof DO_SQL_LIMITS = DO_SQL_LIMITS): Sql & { stats: SqlStats; reset(): SqlStats } {
+export function doSql(inner: Sql, options: { limits?: typeof DO_SQL_LIMITS; plans?: string[] } = {}): Sql & { stats: SqlStats; reset(): SqlStats } {
+  const limits = options.limits ?? DO_SQL_LIMITS
+  const watched = options.plans?.length ? new RegExp(`^SCAN (${options.plans.join("|")})\\b`) : null
+  const planned = new Map<string, string[]>()
+  const scansOf = (query: string, params: SqlValue[]): string[] => {
+    let scans = planned.get(query)
+    if (!scans) {
+      const plan = /^\s*(SELECT|UPDATE|DELETE|WITH)\b/i.test(query) ? inner.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...params) : []
+      scans = plan.flatMap((row) => {
+        const hit = watched!.exec(row.detail)
+        return hit ? [`${hit[1]}: ${query.replace(/\s+/g, " ").trim().slice(0, 160)}`] : []
+      })
+      planned.set(query, scans)
+    }
+    return scans
+  }
   let stats = freshStats()
   const fail = (what: string, query: string): never => {
     throw new Error(`${what} (Durable Object SQLite refuses this): ${query.replace(/\s+/g, " ").slice(0, 200)}`)
@@ -80,6 +98,7 @@ export function doSql(inner: Sql, limits: typeof DO_SQL_LIMITS = DO_SQL_LIMITS):
           largest = Math.max(largest, size)
           if (size > limits.valueBytes) fail(`a ${size} byte result value, at most ${limits.valueBytes}`, query)
         }
+      if (watched) for (const scan of scansOf(query, params)) if (!stats.scans.includes(scan)) stats.scans.push(scan)
       stats.statements++
       stats.rows += rows.length
       stats.maxParams = Math.max(stats.maxParams, params.length)
