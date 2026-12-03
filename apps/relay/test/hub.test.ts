@@ -300,8 +300,8 @@ describe("hub alarm", () => {
         const at = line.indexOf('{"event":"relay_revalidate"');
         return at < 0 ? [] : [JSON.parse(line.slice(at)) as { grants: number; queries: number }];
       });
-      expect(checks.length).toBeGreaterThan(0);
-      expect(checks[0]).toMatchObject({ grants: 4, queries: 1 });
+      expect(checks.some((check) => check.grants === 4)).toBe(true);
+      expect(checks.every((check) => check.queries === 1)).toBe(true);
       for (const s of sockets) s.ws.close();
     } finally {
       await fast.dispose();
