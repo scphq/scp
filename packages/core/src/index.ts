@@ -156,6 +156,7 @@ export {
 export * from "./xacct"
 export { sha256Hex } from "./sha256"
 export { one, type Sql, type SqlValue } from "./sql"
+export { DO_SQL_LIMITS, doSql, type SqlStats } from "./do-sql"
 export { utf8Bytes } from "./utf8"
 
 export * from "./mcp-tools"

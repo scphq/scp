@@ -1,0 +1,91 @@
+import type { Sql, SqlValue } from "./sql"
+
+/**
+ * Durable Object SQLite's per-statement limits. The value cap is what local workerd enforces, below the documented 8 MB, so a
+ * test that passes here passes there too.
+ */
+export const DO_SQL_LIMITS = {
+  params: 100,
+  statementBytes: 100_000,
+  valueBytes: 2_000_000,
+  likePatternBytes: 50,
+} as const
+
+export interface SqlStats {
+  statements: number
+  rows: number
+  maxParams: number
+  maxStatementBytes: number
+  maxValueBytes: number
+}
+
+const bytes = (value: string): number => new TextEncoder().encode(value).length
+
+const freshStats = (): SqlStats => ({ statements: 0, rows: 0, maxParams: 0, maxStatementBytes: 0, maxValueBytes: 0 })
+
+/** the `?` placeholders of `query` outside string literals and comments, each with whether a LIKE or GLOB pattern binds it */
+function placeholders(query: string): boolean[] {
+  const marks: boolean[] = []
+  for (let i = 0; i < query.length; i++) {
+    const c = query[i]
+    if (c === "'" || c === '"') {
+      const end = query.indexOf(c, i + 1)
+      i = end < 0 ? query.length : end
+    } else if (c === "-" && query[i + 1] === "-") {
+      const end = query.indexOf("\n", i)
+      i = end < 0 ? query.length : end
+    } else if (c === "/" && query[i + 1] === "*") {
+      const end = query.indexOf("*/", i + 2)
+      i = end < 0 ? query.length : end + 1
+    } else if (c === "?") marks.push(/\b(LIKE|GLOB)\s*$/i.test(query.slice(Math.max(0, i - 16), i)))
+  }
+  return marks
+}
+
+/**
+ * wraps `inner` so a statement Durable Object SQLite would refuse throws here too: more than 100 bound parameters, a statement over
+ * 100 KB, a bound or returned value over the value cap, or a LIKE pattern over 50 bytes. `stats` counts what ran since the last reset.
+ */
+export function doSql(inner: Sql, limits: typeof DO_SQL_LIMITS = DO_SQL_LIMITS): Sql & { stats: SqlStats; reset(): SqlStats } {
+  let stats = freshStats()
+  const fail = (what: string, query: string): never => {
+    throw new Error(`${what} (Durable Object SQLite refuses this): ${query.replace(/\s+/g, " ").slice(0, 200)}`)
+  }
+  const valueBytes = (value: unknown): number => (typeof value === "string" ? bytes(value) : value instanceof Uint8Array ? value.byteLength : 0)
+  return {
+    get stats() {
+      return stats
+    },
+    reset() {
+      const was = stats
+      stats = freshStats()
+      return was
+    },
+    all<T>(query: string, ...params: SqlValue[]): T[] {
+      const length = bytes(query)
+      if (params.length > limits.params) fail(`${params.length} bound parameters, at most ${limits.params}`, query)
+      if (length > limits.statementBytes) fail(`a ${length} byte statement, at most ${limits.statementBytes}`, query)
+      const like = placeholders(query)
+      let largest = 0
+      params.forEach((param, i) => {
+        const size = valueBytes(param)
+        largest = Math.max(largest, size)
+        if (size > limits.valueBytes) fail(`a ${size} byte parameter, at most ${limits.valueBytes}`, query)
+        if (like[i] && size > limits.likePatternBytes) fail(`a ${size} byte LIKE pattern, at most ${limits.likePatternBytes}`, query)
+      })
+      const rows = inner.all<T>(query, ...params)
+      for (const row of rows as Record<string, unknown>[])
+        for (const value of Object.values(row)) {
+          const size = valueBytes(value)
+          largest = Math.max(largest, size)
+          if (size > limits.valueBytes) fail(`a ${size} byte result value, at most ${limits.valueBytes}`, query)
+        }
+      stats.statements++
+      stats.rows += rows.length
+      stats.maxParams = Math.max(stats.maxParams, params.length)
+      stats.maxStatementBytes = Math.max(stats.maxStatementBytes, length)
+      stats.maxValueBytes = Math.max(stats.maxValueBytes, largest)
+      return rows
+    },
+  }
+}
