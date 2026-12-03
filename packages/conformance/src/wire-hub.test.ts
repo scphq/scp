@@ -189,6 +189,48 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("a full mirror sends a hibernated row it leaves out offline; hello and full announcements leave out historic offline agents", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const old = "2026-01-01T00:00:00.000Z";
+      const fresh = new Date().toISOString();
+      const kept = [
+        view("live", { last_seen: old, active_at: old }),
+        view("woken", { presence: "offline", wake: "channels", last_seen: old, active_at: old }),
+        view("recent", { presence: "offline", last_seen: fresh, active_at: fresh }),
+        view("lead", { presence: "offline", last_seen: old, active_at: old }),
+        view("kid", { tree: "lead", parent_ep: "lead", depth: 1, last_seen: old, active_at: old }),
+      ];
+      const a = await bridge("alpha", [
+        ...kept,
+        view("asleep", { presence: "hibernated", wake: "hook:claude-bg", last_seen: old, active_at: old }),
+        view("gone", { presence: "offline", last_seen: old, active_at: old }),
+      ]);
+      const linked = async (machine: string) => {
+        const wire = await connect();
+        const hello = await wire.hello({ machine, bridge: true });
+        return { wire, listed: (hello.endpoints as Row[]).map((row) => row.address.slice(account.length + 1)).sort() };
+      };
+      const b = await linked("beta");
+      expect(b.listed).toEqual(["alpha/asleep", "alpha/kid", "alpha/lead", "alpha/live", "alpha/recent", "alpha/woken"]);
+      await a.close();
+      const again = await bridge("alpha");
+      await again.result("mirror", { endpoints: kept, full: true });
+      await rows(b.wire);
+      const swept = announcements(b.wire, "alpha").at(-1)!;
+      expect(swept.full).toBe(true);
+      expect(swept.endpoints.map((row) => [row.address.slice(account.length + 1), row.presence]).sort()).toEqual([
+        ["alpha/asleep", "offline"],
+        ["alpha/kid", "online"],
+        ["alpha/lead", "offline"],
+        ["alpha/live", "online"],
+        ["alpha/recent", "offline"],
+        ["alpha/woken", "offline"],
+      ]);
+      expect((await rows(b.wire)).find((row) => row.address === `${account}/alpha/gone`)?.presence).toBe("offline");
+      expect((await linked("gamma")).listed).toEqual(["alpha/kid", "alpha/lead", "alpha/live", "alpha/recent", "alpha/woken"]);
+    });
+  });
+
   test("endpoint announcements mark a different member's machine own false", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
       const b = await bridge("beta");
