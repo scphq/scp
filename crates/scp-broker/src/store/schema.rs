@@ -618,22 +618,19 @@ async fn rewrite_tree_preset(store: &dyn Storage, now_ms: i64) -> StoreResult<()
     Ok(())
 }
 
-pub async fn prune_audit(
-    store: &dyn Storage,
-    now_ms: i64,
-    keep_s: Option<i64>,
-) -> StoreResult<u64> {
+/// Deletes audit rows past `keep_s`, and refusal noise past a day. The cutoffs are taken in whole seconds from the database clock,
+/// as `audit_no_delete` takes its own, so no row the trigger still protects is ever asked for.
+pub async fn prune_audit(store: &dyn Storage, keep_s: Option<i64>) -> StoreResult<u64> {
     let Some(keep_s) = keep_s else {
         return Ok(0);
     };
-    let cutoff = now_ms.saturating_sub(keep_s.saturating_mul(1000));
     let mut removed = store
         .all(
-            "DELETE FROM audit WHERE at <= ? RETURNING id",
-            &[SqlValue::Int(cutoff)],
+            "DELETE FROM audit WHERE at <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - ? RETURNING id",
+            &[SqlValue::Int(keep_s.saturating_mul(1000))],
         )
         .await?
         .len() as u64;
-    removed += store.all("DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE event IN ('scope_refused') AND at <= ? LIMIT 5000) RETURNING id", &[SqlValue::Int(now_ms.saturating_sub(86_400_000))]).await?.len() as u64;
+    removed += store.all("DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE event IN ('scope_refused') AND at <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 86400000 LIMIT 5000) RETURNING id", &[]).await?.len() as u64;
     Ok(removed)
 }

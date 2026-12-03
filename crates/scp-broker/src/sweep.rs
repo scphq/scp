@@ -91,7 +91,6 @@ impl Core {
         self.prune_handle_bound(now).await?;
         crate::store::schema::prune_audit(
             self.store.as_ref(),
-            now,
             self.limits.get("auditKeepS").map(|value| value as i64),
         )
         .await?;

@@ -400,6 +400,72 @@ async fn failed_tree_rewrite_rolls_back_data_and_audits() {
     temp.close().await;
 }
 
+fn clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+}
+
+/// waits until the clock is well inside a second
+async fn mid_second() -> i64 {
+    loop {
+        let now = clock_ms();
+        if (100..500).contains(&(now % 1000)) {
+            return now;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn audit_retention_keeps_rows_the_trigger_still_protects_within_the_second() {
+    let temp = TempStore::new().await;
+    migrate(temp.store.as_ref(), clock_ms())
+        .await
+        .expect("migrate");
+    let day = 86_400_000;
+    let mut settled = 0;
+    for attempt in 0..10 {
+        let now = mid_second().await;
+        let (edge, noise) = (format!("edge-{attempt}"), "scope_refused");
+        for (at, event) in [(now - 30 * day, edge.as_str()), (now - day, noise)] {
+            temp.store
+                .all(
+                    "INSERT INTO audit (at, event, ref) VALUES (?, ?, ?)",
+                    &[
+                        SqlValue::Int(at),
+                        SqlValue::Text(event.into()),
+                        SqlValue::Text(format!("attempt-{attempt}")),
+                    ],
+                )
+                .await
+                .expect("audit row");
+        }
+        let pruned = prune_audit(temp.store.as_ref(), Some(30 * 86_400)).await;
+        if clock_ms() / 1000 != now / 1000 {
+            continue;
+        }
+        pruned.expect("a prune inside the second the rows reach their cutoff");
+        assert_eq!(
+            temp.store
+                .read(
+                    "SELECT count(*) AS n FROM audit WHERE ref = ?",
+                    &[SqlValue::Text(format!("attempt-{attempt}"))],
+                )
+                .await
+                .expect("remaining")[0]["n"],
+            SqlValue::Int(2)
+        );
+        settled += 1;
+        if settled == 3 {
+            break;
+        }
+    }
+    assert!(settled > 0, "no attempt finished inside its second");
+    temp.close().await;
+}
+
 #[tokio::test]
 async fn audit_retention_honors_forever_noise_limit_and_append_only_trigger() {
     let temp = TempStore::new().await;
@@ -424,25 +490,25 @@ async fn audit_retention_honors_forever_noise_limit_and_append_only_trigger() {
     }
     temp.store.all("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5001) INSERT INTO audit (at, event) SELECT ?, 'scope_refused' FROM n", &[SqlValue::Int(now - 2 * day)]).await.expect("noise backlog");
     assert_eq!(
-        prune_audit(temp.store.as_ref(), now, None)
+        prune_audit(temp.store.as_ref(), None)
             .await
             .expect("keep forever"),
         0
     );
     assert_eq!(
-        prune_audit(temp.store.as_ref(), now, Some(30 * 86_400))
+        prune_audit(temp.store.as_ref(), Some(30 * 86_400))
             .await
             .expect("first prune"),
         5001
     );
     assert_eq!(
-        prune_audit(temp.store.as_ref(), now, Some(30 * 86_400))
+        prune_audit(temp.store.as_ref(), Some(30 * 86_400))
             .await
             .expect("second prune"),
         1
     );
     assert_eq!(
-        prune_audit(temp.store.as_ref(), now, Some(30 * 86_400))
+        prune_audit(temp.store.as_ref(), Some(30 * 86_400))
             .await
             .expect("empty prune"),
         0
