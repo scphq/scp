@@ -223,6 +223,24 @@ impl Endpoints {
         Ok(self.snapshot(store).await?.rows.get(id).cloned())
     }
 
+    /// gives the cached row of endpoint `id` the `last_seen` a store keeps for it unwritten
+    pub async fn seen(&self, id: &str, at: i64) {
+        let mut cache = self.cache.lock().await;
+        if !cache.loaded {
+            return;
+        }
+        let Some(row) = cache
+            .rows
+            .get(id)
+            .filter(|row| row.get("last_seen") != Some(&SqlValue::Int(at)))
+        else {
+            return;
+        };
+        let mut row = Row::clone(row);
+        row.insert("last_seen".to_owned(), SqlValue::Int(at));
+        Arc::make_mut(&mut cache.rows).insert(id.to_owned(), Arc::new(row));
+    }
+
     pub async fn snapshot(&self, store: &dyn Storage) -> StoreResult<Snapshot> {
         let mut cache = self.cache.lock().await;
         let writes = store.writes();

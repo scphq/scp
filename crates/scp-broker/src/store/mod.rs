@@ -109,6 +109,20 @@ pub trait Storage: Send + Sync {
     fn writes(&self) -> Option<u64> {
         None
     }
+    /// sets endpoint `id`'s `last_seen` to `at`. True when the store keeps it to write later: until then every row it returns
+    /// carries it, and it is written before any statement that names `last_seen`, any transaction and any pinned read.
+    async fn touch(&self, id: &str, at: i64) -> StoreResult<bool> {
+        self.all(
+            "UPDATE endpoints SET last_seen = ? WHERE id = ?",
+            &[SqlValue::Int(at), SqlValue::Text(id.to_owned())],
+        )
+        .await?;
+        Ok(false)
+    }
+    /// writes the touches the store keeps
+    async fn flush(&self) -> StoreResult<()> {
+        Ok(())
+    }
 }
 
 /// The count behind [`Storage::writes`].

@@ -27,6 +27,8 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 const PRESENCE_PASS: Duration = Duration::from_secs(60);
 /// how often held judge verdicts are swept
 const JUDGE_PASS: Duration = Duration::from_secs(2);
+/// how long a `last_seen` the store keeps may stay unwritten
+const TOUCH_PASS: Duration = Duration::from_secs(1);
 /// how long shutdown waits for the core, the chores and the connections before it stops without them
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 /// how long the core may stay held before the broker logs who took it last
@@ -254,6 +256,11 @@ impl Broker {
             connections.abort_all();
             while connections.join_next().await.is_some() {}
         }
+        if let Ok(core) = tokio::time::timeout(SHUTDOWN_WAIT / 3, self.core.lock()).await
+            && let Err(error) = core.store.flush().await
+        {
+            tracing::error!(%error, "touch write failed");
+        }
         if self.owns_socket().await {
             let _ = tokio::fs::remove_file(&self.paths.socket).await;
         }
@@ -274,11 +281,21 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
     sweeper.tick().await;
     let mut presence = tokio::time::interval(PRESENCE_PASS);
     let mut judge = tokio::time::interval(JUDGE_PASS);
+    let mut touches = tokio::time::interval(TOUCH_PASS);
+    touches.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = stopping.changed() => return,
+            _ = touches.tick() => {
+                if let Err(error) = core.lock().await.store.flush().await {
+                    tracing::error!(%error, "touch write failed");
+                }
+            },
             _ = presence.tick() => {
                 let core = core.lock().await;
+                if let Err(error) = core.store.flush().await {
+                    tracing::error!(%error, "touch write failed");
+                }
                 match core.wakeable().await {
                     Ok(ids) => for id in ids { core.wakers.kick(&id); },
                     Err(error) => tracing::error!(%error, "wake pass failed"),
