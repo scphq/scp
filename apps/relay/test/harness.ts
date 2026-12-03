@@ -36,6 +36,8 @@ export interface Relay {
   mf: Miniflare;
   origin: string;
   mails: Mail[];
+  /** every line the Worker logged */
+  logs: string[];
   fetch(path: string, init?: RequestInit): Promise<Response>;
   /** the loopback origin Miniflare listens on, for real sockets */
   listening(): Promise<string>;
@@ -54,6 +56,7 @@ export interface RelayOptions {
 
 export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
   const mails: Mail[] = [];
+  const logs: string[] = [];
   let buffered = "";
   const mf = new Miniflare({
     modules: true,
@@ -79,6 +82,7 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
         for (let i = buffered.indexOf("\n"); i >= 0; i = buffered.indexOf("\n")) {
           const line = buffered.slice(0, i);
           buffered = buffered.slice(i + 1);
+          logs.push(line);
           const at = line.indexOf("scp-relay mail ");
           if (at >= 0) mails.push(JSON.parse(line.slice(at + "scp-relay mail ".length)) as Mail);
         }
@@ -106,6 +110,7 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     mf,
     origin,
     mails,
+    logs,
     fetch(path, init = {}) {
       // Bun's fetch skips the undici dispatcher that sets this, so the Worker would see the loopback URL
       const headers = new Headers(init.headers as ConstructorParameters<typeof Headers>[0]);

@@ -277,7 +277,9 @@ export class OrgHub extends DurableObject<Env> {
   /** revalidates every socket's grant against D1, sweeps, and deletes the storage of an org idle long enough */
   override async alarm(): Promise<void> {
     if (!(await this.ready())) return;
-    const next = await this.hub.alarm(grantChecker(this.env.DB, Date.now()));
+    const check = grantChecker(this.env.DB, Date.now());
+    const next = await this.hub.alarm(check);
+    if (check.grants) console.log(JSON.stringify({ event: "relay_revalidate", org: this.org, grants: check.grants, queries: check.queries }));
     if (this.hub.purgeDue()) {
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();

@@ -259,6 +259,56 @@ describe("org hub", () => {
   });
 });
 
+describe("hub alarm", () => {
+  test("the hosted alarm revalidates many credentials against D1 and closes only the revoked one", async () => {
+    const fast = await startRelay({ bindings: { SCP_LIMITS: JSON.stringify({ revalidateMs: 500 }) } });
+    try {
+      const owner = new Browser(fast);
+      await owner.signIn("alarm-owner@example.com");
+      await owner.post("/orgs", { handle: "alarmco" });
+      await owner.get("/orgs/alarmco");
+      const origin = (await fast.listening()).replace(/^http/, "ws");
+      const sockets: { ws: WebSocket; closed: number | null }[] = [];
+      for (let i = 0; i < 4; i++) {
+        const start = (await (
+          await fast.fetch("/v1/device/code", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ label: `box-${i}` }) })
+        ).json()) as { device_code: string; verification_uri_complete: string };
+        const link = new URL(start.verification_uri_complete);
+        const page = await (await owner.get(link.pathname + link.search)).text();
+        await owner.post("/device", { ...formOf(page, "/device"), action: "approve" });
+        const issued = await fast.fetch("/v1/device/token", { method: "POST", body: JSON.stringify({ device_code: start.device_code }) });
+        const token = ((await issued.json()) as { access_token: string }).access_token;
+        const ws = new WebSocket(`${origin}/v1/relay/ws`, { headers: { authorization: `Bearer ${token}` } } as never);
+        const socket = { ws, closed: null as number | null };
+        ws.addEventListener("close", (event) => {
+          socket.closed = event.code;
+        });
+        await new Promise<void>((resolve) => ws.addEventListener("open", () => resolve()));
+        const hello = new Promise<void>((resolve) => ws.addEventListener("message", () => resolve(), { once: true }));
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { protocol: PROTOCOL, machine: `box-${i}`, bridge: true } }));
+        await hello;
+        sockets.push(socket);
+      }
+      const db = await fast.mf.getD1Database("DB");
+      const { results } = await db.prepare("SELECT id FROM device_credentials ORDER BY created_at").all<{ id: string }>();
+      await db.prepare("UPDATE device_credentials SET revoked_at = ? WHERE id = ?").bind(Date.now(), results[1]!.id).run();
+      await waitFor(() => sockets[1]!.closed !== null, "the revoked socket to close");
+      expect(sockets[1]!.closed).toBe(1008);
+      await Bun.sleep(1500);
+      expect(sockets.map((s) => s.closed)).toEqual([null, 1008, null, null]);
+      const checks = fast.logs.flatMap((line) => {
+        const at = line.indexOf('{"event":"relay_revalidate"');
+        return at < 0 ? [] : [JSON.parse(line.slice(at)) as { grants: number; queries: number }];
+      });
+      expect(checks.length).toBeGreaterThan(0);
+      expect(checks[0]).toMatchObject({ grants: 4, queries: 1 });
+      for (const s of sockets) s.ws.close();
+    } finally {
+      await fast.dispose();
+    }
+  });
+});
+
 describe("org overview", () => {
   test("a fresh org shows the onboarding commands, and its page loads the refresh script", async () => {
     const owner = new Browser(relay);

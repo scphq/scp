@@ -70,10 +70,12 @@ function holds(grant: HubGrant, auth: AuthResult | undefined, now: number): bool
  * {@link grantValid} for the hub's alarm: the grants asked about in one tick are checked together, with one D1 query per credential
  * kind, so an org's count of open credentials never meets the per-invocation query cap
  */
-export function grantChecker(db: D1Database, now: number): (grant: HubGrant) => Promise<boolean> {
+export function grantChecker(db: D1Database, now: number): GrantChecker {
   type Ask = { grant: HubGrant; resolve: (valid: boolean) => void; reject: (error: unknown) => void };
   let queue: Ask[] | null = null;
   const flush = async (batch: Ask[]) => {
+    checker.grants += batch.length;
+    checker.queries += new Set(batch.map((entry) => credentialOf(entry.grant).kind)).size;
     try {
       const results = await revalidateAll(
         db,
@@ -88,20 +90,27 @@ export function grantChecker(db: D1Database, now: number): (grant: HubGrant) => 
       for (const { reject } of batch) reject(error);
     }
   };
-  return (grant) => {
-    if (grant.expiresAt <= now) return Promise.resolve(false);
-    if (grant.tokenId.startsWith("oauth_")) return Promise.resolve(true);
-    return new Promise((resolve, reject) => {
-      let batch = queue;
-      if (!batch) {
-        const open: Ask[] = [];
-        batch = queue = open;
-        queueMicrotask(() => {
-          queue = null;
-          void flush(open);
-        });
-      }
-      batch.push({ grant, resolve, reject });
-    });
-  };
+  const checker: GrantChecker = Object.assign(
+    (grant: HubGrant): Promise<boolean> => {
+      if (grant.expiresAt <= now) return Promise.resolve(false);
+      if (grant.tokenId.startsWith("oauth_")) return Promise.resolve(true);
+      return new Promise((resolve, reject) => {
+        let batch = queue;
+        if (!batch) {
+          const open: Ask[] = [];
+          batch = queue = open;
+          queueMicrotask(() => {
+            queue = null;
+            void flush(open);
+          });
+        }
+        batch.push({ grant, resolve, reject });
+      });
+    },
+    { grants: 0, queries: 0 },
+  );
+  return checker;
 }
+
+/** a grant check for one alarm, counting the grants it checked against D1 and the queries that took */
+export type GrantChecker = ((grant: HubGrant) => Promise<boolean>) & { grants: number; queries: number };
