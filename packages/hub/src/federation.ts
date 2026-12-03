@@ -576,8 +576,8 @@ export class FederatedCore extends RelayCore {
     const base = super.activeSql(since)
     const seen = [...this.observed].flatMap(([id, at]) => (at >= since ? [id] : []))
     return {
-      sql: `(remote IS NOT NULL OR ${base.sql}${seen.length ? ` OR id IN (${seen.map(() => "?").join(", ")})` : ""})`,
-      params: [...base.params, ...seen],
+      sql: `(remote IS NOT NULL OR ${base.sql}${seen.length ? ` OR id IN (SELECT value FROM json_each(?))` : ""})`,
+      params: [...base.params, ...(seen.length ? [JSON.stringify(seen)] : [])],
     }
   }
 

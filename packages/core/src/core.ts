@@ -3907,10 +3907,10 @@ export class RelayCore {
     const ids = [endpoint, ...subagents.keys()]
     const rows = this.sql.all<MessageRow & { seq: number; delivered_to: string }>(
       `SELECT m.*, d.seq AS seq, d.endpoint AS delivered_to FROM deliveries d JOIN messages m ON m.id = d.message_id
-       WHERE d.endpoint IN (${ids.map(() => "?").join(", ")}) AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL
+       WHERE d.endpoint IN (SELECT value FROM json_each(?)) AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL
        AND (d.offered_until IS NULL OR d.offered_until <= ?)
        ORDER BY d.seq LIMIT ?`,
-      ...ids,
+      JSON.stringify(ids),
       now,
       now,
       limit,
@@ -4089,11 +4089,11 @@ export class RelayCore {
     const rows = this.sql.all<MessageRow & { seq: number }>(
       `SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.endpoint = ? AND d.expires_at > ? AND d.restated_at IS NULL AND (d.acked_at IS NULL OR d.injected_at >= ?)
-       AND m.from_ep IN (${senders.map(() => "?").join(", ")}) ORDER BY d.seq LIMIT ?`,
+       AND m.from_ep IN (SELECT value FROM json_each(?)) ORDER BY d.seq LIMIT ?`,
       me.id,
       now,
       tool,
-      ...senders,
+      JSON.stringify(senders),
       LIMITS.inboxPage,
     )
     return rows.filter((row) => this.kinship(this.byId(row.from_ep), me, row.created_at).relation === "parent")
@@ -4336,11 +4336,11 @@ export class RelayCore {
       where: `FROM deliveries d JOIN messages m ON m.id = d.message_id
         WHERE d.endpoint = ? AND d.acked_at IS NULL AND d.expires_at > ?
         ${fresh ? "AND d.injected_at IS NULL AND (d.offered_until IS NULL OR d.offered_until <= ?)" : ""}
-        ${paced.length ? `AND m.from_ep NOT IN (${paced.map(() => "?").join(", ")})` : ""}
+        ${paced.length ? `AND m.from_ep NOT IN (SELECT value FROM json_each(?))` : ""}
         AND (EXISTS (SELECT 1 FROM grants g WHERE g.issuer = d.endpoint AND g.spawn = 1 AND g.no_push IS NULL AND g.used_by = m.from_ep AND g.created_at >= ?
           AND m.created_at >= g.created_at AND (g.revoked_at IS NULL OR m.created_at <= g.revoked_at))
           OR (m.from_ep = ? AND m.kind = 'message' AND m.body LIKE 'worker %' AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.handback = m.id AND g.no_push = 1)))`,
-      params: [me.id, now, ...(fresh ? [now] : []), ...paced, me.spawned_at ?? 0, system],
+      params: [me.id, now, ...(fresh ? [now] : []), ...(paced.length ? [JSON.stringify(paced)] : []), me.spawned_at ?? 0, system],
     }
   }
 
@@ -5035,9 +5035,9 @@ export class RelayCore {
       summary: string | null
       agent: string | null
     }>(
-      `SELECT * FROM activity WHERE id > ? ${options.endpoint ? "AND endpoint = ?" : ""} ${visible ? `AND endpoint IN (${visible.map(() => "?").join(", ") || "NULL"})` : ""}
+      `SELECT * FROM activity WHERE id > ? ${options.endpoint ? "AND endpoint = ?" : ""} ${visible ? `AND endpoint IN (SELECT value FROM json_each(?))` : ""}
        ORDER BY id ${options.since ? "ASC" : "DESC"} LIMIT ?`,
-      ...([Math.max(0, Math.floor(options.since ?? 0)), ...(options.endpoint ? [options.endpoint] : []), ...(visible ?? []), limit] as SqlValue[]),
+      ...([Math.max(0, Math.floor(options.since ?? 0)), ...(options.endpoint ? [options.endpoint] : []), ...(visible ? [JSON.stringify(visible)] : []), limit] as SqlValue[]),
     )
     const names = this.names()
     const ordered = options.since ? rows : rows.reverse()
@@ -5425,11 +5425,11 @@ export class RelayCore {
     return this.sql.all<{ id: string; acked_at: number; deferred_ack: number | null }>(
       `SELECT m.id, d.acked_at, d.deferred_ack FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.endpoint = ? AND m.from_ep = ? AND m.created_at >= ? AND d.acked_at IS NOT NULL
-       ${unapplied.length ? `AND m.id NOT IN (${unapplied.map(() => "?").join(", ")})` : ""} ORDER BY d.seq LIMIT ?`,
+       ${unapplied.length ? `AND m.id NOT IN (SELECT value FROM json_each(?))` : ""} ORDER BY d.seq LIMIT ?`,
       spender.id,
       grant.issuer,
       grant.created_at,
-      ...unapplied,
+      ...(unapplied.length ? [JSON.stringify(unapplied)] : []),
       LIMITS.inboxPage,
     )
   }
@@ -5784,12 +5784,12 @@ export class RelayCore {
     return this.sql.all<MessageRow & { seq: number }>(
       `SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.endpoint = ? AND m.from_ep = ? AND d.expires_at > ? AND m.created_at >= ?
-       AND (d.acked_at IS NULL OR m.id IN (${ids.map(() => "?").join(", ") || "NULL"})) ORDER BY d.seq LIMIT ?`,
+       AND (d.acked_at IS NULL OR m.id IN (SELECT value FROM json_each(?))) ORDER BY d.seq LIMIT ?`,
       spender.id,
       grant.issuer,
       now,
       grant.created_at,
-      ...ids,
+      JSON.stringify(ids),
       LIMITS.inboxPage,
     )
   }
@@ -5816,9 +5816,9 @@ export class RelayCore {
       if (p.take === true && spender.harness_session && rows.length) {
         this.sql.all(`UPDATE endpoints SET hook_seen = NULL WHERE id = ?`, spender.id)
         this.sql.all(
-          `UPDATE deliveries SET acked_at = ? WHERE seq IN (${rows.map(() => "?").join(", ")}) AND acked_at IS NULL`,
+          `UPDATE deliveries SET acked_at = ? WHERE seq IN (SELECT value FROM json_each(?)) AND acked_at IS NULL`,
           now,
-          ...rows.map((row) => row.seq),
+          JSON.stringify(rows.map((row) => row.seq)),
         )
         this.audit("ack", spender.id, null, { count: rows.length, by: this.address(me) })
       }
