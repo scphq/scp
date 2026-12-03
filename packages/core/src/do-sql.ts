@@ -19,11 +19,13 @@ export interface SqlStats {
   maxValueBytes: number
   /** with `plans`, each statement that walks a whole table (`table: statement`), once per statement text */
   scans: string[]
+  /** with `plans`, each distinct step that reads one of those tables (`SCAN t ...` or `SEARCH t USING ...`) */
+  steps: string[]
 }
 
 const bytes = (value: string): number => new TextEncoder().encode(value).length
 
-const freshStats = (): SqlStats => ({ statements: 0, rows: 0, maxParams: 0, maxStatementBytes: 0, maxValueBytes: 0, scans: [] })
+const freshStats = (): SqlStats => ({ statements: 0, rows: 0, maxParams: 0, maxStatementBytes: 0, maxValueBytes: 0, scans: [], steps: [] })
 
 /** the `?` placeholders of `query` outside string literals and comments, each with whether a LIKE or GLOB pattern binds it */
 function placeholders(query: string): boolean[] {
@@ -51,19 +53,18 @@ function placeholders(query: string): boolean[] {
  */
 export function doSql(inner: Sql, options: { limits?: typeof DO_SQL_LIMITS; plans?: string[] } = {}): Sql & { stats: SqlStats; reset(): SqlStats } {
   const limits = options.limits ?? DO_SQL_LIMITS
-  const watched = options.plans?.length ? new RegExp(`^SCAN (${options.plans.join("|")})\\b`) : null
-  const planned = new Map<string, string[]>()
-  const scansOf = (query: string, params: SqlValue[]): string[] => {
-    let scans = planned.get(query)
-    if (!scans) {
-      const plan = /^\s*(SELECT|UPDATE|DELETE|WITH)\b/i.test(query) ? inner.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...params) : []
-      scans = plan.flatMap((row) => {
-        const hit = watched!.exec(row.detail)
-        return hit ? [`${hit[1]}: ${query.replace(/\s+/g, " ").trim().slice(0, 160)}`] : []
-      })
-      planned.set(query, scans)
+  const watched = options.plans?.length ? new RegExp(`^(SCAN|SEARCH) (${options.plans.join("|")})\\b`) : null
+  const planned = new Map<string, { scans: string[]; steps: string[] }>()
+  const planOf = (query: string, params: SqlValue[]): { scans: string[]; steps: string[] } => {
+    let plan = planned.get(query)
+    if (!plan) {
+      const rows = /^\s*(SELECT|UPDATE|DELETE|WITH)\b/i.test(query) ? inner.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...params) : []
+      const steps = rows.flatMap((row) => (watched!.test(row.detail) ? [row.detail] : []))
+      const text = query.replace(/\s+/g, " ").trim().slice(0, 160)
+      plan = { steps, scans: steps.flatMap((step) => (step.startsWith("SCAN ") ? [`${step.split(" ")[1]}: ${text}`] : [])) }
+      planned.set(query, plan)
     }
-    return scans
+    return plan
   }
   let stats = freshStats()
   const fail = (what: string, query: string): never => {
@@ -98,7 +99,11 @@ export function doSql(inner: Sql, options: { limits?: typeof DO_SQL_LIMITS; plan
           largest = Math.max(largest, size)
           if (size > limits.valueBytes) fail(`a ${size} byte result value, at most ${limits.valueBytes}`, query)
         }
-      if (watched) for (const scan of scansOf(query, params)) if (!stats.scans.includes(scan)) stats.scans.push(scan)
+      if (watched) {
+        const plan = planOf(query, params)
+        for (const scan of plan.scans) if (!stats.scans.includes(scan)) stats.scans.push(scan)
+        for (const step of plan.steps) if (!stats.steps.includes(step)) stats.steps.push(step)
+      }
       stats.statements++
       stats.rows += rows.length
       stats.maxParams = Math.max(stats.maxParams, params.length)
