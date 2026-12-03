@@ -499,7 +499,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     },
     log,
   }
-  if (options.bridge) bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks })
+  if (options.bridge) bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, now: options.now })
   else if (options.link) bridge = options.link({ core, hooks: remoteHooks, send: (from, params, origin) => judge.send(from, params, origin, deliver) })
   wakers = startWakers({
     core,
