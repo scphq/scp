@@ -255,6 +255,8 @@ export interface Delivery {
 }
 
 const machinePart = (remote: string): string => remote.slice(0, remote.indexOf("/"))
+/** the bounds of every text that starts with `prefix`, so a range on an indexed column finds them without a scan */
+const prefixRange = (prefix: string): [string, string] => [prefix, prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1)]
 /** a stand-in for another account's sender, `@<account>/...`: never a machine of this account */
 const isForeign = (remote: string): boolean => remote.startsWith("@")
 const foreignOf = (remote: string): string => remote.slice(1, remote.indexOf("/"))
@@ -980,11 +982,16 @@ export class FederatedCore extends RelayCore {
 
   /** every live row of other machines (or of one machine), as views with their machine; with `reachable`, not the ones no peer can reach unless `keep` names one or a kept row sits under it */
   remoteViews(filter: { except?: string; machine?: string; reachable?: boolean; keep?: Set<string> } = {}): RemoteView[] {
+    return this.pass(() => this.remoteViewsNow(filter))
+  }
+
+  private remoteViewsNow(filter: Parameters<FederatedCore["remoteViews"]>[0] & {}): RemoteView[] {
     const now = this.now()
     const rows =
       filter.machine === undefined
         ? this.sql.all<FederatedRow>(`SELECT * FROM endpoints WHERE remote IS NOT NULL ORDER BY remote`)
-        : this.sql.all<FederatedRow>(`SELECT * FROM endpoints WHERE substr(remote, 1, ?) = ? ORDER BY remote`, filter.machine.length + 1, `${filter.machine}/`)
+        : this.sql.all<FederatedRow>(`SELECT * FROM endpoints WHERE remote >= ? AND remote < ? ORDER BY remote`, ...prefixRange(`${filter.machine}/`))
+    this.known(rows)
     const listed = rows.filter(
       (row) => (!filter.except || machinePart(row.remote!) !== filter.except) && (!filter.machine || machinePart(row.remote!) === filter.machine),
     )
