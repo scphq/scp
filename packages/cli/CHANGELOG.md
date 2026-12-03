@@ -1,5 +1,11 @@
 # @scp-dev/cli
 
+## 1.8.15
+
+### Patch Changes
+
+- b042098: The native broker takes less time under its lock for each session claim: a claim checks the exited hook processes from the endpoint rows it already keeps, and placing a new endpoint skips building scope state it does not read.
+
 ## 1.8.14
 
 ### Patch Changes
