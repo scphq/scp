@@ -317,7 +317,15 @@ export class FederatedCore extends RelayCore {
     if (!columns.includes("mirrored_active")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN mirrored_active INTEGER`)
     this.sql.all(`CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS endpoints_waking ON endpoints (waking_until) WHERE waking_until IS NOT NULL`)
+    this.sql.all(`CREATE INDEX IF NOT EXISTS deliveries_unacked ON deliveries (expires_at, endpoint) WHERE acked_at IS NULL`)
     if (this.xinbox) for (const statement of XACCT_MIGRATION) this.sql.all(statement)
+  }
+
+  protected override unreadCounts(now: number): { endpoint: string; n: number }[] {
+    return this.sql.all(
+      `SELECT endpoint, COUNT(*) AS n FROM deliveries INDEXED BY deliveries_unacked WHERE acked_at IS NULL AND expires_at > ? GROUP BY endpoint`,
+      now,
+    )
   }
 
   /** with xinbox, a delivery takes the next seq past xinbox's too, so a bridge's replay and ack cursor stay one space */
