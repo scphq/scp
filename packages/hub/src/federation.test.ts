@@ -691,10 +691,7 @@ describe("links across machines", () => {
     const { hub } = pair()
     hub.mirror("desk", [view("me/old"), view("me/kid", { parent_addr: "desk/old" })])
     expect(hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/kid")?.parent_addr).toBe("desk/old")
-    const changes = hub.mirror("desk", [
-      view("me/kid", { parent_addr: "desk/old", status: { state: "working", note: "" } }),
-      view("me/lead", { was: "old" }),
-    ])
+    const changes = hub.mirror("desk", [view("me/kid", { parent_addr: "desk/old", status: { state: "working", note: "" } }), view("me/lead", { was: "old" })])
     const stored = hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/kid")!
     expect(stored.parent_addr).toBe("desk/lead")
     expect(changes.find((c) => c.view.address === "ada/desk/kid")?.view).toEqual(stored)
