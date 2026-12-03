@@ -53,6 +53,48 @@ impl AccountHub {
         }
         view
     }
+    /// a mirrored agent its machine no longer shows reachable: historic, offline, not hibernated and with no wake, as a full mirror leaves one out
+    pub(super) fn unreachable(&self, e: &Endpoint, now: i64) -> bool {
+        let f = fields(e);
+        e.kind == "agent"
+            && e.token_hash.is_none()
+            && !matches!(string(&f, "presence"), "online" | "idle" | "hibernated")
+            && f["wake"]
+                .as_str()
+                .is_none_or(|wake| wake == "none" || wake.starts_with("hook:"))
+            && self.historic(e, now)
+    }
+    /// `endpoints` but the agents no peer can reach, unless `keep` names one or a kept row sits under it on its machine
+    pub(super) fn reachable_rows<'a>(
+        &self,
+        endpoints: &'a [Endpoint],
+        keep: impl Fn(&Endpoint) -> bool,
+    ) -> Vec<&'a Endpoint> {
+        let now = crate::now_ms();
+        let by_handle: std::collections::HashMap<(&str, &str), &Endpoint> = endpoints
+            .iter()
+            .map(|e| ((e.machine.as_str(), e.handle.as_str()), e))
+            .collect();
+        let mut kept: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in endpoints {
+            if self.unreachable(e, now) && !keep(e) {
+                continue;
+            }
+            let mut at = Some(e);
+            while let Some(row) = at {
+                if !kept.insert(row.id.as_str()) {
+                    break;
+                }
+                at = fields(row)["parent_ep"]
+                    .as_str()
+                    .and_then(|parent| by_handle.get(&(row.machine.as_str(), parent)).copied());
+            }
+        }
+        endpoints
+            .iter()
+            .filter(|e| kept.contains(e.id.as_str()))
+            .collect()
+    }
     pub(super) fn notification(socket: &SocketHandle, method: &str, params: &Value) {
         socket.send(json!({"jsonrpc":"2.0","method":method,"params":params}).to_string());
     }
@@ -156,7 +198,9 @@ impl AccountHub {
                         .push((e.id.clone(), crate::now_ms()));
                     adopted.push(e.id.clone());
                 }
-                e.last_seen = Some(crate::now_ms());
+                if changed || direct {
+                    e.last_seen = Some(crate::now_ms());
+                }
                 if changed {
                     updated.push(self.view(&e));
                 }

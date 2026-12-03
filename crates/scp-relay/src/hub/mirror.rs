@@ -286,14 +286,21 @@ impl AccountHub {
                     }
                 }
             }
-            if full
-                && e.machine == c.machine
-                && e.token_hash.is_none()
-                && !seen.contains(&e.handle)
-                && matches!(string(&f, "presence"), "online" | "idle")
+            if full && e.machine == c.machine && e.token_hash.is_none() && !seen.contains(&e.handle)
             {
-                f["presence"] = json!("offline");
-                e.last_seen = Some(now);
+                match string(&f, "presence") {
+                    "online" | "idle" => {
+                        f["presence"] = json!("offline");
+                        e.last_seen = Some(now);
+                    }
+                    "hibernated" => {
+                        f["presence"] = json!("offline");
+                        if let Some(o) = f.as_object_mut() {
+                            o.remove("waking_until");
+                        }
+                    }
+                    _ => {}
+                }
             }
             e.fields = f.to_string();
         }
@@ -327,10 +334,16 @@ impl AccountHub {
             self.syncs.insert(c.machine.clone(), state);
         }
         let announced = if full {
-            self.store
+            let rows = self
+                .store
                 .endpoints(&self.account_id, Some(&c.machine))
-                .await?
+                .await?;
+            let moved: HashSet<&str> = notifications
                 .iter()
+                .filter_map(|v| v["id"].as_str())
+                .collect();
+            self.reachable_rows(&rows, |e| moved.contains(e.id.as_str()))
+                .into_iter()
                 .map(|e| self.view(e))
                 .collect()
         } else {

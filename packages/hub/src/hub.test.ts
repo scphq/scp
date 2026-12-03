@@ -250,6 +250,87 @@ describe("machines", () => {
     expect([last.machine, last.full, last.endpoints.map((e: any) => [e.address, e.presence])]).toEqual(["desk", false, [["ada/desk/review", "offline"]]])
   })
 
+  test("a hibernated row an intact full mirror leaves out goes offline; a delta or a broken sync leaves it hibernated", async () => {
+    const { bridge, ok } = setup()
+    const sleeper = { address: "me/sleeper", presence: "hibernated", wake: "hook:claude-bg" }
+    const laptop = await bridge("laptop", [{ address: "me/impl" }, sleeper])
+    const desk = await bridge("desk", [{ address: "me/review" }])
+    const presence = async () => (await ok(desk, "list", { all: true })).endpoints.find((e: any) => e.address === "ada/laptop/sleeper").presence
+    await ok(laptop, "mirror", { full: false, endpoints: [{ address: "me/impl", kind: "agent", presence: "online" }] })
+    expect(await presence()).toBe("hibernated")
+    await ok(laptop, "mirror", { full: true, endpoints: [{ address: "me/impl", kind: "agent", presence: "online" }], sync: { id: "s1", part: 2, parts: 2 } })
+    expect(await presence()).toBe("hibernated")
+    desk.frames = []
+    await ok(laptop, "mirror", { full: true, endpoints: [{ address: "me/impl", kind: "agent", presence: "online" }] })
+    expect(await presence()).toBe("offline")
+    expect(
+      desk
+        .pushes("endpoints")
+        .at(-1)
+        .endpoints.map((e: any) => [e.address, e.presence]),
+    ).toEqual([
+      ["ada/laptop/impl", "online"],
+      ["ada/laptop/sleeper", "offline"],
+    ])
+  })
+
+  test("a bridge's hello and a full announcement leave out historic offline agents, but not hibernated, woken or live ones or their parents", async () => {
+    const { bridge, ok, clock } = setup()
+    const at = new Date(START).toISOString()
+    const agents = [
+      { address: "me/gone", presence: "offline", active_at: at },
+      { address: "me/asleep", presence: "hibernated", wake: "hook:claude-bg", active_at: at },
+      { address: "me/woken", presence: "offline", wake: "channels", active_at: at },
+      { address: "me/live", presence: "online", active_at: at },
+      { address: "me/lead", presence: "offline", active_at: at },
+      { address: "me/kid", presence: "online", active_at: at, tree: "lead", parent_ep: "lead", depth: 1 },
+    ]
+    const laptop = await bridge("laptop", agents)
+    const early = await bridge("early", [])
+    expect(early.frames.find((f) => f.result?.machine === "early")!.result.endpoints.map((e: any) => e.address)).toContain("ada/laptop/gone")
+    clock.now += HUB_LIMITS.historicAfterS * 1000
+    const desk = await bridge("desk", [{ address: "me/review" }])
+    const hello = desk.frames.find((f) => f.result?.machine === "desk")!.result
+    expect(hello.endpoints.map((e: any) => e.address).sort()).toEqual([
+      "ada/laptop/asleep",
+      "ada/laptop/kid",
+      "ada/laptop/lead",
+      "ada/laptop/live",
+      "ada/laptop/woken",
+    ])
+    desk.frames = []
+    await ok(laptop, "mirror", {
+      full: true,
+      endpoints: agents.slice(1).map((a) => ({ kind: "agent", harness: "claude-code", parent_ep: null, depth: 0, ...a })),
+    })
+    expect(
+      desk
+        .pushes("endpoints")
+        .at(-1)
+        .endpoints.map((e: any) => e.address)
+        .sort(),
+    ).toEqual(["ada/laptop/asleep", "ada/laptop/kid", "ada/laptop/lead", "ada/laptop/live", "ada/laptop/woken"])
+    expect((await ok(desk, "list", { all: true })).endpoints.map((e: any) => e.address)).toContain("ada/laptop/gone")
+    const old = [
+      { address: "me/root", presence: "offline", active_at: at },
+      { address: "me/leaf", presence: "offline", active_at: at, tree: "root", parent_ep: "root", depth: 1, title: "first" },
+    ].map((a) => ({ kind: "agent", harness: "claude-code", parent_ep: null, depth: 0, ...a }))
+    await ok(laptop, "mirror", { full: false, endpoints: old })
+    desk.frames = []
+    await ok(laptop, "mirror", {
+      full: true,
+      endpoints: [...agents.slice(1), { ...old[1]!, title: "second" }].map((a) => ({ kind: "agent", harness: "claude-code", parent_ep: null, depth: 0, ...a })),
+    })
+    expect(
+      desk
+        .pushes("endpoints")
+        .at(-1)
+        .endpoints.map((e: any) => e.address)
+        .filter((a: string) => a.endsWith("/root") || a.endsWith("/leaf"))
+        .sort(),
+    ).toEqual(["ada/laptop/leaf", "ada/laptop/root"])
+  })
+
   test("machines lists bindings; machines_rm drops the rows, closes the bridge and tells the others", async () => {
     const { bridge, connect, ok } = setup()
     const laptop = await bridge("laptop", [{ address: "me/impl" }])
