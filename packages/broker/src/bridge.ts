@@ -62,6 +62,17 @@ export interface BridgeConfig {
 export interface BridgeOptions extends BridgeConfig {
   core: FederatedCore
   onRemote: BridgeHooks
+  now?: (() => number) | undefined
+}
+
+/** how long after its last activity a historic agent that a message can still wake is mirrored */
+export const WAKEABLE_MIRROR_MS = 86_400_000
+
+/** what a peer can still reach: a human, a live agent, one active within historicAfterS, or one a message wakes that was active within a day */
+export function reachable(view: EndpointView, now: number): boolean {
+  if (view.kind !== "agent" || view.presence === "online" || view.presence === "idle" || view.historic !== true) return true
+  const wakeable = view.presence === "hibernated" || view.revivable === true || (view.wake ?? "none") !== "none"
+  return wakeable && typeof view.active_at === "string" && Date.parse(view.active_at) >= now - WAKEABLE_MIRROR_MS
 }
 
 export interface BridgeStatus {
@@ -157,6 +168,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   const minMs = options.backoff?.minMs ?? 1000
   const maxMs = options.backoff?.maxMs ?? 60_000
   const forwardWaitMs = options.forwardWaitMs ?? 30_000
+  const now = options.now ?? Date.now
   const injectBackoffMs = options.injectBackoffMs ?? 1000
   const replyTimeoutMs = options.replyTimeoutMs ?? 15_000
   const Socket = options.webSocket ?? (WebSocket as unknown as WebSocketWithHeaders)
@@ -398,22 +410,17 @@ export function startBridge(options: BridgeOptions): Bridge {
     }
   }
 
-  /** what a peer can still reach: not offline, a human, active within historicAfterS, or woken by a message */
-  function reachable(view: EndpointView): boolean {
-    return view.kind !== "agent" || view.presence !== "offline" || view.historic !== true || view.revivable === true || (view.wake ?? "none") !== "none"
-  }
-
   /**
-   * the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise. Historic agents
-   * that are offline with no wake are left out
+   * the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise
    */
   function localViews(): object[] {
     const views = core.list({ historic: true }).filter(mirrored)
+    const at = now()
     const parentOf = parents(views)
     const kept = new Set<EndpointView>()
     const sent: EndpointView[] = []
     for (const view of views) {
-      if (!reachable(view)) {
+      if (!reachable(view, at)) {
         if (known.has(handleIn(view.address))) sent.push(view)
         continue
       }
@@ -423,7 +430,12 @@ export function startBridge(options: BridgeOptions): Bridge {
       }
     }
     known = new Set([...kept].map((view) => handleIn(view.address)))
-    return [...new Set(sent)].map(outward)
+    return [...new Set(sent)].map((view) => (kept.has(view) ? outward(view) : retired(outward(view))))
+  }
+
+  /** a row sent once more as it leaves the mirror: one asleep shows offline, so the hub stops showing it hibernated */
+  function retired(out: object): object {
+    return (out as { presence?: string }).presence === "hibernated" ? { ...out, presence: "offline" } : out
   }
 
   /** a mirrored row's local parent, looked up among `views` and, past them, among every row */
@@ -446,7 +458,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   /** a delta's rows: `view` after the parents the hub may not have on this link, so it is placed under them */
   function withParents(view: EndpointView): EndpointView[] {
-    if (!reachable(view) || !view.parent || known.has(handleIn(view.parent))) return [view]
+    if (!reachable(view, now()) || !view.parent || known.has(handleIn(view.parent))) return [view]
     const parentOf = parents([])
     const chain = [view]
     for (let at = parentOf(view); at && !chain.includes(at) && !known.has(handleIn(at.address)); at = parentOf(at)) {
@@ -460,7 +472,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   function delta(view: EndpointView): boolean {
     if (!mirrored(view)) return false
     const handle = handleIn(view.address)
-    if (reachable(view)) known.add(handle)
+    if (reachable(view, now())) known.add(handle)
     else if (!known.delete(handle)) return false
     return true
   }
@@ -746,7 +758,9 @@ export function startBridge(options: BridgeOptions): Bridge {
     } catch {
       return
     }
-    if (delta(view)) fireAndForget("mirror", { endpoints: withParents(view).map(outward), full: false })
+    if (!delta(view)) return
+    const out = withParents(view).map(outward)
+    fireAndForget("mirror", { endpoints: reachable(view, now()) ? out : out.map(retired), full: false })
   }
 
   async function mirrorNow(endpoints: string[]): Promise<boolean> {
