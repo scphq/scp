@@ -133,6 +133,17 @@ impl AccountHub {
                     ),
                 ));
             }
+            if bridge
+                && p["yield"] == true
+                && self.connections.iter().any(|(key, c)| {
+                    key.as_str() != id && c.role == "bridge" && c.machine == machine
+                })
+            {
+                return Err(Error::new(
+                    "unavailable",
+                    &format!("a newer bridge for machine {machine} is connected"),
+                ));
+            }
             if bridge && !self.admit_handshake(id, machine) {
                 let bridges = machines.iter().filter(|m| m.kind == "bridge").count();
                 let notice = self.handshake_notice(bridges);

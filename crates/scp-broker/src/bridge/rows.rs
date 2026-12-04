@@ -1474,11 +1474,11 @@ impl Core {
         Ok(out)
     }
 
-    /// the local rows the bridge may mirror, oldest first, with their views
+    /// the local rows the bridge may mirror, oldest first, with their views; without `historic`, an agent idle for over a day only while its session is live
     pub async fn local_rows(&self, historic: bool) -> Result<Vec<(Row, Value)>, RpcError> {
         let rows = self
             .rows_by_id(
-                &format!("SELECT id FROM endpoints WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_' AND (? OR kind != 'agent' OR {} >= ?) ORDER BY created_at, id", crate::views::ACTIVE_SQL),
+                &format!("SELECT id FROM endpoints WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_' AND (? OR kind != 'agent' OR {} >= ? OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0) ORDER BY created_at, id", crate::views::ACTIVE_SQL),
                 &[SqlValue::Int(i64::from(historic)), SqlValue::Int(now_ms() - 86_400_000)],
             )
             .await?;
@@ -1488,6 +1488,7 @@ impl Core {
             let view = self.view(&row).await?;
             if !historic
                 && view["kind"] == "agent"
+                && !matches!(view["presence"].as_str(), Some("online" | "idle"))
                 && parse_time(view.get("active_at")).is_some_and(|at| at < now_ms() - 86_400_000)
             {
                 continue;

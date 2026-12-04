@@ -149,6 +149,8 @@ pub struct AccountHub {
     connections: HashMap<String, Connection>,
     syncs: HashMap<String, SyncState>,
     observed_activity: HashMap<String, i64>,
+    /// the rows `observe` moved since `surface` last ran that it had seen no activity of within historicAfterS, each with the activity seen before
+    touched: HashMap<String, Option<i64>>,
     broken_syncs: std::collections::VecDeque<(String, String)>,
     /// Bridge links still on their first full mirror, by connection id: machine and start.
     handshakes: HashMap<String, (String, i64)>,
@@ -197,7 +199,9 @@ impl AccountHub {
         if !p.is_object() {
             return Err(invalid("params must be an object"));
         }
-        self.dispatch_inner(id, &conn, method, p).await
+        let result = self.dispatch_inner(id, &conn, method, p).await?;
+        self.surface().await?;
+        Ok(result)
     }
     async fn dispatch_inner(
         &mut self,
@@ -398,6 +402,7 @@ impl Hub {
                         connections: HashMap::new(),
                         syncs: HashMap::new(),
                         observed_activity: HashMap::new(),
+                        touched: HashMap::new(),
                         broken_syncs: std::collections::VecDeque::new(),
                         handshakes: HashMap::new(),
                         mirrored_full: false,

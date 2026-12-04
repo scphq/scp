@@ -34,7 +34,8 @@ Scenarios cover:
 - Cross-machine parent views, the mirrored `parent_addr`, and spawn-via handback.
 - Direct cloud claims, send and inbox, and discovery of both bridged machines.
 - The `cloud status` view of a linked broker, relinking in place after `swarm login` or
-  `cloud enable` (also after the hub replaced the bridge), a restart when the config names
+  `cloud enable`, a replaced bridge that yields while the newer one is connected and
+  links again once it closes, a restart when the config names
   another machine or appears under a local-only broker, `cloud disable` keeping the link
   until the broker exits, and a hibernated agent's waker run by another machine's message.
 - Authentication bodies, HTTP methods, hello requirements and metadata, machine

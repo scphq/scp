@@ -215,6 +215,14 @@ export function readCloudFile(path: string, env: Env = process.env): CloudFile {
   }
 }
 
+/** `$SCP_BRIDGE_PARKED_MS`, a whole number of ms from 1 to 2147483647, else undefined for the bridge's 300 s */
+export function bridgeParkedMs(env: Env = process.env): number | undefined {
+  const raw = env.SCP_BRIDGE_PARKED_MS?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return undefined
+  const ms = Number(raw)
+  return ms >= 1 && ms <= 2_147_483_647 ? ms : undefined
+}
+
 /** the broker's bridge from cloud.json, or undefined when there is none; a missing token keeps the bridge down with a reason */
 export async function daemonBridge(env: Env = process.env, log: (line: string) => void = console.error): Promise<BridgeConfig | undefined> {
   const path = cloudFilePath(env)
@@ -243,6 +251,7 @@ export async function daemonBridge(env: Env = process.env, log: (line: string) =
     redact: file.redact,
     privateOk: file.private_ok,
     mirrorLocal: file.mirror_local,
+    parkedMs: bridgeParkedMs(env),
   }
 }
 

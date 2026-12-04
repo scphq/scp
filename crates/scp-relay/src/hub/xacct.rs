@@ -788,6 +788,7 @@ impl AccountHub {
             );
         }
         self.observe(&target.id, now);
+        self.surface().await?;
         let mut pushed = false;
         for c in self
             .connections
@@ -985,7 +986,7 @@ impl Hub {
                     if let Some(reply) = message.reply_to {
                         send["reply_to"] = json!(reply);
                     }
-                    local
+                    let step = local
                         .xsend(
                             &sender,
                             &send,
@@ -997,7 +998,9 @@ impl Hub {
                                 client_id: Some(message.client_id),
                             },
                         )
-                        .await?
+                        .await?;
+                    local.surface().await?;
+                    step
                 }
             }
         };

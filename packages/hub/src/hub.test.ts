@@ -634,6 +634,22 @@ describe("auth and lifecycle", () => {
     expect(hub.nextAlarm()).toBe(clock.now + 86_400_000)
   })
 
+  test("the alarm asks about every open grant before it waits on any, so the host can check them in one batch", async () => {
+    const { hub, connect, ok } = setup()
+    for (const [i, token] of ["tok_a", "tok_b", "tok_c"].entries())
+      await ok(connect(token), "hello", { protocol: PROTOCOL, machine: `ci${i}`, human: true, tty: true })
+    let asked = 0
+    let askedBeforeAnswer = 0
+    await hub.alarm(async () => {
+      asked++
+      await null
+      askedBeforeAnswer ||= asked
+      return true
+    })
+    expect(asked).toBe(3)
+    expect(askedBeforeAnswer).toBe(3)
+  })
+
   test("a check that throws keeps the sockets and retries in 30 s; errors past the grace period close with the retryable 1013", async () => {
     const { hub, clock, logs, connect, ok } = setup()
     const first = connect("tok_a")

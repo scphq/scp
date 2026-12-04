@@ -214,14 +214,20 @@ struct Link {
     generation: u64,
     connected: bool,
     ready: bool,
-    stopped: bool,
+    /// the hub turned this bridge away: it tries again every `parked`, keeping that state message until it links
+    parked: bool,
+    /// replaced by a newer bridge: its hellos say `yield`, so they bind only while no other bridge holds the machine
+    yielding: bool,
+    /// a relink came while an attempt was under way: once it ends, the next one starts at once
+    relinked: bool,
     shut_down: bool,
     last_error: Option<String>,
     since: String,
     attempt: u32,
     revoked_reason: Option<String>,
-    handshake_error: Option<String>,
+    handshake_error: Option<(String, bool)>,
     token: Option<String>,
+    credential_error: Option<String>,
     known: HashSet<String>,
     sent: HashMap<String, String>,
     inflight: BTreeSet<i64>,
@@ -280,7 +286,9 @@ impl Bridge {
                 generation: 0,
                 connected: false,
                 ready: false,
-                stopped: false,
+                parked: false,
+                yielding: false,
+                relinked: false,
                 shut_down: false,
                 last_error,
                 since: timestamp(now_ms()).unwrap_or_default(),
@@ -288,6 +296,7 @@ impl Bridge {
                 revoked_reason: None,
                 handshake_error: None,
                 token: config.token.clone(),
+                credential_error: None,
                 known: HashSet::new(),
                 sent: HashMap::new(),
                 inflight: BTreeSet::new(),
@@ -328,6 +337,11 @@ impl Bridge {
 
     fn set_state(&self, up: bool, error: Option<String>) {
         let mut link = self.link();
+        self.apply_state(&mut link, up, error);
+    }
+
+    /// sets the link's state under its lock, logging only a change
+    fn apply_state(&self, link: &mut Link, up: bool, error: Option<String>) {
         if up != link.connected || error != link.last_error {
             link.since = timestamp(now_ms()).unwrap_or_default();
             if up {
@@ -344,8 +358,17 @@ impl Bridge {
         }
         link.connected = up;
         link.last_error = error;
-        drop(link);
         self.up.send_replace(up);
+    }
+
+    /// an attempt failed; a parked link keeps the refusal that parked it as its state
+    fn down(&self, message: String, park: bool) {
+        let mut link = self.link();
+        if link.parked {
+            return;
+        }
+        link.parked = park;
+        self.apply_state(&mut link, false, Some(message));
     }
 
     pub fn unavailable(&self) -> RpcError {
@@ -369,8 +392,8 @@ impl Bridge {
             "linked"
         } else if link.updating.is_some() {
             "updating"
-        } else if link.stopped {
-            "stopped"
+        } else if link.parked {
+            "parked"
         } else {
             "connecting"
         };
@@ -464,12 +487,13 @@ impl Bridge {
     async fn recheck(&self, fallback: String) {
         if let StatusRead::Status(status) = self.read_status().await
             && status.state == RolloutState::Updating
+            && !self.link().parked
         {
             self.enter_updating(status.notice);
             return;
         }
         self.link().updating = None;
-        self.set_state(false, Some(fallback));
+        self.down(fallback, false);
     }
 
     /// waits out an update: reads the status every `poll_s` until it is done, the wait ends or a relink; then the spread
@@ -525,10 +549,14 @@ impl Bridge {
         if link.shut_down {
             return;
         }
-        link.stopped = false;
+        link.parked = false;
+        link.yielding = false;
         link.attempt = 0;
         link.updating = None;
         let open = link.writer.is_some();
+        if open && !link.connected {
+            link.relinked = true;
+        }
         drop(link);
         if !open {
             self.kick.notify_one();
@@ -538,7 +566,6 @@ impl Bridge {
     pub fn stop(&self) {
         let writer = {
             let mut link = self.link();
-            link.stopped = true;
             link.shut_down = true;
             link.local_queue.clear();
             link.connected = false;
@@ -802,14 +829,14 @@ impl Bridge {
         tokio::spawn(self.clone().inbound(core.clone(), inbound_rx));
         tokio::spawn(self.clone().deliveries(core.clone(), deliveries_rx));
         loop {
-            let (stopped, shut_down, token) = {
+            let (shut_down, token) = {
                 let link = self.link();
-                (link.stopped, link.shut_down, link.token.clone())
+                (link.shut_down, link.token.clone())
             };
             if shut_down {
                 return;
             }
-            if stopped || token.is_none() {
+            if token.is_none() {
                 self.kick.notified().await;
                 self.reread_credential();
                 let missing = {
@@ -828,6 +855,22 @@ impl Bridge {
                 &deliveries_tx,
             )
             .await;
+            let again = {
+                let mut link = self.link();
+                let again = std::mem::take(&mut link.relinked);
+                if again {
+                    link.parked = false;
+                    link.yielding = false;
+                    link.attempt = 0;
+                    link.updating = None;
+                    link.recheck = None;
+                }
+                again
+            };
+            if again {
+                self.reread_credential();
+                continue;
+            }
             let fallback = self.link().recheck.take();
             if let Some(fallback) = fallback {
                 self.recheck(fallback).await;
@@ -837,21 +880,22 @@ impl Bridge {
                 self.reread_credential();
                 continue;
             }
-            let (stopped, attempt) = {
+            let (parked, attempt) = {
                 let mut link = self.link();
                 let attempt = link.attempt;
                 link.attempt += 1;
-                (link.stopped, attempt)
+                (link.parked, attempt)
             };
-            if stopped {
-                continue;
-            }
-            let wait = backoff(
-                self.config.backoff_min,
-                self.config.backoff_max,
-                attempt,
-                rand::random(),
-            );
+            let wait = if parked {
+                self.config.parked
+            } else {
+                backoff(
+                    self.config.backoff_min,
+                    self.config.backoff_max,
+                    attempt,
+                    rand::random(),
+                )
+            };
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.kick.notified() => {}
@@ -861,15 +905,30 @@ impl Bridge {
     }
 
     fn reread_credential(&self) {
-        if self.link().stopped || self.config.env.is_empty() {
+        if self.link().shut_down || self.config.env.is_empty() {
             return;
         }
         match self.config.credential() {
-            Ok(Some(token)) => self.link().token = Some(token),
-            Ok(None) => {}
-            Err(error) => log(&format!(
-                "relay bridge: the credential could not be read again: {error}"
-            )),
+            Ok(token) => {
+                let mut link = self.link();
+                link.credential_error = None;
+                if token.is_some() {
+                    link.token = token;
+                }
+            }
+            Err(error) => {
+                let repeated = self
+                    .link()
+                    .credential_error
+                    .replace(error.clone())
+                    .as_deref()
+                    == Some(error.as_str());
+                if !repeated {
+                    log(&format!(
+                        "relay bridge: the credential could not be read again: {error}"
+                    ));
+                }
+            }
         }
     }
 
@@ -891,7 +950,7 @@ impl Bridge {
         let request = match request {
             Ok(request) => request,
             Err(error) => {
-                self.set_state(false, Some(format!("cannot open the hub socket ({error})")));
+                self.down(format!("cannot open the hub socket ({error})"), false);
                 return;
             }
         };
@@ -908,7 +967,7 @@ impl Bridge {
                         return;
                     }
                     drop(link);
-                    self.set_state(false, Some(message));
+                    self.down(message, false);
                     return;
                 }
             };
@@ -963,12 +1022,14 @@ impl Bridge {
             }
             link.ready = false;
             link.flushing = false;
+            let was_up = std::mem::replace(&mut link.connected, false);
             (
-                link.connected,
+                was_up,
                 link.revoked_reason.clone(),
                 link.handshake_error.take(),
             )
         };
+        self.up.send_replace(false);
         self.reject_pending("the hub connection closed");
         if self.link().shut_down {
             return;
@@ -981,7 +1042,7 @@ impl Bridge {
                 .filter(|(at, _)| *at == generation)
                 .map(|(_, notice)| notice)
         };
-        if told.is_some() || code == ROLLOUT_CLOSE {
+        if (told.is_some() || code == ROLLOUT_CLOSE) && !self.link().parked {
             self.enter_updating(told.unwrap_or_default());
             return;
         }
@@ -991,9 +1052,8 @@ impl Bridge {
         } else {
             format!("{code} {reason}")
         };
-        let message = match code {
+        let (message, park) = match code {
             1008 => {
-                self.link().stopped = true;
                 let shown = revoked.unwrap_or_else(|| {
                     if reason.is_empty() {
                         "the hub closed the bridge".into()
@@ -1001,36 +1061,48 @@ impl Bridge {
                         reason.clone()
                     }
                 });
-                format!("revoked or unauthorized: {shown}")
+                (format!("revoked or unauthorized: {shown}"), true)
             }
             4000 => {
-                self.link().stopped = true;
-                format!(
-                    "replaced: {}",
-                    if reason.is_empty() {
-                        "another bridge connected for this machine"
-                    } else {
-                        &reason
-                    }
+                self.link().yielding = true;
+                (
+                    format!(
+                        "replaced: {}",
+                        if reason.is_empty() {
+                            "another bridge connected for this machine"
+                        } else {
+                            &reason
+                        }
+                    ),
+                    true,
                 )
             }
-            4001 => format!("the credential expired, reconnecting ({why})"),
+            4001 => (
+                format!("the credential expired, reconnecting ({why})"),
+                false,
+            ),
             _ => handshake_error.unwrap_or_else(|| {
-                if was_up {
+                let message = if was_up {
                     format!("disconnected ({why})")
                 } else {
                     format!("cannot connect to {} ({why})", self.config.url)
-                }
+                };
+                (message, false)
             }),
         };
-        let rollout_like = !matches!(code, 1008 | 4000 | 4001)
-            && ((was_up && (ABNORMAL_CLOSES.contains(&code) || hung_up))
+        let terminal = park || matches!(code, 1008 | 4000 | 4001);
+        let rollout_like = !terminal
+            && (hung_up
+                || (was_up && ABNORMAL_CLOSES.contains(&code))
                 || self.link().updating.is_some());
         if rollout_like {
             self.link().recheck = Some(message);
             return;
         }
-        self.set_state(false, Some(message));
+        if terminal {
+            self.link().updating = None;
+        }
+        self.down(message, park);
     }
 
     fn on_frame(
@@ -1114,13 +1186,13 @@ impl Bridge {
         let message = failure.error.message.clone();
         let error = match failure.code() {
             Some(ErrorCode::Unauthorized | ErrorCode::InvalidParams) => {
-                self.link().stopped = true;
-                format!("the hub refused this bridge: {message}")
+                (format!("the hub refused this bridge: {message}"), true)
             }
-            Some(ErrorCode::TooLarge) => {
-                format!("the hub refused this bridge for now, retrying: {message}")
-            }
-            _ => format!("the handshake failed: {message}"),
+            Some(ErrorCode::TooLarge) => (
+                format!("the hub refused this bridge for now, retrying: {message}"),
+                false,
+            ),
+            _ => (format!("the handshake failed: {message}"), false),
         };
         let writer = {
             let mut link = self.link();
@@ -1136,12 +1208,12 @@ impl Bridge {
     }
 
     async fn handshake_steps(&self, core: &SharedCore, generation: u64) -> Result<(), Failure> {
-        let hello = self
-            .request(
-                "hello",
-                json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true}),
-            )
-            .await?;
+        let mut params =
+            json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true});
+        if self.link().yielding {
+            params["yield"] = json!(true);
+        }
+        let hello = self.request("hello", params).await?;
         let account = hello["account"].as_str().unwrap_or_default().to_owned();
         let others: Vec<String> = hello["others"]
             .as_array()
@@ -1173,16 +1245,17 @@ impl Bridge {
         self.request("watch", json!({})).await?;
         self.request("subscribe", json!({"after": self.cursor()}))
             .await?;
-        if !self.current(generation) {
+        let mut link = self.link();
+        if link.generation != generation || link.writer.is_none() {
             return Ok(());
         }
-        {
-            let mut link = self.link();
-            link.attempt = 0;
-            link.updating = None;
-            link.flushing = true;
-        }
-        self.set_state(true, None);
+        link.attempt = 0;
+        link.updating = None;
+        link.flushing = true;
+        link.parked = false;
+        link.yielding = false;
+        link.relinked = false;
+        self.apply_state(&mut link, true, None);
         Ok(())
     }
 

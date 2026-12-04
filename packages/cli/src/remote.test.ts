@@ -4,7 +4,7 @@ import { dirname, join } from "node:path"
 import { type Envelope, PREAMBLE } from "@scp-dev/core"
 import { type Broker, RelayClient, startBroker } from "@scp-dev/broker"
 import { type FakeHubServer, startFakeHubServer } from "@scp-dev/broker/testing"
-import { daemonBridge, hostMachine, machineName, readCloudFile } from "./remote"
+import { bridgeParkedMs, daemonBridge, hostMachine, machineName, readCloudFile } from "./remote"
 import { saveCredential } from "./relay"
 import { alive, waitFor } from "./testing/fixtures"
 
@@ -161,6 +161,12 @@ describe("swarm --cloud", () => {
     } finally {
       rmSync(home, { recursive: true, force: true })
     }
+  })
+
+  test("SCP_BRIDGE_PARKED_MS sets how often a turned-away bridge tries again, in whole ms", () => {
+    expect(bridgeParkedMs({})).toBeUndefined()
+    expect(bridgeParkedMs({ SCP_BRIDGE_PARKED_MS: "250" })).toBe(250)
+    for (const bad of ["0", "-1", "1.5", "soon", "2147483648"]) expect(bridgeParkedMs({ SCP_BRIDGE_PARKED_MS: bad })).toBeUndefined()
   })
 
   test("the bridge reads its token again on each reconnect, so a new login is picked up", async () => {

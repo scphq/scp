@@ -75,13 +75,14 @@ interface WorkerModules {
   authenticate(db: unknown, header: string): Promise<{ ok: true; grant: { orgId: string; userId: string } } | { ok: false; reason: string }>;
   hubGrant(cred: unknown, now: number): Grant;
   grantValid(db: unknown, grant: Grant, now: number): Promise<boolean>;
+  grantChecker(db: unknown, now: number): (grant: Grant) => Promise<boolean>;
 }
 
 /** Worker source, loaded by path so the test typecheck (Bun types) does not pull in the Workers types */
 async function workerModules(): Promise<WorkerModules> {
   const paths = ["../src/credentials", "../src/hub/grant"];
   const [credentials, grant] = await Promise.all(paths.map((p) => import(p)));
-  return { authenticate: credentials.authenticate, hubGrant: grant.hubGrant, grantValid: grant.grantValid };
+  return { authenticate: credentials.authenticate, hubGrant: grant.hubGrant, grantValid: grant.grantValid, grantChecker: grant.grantChecker };
 }
 
 type Inbox = { messages: Envelope[] };
@@ -211,11 +212,100 @@ describe("org hub", () => {
     }
   });
 
+  test("the alarm's checks of many credentials share one D1 query per credential kind and agree with one-by-one checks", async () => {
+    const { authenticate, grantChecker, grantValid, hubGrant } = await workerModules();
+    const owner = new Browser(relay);
+    await owner.signIn("batch-owner@example.com");
+    await owner.post("/orgs", { handle: "batchco" });
+    await owner.get("/orgs/batchco");
+    const devices = [];
+    for (let i = 0; i < 4; i++) devices.push(await deviceLogin(owner, `box-${i}`));
+    await owner.get("/orgs/batchco/tokens");
+    const token = /scp_t_[A-Za-z0-9_-]{43}/.exec(await (await owner.post("/orgs/batchco/tokens", { name: "ci" })).text())![0];
+    const db = await relay.mf.getD1Database("DB");
+    const grants: Grant[] = [];
+    for (const secret of [...devices, token]) {
+      const auth = await authenticate(db, `Bearer ${secret}`);
+      if (!auth.ok) throw new Error(auth.reason);
+      grants.push(hubGrant(auth.grant, Date.now()));
+    }
+    await db.prepare("UPDATE device_credentials SET revoked_at = ? WHERE id = ?").bind(Date.now(), grants[1]!.tokenId).run();
+    grants.push({ ...grants[2]!, role: "admin" }, { ...grants[0]!, tokenId: "missing" });
+    let queries = 0;
+    const counted = new Proxy(db, {
+      get(target, key) {
+        if (key === "prepare")
+          return (sql: string) => {
+            queries++;
+            return target.prepare(sql);
+          };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const now = Date.now();
+    const check = grantChecker(counted, now);
+    const batched = await Promise.all(grants.map((g) => check(g)));
+    expect(queries).toBe(2);
+    expect(batched).toEqual(await Promise.all(grants.map((g) => grantValid(db, g, now))));
+    expect(batched).toEqual([true, false, true, true, true, false, false]);
+  });
+
   test("the hub refuses a missing or unknown bearer", async () => {
     const res = await relay.fetch("/v1/relay/rpc", { method: "POST", body: "{}" });
     expect(res.status).toBe(401);
     const bad = await relay.fetch("/v1/relay/rpc", { method: "POST", ...bearer("scp_t_nope"), body: "{}" });
     expect(bad.status).toBe(401);
+  });
+});
+
+describe("hub alarm", () => {
+  test("the hosted alarm revalidates many credentials against D1 and closes only the revoked one", async () => {
+    const fast = await startRelay({ bindings: { SCP_LIMITS: JSON.stringify({ revalidateMs: 500 }) } });
+    try {
+      const owner = new Browser(fast);
+      await owner.signIn("alarm-owner@example.com");
+      await owner.post("/orgs", { handle: "alarmco" });
+      await owner.get("/orgs/alarmco");
+      const origin = (await fast.listening()).replace(/^http/, "ws");
+      const sockets: { ws: WebSocket; closed: number | null }[] = [];
+      for (let i = 0; i < 4; i++) {
+        const start = (await (
+          await fast.fetch("/v1/device/code", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ label: `box-${i}` }) })
+        ).json()) as { device_code: string; verification_uri_complete: string };
+        const link = new URL(start.verification_uri_complete);
+        const page = await (await owner.get(link.pathname + link.search)).text();
+        await owner.post("/device", { ...formOf(page, "/device"), action: "approve" });
+        const issued = await fast.fetch("/v1/device/token", { method: "POST", body: JSON.stringify({ device_code: start.device_code }) });
+        const token = ((await issued.json()) as { access_token: string }).access_token;
+        const ws = new WebSocket(`${origin}/v1/relay/ws`, { headers: { authorization: `Bearer ${token}` } } as never);
+        const socket = { ws, closed: null as number | null };
+        ws.addEventListener("close", (event) => {
+          socket.closed = event.code;
+        });
+        await new Promise<void>((resolve) => ws.addEventListener("open", () => resolve()));
+        const hello = new Promise<void>((resolve) => ws.addEventListener("message", () => resolve(), { once: true }));
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { protocol: PROTOCOL, machine: `box-${i}`, bridge: true } }));
+        await hello;
+        sockets.push(socket);
+      }
+      const db = await fast.mf.getD1Database("DB");
+      const { results } = await db.prepare("SELECT id FROM device_credentials ORDER BY created_at").all<{ id: string }>();
+      await db.prepare("UPDATE device_credentials SET revoked_at = ? WHERE id = ?").bind(Date.now(), results[1]!.id).run();
+      await waitFor(() => sockets[1]!.closed !== null, "the revoked socket to close");
+      expect(sockets[1]!.closed).toBe(1008);
+      await Bun.sleep(1500);
+      expect(sockets.map((s) => s.closed)).toEqual([null, 1008, null, null]);
+      const checks = fast.logs.flatMap((line) => {
+        const at = line.indexOf('{"event":"relay_revalidate"');
+        return at < 0 ? [] : [JSON.parse(line.slice(at)) as { grants: number; queries: number }];
+      });
+      expect(checks.some((check) => check.grants === 4)).toBe(true);
+      expect(checks.every((check) => check.queries === 1)).toBe(true);
+      for (const s of sockets) s.ws.close();
+    } finally {
+      await fast.dispose();
+    }
   });
 });
 

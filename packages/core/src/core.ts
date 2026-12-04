@@ -2437,6 +2437,12 @@ export class RelayCore {
     }
   }
 
+  /** rows the current read pass already read, so its lookups by id take them instead of reading each again */
+  protected known(rows: EndpointRow[]): void {
+    const memo = this.passMemo
+    if (memo) for (const row of rows) memo.rows.set(row.id, row)
+  }
+
   /** the user's own inbox */
   humanId(): string {
     return this.byHandle(HUMAN_HANDLE)!.id
@@ -5062,10 +5068,7 @@ export class RelayCore {
     const endpoints = this.list({ all: options.all, historic: options.historic, viewer: options.viewer })
     const viewer = options.viewer === undefined ? undefined : this.mustEndpoint(options.viewer)
     const unread: Record<string, number> = {}
-    for (const { endpoint, n } of this.sql.all<{ endpoint: string; n: number }>(
-      `SELECT endpoint, COUNT(*) AS n FROM deliveries WHERE acked_at IS NULL AND expires_at > ? GROUP BY endpoint`,
-      this.now(),
-    )) {
+    for (const { endpoint, n } of this.unreadCounts(this.now())) {
       const row = this.byId(endpoint)
       if (
         row &&
@@ -5081,6 +5084,11 @@ export class RelayCore {
       activity: this.activity({ limit: options.activity ?? 50, viewer: options.viewer, among: endpoints.map((row) => row.id) }),
       unread,
     }
+  }
+
+  /** each endpoint's count of unacked, unexpired deliveries */
+  protected unreadCounts(now: number): { endpoint: string; n: number }[] {
+    return this.sql.all(`SELECT endpoint, COUNT(*) AS n FROM deliveries WHERE acked_at IS NULL AND expires_at > ? GROUP BY endpoint`, now)
   }
 
   /** the views of the rows a claim may land on (its session, handle or process key, or the human), read before it runs */

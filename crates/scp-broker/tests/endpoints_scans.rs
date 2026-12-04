@@ -261,3 +261,46 @@ async fn listings_read_cached_rows_in_the_order_the_sql_gives() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn the_mirror_keeps_a_live_agent_idle_for_over_a_day() {
+    let (core, dir) = core().await;
+    let old = SqlValue::Int(now_ms() - 3 * 86_400_000);
+    let text = |value: &str| SqlValue::Text(value.into());
+    for (id, connections, wakers, wake) in [
+        ("connected", 1, 0, "none"),
+        ("held", 0, 1, "claude-inbox"),
+        ("quiet", 0, 0, "none"),
+    ] {
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, created_at, last_seen, connections, wakers, wake) VALUES (?, ?, 'agent', ?, ?, ?, ?, ?)",
+                &[
+                    text(id),
+                    text(id),
+                    old.clone(),
+                    old.clone(),
+                    SqlValue::Int(connections),
+                    SqlValue::Int(wakers),
+                    text(wake),
+                ],
+            )
+            .await
+            .expect("insert");
+    }
+    let ids: Vec<String> = core
+        .local_rows(false)
+        .await
+        .expect("local rows")
+        .iter()
+        .filter_map(|(row, _)| match row.get("id") {
+            Some(SqlValue::Text(id)) if ["connected", "held", "quiet"].contains(&id.as_str()) => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["connected", "held"]);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

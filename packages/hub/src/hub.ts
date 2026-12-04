@@ -55,7 +55,7 @@ import {
   type XRelease,
   xlimits,
 } from "@scp-dev/core"
-import { FederatedCore, MACHINE_NAME, type MirrorChange, type RemoteView, type XEndpoint } from "./federation"
+import { FederatedCore, MACHINE_NAME, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
 import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits } from "./judge-gate"
 
 export interface McpRequest {
@@ -357,6 +357,8 @@ const HUB_MIGRATION = [
 
 /** kinds a bridge reports for a delivery its broker made on its own machine */
 export const LOCAL_EVENT_KINDS = ["message", "request", "reply", "status", "handback", "spawn"] as const
+/** the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes */
+const SURFACE_FRAME_ROWS = 512
 /** events per `local_events` frame, recipients per event, and how far back an event's `at` may lie */
 export const LOCAL_EVENTS = { perFrame: 200, recipients: 64, maxAgeMs: 300_000 } as const
 const LOCAL_KEEP_MS = 3_600_000
@@ -637,6 +639,7 @@ export class RelayHub {
       return
     }
     const response = await this.handle(socket, request as Request)
+    this.surface()
     if (response) this.write(socket, response)
   }
 
@@ -924,6 +927,7 @@ export class RelayHub {
     this.xcounters?.trueUp()
     const checks = new Map<string, Promise<boolean | null>>()
     const erroring = new Set<string>()
+    const open: { socket: HubSocket; check: Promise<boolean | null> }[] = []
     for (const socket of [...this.deps.sockets()]) {
       const grant = socket.conn.grant
       if (grant.expiresAt <= now) {
@@ -939,6 +943,10 @@ export class RelayHub {
         })
         checks.set(key, check)
       }
+      open.push({ socket, check })
+    }
+    for (const { socket, check } of open) {
+      const grant = socket.conn.grant
       const valid = await check
       if (valid === false) {
         this.kick(socket, "the token is no longer valid")
@@ -1237,6 +1245,7 @@ export class RelayHub {
     const held = this.bindable(machine, conn.grant)
 
     if (bridge) {
+      if (params.yield === true && this.liveBridge(machine, conn.id)) throw new RelayError("unavailable", `a newer bridge for machine ${machine} is connected`)
       if (!this.admitHandshake(conn.id, machine)) {
         this.turnAway(socket, this.handshakeNotice())
         throw new RelayError("unavailable", "the hub is busy linking other bridges; wait for the rollout notice")
@@ -1505,8 +1514,8 @@ export class RelayHub {
       }
       case "event": {
         const sender = core.remoteEndpoint(machine, params.from)
-        const row = core.event(sender, params)
         core.observe(sender)
+        const row = core.event(sender, params)
         this.fleet({ type: "activity", machine, ...row })
         return row
       }
@@ -1627,6 +1636,7 @@ export class RelayHub {
     }
     this.xcounters.check(contact, me.remote, address, thread)
     const refund = this.xcounters.sent(contact, me.remote, address, thread)
+    core.observe(sender)
     let delivered: XDelivered
     try {
       delivered = await link.deliver(contact, msg)
@@ -1740,6 +1750,7 @@ export class RelayHub {
     })
     if (seq === null) return raced()!
     core.observe(target.id)
+    this.surface()
     this.stash(stored)
     let pushed = false
     for (const socket of this.deps.sockets()) {
@@ -1900,10 +1911,9 @@ export class RelayHub {
   private delivered(from: string, result: SendResult, kind: string): void {
     const core = this.relay
     core.observe(from)
-    for (const delivery of result.deliveries) {
-      core.observe(delivery.endpoint)
-      this.route(delivery.seq, delivery.endpoint)
-    }
+    for (const delivery of result.deliveries) core.observe(delivery.endpoint)
+    this.surface()
+    for (const delivery of result.deliveries) this.route(delivery.seq, delivery.endpoint)
     this.fleet({
       type: "message",
       machine: core.machineOf(from),
@@ -2351,6 +2361,13 @@ export class RelayHub {
     if (full || changes.some((c) => c.added || c.was !== undefined)) this.dash({ type: "endpoints", at: new Date(this.now()).toISOString(), machine })
   }
 
+  /** the other bridges learn the mirrored agents activity made reachable, which hello and full announcements did not show them */
+  private surface(): void {
+    for (const [machine, endpoints] of this.relay.surfaced())
+      for (let i = 0; i < endpoints.length; i += SURFACE_FRAME_ROWS)
+        this.toBridges(machine, { machine, endpoints: endpoints.slice(i, i + SURFACE_FRAME_ROWS), full: false })
+  }
+
   /** what a full announcement of `machine` carries: its rows a peer can reach and every row this mirror changed, so a peer learns one went offline, with their parents */
   private fullRows(machine: string, moved: RemoteView[]): RemoteView[] {
     return this.relay.remoteViews({ machine, reachable: true, keep: new Set(moved.map((view) => view.id)) })
@@ -2360,7 +2377,7 @@ export class RelayHub {
   private announceEndpoint(endpoint: string): void {
     const machine = this.relay.machineOf(endpoint)
     if (!machine) return
-    const view = this.relay.remoteRowsOf(machine).find((v) => v.id === endpoint)
+    const view = this.relay.remoteRowOf(machine, endpoint)
     if (view) this.toBridges(machine, { machine, endpoints: [view], full: false })
   }
 
@@ -2389,7 +2406,12 @@ export class RelayHub {
 
   private fleet(event: Record<string, unknown>): void {
     const at = new Date(this.now()).toISOString()
-    for (const socket of this.deps.sockets()) if (socket.conn.watching) this.write(socket, { jsonrpc: "2.0", method: "fleet", params: { at, ...event } })
+    let frame: string | null = null
+    for (const socket of this.deps.sockets()) {
+      if (!socket.conn.watching) continue
+      frame ??= JSON.stringify({ jsonrpc: "2.0", method: "fleet", params: { at, ...event } })
+      this.writeText(socket, frame)
+    }
     const dash = this.deps.dashboard ? dashboardEvent(event, at) : null
     if (dash) this.dash(dash)
   }
@@ -2516,6 +2538,11 @@ export class RelayHub {
     this.release(socket, false)
   }
 
+  /** whether a bridge other than the connection `except` holds `machine` */
+  private liveBridge(machine: string, except: string): boolean {
+    return this.deps.sockets().some((s) => s.conn.id !== except && s.conn.role === "bridge" && s.conn.machine === machine && !this.gone.has(s.conn.id))
+  }
+
   private release(socket: HubSocket, replaced: boolean): void {
     const conn = socket.conn
     if (this.gone.has(conn.id)) return
@@ -2536,10 +2563,7 @@ export class RelayHub {
       this.fleet({ type: "presence", machine: conn.machine, endpoint: view.address, presence: view.presence })
       this.announceEndpoint(endpoint)
     } else if (conn.role === "bridge" && conn.machine) {
-      const newer = this.deps
-        .sockets()
-        .some((s) => s.conn.id !== conn.id && s.conn.role === "bridge" && s.conn.machine === conn.machine && !this.gone.has(s.conn.id))
-      if (!replaced && !newer) this.announce(conn.machine, core.markOffline(conn.machine), false)
+      if (!replaced && !this.liveBridge(conn.machine, conn.id)) this.announce(conn.machine, core.markOffline(conn.machine), false)
     }
     if (bound) this.deps.sql.all(`UPDATE machines SET last_seen = ? WHERE name = ?`, this.now(), bound)
     conn.role = "new"
@@ -2691,17 +2715,15 @@ export class RelayHub {
       if (live.has(name)) continue
       const queued = one(
         this.deps.sql,
-        `SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint WHERE substr(e.remote, 1, ?) = ? AND d.acked_at IS NULL AND d.expires_at > ? LIMIT 1`,
-        name.length + 1,
-        `${name}/`,
+        `SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint WHERE e.remote >= ? AND e.remote < ? AND d.acked_at IS NULL AND d.expires_at > ? LIMIT 1`,
+        ...prefixRange(`${name}/`),
         now,
       )
       const asking = one(
         this.deps.sql,
-        `SELECT 1 FROM messages m JOIN endpoints e ON e.id = m.from_ep WHERE substr(e.remote, 1, ?) = ? AND m.kind = 'request' AND m.expires_at > ?
+        `SELECT 1 FROM messages m JOIN endpoints e ON e.id = m.from_ep WHERE e.remote >= ? AND e.remote < ? AND m.kind = 'request' AND m.expires_at > ?
          AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.kind = 'reply') LIMIT 1`,
-        name.length + 1,
-        `${name}/`,
+        ...prefixRange(`${name}/`),
         now,
       )
       if (queued || asking) continue
@@ -2722,7 +2744,7 @@ export class RelayHub {
     const forgotten = this.tx(() => {
       const names = this.deps.sql.all<{ name: string }>(
         `DELETE FROM machine_tombstones WHERE at <= ? AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint
-         WHERE substr(e.remote, 1, length(machine_tombstones.name) + 1) = machine_tombstones.name || '/' AND d.acked_at IS NULL AND d.expires_at > ?)
+         WHERE e.remote >= machine_tombstones.name || '/' AND e.remote < machine_tombstones.name || '0' AND d.acked_at IS NULL AND d.expires_at > ?)
          RETURNING name`,
         now - (LIMITS.ttlMaxS + LIMITS.purgeAfterS) * 1000,
         now,
@@ -2781,7 +2803,9 @@ export class RelayHub {
       ...(msg.reply_to ? { reply_to: msg.reply_to } : {}),
       ttl_s: Math.min(left, LIMITS.ttlMaxS),
     }
-    return this.xsend(hold.sender, send, { tty: msg.from.human, hop: msg.hop, judged: true, clientId: msg.client_id, id: hold.hold_id })
+    const result = await this.xsend(hold.sender, send, { tty: msg.from.human, hop: msg.hop, judged: true, clientId: msg.client_id, id: hold.hold_id })
+    this.surface()
+    return result
   }
 
   /** a status message from the relay to one of this account's endpoints (a held message's sender), pushed to its bridge */

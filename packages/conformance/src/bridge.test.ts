@@ -142,8 +142,9 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect((await status(m)).broker.last_error).toBeNull();
   }, 60000);
 
-  test("a replaced bridge stays down until cloud enable relinks it in place", async () => {
+  test("a replaced bridge yields to the live newer one, links again once it closes, and cloud enable takes the machine back at once", async () => {
     const m = machine("tab");
+    m.env.SCP_BRIDGE_PARKED_MS = "300";
     await m.start();
     const pid = await m.brokerPid();
     const rival = await Wire.connect(target.url, token);
@@ -154,11 +155,18 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
       return !broker.connected && broker;
     }, "replaced bridge");
     expect(replaced.last_error).toStartWith("replaced: ");
-    await rival.close();
     await Bun.sleep(1500);
     expect((await status(m)).broker).toMatchObject({ connected: false, last_error: replaced.last_error });
+    expect(rival.closeCode).toBeUndefined();
+    await rival.close();
+    await m.linked();
+    const second = await Wire.connect(target.url, token);
+    sockets.push(second);
+    await second.hello({ machine: "tab", bridge: true });
+    await waitFor(async () => !(await status(m)).broker.connected, "replaced again");
     await m.run(["cloud", "enable", "--machine", "tab"]);
     await m.linked();
+    await waitFor(() => second.closeCode === 4000, "the newer bridge replaced by cloud enable");
     expect(await m.brokerPid()).toBe(pid);
     expect(m.exited).toBe(false);
   }, 60000);

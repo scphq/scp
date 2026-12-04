@@ -1,6 +1,9 @@
 use super::*;
 use scp_relay_store::{Delivery, Tombstone};
 
+/// the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes
+const SURFACE_FRAME_ROWS: usize = 512;
+
 impl AccountHub {
     pub(super) fn address(&self, e: &Endpoint) -> String {
         if e.kind == "human" && e.machine.is_empty() {
@@ -55,6 +58,10 @@ impl AccountHub {
     }
     /// a mirrored agent its machine no longer shows reachable: historic, offline, not hibernated and with no wake, as a full mirror leaves one out
     pub(super) fn unreachable(&self, e: &Endpoint, now: i64) -> bool {
+        self.unreachable_seen(e, now, self.observed_activity.get(&e.id).copied())
+    }
+    /// `unreachable` had this hub seen the activity of `e` only up to `seen`
+    fn unreachable_seen(&self, e: &Endpoint, now: i64, seen: Option<i64>) -> bool {
         let f = fields(e);
         e.kind == "agent"
             && e.token_hash.is_none()
@@ -62,7 +69,70 @@ impl AccountHub {
             && f["wake"]
                 .as_str()
                 .is_none_or(|wake| wake == "none" || wake.starts_with("hook:"))
-            && self.historic(e, now)
+            && self.historic_seen(e, now, seen)
+    }
+    /// the other bridges learn the mirrored agents that activity seen here made reachable since the last call, which hello and
+    /// full announcements left out until then: by machine, each after its parents on that machine; kept for the next call on failure
+    pub(super) async fn surface(&mut self) -> Result<()> {
+        if self.touched.is_empty() {
+            return Ok(());
+        }
+        let touched = std::mem::take(&mut self.touched);
+        let result = self.surface_touched(&touched).await;
+        if result.is_err() {
+            for (id, was) in touched {
+                self.touched.entry(id).or_insert(was);
+            }
+        }
+        result
+    }
+    async fn surface_touched(&self, touched: &HashMap<String, Option<i64>>) -> Result<()> {
+        let rows = self.endpoints().await?;
+        let now = crate::now_ms();
+        let by_id: HashMap<&str, &Endpoint> = rows.iter().map(|e| (e.id.as_str(), e)).collect();
+        let by_handle: HashMap<(&str, &str), &Endpoint> = rows
+            .iter()
+            .map(|e| ((e.machine.as_str(), e.handle.as_str()), e))
+            .collect();
+        let mut listed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut machines: Vec<(String, Vec<Value>)> = Vec::new();
+        for (id, was) in touched {
+            let Some(e) = by_id.get(id.as_str()).copied() else {
+                continue;
+            };
+            if self.unreachable(e, now) || !self.unreachable_seen(e, now, *was) {
+                continue;
+            }
+            let mut chain: Vec<&Endpoint> = Vec::new();
+            let mut at = Some(e);
+            while let Some(row) = at {
+                if listed.contains(row.id.as_str()) || chain.iter().any(|c| c.id == row.id) {
+                    break;
+                }
+                chain.insert(0, row);
+                at = fields(row)["parent_ep"]
+                    .as_str()
+                    .and_then(|parent| by_handle.get(&(row.machine.as_str(), parent)).copied());
+            }
+            let index = match machines.iter().position(|(m, _)| *m == e.machine) {
+                Some(index) => index,
+                None => {
+                    machines.push((e.machine.clone(), Vec::new()));
+                    machines.len() - 1
+                }
+            };
+            for row in chain {
+                listed.insert(row.id.as_str());
+                machines[index].1.push(self.view(row));
+            }
+        }
+        for (machine, endpoints) in machines {
+            for chunk in endpoints.chunks(SURFACE_FRAME_ROWS) {
+                self.announce(&machine, chunk.to_vec(), false, false)
+                    .await?;
+            }
+        }
+        Ok(())
     }
     /// `endpoints` but the agents no peer can reach, unless `keep` names one or a kept row sits under it on its machine
     pub(super) fn reachable_rows<'a>(

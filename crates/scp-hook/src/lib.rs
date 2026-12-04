@@ -55,6 +55,7 @@ const DAEMON_ENV: &[&str] = &[
     "SCP_NATIVE",
     "SCP_SWARM_BIN",
     "SCP_CLAUDE_BG_EVERY_S",
+    "SCP_BRIDGE_PARKED_MS",
     "SCP_STORE",
 ];
 
