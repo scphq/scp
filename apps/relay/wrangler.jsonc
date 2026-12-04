@@ -8,6 +8,7 @@
   "alias": { "@scp-dev/core": "../../packages/core/src/index.ts", "@scp-dev/hub": "../../packages/hub/src/index.ts" },
   "routes": [{ "pattern": "app.scp.dev", "custom_domain": true }],
   "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "d1_databases": [
     {
       "binding": "DB",
@@ -25,7 +26,7 @@
     "MAIL_FROM": "login@scp.dev",
     "TURNSTILE_SITE_KEY": "0x4AAAAAAFaDQzRHNz0wV0wZ"
   },
-  // Secrets: SESSION_SECRET, TURNSTILE_SECRET, optional RESEND_API_KEY (with MAILER=resend), optional JUDGE_API_KEY or OPENROUTER_API_KEY.
+  // Secrets: SESSION_SECRET, TURNSTILE_SECRET, ROLLOUT_SECRET (for `bun run rollout`), optional RESEND_API_KEY (with MAILER=resend), optional JUDGE_API_KEY or OPENROUTER_API_KEY.
   // Optional vars for the relay judge, set per deployment: JUDGE_MODEL (no default, the judge stays off without it), JUDGE_PROVIDER (default openrouter).
   "triggers": { "crons": ["17 3 * * *"] },
   "observability": { "enabled": true }

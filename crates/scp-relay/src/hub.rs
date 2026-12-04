@@ -148,6 +148,10 @@ pub struct AccountHub {
     syncs: HashMap<String, SyncState>,
     observed_activity: HashMap<String, i64>,
     broken_syncs: std::collections::VecDeque<(String, String)>,
+    /// Bridge links still on their first full mirror, by connection id: machine and start.
+    handshakes: HashMap<String, (String, i64)>,
+    /// the last mirror committed a full one, its sync's last part intact
+    mirrored_full: bool,
     limits: crate::http::Limits,
     initialized: bool,
     gate: Arc<dyn xacct::Gate>,
@@ -351,6 +355,8 @@ impl Hub {
                         syncs: HashMap::new(),
                         observed_activity: HashMap::new(),
                         broken_syncs: std::collections::VecDeque::new(),
+                        handshakes: HashMap::new(),
+                        mirrored_full: false,
                         limits: self.limits.clone(),
                         initialized: false,
                         gate: self.gate.clone(),
@@ -602,9 +608,33 @@ impl Hub {
     pub(crate) fn dashboard_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown.subscribe()
     }
-    /// Signal all socket writer tasks to close with 1001.
+    /// Signal all socket writer tasks to send the rollout notice and close with 4012.
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
+    }
+    /// Whether a graceful shutdown has begun.
+    pub fn stopping(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+    /// The rollout notice of a graceful shutdown: its link spread grows with the sockets that will link again.
+    pub fn drain_notice(&self) -> scp_core::rollout::RolloutNotice {
+        let sockets = self.active.load(Ordering::Acquire) as f64;
+        scp_core::rollout::RolloutNotice {
+            id: crate::instance().to_owned(),
+            wait_s: 300.0,
+            poll_s: 2.0,
+            jitter_s: (sockets / 10.0).ceil().clamp(5.0, 300.0),
+        }
+    }
+    fn drain_closure(&self) -> Closure {
+        Closure {
+            code: scp_core::rollout::ROLLOUT_CLOSE,
+            reason: "the hub is updating".into(),
+            notification: Some(
+                json!({"jsonrpc":"2.0","method":"rollout","params":self.drain_notice()})
+                    .to_string(),
+            ),
+        }
     }
     /// Attach an authenticated WebSocket. Output has a fixed 32-frame bound.
     pub async fn websocket<S>(
@@ -636,10 +666,11 @@ impl Hub {
             );
         }
         let mut shutdown = self.shutdown.subscribe();
+        let draining = self.clone();
         let mut writer = tokio::spawn(async move {
             loop {
                 let output = tokio::select! { biased;
-                    _ = shutdown.wait_for(|v| *v) => Some(Output::Close(Closure { code: 1001, reason: "server shutdown".into(), notification: None })),
+                    _ = shutdown.wait_for(|v| *v) => Some(Output::Close(draining.drain_closure())),
                     changed = closing.changed() => {
                         if changed.is_err() { break; }
                         let value = closing.borrow().clone();

@@ -442,16 +442,45 @@ async fn websocket_frames_expiry_and_shutdown() {
         other => panic!("unexpected frame {other:?}"),
     }
     let mut ws = socket(&s, &secret).await;
+    let client = reqwest::Client::new();
+    let before = body(
+        client
+            .get(format!("{}/v1/rollout", s.url))
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(before["state"], "done");
+    assert_eq!(before["id"], scp_relay::instance());
     s.state.hub.shutdown();
     let frame = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    let notice: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(notice["method"], "rollout");
+    assert_eq!(notice["params"]["id"], scp_relay::instance());
+    assert_eq!(notice["params"]["poll_s"], 2.0);
+    let frame = ws.next().await.unwrap().unwrap();
     match frame {
-        Message::Close(Some(c)) => assert_eq!(u16::from(c.code), 1001),
+        Message::Close(Some(c)) => assert_eq!(u16::from(c.code), 4012),
         other => panic!("unexpected frame {other:?}"),
     }
+    let during = client
+        .get(format!("{}/v1/rollout", s.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        during.headers()["cache-control"].to_str().unwrap(),
+        "public, max-age=5"
+    );
+    let during = body(during, 200).await;
+    assert_eq!(during["state"], "updating");
+    assert_eq!(during["id"], scp_relay::instance());
     let s = start().await;
     admin::account(s.store.as_ref(), "acme").await.unwrap();
     let (secret, _) = mint(&s, true, Some(now_ms() + 200)).await;
@@ -625,13 +654,20 @@ async fn process_sigterm_flushes_socket_close() {
         .await
         .unwrap();
     assert!(killed.success());
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let notice: Value = serde_json::from_str(notice.to_text().unwrap()).unwrap();
+    assert_eq!(notice["method"], "rollout");
     let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     match frame {
-        Message::Close(Some(close)) => assert_eq!(u16::from(close.code), 1001),
+        Message::Close(Some(close)) => assert_eq!(u16::from(close.code), 4012),
         other => panic!("unexpected frame {other:?}"),
     }
     assert!(
@@ -768,8 +804,10 @@ async fn shutdown_waits_for_peer_close() {
     let (secret, _) = mint(&s, true, None).await;
     let mut ws = socket(&s, &secret).await;
     s.state.hub.shutdown();
+    let notice = ws.next().await.unwrap().unwrap();
+    assert!(notice.to_text().unwrap().contains("\"rollout\""));
     match ws.next().await.unwrap().unwrap() {
-        Message::Close(Some(close)) => assert_eq!(u16::from(close.code), 1001),
+        Message::Close(Some(close)) => assert_eq!(u16::from(close.code), 4012),
         other => panic!("unexpected frame {other:?}"),
     }
     assert!(

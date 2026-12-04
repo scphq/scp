@@ -70,6 +70,7 @@ impl Default for Limits {
                 ("contactPerDayMax", None),
                 ("storedBytes", None),
                 ("refusalsPerMinute", None),
+                ("bridgeHandshakes", Some(8)),
                 ("clientMachineIdleS", Some(14 * 86400)),
                 ("idlePurgeS", Some(30 * 86400)),
                 ("httpWaitS", Some(25)),
@@ -204,6 +205,7 @@ pub fn router(state: AppState) -> Router {
             "/health",
             get(|| async { Json(json!({"ok":true,"service":"scp-relay"})) }),
         )
+        .route("/v1/rollout", get(rollout))
         .route("/v1/whoami", get(whoami))
         .route("/v1/device/code", post(device_code))
         .route("/v1/device/token", post(device_token))
@@ -220,6 +222,36 @@ pub fn router(state: AppState) -> Router {
     routes
         .layer(DefaultBodyLimit::max(frame_bytes))
         .with_state(state)
+}
+/// `GET /v1/rollout`: `updating` once a graceful shutdown began, else `done`, under this process's id.
+async fn rollout(State(state): State<AppState>) -> Response {
+    use scp_core::rollout::{ROLLOUT_CACHE_S, RolloutNotice, RolloutState, RolloutStatus};
+    let status = RolloutStatus {
+        notice: if state.hub.stopping() {
+            state.hub.drain_notice()
+        } else {
+            RolloutNotice {
+                id: crate::instance().to_owned(),
+                ..RolloutNotice::default()
+            }
+        },
+        state: if state.hub.stopping() {
+            RolloutState::Updating
+        } else {
+            RolloutState::Done
+        },
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        step: None,
+        steps: None,
+    };
+    (
+        [(
+            axum::http::header::CACHE_CONTROL,
+            format!("public, max-age={ROLLOUT_CACHE_S}"),
+        )],
+        Json(status),
+    )
+        .into_response()
 }
 #[derive(Debug)]
 pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) Value);

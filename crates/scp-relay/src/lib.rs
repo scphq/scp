@@ -27,6 +27,11 @@ pub fn random(prefix: &str) -> String {
     OsRng.fill_bytes(&mut bytes);
     format!("{prefix}{}", hex::encode(bytes))
 }
+/// Names this relay process in its rollout notices and status, so a bridge sees a restarted relay as a new one.
+pub fn instance() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| random("relay_")[..30].to_owned())
+}
 /// Validate account handles and machine-shaped device labels.
 pub use scp_core::address::valid_machine as valid_name;
 /// Normalize a human-entered device user code.

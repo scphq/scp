@@ -10,7 +10,14 @@ impl AccountHub {
         p: &Value,
     ) -> Result<Value> {
         match method {
-            "mirror" => self.mirror(c, p).await,
+            "mirror" => {
+                self.mirrored_full = false;
+                let result = self.mirror(c, p).await;
+                if result.is_ok() && self.mirrored_full {
+                    self.handshakes.remove(id);
+                }
+                result
+            }
             "forward" => {
                 let from = p["from"]
                     .as_str()

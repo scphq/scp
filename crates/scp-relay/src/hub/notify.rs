@@ -149,6 +149,7 @@ impl AccountHub {
         Ok(())
     }
     pub(super) async fn closed(&mut self, id: &str, replaced: bool) {
+        self.handshakes.remove(id);
         let Some(c) = self.connections.get(id).cloned() else {
             return;
         };
