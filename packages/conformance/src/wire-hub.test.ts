@@ -617,6 +617,46 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("status keeps the state or note a call leaves out, and starts working", async () => {
+    await fixture(target, async ({ connect }) => {
+      const client = await connect();
+      await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
+      const status = async (params: object) => ((await client.result("status", params)) as Row).status;
+      expect(await status({ note: "reading\nthe   diff" })).toEqual({ state: "working", note: "reading the diff" });
+      expect(await status({ state: "blocked" })).toEqual({ state: "blocked", note: "reading the diff" });
+      expect(await status({ note: "waiting on review" })).toEqual({ state: "blocked", note: "waiting on review" });
+      expect(await status({})).toEqual({ state: "blocked", note: "waiting on review" });
+      expect(await status({ state: "done", note: "" })).toEqual({ state: "done", note: "" });
+      expect((await client.call("status", { state: "sleeping" })).error?.data.code).toBe("invalid_params");
+      expect((await client.call("status", { state: null, note: "refused" })).error?.data.code).toBe("invalid_params");
+      expect(await status({ note: "a\uFEFFb\u2003c\u0085d" })).toEqual({ state: "done", note: "a b cd" });
+    });
+  });
+
+  test("log pages the newest 200 rows by default and forward from since, and list keeps the human without all", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const b = await bridge("beta", [view("target"), { address: "me/", kind: "human", presence: "offline" }]);
+      await b.result("subscribe", { after: 0 });
+      const client = await connect();
+      await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
+      for (let i = 0; i < 210; i++) await client.result("send", { to: "beta/target", body: `audit ${i}` });
+      const observer = await connect();
+      await observer.hello({ observe: true });
+      type AuditRow = { id: number; event: string };
+      const log = async (params: object = {}) => (await observer.result<{ rows: AuditRow[] }>("log", params)).rows;
+      const newest = await log();
+      expect(newest).toHaveLength(200);
+      const all = await log({ since: 0, limit: 1000 });
+      expect(all.length).toBeGreaterThanOrEqual(210);
+      expect(newest.at(-1)!.id).toBe(all.at(-1)!.id);
+      const first = await log({ since: 0, limit: 5 });
+      expect(first.map((row) => row.id)).toEqual(all.slice(0, 5).map((row) => row.id));
+      expect((await log({ limit: 5 })).map((row) => row.id)).toEqual(all.slice(-5).map((row) => row.id));
+      const listed = (await observer.result<{ endpoints: Row[] }>("list")).endpoints.map((row) => row.address);
+      expect(listed).toContain(`${account}/beta/`);
+    });
+  });
+
   test("observer can discover machines and list filters but cannot send", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
       await bridge("alpha", [

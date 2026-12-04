@@ -1,6 +1,6 @@
 use super::*;
 use scp_relay_store::{Event, EventLog, Message};
-use validation::no_secret;
+use validation::{no_secret, one_line};
 
 fn suffix(reference: &str) -> bool {
     reference.len() >= 4
@@ -49,15 +49,7 @@ impl AccountHub {
         if e.kind != "agent" {
             return Err(invalid("only an agent endpoint has a title"));
         }
-        let title = text(
-            p.get("text")
-                .and_then(Value::as_str)
-                .map(|s| json!(s.split_whitespace().collect::<Vec<_>>().join(" ")))
-                .as_ref()
-                .or(p.get("text")),
-            "title",
-            64,
-        )?;
+        let title = text(one_line(p.get("text")).as_ref(), "title", 64)?;
         let title = title.as_str().filter(|s| !s.is_empty());
         if let Some(title) = title {
             no_secret(title)?;

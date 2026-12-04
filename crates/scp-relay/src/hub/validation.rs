@@ -64,6 +64,32 @@ pub(super) fn string<'a>(v: &'a Value, key: &str) -> &'a str {
 pub(super) fn fields(e: &Endpoint) -> Value {
     serde_json::from_str(&e.fields).unwrap_or_else(|_| json!({}))
 }
+/// `value` with every whitespace run, newlines included, as one space, as a one-line field is
+/// stored; whitespace is what a JavaScript `\s` matches, so both hubs store the same text
+pub(super) fn one_line(value: Option<&Value>) -> Option<Value> {
+    let space = |c: char| {
+        matches!(
+            c,
+            '\t'..='\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2028}' | '\u{2029}'
+        ) || matches!(
+            c,
+            '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        )
+    };
+    value.map(|v| {
+        v.as_str().map_or_else(
+            || v.clone(),
+            |s| {
+                json!(
+                    s.split(space)
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            },
+        )
+    })
+}
 pub(super) fn text(value: Option<&Value>, name: &str, max: usize) -> Result<Value> {
     match value {
         None | Some(Value::Null) => Ok(Value::Null),
