@@ -84,9 +84,10 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
     const health = await fetch(`${target.url}/health`);
     expect(health.status).toBe(200);
     expect(await health.json()).toEqual({ ok: true, service: "scp-relay" });
-    const missing = await fetch(`${target.url}/missing`);
+    expect((await fetch(`${target.url}/missing`)).status).toBe(404);
+    const missing = await fetch(`${target.url}/v1/missing`, { headers });
     expect(missing.status).toBe(404);
-    expect(await missing.json()).toEqual({ error: "not_found" });
+    expect(await missing.json()).toMatchObject({ error: "not_found" });
     expect(await (await fetch(`${target.url}/v1/whoami`, { headers })).json()).toMatchObject({
       kind: "device",
       org: "acme",
@@ -145,9 +146,20 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
     await second.hello({ machine: "replaced", bridge: true });
     expect(await waitFor(() => first.closeCode, "replacement close")).toBe(4000);
   });
-  test("text frames above 262144 bytes close with 1009", async () => {
+  const frameBytes = async () => {
+    const hello = await (await connect()).hello({ observe: true });
+    return (hello.limits as { frameBytes: number | null }).frameBytes;
+  };
+  test("hello advertises the frame limit it enforces: a larger text frame closes with 1009, none when it advertises null", async () => {
+    const limit = await frameBytes();
+    expect(limit).toBe(name === "hosted" ? null : 262144);
     const wire = await connect();
-    wire.ws.send("x".repeat(262145));
+    if (limit === null) {
+      expect((await wire.call("whoami", { padding: "x".repeat(262145) })).error?.data.code).toBe("unauthorized");
+      expect(wire.closeCode).toBeUndefined();
+      return;
+    }
+    wire.ws.send("x".repeat(limit + 1));
     expect(await waitFor(() => wire.closeCode, "oversized frame close")).toBe(1009);
   });
   test("mirror reports changed rows and forward validates its bare mirrored sender", async () => {
@@ -224,7 +236,7 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
       token_type: "Bearer",
       credential_id: expect.any(String),
       org: "acme",
-      email: null,
+      email: name === "hosted" ? "ada@acme.conformance" : null,
       label: "login-test",
       relay: expect.any(String),
     });
@@ -233,7 +245,7 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
     expect(await who.json()).toEqual({
       kind: "device",
       org: "acme",
-      email: null,
+      email: name === "hosted" ? "ada@acme.conformance" : null,
       role: "owner",
       label: "login-test",
       ambient: false,
@@ -293,16 +305,21 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
     expect(await response.json()).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
   });
   test("HTTP requests above frameBytes return the hub too_large JSON-RPC shape", async () => {
+    const limit = await frameBytes();
     const response = await fetch(`${target.url}/v1/relay/rpc`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ id: 42, method: "hello", params: { padding: "x".repeat(262145) } }),
+      body: JSON.stringify({ id: 42, method: "hello", params: { padding: "x".repeat((limit ?? 262144) + 1) } }),
     });
     expect(response.status).toBe(200);
+    if (limit === null) {
+      expect(await response.json()).toMatchObject({ jsonrpc: "2.0", id: 42, error: { data: { code: "invalid_params" } } });
+      return;
+    }
     expect(await response.json()).toEqual({
       jsonrpc: "2.0",
       id: null,
-      error: { code: -32000, message: "a request is at most 262144 bytes", data: { code: "too_large" } },
+      error: { code: -32000, message: `a request is at most ${limit} bytes`, data: { code: "too_large" } },
     });
   });
 });

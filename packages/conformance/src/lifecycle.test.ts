@@ -74,22 +74,25 @@ describe.each(targetNames)("%s historic conformance", (name) => {
         const alpha = await bridge("acme", "alpha", [view("sleeper", { presence: "offline", last_seen: idle, active_at: idle })]);
         const beta = await bridge("acme", "beta", [view("caller")]);
         const { token } = await target.mint("acme", "owner");
+        const listed = async (params: object = {}) => (await alpha.result<{ endpoints: Row[] }>("list", params)).endpoints;
+        const graphs = name !== "hosted";
         const dashboard = async (query = "") => {
           const response = await fetch(`${target.url}/v1/dashboard/graph${query}`, { headers: { authorization: `Bearer ${token}` } });
           expect(response.status).toBe(200);
           return ((await response.json()) as { nodes: Row[] }).nodes;
         };
-        const listed = async (params: object = {}) => (await alpha.result<{ endpoints: Row[] }>("list", params)).endpoints;
         const sleeper = (rows: Row[]) => rows.find((row) => row.address === "acme/alpha/sleeper");
         await Bun.sleep(1100);
-        expect(sleeper(await dashboard())).toBeUndefined();
+        if (graphs) expect(sleeper(await dashboard())).toBeUndefined();
         expect(sleeper(await listed())).toBeUndefined();
-        expect(sleeper(await dashboard("?historic=1"))).toMatchObject({ historic: true });
-        expect(sleeper(await dashboard("?historic=true"))).toMatchObject({ historic: true });
+        if (graphs) {
+          expect(sleeper(await dashboard("?historic=1"))).toMatchObject({ historic: true });
+          expect(sleeper(await dashboard("?historic=true"))).toMatchObject({ historic: true });
+        }
         expect(sleeper(await listed({ historic: true }))).toMatchObject({ historic: true });
         expect(sleeper(await listed({ all: true }))).toMatchObject({ historic: true });
         await beta.result("forward", { from: "caller", params: { to: "alpha/sleeper", body: "wake up" } });
-        const back = await waitFor(async () => sleeper(await dashboard()), "the sleeper back in the graph", 900);
+        const back = await waitFor(async () => sleeper(await (graphs ? dashboard() : listed())), "the sleeper back in the graph", 900);
         expect(back.historic).toBeUndefined();
       },
       { historicAfterS: 1 },

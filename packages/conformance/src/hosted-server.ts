@@ -1,0 +1,218 @@
+// The hosted relay (apps/relay) in workerd through Miniflare, with Durable Object SQLite, D1 and its own lifted limits, behind the
+// contract's listening line and an `/_admin` route on a second port that writes D1 as the hosted console would.
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+const relay = resolve(import.meta.dir, "../../../apps/relay");
+type D1 = {
+  prepare(sql: string): {
+    bind(...values: unknown[]): { run(): Promise<unknown>; first<T>(): Promise<T | null> };
+    run(): Promise<unknown>;
+    first<T>(): Promise<T | null>;
+  };
+};
+type Stub = { fetch(url: string, init: RequestInit): Promise<Response> };
+type Miniflare = {
+  ready: Promise<URL>;
+  getD1Database(name: string): Promise<D1>;
+  getDurableObjectNamespace(name: string): Promise<{ idFromName(name: string): unknown; get(id: unknown): Stub }>;
+  dispose(): Promise<void>;
+};
+const { Miniflare } = (await import(Bun.resolveSync("miniflare", relay))) as { Miniflare: new (options: Record<string, unknown>) => Miniflare };
+
+const { values } = parseArgs({
+  args: Bun.argv.slice(2),
+  options: { listen: { type: "string" }, dir: { type: "string" }, limit: { type: "string", multiple: true }, wake: { type: "string", multiple: true } },
+});
+if (!values.listen || !values.dir) throw new Error("usage: hosted-server.ts --listen host:port --dir <dir> [--limit name=value]...");
+const [host = "127.0.0.1", portText = "0"] = values.listen.split(":");
+const dir = values.dir;
+mkdirSync(dir, { recursive: true });
+if (values.wake?.length) throw new Error("the hosted relay takes no wake options");
+const secret = process.env.SCP_CONFORMANCE_ADMIN;
+if (!secret) throw new Error("SCP_CONFORMANCE_ADMIN is required");
+
+const limits: Record<string, number | null> = {};
+for (const entry of values.limit ?? []) {
+  const [key, value] = entry.split("=") as [string, string];
+  limits[key] = value === "Infinity" ? null : Number(value);
+}
+
+const out = await Bun.build({
+  entrypoints: [join(relay, "src/index.ts")],
+  target: "browser",
+  format: "esm",
+  conditions: ["bun"],
+  external: ["cloudflare:workers"],
+});
+if (!out.success) throw new Error(out.logs.join("\n"));
+const script = await out.outputs[0]!.text();
+
+const freePort = () => {
+  const probe = Bun.serve({ hostname: host, port: 0, fetch: () => new Response() });
+  const port = probe.port;
+  probe.stop(true);
+  return port;
+};
+const port = Number(portText) || freePort();
+const origin = `http://${host}:${port}`;
+const mf = new Miniflare({
+  modules: true,
+  script,
+  host,
+  port,
+  compatibilityDate: "2026-06-01",
+  compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
+  kvNamespaces: ["OAUTH_KV"],
+  d1Databases: { DB: "scp-conformance" },
+  durableObjects: { HUB: { className: "OrgHub", useSQLite: true } },
+  defaultPersistRoot: dir,
+  kvPersist: join(dir, "kv"),
+  d1Persist: join(dir, "d1"),
+  durableObjectsPersist: join(dir, "do"),
+  bindings: {
+    RELAY_ORIGIN: origin,
+    MAILER: "log",
+    MAIL_FROM: "login@scp.test",
+    SESSION_SECRET: "conformance-session-secret",
+    TURNSTILE_SITE_KEY: "1x00000000000000000000AA",
+    TURNSTILE_SECRET: "1x0000000000000000000000000000000AA",
+    ...(Object.keys(limits).length ? { SCP_LIMITS: JSON.stringify(limits) } : {}),
+  },
+});
+await mf.ready;
+const db = await mf.getD1Database("DB");
+await db.prepare("CREATE TABLE IF NOT EXISTS _conformance_migrations (name TEXT PRIMARY KEY)").run();
+for (const file of readdirSync(join(relay, "migrations"))
+  .filter((f) => f.endsWith(".sql"))
+  .sort()) {
+  if (await db.prepare("SELECT 1 FROM _conformance_migrations WHERE name = ?").bind(file).first()) continue;
+  const sql = readFileSync(join(relay, "migrations", file), "utf8")
+    .split("\n")
+    .filter((l) => !l.startsWith("--"))
+    .join("\n");
+  for (const stmt of sql
+    .split(";")
+    .map((s) => s.replace(/\s+/g, " ").trim())
+    .filter(Boolean))
+    await db.prepare(stmt).run();
+  await db.prepare("INSERT INTO _conformance_migrations (name) VALUES (?)").bind(file).run();
+}
+
+const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+const b64url = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url");
+
+async function mint(account: string, member: string, opts: { device?: boolean; name?: string | undefined; expiresIn?: number | undefined }) {
+  const now = Date.now();
+  const orgId = `org_${account}`;
+  const userId = `user_${account}_${member}`;
+  await db.prepare("INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)").bind(userId, `${member}@${account}.conformance`, now).run();
+  await db
+    .prepare("INSERT OR IGNORE INTO orgs (id, handle, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(orgId, account, account, userId, now)
+    .run();
+  const first = await db
+    .prepare("SELECT user_id FROM memberships WHERE org_id = ? ORDER BY created_at, rowid LIMIT 1")
+    .bind(orgId)
+    .first<{ user_id: string }>();
+  const role = !first || first.user_id === userId ? "owner" : "member";
+  await db.prepare("INSERT OR IGNORE INTO memberships (org_id, user_id, role, created_at) VALUES (?, ?, ?, ?)").bind(orgId, userId, role, now).run();
+  const prefix = opts.device ? "scp_d_" : "scp_t_";
+  const token = prefix + b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const id = `${opts.device ? "dev" : "tok"}_${b64url(crypto.getRandomValues(new Uint8Array(12)))}`;
+  const expires = opts.expiresIn === undefined ? null : now + opts.expiresIn * 1000;
+  const name = opts.name ?? "cli";
+  if (opts.device)
+    await db
+      .prepare(
+        "INSERT INTO device_credentials (id, token_hash, prefix, last4, user_id, org_id, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .bind(id, sha256(token), token.slice(0, prefix.length + 4), token.slice(-4), userId, orgId, name, now, expires)
+      .run();
+  else
+    await db
+      .prepare("INSERT INTO api_tokens (id, token_hash, prefix, last4, name, org_id, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(id, sha256(token), token.slice(0, prefix.length + 4), token.slice(-4), name, orgId, userId, now, expires)
+      .run();
+  return { token, credentialId: id };
+}
+
+async function revoke(credentialId: string) {
+  const now = Date.now();
+  let orgId: string | null = null;
+  for (const table of ["device_credentials", "api_tokens"]) {
+    const row = await db.prepare(`SELECT org_id FROM ${table} WHERE id = ?`).bind(credentialId).first<{ org_id: string }>();
+    if (!row) continue;
+    orgId = row.org_id;
+    await db.prepare(`UPDATE ${table} SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).bind(now, credentialId).run();
+  }
+  if (!orgId) throw new Error(`no credential ${credentialId}`);
+  const hub = await mf.getDurableObjectNamespace("HUB");
+  const res = await hub.get(hub.idFromName(`hub:${orgId}`)).fetch("https://hub.internal/grant/revoke", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ tokenId: credentialId }),
+  });
+  await res.arrayBuffer();
+}
+
+async function device(action: "approve" | "deny", shown: string, account?: string, member?: string) {
+  const now = Date.now();
+  const userCode = shown.toUpperCase().replace(/[^A-Z]/g, "");
+  if (action === "deny") {
+    await db.prepare("UPDATE device_codes SET denied_at = ? WHERE user_code = ? AND approved_at IS NULL AND denied_at IS NULL").bind(now, userCode).run();
+    return;
+  }
+  if (!account || !member) throw new Error("approve names an account and a member");
+  const orgId = `org_${account}`;
+  const userId = `user_${account}_${member}`;
+  if (!(await db.prepare("SELECT 1 FROM memberships WHERE org_id = ? AND user_id = ?").bind(orgId, userId).first()))
+    await mint(account, member, { device: true });
+  await db
+    .prepare(
+      "UPDATE device_codes SET approved_by = ?, org_id = ?, approved_at = ? WHERE user_code = ? AND approved_at IS NULL AND denied_at IS NULL AND expires_at > ?",
+    )
+    .bind(userId, orgId, now, userCode, now)
+    .run();
+}
+
+const admin = Bun.serve({
+  hostname: host,
+  port: 0,
+  async fetch(req) {
+    if (new URL(req.url).pathname !== "/_admin" || req.method !== "POST") return new Response("not found", { status: 404 });
+    if (req.headers.get("authorization") !== `Bearer ${secret}`) return new Response("unauthorized", { status: 401 });
+    const body = (await req.json()) as Record<string, string | number | boolean | undefined>;
+    try {
+      if (body.action === "mint")
+        return Response.json(
+          await mint(String(body.account), String(body.member), {
+            device: body.device === true,
+            name: body.name as string | undefined,
+            expiresIn: body.expiresIn as number | undefined,
+          }),
+        );
+      if (body.action === "revoke") {
+        await revoke(String(body.credentialId));
+        return Response.json({ ok: true });
+      }
+      if (body.action === "approve" || body.action === "deny") {
+        await device(body.action, String(body.userCode), body.account as string | undefined, body.member as string | undefined);
+        return Response.json({ ok: true });
+      }
+      return Response.json({ error: "unsupported", message: `the hosted relay has no ${String(body.action)}` }, { status: 501 });
+    } catch (error) {
+      return Response.json({ error: "failed", message: String(error) }, { status: 500 });
+    }
+  },
+});
+
+console.log(JSON.stringify({ event: "listening", url: origin, admin: `http://${host}:${admin.port}` }));
+const stop = async () => {
+  admin.stop(true);
+  await mf.dispose();
+  process.exit(0);
+};
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);

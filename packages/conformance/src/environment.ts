@@ -3,6 +3,8 @@ export const relayBinary = process.env.SCP_RELAY_BIN;
 export const postgresServer = process.env.SCP_CONFORMANCE_PG;
 export const slowConformance = process.env.SCP_CONFORMANCE_SLOW === "1";
 export const containerImage = process.env.SCP_CONFORMANCE_IMAGE;
+/** adds the `hosted` target: apps/relay in workerd with Durable Object SQLite and D1 */
+export const hostedConformance = process.env.SCP_CONFORMANCE_HOSTED === "1";
 export const selectedTargets = process.env.SCP_CONFORMANCE_TARGETS?.split(",").map((name) => name.trim());
 export const brokerBinary = process.env.SCP_BROKER_BIN;
 /** the native MCP server binary: packages/mcp tests run each server test against it too */

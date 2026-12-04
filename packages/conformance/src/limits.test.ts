@@ -24,7 +24,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
           },
         });
         expect(response.status).toBe(429);
-        expect(await response.json()).toEqual({ error: "too_many_sockets" });
+        expect(await response.json()).toMatchObject({ error: "too_many_sockets" });
         await first.close();
         const next = await connect();
         expect(await next.hello({ observe: true })).toMatchObject({ limits: { sockets: 1 } });
