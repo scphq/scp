@@ -832,6 +832,28 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     }
   }, 15000);
 
+  test("revoking a credential closes its sockets at once, and the same member takes its machine back with a new credential", async () => {
+    await fixture(target, async ({ account }) => {
+      const first = await target.mint(account, "member-c", { device: true });
+      const wire = await Wire.connect(target.url, first.token);
+      try {
+        expect((await wire.hello({ machine: "taken", bridge: true })).limits).toMatchObject({ revalidateMs: 300000 });
+        await target.revoke(first.credentialId);
+        expect(await waitFor(() => wire.closeCode, "revocation close", 3000)).toBe(1008);
+        expect(wire.notifications("revoked")).toHaveLength(1);
+      } finally {
+        await wire.close();
+      }
+      const second = await target.mint(account, "member-c", { device: true });
+      const again = await Wire.connect(target.url, second.token);
+      try {
+        expect(await again.hello({ machine: "taken", bridge: true })).toMatchObject({ machine: "taken" });
+      } finally {
+        await again.close();
+      }
+    });
+  }, 15000);
+
   test("machines_rm removes rows, announces released and frees the binding", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
       await bridge("alpha", [view("worker"), view("other")]);

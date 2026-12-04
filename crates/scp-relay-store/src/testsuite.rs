@@ -180,6 +180,54 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     assert!(s.revoke_credential(&c.id, 60).await.unwrap());
     assert!(!s.revoke_credential(&c.id, 70).await.unwrap());
     assert!(!s.revoke_credential("absent", 70).await.unwrap());
+    let bound = Machine {
+        name: "bound".into(),
+        token_id: c.id.clone(),
+        actor_id: "am".into(),
+        user_id: "a".into(),
+        kind: "bridge".into(),
+        created_at: 70,
+        last_seen: None,
+    };
+    s.put_machine("a", bound.clone()).await.unwrap();
+    assert!(
+        s.revoked_bindings()
+            .await
+            .unwrap()
+            .contains(&("a".to_owned(), bound.clone()))
+    );
+    let tomb = Tombstone {
+        name: "bound".into(),
+        actor_id: Some("am".into()),
+        user_id: Some("a".into()),
+        at: 71,
+    };
+    assert!(
+        !s.release_machine("a", "bound", "another", tomb.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.release_machine("a", "bound", &c.id, tomb.clone())
+            .await
+            .unwrap()
+    );
+    assert!(!s.release_machine("a", "bound", &c.id, tomb).await.unwrap());
+    assert!(
+        s.tombstones("a")
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "bound")
+    );
+    assert!(
+        !s.revoked_bindings()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, m)| m.name == "bound")
+    );
+    assert!(s.remove_tombstone("a", "bound").await.unwrap());
     assert_eq!(
         s.credential_by_hash(&c.secret_hash, 70).await.unwrap(),
         CredentialLookup::Revoked
@@ -1814,7 +1862,7 @@ mod tests {
                     .fetch_one($pool)
                     .await
                     .unwrap(),
-                4
+                5
             );
             for table in ["device_codes", "credentials", "members", "accounts"] {
                 sqlx::query(&format!("DELETE FROM {table}"))

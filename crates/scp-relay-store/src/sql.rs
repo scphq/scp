@@ -221,6 +221,10 @@ impl Database {
                     "0004_contacts",
                     include_str!("../migrations/sqlite/0004_contacts.sql"),
                 ),
+                (
+                    "0005_revocations",
+                    include_str!("../migrations/sqlite/0005_revocations.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -238,6 +242,10 @@ impl Database {
                 (
                     "0004_contacts",
                     include_str!("../migrations/postgres/0004_contacts.sql"),
+                ),
+                (
+                    "0005_revocations",
+                    include_str!("../migrations/postgres/0005_revocations.sql"),
                 ),
             ],
         };
@@ -789,6 +797,45 @@ impl<T: Backend> RelayStore for T {
             .await?;
         }
         t.commit().await
+    }
+    async fn revoked_bindings(&self) -> Result<Vec<(String, Machine)>> {
+        self.db()
+            .rows(
+                "SELECT m.account_id,m.payload FROM machines m JOIN credentials c ON c.id=m.token_id WHERE c.revoked_at IS NOT NULL ORDER BY m.account_id,m.name LIMIT 500",
+                vec![],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("account_id")?, r.payload()?)))
+            .collect()
+    }
+    async fn release_machine(
+        &self,
+        a: &str,
+        name: &str,
+        token: &str,
+        tomb: Tombstone,
+    ) -> Result<bool> {
+        let mut t = self.db().begin(a).await?;
+        if t.execute(
+            "DELETE FROM machines WHERE account_id=$1 AND name=$2 AND token_id=$3",
+            args![a, name, token],
+        )
+        .await?
+            == 0
+        {
+            return Ok(false);
+        }
+        t.execute("INSERT INTO machine_tombstones(account_id,name,at,payload,actor_id,user_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,name) DO UPDATE SET at=excluded.at,payload=excluded.payload,actor_id=excluded.actor_id,user_id=excluded.user_id",args![a,name,tomb.at,&json(&tomb)?,&tomb.actor_id,&tomb.user_id]).await?;
+        for key in [format!("wake:{name}"), format!("wake_state:{name}")] {
+            t.execute(
+                "DELETE FROM hub_state WHERE account_id=$1 AND key=$2",
+                args![a, &key],
+            )
+            .await?;
+        }
+        t.commit().await?;
+        Ok(true)
     }
     async fn revoke_credential(&self, id: &str, now: i64) -> Result<bool> {
         let mut t = self.db().begin("host-credentials").await?;

@@ -336,6 +336,8 @@ const server = Bun.serve<Data>({
         ContactOptions & { action: string; op: ContactOp; account: string; peer: string; member: string; credentialId: string; userCode: string };
       if (body.action === "revoke") {
         credentials.query("UPDATE tokens SET revoked = 1 WHERE id = ?").run(body.credentialId);
+        const owner = credentials.query("SELECT account FROM tokens WHERE id = ?").get(body.credentialId) as { account: string } | null;
+        if (owner) accounts.get(owner.account)?.hub.revoke({ tokenId: body.credentialId });
         return Response.json({ revoked: true });
       }
       if (body.action === "contact") {

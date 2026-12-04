@@ -305,6 +305,48 @@ impl Hub {
             wake_options: WakeOptions::default(),
         }
     }
+    /// Closes the sockets whose credential was revoked, by this process or another one writing
+    /// the same store, and releases every machine still bound to a revoked credential. A pass
+    /// that fails leaves its work for the next one, which looks at the store afresh.
+    async fn close_revoked(&self) -> Result<()> {
+        let now = crate::now_ms();
+        let accounts: Vec<_> = self.accounts.lock().await.values().cloned().collect();
+        let mut work: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for account in accounts {
+            let (account_id, tokens) = {
+                let hub = account.lock().await;
+                let tokens: std::collections::BTreeSet<String> = hub
+                    .connections
+                    .values()
+                    .filter_map(|c| c.grant.as_ref().map(|g| g.token_id.clone()))
+                    .collect();
+                (hub.account_id.clone(), tokens)
+            };
+            for token in tokens {
+                if matches!(
+                    self.store.credential_by_id(&token, now).await?,
+                    scp_relay_store::CredentialLookup::Revoked
+                ) {
+                    work.entry(account_id.clone()).or_default().insert(token);
+                }
+            }
+        }
+        for (account_id, machine) in self.store.revoked_bindings().await? {
+            work.entry(account_id).or_default().insert(machine.token_id);
+        }
+        let mut failed = None;
+        for (account_id, tokens) in work {
+            let loaded = self.accounts.lock().await.get(&account_id).cloned();
+            let done = match loaded {
+                Some(account) => account.lock().await.revoked(&tokens).await,
+                None => notify::revoke_tokens(self.store.as_ref(), &account_id, &tokens).await,
+            };
+            if let Err(error) = done {
+                failed = Some(error);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
     /// Construct a registry with host-supplied cross-account gates.
     pub fn with_gate(
         store: Arc<dyn RelayStore>,
@@ -386,6 +428,9 @@ impl Hub {
                 _ = interval.tick() => {
                     if self.store.purge_device_codes(crate::now_ms()).await.is_err() {
                         tracing::warn!("device code sweep unavailable");
+                    }
+                    if self.close_revoked().await.is_err() {
+                        tracing::warn!("revocation sweep unavailable");
                     }
                     match self.store.wake_accounts().await {
                         Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },

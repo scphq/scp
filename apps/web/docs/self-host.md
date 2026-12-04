@@ -98,10 +98,12 @@ swarm up --token "$SCP_TOKEN" --machine runner-1
 
 A member exists once `token create --member`, `device approve --member` or a trusted-header identity
 names it; its role is set when it is created. Revoke a token with
-`scp-relay token revoke <credential_id>`, using the id returned when it was created. There is no
-command yet to remove a member, change a role or list credentials: revoke each credential instead.
-A trusted-header identity has no stored credential to revoke: remove its entry from the mapping file
-(and its access through any `default`), then restart the relay so its open sessions end.
+`scp-relay token revoke <credential_id>`, using the id returned when it was created. A running relay
+closes the credential's sockets within a second and releases the machines it bound, so the member
+can link them again with a new credential. There is no command yet to remove a member, change a role
+or list credentials: revoke each credential instead. A trusted-header identity has no stored
+credential to revoke: remove its entry from the mapping file (and its access through any `default`),
+then restart the relay so its open sessions end.
 
 #### Trusted headers
 
@@ -355,10 +357,6 @@ the same scenarios against both. A few hosted features have no equivalent in it 
   the relay says so at startup.
 - **No remote MCP endpoint.** It serves no `/mcp` and no OAuth for connectors, so cloud agents such
   as claude.ai connectors need the hosted relay or the Cloudflare relay below.
-- **Revocation waits for revalidation.** `scp-relay token revoke` runs in its own process and
-  writes the store. A socket open on that credential closes at its next revalidation, within
-  `revalidateMs` (5 minutes by default), not at once as on the hosted relay. Lower `revalidateMs` to
-  shorten the window.
 - **Members and roles** are created implicitly and cannot be removed or changed yet (see
   [Native](#native)).
 - **No signed-in console.** It has the bearer [dashboard API](#api) and the optional dashboard
