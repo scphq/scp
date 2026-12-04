@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Subprocess } from "bun";
 import type { XAllow, XLimits } from "@scp-dev/core";
-import { HUB_LIMITS, type HubWakeOptions } from "@scp-dev/hub";
+import type { HubWakeOptions } from "@scp-dev/hub";
 import { DockerTarget } from "./docker-target";
 import { containerImage, hostedConformance, postgresServer, relayBinary, selectedTargets } from "./environment";
 export { DockerTarget } from "./docker-target";
@@ -88,18 +88,13 @@ export class ProcessTarget implements Target {
   }
   async start(limits: Record<string, number> = {}, wake: Partial<HubWakeOptions> = {}, extraServeArgs: string[] = []) {
     if (this.name === "hosted" && Object.keys(wake).length) throw new Error("the hosted relay takes no wake options");
-    const rustLimits = Object.fromEntries(
-      Object.entries({ ...HUB_LIMITS, ...limits }).filter(
-        ([key, value]) => (Number.isFinite(value) || key in limits) && !["groupPerMinute", "peekPairPerMinute", "peekTargetPerHour"].includes(key),
-      ),
-    );
     const rustWake = Object.fromEntries(Object.entries(wake).filter(([, value]) => typeof value !== "number" || Number.isFinite(value)));
     if (this.docker) {
-      const result = await this.docker.start(rustLimits, rustWake, extraServeArgs);
+      const result = await this.docker.start(limits, rustWake, extraServeArgs);
       this.url = result.url;
       return result;
     }
-    this.limits = this.adminRoute ? limits : rustLimits;
+    this.limits = limits;
     this.extraServeArgs = extraServeArgs;
     this.wake = this.adminRoute ? wake : rustWake;
     if (this.name === "rust-pg" && !this.database) {

@@ -86,8 +86,8 @@ requires the secret as a bearer credential. It accepts:
 Credentials, contacts and device codes use `credentials.db`; each account has a
 separate file-backed hub database. Credentials and device codes are stored hashed.
 `Target.start(limits?, wake?, extraServeArgs?)` passes overrides as `--limit name=value` and
-`--wake name=value`. Rust targets pass the hosted hub limits and wake rate defaults explicitly, then
-apply scenario overrides. Their self-host defaults are unlimited. Extra serve
+`--wake name=value`. Every target starts on its own defaults and applies only the scenario overrides, so
+a default that differs between engines fails a scenario. Extra serve
 arguments enable options such as `--cors-origin`. Limits, wake options and extra
 arguments persist across restart, as do state and port. Rust targets
 use the contract's `serve`, `account create`, `token create`, `token revoke`,

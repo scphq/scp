@@ -1,5 +1,5 @@
-import { parseLimits, LIMITS, RelayError, sha256Hex, type Sql, type SqlValue, stripControl } from "@scp-dev/core";
-import { GRAPH_MINUTES, HUB_DURATIONS, HUB_LIMITS, type HubConn, type HubLimits, type HubSocket, RelayHub } from "@scp-dev/hub";
+import { LIMITS, RelayError, sha256Hex, type Sql, type SqlValue, stripControl } from "@scp-dev/core";
+import { GRAPH_MINUTES, type HubConn, type HubLimits, type HubSocket, parseHubLimits, RelayHub } from "@scp-dev/hub";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
 import { DASH_HEADER, GRANT_HEADER, grantValid, ORG_HEADER, parseGrant } from "./grant";
@@ -90,7 +90,7 @@ export class OrgHub extends DurableObject<Env> {
       fetch: (url, init) => fetch(url, init),
       limits: {
         ...NO_LIMITS,
-        ...(env.SCP_LIMITS !== undefined ? parseLimits(JSON.parse(env.SCP_LIMITS), Object.keys(HUB_LIMITS), "SCP_LIMITS", HUB_DURATIONS) : {}),
+        ...(env.SCP_LIMITS !== undefined ? parseHubLimits(JSON.parse(env.SCP_LIMITS), "SCP_LIMITS") : {}),
       },
       dashboard: (event) => {
         const text = JSON.stringify(event);

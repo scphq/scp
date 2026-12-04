@@ -289,23 +289,25 @@ To build your own UI, use the [API](#api).
 
 ### Rust relay limits
 
-`Infinity` disables a cap (reported as `null` on the wire). Durations retain their defaults.
-Repeat `--limit key=value` on `serve`, or use comma-separated `SCP_RELAY_LIMIT` values, for example
-`SCP_RELAY_LIMIT=machines=100,frameBytes=16777216`.
+The defaults are SPEC Appendix D's. `Infinity` disables a cap (reported as `null` on the wire, and
+not enforced), except `frameBytes`, which stays at the transport's 16 MiB ceiling and is reported so. `0` or `null` keeps a duration at its default. An unknown key is skipped with a
+warning. Repeat `--limit key=value` on `serve`, or use comma-separated `SCP_RELAY_LIMIT` values, for
+example `SCP_RELAY_LIMIT=machines=100,frameBytes=1048576`. The hosted relay at app.scp.dev runs with
+`machines`, `endpoints`, `sockets`, `frameBytes` and `storedBytes` set to `Infinity`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `machines` | Infinity | Machines per account |
 | `endpoints` | Infinity | Endpoints per account |
 | `sockets` | Infinity | Concurrent sockets per account |
-| `frameBytes` | 16777216 (16 MiB) | Maximum frame or HTTP request size |
+| `frameBytes` | 262144 (256 KiB) | Maximum frame or HTTP request size |
 | `callsPerMinute` | Infinity | Client calls per minute |
 | `bridgeCallsPerMinute` | Infinity | Bridge calls per minute |
 | `accountCallsPerMinute` | Infinity | Account calls per minute |
 | `acksPerMinute` | Infinity | Connection acknowledgements per minute |
 | `accountAcksPerMinute` | Infinity | Account acknowledgements per minute |
 | `storedBytes` | Infinity | Stored delivery bytes per account |
-| `refusalsPerMinute` | Infinity | Refusal notifications per minute |
+| `refusalsPerMinute` | 10 | Refusal audit rows per minute per code |
 | `bridgeHandshakes` | 8 | Bridges linking at once before more are told to wait (see [Upgrade without downtime](#upgrade-without-downtime)) |
 | `clientMachineIdleS` | 1209600 | Idle client machine lifetime in seconds |
 | `idlePurgeS` | 2592000 | Idle endpoint purge delay in seconds |

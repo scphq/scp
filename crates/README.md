@@ -20,14 +20,14 @@ User values are matched first, then email values. Unknown users reject unless `d
 
 Embedders can implement the public async `RelayAuth::authenticate(&self, &AuthRequest) -> AuthOutcome` trait, then call `AppState::with_auth(AuthChain(vec![...]))` before `http::router(state)`. `AuthRequest` includes method, path, headers, TCP peer and optional TLS client certificate DER. Serve with `into_make_service_with_connect_info::<SocketAddr>()` to supply the peer; a missing peer cannot authenticate trusted headers. TLS listeners may supply `http::TlsClientCertDer` through request extensions. Open sockets rerun the chain against their original metadata and reject changed identities. JWT/JWKS and mTLS verification are deferred; their extension requirements are sketched on the trait.
 
-Self-host defaults remove account caps and send, request and contact rates. Set `SCP_LIMITS` to a JSON object of hub keys, then override it with `--limit key=value` or comma-separated `SCP_RELAY_LIMIT` values. Positive integers enable caps; zero disables them. JSON also accepts `null` for off; CLI values also accept `Infinity`. Invalid configuration fails startup. JSON duration values of zero or `null` retain the configured default. Operational durations must remain finite and positive. `historicAfterS` also accepts `Infinity` to disable historic filtering.
+Self-host defaults are SPEC Appendix D's: account caps and send, request and contact rates are off, frames are at most 262144 bytes and refusal audit rows are kept at 10 per minute per code. Set `SCP_LIMITS` to a JSON object of hub keys, then override it with `--limit key=value` or comma-separated `SCP_RELAY_LIMIT` values. Positive integers enable caps; zero disables them. JSON also accepts `null` for off; CLI values also accept `Infinity`. An unknown key is skipped with a warning, so one configuration can serve relays of different versions; an invalid value fails startup. A duration of zero or `null` keeps its default. Operational durations must remain finite. `historicAfterS` also accepts `Infinity` to disable historic filtering.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | machines | Infinity | Machine bindings per account |
 | endpoints | Infinity | Endpoints per account |
 | sockets | Infinity | Relay sockets per account |
-| frameBytes | 16777216 | Maximum frame size, 16 MiB |
+| frameBytes | 262144 | Maximum frame size, 256 KiB |
 | callsPerMinute | Infinity | Client calls per token |
 | bridgeCallsPerMinute | Infinity | Bridge calls per token |
 | accountCallsPerMinute | Infinity | Calls per account |
@@ -45,7 +45,7 @@ Self-host defaults remove account caps and send, request and contact rates. Set 
 | contactPerDay | Infinity | Cross-account daily floor per contact |
 | contactPerDayMax | Infinity | Maximum contact-raised daily cap when the floor is set |
 | storedBytes | Infinity | Retained message bytes per account |
-| refusalsPerMinute | Infinity | Stored refusal events per code |
+| refusalsPerMinute | 10 | Stored refusal events per code |
 | clientMachineIdleS | 1209600 | Idle client machine retention, 14 days |
 | idlePurgeS | 2592000 | Idle account data retention, 30 days |
 | httpWaitS | 25 | Maximum HTTP polling wait in seconds |
@@ -53,7 +53,7 @@ Self-host defaults remove account caps and send, request and contact rates. Set 
 | deniedS | 3600 | Revocation denial retention in seconds |
 | historicAfterS | 3600 | Agent inactivity threshold in seconds, Infinity disables |
 
-When `frameBytes=Infinity`, transport input still has a 16 MiB safety ceiling. HTTP RPC permits JSON escaping overhead up to six times the frame ceiling plus 1024 bytes. Other HTTP request bodies use the frame ceiling. An unlimited endpoint cap permits up to 1000000 entries in a single mirror call, still bounded by the frame ceiling.
+`frameBytes=Infinity` holds frames at the transport's 16 MiB ceiling, with a warning, and `hello` reports 16777216: the WebSocket transport reserves a frame's declared length before reading it, so the relay keeps a bound. HTTP RPC permits JSON escaping overhead up to six times the frame limit plus 1024 bytes, and other HTTP request bodies use the frame limit. An unlimited endpoint cap permits up to 1000000 entries in a single mirror call, still bounded by the frame ceiling.
 
 Machine wake options use `--wake key=value`:
 

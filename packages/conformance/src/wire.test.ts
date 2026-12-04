@@ -28,9 +28,11 @@ const limitKeys = [
   "accountAcksPerMinute",
   "storedBytes",
   "refusalsPerMinute",
+  "historicAfterS",
   "clientMachineIdleS",
   "idlePurgeS",
   "httpWaitS",
+  "mcpWaitS",
   "revalidateMs",
   "deniedS",
 ];
@@ -128,6 +130,29 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
       expect(limits[key] === null || typeof limits[key] === "number").toBe(true);
     }
     expect((await wire.call("hello", { protocol: "scp/1", observe: true })).error?.data.code).toBe("invalid_params");
+  });
+  test("with no limit configured, hello advertises SPEC Appendix D, and the hosted relay its lifted caps", async () => {
+    const limits = (await (await connect()).hello({ observe: true })).limits as Record<string, unknown>;
+    expect(Object.fromEntries(limitKeys.map((key) => [key, limits[key]]))).toEqual({
+      machines: null,
+      endpoints: null,
+      sockets: null,
+      frameBytes: name === "hosted" ? null : 262144,
+      callsPerMinute: null,
+      bridgeCallsPerMinute: null,
+      accountCallsPerMinute: null,
+      acksPerMinute: null,
+      accountAcksPerMinute: null,
+      storedBytes: null,
+      refusalsPerMinute: 10,
+      historicAfterS: 3600,
+      clientMachineIdleS: 14 * 86400,
+      idlePurgeS: 30 * 86400,
+      httpWaitS: 25,
+      mcpWaitS: 50,
+      revalidateMs: 300000,
+      deniedS: 3600,
+    });
   });
   test("invalid machine names fail and machine bindings exclude another member's credential", async () => {
     const invalid = await connect();

@@ -302,7 +302,22 @@ export type HubLimits = { [K in keyof typeof HUB_LIMITS]: number }
 
 /** `HUB_LIMITS` with the JSON object in `env.SCP_LIMITS` applied: a positive integer sets a cap, `0` or `null` lifts it */
 export function hubLimits(env: { SCP_LIMITS?: string | undefined }): HubLimits {
-  return { ...HUB_LIMITS, ...(env.SCP_LIMITS ? parseLimits(JSON.parse(env.SCP_LIMITS), Object.keys(HUB_LIMITS), "SCP_LIMITS", HUB_DURATIONS) : {}) }
+  return { ...HUB_LIMITS, ...(env.SCP_LIMITS ? parseHubLimits(JSON.parse(env.SCP_LIMITS), "SCP_LIMITS") : {}) }
+}
+
+/** a JSON object of hub limits; a key this hub does not know is skipped with a warning, so limits shared with another relay version never stop it */
+export function parseHubLimits(raw: unknown, source: string, warn: (message: string) => void = console.warn): Partial<HubLimits> {
+  const known = Object.keys(HUB_LIMITS)
+  const kept =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? Object.fromEntries(
+          Object.entries(raw).filter(([key]) => {
+            if (!known.includes(key)) warn(`${source}: ignoring unknown limit ${key}`)
+            return known.includes(key)
+          }),
+        )
+      : raw
+  return parseLimits(kept, known, source, HUB_DURATIONS) as Partial<HubLimits>
 }
 
 export const HUB_DURATIONS = [

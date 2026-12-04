@@ -8,6 +8,7 @@ import {
   GRAPH_MINUTES_MAX,
   HUB_LIMITS as DEFAULT_HUB_LIMITS,
   hubLimits,
+  parseHubLimits,
   type HubConn,
   type HubGrant,
   type HubLimits,
@@ -743,7 +744,10 @@ describe("auth and lifecycle", () => {
     const limits = hubLimits({ SCP_LIMITS: JSON.stringify({ endpoints: 20000, machines: 0, httpWaitS: null }) })
     expect([limits.endpoints, limits.machines, limits.httpWaitS]).toEqual([20000, Infinity, DEFAULT_HUB_LIMITS.httpWaitS])
     expect(hubLimits({})).toEqual({ ...DEFAULT_HUB_LIMITS })
-    expect(() => hubLimits({ SCP_LIMITS: JSON.stringify({ nope: 1 }) })).toThrow("unknown limit nope")
+    const warned: string[] = []
+    expect(parseHubLimits({ nope: 1, endpoints: 5 }, "SCP_LIMITS", (message) => warned.push(message))).toEqual({ endpoints: 5 })
+    expect(warned).toEqual(["SCP_LIMITS: ignoring unknown limit nope"])
+    expect(() => hubLimits({ SCP_LIMITS: JSON.stringify({ endpoints: -1 }) })).toThrow("endpoints must be")
   })
 
   test("an Infinity limit admits past the default cap; a duration must stay finite", async () => {
