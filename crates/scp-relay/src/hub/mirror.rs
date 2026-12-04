@@ -25,6 +25,8 @@ impl AccountHub {
         let mut full = p["full"] == true;
         let mut seen = HashSet::new();
         let mut sync = None;
+        let mut synced = false;
+        let mut newly_broken = None;
         if let Some(s) = p.get("sync").filter(|v| !v.is_null()) {
             let id = string(s, "id");
             let part = s["part"].as_u64().unwrap_or(0);
@@ -38,7 +40,8 @@ impl AccountHub {
             {
                 return Err(invalid("invalid mirror sync"));
             }
-            sync = self.syncs.remove(&c.machine);
+            synced = true;
+            sync = self.syncs.get(&c.machine).cloned();
             let broken = self
                 .broken_syncs
                 .iter()
@@ -62,10 +65,7 @@ impl AccountHub {
                 }
             } else {
                 if !broken {
-                    if self.broken_syncs.len() >= 256 {
-                        self.broken_syncs.pop_front();
-                    }
-                    self.broken_syncs.push_back((c.machine.clone(), id.into()));
+                    newly_broken = Some(id.to_owned());
                 }
                 sync = None;
             }
@@ -327,6 +327,15 @@ impl AccountHub {
                     .is_none_or(|e| fields(e)["presence"] != "hibernated")
         }) {
             self.forget_wake_hold(Some(&c.machine)).await?;
+        }
+        if let Some(id) = newly_broken {
+            if self.broken_syncs.len() >= 256 {
+                self.broken_syncs.pop_front();
+            }
+            self.broken_syncs.push_back((c.machine.clone(), id));
+        }
+        if synced && sync.is_none() {
+            self.syncs.remove(&c.machine);
         }
         if let Some(mut state) = sync {
             state.seen = seen;

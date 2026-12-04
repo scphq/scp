@@ -298,6 +298,40 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("a repeated part 1 ends its sync: its parts apply as deltas, and neither it nor a later restart under that id sweeps", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("alpha", [view("keep"), view("first"), view("second")]);
+      const b = await bridge("beta");
+      const part = (title: string, at: number) =>
+        a.result("mirror", { endpoints: [view(at === 1 ? "first" : "second", { title })], full: true, sync: { id: "again", part: at, parts: 2 } });
+      const row = async (handle: string) => (await rows(b)).find((r) => r.address === `${account}/alpha/${handle}`)!;
+      await part("one", 1);
+      await part("repeated", 1);
+      await part("after", 2);
+      expect(await row("keep")).toMatchObject({ presence: "online" });
+      expect(await row("first")).toMatchObject({ title: "repeated" });
+      expect(await row("second")).toMatchObject({ title: "after" });
+      await part("restart", 1);
+      await part("restarted", 2);
+      expect(await row("keep")).toMatchObject({ presence: "online" });
+      const frames = announcements(b, "alpha");
+      expect(frames.some((frame) => frame.endpoints.some((e) => e.title === "restarted"))).toBe(true);
+      expect(frames.every((frame) => !frame.full)).toBe(true);
+    });
+  });
+
+  test("a refused repeated part 1 leaves its sync intact", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("alpha", [view("omitted"), view("first"), view("second")]);
+      const b = await bridge("beta");
+      const sync = (part: number) => ({ id: "kept", part, parts: 2 });
+      await a.result("mirror", { endpoints: [view("first")], full: true, sync: sync(1) });
+      expect((await a.call("mirror", { endpoints: null, full: true, sync: sync(1) })).error?.data.code).toBe("invalid_params");
+      await a.result("mirror", { endpoints: [view("second")], full: true, sync: sync(2) });
+      expect((await rows(b)).find((r) => r.address === `${account}/alpha/omitted`)?.presence).toBe("offline");
+    });
+  });
+
   test("an out of order sync and its later parts apply as deltas without a sweep", async () => {
     await fixture(target, async ({ account, bridge }) => {
       const a = await bridge("alpha", [view("keep")]);

@@ -106,6 +106,22 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { frameBytes: 4096 },
     );
   });
+  test("a sync part refused by the endpoint cap leaves its sync intact, so the last part still sweeps", async () => {
+    await scenario(
+      name,
+      async ({ bridge }) => {
+        const a = await bridge("acme", "alpha", [view("omitted"), view("first"), view("second")]);
+        const b = await bridge("acme", "beta");
+        const sync = (part: number) => ({ id: "capped", part, parts: 2 });
+        await a.result("mirror", { endpoints: [view("first")], full: true, sync: sync(1) });
+        expect((await a.call("mirror", { endpoints: [view("first"), view("extra")], full: true, sync: sync(1) })).error?.data.code).toBe("too_large");
+        await a.result("mirror", { endpoints: [view("second")], full: true, sync: sync(2) });
+        const rows = (await b.result<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints;
+        expect(rows.find((row) => row.address === "acme/alpha/omitted")?.presence).toBe("offline");
+      },
+      { endpoints: 4 },
+    );
+  });
   test("an unknown limit is ignored and a zero or null duration keeps its default", async () => {
     await scenario(
       name,

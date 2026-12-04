@@ -134,6 +134,7 @@ struct Connection {
     subscribed: bool,
     tty: bool,
 }
+#[derive(Clone)]
 struct SyncState {
     id: String,
     parts: u64,

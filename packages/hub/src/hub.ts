@@ -477,6 +477,8 @@ export class RelayHub {
   private readonly gone = new Set<string>()
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
   private readonly syncs = new Map<string, { id: string; parts: number; next: number; seen: Set<string> }>()
+  /** the last 256 `<machine>/<sync id>` whose parts came out of order: their later parts, a new part 1 too, apply as deltas */
+  private brokenSyncs: string[] = []
   private stored: number | null = null
   private denied: Map<string, number> | null = null
   private xcounters: XCounters | null = null
@@ -1441,24 +1443,22 @@ export class RelayHub {
           this.announce(machine, changes, full)
           return { changed: changes.length }
         }
+        const key = `${machine}/${sync.id}`
+        const broken = this.brokenSyncs.includes(key)
         let state = this.syncs.get(machine)
-        if (sync.part === 1) {
-          state = { id: sync.id, parts: sync.parts, next: 1, seen: new Set() }
-          this.syncs.set(machine, state)
-        }
+        if (sync.part === 1 && !broken && state?.id !== sync.id) state = { id: sync.id, parts: sync.parts, next: 1, seen: new Set() }
         const intact = state !== undefined && state.id === sync.id && state.parts === sync.parts && state.next === sync.part
-        if (!intact) this.syncs.delete(machine)
         const closing = intact && sync.part === sync.parts
+        const seen = intact ? new Set(state!.seen) : undefined
         const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), {
           full: closing,
           auth: "account+bridge",
-          ...(intact ? { seen: state!.seen } : {}),
+          ...(seen ? { seen } : {}),
         })
-        if (intact) state!.next++
-        if (closing) {
-          this.syncs.delete(machine)
-          this.handshakes.delete(conn.id)
-        }
+        if (intact && !closing) this.syncs.set(machine, { ...state!, next: state!.next + 1, seen: seen! })
+        else this.syncs.delete(machine)
+        if (closing) this.handshakes.delete(conn.id)
+        if (!intact && !broken) this.brokenSyncs = [...this.brokenSyncs.slice(-255), key]
         this.announce(machine, changes, closing)
         return { changed: changes.length }
       }
