@@ -1,10 +1,22 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { waitFor } from "../targets";
 import { brokerSuite, type Start } from "./suite";
 import { refusal, type View } from "./wire";
 
 const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`;
 const session = (pid: number) => ({ process: key(pid), session: key(pid), lineage: [key(pid)] });
+
+/** the session marker hooks and the MCP shim read before they claim (SPEC Appendix E.6), or undefined while there is none */
+function marker(dir: string, session: string): unknown {
+  try {
+    return JSON.parse(readFileSync(join(dir, "sessions", `${createHash("sha256").update(session).digest("hex").slice(0, 32)}.json`), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
 
 brokerSuite("broker identity", (start) => {
   test("claims suffix occupied handles and resume tokens rebind the same endpoint", async () => {
@@ -106,6 +118,28 @@ brokerSuite("broker identity", (start) => {
     expect((await broker.hook({ handle: "app", ...session(1) })).hello.endpoint?.id).toBe(hello.endpoint?.id);
     const human = await broker.human();
     expect((await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.map((e) => e.address)).not.toContain("me/app");
+  });
+
+  test("a join, rename and leave leave the session marker that hooks and the MCP shim read before they claim", async () => {
+    const broker = await start();
+    const a = await broker.agent("app", "claude-code", {}, session(1));
+    expect(marker(broker.target.dir, key(1))).toBeUndefined();
+    await a.request("rename", { handle: "lead" });
+    expect(marker(broker.target.dir, key(1))).toEqual({ joined: true, handle: "lead" });
+    await a.request("leave");
+    expect(marker(broker.target.dir, key(1))).toEqual({ joined: false, handle: "lead" });
+    const other = await broker.wire();
+    await other.hello({ transient: true, claim: { handle: "other", harness: "claude-code", ...session(2) }, join: {} });
+    expect(marker(broker.target.dir, key(2))).toEqual({ joined: true, handle: "other" });
+    const named = await broker.wire();
+    await named.hello({ transient: true, claim: { handle: "app", harness: "claude-code", ...session(3) }, join: { handle: "second" } });
+    expect(marker(broker.target.dir, key(3))).toEqual({ joined: true, handle: "second" });
+    await broker.agent("peer");
+    const refused = await broker.wire();
+    expect(await refusal(refused.hello({ transient: true, claim: { handle: "app", harness: "claude-code", ...session(4) }, join: { handle: "peer" } }))).toBe(
+      "invalid_params",
+    );
+    expect(marker(broker.target.dir, key(4))).toBeUndefined();
   });
 
   test("workers cannot rename or leave by default; terminal authority can rename them", async () => {
