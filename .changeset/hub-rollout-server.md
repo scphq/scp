@@ -1,7 +1,6 @@
 ---
 "@scp-dev/hub": minor
 "@scp-dev/relay": minor
-"@scp-dev/conformance": patch
 "scp-relay": minor
 ---
 
