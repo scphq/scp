@@ -240,6 +240,9 @@ impl Core {
                     self.bridge_renamed(id, &was);
                 }
                 if let Some(id) = view["id"].as_str() {
+                    if let Some(row) = self.by_id(id).await? {
+                        self.note_membership(&row, text(&row, "session"), true);
+                    }
                     self.state.known.remove(id);
                     let id = id.to_owned();
                     self.presence_moved(&id, true, true).await?;

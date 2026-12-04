@@ -157,6 +157,8 @@ struct Claimed {
     created: bool,
     subagent: bool,
     superseded: bool,
+    /// the claim joined, rehomed or handed off its session, whose marker then follows the row once the claim commits
+    membership: bool,
 }
 
 #[derive(Clone)]
@@ -1369,6 +1371,7 @@ impl Core {
         Ok(Claimed {
             row: result,
             resume,
+            membership: rehomed || retired.is_some(),
             retired,
             created,
             subagent: scope.subagent.is_some(),
@@ -2187,6 +2190,9 @@ pub async fn hello_claim(
         }
     };
     let row = claimed.row;
+    if claimed.membership {
+        core.note_membership(&row, text(&row, "session"), true);
+    }
     let id = text(&row, "id").ok_or_else(RpcError::internal)?.to_owned();
     let mode = if transient {
         Mode::Transient
@@ -2312,6 +2318,7 @@ async fn hello_transaction(
                 created: false,
                 subagent: false,
                 superseded: false,
+                membership: false,
             });
         }
         if params.get("human") == Some(&Value::Bool(true)) {
@@ -2324,6 +2331,7 @@ async fn hello_transaction(
                 created: false,
                 subagent: false,
                 superseded: false,
+                membership: false,
             });
         }
     }
@@ -2380,6 +2388,7 @@ async fn hello_transaction(
             created: claimed.created,
             subagent: false,
             superseded: false,
+            membership: true,
         });
     }
     core.claim_agent(

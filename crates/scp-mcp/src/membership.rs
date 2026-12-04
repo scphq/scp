@@ -4,8 +4,10 @@ use crate::Membership;
 use crate::identity::{read_owned_file, relay_dir};
 use crate::ps::{Env, join};
 use scp_core::protocol::CLI_NAME;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 /// what the broker last decided about a harness session: whether it joined or left, and the handle it goes by
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +32,31 @@ pub fn read_session_marker(dir: &str, session: &str) -> Option<SessionMarker> {
             .and_then(Value::as_str)
             .map(String::from),
     })
+}
+
+/// records the broker's decision for a harness session, written aside and renamed into place so a reader never sees part of it
+pub fn write_session_marker(dir: &str, session: &str, marker: &SessionMarker) -> io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(join(&[dir, "sessions"]))?;
+    let path = marker_path(dir, session);
+    let temp = format!("{path}.{}.tmp", hex::encode(rand::random::<[u8; 16]>()));
+    let mut value = json!({ "joined": marker.joined });
+    if let Some(handle) = &marker.handle {
+        value["handle"] = Value::String(handle.clone());
+    }
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(value.to_string().as_bytes()))
+        .and_then(|()| std::fs::rename(&temp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// how hooked sessions join: manual only when the config says so; auto when unset or unreadable
@@ -98,7 +125,22 @@ mod tests {
             membership(&env, "pid:1:x", None),
             Membership::Joined(Some("named".into()))
         );
-        fs::write(&path, r#"{"joined":false}"#).unwrap();
+        write_session_marker(
+            dir.to_str().unwrap(),
+            "pid:1:x",
+            &SessionMarker {
+                joined: false,
+                handle: Some("named".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_marker(dir.to_str().unwrap(), "pid:1:x"),
+            Some(SessionMarker {
+                joined: false,
+                handle: Some("named".into())
+            })
+        );
         assert_eq!(
             membership(&env, "pid:1:x", None),
             Membership::Dark(

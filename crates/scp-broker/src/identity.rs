@@ -11,10 +11,28 @@ use scp_core::protocol::CLI_NAME;
 use scp_core::protocol::ErrorCode;
 use scp_core::protocol::{ScopeCap, ScopeDirection, ScopePreset};
 use scp_core::scope::{admits, has_scope, preset_lists};
+use scp_mcp::membership::{SessionMarker, write_session_marker};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 impl Core {
+    /// the session marker that hooks and the MCP shim read before they claim, after a join, rename, hand-over or leave of `row`; a
+    /// subagent's session has none
+    pub(crate) fn note_membership(&self, row: &Row, session: Option<&str>, joined: bool) {
+        let Some(session) = session.filter(|s| !s.is_empty() && !s.starts_with("sub:")) else {
+            return;
+        };
+        let marker = SessionMarker {
+            joined,
+            handle: text(row, "handle").map(str::to_owned),
+        };
+        if let Err(error) =
+            write_session_marker(&self.paths.dir.to_string_lossy(), session, &marker)
+        {
+            eprintln!("relay broker: the session marker was not written: {error}");
+        }
+    }
+
     pub async fn rename(
         &mut self,
         conn: ConnectionId,
@@ -488,12 +506,11 @@ impl Core {
             json!({"handle":text(&target,"handle")}),
         )
         .await?;
-        self.view(
-            &self
-                .must_endpoint(text(&target, "id").unwrap_or(""))
-                .await?,
-        )
-        .await
+        let left = self
+            .must_endpoint(text(&target, "id").unwrap_or(""))
+            .await?;
+        self.note_membership(&left, text(&target, "session"), false);
+        self.view(&left).await
     }
     fn actor_detail(actor: &Actor, me: &Row) -> Value {
         json!({"by": address(me), "auth": actor.auth()})
@@ -969,6 +986,8 @@ impl Core {
                     continue;
                 }
                 pair["retired"] = json!(retired);
+                let taken_over = self.must_endpoint(id).await?;
+                self.note_membership(&taken_over, text(&taken_over, "session"), true);
                 self.audit("relink", Some(id), None, pair.clone()).await?;
                 self.state.close_endpoint(retired, conn);
             }
