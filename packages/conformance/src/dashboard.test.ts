@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
+import { enabled, hostedOmits, ProcessTarget, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
 
 const origin = "https://console.example.test";
@@ -16,6 +16,10 @@ async function dashboard(name: string, run: (target: ProcessTarget) => Promise<v
 describe.each(targetNames)("%s dashboard conformance", (name) => {
   if (!enabled(name)) {
     test.skip("requires a configured relay target");
+    return;
+  }
+  if (name === "hosted") {
+    test.skip(hostedOmits.dashboardApi);
     return;
   }
   test("dashboard API requires a bearer identity on every route", () =>

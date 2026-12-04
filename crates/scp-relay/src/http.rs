@@ -58,7 +58,7 @@ impl Default for Limits {
                 ("machines", None),
                 ("endpoints", None),
                 ("sockets", None),
-                ("frameBytes", Some(16777216)),
+                ("frameBytes", Some(262_144)),
                 ("callsPerMinute", None),
                 ("bridgeCallsPerMinute", None),
                 ("accountCallsPerMinute", None),
@@ -69,7 +69,7 @@ impl Default for Limits {
                 ("contactPerDay", None),
                 ("contactPerDayMax", None),
                 ("storedBytes", None),
-                ("refusalsPerMinute", None),
+                ("refusalsPerMinute", Some(10)),
                 ("bridgeHandshakes", Some(8)),
                 ("clientMachineIdleS", Some(14 * 86400)),
                 ("idlePurgeS", Some(30 * 86400)),
@@ -86,44 +86,69 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    /// Apply key=value; zero, null or Infinity disables caps. Durations remain finite.
+    /// Apply key=value; zero, null or Infinity disables caps, while zero or null keeps a
+    /// duration at its default. An unknown key is skipped with a warning.
     pub fn apply(&mut self, raw: &str) -> std::result::Result<(), String> {
         let (key, value) = raw.split_once('=').ok_or("limit must be key=value")?;
         if !self.0.contains_key(key) {
-            return Err(format!("unknown limit: {key}"));
+            tracing::warn!(limit = key, "ignoring an unknown limit");
+            return Ok(());
         }
         let duration = Self::is_duration(key);
-        let parsed = if Self::is_ping_pong_duration(key) && matches!(value, "0" | "null") {
-            Some(600)
-        } else if matches!(value, "Infinity" | "null") && !duration {
+        let parsed = if value == "null" || (value == "Infinity" && !duration) {
             None
         } else {
             let n = value
                 .parse::<u64>()
                 .map_err(|_| "limit must be a nonnegative integer, or Infinity for caps")?;
-            if duration && n == 0 {
-                return Err("duration must be positive".into());
-            }
             (n > 0).then_some(n)
         };
+        let parsed = if duration && parsed.is_none() {
+            Self::default().0[key]
+        } else {
+            parsed
+        };
         self.0.insert(key.into(), parsed);
+        self.bound_frames();
         Ok(())
     }
-    fn is_ping_pong_duration(key: &str) -> bool {
-        matches!(key, "pingPongWindowS" | "pingPongBlockS")
+    /// A lifted `frameBytes` is held at the transport's ceiling, which hello then reports.
+    fn bound_frames(&mut self) {
+        if self.cap("frameBytes").is_none() {
+            tracing::warn!(
+                frame_bytes = FRAME_CEILING,
+                "frameBytes cannot be lifted on this relay; frames stay at the transport ceiling"
+            );
+            self.0
+                .insert("frameBytes".into(), Some(FRAME_CEILING as u64));
+        }
     }
     fn is_duration(key: &str) -> bool {
         HUB_DURATIONS.contains(&key) || RATE_DURATIONS.contains(&key)
     }
-    /// Apply an SCP_LIMITS JSON object, rejecting unknown keys and invalid values.
+    /// Apply an SCP_LIMITS JSON object, rejecting invalid values. An unknown key is
+    /// skipped with a warning, so limits shared with another relay version still start.
     pub fn apply_json(&mut self, raw: &str) -> std::result::Result<(), String> {
-        let value: Value = serde_json::from_str(raw).map_err(|e| format!("SCP_LIMITS: {e}"))?;
+        let mut value: Value = serde_json::from_str(raw).map_err(|e| format!("SCP_LIMITS: {e}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.retain(|key, _| {
+                let known = self.0.contains_key(key);
+                if !known {
+                    tracing::warn!(
+                        limit = key.as_str(),
+                        "SCP_LIMITS: ignoring an unknown limit"
+                    );
+                }
+                known
+            });
+        }
         let keys: Vec<&str> = self.0.keys().map(String::as_str).collect();
         let durations: Vec<&str> = keys
             .iter()
             .copied()
             .filter(|key| Self::is_duration(key))
             .collect();
+        let defaults = Self::default();
         let parsed = parse_limits(&value, &keys, &durations).map_err(|e| match e {
             LimitsError::NotObject => "SCP_LIMITS must be a JSON object".to_owned(),
             LimitsError::Unknown(key) => format!("SCP_LIMITS: unknown limit: {key}"),
@@ -132,12 +157,10 @@ impl Limits {
             }
         })?;
         for key in value.as_object().into_iter().flat_map(|o| o.keys()) {
-            if let Some(cap) = parsed.get(key) {
-                self.0.insert(key.clone(), *cap);
-            } else if Self::is_ping_pong_duration(key) {
-                self.0.insert(key.clone(), RATE_LIMITS.get(key).flatten());
-            }
+            let cap = parsed.get(key).copied().unwrap_or(defaults.0[key]);
+            self.0.insert(key.clone(), cap);
         }
+        self.bound_frames();
         Ok(())
     }
     /// Read a finite configured duration in seconds or milliseconds.
@@ -149,12 +172,8 @@ impl Limits {
         self.0.get(key).copied().flatten()
     }
     pub(crate) fn frame_bytes(&self) -> usize {
-        self.0
-            .get("frameBytes")
-            .copied()
-            .flatten()
-            .map(|n| usize::try_from(n).unwrap_or(16777216))
-            .unwrap_or(16777216)
+        self.cap("frameBytes")
+            .map_or(FRAME_CEILING, |n| usize::try_from(n).unwrap_or(usize::MAX))
     }
 }
 /// Shared application dependencies. public_url has no trailing slash.
@@ -197,9 +216,11 @@ impl AppState {
         }
     }
 }
+/// The largest frame the WebSocket transport takes: it reserves a frame's declared length before reading it.
+const FRAME_CEILING: usize = 16 << 20;
 /// Build the relay router. JSON bodies are limited independently of socket frames.
 pub fn router(state: AppState) -> Router {
-    let frame_bytes = state.limits.frame_bytes();
+    let json_bytes = state.limits.frame_bytes();
     let routes = Router::new()
         .route(
             "/health",
@@ -220,7 +241,7 @@ pub fn router(state: AppState) -> Router {
             }),
         );
     routes
-        .layer(DefaultBodyLimit::max(frame_bytes))
+        .layer(DefaultBodyLimit::max(json_bytes))
         .with_state(state)
 }
 /// `GET /v1/rollout`: `updating` once a graceful shutdown began, else `done`, under this process's id.
@@ -642,7 +663,7 @@ async fn ws(
 mod default_tests {
     use super::*;
     #[test]
-    fn self_host_caps_are_unlimited_and_frames_remain_bounded() {
+    fn self_host_defaults_follow_spec_appendix_d() {
         let mut limits = Limits::default();
         for key in [
             "machines",
@@ -654,10 +675,10 @@ mod default_tests {
             "acksPerMinute",
             "accountAcksPerMinute",
             "storedBytes",
-            "refusalsPerMinute",
         ] {
             assert_eq!(limits.cap(key), None, "{key}");
         }
+        assert_eq!(limits.cap("refusalsPerMinute"), Some(10));
         for key in [
             "userPerDay",
             "pairBurst",
@@ -673,9 +694,14 @@ mod default_tests {
             assert_eq!(limits.cap(key), None, "{key}");
         }
         assert_eq!(limits.duration("treePauseS", 0), 600);
-        assert_eq!(limits.frame_bytes(), 16777216);
+        assert_eq!(limits.frame_bytes(), 262_144);
         limits.apply("frameBytes=Infinity").unwrap();
-        assert_eq!(limits.frame_bytes(), 16777216);
+        assert_eq!(limits.frame_bytes(), 16 << 20);
+        assert_eq!(limits.cap("frameBytes"), Some(16 << 20));
+        limits.apply_json(r#"{"frameBytes":null}"#).unwrap();
+        assert_eq!(limits.cap("frameBytes"), Some(16 << 20));
+        limits.apply("httpWaitS=00").unwrap();
+        assert_eq!(limits.cap("httpWaitS"), Some(25));
         limits.apply("machines=4").unwrap();
         assert_eq!(limits.cap("machines"), Some(4));
     }
@@ -691,14 +717,13 @@ mod default_tests {
             .unwrap();
         assert_eq!(limits.cap("pairBurst"), None);
         assert_eq!(limits.cap("userPerDay"), None);
-        assert_eq!(limits.duration("treePauseS", 0), 90);
+        assert_eq!(limits.duration("treePauseS", 0), 600);
         assert_eq!(limits.duration("httpWaitS", 0), 25);
         for raw in [
             "[]",
             "null",
             "1",
             "bad",
-            r#"{"unknown":1}"#,
             r#"{"pairBurst":-1}"#,
             r#"{"pairBurst":1.5}"#,
             r#"{"pairBurst":true}"#,
@@ -708,12 +733,28 @@ mod default_tests {
         ] {
             assert!(limits.apply_json(raw).is_err(), "{raw}");
         }
-        assert!(limits.apply_json(r#"{"pairBurst":3,"unknown":1}"#).is_err());
+        assert!(
+            limits
+                .apply_json(r#"{"pairBurst":3,"treePauseS":false}"#)
+                .is_err()
+        );
         assert_eq!(limits.cap("pairBurst"), None);
+        limits
+            .apply_json(r#"{"pairBurst":3,"groupPerMinute":5}"#)
+            .unwrap();
+        assert_eq!(limits.cap("pairBurst"), Some(3));
+        assert!(!limits.0.contains_key("groupPerMinute"));
+        limits.apply("groupPerMinute=5").unwrap();
+        assert!(!limits.0.contains_key("groupPerMinute"));
         limits.apply("userPerDay=3").unwrap();
         limits.apply("userPerDay=0").unwrap();
         assert_eq!(limits.cap("userPerDay"), None);
-        assert!(limits.apply("treePauseS=0").is_err());
+        limits.apply("treePauseS=90").unwrap();
+        limits.apply("httpWaitS=9").unwrap();
+        limits.apply("treePauseS=0").unwrap();
+        limits.apply("httpWaitS=null").unwrap();
+        assert_eq!(limits.duration("treePauseS", 0), 600);
+        assert_eq!(limits.duration("httpWaitS", 0), 25);
         assert!(limits.apply("treePauseS=Infinity").is_err());
     }
     #[test]

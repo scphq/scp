@@ -11,13 +11,13 @@ const INTERNAL = "https://hub.internal";
 
 export const hubStub = (env: Env, orgId: string): DurableObjectStub => env.HUB.get(env.HUB.idFromName(`hub:${orgId}`));
 
-/** `/v1/relay/ws` and `/v1/relay/rpc`: authenticates the bearer and hands the request to its org's hub with the grant */
+/** `/v1/relay/ws` and `/v1/relay/rpc`: authenticates the bearer first, then hands the request to its org's hub with the grant */
 export async function hubRoute(req: Request, env: Env, path: "ws" | "rpc"): Promise<Response> {
+  const auth = await authenticate(env.DB, req.headers.get("authorization"));
+  if (!auth.ok) return json({ error: auth.reason === "missing" ? "unauthorized" : auth.reason, message: "The bearer credential is not valid." }, 401);
   if (path === "ws" && req.headers.get("upgrade")?.toLowerCase() !== "websocket")
     return json({ error: "upgrade_required", message: "The hub is a WebSocket." }, 426);
   if (path === "rpc" && req.method !== "POST") return json({ error: "method_not_allowed", message: "POST a JSON-RPC request." }, 405);
-  const auth = await authenticate(env.DB, req.headers.get("authorization"));
-  if (!auth.ok) return json({ error: auth.reason === "missing" ? "unauthorized" : auth.reason, message: "The bearer credential is not valid." }, 401);
   const headers = new Headers();
   for (const [name, value] of req.headers) if (!name.startsWith("x-scp-") && name !== "authorization" && name !== "cookie") headers.set(name, value);
   headers.set(GRANT_HEADER, JSON.stringify(hubGrant(auth.grant, Date.now())));

@@ -560,7 +560,7 @@ async fn null_incarnation_keeps_caps_and_a_new_holder_discards_delivery_rows() {
         1
     );
     let mut endpoint = view("target");
-    endpoint["incarnation"] = json!("replacement");
+    endpoint["incarnation"] = json!("replacement.1");
     hub.call(
         &account,
         &target,

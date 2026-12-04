@@ -432,6 +432,83 @@ pub(super) fn relation(a: &Endpoint, b: &Endpoint) -> Option<String> {
     }
     Some("tree".into())
 }
+/// why `me` may message `peer`, as the TypeScript hub words it: the exemption that admits it, or
+/// the relation and the selector that admitted it from each list (`open` when no list decided)
+pub(super) fn reason(
+    me: &Endpoint,
+    peer: &Endpoint,
+    all: &[Endpoint],
+    address: &dyn Fn(&Endpoint) -> String,
+) -> String {
+    if me.kind == "system" || peer.kind == "system" {
+        return "the relay itself".into();
+    }
+    if peer.kind == "human" && peer.machine.is_empty() {
+        return "the human is always reachable".into();
+    }
+    if same_tree(me, peer) && ancestors(peer, all).contains(&me.id) {
+        return format!(
+            "{} is an ancestor of {}: scopes never stop it",
+            address(me),
+            address(peer)
+        );
+    }
+    if fields(me)["parent_addr"] == format!("{}/{}", peer.machine, peer.handle)
+        || fields(peer)["parent_addr"] == format!("{}/{}", me.machine, me.handle)
+    {
+        return format!(
+            "{} and {} are parent and child across machines",
+            address(me),
+            address(peer)
+        );
+    }
+    let relation = if peer.kind == "human" {
+        "the human"
+    } else {
+        "on the relay"
+    };
+    let mut admitted: Vec<String> = Vec::new();
+    for (owner, dir, other) in [(me, "out", peer), (peer, "in", me)] {
+        let cross = !same_tree(owner, other);
+        let free = dir == "in" || default_reach(owner, other);
+        for (list, by) in lists(owner, dir).iter().zip(setters(owner, dir)) {
+            let leaves = free || by == "human" || by == "policy";
+            let found = list.iter().find_map(|entry| {
+                let sel = string(entry, "sel");
+                let wide = sel == "*"
+                    || ["ep:", "fleet:", "machine:", "org:", "acct:"]
+                        .iter()
+                        .any(|p| sel.starts_with(p));
+                if !matches(sel, other, owner, all)
+                    || (cross && !wide)
+                    || (!leaves && entry.get("via").and_then(Value::as_str).is_none())
+                {
+                    return None;
+                }
+                match entry.get("via").and_then(Value::as_str) {
+                    None => Some(sel.to_owned()),
+                    Some("human") => Some(format!("{sel} via the human")),
+                    Some(via) => {
+                        let w = all.iter().find(|r| {
+                            r.machine == owner.machine
+                                && via.strip_prefix("ep:") == Some(r.handle.as_str())
+                        })?;
+                        (other.id == w.id
+                            || ancestors(other, all).contains(&w.id)
+                            || admits(w, dir, other, all, &mut Vec::new()))
+                        .then(|| format!("{sel} via {}", address(w)))
+                    }
+                }
+            });
+            admitted.extend(found);
+        }
+    }
+    if admitted.is_empty() {
+        format!("{relation} (open)")
+    } else {
+        format!("{relation} ({})", admitted.join(", "))
+    }
+}
 impl AccountHub {
     pub(super) fn resolve<'a>(
         &self,

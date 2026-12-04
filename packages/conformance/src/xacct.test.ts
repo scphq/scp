@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { delivered, forward, scenario, view } from "./scenarios";
-import { enabled, targetNames } from "./targets";
+import { enabled, hostedOmits, targetNames } from "./targets";
 
 describe.each(targetNames)("%s cross-account conformance", (name) => {
   if (!enabled(name)) {
     test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
+  if (name === "hosted") {
+    test.skip(hostedOmits.contacts);
     return;
   }
   test("contacts exchange contact envelopes and scoped replies, and discover only allowlisted roots", async () => {

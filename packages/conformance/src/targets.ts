@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Subprocess } from "bun";
 import type { XAllow, XLimits } from "@scp-dev/core";
-import { HUB_LIMITS, type HubWakeOptions } from "@scp-dev/hub";
+import type { HubWakeOptions } from "@scp-dev/hub";
 import { DockerTarget } from "./docker-target";
-import { containerImage, postgresServer, relayBinary, selectedTargets } from "./environment";
+import { containerImage, hostedConformance, postgresServer, relayBinary, selectedTargets } from "./environment";
 export { DockerTarget } from "./docker-target";
 
 export type ContactOp = "invite" | "accept" | "decline" | "revoke" | "block" | "update";
@@ -22,10 +22,19 @@ export interface Target {
   stop(): Promise<void>;
   readonly url: string;
 }
-export const targetNames = ["ts", "rust-sqlite", ...(postgresServer ? ["rust-pg"] : []), ...(containerImage ? ["docker"] : [])].filter(
-  (name) => !selectedTargets || selectedTargets.includes(name),
-);
-export const enabled = (name: string) => (name === "docker" ? !!containerImage : name === "ts" || !!relayBinary);
+export const targetNames = [
+  "ts",
+  "rust-sqlite",
+  ...(postgresServer ? ["rust-pg"] : []),
+  ...(containerImage ? ["docker"] : []),
+  ...(hostedConformance ? ["hosted"] : []),
+].filter((name) => !selectedTargets || selectedTargets.includes(name));
+/** what the hosted relay does not serve, so its target skips the scenarios that need it */
+export const hostedOmits = {
+  contacts: "the hosted relay keeps no cross-account contacts",
+  dashboardApi: "the hosted relay serves its signed-in console, not the bearer dashboard API",
+} as const;
+export const enabled = (name: string) => (name === "docker" ? !!containerImage : name === "hosted" ? hostedConformance : name === "ts" || !!relayBinary);
 
 export async function waitFor<T>(check: () => T | Promise<T>, what: string, timeoutMs = 10000): Promise<Exclude<T, undefined | null | false>> {
   const deadline = Date.now() + timeoutMs;
@@ -70,24 +79,24 @@ export class ProcessTarget implements Target {
   private wake: Partial<HubWakeOptions> = {};
   private docker?: DockerTarget;
   private extraServeArgs: string[] = [];
+  private adminUrl?: string;
+  private get adminRoute() {
+    return this.name === "ts" || this.name === "hosted";
+  }
   constructor(readonly name: string) {
     if (name === "docker") this.docker = new DockerTarget();
   }
   async start(limits: Record<string, number> = {}, wake: Partial<HubWakeOptions> = {}, extraServeArgs: string[] = []) {
-    const rustLimits = Object.fromEntries(
-      Object.entries({ ...HUB_LIMITS, ...limits }).filter(
-        ([key, value]) => (Number.isFinite(value) || key in limits) && !["groupPerMinute", "peekPairPerMinute", "peekTargetPerHour"].includes(key),
-      ),
-    );
+    if (this.name === "hosted" && Object.keys(wake).length) throw new Error("the hosted relay takes no wake options");
     const rustWake = Object.fromEntries(Object.entries(wake).filter(([, value]) => typeof value !== "number" || Number.isFinite(value)));
     if (this.docker) {
-      const result = await this.docker.start(rustLimits, rustWake, extraServeArgs);
+      const result = await this.docker.start(limits, rustWake, extraServeArgs);
       this.url = result.url;
       return result;
     }
-    this.limits = this.name === "ts" ? limits : rustLimits;
+    this.limits = limits;
     this.extraServeArgs = extraServeArgs;
-    this.wake = this.name === "ts" ? wake : rustWake;
+    this.wake = this.adminRoute ? wake : rustWake;
     if (this.name === "rust-pg" && !this.database) {
       this.database = `scp_conformance_${crypto.randomUUID().replaceAll("-", "")}`;
       this.admin = new Bun.SQL(postgresServer!);
@@ -102,8 +111,16 @@ export class ProcessTarget implements Target {
   private async launch() {
     const listen = this.url ? new URL(this.url).host : "127.0.0.1:0";
     const args =
-      this.name === "ts"
-        ? [process.execPath, "--no-env-file", join(import.meta.dir, "reference-server.ts"), "--listen", listen, "--dir", this.root]
+      this.name === "ts" || this.name === "hosted"
+        ? [
+            process.execPath,
+            "--no-env-file",
+            join(import.meta.dir, `${this.name === "ts" ? "reference" : "hosted"}-server.ts`),
+            "--listen",
+            listen,
+            "--dir",
+            this.root,
+          ]
         : [resolve(relayBinary!), "serve", "--listen", listen, "--store", this.store];
     args.push(...this.extraServeArgs);
     for (const [key, value] of Object.entries(this.limits)) args.push("--limit", `${key}=${value}`);
@@ -127,7 +144,10 @@ export class ProcessTarget implements Target {
           pending = pending.slice(end + 1);
           try {
             const event = JSON.parse(line);
-            if (event.event === "listening" && typeof event.url === "string") listening = event.url;
+            if (event.event === "listening" && typeof event.url === "string") {
+              listening = event.url;
+              if (typeof event.admin === "string") this.adminUrl = event.admin;
+            }
           } catch {
             /* Non-contract output cannot signal readiness. */
           }
@@ -145,17 +165,17 @@ export class ProcessTarget implements Target {
     await waitFor(async () => (await fetch(`${this.url}/health`)).ok, "relay health");
   }
   private async tsAdmin(body: object) {
-    const response = await fetch(`${this.url}/_admin`, {
+    const response = await fetch(`${this.adminUrl ?? this.url}/_admin`, {
       method: "POST",
       headers: { authorization: `Bearer ${this.secret}`, "content-type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!response.ok) throw new Error(`admin failed: ${response.status}`);
+    if (!response.ok) throw new Error(`admin failed: ${response.status} ${await response.text()}`);
     return response.json();
   }
   async mint(account: string, member: string, opts: MintOptions = {}) {
     if (this.docker) return this.docker.mint(account, member, opts);
-    if (this.name === "ts") return (await this.tsAdmin({ action: "mint", account, member, ...opts })) as { token: string; credentialId: string };
+    if (this.adminRoute) return (await this.tsAdmin({ action: "mint", account, member, ...opts })) as { token: string; credentialId: string };
     await command([resolve(relayBinary!), "account", "create", account, "--store", this.store]);
     const output = JSON.parse(
       await command([
@@ -177,7 +197,7 @@ export class ProcessTarget implements Target {
   }
   async revoke(credentialId: string) {
     if (this.docker) return this.docker.revoke(credentialId);
-    if (this.name === "ts") {
+    if (this.adminRoute) {
       await this.tsAdmin({ action: "revoke", credentialId });
       return;
     }
@@ -185,7 +205,7 @@ export class ProcessTarget implements Target {
   }
   async contact(op: ContactOp, account: string, peer: string, opts: ContactOptions = {}) {
     if (this.docker) return this.docker.contact(op, account, peer, opts);
-    if (this.name === "ts")
+    if (this.adminRoute)
       return (await this.tsAdmin({ action: "contact", op, account, peer, ...opts })) as { account: string; peer: string; state: string | null };
     const args = [resolve(relayBinary!), "contact", op, peer, "--store", this.store, "--account", account];
     if (opts.allow !== undefined) args.push("--allow", JSON.stringify(opts.allow));
@@ -195,7 +215,7 @@ export class ProcessTarget implements Target {
   }
   async device(op: "approve" | "deny", userCode: string, account?: string, member?: string) {
     if (this.docker) return this.docker.device(op, userCode, account, member);
-    if (this.name === "ts") {
+    if (this.adminRoute) {
       await this.tsAdmin({ action: op, userCode, account, member });
       return;
     }

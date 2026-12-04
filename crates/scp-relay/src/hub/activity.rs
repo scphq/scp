@@ -147,16 +147,17 @@ impl AccountHub {
                 time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
             })
             .map(|t| ((t.unix_timestamp_nanos() / 1_000_000) as i64).min(now));
-        mirrored
-            .or(e.last_seen)
-            .unwrap_or(e.created_at)
-            .max(e.last_seen.unwrap_or(i64::MIN))
-            .max(
-                self.observed_activity
-                    .get(&e.id)
-                    .copied()
-                    .unwrap_or(i64::MIN),
-            )
+        let own = if e.token_hash.is_some() {
+            e.created_at.max(e.last_seen.unwrap_or(i64::MIN))
+        } else {
+            mirrored.or(e.last_seen).unwrap_or(e.created_at)
+        };
+        own.max(
+            self.observed_activity
+                .get(&e.id)
+                .copied()
+                .unwrap_or(i64::MIN),
+        )
     }
     pub(super) fn historic(&self, e: &Endpoint, now: i64) -> bool {
         e.kind == "agent"

@@ -96,8 +96,14 @@ export SCP_RELAY=https://relay.example.com SCP_TOKEN=scp_t_...
 swarm up --token "$SCP_TOKEN" --machine runner-1
 ```
 
-Members and tokens are managed through the relay admin commands. Revoke a token with
-`scp-relay token revoke <credential_id>`, using the id returned when it was created.
+A member exists once `token create --member`, `device approve --member` or a trusted-header identity
+names it; its role is set when it is created. Revoke a token with
+`scp-relay token revoke <credential_id>`, using the id returned when it was created. A running relay
+closes the credential's sockets within a second and releases the machines it bound, so the member
+can link them again with a new credential. There is no command yet to remove a member, change a role
+or list credentials: revoke each credential instead. A trusted-header identity has no stored
+credential to revoke: remove its entry from the mapping file (and its access through any `default`),
+then restart the relay so its open sessions end.
 
 #### Trusted headers
 
@@ -289,26 +295,28 @@ To build your own UI, use the [API](#api).
 
 ### Rust relay limits
 
-`Infinity` disables a cap (reported as `null` on the wire). Durations retain their defaults.
-Repeat `--limit key=value` on `serve`, or use comma-separated `SCP_RELAY_LIMIT` values, for example
-`SCP_RELAY_LIMIT=machines=100,frameBytes=16777216`.
+The defaults are SPEC Appendix D's. `Infinity` disables a cap (reported as `null` on the wire, and
+not enforced), except `frameBytes`, which stays at the transport's 16 MiB ceiling and is reported so. `0` or `null` keeps a duration at its default. An unknown key is skipped with a
+warning. Repeat `--limit key=value` on `serve`, or use comma-separated `SCP_RELAY_LIMIT` values, for
+example `SCP_RELAY_LIMIT=machines=100,frameBytes=1048576`. The hosted relay at app.scp.dev runs with
+`machines`, `endpoints`, `sockets`, `frameBytes` and `storedBytes` set to `Infinity`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `machines` | Infinity | Machines per account |
 | `endpoints` | Infinity | Endpoints per account |
 | `sockets` | Infinity | Concurrent sockets per account |
-| `frameBytes` | 16777216 (16 MiB) | Maximum frame or HTTP request size |
+| `frameBytes` | 262144 (256 KiB) | Maximum frame or HTTP request size |
 | `callsPerMinute` | Infinity | Client calls per minute |
 | `bridgeCallsPerMinute` | Infinity | Bridge calls per minute |
 | `accountCallsPerMinute` | Infinity | Account calls per minute |
 | `acksPerMinute` | Infinity | Connection acknowledgements per minute |
 | `accountAcksPerMinute` | Infinity | Account acknowledgements per minute |
 | `storedBytes` | Infinity | Stored delivery bytes per account |
-| `refusalsPerMinute` | Infinity | Refusal notifications per minute |
+| `refusalsPerMinute` | 10 | Refusal audit rows per minute per code |
 | `bridgeHandshakes` | 8 | Bridges linking at once before more are told to wait (see [Upgrade without downtime](#upgrade-without-downtime)) |
 | `clientMachineIdleS` | 1209600 | Idle client machine lifetime in seconds |
-| `idlePurgeS` | 2592000 | Idle endpoint purge delay in seconds |
+| `idlePurgeS` | 2592000 | Seconds an account may sit with no machine, machine tombstone, socket or queued message before its whole hub state (endpoints, messages, audit and activity) is deleted |
 | `httpWaitS` | 25 | Maximum HTTP wait in seconds |
 | `revalidateMs` | 300000 | Credential revalidation interval in milliseconds |
 | `deniedS` | 3600 | Denied delivery retention in seconds |
@@ -338,6 +346,21 @@ their backoff.
 While many brokers link at once, the relay lets `bridgeHandshakes` of them mirror at a time and tells the others to wait their
 turn the same way, so a restart never makes every broker of an account mirror together. Keep the restart short: a broker
 links again on its own after 5 minutes even if the status never changes.
+
+### What the Rust relay does not do
+
+The Rust relay speaks the same hub protocol as the hosted relay, and the relay conformance suite runs
+the same scenarios against both. A few hosted features have no equivalent in it yet:
+
+- **No relay judge.** Messages through a Rust relay are not judged by the relay. Judge them in each
+  broker instead ([message judge](judge.md#in-a-local-broker)). `JUDGE_*` settings are ignored, and
+  the relay says so at startup.
+- **No remote MCP endpoint.** It serves no `/mcp` and no OAuth for connectors, so cloud agents such
+  as claude.ai connectors need the hosted relay or the Cloudflare relay below.
+- **Members and roles** are created implicitly and cannot be removed or changed yet (see
+  [Native](#native)).
+- **No signed-in console.** It has the bearer [dashboard API](#api) and the optional dashboard
+  image instead of the hosted sign-in, orgs and invites.
 
 ## Cloudflare relay
 

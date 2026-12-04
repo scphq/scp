@@ -25,6 +25,8 @@ impl AccountHub {
         let mut full = p["full"] == true;
         let mut seen = HashSet::new();
         let mut sync = None;
+        let mut synced = false;
+        let mut newly_broken = None;
         if let Some(s) = p.get("sync").filter(|v| !v.is_null()) {
             let id = string(s, "id");
             let part = s["part"].as_u64().unwrap_or(0);
@@ -38,7 +40,8 @@ impl AccountHub {
             {
                 return Err(invalid("invalid mirror sync"));
             }
-            sync = self.syncs.remove(&c.machine);
+            synced = true;
+            sync = self.syncs.get(&c.machine).cloned();
             let broken = self
                 .broken_syncs
                 .iter()
@@ -62,10 +65,7 @@ impl AccountHub {
                 }
             } else {
                 if !broken {
-                    if self.broken_syncs.len() >= 256 {
-                        self.broken_syncs.pop_front();
-                    }
-                    self.broken_syncs.push_back((c.machine.clone(), id.into()));
+                    newly_broken = Some(id.to_owned());
                 }
                 sync = None;
             }
@@ -152,7 +152,6 @@ impl AccountHub {
                     "title",
                     "wake",
                     "incarnation",
-                    "active_at",
                 ] {
                     if raw.get(key).is_none() {
                         f[key] = if fresh && key != "incarnation" {
@@ -178,9 +177,15 @@ impl AccountHub {
                 if !fresh {
                     f["caps"] = scope::sticky_caps(&before["caps"], &f["caps"]);
                 }
+                let holder = |f: &Value| {
+                    string(f, "incarnation")
+                        .split_once('.')
+                        .map(|(h, _)| h.to_owned())
+                };
                 if fresh
-                    && string(&f, "incarnation").split('.').next()
-                        != string(&before, "incarnation").split('.').next()
+                    && holder(&f)
+                        .zip(holder(&before))
+                        .is_some_and(|(next, was)| next != was)
                 {
                     changes.clear_inboxes.push(old.id.clone());
                 }
@@ -307,8 +312,15 @@ impl AccountHub {
         let mut notifications = Vec::new();
         for e in endpoints {
             let old = original.iter().find(|old| old.id == e.id);
+            let shown = |e: &Endpoint| {
+                let mut f = fields(e);
+                if let Some(o) = f.as_object_mut() {
+                    o.remove("active_at");
+                }
+                f
+            };
             let changed = old.is_none_or(|old| {
-                old.handle != e.handle || old.kind != e.kind || fields(old) != fields(&e)
+                old.handle != e.handle || old.kind != e.kind || shown(old) != shown(&e)
             });
             if changed && e.machine == c.machine {
                 let mut view = self.view(&e);
@@ -328,6 +340,15 @@ impl AccountHub {
                     .is_none_or(|e| fields(e)["presence"] != "hibernated")
         }) {
             self.forget_wake_hold(Some(&c.machine)).await?;
+        }
+        if let Some(id) = newly_broken {
+            if self.broken_syncs.len() >= 256 {
+                self.broken_syncs.pop_front();
+            }
+            self.broken_syncs.push_back((c.machine.clone(), id));
+        }
+        if synced && sync.is_none() {
+            self.syncs.remove(&c.machine);
         }
         if let Some(mut state) = sync {
             state.seen = seen;
@@ -349,7 +370,9 @@ impl AccountHub {
         } else {
             notifications.clone()
         };
-        self.announce(&c.machine, announced, full, false).await?;
+        if full || !announced.is_empty() {
+            self.announce(&c.machine, announced, full, false).await?;
+        }
         for v in &notifications {
             let before = original.iter().find(|e| e.id == v["id"]);
             if before.is_none_or(|e| fields(e)["presence"] != v["presence"])
@@ -389,26 +412,21 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
         return Err(invalid("invalid endpoint address or kind"));
     }
     let mut f = json!({});
-    if let Some(active) = v.get("active_at") {
-        if !active.is_null()
-            && active
-                .as_str()
-                .and_then(|s| {
-                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-                        .ok()
-                })
-                .is_none()
-        {
-            return Err(invalid("invalid active_at"));
-        }
-        f["active_at"] = active.clone();
+    if let Some(at) = v["active_at"]
+        .as_str()
+        .filter(|_| kind == "agent")
+        .and_then(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        })
+    {
+        f["active_at"] = json!(iso(
+            ((at.unix_timestamp_nanos() / 1_000_000) as i64).min(crate::now_ms())
+        ));
     }
     for (key, max) in [("harness", 32), ("model", 128), ("cwd", 1024)] {
         f[key] = text(v.get(key), key, max)?;
     }
-    let title = v["title"]
-        .as_str()
-        .map(|s| json!(s.split_whitespace().collect::<Vec<_>>().join(" ")));
+    let title = validation::one_line(v.get("title")).filter(Value::is_string);
     f["title"] = text(title.as_ref().or(v.get("title")), "title", 64)?;
     if f["title"] == "" {
         f["title"] = Value::Null;

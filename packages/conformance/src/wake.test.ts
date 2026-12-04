@@ -75,7 +75,7 @@ describe.each(targetNames)("%s machine wake conformance", (name) => {
       await http.stop();
     }
   });
-  test("a 403 decline holds further wakes from the same sender", async () => {
+  (name === "hosted" ? test.skip : test)("a 403 decline holds further wakes from the same sender", async () => {
     const http = receiver(true);
     try {
       await scenario(
@@ -108,7 +108,7 @@ describe.each(targetNames)("%s machine wake conformance", (name) => {
       await http.stop();
     }
   });
-  test("cross-account delivery leaves the machine asleep by default", async () => {
+  (name === "hosted" ? test.skip : test)("cross-account delivery leaves the machine asleep by default", async () => {
     const http = receiver();
     try {
       await scenario(name, async ({ target, bridge }) => {
@@ -130,7 +130,7 @@ describe.each(targetNames)("%s machine wake conformance", (name) => {
       await http.stop();
     }
   });
-  test("crossAccount=true enables one wake for a contact message", async () => {
+  (name === "hosted" ? test.skip : test)("crossAccount=true enables one wake for a contact message", async () => {
     const http = receiver();
     try {
       await scenario(

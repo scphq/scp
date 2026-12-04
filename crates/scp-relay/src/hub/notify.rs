@@ -266,24 +266,63 @@ impl AccountHub {
         }
     }
     pub(super) async fn revoke(&mut self, token: &str) {
-        let now = crate::now_ms();
-        let mut changes = HubWrite::default();
-        if let Ok(machines) = self.store.machines(&self.account_id).await {
-            for m in machines.into_iter().filter(|m| m.token_id == token) {
-                changes.remove_machines.push(m.name.clone());
-                changes.tombstones.push(Tombstone {
-                    name: m.name,
-                    actor_id: Some(m.actor_id),
-                    user_id: Some(m.user_id),
-                    at: now,
-                });
-            }
-        }
-        changes
-            .states
-            .push((format!("denied:{token}"), Some(json!(now).to_string())));
-        let _ = self.store.hub_write(&self.account_id, changes).await;
+        let tokens = std::collections::BTreeSet::from([token.to_owned()]);
+        let _ = revoke_tokens(self.store.as_ref(), &self.account_id, &tokens).await;
     }
+    /// credentials were revoked: their sockets close 1008 after a `revoked` notice, and their machines are released
+    pub(super) async fn revoked(
+        &mut self,
+        tokens: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let ids: Vec<String> = self
+            .connections
+            .iter()
+            .filter(|(_, c)| {
+                c.grant
+                    .as_ref()
+                    .is_some_and(|g| tokens.contains(&g.token_id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.kick(&id, "the token was revoked", 1008).await;
+        }
+        revoke_tokens(self.store.as_ref(), &self.account_id, tokens).await
+    }
+}
+/// tombstones each machine one of `tokens` still binds, reading the account's machines once,
+/// and refuses each token for `deniedS`
+pub(super) async fn revoke_tokens(
+    store: &dyn RelayStore,
+    account_id: &str,
+    tokens: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let now = crate::now_ms();
+    for m in store.machines(account_id).await? {
+        if !tokens.contains(&m.token_id) {
+            continue;
+        }
+        let tombstone = Tombstone {
+            name: m.name.clone(),
+            actor_id: Some(m.actor_id),
+            user_id: Some(m.user_id),
+            at: now,
+        };
+        store
+            .release_machine(account_id, &m.name, &m.token_id, tombstone)
+            .await?;
+    }
+    for token in tokens {
+        let key = format!("denied:{token}");
+        if store.state(account_id, &key).await?.is_none() {
+            store
+                .put_state(account_id, &key, Some(&json!(now).to_string()))
+                .await?;
+        }
+    }
+    Ok(())
+}
+impl AccountHub {
     pub(super) async fn delivery_value(&self, d: &Delivery, inbox: bool) -> Result<Value> {
         let message = self
             .store

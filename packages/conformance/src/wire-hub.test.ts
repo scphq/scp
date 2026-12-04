@@ -263,6 +263,32 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("a change to active_at alone is stored but not counted or relayed, and a malformed one is ignored", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("alpha", [view("agent", { active_at: new Date(Date.now() - 60_000).toISOString() })]);
+      const b = await bridge("beta", [view("source")]);
+      const before = announcements(b, "alpha").length;
+      const fresh = new Date().toISOString();
+      expect(await a.result("mirror", { endpoints: [view("agent", { active_at: fresh })], full: false })).toEqual({ changed: 0 });
+      expect(Date.parse((await rows(b)).find((row) => row.address === `${account}/alpha/agent`)!.active_at as string)).toBe(Date.parse(fresh));
+      expect(await a.result("mirror", { endpoints: [view("agent", { active_at: "yesterday", title: "Malformed" })], full: false })).toEqual({ changed: 1 });
+      await waitFor(() => announcements(b, "alpha").length > before, "the malformed mirror announced");
+      expect(announcements(b, "alpha").slice(before)).toMatchObject([{ endpoints: [{ title: "Malformed" }] }]);
+    });
+  });
+
+  test("an incarnation without a dot names no holder, so it keeps the queue", async () => {
+    await fixture(target, async ({ bridge }) => {
+      const a = await bridge("alpha", [view("target", { incarnation: "holder.0" })]);
+      const b = await bridge("beta", [view("source")]);
+      const sent = await forward(b, "alpha/target");
+      await a.result("mirror", { endpoints: [view("target", { incarnation: "replacement" })], full: false });
+      await a.result("mirror", { endpoints: [view("target", { incarnation: "holder.2" })], full: false });
+      expect(await a.result("subscribe", { after: 0 })).toMatchObject({ replayed: 1 });
+      expect(await delivered(a, sent.id)).toMatchObject({ endpoint: "alpha/target" });
+    });
+  });
+
   const selectors = Array.from({ length: 64 }, () => `label:${"k".repeat(32)}=${"v".repeat(128)}`);
   test.each([
     ["array caps", { caps: [] }, "invalid_params"],
@@ -295,6 +321,40 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
       expect(listed.find((row) => row.address === `${account}/alpha/second`)?.presence).toBe("online");
       expect(listed.find((row) => row.address === `${account}/alpha/omitted`)?.presence).toBe("offline");
       expect(announcements(b, "alpha").at(-1)).toMatchObject({ full: true });
+    });
+  });
+
+  test("a repeated part 1 ends its sync: its parts apply as deltas, and neither it nor a later restart under that id sweeps", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("alpha", [view("keep"), view("first"), view("second")]);
+      const b = await bridge("beta");
+      const part = (title: string, at: number) =>
+        a.result("mirror", { endpoints: [view(at === 1 ? "first" : "second", { title })], full: true, sync: { id: "again", part: at, parts: 2 } });
+      const row = async (handle: string) => (await rows(b)).find((r) => r.address === `${account}/alpha/${handle}`)!;
+      await part("one", 1);
+      await part("repeated", 1);
+      await part("after", 2);
+      expect(await row("keep")).toMatchObject({ presence: "online" });
+      expect(await row("first")).toMatchObject({ title: "repeated" });
+      expect(await row("second")).toMatchObject({ title: "after" });
+      await part("restart", 1);
+      await part("restarted", 2);
+      expect(await row("keep")).toMatchObject({ presence: "online" });
+      const frames = announcements(b, "alpha");
+      expect(frames.some((frame) => frame.endpoints.some((e) => e.title === "restarted"))).toBe(true);
+      expect(frames.every((frame) => !frame.full)).toBe(true);
+    });
+  });
+
+  test("a refused repeated part 1 leaves its sync intact", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("alpha", [view("omitted"), view("first"), view("second")]);
+      const b = await bridge("beta");
+      const sync = (part: number) => ({ id: "kept", part, parts: 2 });
+      await a.result("mirror", { endpoints: [view("first")], full: true, sync: sync(1) });
+      expect((await a.call("mirror", { endpoints: null, full: true, sync: sync(1) })).error?.data.code).toBe("invalid_params");
+      await a.result("mirror", { endpoints: [view("second")], full: true, sync: sync(2) });
+      expect((await rows(b)).find((r) => r.address === `${account}/alpha/omitted`)?.presence).toBe("offline");
     });
   });
 
@@ -535,6 +595,128 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("a client sets its title, lists peers, reads receipts and messages, and leaves", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const now = new Date().toISOString();
+      const caps = (by: string, sels: object[]) => ({ caps: [{ id: "c1", dir: "in", by, sels }] });
+      const b = await bridge("beta", [
+        view("target", { last_seen: now }),
+        view("kid", { tree: "target", parent_ep: "target", depth: 1, last_seen: now }),
+        view("plain", { last_seen: now, caps: caps("human", [{ sel: "*" }]) }),
+        view("viahuman", { last_seen: now, caps: caps("human", [{ sel: "*", via: "human" }]) }),
+        view("viaep", { last_seen: now, caps: caps("ep:plain", [{ sel: "*", via: "ep:plain" }]) }),
+        view("second", { last_seen: now, rules: { in: ["tree:self", "*"] } }),
+        view("kinded", { last_seen: now, rules: { in: ["kind:agent", "*"] } }),
+      ]);
+      await b.result("subscribe", { after: 0 });
+      const client = await connect();
+      const claimed = await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
+      const me = claimed.endpoint as Row;
+      const code = async (method: string, params: object) => (await client.call(method, params)).error?.data.code;
+
+      expect(await client.result("title", { text: "  review   the diff " })).toMatchObject({ address: me.address, title: "review the diff" });
+      await waitFor(
+        () => announcements(b, "cloud").some((frame) => frame.endpoints.some((row) => row.address === me.address && row.title === "review the diff")),
+        "the title announced to the other bridge",
+      );
+      expect(await code("title", { text: "x".repeat(65) })).toBe("too_large");
+      expect(await client.result("title", { text: "" })).toMatchObject({ title: null });
+
+      type Peer = { address: string; kind: string; presence: string; reason: string };
+      const peers = (await client.result<{ peers: Peer[] }>("peers")).peers;
+      const addresses = peers.map((peer) => peer.address);
+      expect(addresses).toContain(`${account}/beta/target`);
+      expect(addresses).not.toContain(`${account}/beta/kid`);
+      expect(addresses).not.toContain(me.address);
+      const target = peers.find((peer) => peer.address === `${account}/beta/target`)!;
+      expect(target).toMatchObject({ kind: "agent", presence: "online" });
+      expect(target.reason).toBe("on the relay (open)");
+      const reason = (handle: string) => peers.find((peer) => peer.address === `${account}/beta/${handle}`)?.reason;
+      expect(reason("plain")).toBe("on the relay (*)");
+      expect(reason("viahuman")).toBe("on the relay (* via the human)");
+      expect(reason("viaep")).toBe(`on the relay (* via ${account}/beta/plain)`);
+      expect(reason("second")).toBe("on the relay (*)");
+      expect(reason("kinded")).toBe("on the relay (*)");
+
+      const sent = await client.result<Sent>("send", { to: "beta/target", body: "receipt me" });
+      const out = await delivered(b, sent.id);
+      const unread = { id: sent.id, thread: sent.thread, recipients: [{ address: `${account}/beta/target`, read_at: null }] };
+      expect(await client.result("receipts", { id: sent.id })).toMatchObject(unread);
+      expect(await client.result("receipts", { id: "last" })).toMatchObject(unread);
+      expect(await client.result("receipts", { id: sent.id.slice(-6) })).toMatchObject(unread);
+      expect(await code("receipts", { id: "zzzzzzzz" })).toBe("not_found");
+      expect(await code("receipts", {})).toBe("invalid_params");
+      await b.result("ack", { seqs: [out.seq] });
+      const read = await client.result<{ recipients: { read_at: string | null }[] }>("receipts", { id: sent.id });
+      expect(read.recipients[0]!.read_at).toBeString();
+
+      const incoming = await forward(b, "cloud/client", { body: "for message" }, "target");
+      const message = async (params: object) => (await client.result<{ message: Delivery["message"] | null }>("message", params)).message;
+      expect(await message({ id: incoming.id })).toMatchObject({ id: incoming.id, body: { text: "for message" } });
+      expect(await message({ id: incoming.id.slice(-6) })).toMatchObject({ id: incoming.id });
+      expect(await code("message", { id: "last" })).toBe("invalid_params");
+      const inbox = await client.result<{ next: number }>("inbox");
+      await client.result("ack", { seqs: [inbox.next] });
+      expect(await message({ id: "last" })).toMatchObject({ id: incoming.id });
+      expect(await message({ id: "zzzzzzzz" })).toBeNull();
+      expect(await message({ id: sent.id })).toBeNull();
+      expect(await code("message", {})).toBe("invalid_params");
+
+      const holder = await connect();
+      await holder.hello({ machine: "cloud", resume: claimed.token });
+      expect(await client.result("leave")).toMatchObject({ id: me.id, address: me.address, presence: "online" });
+      expect(await code("whoami", {})).toBe("unauthorized");
+      expect(await code("title", { text: "after leave" })).toBe("unauthorized");
+      const again = await connect();
+      expect((await again.call("hello", { protocol: "scp/1", machine: "cloud", resume: claimed.token })).error?.data.code).toBe("unauthorized");
+
+      const observer = await connect();
+      await observer.hello({ observe: true });
+      for (const method of ["title", "receipts", "message", "peers", "leave"])
+        expect((await observer.call(method, { id: "last", text: "x" })).error?.data.code).toBe("unauthorized");
+    });
+  });
+
+  test("status keeps the state or note a call leaves out, and starts working", async () => {
+    await fixture(target, async ({ connect }) => {
+      const client = await connect();
+      await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
+      const status = async (params: object) => ((await client.result("status", params)) as Row).status;
+      expect(await status({ note: "reading\nthe   diff" })).toEqual({ state: "working", note: "reading the diff" });
+      expect(await status({ state: "blocked" })).toEqual({ state: "blocked", note: "reading the diff" });
+      expect(await status({ note: "waiting on review" })).toEqual({ state: "blocked", note: "waiting on review" });
+      expect(await status({})).toEqual({ state: "blocked", note: "waiting on review" });
+      expect(await status({ state: "done", note: "" })).toEqual({ state: "done", note: "" });
+      expect((await client.call("status", { state: "sleeping" })).error?.data.code).toBe("invalid_params");
+      expect((await client.call("status", { state: null, note: "refused" })).error?.data.code).toBe("invalid_params");
+      expect(await status({ note: "a\uFEFFb\u2003c\u0085d" })).toEqual({ state: "done", note: "a b cd" });
+    });
+  });
+
+  test("log pages the newest 200 rows by default and forward from since, and list keeps the human without all", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const b = await bridge("beta", [view("target"), { address: "me/", kind: "human", presence: "offline" }]);
+      await b.result("subscribe", { after: 0 });
+      const client = await connect();
+      await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
+      for (let i = 0; i < 210; i++) await client.result("send", { to: "beta/target", body: `audit ${i}` });
+      const observer = await connect();
+      await observer.hello({ observe: true });
+      type AuditRow = { id: number; event: string };
+      const log = async (params: object = {}) => (await observer.result<{ rows: AuditRow[] }>("log", params)).rows;
+      const newest = await log();
+      expect(newest).toHaveLength(200);
+      const all = await log({ since: 0, limit: 1000 });
+      expect(all.length).toBeGreaterThanOrEqual(210);
+      expect(newest.at(-1)!.id).toBe(all.at(-1)!.id);
+      const first = await log({ since: 0, limit: 5 });
+      expect(first.map((row) => row.id)).toEqual(all.slice(0, 5).map((row) => row.id));
+      expect((await log({ limit: 5 })).map((row) => row.id)).toEqual(all.slice(-5).map((row) => row.id));
+      const listed = (await observer.result<{ endpoints: Row[] }>("list")).endpoints.map((row) => row.address);
+      expect(listed).toContain(`${account}/beta/`);
+    });
+  });
+
   test("observer can discover machines and list filters but cannot send", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
       await bridge("alpha", [
@@ -648,6 +830,28 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     } finally {
       await revocationTarget.stop();
     }
+  }, 15000);
+
+  test("revoking a credential closes its sockets at once, and the same member takes its machine back with a new credential", async () => {
+    await fixture(target, async ({ account }) => {
+      const first = await target.mint(account, "member-c", { device: true });
+      const wire = await Wire.connect(target.url, first.token);
+      try {
+        expect((await wire.hello({ machine: "taken", bridge: true })).limits).toMatchObject({ revalidateMs: 300000 });
+        await target.revoke(first.credentialId);
+        expect(await waitFor(() => wire.closeCode, "revocation close", 3000)).toBe(1008);
+        expect(wire.notifications("revoked")).toHaveLength(1);
+      } finally {
+        await wire.close();
+      }
+      const second = await target.mint(account, "member-c", { device: true });
+      const again = await Wire.connect(target.url, second.token);
+      try {
+        expect(await again.hello({ machine: "taken", bridge: true })).toMatchObject({ machine: "taken" });
+      } finally {
+        await again.close();
+      }
+    });
   }, 15000);
 
   test("machines_rm removes rows, announces released and frees the binding", async () => {

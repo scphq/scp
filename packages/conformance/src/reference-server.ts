@@ -2,19 +2,8 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import {
-  type CrossAccountLink,
-  newId,
-  PASS_GATE,
-  parseLimits,
-  ROLLOUT_CACHE_S,
-  ROLLOUT_DEFAULTS,
-  sha256Hex,
-  type Sql,
-  type SqlValue,
-  type XContact,
-} from "@scp-dev/core";
-import { HUB_DURATIONS, HUB_LIMITS, type HubGrant, type HubLimits, type HubSocket, type HubWakeOptions, RelayHub } from "@scp-dev/hub";
+import { type CrossAccountLink, newId, PASS_GATE, ROLLOUT_CACHE_S, ROLLOUT_DEFAULTS, sha256Hex, type Sql, type SqlValue, type XContact } from "@scp-dev/core";
+import { HUB_LIMITS, type HubGrant, type HubLimits, type HubSocket, type HubWakeOptions, parseHubLimits, RelayHub } from "@scp-dev/hub";
 import type { ServerWebSocket } from "bun";
 import type { ContactOp, ContactOptions, MintOptions } from "./targets";
 
@@ -30,16 +19,19 @@ const { values } = parseArgs({
   },
 });
 const limits: Partial<HubLimits> = {
-  ...(process.env.SCP_LIMITS !== undefined ? parseLimits(JSON.parse(process.env.SCP_LIMITS), Object.keys(HUB_LIMITS), "SCP_LIMITS", HUB_DURATIONS) : {}),
+  ...(process.env.SCP_LIMITS !== undefined ? parseHubLimits(JSON.parse(process.env.SCP_LIMITS), "SCP_LIMITS") : {}),
   ...Object.fromEntries(
-    (values.limit ?? []).map((entry) => {
+    (values.limit ?? []).flatMap((entry) => {
       const [key, raw] = entry.split("=");
       const value = Number(raw);
       if (!key || raw === undefined || Number.isNaN(value) || value < 0) throw new Error("--limit requires name=nonnegative-number");
-      return [key, value];
+      if (key in HUB_LIMITS) return [[key, value]];
+      console.warn(`--limit: ignoring unknown limit ${key}`);
+      return [];
     }),
   ),
 };
+const frameBytes = limits.frameBytes ?? HUB_LIMITS.frameBytes;
 const wake: Partial<HubWakeOptions> = Object.fromEntries(
   (values.wake ?? []).map((entry) => {
     const [key, raw] = entry.split("=");
@@ -344,6 +336,8 @@ const server = Bun.serve<Data>({
         ContactOptions & { action: string; op: ContactOp; account: string; peer: string; member: string; credentialId: string; userCode: string };
       if (body.action === "revoke") {
         credentials.query("UPDATE tokens SET revoked = 1 WHERE id = ?").run(body.credentialId);
+        const owner = credentials.query("SELECT account FROM tokens WHERE id = ?").get(body.credentialId) as { account: string } | null;
+        if (owner) accounts.get(owner.account)?.hub.revoke({ tokenId: body.credentialId });
         return Response.json({ revoked: true });
       }
       if (body.action === "contact") {
@@ -469,6 +463,7 @@ const server = Bun.serve<Data>({
     return Response.json(await state.hub.batch(grant(token), body));
   },
   websocket: {
+    maxPayloadLength: Number.isFinite(frameBytes) && frameBytes > 0 ? frameBytes + (1 << 20) : 2 ** 31 - 1,
     open(ws) {
       if (ws.data.dashboard) {
         ws.send(JSON.stringify({ type: "hello", at: new Date().toISOString() }));

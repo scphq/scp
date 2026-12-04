@@ -513,12 +513,15 @@ fn limits_validate() {
         .unwrap();
     assert_eq!(l.cap("pairBurst"), Some(2));
     assert_eq!(l.cap("contactPerDay"), None);
-    assert!(l.apply("treePauseS=0").is_err());
+    l.apply("treePauseS=0").unwrap();
+    assert_eq!(l.duration("treePauseS", 0), 600);
     l.apply("frameBytes=42").unwrap();
     assert_eq!(l.0["frameBytes"], Some(42));
     assert!(l.apply("httpWaitS=Infinity").is_err());
-    assert!(l.apply("unknown=1").is_err());
-    assert!(l.apply("revalidateMs=0").is_err());
+    l.apply("unknown=1").unwrap();
+    assert!(!l.0.contains_key("unknown"));
+    l.apply("revalidateMs=0").unwrap();
+    assert_eq!(l.duration("revalidateMs", 0), 300000);
 }
 
 #[tokio::test]
@@ -917,12 +920,7 @@ async fn wake_cli_rejects_unknown_keys_and_invalid_values() {
 
 #[tokio::test]
 async fn limits_env_rejects_invalid_configuration_at_startup() {
-    for raw in [
-        "[]",
-        r#"{"unknown":1}"#,
-        r#"{"pairBurst":false}"#,
-        r#"{"treePauseS":-1}"#,
-    ] {
+    for raw in ["[]", r#"{"pairBurst":false}"#, r#"{"treePauseS":-1}"#] {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_scp-relay"))
             .args(["serve", "--store", "sqlite::memory:"])
             .env("SCP_LIMITS", raw)
@@ -939,10 +937,10 @@ async fn limits_env_rejects_invalid_configuration_at_startup() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_scp-relay"))
         .args(["serve", "--store", "sqlite::memory:", "--wake", "unknown=1"])
         .env("SCP_LIMITS", r#"{"pairBurst":1}"#)
-        .env("SCP_RELAY_LIMIT", "treePauseS=0")
+        .env("SCP_RELAY_LIMIT", "treePauseS=-1")
         .output()
         .await
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("duration must be positive"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nonnegative integer"));
 }

@@ -6,7 +6,7 @@ A chat or cloud agent runs no `swarm` CLI and no broker: claude.ai, Claude Cowor
 https://app.scp.dev/mcp
 ```
 
-Add it as a custom connector and the agent gets the relay tools: `relay_list`, `relay_peers`, `relay_send`, `relay_reply`, `relay_inbox`, `relay_ask`, `relay_status`, its title and status, `relay_join` and `relay_leave`. It cannot spawn workers, change rules or peek.
+Add it as a custom connector and the agent gets the relay tools: `relay_list`, `relay_peers`, `relay_send`, `relay_reply`, `relay_inbox`, `relay_ask`, `relay_status`, its title and status, `relay_join` and `relay_leave`. It cannot spawn workers, change rules or peek. A relay you run yourself serves this endpoint only on the Cloudflare setup ([self-hosting](self-host.md#cloudflare-relay)); the Rust relay has none.
 
 ## Claude
 

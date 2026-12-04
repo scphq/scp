@@ -1,7 +1,7 @@
 use super::activity::{activity_view, event_view};
 use super::*;
 use scp_relay_store::EventLog;
-use validation::no_secret;
+use validation::{no_secret, one_line};
 
 impl AccountHub {
     pub(super) async fn client_method(
@@ -21,6 +21,7 @@ impl AccountHub {
                             || p["historic"] == true
                             || !self.historic(e, crate::now_ms()))
                         && (p["all"] == true
+                            || e.kind == "human"
                             || string(&f, "presence") != "offline"
                             || e.last_seen
                                 .is_some_and(|at| at > crate::now_ms() - 86400000))
@@ -94,13 +95,15 @@ impl AccountHub {
                 Ok(json!({"endpoints":endpoints,"activity":activity,"unread":unread}))
             }
             "log" => {
-                let since = p["since"].as_i64().unwrap_or(0).max(0);
+                let since = p["since"].as_f64().map(|s| s.max(0.0) as i64);
                 let mut rows = self
                     .store
-                    .events(&self.account_id, EventLog::Audit, since)
+                    .events(&self.account_id, EventLog::Audit, since.unwrap_or(0))
                     .await?;
-                let limit = p["limit"].as_u64().unwrap_or(100).clamp(1, 1000) as usize;
-                if since == 0 {
+                let limit = p["limit"]
+                    .as_f64()
+                    .map_or(200, |n| n.clamp(1.0, 1000.0) as usize);
+                if since.is_none() {
                     rows = rows.into_iter().rev().take(limit).collect();
                     rows.reverse();
                 } else {
@@ -127,23 +130,7 @@ impl AccountHub {
             _ => {
                 if c.endpoint.is_empty() {
                     return Err(Error::new(
-                        if c.role == "observer"
-                            && matches!(
-                                method,
-                                "whoami"
-                                    | "send"
-                                    | "ask"
-                                    | "ask_wait"
-                                    | "inbox"
-                                    | "ack"
-                                    | "status"
-                                    | "event"
-                            )
-                        {
-                            "unauthorized"
-                        } else {
-                            "method_not_found"
-                        },
+                        "unauthorized",
                         "this connection has no endpoint",
                     ));
                 }
@@ -191,19 +178,36 @@ impl AccountHub {
                     }
                     "ack" => self.ack(c, p).await,
                     "status" => {
-                        if !matches!(
-                            string(p, "state"),
-                            "working" | "waiting" | "blocked" | "done"
-                        ) {
-                            return Err(invalid("invalid status state"));
+                        let state = match p.get("state") {
+                            None => None,
+                            Some(v) => Some(
+                                v.as_str()
+                                    .filter(|s| {
+                                        matches!(*s, "working" | "waiting" | "blocked" | "done")
+                                    })
+                                    .ok_or_else(|| {
+                                        invalid(
+                                            "state must be one of working, waiting, blocked, done",
+                                        )
+                                    })?
+                                    .to_owned(),
+                            ),
+                        };
+                        let note = text(one_line(p.get("note")).as_ref(), "note", 280)?;
+                        if let Some(note) = note.as_str() {
+                            no_secret(note)?;
                         }
-                        let note = text(p.get("note"), "note", 280)?
-                            .as_str()
-                            .unwrap_or("")
-                            .to_owned();
-                        no_secret(&note)?;
                         let mut f = fields(&e);
-                        f["status"] = json!({"state":p["state"],"note":note});
+                        let before = f["status"].clone();
+                        let state = state
+                            .or_else(|| before["state"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| "working".into());
+                        let note = note
+                            .as_str()
+                            .or_else(|| before["note"].as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        f["status"] = json!({"state":state,"note":note});
                         e.fields = f.to_string();
                         self.store.put_endpoint(&self.account_id, e.clone()).await?;
                         let view = self.view(&e);
@@ -213,6 +217,11 @@ impl AccountHub {
                         Ok(view)
                     }
                     "event" => self.event(&e, p).await,
+                    "title" => self.title(e, p).await,
+                    "leave" => self.leave(id, e).await,
+                    "peers" => self.peers(&e, p).await,
+                    "receipts" => self.receipts(&e, p).await,
+                    "message" => self.message(&e, p).await,
                     _ => Err(Error::new("method_not_found", "no method")),
                 }
             }

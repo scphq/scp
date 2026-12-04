@@ -74,25 +74,77 @@ describe.each(targetNames)("%s historic conformance", (name) => {
         const alpha = await bridge("acme", "alpha", [view("sleeper", { presence: "offline", last_seen: idle, active_at: idle })]);
         const beta = await bridge("acme", "beta", [view("caller")]);
         const { token } = await target.mint("acme", "owner");
+        const listed = async (params: object = {}) => (await alpha.result<{ endpoints: Row[] }>("list", params)).endpoints;
+        const graphs = name !== "hosted";
         const dashboard = async (query = "") => {
           const response = await fetch(`${target.url}/v1/dashboard/graph${query}`, { headers: { authorization: `Bearer ${token}` } });
           expect(response.status).toBe(200);
           return ((await response.json()) as { nodes: Row[] }).nodes;
         };
-        const listed = async (params: object = {}) => (await alpha.result<{ endpoints: Row[] }>("list", params)).endpoints;
         const sleeper = (rows: Row[]) => rows.find((row) => row.address === "acme/alpha/sleeper");
         await Bun.sleep(1100);
-        expect(sleeper(await dashboard())).toBeUndefined();
+        if (graphs) expect(sleeper(await dashboard())).toBeUndefined();
         expect(sleeper(await listed())).toBeUndefined();
-        expect(sleeper(await dashboard("?historic=1"))).toMatchObject({ historic: true });
-        expect(sleeper(await dashboard("?historic=true"))).toMatchObject({ historic: true });
+        if (graphs) {
+          expect(sleeper(await dashboard("?historic=1"))).toMatchObject({ historic: true });
+          expect(sleeper(await dashboard("?historic=true"))).toMatchObject({ historic: true });
+        }
         expect(sleeper(await listed({ historic: true }))).toMatchObject({ historic: true });
         expect(sleeper(await listed({ all: true }))).toMatchObject({ historic: true });
         await beta.result("forward", { from: "caller", params: { to: "alpha/sleeper", body: "wake up" } });
-        const back = await waitFor(async () => sleeper(await dashboard()), "the sleeper back in the graph", 900);
+        const back = await waitFor(async () => sleeper(await (graphs ? dashboard() : listed())), "the sleeper back in the graph", 900);
         expect(back.historic).toBeUndefined();
       },
       { historicAfterS: 1 },
+    );
+  }, 30000);
+
+  test("a mirrored agent's activity is its mirrored active_at, not a fresher last_seen nor its bridge closing", async () => {
+    await scenario(
+      name,
+      async ({ bridge }) => {
+        const idle = ago(10 * 60_000);
+        const alpha = await bridge("acme", "alpha", [
+          view("idler", { presence: "idle", last_seen: ago(1000), active_at: idle }),
+          view("worker", { presence: "online", last_seen: idle, active_at: idle }),
+        ]);
+        const beta = await bridge("acme", "beta", [view("caller")]);
+        const listed = async (params: object = {}) =>
+          (await beta.result<{ endpoints: Row[] }>("list", params)).endpoints.filter((row) => row.address.startsWith("acme/alpha/"));
+        const historic = (rows: Row[]) =>
+          rows
+            .filter((row) => row.historic)
+            .map((row) => row.address.split("/").pop())
+            .sort();
+        expect(await listed()).toEqual([]);
+        expect(historic(await listed({ historic: true }))).toEqual(["idler", "worker"]);
+        await alpha.close();
+        await waitFor(async () => (await listed({ all: true })).every((row) => row.presence === "offline"), "alpha's rows offline");
+        expect(await listed()).toEqual([]);
+        expect(historic(await listed({ historic: true }))).toEqual(["idler", "worker"]);
+      },
+      { historicAfterS: 60 },
+    );
+  }, 30000);
+
+  test("a mirror that leaves out active_at falls back to its last_seen, and a future active_at stops at the hub's clock", async () => {
+    await scenario(
+      name,
+      async ({ bridge }) => {
+        const alpha = await bridge("acme", "alpha", [
+          view("napper", { presence: "idle", last_seen: ago(10 * 60_000), active_at: ago(10 * 60_000) }),
+          view("ahead", { presence: "idle", last_seen: ago(10 * 60_000), active_at: new Date(Date.now() + 86_400_000).toISOString() }),
+        ]);
+        const listed = async () => (await alpha.result<{ endpoints: Row[] }>("list", { all: true })).endpoints;
+        const row = (rows: Row[], handle: string) => rows.find((r) => r.address === `acme/alpha/${handle}`)!;
+        expect(row(await listed(), "napper").historic).toBe(true);
+        expect(Date.parse(row(await listed(), "ahead").active_at as string)).toBeLessThanOrEqual(Date.now());
+        await alpha.result("mirror", { endpoints: [view("napper", { presence: "idle", last_seen: new Date().toISOString() })], full: false });
+        expect(row(await listed(), "napper").historic).toBeUndefined();
+        await Bun.sleep(2100);
+        expect(row(await listed(), "ahead").historic).toBe(true);
+      },
+      { historicAfterS: 2 },
     );
   }, 30000);
 });

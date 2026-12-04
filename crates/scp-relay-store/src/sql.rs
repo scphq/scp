@@ -221,6 +221,10 @@ impl Database {
                     "0004_contacts",
                     include_str!("../migrations/sqlite/0004_contacts.sql"),
                 ),
+                (
+                    "0005_revocations",
+                    include_str!("../migrations/sqlite/0005_revocations.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -238,6 +242,10 @@ impl Database {
                 (
                     "0004_contacts",
                     include_str!("../migrations/postgres/0004_contacts.sql"),
+                ),
+                (
+                    "0005_revocations",
+                    include_str!("../migrations/postgres/0005_revocations.sql"),
                 ),
             ],
         };
@@ -790,6 +798,45 @@ impl<T: Backend> RelayStore for T {
         }
         t.commit().await
     }
+    async fn revoked_bindings(&self) -> Result<Vec<(String, Machine)>> {
+        self.db()
+            .rows(
+                "SELECT m.account_id,m.payload FROM machines m JOIN credentials c ON c.id=m.token_id WHERE c.revoked_at IS NOT NULL ORDER BY m.account_id,m.name LIMIT 500",
+                vec![],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("account_id")?, r.payload()?)))
+            .collect()
+    }
+    async fn release_machine(
+        &self,
+        a: &str,
+        name: &str,
+        token: &str,
+        tomb: Tombstone,
+    ) -> Result<bool> {
+        let mut t = self.db().begin(a).await?;
+        if t.execute(
+            "DELETE FROM machines WHERE account_id=$1 AND name=$2 AND token_id=$3",
+            args![a, name, token],
+        )
+        .await?
+            == 0
+        {
+            return Ok(false);
+        }
+        t.execute("INSERT INTO machine_tombstones(account_id,name,at,payload,actor_id,user_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,name) DO UPDATE SET at=excluded.at,payload=excluded.payload,actor_id=excluded.actor_id,user_id=excluded.user_id",args![a,name,tomb.at,&json(&tomb)?,&tomb.actor_id,&tomb.user_id]).await?;
+        for key in [format!("wake:{name}"), format!("wake_state:{name}")] {
+            t.execute(
+                "DELETE FROM hub_state WHERE account_id=$1 AND key=$2",
+                args![a, &key],
+            )
+            .await?;
+        }
+        t.commit().await?;
+        Ok(true)
+    }
     async fn revoke_credential(&self, id: &str, now: i64) -> Result<bool> {
         let mut t = self.db().begin("host-credentials").await?;
         let c: Option<Credential> = t
@@ -1172,6 +1219,36 @@ impl<T: Backend> RelayStore for T {
             return Ok(vec![exact.clone()]);
         }
         Ok(rows)
+    }
+    async fn sent_messages(
+        &self,
+        a: &str,
+        endpoint: &str,
+        reference: &str,
+    ) -> Result<Vec<Message>> {
+        if reference == "last" {
+            return self.db().all("SELECT payload FROM messages WHERE account_id=$1 AND from_ep=$2 ORDER BY created_at DESC,id DESC LIMIT 1", args![a, endpoint]).await;
+        }
+        let exact: Vec<Message> = self
+            .db()
+            .all(
+                "SELECT payload FROM messages WHERE account_id=$1 AND from_ep=$2 AND id=$3",
+                args![a, endpoint, reference],
+            )
+            .await?;
+        if !exact.is_empty() || reference.chars().count() < 4 {
+            return Ok(exact);
+        }
+        self.db().all("SELECT payload FROM messages WHERE account_id=$1 AND from_ep=$2 AND substr(id,length(id)-length($3)+1)=$3 ORDER BY created_at DESC,id DESC LIMIT 6", args![a, endpoint, reference]).await
+    }
+    async fn reference_deliveries(
+        &self,
+        a: &str,
+        e: &str,
+        reference: &str,
+        now: i64,
+    ) -> Result<Vec<Delivery>> {
+        self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND expires_at>$4 AND ($3='last' OR message_id=$3 OR CAST(seq AS TEXT)=$3 OR (length($3)>=4 AND substr(message_id,length(message_id)-length($3)+1)=$3)) ORDER BY seq DESC LIMIT 50", args![a, e, reference, now]).await?.iter().map(delivery).collect()
     }
     async fn message_deliveries(&self, a: &str, message: &str) -> Result<Vec<Delivery>> {
         self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND message_id=$2 ORDER BY seq",args![a,message]).await?.iter().map(|r|Ok(Delivery{seq:r.int("seq")?,message_id:r.text("message_id")?,endpoint:r.text("endpoint")?,expires_at:r.int("expires_at")?,acked_at:r.optional_int("acked_at")?,rejected_at:r.optional_int("rejected_at")?,rejection:r.optional_text("rejection")?,state:r.text("state")?})).collect()

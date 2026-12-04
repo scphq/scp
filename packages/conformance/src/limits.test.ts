@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { scenario, view } from "./scenarios";
-import { enabled, targetNames } from "./targets";
+import { enabled, targetNames, waitFor } from "./targets";
 
 describe.each(targetNames)("%s hub limits conformance", (name) => {
   if (!enabled(name)) {
@@ -24,7 +24,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
           },
         });
         expect(response.status).toBe(429);
-        expect(await response.json()).toEqual({ error: "too_many_sockets" });
+        expect(await response.json()).toMatchObject({ error: "too_many_sockets" });
         await first.close();
         const next = await connect();
         expect(await next.hello({ observe: true })).toMatchObject({ limits: { sockets: 1 } });
@@ -87,4 +87,69 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { machines: Infinity, endpoints: Infinity },
     );
   });
+  test("a configured frame limit closes a larger WebSocket frame with 1009 and answers a larger HTTP request too_large", async () => {
+    await scenario(
+      name,
+      async ({ target, connect }) => {
+        const wire = await connect();
+        expect(await wire.hello({ observe: true })).toMatchObject({ limits: { frameBytes: 4096 } });
+        const { token } = await target.mint("acme", "owner", { device: true });
+        const response = await fetch(`${target.url}/v1/relay/rpc`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ id: 1, method: "hello", params: { padding: "x".repeat(4097) } }),
+        });
+        expect(await response.json()).toMatchObject({ id: null, error: { code: -32000, data: { code: "too_large" } } });
+        wire.ws.send("x".repeat(4097));
+        expect(await waitFor(() => wire.closeCode, "oversized frame close")).toBe(1009);
+      },
+      { frameBytes: 4096 },
+    );
+  });
+  test("a sync part refused by the endpoint cap leaves its sync intact, so the last part still sweeps", async () => {
+    await scenario(
+      name,
+      async ({ bridge }) => {
+        const a = await bridge("acme", "alpha", [view("omitted"), view("first"), view("second")]);
+        const b = await bridge("acme", "beta");
+        const sync = (part: number) => ({ id: "capped", part, parts: 2 });
+        await a.result("mirror", { endpoints: [view("first")], full: true, sync: sync(1) });
+        expect((await a.call("mirror", { endpoints: [view("first"), view("extra")], full: true, sync: sync(1) })).error?.data.code).toBe("too_large");
+        await a.result("mirror", { endpoints: [view("second")], full: true, sync: sync(2) });
+        const rows = (await b.result<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints;
+        expect(rows.find((row) => row.address === "acme/alpha/omitted")?.presence).toBe("offline");
+      },
+      { endpoints: 4 },
+    );
+  });
+  test("an unknown limit is ignored and a zero or null duration keeps its default", async () => {
+    await scenario(
+      name,
+      async ({ connect }) => {
+        const { limits } = (await (await connect()).hello({ observe: true })) as { limits: Record<string, unknown> };
+        expect(limits).toMatchObject({ httpWaitS: 25, revalidateMs: 300000, refusalsPerMinute: 3 });
+        expect(limits).not.toHaveProperty("futureLimitS");
+      },
+      { futureLimitS: 5, httpWaitS: 0, revalidateMs: 0, refusalsPerMinute: 3 },
+    );
+  });
+  test("a lifted frame limit is reported as the hub enforces it: null takes a frame above 16 MiB, a number closes a larger one with 1009", async () => {
+    await scenario(
+      name,
+      async ({ connect }) => {
+        const wire = await connect();
+        const { limits } = (await wire.hello({ observe: true })) as { limits: { frameBytes: number | null } };
+        expect(limits.frameBytes).toBe(name === "ts" || name === "hosted" ? null : 16 << 20);
+        if (limits.frameBytes === null) {
+          expect((await wire.call("machines", { padding: "x".repeat((16 << 20) + 1) })).result).toBeDefined();
+          expect(wire.closeCode).toBeUndefined();
+          return;
+        }
+        expect((await wire.call("machines", { padding: "x".repeat(limits.frameBytes - 1024) })).result).toBeDefined();
+        wire.ws.send("x".repeat(limits.frameBytes + 1));
+        expect(await waitFor(() => wire.closeCode, "oversized frame close")).toBe(1009);
+      },
+      { frameBytes: Infinity },
+    );
+  }, 30000);
 });

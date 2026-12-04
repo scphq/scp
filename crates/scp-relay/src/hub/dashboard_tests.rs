@@ -270,6 +270,14 @@ async fn historic_filters_and_observed_activity() {
         assert!(h.historic(stale, crate::now_ms()));
         assert!(!h.historic(stale, old + 999));
         assert!(h.historic(stale, old + 1000));
+        let mut seen = stale.clone();
+        seen.created_at = old;
+        seen.last_seen = Some(crate::now_ms());
+        assert!(h.historic(&seen, crate::now_ms()));
+        seen.token_hash = Some("held".into());
+        assert!(!h.historic(&seen, crate::now_ms()));
+        seen.last_seen = Some(old);
+        assert!(h.historic(&seen, crate::now_ms()));
         h.event(stale, &json!({"kind":"tool"})).await.unwrap();
         assert!(!h.historic(stale, crate::now_ms()));
         h.observed_activity.clear();
@@ -315,9 +323,10 @@ async fn mirrored_activity_is_clamped_to_now() {
     let h = account.lock().await;
     let rows = h.endpoints().await.unwrap();
     let e = rows.iter().find(|e| e.handle == "future").unwrap();
-    assert_eq!(h.active_at(e, now), now);
-    assert!(!h.historic(e, now));
-    assert_eq!(h.active_at(e, now + 1000), now + 1000);
+    let accepted = h.active_at(e, now + 86_400_000);
+    assert!(accepted >= now && accepted <= crate::now_ms());
+    assert!(!h.historic(e, accepted));
+    assert!(h.historic(e, accepted + 1000));
 }
 
 #[tokio::test]

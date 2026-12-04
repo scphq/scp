@@ -81,41 +81,45 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect(Date.parse(view.broker.since!)).toBeLessThanOrEqual(Date.now());
   }, 60000);
 
-  test("across a graceful hub restart a broker shows updating, keeps sends, links again on its own and sends them in order", async () => {
-    const laptop = machine("roller");
-    await laptop.start();
-    await laptop.claim("ada");
-    await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob"), "desk/bob on the laptop");
-    const before = (await (await fetch(`${target.url}/v1/rollout`)).json()) as { id: string };
+  test.skipIf(name === "hosted")(
+    "across a graceful hub restart a broker shows updating, keeps sends, links again on its own and sends them in order",
+    async () => {
+      const laptop = machine("roller");
+      await laptop.start();
+      await laptop.claim("ada");
+      await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob"), "desk/bob on the laptop");
+      const before = (await (await fetch(`${target.url}/v1/rollout`)).json()) as { id: string };
 
-    await target.halt();
-    const waiting = await waitFor(async () => {
-      const shown = await status(laptop);
-      return shown.broker.state === "updating" && shown;
-    }, "the laptop updating");
-    expect(waiting.broker).toMatchObject({ connected: false, last_error: null, rollout: { id: before.id } });
-    const first = await laptop.send("ada", "desk/bob", "kept while the hub restarts");
-    const second = await laptop.send("ada", "desk/bob", "kept second");
-    expect(first).toMatchObject({ queued: true, deliveries: [] });
-    expect(second.queued).toBe(true);
-    expect((await status(laptop)).broker.state).toBe("updating");
+      await target.halt();
+      const waiting = await waitFor(async () => {
+        const shown = await status(laptop);
+        return shown.broker.state === "updating" && shown;
+      }, "the laptop updating");
+      expect(waiting.broker).toMatchObject({ connected: false, last_error: null, rollout: { id: before.id } });
+      const first = await laptop.send("ada", "desk/bob", "kept while the hub restarts");
+      const second = await laptop.send("ada", "desk/bob", "kept second");
+      expect(first).toMatchObject({ queued: true, deliveries: [] });
+      expect(second.queued).toBe(true);
+      expect((await status(laptop)).broker.state).toBe("updating");
 
-    await target.resume();
-    await waitFor(async () => (await status(laptop)).broker.connected, "the laptop linked again", 30000);
-    const got = await waitFor(
-      async () => {
-        const inbox = await desk.inbox("bob", true);
-        const kept = inbox.filter((m) => m.body.text.startsWith("kept"));
-        return kept.length === 2 && kept;
-      },
-      "both kept messages on the desk",
-      30000,
-    );
-    expect(got.map((m) => m.body.text)).toEqual(["kept while the hub restarts", "kept second"]);
-    expect(got.map((m) => m.thread)).toEqual([first.thread, second.thread]);
-    await desk.inbox("bob");
-    expect((await status(laptop)).broker).toMatchObject({ state: "linked", rollout: null });
-  }, 90000);
+      await target.resume();
+      await waitFor(async () => (await status(laptop)).broker.connected, "the laptop linked again", 30000);
+      const got = await waitFor(
+        async () => {
+          const inbox = await desk.inbox("bob", true);
+          const kept = inbox.filter((m) => m.body.text.startsWith("kept"));
+          return kept.length === 2 && kept;
+        },
+        "both kept messages on the desk",
+        30000,
+      );
+      expect(got.map((m) => m.body.text)).toEqual(["kept while the hub restarts", "kept second"]);
+      expect(got.map((m) => m.thread)).toEqual([first.thread, second.thread]);
+      await desk.inbox("bob");
+      expect((await status(laptop)).broker).toMatchObject({ state: "linked", rollout: null });
+    },
+    90000,
+  );
 
   test("swarm login relinks a broker that had no credential in place", async () => {
     const m = machine("pad");

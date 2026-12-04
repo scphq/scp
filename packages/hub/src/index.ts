@@ -23,6 +23,7 @@ export {
   type HubGraph,
   HUB_DURATIONS,
   hubLimits,
+  parseHubLimits,
   HUB_LIMITS,
   HUB_WAKE,
   LOCAL_EVENT_KINDS,

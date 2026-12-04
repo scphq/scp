@@ -370,6 +370,18 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Set last_used_at to now only when it advances; missing id is NotFound.
     async fn touch_credential(&self, id: &str, now: i64) -> Result<()>;
     /// Revoke once at now. Return false for missing or already revoked ids.
+    /// Machines still bound to a revoked credential, with their account id, at most 500.
+    async fn revoked_bindings(&self) -> Result<Vec<(String, Machine)>>;
+    /// Remove a binding only while `token` still holds it, creating its tombstone and
+    /// dropping its wake registration in the same transaction; false when the machine is
+    /// gone or another credential holds it.
+    async fn release_machine(
+        &self,
+        account_id: &str,
+        name: &str,
+        token: &str,
+        tombstone: Tombstone,
+    ) -> Result<bool>;
     async fn revoke_credential(&self, id: &str, now: i64) -> Result<bool>;
     // Host device login.
     /// Delete expired or redeemed device codes; a denied code stays until it
@@ -497,6 +509,25 @@ pub trait RelayStore: Send + Sync + 'static {
         endpoint: &str,
         reference: &str,
     ) -> Result<Vec<Message>>;
+    /// Messages this endpoint sent: for `last` its newest one, else the one whose
+    /// id equals reference, else at most six whose id ends in it (four or more
+    /// characters), newest first by created_at/id.
+    async fn sent_messages(
+        &self,
+        account_id: &str,
+        endpoint: &str,
+        reference: &str,
+    ) -> Result<Vec<Message>>;
+    /// Unexpired deliveries to this endpoint that a message reference can name,
+    /// newest first, at most 50: every one for `last`, else those whose message id
+    /// equals reference or ends in it (four or more characters) or whose seq it is.
+    async fn reference_deliveries(
+        &self,
+        account_id: &str,
+        endpoint: &str,
+        reference: &str,
+        now: i64,
+    ) -> Result<Vec<Delivery>>;
     /// List all deliveries of one account's message, ordered by sequence,
     /// including acknowledged, rejected and expired rows. Missing is empty.
     async fn message_deliveries(&self, account_id: &str, message: &str) -> Result<Vec<Delivery>>;

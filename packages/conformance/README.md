@@ -86,8 +86,8 @@ requires the secret as a bearer credential. It accepts:
 Credentials, contacts and device codes use `credentials.db`; each account has a
 separate file-backed hub database. Credentials and device codes are stored hashed.
 `Target.start(limits?, wake?, extraServeArgs?)` passes overrides as `--limit name=value` and
-`--wake name=value`. Rust targets pass the hosted hub limits and wake rate defaults explicitly, then
-apply scenario overrides. Their self-host defaults are unlimited. Extra serve
+`--wake name=value`. Every target starts on its own defaults and applies only the scenario overrides, so
+a default that differs between engines fails a scenario. Extra serve
 arguments enable options such as `--cors-origin`. Limits, wake options and extra
 arguments persist across restart, as do state and port. Rust targets
 use the contract's `serve`, `account create`, `token create`, `token revoke`,
@@ -99,6 +99,16 @@ Container smoke tests use a local image and clean up their own containers and na
 SCP_CONFORMANCE_IMAGE=scp-relay:local SCP_CONFORMANCE_TARGETS=docker \
   bun test packages/conformance --timeout 30000 --test-name-pattern 'HTTP checks credentials|HTTP requests are fresh|hello advertises|container preserves|dashboard public API'
 ```
+
+`SCP_CONFORMANCE_HOSTED=1` adds the `hosted` target: the hosted relay (`apps/relay`) in workerd through
+Miniflare, with Durable Object SQLite, D1 and the hosted limits (`NO_LIMITS`, then any scenario overrides
+as `SCP_LIMITS`). `src/hosted-server.ts` prints the contract's `listening` line with an extra `admin` URL
+whose `/_admin` route mints, revokes and decides device codes by writing D1 as the hosted console does.
+The hosted relay keeps no cross-account contacts and serves its signed-in console instead of the bearer
+dashboard API, so the target skips those scenarios. A Durable Object gets no shutdown hook, so the hosted
+relay conforms to rolling updates through the handshake limit and the rollout status alone, and the target
+skips the graceful-restart scenarios. Its `hello` advertises `frameBytes: null`, and the
+frame-size scenarios check that it accepts a larger frame instead of closing.
 
 `SCP_CONFORMANCE_TARGETS` is a comma-separated target filter. Without it, all available targets run.
 The Docker target binds random host ports on `127.0.0.1`. Its smoke test mints a native credential and reads the public dashboard API.

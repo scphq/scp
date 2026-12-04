@@ -302,7 +302,22 @@ export type HubLimits = { [K in keyof typeof HUB_LIMITS]: number }
 
 /** `HUB_LIMITS` with the JSON object in `env.SCP_LIMITS` applied: a positive integer sets a cap, `0` or `null` lifts it */
 export function hubLimits(env: { SCP_LIMITS?: string | undefined }): HubLimits {
-  return { ...HUB_LIMITS, ...(env.SCP_LIMITS ? parseLimits(JSON.parse(env.SCP_LIMITS), Object.keys(HUB_LIMITS), "SCP_LIMITS", HUB_DURATIONS) : {}) }
+  return { ...HUB_LIMITS, ...(env.SCP_LIMITS ? parseHubLimits(JSON.parse(env.SCP_LIMITS), "SCP_LIMITS") : {}) }
+}
+
+/** a JSON object of hub limits; a key this hub does not know is skipped with a warning, so limits shared with another relay version never stop it */
+export function parseHubLimits(raw: unknown, source: string, warn: (message: string) => void = console.warn): Partial<HubLimits> {
+  const known = Object.keys(HUB_LIMITS)
+  const kept =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? Object.fromEntries(
+          Object.entries(raw).filter(([key]) => {
+            if (!known.includes(key)) warn(`${source}: ignoring unknown limit ${key}`)
+            return known.includes(key)
+          }),
+        )
+      : raw
+  return parseLimits(kept, known, source, HUB_DURATIONS) as Partial<HubLimits>
 }
 
 export const HUB_DURATIONS = [
@@ -462,6 +477,8 @@ export class RelayHub {
   private readonly gone = new Set<string>()
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
   private readonly syncs = new Map<string, { id: string; parts: number; next: number; seen: Set<string> }>()
+  /** the last 256 `<machine>/<sync id>` whose parts came out of order: their later parts, a new part 1 too, apply as deltas */
+  private brokenSyncs: string[] = []
   private stored: number | null = null
   private denied: Map<string, number> | null = null
   private xcounters: XCounters | null = null
@@ -1359,6 +1376,8 @@ export class RelayHub {
       case "leave": {
         const left = core.leaveOn(me)
         core.disconnect(me)
+        conn.endpoint = null
+        this.save(socket)
         this.announceEndpoint(me)
         return core.whoami(left.id)
       }
@@ -1424,24 +1443,22 @@ export class RelayHub {
           this.announce(machine, changes, full)
           return { changed: changes.length }
         }
+        const key = `${machine}/${sync.id}`
+        const broken = this.brokenSyncs.includes(key)
         let state = this.syncs.get(machine)
-        if (sync.part === 1) {
-          state = { id: sync.id, parts: sync.parts, next: 1, seen: new Set() }
-          this.syncs.set(machine, state)
-        }
+        if (sync.part === 1 && !broken && state?.id !== sync.id) state = { id: sync.id, parts: sync.parts, next: 1, seen: new Set() }
         const intact = state !== undefined && state.id === sync.id && state.parts === sync.parts && state.next === sync.part
-        if (!intact) this.syncs.delete(machine)
         const closing = intact && sync.part === sync.parts
+        const seen = intact ? new Set(state!.seen) : undefined
         const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), {
           full: closing,
           auth: "account+bridge",
-          ...(intact ? { seen: state!.seen } : {}),
+          ...(seen ? { seen } : {}),
         })
-        if (intact) state!.next++
-        if (closing) {
-          this.syncs.delete(machine)
-          this.handshakes.delete(conn.id)
-        }
+        if (intact && !closing) this.syncs.set(machine, { ...state!, next: state!.next + 1, seen: seen! })
+        else this.syncs.delete(machine)
+        if (closing) this.handshakes.delete(conn.id)
+        if (!intact && !broken) this.brokenSyncs = [...this.brokenSyncs.slice(-255), key]
         this.announce(machine, changes, closing)
         return { changed: changes.length }
       }
