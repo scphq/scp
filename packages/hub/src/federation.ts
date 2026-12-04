@@ -810,22 +810,23 @@ export class FederatedCore extends RelayCore {
       this.applying = this.applyingRows(machine, parsed)
       try {
         const added = parsed.filter(
-          (view) => !this.byRemote(`${machine}/${view.handle}`) && (view.was === null || !this.byRemote(`${machine}/${view.was}`)),
+          (view) => !this.byRemote(`${machine}/${view.handle}`) && (view.was === null || this.byRemote(`${machine}/${view.was}`)?.token_hash !== null),
         ).length
         if (added) this.checkCap(added)
+        const moves = [...this.renames(machine, parsed)].map(([handle, row]) => ({ row, to: `${machine}/${handle}`, children: this.childrenOf(row.remote!) }))
+        for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
+        for (const { row, to, children } of moves) {
+          this.sql.all(`UPDATE endpoints SET remote = ? WHERE id = ?`, to, row.id)
+          this.sql.all(`UPDATE endpoints SET parent_addr = ? WHERE id IN (SELECT value FROM json_each(?))`, to, JSON.stringify(children))
+          renamed.set(row.id, row.remote!.slice(machine.length + 1))
+        }
+        if (moves.length) this.applying = this.applyingRows(machine, parsed)
+        const targets = new Set(moves.map(({ to }) => to))
+        const followed = new Map(moves.filter(({ row }) => !targets.has(row.remote!)).map(({ row, to }) => [row.remote!, to]))
         for (const view of parsed) {
           const remote = `${machine}/${view.handle}`
           seen.add(remote)
-          let before = this.byRemote(remote)
-          const old = !before && view.was !== null ? this.byRemote(`${machine}/${view.was}`) : undefined
-          if (old && old.token_hash === null) {
-            this.sql.all(`UPDATE endpoints SET remote = ? WHERE id = ?`, remote, old.id)
-            this.sql.all(`UPDATE endpoints SET parent_addr = ? WHERE parent_addr = ?`, remote, `${machine}/${view.was}`)
-            this.applying = null
-            before = this.byId(old.id) as FederatedRow
-            renamed.set(old.id, view.was!)
-            this.applying = this.applyingRows(machine, parsed)
-          }
+          const before = this.byRemote(remote)
           if (before && before.token_hash !== null) continue
           if (!before) this.checkCap()
           const id = before?.id ?? this.insertRemote(remote, view.kind, view.harness, auth, now)
@@ -852,7 +853,7 @@ export class FederatedCore extends RelayCore {
             last_seen: view.lastSeen ?? (live ? now : (before?.last_seen ?? null)),
             mirrored_active: view.activeAt,
             auth: auth ?? row.auth,
-            ...(view.kind === "agent" ? this.scopeColumns(machine, view.scope, row, place(view.handle)) : {}),
+            ...(view.kind === "agent" ? this.scopeColumns(machine, this.followLink(view.scope, followed), row, place(view.handle)) : {}),
           }
           const columns = Object.entries(next).filter(([column, value]) => row[column as keyof FederatedRow] !== value)
           const was = renamed.get(id)
@@ -2119,6 +2120,46 @@ export class FederatedCore extends RelayCore {
 
   protected override byId(id: string): EndpointRow | undefined {
     return this.applying?.byId.get(id) ?? super.byId(id)
+  }
+
+  /**
+   * the mirrored rows a mirror's `was` moves, by the handle each moves to, all read before any moves (SPEC 14.2). A handle the same mirror
+   * renames away is free for another row, so a swap or a chain keeps each row's id and queued mail. A move onto a handle a row keeps is
+   * dropped, and that view updates the row it names.
+   */
+  private renames(machine: string, views: ParsedView[]): Map<string, FederatedRow> {
+    const away = new Set(views.flatMap((view) => (view.was === null ? [] : [view.was])))
+    const moves = new Map<string, FederatedRow>()
+    const taken = new Set<string>()
+    for (const view of views) {
+      if (view.was === null || (this.byRemote(`${machine}/${view.handle}`) && !away.has(view.handle))) continue
+      const old = this.byRemote(`${machine}/${view.was}`)
+      if (!old || old.token_hash !== null || taken.has(old.id)) continue
+      taken.add(old.id)
+      moves.set(view.handle, old)
+    }
+    for (let dropped = true; dropped; ) {
+      dropped = false
+      const leaving = new Set([...moves.values()].map((row) => row.id))
+      for (const [handle, row] of moves) {
+        const held = this.byRemote(`${machine}/${handle}`)
+        if (held && held.id !== row.id && !leaving.has(held.id)) {
+          moves.delete(handle)
+          dropped = true
+        }
+      }
+    }
+    return moves
+  }
+
+  /** a link to a handle the same mirror renamed away, and no row took, follows the rename */
+  private followLink(scope: ParsedScope, followed: Map<string, string>): ParsedScope {
+    const to = typeof scope.parentAddr === "string" ? followed.get(scope.parentAddr) : undefined
+    return to === undefined ? scope : { ...scope, parentAddr: to }
+  }
+
+  private childrenOf(remote: string): string[] {
+    return this.sql.all<{ id: string }>(`SELECT id FROM endpoints WHERE parent_addr = ?`, remote).map((row) => row.id)
   }
 
   /** the rows a mirror of `views` looks up by remote (each view's own, its former handle's and its parent's), read in one statement */

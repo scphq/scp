@@ -332,6 +332,33 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("two handles swapped in one mirror keep their rows and queued mail", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("alpha", [view("x", { title: "X" }), view("y", { title: "Y" })]);
+      const b = await bridge("beta", [view("source")]);
+      const before = await rows(b);
+      const x = before.find((row) => row.address === `${account}/alpha/x`)!;
+      const y = before.find((row) => row.address === `${account}/alpha/y`)!;
+      const toX = await forward(b, "alpha/x");
+      const toY = await forward(b, "alpha/y");
+      expect(
+        await a.result("mirror", {
+          endpoints: [view("y", { was: "x", title: "X" }), view("x", { was: "y", title: "Y" })],
+          full: false,
+        }),
+      ).toEqual({ changed: 2 });
+      const after = await rows(b);
+      expect(after.find((row) => row.address === `${account}/alpha/y`)).toMatchObject({ id: x.id, title: "X" });
+      expect(after.find((row) => row.address === `${account}/alpha/x`)).toMatchObject({ id: y.id, title: "Y" });
+      const delta = announcements(b, "alpha").at(-1)!;
+      expect(delta.full).toBe(false);
+      expect(new Set(delta.endpoints.map((row) => `${row.address}<${row.was}`))).toEqual(new Set([`${account}/alpha/y<x`, `${account}/alpha/x<y`]));
+      expect(await a.result("subscribe", { after: 0 })).toMatchObject({ replayed: 2 });
+      expect(await delivered(a, toX.id)).toMatchObject({ endpoint: "alpha/y", message: { to: "alpha/x" } });
+      expect(await delivered(a, toY.id)).toMatchObject({ endpoint: "alpha/x", message: { to: "alpha/y" } });
+    });
+  });
+
   test("a change to active_at alone is stored but not counted or relayed, and a malformed one is ignored", async () => {
     await fixture(target, async ({ account, bridge }) => {
       const a = await bridge("alpha", [view("agent", { active_at: new Date(Date.now() - 60_000).toISOString() })]);

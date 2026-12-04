@@ -125,6 +125,28 @@ describe("mirror", () => {
     expect(hub.mirror("desk", [view("me/lead", { was: "claude-app" })], { auth: "account+bridge" })).toEqual([])
   })
 
+  test("renames in one mirror are read before any moves: a swap and a chain keep each row's id, and a move onto a kept handle is dropped", () => {
+    const { hub } = pair()
+    hub.mirror("desk", [view("me/a"), view("me/b"), view("me/kid", { parent_addr: "desk/a" })], { full: true, auth: "account+bridge" })
+    const ids = () => Object.fromEntries(hub.remoteRowsOf("desk").map((v) => [v.address.slice("ada/desk/".length), v.id]))
+    const start = ids() as Record<"a" | "b" | "kid", string>
+    const swap = hub.mirror("desk", [view("me/b", { was: "a" }), view("me/a", { was: "b" })], { auth: "account+bridge" })
+    expect(swap.map((c) => [c.view.address, c.was]).sort()).toEqual([
+      ["ada/desk/a", "b"],
+      ["ada/desk/b", "a"],
+    ])
+    expect(ids()).toEqual({ a: start.b, b: start.a, kid: start.kid })
+    expect(hub.remoteRowsOf("desk").find((v) => v.id === start.kid)?.parent_addr).toBe("desk/b")
+    hub.mirror("desk", [view("me/c", { was: "b" }), view("me/b", { was: "a" })], { auth: "account+bridge" })
+    expect(ids()).toEqual({ b: start.b, c: start.a, kid: start.kid })
+    hub.mirror("desk", [view("me/b", { was: "c" }), view("me/x", { was: "b" }), view("me/kid")], { auth: "account+bridge" })
+    expect(ids()).toEqual({ b: start.a, x: start.b, kid: start.kid })
+    hub.mirror("desk", [view("me/kid", { was: "x" }), view("me/x", { was: "kid" }), view("me/b")], { auth: "account+bridge" })
+    expect(ids()).toEqual({ b: start.a, x: start.kid, kid: start.b })
+    hub.mirror("desk", [view("me/x", { was: "b" }), view("me/b", { was: "kid" }), view("me/kid")], { auth: "account+bridge" })
+    expect(ids()).toEqual({ b: start.a, x: start.kid, kid: start.b })
+  })
+
   test("a machine's mirror never touches another machine's rows, whatever address its views carry", () => {
     const { hub } = pair()
     hub.mirror("laptop", [view("ada/laptop/impl", { harness: "codex" })], { full: true })
