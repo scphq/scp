@@ -31,6 +31,9 @@ Without `JUDGE_MODEL` or a key, or with any other `JUDGE_PROVIDER`, the judge st
 
 Each org starts with the judge off. An owner turns it on or off under **Members** in the org on the dashboard. While it is on, every message between the org's machines, or from a client connected straight to the hub, is judged before the hub delivers it, with effort `medium`, failing open (delivered, with the pre-filter's redactions) when the model errs, answers malformed or does not answer in 12 seconds. The relay sets no judge budgets and no cap on held messages. A held message reaches the sender as `held {hold_id, side: "local"}` and is not delivered; owners and admins see the held messages (sender, recipients, categories, the judge's reason and expiry, never the body) on the same page and release or refuse each one. The sender gets a notice either way. A hold no one reviews expires with the message.
 
+The relay judge runs only on the hosted relay and the Cloudflare relay. The Rust relay has none: it
+delivers without a relay judge and ignores `JUDGE_*`. On a Rust relay, judge in the brokers.
+
 ## In a local broker
 
 The broker reads a `judge` section from its policy file, `~/.config/scp/policy.json`:

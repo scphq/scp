@@ -9,6 +9,8 @@ use scp_relay_store::{Role, StoreError, connect};
 use serde_json::json;
 use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
 
+/// The hosted relay's judge settings, which this relay has no judge to apply.
+const JUDGE_SETTINGS: [&str; 3] = ["JUDGE_MODEL", "JUDGE_PROVIDER", "JUDGE_API_KEY"];
 #[derive(Parser)]
 #[command(name = "scp-relay", version, about = "Self-hosted SCP relay")]
 struct Cli {
@@ -210,6 +212,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             trusted_header_map,
             wake,
         } => {
+            let judge: Vec<&str> = JUDGE_SETTINGS
+                .into_iter()
+                .filter(|key| std::env::var_os(key).is_some())
+                .collect();
+            if !judge.is_empty() {
+                tracing::warn!(
+                    settings = judge.join(","),
+                    "relay judging is not supported on this relay; judge in the brokers instead"
+                );
+            }
             let mut configured = Limits::default();
             match std::env::var("SCP_LIMITS") {
                 Ok(raw) => configured.apply_json(&raw).map_err(std::io::Error::other)?,
