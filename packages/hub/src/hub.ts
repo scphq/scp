@@ -1,4 +1,4 @@
-import { HOP_FLOOR_MAX, parseLimits, RATE_DURATIONS, RATE_LIMITS, wireLimits } from "@scp-dev/core"
+import { HOP_FLOOR_MAX, parseLimits, RATE_DURATIONS, RATE_LIMITS, ROLLOUT_CLOSE, type RolloutNotice, wireLimits } from "@scp-dev/core"
 import { MCP_PROTOCOLS, REMOTE_TOOLS, type ToolResult, ToolInputError, str as mcpString, text as mcpText, validHandle } from "@scp-dev/core"
 import { remoteTool, type McpCall } from "./mcp-tools"
 import {
@@ -222,6 +222,8 @@ export interface HubDeps {
     url: string,
     init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
   ) => Promise<{ status: number; text?: () => Promise<string> }>
+  /** names this hub instance in the `rollout` notifications it sends (default a fresh id) */
+  instance?: string
   /** the embedder's own machine waker, called in-process for any machine in place of a registered URL; metadata only, never a body or secret */
   machineWake?: (event: MachineWakeEvent) => Promise<{ ok: boolean; status?: number; declined?: WakeDecline }>
   /** overrides of {@link HUB_WAKE}, how and how often the machine waker is called */
@@ -292,6 +294,7 @@ export const HUB_LIMITS = {
   revalidateMs: 300_000,
   deniedS: 3600,
   refusalsPerMinute: 10,
+  bridgeHandshakes: 8,
   historicAfterS: LIMITS.historicAfterS,
 } as const
 
@@ -319,6 +322,10 @@ const REVALIDATE_RETRY_MS = 30_000
 const REVALIDATE_ERROR = "revalidate_error:"
 const DENIED = "denied:"
 const TOUCH_MS = 10_000
+/** a bridge link still counts against `bridgeHandshakes` this long without finishing its first full mirror */
+const HANDSHAKE_MS = 60_000
+/** the link spread a refused bridge gets per round of `bridgeHandshakes` bridges, and its bounds */
+const HANDSHAKE_JITTER_S = { perRound: 5, min: 5, max: 300 } as const
 
 const HUB_MIGRATION = [
   `CREATE TABLE IF NOT EXISTS mcp_machines (token_id TEXT PRIMARY KEY, machine TEXT NOT NULL, created_at INTEGER NOT NULL)`,
@@ -465,6 +472,9 @@ export class RelayHub {
   private readonly wakeOptions: Readonly<HubWakeOptions>
   /** machine waker calls and queued-mail scans still running, whose waking deadline or retry storage does not hold yet */
   private wakeCalls = 0
+  /** bridge links that have not finished their first full mirror, by connection id; lost on eviction, which only admits more */
+  private readonly handshakes = new Map<string, { machine: string; at: number }>()
+  readonly instance: string
 
   constructor(private readonly deps: HubDeps) {
     this.now = deps.now ?? Date.now
@@ -475,6 +485,7 @@ export class RelayHub {
       }
     }
     this.limits = limits
+    this.instance = deps.instance ?? newId("hub")
     for (const key of HUB_DURATIONS) if (!Number.isFinite(this.limits[key])) throw new RangeError(`hub limit ${key} must be finite`)
     const debounceS = deps.wake?.debounceS ?? HUB_WAKE.debounceS
     this.wakeOptions = { ...HUB_WAKE, debounceS, wakingTimeoutS: debounceS, ...deps.wake }
@@ -1209,6 +1220,10 @@ export class RelayHub {
     const held = this.bindable(machine, conn.grant)
 
     if (bridge) {
+      if (!this.admitHandshake(conn.id, machine)) {
+        this.turnAway(socket, this.handshakeNotice())
+        throw new RelayError("unavailable", "the hub is busy linking other bridges; wait for the rollout notice")
+      }
       this.bind(machine, conn.grant, "bridge", held)
       core.adoptClaimed(machine)
       conn.role = "bridge"
@@ -1405,6 +1420,7 @@ export class RelayHub {
         if (!sync) {
           const full = params.full === true
           const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), { full, auth: "account+bridge" })
+          if (full) this.handshakes.delete(conn.id)
           this.announce(machine, changes, full)
           return { changed: changes.length }
         }
@@ -1422,7 +1438,10 @@ export class RelayHub {
           ...(intact ? { seen: state!.seen } : {}),
         })
         if (intact) state!.next++
-        if (closing) this.syncs.delete(machine)
+        if (closing) {
+          this.syncs.delete(machine)
+          this.handshakes.delete(conn.id)
+        }
         this.announce(machine, changes, closing)
         return { changed: changes.length }
       }
@@ -2436,6 +2455,44 @@ export class RelayHub {
 
   // connections and machines
 
+  /** whether a bridge of `machine` may link now: fewer than `bridgeHandshakes` other machines' links are still on their first full mirror */
+  private admitHandshake(id: string, machine: string): boolean {
+    const now = this.now()
+    let others = 0
+    for (const [key, link] of this.handshakes) {
+      if (now - link.at >= HANDSHAKE_MS) this.handshakes.delete(key)
+      else if (link.machine !== machine) others++
+    }
+    if (others >= this.limits.bridgeHandshakes) return false
+    this.handshakes.set(id, { machine, at: now })
+    return true
+  }
+
+  /** a refused bridge's wait: its link is spread over one round of `bridgeHandshakes` per bridge machine the account has */
+  private handshakeNotice(): RolloutNotice {
+    const bridges = one<{ n: number }>(this.deps.sql, `SELECT COUNT(*) AS n FROM machines WHERE kind = 'bridge'`)?.n ?? 0
+    const rounds = Number.isFinite(this.limits.bridgeHandshakes) ? Math.ceil(bridges / Math.max(1, this.limits.bridgeHandshakes)) : 1
+    const jitter = Math.min(HANDSHAKE_JITTER_S.max, Math.max(HANDSHAKE_JITTER_S.min, rounds * HANDSHAKE_JITTER_S.perRound))
+    return { id: this.instance, wait_s: jitter + 60, poll_s: 5, jitter_s: jitter }
+  }
+
+  /** tells the socket to wait for the rollout, then closes it with 4012 */
+  private turnAway(socket: HubSocket, notice: RolloutNotice): void {
+    this.write(socket, { jsonrpc: "2.0", method: "rollout", params: notice })
+    socket.close(ROLLOUT_CLOSE, "the hub is updating")
+    this.release(socket, false)
+  }
+
+  /** before a planned shutdown: every socket is told to wait for the rollout and closed with 4012; answers how many were */
+  drain(notice: Partial<RolloutNotice> = {}): number {
+    const sockets = this.deps.sockets().filter((socket) => !this.gone.has(socket.conn.id))
+    const bridges = sockets.filter((socket) => socket.conn.role === "bridge").length
+    const jitter = Math.min(HANDSHAKE_JITTER_S.max, Math.max(HANDSHAKE_JITTER_S.min, Math.ceil(bridges / 10)))
+    const full = { id: this.instance, wait_s: 300, poll_s: 2, jitter_s: jitter, ...notice }
+    for (const socket of sockets) this.turnAway(socket, full)
+    return sockets.length
+  }
+
   private kick(socket: HubSocket, reason: string, code = 1008): void {
     this.write(socket, { jsonrpc: "2.0", method: "revoked", params: { reason } })
     socket.close(code, reason)
@@ -2446,6 +2503,7 @@ export class RelayHub {
     const conn = socket.conn
     if (this.gone.has(conn.id)) return
     this.gone.add(conn.id)
+    this.handshakes.delete(conn.id)
     if (conn.role === "new" || !this.core) return
     const core = this.core
     const bound = this.boundMachine(conn)

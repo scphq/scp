@@ -196,6 +196,10 @@ The CLI shows only live endpoints (online, idle or hibernated) and the human by 
 - The CLI sets the `machine` label on claims to the host name; a linked broker rewrites it to its machine name.
 - The bridge configuration lives in `cloud.json` in the relay directory; `mirror_local` defaults to on.
 - The CLI sends `bridge_relink` after `login`, `cloud enable` and `up`.
+- `cloud_status` of a linked broker is `{enabled, machine, url, connected, state, rollout, last_error, since}`. `state` is `linked`, `connecting`, `updating` or `stopped`; `rollout` is `{id, since}` while updating, else null. `cloud status` prints an updating bridge as `hub updating (rollout <id>) since <time>, reconnecting when it's done`.
+- The outbox (SPEC section 14.2) is the `outbox` table of the broker's database.
+- The hosted relay keeps its rollout in the D1 table `rollouts` and serves `GET /v1/rollout` from it behind the edge cache; the instance id of a hub that turns a bridge away is its Durable Object's. `POST /v1/admin/rollout` (bearer `ROLLOUT_SECRET`) takes `{action: "begin", id, version, steps}`, `{action: "step", id, step}`, `{action: "done", id}` and `{action: "abort", id}`; each is one conditional write, and one that does not apply to the rollout under way is 409. `apps/relay/scripts/rollout.ts` (`bun run rollout`) steps a gradual deployment with them. A rollout that is updating answers `wait_s` 120, `poll_s` 15 and `jitter_s` 30, so a bridge that dropped without a notice tries its hub again every 2 minutes.
+- The self-hosted Rust relay and the conformance reference server send the notice and 4012 on SIGTERM, with `poll_s` 2 and a spread of one second per ten sockets (at least 5), and answer `GET /v1/rollout` under a per-process id.
 - The reference hub reads contacts through a host link; contact management belongs to the host and is not part of the reference implementation. The hosted relay has no such link: an address of another account is not found there and `list {contacts}` is empty.
 - The CLI only lists contacts' endpoints (`list --contacts`).
 

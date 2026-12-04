@@ -679,6 +679,8 @@ export function startMesh(options: MeshOptions): MeshLink {
       machine,
       url: "mesh",
       connected: live.length > 0,
+      state: live.length > 0 ? "linked" : "connecting",
+      rollout: null,
       last_error: lastError,
       since,
       mesh: {

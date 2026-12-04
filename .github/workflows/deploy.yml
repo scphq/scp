@@ -1,7 +1,8 @@
 name: Deploy
 
 # Deploys scp.dev (apps/web) and app.scp.dev (apps/relay) on merge to main,
-# each only when its own sources changed. A manual run deploys both.
+# each only when its own sources changed. A manual run deploys both. The relay
+# rolls out in steps, so only a share of the org hubs restarts at a time.
 on:
   push:
     branches: [main]
@@ -40,7 +41,6 @@ jobs:
               - 'apps/relay/**'
               - 'packages/core/**'
               - 'packages/hub/**'
-              - 'packages/broker/**'
 
   web:
     name: Deploy scp.dev
@@ -80,12 +80,14 @@ jobs:
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.relay == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -106,9 +108,11 @@ jobs:
         working-directory: apps/relay
         run: npx wrangler d1 migrations apply scp-relay --remote
 
-      - name: Deploy
+      - name: Roll out
         working-directory: apps/relay
-        run: npx wrangler deploy
+        env:
+          ROLLOUT_SECRET: ${{ secrets.ROLLOUT_SECRET }}
+        run: bun run rollout --origin https://app.scp.dev --steps 10,100 --dwell 120 --sha "$GITHUB_SHA"
 
       - name: Smoke test
         run: |

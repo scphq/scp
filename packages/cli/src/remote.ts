@@ -246,7 +246,16 @@ export async function daemonBridge(env: Env = process.env, log: (line: string) =
   }
 }
 
-type BridgeStatus = { enabled: boolean; machine?: string; url?: string; connected?: boolean; last_error?: string | null; since?: string }
+type BridgeStatus = {
+  enabled: boolean
+  machine?: string
+  url?: string
+  connected?: boolean
+  state?: string
+  rollout?: { id: string; since: string } | null
+  last_error?: string | null
+  since?: string
+}
 
 /** Enable, disable or inspect the bridge. */
 export async function cloudMain(
@@ -296,6 +305,10 @@ export async function cloudMain(
     }
     out(file ? `${path}: machine ${file.machine} at ${file.url}` : fileError ? fileError : `no ${path}: the broker is local-only`)
     if (!broker.enabled) out(file ? "the running broker started before this file existed and is local-only until it restarts" : "the broker is local-only")
+    else if (broker.state === "updating")
+      out(
+        `broker: hub updating (rollout ${broker.rollout?.id ?? ""}) since ${broker.rollout?.since ?? broker.since}, reconnecting when it's done; ${broker.url} as ${broker.machine}`,
+      )
     else
       out(
         `broker: ${broker.connected ? "connected" : "not connected"} to ${broker.url} as ${broker.machine} since ${broker.since}${broker.last_error ? `; ${broker.last_error}` : ""}`,

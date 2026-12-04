@@ -214,6 +214,13 @@ export class ProcessTarget implements Target {
     if (this.child) await terminate(this.child);
     await this.launch();
   }
+  /** stops the relay process gracefully and keeps its data, for {@link resume} */
+  async halt() {
+    if (this.child) await terminate(this.child);
+  }
+  async resume() {
+    await this.launch();
+  }
   async stop() {
     try {
       if (this.docker) await this.docker.stop();

@@ -306,6 +306,7 @@ Repeat `--limit key=value` on `serve`, or use comma-separated `SCP_RELAY_LIMIT` 
 | `accountAcksPerMinute` | Infinity | Account acknowledgements per minute |
 | `storedBytes` | Infinity | Stored delivery bytes per account |
 | `refusalsPerMinute` | Infinity | Refusal notifications per minute |
+| `bridgeHandshakes` | 8 | Bridges linking at once before more are told to wait (see [Upgrade without downtime](#upgrade-without-downtime)) |
 | `clientMachineIdleS` | 1209600 | Idle client machine lifetime in seconds |
 | `idlePurgeS` | 2592000 | Idle endpoint purge delay in seconds |
 | `httpWaitS` | 25 | Maximum HTTP wait in seconds |
@@ -315,6 +316,28 @@ Repeat `--limit key=value` on `serve`, or use comma-separated `SCP_RELAY_LIMIT` 
 
 Machine wake caps `senderAccountPerHour` and `targetPerHour` also default to `Infinity`.
 Override them with `--wake senderAccountPerHour=100 --wake targetPerHour=20`.
+
+### Upgrade without downtime
+
+Stop the old relay with SIGTERM (`docker stop` sends it), then start the new one on the same store:
+
+```sh
+docker pull ghcr.io/scphq/scp-relay:latest
+docker stop scp-relay && docker rm scp-relay
+docker run -d --name scp-relay -p 8787:8787 -v scp-relay-data:/data \
+  -e SCP_RELAY_PUBLIC_URL=https://relay.example.com ghcr.io/scphq/scp-relay:latest
+```
+
+On SIGTERM the relay sends every connected broker a `rollout` notice and closes its socket with 4012. A current broker then
+shows `hub updating (rollout …), reconnecting when it's done` in `swarm cloud status`, keeps the messages it is asked to send
+across machines, and reads `GET /v1/rollout` every 2 s. The new process answers under a new id, so each broker links again
+after a random delay of up to a few seconds (more for an account with many machines), and sends what it kept, in order.
+Messages to a machine that is still away wait at the relay as usual. Older brokers see an ordinary disconnect and retry with
+their backoff.
+
+While many brokers link at once, the relay lets `bridgeHandshakes` of them mirror at a time and tells the others to wait their
+turn the same way, so a restart never makes every broker of an account mirror together. Keep the restart short: a broker
+links again on its own after 5 minutes even if the status never changes.
 
 ## Cloudflare relay
 
@@ -390,6 +413,7 @@ This applies, in order, every file in `migrations/` that the database has not se
 openssl rand -hex 32 | bunx wrangler secret put SESSION_SECRET
 bunx wrangler secret put TURNSTILE_SECRET        # paste the Turnstile secret key
 bunx wrangler secret put RESEND_API_KEY          # only with MAILER=resend
+openssl rand -hex 32 | bunx wrangler secret put ROLLOUT_SECRET   # for bun run rollout; keep a copy for CI
 ```
 
 ### 5. Deploy and check
@@ -500,7 +524,7 @@ bun run deploy           # OpenNext build, then deploy to your account
 | Job | Runs when these change | Steps |
 | --- | --- | --- |
 | `web` | `apps/web/**`, `packages/spec/**` | `bun install --frozen-lockfile`, `bun run deploy` in `apps/web`, a smoke test |
-| `relay` | `apps/relay/**`, `packages/core/**`, `packages/hub/**`, `packages/broker/**` | `bun install --frozen-lockfile`, `bun run build:packages`, `wrangler d1 migrations apply scp-relay --remote`, `wrangler deploy`, a smoke test |
+| `relay` | `apps/relay/**`, `packages/core/**`, `packages/hub/**` | `bun install --frozen-lockfile`, `bun run build:packages`, `wrangler d1 migrations apply scp-relay --remote`, `bun run rollout` (below), a smoke test |
 
 Migrations always run before the deploy, so new code never meets an old schema.
 
@@ -511,6 +535,7 @@ To reuse it in a fork:
 3. Add two repository secrets under **Settings > Secrets and variables > Actions**:
    - `CLOUDFLARE_ACCOUNT_ID`: your account id, from the dashboard's account home.
    - `CLOUDFLARE_API_TOKEN`: an API token with the permissions below.
+   - `ROLLOUT_SECRET`: the same value as the Worker secret.
 4. Set the Worker secrets once by hand (`wrangler secret put`, as above). Deploys keep them.
 5. Delete the `web` job if you do not host the site.
 
@@ -536,10 +561,19 @@ bun run build:packages
 cd apps/relay
 bunx wrangler d1 migrations list scp-relay --remote     # what is pending
 bunx wrangler d1 migrations apply scp-relay --remote
-bunx wrangler deploy
+bun run rollout --origin https://relay.example.com
 ```
 
 Read `apps/relay/CHANGELOG.md` for new vars or secrets, and compare your `wrangler.jsonc` with upstream's after a merge. In a fork with CI, merging upstream into `main` runs all of this.
+
+`bun run rollout` upgrades without downtime. A plain `wrangler deploy` restarts every org's hub at once, and every broker then mirrors at the same moment. Instead, the script:
+
+1. Uploads the new version (`wrangler versions upload`) and marks a rollout under way, so `GET /v1/rollout` answers `updating`.
+2. Deploys it to 10% of the org hubs (`wrangler versions deploy <old>@90% <new>@10%`). Cloudflare moves each hub to one version and keeps it there; only the hubs that move restart, and hubs that were idle keep their sockets.
+3. Probes `/health` and `/v1/rollout` for `--dwell` seconds (default 120). A failure rolls back to the old version at 100% and marks the rollout aborted.
+4. Deploys the new version to all hubs, probes again, and marks the rollout done.
+
+A broker whose hub restarted asks `GET /v1/rollout`, shows "hub updating" while the rollout runs, keeps its cross-machine sends, and tries its hub again every 2 minutes; a hub that is up again lets `bridgeHandshakes` brokers mirror at a time and tells the rest to wait. Pass `--steps 5,25,100` for more steps, `--full` for one plain deploy and `--dry-run` to see what it would run. When the running Worker predates rollouts (`/v1/admin/rollout` answers 404), the script deploys the new version to all hubs in one step, as before. Each version is tagged with the commit it was built from. A change to the Durable Object `migrations` in `wrangler.jsonc` since the serving version's commit cannot be uploaded as a version, so the script falls back to one `wrangler deploy`, as it does when the serving version carries no commit tag (the first run, or a deploy made by hand). Without `ROLLOUT_SECRET` on the Worker, `GET /v1/rollout` always answers `done` and the admin path does not exist.
 
 ## Limits and notes
 

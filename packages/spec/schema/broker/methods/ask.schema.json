@@ -207,6 +207,9 @@
         "duplicate": {
           "type": "boolean"
         },
+        "queued": {
+          "const": true
+        },
         "held": {
           "$ref": "../types.schema.json#/$defs/JudgeHeld"
         },

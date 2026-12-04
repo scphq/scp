@@ -789,5 +789,7 @@ async fn bridge_close_announces_only_presence_changes() {
 mod dashboard_tests;
 #[path = "limit_tests.rs"]
 mod limit_tests;
+#[path = "rollout_tests.rs"]
+mod rollout_tests;
 #[path = "xacct_tests.rs"]
 mod xacct_tests;

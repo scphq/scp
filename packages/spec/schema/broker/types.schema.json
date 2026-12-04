@@ -1275,6 +1275,9 @@
         "duplicate": {
           "type": "boolean"
         },
+        "queued": {
+          "const": true
+        },
         "held": {
           "$ref": "#/$defs/JudgeHeld"
         },

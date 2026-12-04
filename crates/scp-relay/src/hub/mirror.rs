@@ -368,6 +368,7 @@ impl AccountHub {
         {
             self.dashboard_endpoints(&c.machine);
         }
+        self.mirrored_full = full;
         Ok(json!({"changed":notifications.len()}))
     }
 }

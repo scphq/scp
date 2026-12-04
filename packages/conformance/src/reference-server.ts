@@ -2,7 +2,18 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { type CrossAccountLink, PASS_GATE, parseLimits, sha256Hex, type Sql, type SqlValue, type XContact } from "@scp-dev/core";
+import {
+  type CrossAccountLink,
+  newId,
+  PASS_GATE,
+  parseLimits,
+  ROLLOUT_CACHE_S,
+  ROLLOUT_DEFAULTS,
+  sha256Hex,
+  type Sql,
+  type SqlValue,
+  type XContact,
+} from "@scp-dev/core";
 import { HUB_DURATIONS, HUB_LIMITS, type HubGrant, type HubLimits, type HubSocket, type HubWakeOptions, RelayHub } from "@scp-dev/hub";
 import type { ServerWebSocket } from "bun";
 import type { ContactOp, ContactOptions, MintOptions } from "./targets";
@@ -167,6 +178,9 @@ function subscribe(name: string, listener: (event: unknown) => void) {
   };
 }
 const accounts = new Map<string, Account>();
+/** this process, in its rollout notices and status: a restarted server answers under a new id */
+const instance = newId("relay");
+let stopping = false;
 function account(name: string): Account {
   const found = accounts.get(name);
   if (found) return found;
@@ -180,6 +194,7 @@ function account(name: string): Account {
     sockets: () => [...sockets.values()],
     save: () => {},
     limits,
+    instance,
     crossAccount: linkOf(name),
     fetch: globalThis.fetch,
     wake,
@@ -317,6 +332,11 @@ const server = Bun.serve<Data>({
       return new Response(stream, { headers });
     }
     if (path === "/health") return Response.json({ ok: true, service: "scp-relay" });
+    if (path === "/v1/rollout")
+      return Response.json(
+        { ...ROLLOUT_DEFAULTS, ...(stopping ? { poll_s: 2 } : {}), id: instance, state: stopping ? "updating" : "done" },
+        { headers: { "cache-control": `public, max-age=${ROLLOUT_CACHE_S}` } },
+      );
     if (path === "/_admin" && request.method === "POST") {
       if (request.headers.get("authorization") !== `Bearer ${process.env.SCP_CONFORMANCE_ADMIN}`)
         return Response.json({ error: "unauthorized" }, { status: 401 });
@@ -435,6 +455,7 @@ const server = Bun.serve<Data>({
     if (path === "/v1/relay/ws") {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return Response.json({ error: "upgrade_required" }, { status: 426 });
       if (state.hub.full()) return Response.json({ error: "too_many_sockets" }, { status: 429 });
+      if (stopping) return Response.json({ error: "unavailable" }, { status: 503 });
       if (srv.upgrade(request, { data: { account: token.account, grant: grant(token) } })) return;
       return Response.json({ error: "upgrade_required" }, { status: 426 });
     }
@@ -469,6 +490,7 @@ const server = Bun.serve<Data>({
       };
       ws.data.socket = socket;
       account(ws.data.account).sockets.set(ws, socket);
+      if (stopping) account(ws.data.account).hub.drain({ id: instance });
     },
     async message(ws, message) {
       if (ws.data.dashboard) {
@@ -488,11 +510,11 @@ const server = Bun.serve<Data>({
     },
   },
 });
-let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
-  for (const state of accounts.values()) for (const ws of state.sockets.keys()) ws.close(1001, "shutdown");
+  for (const state of accounts.values()) state.hub.drain({ id: instance });
+  await Bun.sleep(100);
   await server.stop(true);
   for (const state of accounts.values()) state.db.close();
   credentials.close();

@@ -1,5 +1,8 @@
 use super::*;
 use scp_relay_store::Machine;
+
+/// A bridge link counts against `bridgeHandshakes` this long without finishing its first full mirror.
+const HANDSHAKE_MS: i64 = 60_000;
 use validation::{handle, labels, no_secret, server_fields};
 
 impl AccountHub {
@@ -128,6 +131,23 @@ impl AccountHub {
                     &format!(
                         "at most {cap} machines per account; release one with swarm machines rm"
                     ),
+                ));
+            }
+            if bridge && !self.admit_handshake(id, machine) {
+                let bridges = machines.iter().filter(|m| m.kind == "bridge").count();
+                let notice = self.handshake_notice(bridges);
+                if let Some(socket) = &conn.socket {
+                    socket.finish(Closure {
+                        code: scp_core::rollout::ROLLOUT_CLOSE,
+                        reason: "the hub is updating".into(),
+                        notification: Some(
+                            json!({"jsonrpc":"2.0","method":"rollout","params":notice}).to_string(),
+                        ),
+                    });
+                }
+                return Err(Error::new(
+                    "unavailable",
+                    "the hub is busy linking other bridges; wait for the rollout notice",
                 ));
             }
             let now = crate::now_ms();
@@ -337,6 +357,40 @@ impl AccountHub {
         }
         self.fleet(json!({"type":"presence","machine":machine,"endpoint":self.address(&endpoint),"presence":"online"}));
         Ok(info)
+    }
+    /// Whether a bridge of `machine` may link now: fewer than `bridgeHandshakes` other machines' links are still on their first full mirror.
+    fn admit_handshake(&mut self, id: &str, machine: &str) -> bool {
+        let now = crate::now_ms();
+        self.handshakes
+            .retain(|_, (_, at)| now - *at < HANDSHAKE_MS);
+        let others = self
+            .handshakes
+            .iter()
+            .filter(|(key, (held, _))| key.as_str() != id && held != machine)
+            .count() as u64;
+        if self
+            .limits
+            .cap("bridgeHandshakes")
+            .is_some_and(|cap| others >= cap)
+        {
+            return false;
+        }
+        self.handshakes.insert(id.into(), (machine.into(), now));
+        true
+    }
+    /// A refused bridge's wait: its link is spread over one round of `bridgeHandshakes` per bridge machine of the account.
+    fn handshake_notice(&self, bridges: usize) -> scp_core::rollout::RolloutNotice {
+        let rounds = self
+            .limits
+            .cap("bridgeHandshakes")
+            .map_or(1, |cap| bridges.div_ceil(cap.max(1) as usize));
+        let jitter = (rounds as f64 * 5.0).clamp(5.0, 300.0);
+        scp_core::rollout::RolloutNotice {
+            id: crate::instance().to_owned(),
+            wait_s: jitter + 60.0,
+            poll_s: 5.0,
+            jitter_s: jitter,
+        }
     }
     fn report_limits(&self) -> Value {
         let mut value: Value =

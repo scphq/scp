@@ -4,17 +4,28 @@ import {
   type EndpointView,
   type Envelope,
   findSecret,
+  jitterMs,
+  LIMITS,
   matches,
   newId,
+  OUTBOX_WARNING,
   PROTOCOL,
+  ROLLOUT_CLOSE,
+  ROLLOUT_DEFAULTS,
   RelayError,
+  type RolloutNotice,
+  type RolloutStatus,
   type Selector,
   type SendParams,
+  rolloutNotice,
+  rolloutStatus,
+  rolloutUrl,
   type SendResult,
   XLIMITS,
   type XListed,
 } from "@scp-dev/core"
 import { type FederatedCore, HUB_LIMITS, type LOCAL_EVENT_KINDS, LOCAL_EVENTS, type RemoteView } from "@scp-dev/hub"
+import type { Outbox, OutboxEntry } from "./outbox"
 
 /** what the broker gives the bridge: waking local waiters, telling local watchers, the local policy's state */
 export interface BridgeHooks {
@@ -57,18 +68,27 @@ export interface BridgeConfig {
   injectBackoffMs?: number | undefined
   /** how long a request waits for the hub's answer; a hub silent this long has its socket closed and linked again (default 15 s) */
   replyTimeoutMs?: number | undefined
+  /** reads the hub's rollout status (tests) */
+  fetch?: ((url: string, init: { signal: AbortSignal }) => Promise<Response>) | undefined
 }
 
 export interface BridgeOptions extends BridgeConfig {
   core: FederatedCore
   onRemote: BridgeHooks
+  /** where forwards wait while the hub is updating; without it they are refused unavailable then too */
+  outbox?: Outbox | undefined
 }
+
+/** `updating`: the hub is rolling out an update and the bridge links again once it is done (SPEC section 14.2) */
+export type BridgeState = "linked" | "connecting" | "updating" | "stopped"
 
 export interface BridgeStatus {
   enabled: true
   machine: string
   url: string
   connected: boolean
+  state: BridgeState
+  rollout: { id: string; since: string } | null
   last_error: string | null
   since: string
 }
@@ -129,6 +149,10 @@ type Frame = {
 }
 
 const CONNECT_TIMEOUT_MS = 15_000
+/** how long a read of the rollout status may take */
+const STATUS_TIMEOUT_MS = 5000
+/** closes after which a link that was up asks the hub whether it is updating */
+const ABNORMAL_CLOSES = new Set([1001, 1006, 1012])
 /** room left in the hub's frame for the JSON-RPC envelope around a mirror's endpoints */
 const MIRROR_FRAME_BYTES = HUB_LIMITS.frameBytes - 1024
 /** an inject that throws this many times in a row is rejected to the hub as a dead letter */
@@ -191,6 +215,18 @@ export function startBridge(options: BridgeOptions): Bridge {
   /** handles of this machine the hub may show reachable on this link: the last full mirror's reachable rows and later deltas */
   let known = new Set<string>()
   let localTimer: ReturnType<typeof setTimeout> | undefined
+  /** the hub is updating: no link attempts until its rollout is done, `until` passed, or a relink */
+  let updating: { notice: RolloutNotice; since: string; until: number } | null = null
+  /** the last rollout notification and the socket it came on */
+  let told: { socket: WebSocket; notice: RolloutNotice } | null = null
+  /** the bridge itself closed this socket because the hub stopped answering */
+  let hungUp: WebSocket | null = null
+  let rolloutTimer: ReturnType<typeof setTimeout> | undefined
+  /** the outbox is being sent: new forwards wait for it, so they cannot overtake it */
+  let flushing: Promise<void> | null = null
+  let flushTimer: ReturnType<typeof setTimeout> | undefined
+  const outbox = options.outbox
+  const read = options.fetch ?? ((url: string, init: { signal: AbortSignal }) => fetch(url, init))
 
   const setState = (up: boolean, error: string | null) => {
     if (up !== connected || error !== lastError) {
@@ -209,7 +245,11 @@ export function startBridge(options: BridgeOptions): Bridge {
       const timer = setTimeout(() => {
         if (!pending.delete(id)) return
         reject(new RelayError("unavailable", `the hub did not answer ${method} within ${replyTimeoutMs / 1000} s`))
-        if (ws === socket) socket.close(1000, "the hub stopped answering")
+        if (ws === socket) {
+          hungUp = socket
+          connected = false
+          socket.close(1000, "the hub stopped answering")
+        }
       }, replyTimeoutMs)
       pending.set(id, {
         resolve: (value) => {
@@ -278,9 +318,26 @@ export function startBridge(options: BridgeOptions): Bridge {
       ready = false
       const close = event as CloseEvent
       const wasUp = connected
+      connected = false
       for (const p of pending.values()) p.reject(new RelayError("unavailable", "the hub connection closed"))
       pending.clear()
       const why = `${close.code}${close.reason ? ` ${close.reason}` : ""}`
+      const notice = told?.socket === socket ? told.notice : null
+      told = null
+      if (notice || close.code === ROLLOUT_CLOSE) {
+        enterUpdating(notice ?? { ...ROLLOUT_DEFAULTS })
+        return
+      }
+      const terminal = close.code === 1008 || close.code === 4000 || close.code === 4001
+      if (!terminal && (updating || (wasUp && (ABNORMAL_CLOSES.has(close.code) || hungUp === socket)))) {
+        const fallback = handshakeError ?? (wasUp ? `disconnected (${why})` : `cannot connect to ${options.url} (${why})`)
+        void recheck(() => {
+          setState(false, fallback)
+          retry()
+        })
+        return
+      }
+      if (terminal) leaveUpdating()
       if (close.code === 1008) {
         stopped = true
         setState(false, `revoked or unauthorized: ${revokedReason ?? (close.reason || "the hub closed the bridge")}`)
@@ -328,8 +385,86 @@ export function startBridge(options: BridgeOptions): Bridge {
     await request("subscribe", { after: cursor() })
     if (ws !== socket) return
     attempt = 0
+    leaveUpdating()
     setState(true, null)
     for (const fn of waitingForLink.splice(0)) fn()
+    void flush()
+  }
+
+  /** the hub said it is updating: the bridge waits on `notice`, logging the change once, not each check */
+  function enterUpdating(notice: RolloutNotice) {
+    clearTimeout(retryTimer)
+    clearTimeout(rolloutTimer)
+    if (shutDown) return
+    const fresh = !updating || updating.notice.id !== notice.id
+    updating = { notice, since: fresh || !updating ? new Date().toISOString() : updating.since, until: Date.now() + notice.wait_s * 1000 }
+    connected = false
+    lastError = null
+    if (fresh) {
+      since = updating.since
+      log(`relay bridge: hub updating (rollout ${notice.id || "unnamed"}), reconnecting when it's done`)
+    }
+    schedulePoll()
+  }
+
+  function leaveUpdating() {
+    updating = null
+    clearTimeout(rolloutTimer)
+  }
+
+  /** the rollout status: null when it could not be read, `gone` when the hub serves none */
+  async function readStatus(): Promise<RolloutStatus | "gone" | null> {
+    try {
+      const response = await read(rolloutUrl(options.url), { signal: AbortSignal.timeout(STATUS_TIMEOUT_MS) })
+      if (response.status === 404) return "gone"
+      if (!response.ok) return null
+      return rolloutStatus(await response.json())
+    } catch {
+      return null
+    }
+  }
+
+  /** after a drop that may be a rollout, or a failed link while updating: one status read decides between waiting and the backoff */
+  async function recheck(otherwise: () => void) {
+    const status = await readStatus()
+    if (shutDown || ws) return
+    if (status && status !== "gone" && status.state === "updating") {
+      enterUpdating({ id: status.id, wait_s: status.wait_s, poll_s: status.poll_s, jitter_s: status.jitter_s })
+      return
+    }
+    leaveUpdating()
+    otherwise()
+  }
+
+  async function poll() {
+    const waiting = updating
+    if (!waiting || shutDown || ws) return
+    expireOutbox()
+    if (Date.now() >= waiting.until) return relinkSoon()
+    const status = await readStatus()
+    if (updating !== waiting || ws) return
+    const done = status === "gone" || (status !== null && (status.state !== "updating" || (waiting.notice.id !== "" && status.id !== waiting.notice.id)))
+    if (done) return relinkSoon()
+    if (status && waiting.notice.id === "") waiting.notice = { ...waiting.notice, id: status.id }
+    schedulePoll()
+  }
+
+  /** the next status read: after `poll_s`, or when the wait ends if that is sooner */
+  function schedulePoll() {
+    if (!updating) return
+    clearTimeout(rolloutTimer)
+    const left = Math.max(0, updating.until - Date.now())
+    rolloutTimer = setTimeout(() => void poll(), Math.min(updating.notice.poll_s * 1000, left))
+  }
+
+  /** the wait is over: link again after a random share of the hub's spread */
+  function relinkSoon() {
+    if (!updating) return
+    clearTimeout(rolloutTimer)
+    rolloutTimer = setTimeout(() => {
+      attempt = 0
+      void reconnect()
+    }, jitterMs(updating.notice.jitter_s))
   }
 
   /**
@@ -551,6 +686,11 @@ export function startBridge(options: BridgeOptions): Bridge {
       case "revoked":
         revokedReason = typeof params.reason === "string" ? params.reason : null
         return
+      case "rollout": {
+        const notice = rolloutNotice(params)
+        if (notice && ws) told = { socket: ws, notice }
+        return
+      }
     }
   }
 
@@ -657,7 +797,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   /** resolves when the link is up, false when `ms` passed or the bridge stopped first */
   function linkUp(ms: number): Promise<boolean> {
-    if (connected) return Promise.resolve(true)
+    if (connected && ws?.readyState === 1) return Promise.resolve(true)
     if (stopped) return Promise.resolve(false)
     return new Promise((resolve) => {
       const done = (up: boolean) => {
@@ -707,14 +847,16 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (secret) throw new RelayError("secret_refused", `the message looks like it carries a credential (${secret}); send a reference instead`)
     const earlier = core.forwarded(from, params)
     if (earlier) return earlier
+    const kept = typeof params.client_id === "string" ? outbox?.find(from, params.client_id) : null
+    if (kept) return keptResult(kept)
     const handle = handleOf(from)
     if (handle === null)
       throw new RelayError("policy_refused", `${sender} is not mirrored to the hub (the bridge's mirror selectors), so it can't message other machines`)
+    if (!connected && updating && outbox) return keep(from, params, origin)
     if (!connected) throw unavailable()
+    if (flushing) await flushing
     const clientId = params.client_id ?? newId("fwd")
-    const sent: SendParams = { ...params, client_id: clientId, to: targets.map((to) => core.route(to)!) }
-    delete (sent as { wait_s?: unknown }).wait_s
-    delete sent.attachments
+    const sent = routed({ ...params, client_id: clientId })
     const deadline = Date.now() + forwardWaitMs
     for (let tries = 0; ; ) {
       try {
@@ -733,8 +875,135 @@ export function startBridge(options: BridgeOptions): Bridge {
           const wait = Math.max(base / 2 + Math.random() * (base / 2), (error.retryAfterS ?? 0) * 1000)
           if (Date.now() + wait >= deadline) throw error
           await new Promise((resolve) => setTimeout(resolve, wait))
-        } else if (!(await linkUp(deadline - Date.now()))) throw unavailable()
+        } else if (Date.now() >= deadline || !(await linkUp(deadline - Date.now()))) throw unavailable()
       }
+    }
+  }
+
+  /** what the hub is sent for a send: recipients routed to `<machine>/<handle>`, no wait or attachments */
+  function routed(params: SendParams): SendParams {
+    const targets = Array.isArray(params.to) ? params.to : [params.to]
+    const sent: SendParams = { ...params, to: targets.map((to) => core.route(to)!) }
+    delete (sent as { wait_s?: unknown }).wait_s
+    delete sent.attachments
+    return sent
+  }
+
+  /** a forward made while the hub is updating, kept in the outbox under its client_id and the thread it will be sent on */
+  function keep(from: string, params: SendParams, origin: { tty?: boolean }): SendResult {
+    const now = Date.now()
+    const clientId = params.client_id ?? newId("fwd")
+    const replied = typeof params.reply_to === "string" ? core.delivered(from, params.reply_to) : null
+    const thread = typeof params.thread === "string" && params.thread ? params.thread : (replied?.thread ?? newId("thr"))
+    const ttl = Number.isInteger(params.ttl_s) ? (params.ttl_s as number) : LIMITS.ttlDefaultS
+    const item = outbox!.add({
+      hub: options.url,
+      account: account ?? "",
+      machine,
+      from,
+      clientId,
+      params: { ...params, client_id: clientId },
+      tty: origin.tty ?? null,
+      thread,
+      hop: core.causalHop(from),
+      createdAt: now,
+      expiresAt: now + ttl * 1000,
+    })
+    return keptResult(item)
+  }
+
+  function keptResult(item: OutboxEntry): SendResult {
+    return { id: item.clientId, thread: item.thread, hop: item.hop, deliveries: [], warnings: [OUTBOX_WARNING], queued: true }
+  }
+
+  /** a status message to the sender of a kept forward that will not be sent */
+  function dropped(item: OutboxEntry, why: string) {
+    const to = [item.params.to].flat().join(", ")
+    try {
+      core.judgeNotice(item.from, `relay: your message ${item.clientId} to ${to}, kept while the hub was updating, was not sent: ${why}`)
+      hooks.wake(item.from)
+    } catch (error) {
+      log(`relay bridge: a kept message from ${item.from} was dropped (${why}): ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  function expireOutbox() {
+    for (const item of outbox?.expire(Date.now()) ?? []) dropped(item, "its ttl passed")
+  }
+
+  /** sends the outbox oldest first once linked; a dropped link leaves the rest for the next one */
+  async function flush() {
+    if (!outbox || flushing) return
+    let done!: () => void
+    flushing = new Promise((resolve) => {
+      done = resolve
+    })
+    try {
+      expireOutbox()
+      for (let item = outbox.next(Date.now()); item && connected; item = outbox.next(Date.now())) {
+        let handle: string | null
+        try {
+          handle = handleOf(item.from)
+        } catch {
+          handle = null
+        }
+        if (handle === null) {
+          outbox.remove(item.seq)
+          dropped(item, "the sender is no longer mirrored to the hub")
+          continue
+        }
+        if (item.hub !== options.url || item.machine !== machine || (item.account !== "" && item.account !== account)) {
+          outbox.remove(item.seq)
+          dropped(item, "the bridge now links to another hub, account or machine")
+          continue
+        }
+        const origin = item.tty === null ? {} : { tty: item.tty }
+        const left = outbox.pin(item, Date.now())
+        try {
+          const result = await request<SendResult>("forward", {
+            from: handle,
+            params: routed({ ...item.params, thread: item.thread, ttl_s: left }),
+            hop_floor: item.hop,
+            ...origin,
+          })
+          try {
+            core.recordForward(item.from, item.params, result, origin)
+          } catch (error) {
+            log(`relay bridge: a sent message from the outbox was not recorded, kept to send again: ${error instanceof Error ? error.message : String(error)}`)
+            await new Promise((resolve) => {
+              flushTimer = setTimeout(resolve, minMs * 2)
+            })
+            continue
+          }
+          outbox.remove(item.seq)
+          hooks.fleet({
+            type: "message",
+            id: result.id,
+            thread: result.thread,
+            kind: item.params.kind ?? "message",
+            from: core.addressOf(item.from),
+            to: result.deliveries.map((d) => d.address),
+            hop: result.hop,
+          })
+        } catch (error) {
+          if (error instanceof RelayError && (error.code === "unavailable" || error.code === "rate_limited")) {
+            if (!fromHub.has(error)) {
+              outbox.unsure(item.seq)
+              break
+            }
+            outbox.unpin(item.seq)
+            await new Promise((resolve) => {
+              flushTimer = setTimeout(resolve, error.retryAfterS !== undefined ? error.retryAfterS * 1000 : minMs * 2)
+            })
+            continue
+          }
+          outbox.remove(item.seq)
+          dropped(item, error instanceof RelayError ? `${error.code}: ${error.message}` : String(error))
+        }
+      }
+    } finally {
+      flushing = null
+      done()
     }
   }
 
@@ -840,7 +1109,9 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   function status(): BridgeStatus {
-    return { enabled: true, machine, url: options.url, connected, last_error: lastError, since }
+    const state: BridgeState = connected ? "linked" : updating ? "updating" : stopped ? "stopped" : "connecting"
+    const rollout = updating ? { id: updating.notice.id, since: updating.since } : null
+    return { enabled: true, machine, url: options.url, connected, state, rollout, last_error: lastError, since }
   }
 
   function relink() {
@@ -848,6 +1119,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     stopped = false
     attempt = 0
     clearTimeout(retryTimer)
+    leaveUpdating()
     if (ws) return
     void reconnect().then(() => {
       if (!token && !ws) setState(false, "no hub credential; log in again")
@@ -859,6 +1131,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     shutDown = true
     clearTimeout(retryTimer)
     clearTimeout(localTimer)
+    clearTimeout(flushTimer)
+    leaveUpdating()
     localQueue = []
     for (const fn of waitingForLink.splice(0)) fn()
     const socket = ws
