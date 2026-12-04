@@ -487,6 +487,7 @@ impl Bridge {
     async fn recheck(&self, fallback: String) {
         if let StatusRead::Status(status) = self.read_status().await
             && status.state == RolloutState::Updating
+            && !self.link().parked
         {
             self.enter_updating(status.notice);
             return;
@@ -854,6 +855,22 @@ impl Bridge {
                 &deliveries_tx,
             )
             .await;
+            let again = {
+                let mut link = self.link();
+                let again = std::mem::take(&mut link.relinked);
+                if again {
+                    link.parked = false;
+                    link.yielding = false;
+                    link.attempt = 0;
+                    link.updating = None;
+                    link.recheck = None;
+                }
+                again
+            };
+            if again {
+                self.reread_credential();
+                continue;
+            }
             let fallback = self.link().recheck.take();
             if let Some(fallback) = fallback {
                 self.recheck(fallback).await;
@@ -863,22 +880,12 @@ impl Bridge {
                 self.reread_credential();
                 continue;
             }
-            let (parked, attempt, again) = {
+            let (parked, attempt) = {
                 let mut link = self.link();
-                let again = std::mem::take(&mut link.relinked);
-                if again {
-                    link.parked = false;
-                    link.yielding = false;
-                    link.attempt = 0;
-                }
                 let attempt = link.attempt;
                 link.attempt += 1;
-                (link.parked, attempt, again)
+                (link.parked, attempt)
             };
-            if again {
-                self.reread_credential();
-                continue;
-            }
             let wait = if parked {
                 self.config.parked
             } else {
@@ -1015,12 +1022,14 @@ impl Bridge {
             }
             link.ready = false;
             link.flushing = false;
+            let was_up = std::mem::replace(&mut link.connected, false);
             (
-                link.connected,
+                was_up,
                 link.revoked_reason.clone(),
                 link.handshake_error.take(),
             )
         };
+        self.up.send_replace(false);
         self.reject_pending("the hub connection closed");
         if self.link().shut_down {
             return;
@@ -1033,7 +1042,7 @@ impl Bridge {
                 .filter(|(at, _)| *at == generation)
                 .map(|(_, notice)| notice)
         };
-        if told.is_some() || code == ROLLOUT_CLOSE {
+        if (told.is_some() || code == ROLLOUT_CLOSE) && !self.link().parked {
             self.enter_updating(told.unwrap_or_default());
             return;
         }
@@ -1083,7 +1092,8 @@ impl Bridge {
         };
         let terminal = park || matches!(code, 1008 | 4000 | 4001);
         let rollout_like = !terminal
-            && ((was_up && (ABNORMAL_CLOSES.contains(&code) || hung_up))
+            && (hung_up
+                || (was_up && ABNORMAL_CLOSES.contains(&code))
                 || self.link().updating.is_some());
         if rollout_like {
             self.link().recheck = Some(message);

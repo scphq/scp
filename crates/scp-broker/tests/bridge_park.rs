@@ -21,9 +21,11 @@ const REVOKE: u8 = 2;
 const DENY: u8 = 3;
 const BUSY: u8 = 4;
 const SLOW: u8 = 5;
+const ROLLOUT: u8 = 6;
+const SLOW_ROLLOUT: u8 = 7;
 
-/// a hub whose answer to a bridge's hello the test sets: link it, refuse it (`SLOW`: after 700 ms), revoke it, deny the socket, or refuse
-/// yielding hellos
+/// a hub whose answer to a bridge's hello the test sets: link it, refuse it (`SLOW`: after 700 ms), revoke it, deny the socket, refuse
+/// yielding hellos, or turn it away with the rollout notice and 4012 (`SLOW_ROLLOUT`: after 700 ms)
 struct Hub {
     mode: AtomicU8,
     sockets: AtomicUsize,
@@ -105,6 +107,20 @@ async fn serve(listener: TcpListener, hub: Arc<Hub>) {
                                 tokio::time::sleep(Duration::from_millis(700)).await;
                             }
                             reply = json!({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32000, "message": "the token is not valid here", "data": {"code": "unauthorized"}}});
+                        }
+                        mode @ (ROLLOUT | SLOW_ROLLOUT) => {
+                            if mode == SLOW_ROLLOUT {
+                                tokio::time::sleep(Duration::from_millis(700)).await;
+                            }
+                            let notice = json!({"jsonrpc": "2.0", "method": "rollout", "params": {"id": "r1", "wait_s": 300, "poll_s": 60, "jitter_s": 0}});
+                            let _ = socket.send(Message::text(notice.to_string())).await;
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::from(4012),
+                                    reason: "the hub is updating".into(),
+                                })))
+                                .await;
+                            return;
                         }
                         REVOKE => {
                             let revoked = json!({"jsonrpc": "2.0", "method": "revoked", "params": {"reason": "the token was revoked"}});
@@ -334,6 +350,33 @@ async fn a_relink_during_a_parked_attempt_gets_a_fresh_attempt_once_that_one_is_
         let broker = Broker::start(&url, 60_000);
         broker.down_with("the hub refused this bridge: ");
         hub.set(SLOW);
+        broker.call("bridge_relink");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.hellos().len() < 2 {
+            assert!(Instant::now() < deadline, "the relink never said hello");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        broker.call("bridge_relink");
+        hub.set(OK);
+        assert!(broker.linked_within(Duration::from_secs(4)));
+        assert_eq!(hub.sockets.load(Ordering::SeqCst), 3);
+    })
+    .await
+    .expect("test");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_bridge_turned_away_by_a_rollout_stays_parked_with_its_refusal() {
+    assert!(recovers(REFUSE, ROLLOUT, "the hub refused this bridge: ", 400).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relink_during_an_attempt_turned_away_for_a_rollout_gets_a_fresh_attempt_at_once() {
+    let (url, hub) = hub(REFUSE).await;
+    tokio::task::spawn_blocking(move || {
+        let broker = Broker::start(&url, 60_000);
+        broker.down_with("the hub refused this bridge: ");
+        hub.set(SLOW_ROLLOUT);
         broker.call("bridge_relink");
         let deadline = Instant::now() + Duration::from_secs(5);
         while hub.hellos().len() < 2 {

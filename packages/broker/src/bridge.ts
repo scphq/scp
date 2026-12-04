@@ -340,12 +340,19 @@ export function startBridge(options: BridgeOptions): Bridge {
       const why = `${close.code}${close.reason ? ` ${close.reason}` : ""}`
       const notice = told?.socket === socket ? told.notice : null
       told = null
-      if (notice || close.code === ROLLOUT_CLOSE) {
+      if ((notice || close.code === ROLLOUT_CLOSE) && !parked) {
+        if (relinked) {
+          relinked = false
+          yielding = false
+          attempt = 0
+          void reconnect()
+          return
+        }
         enterUpdating(notice ?? { ...ROLLOUT_DEFAULTS })
         return
       }
       const terminal = close.code === 1008 || close.code === 4000 || close.code === 4001 || refused
-      if (!terminal && (updating || (wasUp && (ABNORMAL_CLOSES.has(close.code) || hungUp === socket)))) {
+      if (!terminal && !relinked && (updating || hungUp === socket || (wasUp && ABNORMAL_CLOSES.has(close.code)))) {
         const fallback = handshakeError ?? (wasUp ? `disconnected (${why})` : `cannot connect to ${options.url} (${why})`)
         void recheck(() => {
           down(fallback, false)
@@ -462,7 +469,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   async function recheck(otherwise: () => void) {
     const status = await readStatus()
     if (shutDown || ws) return
-    if (status && status !== "gone" && status.state === "updating") {
+    if (!parked && status && status !== "gone" && status.state === "updating") {
       enterUpdating({ id: status.id, wait_s: status.wait_s, poll_s: status.poll_s, jitter_s: status.jitter_s })
       return
     }
