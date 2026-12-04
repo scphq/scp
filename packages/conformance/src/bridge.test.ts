@@ -6,7 +6,16 @@ import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
 
-type BrokerStatus = { enabled: boolean; machine?: string; url?: string; connected?: boolean; last_error?: string | null; since?: string };
+type BrokerStatus = {
+  enabled: boolean;
+  machine?: string;
+  url?: string;
+  connected?: boolean;
+  state?: string;
+  rollout?: { id: string; since: string } | null;
+  last_error?: string | null;
+  since?: string;
+};
 type CloudStatus = { file: string; config: { bridge: true; machine: string; url: string } | null; config_error?: string; broker: BrokerStatus };
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -66,11 +75,47 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     const view = await status(m);
     expect(view.file).toBe(join(m.env.XDG_CONFIG_HOME!, "scp", "cloud.json"));
     expect(view.config).toEqual({ bridge: true, machine: "laptop", url: origin });
-    expect(Object.keys(view.broker).sort()).toEqual(["connected", "enabled", "last_error", "machine", "since", "url"]);
-    expect(view.broker).toMatchObject({ enabled: true, machine: "laptop", url: origin, connected: true, last_error: null });
+    expect(Object.keys(view.broker).sort()).toEqual(["connected", "enabled", "last_error", "machine", "rollout", "since", "state", "url"]);
+    expect(view.broker).toMatchObject({ enabled: true, machine: "laptop", url: origin, connected: true, state: "linked", rollout: null, last_error: null });
     expect(view.broker.since).toMatch(ISO);
     expect(Date.parse(view.broker.since!)).toBeLessThanOrEqual(Date.now());
   }, 60000);
+
+  test("across a graceful hub restart a broker shows updating, keeps sends, links again on its own and sends them in order", async () => {
+    const laptop = machine("roller");
+    await laptop.start();
+    await laptop.claim("ada");
+    await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob"), "desk/bob on the laptop");
+    const before = (await (await fetch(`${target.url}/v1/rollout`)).json()) as { id: string };
+
+    await target.halt();
+    const waiting = await waitFor(async () => {
+      const shown = await status(laptop);
+      return shown.broker.state === "updating" && shown;
+    }, "the laptop updating");
+    expect(waiting.broker).toMatchObject({ connected: false, last_error: null, rollout: { id: before.id } });
+    const first = await laptop.send("ada", "desk/bob", "kept while the hub restarts");
+    const second = await laptop.send("ada", "desk/bob", "kept second");
+    expect(first).toMatchObject({ queued: true, deliveries: [] });
+    expect(second.queued).toBe(true);
+    expect((await status(laptop)).broker.state).toBe("updating");
+
+    await target.resume();
+    await waitFor(async () => (await status(laptop)).broker.connected, "the laptop linked again", 30000);
+    const got = await waitFor(
+      async () => {
+        const inbox = await desk.inbox("bob", true);
+        const kept = inbox.filter((m) => m.body.text.startsWith("kept"));
+        return kept.length === 2 && kept;
+      },
+      "both kept messages on the desk",
+      30000,
+    );
+    expect(got.map((m) => m.body.text)).toEqual(["kept while the hub restarts", "kept second"]);
+    expect(got.map((m) => m.thread)).toEqual([first.thread, second.thread]);
+    await desk.inbox("bob");
+    expect((await status(laptop)).broker).toMatchObject({ state: "linked", rollout: null });
+  }, 90000);
 
   test("swarm login relinks a broker that had no credential in place", async () => {
     const m = machine("pad");

@@ -3,6 +3,7 @@
 pub mod across;
 pub mod config;
 pub mod link;
+pub mod outbox;
 pub mod route;
 pub mod rows;
 
@@ -31,6 +32,8 @@ pub struct Federation {
     pub observed: HashMap<String, i64>,
     pub env: BTreeMap<String, String>,
     pub restart: Arc<Notify>,
+    /// the outbox table exists
+    pub outbox_ready: bool,
 }
 
 /// hub work a request leaves for after the core is released: an answer from the hub is never awaited holding the core
@@ -386,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn status_has_the_typescript_bridges_fields() {
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-        let status = json!({"enabled": true, "machine": "m", "url": "u", "connected": false, "last_error": null, "since": "s"});
+        let status = json!({"enabled": true, "machine": "m", "url": "u", "connected": false, "state": "connecting", "rollout": null, "last_error": null, "since": "s"});
         let config = BridgeConfig::new("http://localhost:7", "desk", None);
         let dir = std::env::temp_dir().join(format!("scp-status-{:032x}", rand::random::<u128>()));
         let mut core = core(&dir).await;

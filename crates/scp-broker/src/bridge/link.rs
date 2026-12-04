@@ -7,6 +7,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use scp_core::protocol::{ErrorCode, PROTOCOL};
+use scp_core::rollout::{
+    ROLLOUT_CLOSE, ROLLOUT_PATH, RolloutNotice, RolloutState, RolloutStatus, jitter,
+    rollout_notice, rollout_status,
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -37,6 +41,35 @@ pub const MIRROR_FRAME_BYTES: usize = 262_144 - 1024;
 /// an inject that fails this many times in a row is rejected to the hub as a dead letter
 const DEAD_LETTER_ATTEMPTS: u32 = 3;
 const RECONCILE_EVERY: Duration = Duration::from_secs(2);
+/// how long a read of the rollout status may take
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// closes after which a link that was up asks the hub whether it is updating
+const ABNORMAL_CLOSES: [u16; 3] = [1001, 1006, 1012];
+
+/// what a read of the hub's rollout status said
+pub enum StatusRead {
+    Status(RolloutStatus),
+    /// the hub serves no rollout status
+    Gone,
+    /// it could not be read
+    Failed,
+}
+
+/// where a forward goes now
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ForwardMode {
+    Keep,
+    Send,
+    Down,
+}
+
+/// the hub is updating: no link attempts until its rollout is done, `until` passed, or a relink
+#[derive(Clone)]
+struct Updating {
+    notice: RolloutNotice,
+    since: String,
+    until: tokio::time::Instant,
+}
 
 fn log(line: &str) {
     eprintln!("{line}");
@@ -195,6 +228,13 @@ struct Link {
     acked_max: i64,
     local_queue: Vec<Value>,
     local_armed: bool,
+    updating: Option<Updating>,
+    /// the last rollout notification and the socket generation it came on
+    told: Option<(u64, RolloutNotice)>,
+    /// the reason to give a drop that a status read then finds is not a rollout
+    recheck: Option<String>,
+    /// the outbox is being sent: forwards join it, so they cannot overtake it
+    pub(crate) flushing: bool,
 }
 
 /// removes a request's waiter however its wait ends, also when the caller drops it
@@ -254,6 +294,10 @@ impl Bridge {
                 acked_max: 0,
                 local_queue: Vec::new(),
                 local_armed: false,
+                updating: None,
+                told: None,
+                recheck: None,
+                flushing: false,
             }),
             config,
             pending: StdMutex::new(HashMap::new()),
@@ -321,7 +365,158 @@ impl Bridge {
 
     pub fn status(&self) -> Value {
         let link = self.link();
-        json!({"enabled": true, "machine": self.config.machine, "url": self.config.url, "connected": link.connected, "last_error": link.last_error, "since": link.since})
+        let state = if link.connected {
+            "linked"
+        } else if link.updating.is_some() {
+            "updating"
+        } else if link.stopped {
+            "stopped"
+        } else {
+            "connecting"
+        };
+        let rollout = link.updating.as_ref().map_or(
+            Value::Null,
+            |u| json!({"id": u.notice.id, "since": u.since}),
+        );
+        json!({"enabled": true, "machine": self.config.machine, "url": self.config.url, "connected": link.connected, "state": state, "rollout": rollout, "last_error": link.last_error, "since": link.since})
+    }
+
+    /// whether the hub is updating, so a forward goes to the outbox
+    pub fn updating(&self) -> bool {
+        let link = self.link();
+        !link.connected && link.updating.is_some()
+    }
+
+    /// where a forward goes, read at one instant: the outbox while the hub is updating or the outbox is being sent, else the hub or nowhere
+    pub fn forward_mode(&self) -> ForwardMode {
+        let link = self.link();
+        if link.flushing || (!link.connected && link.updating.is_some()) {
+            ForwardMode::Keep
+        } else if link.connected {
+            ForwardMode::Send
+        } else {
+            ForwardMode::Down
+        }
+    }
+
+    /// the hub said it is updating: the bridge waits on `notice`, logging the change once
+    fn enter_updating(&self, notice: RolloutNotice) {
+        let mut link = self.link();
+        if link.shut_down {
+            return;
+        }
+        let fresh = link
+            .updating
+            .as_ref()
+            .is_none_or(|u| u.notice.id != notice.id);
+        let since = match (&link.updating, fresh) {
+            (Some(u), false) => u.since.clone(),
+            _ => timestamp(now_ms()).unwrap_or_default(),
+        };
+        let until = tokio::time::Instant::now() + Duration::from_secs_f64(notice.wait_s);
+        if fresh {
+            link.since = since.clone();
+            log(&format!(
+                "relay bridge: hub updating (rollout {}), reconnecting when it's done",
+                if notice.id.is_empty() {
+                    "unnamed"
+                } else {
+                    &notice.id
+                }
+            ));
+        }
+        link.updating = Some(Updating {
+            notice,
+            since,
+            until,
+        });
+        link.connected = false;
+        link.last_error = None;
+        drop(link);
+        self.up.send_replace(false);
+    }
+
+    /// the rollout status at the hub's origin
+    pub async fn read_status(&self) -> StatusRead {
+        let Ok(url) = reqwest::Url::parse(&self.config.url).and_then(|u| u.join(ROLLOUT_PATH))
+        else {
+            return StatusRead::Failed;
+        };
+        let Ok(client) = reqwest::Client::builder().timeout(STATUS_TIMEOUT).build() else {
+            return StatusRead::Failed;
+        };
+        let Ok(response) = client.get(url).send().await else {
+            return StatusRead::Failed;
+        };
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return StatusRead::Gone;
+        }
+        if !response.status().is_success() {
+            return StatusRead::Failed;
+        }
+        match response.json::<Value>().await {
+            Ok(body) => rollout_status(&body).map_or(StatusRead::Failed, StatusRead::Status),
+            Err(_) => StatusRead::Failed,
+        }
+    }
+
+    /// after a drop that may be a rollout: one status read decides between waiting and the backoff
+    async fn recheck(&self, fallback: String) {
+        if let StatusRead::Status(status) = self.read_status().await
+            && status.state == RolloutState::Updating
+        {
+            self.enter_updating(status.notice);
+            return;
+        }
+        self.link().updating = None;
+        self.set_state(false, Some(fallback));
+    }
+
+    /// waits out an update: reads the status every `poll_s` until it is done, the wait ends or a relink; then the spread
+    async fn wait_rollout(&self) {
+        loop {
+            let Some(waiting) = self.link().updating.clone() else {
+                return;
+            };
+            if tokio::time::Instant::now() >= waiting.until {
+                break;
+            }
+            let poll = Duration::from_secs_f64(waiting.notice.poll_s)
+                .min(waiting.until - tokio::time::Instant::now());
+            tokio::select! {
+                _ = tokio::time::sleep(poll) => {}
+                _ = self.kick.notified() => return,
+            }
+            let done = match self.read_status().await {
+                StatusRead::Gone => true,
+                StatusRead::Failed => false,
+                StatusRead::Status(status) => {
+                    if status.state != RolloutState::Updating {
+                        true
+                    } else if waiting.notice.id.is_empty() {
+                        if let Some(u) = self.link().updating.as_mut() {
+                            u.notice.id = status.notice.id;
+                        }
+                        false
+                    } else {
+                        status.notice.id != waiting.notice.id
+                    }
+                }
+            };
+            if done {
+                break;
+            }
+        }
+        let spread = self
+            .link()
+            .updating
+            .as_ref()
+            .map_or(0.0, |u| u.notice.jitter_s);
+        tokio::select! {
+            _ = tokio::time::sleep(jitter(spread, rand::random())) => {}
+            _ = self.kick.notified() => {}
+        }
+        self.link().attempt = 0;
     }
 
     /// reads the credential again and reconnects now, also after the hub revoked or replaced this bridge
@@ -332,6 +527,7 @@ impl Bridge {
         }
         link.stopped = false;
         link.attempt = 0;
+        link.updating = None;
         let open = link.writer.is_some();
         drop(link);
         if !open {
@@ -632,6 +828,15 @@ impl Bridge {
                 &deliveries_tx,
             )
             .await;
+            let fallback = self.link().recheck.take();
+            if let Some(fallback) = fallback {
+                self.recheck(fallback).await;
+            }
+            if self.link().updating.is_some() {
+                self.wait_rollout().await;
+                self.reread_credential();
+                continue;
+            }
             let (stopped, attempt) = {
                 let mut link = self.link();
                 let attempt = link.attempt;
@@ -696,10 +901,14 @@ impl Bridge {
             {
                 Ok(Ok((socket, _))) => socket,
                 _ => {
-                    self.set_state(
-                        false,
-                        Some(format!("cannot connect to {} (1006)", self.config.url)),
-                    );
+                    let message = format!("cannot connect to {} (1006)", self.config.url);
+                    let mut link = self.link();
+                    if link.updating.is_some() {
+                        link.recheck = Some(message);
+                        return;
+                    }
+                    drop(link);
+                    self.set_state(false, Some(message));
                     return;
                 }
             };
@@ -753,6 +962,7 @@ impl Bridge {
                 link.hang_up = None;
             }
             link.ready = false;
+            link.flushing = false;
             (
                 link.connected,
                 link.revoked_reason.clone(),
@@ -764,6 +974,18 @@ impl Bridge {
             return;
         }
         let (code, reason) = close.unwrap_or((1006, String::new()));
+        let told = {
+            let mut link = self.link();
+            link.told
+                .take()
+                .filter(|(at, _)| *at == generation)
+                .map(|(_, notice)| notice)
+        };
+        if told.is_some() || code == ROLLOUT_CLOSE {
+            self.enter_updating(told.unwrap_or_default());
+            return;
+        }
+        let hung_up = reason == "the hub stopped answering";
         let why = if reason.is_empty() {
             code.to_string()
         } else {
@@ -801,6 +1023,13 @@ impl Bridge {
                 }
             }),
         };
+        let rollout_like = !matches!(code, 1008 | 4000 | 4001)
+            && ((was_up && (ABNORMAL_CLOSES.contains(&code) || hung_up))
+                || self.link().updating.is_some());
+        if rollout_like {
+            self.link().recheck = Some(message);
+            return;
+        }
         self.set_state(false, Some(message));
     }
 
@@ -840,6 +1069,12 @@ impl Bridge {
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                 }
+                "rollout" => {
+                    if let Some(notice) = rollout_notice(&Value::Object(params)) {
+                        let mut link = self.link();
+                        link.told = Some((link.generation, notice));
+                    }
+                }
                 _ => {}
             }
             return;
@@ -868,6 +1103,9 @@ impl Bridge {
     async fn handshake(self: Arc<Self>, core: SharedCore, generation: u64) {
         let result = self.handshake_steps(&core, generation).await;
         let Err(failure) = result else {
+            if self.current(generation) {
+                tokio::spawn(self.clone().flush(core, generation));
+            }
             return;
         };
         if !self.current(generation) {
@@ -938,9 +1176,73 @@ impl Bridge {
         if !self.current(generation) {
             return Ok(());
         }
-        self.link().attempt = 0;
+        {
+            let mut link = self.link();
+            link.attempt = 0;
+            link.updating = None;
+            link.flushing = true;
+        }
         self.set_state(true, None);
         Ok(())
+    }
+
+    /// sends the outbox oldest first; a dropped link, or the hub turning one away for now, leaves the rest for later
+    /// one per link: forwards join the outbox from the handshake until it is empty, so none overtakes it
+    async fn flush(self: Arc<Self>, core: SharedCore, generation: u64) {
+        loop {
+            let item = {
+                let mut guard = core.lock().await;
+                if self.link().generation != generation {
+                    return;
+                }
+                let item = guard.outbox_next(&self).await;
+                self.link().flushing = item.is_some();
+                item
+            };
+            let Some(item) = item else {
+                return;
+            };
+            if self.link().generation != generation {
+                return;
+            }
+            match self.request("forward", item.request.clone()).await {
+                Ok(result) => {
+                    if !core.lock().await.outbox_sent(&item, &result).await {
+                        log(
+                            "relay bridge: a sent message from the outbox was not recorded, kept to send again",
+                        );
+                        tokio::time::sleep(self.config.backoff_min * 2).await;
+                    }
+                }
+                Err(failure)
+                    if matches!(
+                        failure.code(),
+                        Some(ErrorCode::Unavailable | ErrorCode::RateLimited) | None
+                    ) =>
+                {
+                    if !failure.hub {
+                        let mut guard = core.lock().await;
+                        guard.outbox_unsure(item.seq).await;
+                        if self.link().generation == generation {
+                            self.link().flushing = false;
+                        }
+                        return;
+                    }
+                    core.lock().await.outbox_unpin(item.seq).await;
+                    let wait = retry_after(&failure.error)
+                        .map_or(self.config.backoff_min * 2, Duration::from_secs_f64);
+                    tokio::time::sleep(wait).await;
+                }
+                Err(failure) => {
+                    let why = format!(
+                        "{}: {}",
+                        failure.code().map_or("unavailable", ErrorCode::as_str),
+                        failure.error.message
+                    );
+                    core.lock().await.outbox_refused(&item, &why).await;
+                }
+            }
+        }
     }
 
     /// the other machines' endpoints, grouped by machine; with `full`, a known machine the hub no longer lists was released

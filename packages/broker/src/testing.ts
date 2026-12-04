@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import type { Server, ServerWebSocket } from "bun"
-import { type CrossAccountLink, PASS_GATE, sha256Hex, type Sql, type SqlValue, type XContact } from "@scp-dev/core"
+import { type CrossAccountLink, PASS_GATE, type RolloutNotice, type RolloutStatus, sha256Hex, type Sql, type SqlValue, type XContact } from "@scp-dev/core"
 import { type DashboardEvent, type HubGrant, type HubLimits, type HubSocket, RelayHub } from "@scp-dev/hub"
 
 export interface FakeToken {
@@ -21,6 +21,12 @@ export interface FakeHubServer {
   dropOn(account: string, machine: string, method: string): Promise<void>
   /** the open sockets of an account, with their state */
   sockets(account: string): HubSocket[]
+  /** what `GET /v1/rollout` answers; null (the default) answers 404 */
+  rollout(status: RolloutStatus | null): void
+  /** every socket of the account gets the rollout notice and 4012, as before a planned restart */
+  drain(account: string, notice?: Partial<RolloutNotice>): void
+  /** when each socket upgrade happened, in ms */
+  upgrades: number[]
   stop(): Promise<void>
 }
 
@@ -45,6 +51,8 @@ export function startFakeHubServer(options: {
   dashboard?: ((account: string, event: DashboardEvent) => void) | undefined
 }): FakeHubServer {
   const accounts = new Map<string, Account>()
+  let rollout: RolloutStatus | null = null
+  const upgrades: number[] = []
 
   function linkOf(name: string): CrossAccountLink {
     const peers = () => (options.contacts ?? []).flatMap(([a, b]) => (a === name ? [b] : b === name ? [a] : []))
@@ -111,12 +119,14 @@ export function startFakeHubServer(options: {
     port: 0,
     async fetch(request, srv) {
       const path = new URL(request.url).pathname
+      if (path === "/v1/rollout") return rollout ? Response.json(rollout) : Response.json({ error: "not_found" }, { status: 404 })
       if (path !== "/v1/relay/ws" && path !== "/v1/relay/rpc") return Response.json({ error: "not_found" }, { status: 404 })
       const principal = grantOf(request)
       if (!principal) return Response.json({ error: "unauthorized" }, { status: 401 })
       const { hub } = account(principal.account)
       if (path === "/v1/relay/ws") {
         if (hub.full()) return Response.json({ error: "too_many_sockets" }, { status: 429 })
+        upgrades.push(Date.now())
         if (srv.upgrade(request, { data: principal })) return undefined
         return Response.json({ error: "upgrade_required" }, { status: 426 })
       }
@@ -175,6 +185,13 @@ export function startFakeHubServer(options: {
       return new Promise((fired) => account(name).traps.set(machine, { method, fired }))
     },
     sockets: (name) => [...account(name).sockets.values()],
+    rollout(status) {
+      rollout = status
+    },
+    drain(name, notice) {
+      account(name).hub.drain(notice)
+    },
+    upgrades,
     async stop() {
       await server.stop(true)
     },

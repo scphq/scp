@@ -43,6 +43,7 @@ import { runnerService } from "./runners"
 import { writeSessionMarker } from "./sessions"
 import { Conn } from "./socket"
 import { HookCalls, type HookHandler, type HookParams, validateHook } from "./hook"
+import { Outbox } from "./outbox"
 import { type Database, openDatabase } from "./sqlite"
 import { type BrokerTask, startTasks, type Tasks } from "./tasks"
 import { startWakers, type Wakers } from "./wakers"
@@ -499,7 +500,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     },
     log,
   }
-  if (options.bridge) bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks })
+  if (options.bridge) bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db) })
   else if (options.link) bridge = options.link({ core, hooks: remoteHooks, send: (from, params, origin) => judge.send(from, params, origin, deliver) })
   wakers = startWakers({
     core,
@@ -1274,7 +1275,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (method === "ask") send.kind = "request"
         const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
         const result = await judge.send(me, send, origin, deliver)
-        if (method === "send" || result.held) return result
+        if (method === "send" || result.held || result.queued) return result
         return awaitReply(s, me, result.id, waitSeconds(params.wait_s), result)
       }
       case "holds":
@@ -1526,7 +1527,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         to: result.deliveries.map((d) => d.endpoint),
         at: (options.now ?? Date.now)(),
       })
-    if (!result.duplicate) {
+    if (!result.duplicate && !result.queued) {
       for (const delivery of result.deliveries) wake(delivery.endpoint)
       notifyFleet({
         type: "message",

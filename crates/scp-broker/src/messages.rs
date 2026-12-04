@@ -1412,7 +1412,7 @@ impl Core {
             if method == "inbox" {
                 !result["messages"].as_array().is_some_and(Vec::is_empty)
             } else {
-                ["reply", "expired", "ended", "held"]
+                ["reply", "expired", "ended", "held", "queued"]
                     .iter()
                     .any(|key| result.get(*key).is_some())
             }

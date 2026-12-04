@@ -802,6 +802,7 @@ impl Core {
             observed: self.federation.observed.clone(),
             env: self.federation.env.clone(),
             restart: self.federation.restart.clone(),
+            outbox_ready: self.federation.outbox_ready,
         };
         Ok(Some(Self {
             store,

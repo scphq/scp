@@ -482,6 +482,14 @@ mod local {
                     } else {
                         "the broker is local-only"
                     });
+                } else if text(broker.get("state")) == "updating" {
+                    out(&format!(
+                        "broker: hub updating (rollout {}) since {}, reconnecting when it's done; {} as {}",
+                        text(broker.get("rollout").and_then(|r| r.get("id"))),
+                        text(broker.get("rollout").and_then(|r| r.get("since"))),
+                        text(broker.get("url")),
+                        text(broker.get("machine"))
+                    ));
                 } else {
                     let error = broker
                         .get("last_error")

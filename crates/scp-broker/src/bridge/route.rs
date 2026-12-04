@@ -205,6 +205,11 @@ impl Core {
         if let Some(earlier) = self.forwarded(from, params).await? {
             return Ok(earlier);
         }
+        if let Some(client_id) = params.get("client_id").and_then(Value::as_str)
+            && let Some(kept) = self.outbox_kept(from, client_id).await?
+        {
+            return Ok(kept);
+        }
         if !self.mirrored(&bridge.config.mirror, &sender) {
             return Err(RpcError::new(
                 ErrorCode::PolicyRefused,
@@ -218,8 +223,12 @@ impl Core {
         } else {
             text(&sender, "handle").unwrap_or("").to_owned()
         };
-        if !bridge.connected() {
-            return Err(bridge.unavailable());
+        match bridge.forward_mode() {
+            super::link::ForwardMode::Keep => {
+                return self.outbox_keep(&bridge, from, params, origin).await;
+            }
+            super::link::ForwardMode::Down => return Err(bridge.unavailable()),
+            super::link::ForwardMode::Send => {}
         }
         let client_id = match params.get("client_id").and_then(Value::as_str) {
             Some(id) => id.to_owned(),
@@ -330,7 +339,7 @@ impl Core {
     }
 
     /// a send the hub accepted, stored under the hub's id with no deliveries, so replies and a retried client_id work
-    async fn record_forward(
+    pub(crate) async fn record_forward(
         &self,
         sender: &Row,
         params: &Map<String, Value>,

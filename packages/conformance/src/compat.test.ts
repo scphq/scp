@@ -175,6 +175,22 @@ for (const name of targetNames) {
         expect(handback.body.text).toContain("worker done");
         await laptop.inbox("ada");
       }, 60000);
+      test("after a graceful hub restart both brokers link again on their own and messages flow", async () => {
+        await Promise.all(machines.map((m) => m.linked()));
+        await target.restart();
+        await waitFor(
+          async () => {
+            const status = await Promise.all(machines.map((m) => m.json<{ broker: { connected: boolean } }>(["cloud", "status"])));
+            return status.every((s) => s.broker.connected);
+          },
+          "both bridges linked again",
+          90000,
+        );
+        const sent = await laptop.send("ada", "desk/bob", "after the restart");
+        expect(sent.queued).toBeUndefined();
+        await waitFor(async () => (await desk.inbox("bob", true)).find((m) => m.id === sent.id), "the message after the restart");
+        await desk.inbox("bob");
+      }, 120000);
     });
   }
 }

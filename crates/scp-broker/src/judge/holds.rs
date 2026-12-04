@@ -244,7 +244,11 @@ impl Core {
         Ok(())
     }
 
-    async fn judge_notice(&mut self, endpoint: &str, body: &str) -> Result<(), RpcError> {
+    pub(crate) async fn judge_notice(
+        &mut self,
+        endpoint: &str,
+        body: &str,
+    ) -> Result<(), RpcError> {
         let Some(target) = self.by_id(endpoint).await? else {
             return Ok(());
         };
