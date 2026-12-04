@@ -105,7 +105,9 @@ Miniflare, with Durable Object SQLite, D1 and the hosted limits (`NO_LIMITS`, th
 as `SCP_LIMITS`). `src/hosted-server.ts` prints the contract's `listening` line with an extra `admin` URL
 whose `/_admin` route mints, revokes and decides device codes by writing D1 as the hosted console does.
 The hosted relay keeps no cross-account contacts and serves its signed-in console instead of the bearer
-dashboard API, so the target skips those scenarios. Its `hello` advertises `frameBytes: null`, and the
+dashboard API, so the target skips those scenarios. A Durable Object gets no shutdown hook, so the hosted
+relay conforms to rolling updates through the handshake limit and the rollout status alone, and the target
+skips the graceful-restart scenarios. Its `hello` advertises `frameBytes: null`, and the
 frame-size scenarios check that it accepts a larger frame instead of closing.
 
 `SCP_CONFORMANCE_TARGETS` is a comma-separated target filter. Without it, all available targets run.

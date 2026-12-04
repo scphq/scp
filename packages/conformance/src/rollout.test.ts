@@ -15,7 +15,7 @@ describe.each(targetNames)("%s rolling updates conformance", (name) => {
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
-  test("a graceful restart tells every bridge to wait, closes it with 4012, and comes back done under a new id", async () => {
+  test.skipIf(name === "hosted")("a graceful restart tells every bridge to wait, closes it with 4012, and comes back done under a new id", async () => {
     await scenario(name, async ({ target, bridge }) => {
       const before = await status(target.url);
       expect(before.state).toBe("done");
