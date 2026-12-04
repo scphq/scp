@@ -177,9 +177,15 @@ impl AccountHub {
                 if !fresh {
                     f["caps"] = scope::sticky_caps(&before["caps"], &f["caps"]);
                 }
+                let holder = |f: &Value| {
+                    string(f, "incarnation")
+                        .split_once('.')
+                        .map(|(h, _)| h.to_owned())
+                };
                 if fresh
-                    && string(&f, "incarnation").split('.').next()
-                        != string(&before, "incarnation").split('.').next()
+                    && holder(&f)
+                        .zip(holder(&before))
+                        .is_some_and(|(next, was)| next != was)
                 {
                     changes.clear_inboxes.push(old.id.clone());
                 }
@@ -306,8 +312,15 @@ impl AccountHub {
         let mut notifications = Vec::new();
         for e in endpoints {
             let old = original.iter().find(|old| old.id == e.id);
+            let shown = |e: &Endpoint| {
+                let mut f = fields(e);
+                if let Some(o) = f.as_object_mut() {
+                    o.remove("active_at");
+                }
+                f
+            };
             let changed = old.is_none_or(|old| {
-                old.handle != e.handle || old.kind != e.kind || fields(old) != fields(&e)
+                old.handle != e.handle || old.kind != e.kind || shown(old) != shown(&e)
             });
             if changed && e.machine == c.machine {
                 let mut view = self.view(&e);
@@ -357,7 +370,9 @@ impl AccountHub {
         } else {
             notifications.clone()
         };
-        self.announce(&c.machine, announced, full, false).await?;
+        if full || !announced.is_empty() {
+            self.announce(&c.machine, announced, full, false).await?;
+        }
         for v in &notifications {
             let before = original.iter().find(|e| e.id == v["id"]);
             if before.is_none_or(|e| fields(e)["presence"] != v["presence"])
@@ -397,13 +412,13 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
         return Err(invalid("invalid endpoint address or kind"));
     }
     let mut f = json!({});
-    if let Some(active) = v.get("active_at").filter(|a| !a.is_null()) {
-        let at = active
-            .as_str()
-            .and_then(|s| {
-                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-            })
-            .ok_or_else(|| invalid("invalid active_at"))?;
+    if let Some(at) = v["active_at"]
+        .as_str()
+        .filter(|_| kind == "agent")
+        .and_then(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        })
+    {
         f["active_at"] = json!(iso(
             ((at.unix_timestamp_nanos() / 1_000_000) as i64).min(crate::now_ms())
         ));
@@ -411,9 +426,7 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
     for (key, max) in [("harness", 32), ("model", 128), ("cwd", 1024)] {
         f[key] = text(v.get(key), key, max)?;
     }
-    let title = v["title"]
-        .as_str()
-        .map(|s| json!(s.split_whitespace().collect::<Vec<_>>().join(" ")));
+    let title = validation::one_line(v.get("title")).filter(Value::is_string);
     f["title"] = text(title.as_ref().or(v.get("title")), "title", 64)?;
     if f["title"] == "" {
         f["title"] = Value::Null;

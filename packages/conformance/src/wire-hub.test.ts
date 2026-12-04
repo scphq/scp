@@ -263,6 +263,32 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("a change to active_at alone is stored but not counted or relayed, and a malformed one is ignored", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("alpha", [view("agent", { active_at: new Date(Date.now() - 60_000).toISOString() })]);
+      const b = await bridge("beta", [view("source")]);
+      const before = announcements(b, "alpha").length;
+      const fresh = new Date().toISOString();
+      expect(await a.result("mirror", { endpoints: [view("agent", { active_at: fresh })], full: false })).toEqual({ changed: 0 });
+      expect(Date.parse((await rows(b)).find((row) => row.address === `${account}/alpha/agent`)!.active_at as string)).toBe(Date.parse(fresh));
+      expect(await a.result("mirror", { endpoints: [view("agent", { active_at: "yesterday", title: "Malformed" })], full: false })).toEqual({ changed: 1 });
+      await waitFor(() => announcements(b, "alpha").length > before, "the malformed mirror announced");
+      expect(announcements(b, "alpha").slice(before)).toMatchObject([{ endpoints: [{ title: "Malformed" }] }]);
+    });
+  });
+
+  test("an incarnation without a dot names no holder, so it keeps the queue", async () => {
+    await fixture(target, async ({ bridge }) => {
+      const a = await bridge("alpha", [view("target", { incarnation: "holder.0" })]);
+      const b = await bridge("beta", [view("source")]);
+      const sent = await forward(b, "alpha/target");
+      await a.result("mirror", { endpoints: [view("target", { incarnation: "replacement" })], full: false });
+      await a.result("mirror", { endpoints: [view("target", { incarnation: "holder.2" })], full: false });
+      expect(await a.result("subscribe", { after: 0 })).toMatchObject({ replayed: 1 });
+      expect(await delivered(a, sent.id)).toMatchObject({ endpoint: "alpha/target" });
+    });
+  });
+
   const selectors = Array.from({ length: 64 }, () => `label:${"k".repeat(32)}=${"v".repeat(128)}`);
   test.each([
     ["array caps", { caps: [] }, "invalid_params"],
