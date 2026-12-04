@@ -95,4 +95,53 @@ describe.each(targetNames)("%s historic conformance", (name) => {
       { historicAfterS: 1 },
     );
   }, 30000);
+
+  test("a mirrored agent's activity is its mirrored active_at, not a fresher last_seen nor its bridge closing", async () => {
+    await scenario(
+      name,
+      async ({ bridge }) => {
+        const idle = ago(10 * 60_000);
+        const alpha = await bridge("acme", "alpha", [
+          view("idler", { presence: "idle", last_seen: ago(1000), active_at: idle }),
+          view("worker", { presence: "online", last_seen: idle, active_at: idle }),
+        ]);
+        const beta = await bridge("acme", "beta", [view("caller")]);
+        const listed = async (params: object = {}) =>
+          (await beta.result<{ endpoints: Row[] }>("list", params)).endpoints.filter((row) => row.address.startsWith("acme/alpha/"));
+        const historic = (rows: Row[]) =>
+          rows
+            .filter((row) => row.historic)
+            .map((row) => row.address.split("/").pop())
+            .sort();
+        expect(await listed()).toEqual([]);
+        expect(historic(await listed({ historic: true }))).toEqual(["idler", "worker"]);
+        await alpha.close();
+        await waitFor(async () => (await listed({ all: true })).every((row) => row.presence === "offline"), "alpha's rows offline");
+        expect(await listed()).toEqual([]);
+        expect(historic(await listed({ historic: true }))).toEqual(["idler", "worker"]);
+      },
+      { historicAfterS: 60 },
+    );
+  }, 30000);
+
+  test("a mirror that leaves out active_at falls back to its last_seen, and a future active_at stops at the hub's clock", async () => {
+    await scenario(
+      name,
+      async ({ bridge }) => {
+        const alpha = await bridge("acme", "alpha", [
+          view("napper", { presence: "idle", last_seen: ago(10 * 60_000), active_at: ago(10 * 60_000) }),
+          view("ahead", { presence: "idle", last_seen: ago(10 * 60_000), active_at: new Date(Date.now() + 86_400_000).toISOString() }),
+        ]);
+        const listed = async () => (await alpha.result<{ endpoints: Row[] }>("list", { all: true })).endpoints;
+        const row = (rows: Row[], handle: string) => rows.find((r) => r.address === `acme/alpha/${handle}`)!;
+        expect(row(await listed(), "napper").historic).toBe(true);
+        expect(Date.parse(row(await listed(), "ahead").active_at as string)).toBeLessThanOrEqual(Date.now());
+        await alpha.result("mirror", { endpoints: [view("napper", { presence: "idle", last_seen: new Date().toISOString() })], full: false });
+        expect(row(await listed(), "napper").historic).toBeUndefined();
+        await Bun.sleep(2100);
+        expect(row(await listed(), "ahead").historic).toBe(true);
+      },
+      { historicAfterS: 2 },
+    );
+  }, 30000);
 });
