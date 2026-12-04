@@ -196,6 +196,8 @@ The CLI shows only live endpoints (online, idle or hibernated) and the human by 
 - The CLI sets the `machine` label on claims to the host name; a linked broker rewrites it to its machine name.
 - The bridge configuration lives in `cloud.json` in the relay directory; `mirror_local` defaults to on.
 - The CLI sends `bridge_relink` after `login`, `cloud enable` and `up`.
+- `cloud_status` of a linked broker is `{enabled, machine, url, connected, state, rollout, last_error, since}`. `state` is `linked`, `connecting`, `updating` or `stopped`; `rollout` is `{id, since}` while updating, else null. `cloud status` prints an updating bridge as `hub updating (rollout <id>) since <time>, reconnecting when it's done`.
+- The outbox (SPEC section 14.2) is the `outbox` table of the broker's database.
 - The reference hub reads contacts through a host link; contact management belongs to the host and is not part of the reference implementation. The hosted relay has no such link: an address of another account is not found there and `list {contacts}` is empty.
 - The CLI only lists contacts' endpoints (`list --contacts`).
 

@@ -1007,6 +1007,9 @@ pub struct SendResult {
     pub warnings: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate: Option<bool>,
+    /// Kept in the broker's outbox while the hub is updating; `id` is the client_id. Only `true` goes on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<JudgeHeld>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

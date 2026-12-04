@@ -648,6 +648,8 @@ export interface SendResult {
   /** one line per agent recipient no live session holds: `queued: no live session holds <address>` */
   warnings?: string[]
   duplicate?: boolean
+  /** kept in the broker's outbox while the hub is updating: `id` is the client_id, and it is sent once the bridge links again */
+  queued?: true
   held?: JudgeHeld
   redacted?: JudgeRedacted
 }

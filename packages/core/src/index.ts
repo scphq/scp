@@ -23,6 +23,7 @@ export {
   type WakeJob,
 } from "./core"
 export * from "./protocol"
+export * from "./rollout"
 export {
   clock,
   collapseTools,
