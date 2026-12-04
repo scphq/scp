@@ -1008,6 +1008,52 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
             .unwrap()
             .is_empty()
     );
+    let seq = ds[0].seq.to_string();
+    for reference in ["hub-msg", "last", "-msg", seq.as_str()] {
+        assert_eq!(
+            s.reference_deliveries("hub", &endpoint.id, reference, 99)
+                .await
+                .unwrap(),
+            ds,
+            "{reference}"
+        );
+    }
+    for (account, reference, now) in [
+        ("hub", "msg", 99),
+        ("hub", "other", 99),
+        ("hub", "last", 100),
+        ("b", "last", 99),
+    ] {
+        assert!(
+            s.reference_deliveries(account, &endpoint.id, reference, now)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{account} {reference} {now}"
+        );
+    }
+    for reference in ["hub-msg", "last", "-msg"] {
+        assert_eq!(
+            s.sent_messages("hub", &endpoint.id, reference)
+                .await
+                .unwrap(),
+            vec![message.clone()]
+        );
+    }
+    for (account, from, reference) in [
+        ("hub", "absent", "hub-msg"),
+        ("hub", "absent", "last"),
+        ("b", endpoint.id.as_str(), "last"),
+        ("hub", endpoint.id.as_str(), "msg"),
+        ("hub", endpoint.id.as_str(), "other"),
+    ] {
+        assert!(
+            s.sent_messages(account, from, reference)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert!(s.machine_busy("hub", "host", 99).await.unwrap());
     assert!(!s.machine_busy("hub", "host", 100).await.unwrap());
     assert!(!s.machine_busy("b", "host", 1).await.unwrap());

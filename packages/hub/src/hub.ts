@@ -1359,6 +1359,8 @@ export class RelayHub {
       case "leave": {
         const left = core.leaveOn(me)
         core.disconnect(me)
+        conn.endpoint = null
+        this.save(socket)
         this.announceEndpoint(me)
         return core.whoami(left.id)
       }

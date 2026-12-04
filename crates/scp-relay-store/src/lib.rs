@@ -497,6 +497,25 @@ pub trait RelayStore: Send + Sync + 'static {
         endpoint: &str,
         reference: &str,
     ) -> Result<Vec<Message>>;
+    /// Messages this endpoint sent: for `last` its newest one, else the one whose
+    /// id equals reference, else at most six whose id ends in it (four or more
+    /// characters), newest first by created_at/id.
+    async fn sent_messages(
+        &self,
+        account_id: &str,
+        endpoint: &str,
+        reference: &str,
+    ) -> Result<Vec<Message>>;
+    /// Unexpired deliveries to this endpoint that a message reference can name,
+    /// newest first, at most 50: every one for `last`, else those whose message id
+    /// equals reference or ends in it (four or more characters) or whose seq it is.
+    async fn reference_deliveries(
+        &self,
+        account_id: &str,
+        endpoint: &str,
+        reference: &str,
+        now: i64,
+    ) -> Result<Vec<Delivery>>;
     /// List all deliveries of one account's message, ordered by sequence,
     /// including acknowledged, rejected and expired rows. Missing is empty.
     async fn message_deliveries(&self, account_id: &str, message: &str) -> Result<Vec<Delivery>>;

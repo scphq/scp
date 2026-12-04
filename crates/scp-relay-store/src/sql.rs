@@ -1173,6 +1173,36 @@ impl<T: Backend> RelayStore for T {
         }
         Ok(rows)
     }
+    async fn sent_messages(
+        &self,
+        a: &str,
+        endpoint: &str,
+        reference: &str,
+    ) -> Result<Vec<Message>> {
+        if reference == "last" {
+            return self.db().all("SELECT payload FROM messages WHERE account_id=$1 AND from_ep=$2 ORDER BY created_at DESC,id DESC LIMIT 1", args![a, endpoint]).await;
+        }
+        let exact: Vec<Message> = self
+            .db()
+            .all(
+                "SELECT payload FROM messages WHERE account_id=$1 AND from_ep=$2 AND id=$3",
+                args![a, endpoint, reference],
+            )
+            .await?;
+        if !exact.is_empty() || reference.chars().count() < 4 {
+            return Ok(exact);
+        }
+        self.db().all("SELECT payload FROM messages WHERE account_id=$1 AND from_ep=$2 AND substr(id,length(id)-length($3)+1)=$3 ORDER BY created_at DESC,id DESC LIMIT 6", args![a, endpoint, reference]).await
+    }
+    async fn reference_deliveries(
+        &self,
+        a: &str,
+        e: &str,
+        reference: &str,
+        now: i64,
+    ) -> Result<Vec<Delivery>> {
+        self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND expires_at>$4 AND ($3='last' OR message_id=$3 OR CAST(seq AS TEXT)=$3 OR (length($3)>=4 AND substr(message_id,length(message_id)-length($3)+1)=$3)) ORDER BY seq DESC LIMIT 50", args![a, e, reference, now]).await?.iter().map(delivery).collect()
+    }
     async fn message_deliveries(&self, a: &str, message: &str) -> Result<Vec<Delivery>> {
         self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND message_id=$2 ORDER BY seq",args![a,message]).await?.iter().map(|r|Ok(Delivery{seq:r.int("seq")?,message_id:r.text("message_id")?,endpoint:r.text("endpoint")?,expires_at:r.int("expires_at")?,acked_at:r.optional_int("acked_at")?,rejected_at:r.optional_int("rejected_at")?,rejection:r.optional_text("rejection")?,state:r.text("state")?})).collect()
     }

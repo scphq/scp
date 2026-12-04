@@ -127,23 +127,7 @@ impl AccountHub {
             _ => {
                 if c.endpoint.is_empty() {
                     return Err(Error::new(
-                        if c.role == "observer"
-                            && matches!(
-                                method,
-                                "whoami"
-                                    | "send"
-                                    | "ask"
-                                    | "ask_wait"
-                                    | "inbox"
-                                    | "ack"
-                                    | "status"
-                                    | "event"
-                            )
-                        {
-                            "unauthorized"
-                        } else {
-                            "method_not_found"
-                        },
+                        "unauthorized",
                         "this connection has no endpoint",
                     ));
                 }
@@ -213,6 +197,11 @@ impl AccountHub {
                         Ok(view)
                     }
                     "event" => self.event(&e, p).await,
+                    "title" => self.title(e, p).await,
+                    "leave" => self.leave(id, e).await,
+                    "peers" => self.peers(&e, p).await,
+                    "receipts" => self.receipts(&e, p).await,
+                    "message" => self.message(&e, p).await,
                     _ => Err(Error::new("method_not_found", "no method")),
                 }
             }

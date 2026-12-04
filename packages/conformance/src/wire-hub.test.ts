@@ -535,6 +535,88 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
+  test("a client sets its title, lists peers, reads receipts and messages, and leaves", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const now = new Date().toISOString();
+      const caps = (by: string, sels: object[]) => ({ caps: [{ id: "c1", dir: "in", by, sels }] });
+      const b = await bridge("beta", [
+        view("target", { last_seen: now }),
+        view("kid", { tree: "target", parent_ep: "target", depth: 1, last_seen: now }),
+        view("plain", { last_seen: now, caps: caps("human", [{ sel: "*" }]) }),
+        view("viahuman", { last_seen: now, caps: caps("human", [{ sel: "*", via: "human" }]) }),
+        view("viaep", { last_seen: now, caps: caps("ep:plain", [{ sel: "*", via: "ep:plain" }]) }),
+        view("second", { last_seen: now, rules: { in: ["tree:self", "*"] } }),
+        view("kinded", { last_seen: now, rules: { in: ["kind:agent", "*"] } }),
+      ]);
+      await b.result("subscribe", { after: 0 });
+      const client = await connect();
+      const claimed = await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
+      const me = claimed.endpoint as Row;
+      const code = async (method: string, params: object) => (await client.call(method, params)).error?.data.code;
+
+      expect(await client.result("title", { text: "  review   the diff " })).toMatchObject({ address: me.address, title: "review the diff" });
+      await waitFor(
+        () => announcements(b, "cloud").some((frame) => frame.endpoints.some((row) => row.address === me.address && row.title === "review the diff")),
+        "the title announced to the other bridge",
+      );
+      expect(await code("title", { text: "x".repeat(65) })).toBe("too_large");
+      expect(await client.result("title", { text: "" })).toMatchObject({ title: null });
+
+      type Peer = { address: string; kind: string; presence: string; reason: string };
+      const peers = (await client.result<{ peers: Peer[] }>("peers")).peers;
+      const addresses = peers.map((peer) => peer.address);
+      expect(addresses).toContain(`${account}/beta/target`);
+      expect(addresses).not.toContain(`${account}/beta/kid`);
+      expect(addresses).not.toContain(me.address);
+      const target = peers.find((peer) => peer.address === `${account}/beta/target`)!;
+      expect(target).toMatchObject({ kind: "agent", presence: "online" });
+      expect(target.reason).toBe("on the relay (open)");
+      const reason = (handle: string) => peers.find((peer) => peer.address === `${account}/beta/${handle}`)?.reason;
+      expect(reason("plain")).toBe("on the relay (*)");
+      expect(reason("viahuman")).toBe("on the relay (* via the human)");
+      expect(reason("viaep")).toBe(`on the relay (* via ${account}/beta/plain)`);
+      expect(reason("second")).toBe("on the relay (*)");
+      expect(reason("kinded")).toBe("on the relay (*)");
+
+      const sent = await client.result<Sent>("send", { to: "beta/target", body: "receipt me" });
+      const out = await delivered(b, sent.id);
+      const unread = { id: sent.id, thread: sent.thread, recipients: [{ address: `${account}/beta/target`, read_at: null }] };
+      expect(await client.result("receipts", { id: sent.id })).toMatchObject(unread);
+      expect(await client.result("receipts", { id: "last" })).toMatchObject(unread);
+      expect(await client.result("receipts", { id: sent.id.slice(-6) })).toMatchObject(unread);
+      expect(await code("receipts", { id: "zzzzzzzz" })).toBe("not_found");
+      expect(await code("receipts", {})).toBe("invalid_params");
+      await b.result("ack", { seqs: [out.seq] });
+      const read = await client.result<{ recipients: { read_at: string | null }[] }>("receipts", { id: sent.id });
+      expect(read.recipients[0]!.read_at).toBeString();
+
+      const incoming = await forward(b, "cloud/client", { body: "for message" }, "target");
+      const message = async (params: object) => (await client.result<{ message: Delivery["message"] | null }>("message", params)).message;
+      expect(await message({ id: incoming.id })).toMatchObject({ id: incoming.id, body: { text: "for message" } });
+      expect(await message({ id: incoming.id.slice(-6) })).toMatchObject({ id: incoming.id });
+      expect(await code("message", { id: "last" })).toBe("invalid_params");
+      const inbox = await client.result<{ next: number }>("inbox");
+      await client.result("ack", { seqs: [inbox.next] });
+      expect(await message({ id: "last" })).toMatchObject({ id: incoming.id });
+      expect(await message({ id: "zzzzzzzz" })).toBeNull();
+      expect(await message({ id: sent.id })).toBeNull();
+      expect(await code("message", {})).toBe("invalid_params");
+
+      const holder = await connect();
+      await holder.hello({ machine: "cloud", resume: claimed.token });
+      expect(await client.result("leave")).toMatchObject({ id: me.id, address: me.address, presence: "online" });
+      expect(await code("whoami", {})).toBe("unauthorized");
+      expect(await code("title", { text: "after leave" })).toBe("unauthorized");
+      const again = await connect();
+      expect((await again.call("hello", { protocol: "scp/1", machine: "cloud", resume: claimed.token })).error?.data.code).toBe("unauthorized");
+
+      const observer = await connect();
+      await observer.hello({ observe: true });
+      for (const method of ["title", "receipts", "message", "peers", "leave"])
+        expect((await observer.call(method, { id: "last", text: "x" })).error?.data.code).toBe("unauthorized");
+    });
+  });
+
   test("observer can discover machines and list filters but cannot send", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
       await bridge("alpha", [
