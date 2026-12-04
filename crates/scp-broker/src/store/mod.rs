@@ -109,6 +109,11 @@ pub trait Storage: Send + Sync {
     fn writes(&self) -> Option<u64> {
         None
     }
+    /// a count that moves after every rollback on the writer, of a transaction or to a savepoint, and after every statement inside a
+    /// transaction that failed, which the engine may have rolled back with it; a store that does not keep one answers `None`
+    fn rollbacks(&self) -> Option<u64> {
+        None
+    }
     /// sets endpoint `id`'s `last_seen` to `at`. True when the store keeps it to write later: until then every row it returns
     /// carries it, and it is written before any statement that names `last_seen`, any transaction and any pinned read.
     async fn touch(&self, id: &str, at: i64) -> StoreResult<bool> {
@@ -125,39 +130,90 @@ pub trait Storage: Send + Sync {
     }
 }
 
-/// The count behind [`Storage::writes`].
+/// The counts behind [`Storage::writes`] and [`Storage::rollbacks`].
 #[derive(Clone, Default)]
-pub(crate) struct Writes(Arc<AtomicU64>);
+pub(crate) struct Writes {
+    writes: Arc<AtomicU64>,
+    rollbacks: Arc<AtomicU64>,
+}
 
 impl Writes {
     pub(crate) fn now(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn rollbacks(&self) -> u64 {
+        self.rollbacks.load(Ordering::SeqCst)
     }
 
     pub(crate) fn bump(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// a transaction was rolled back
+    pub(crate) fn rolled_back(&self) {
+        self.rollbacks.fetch_add(1, Ordering::SeqCst);
+        self.bump();
     }
 
     /// moves the count when dropped, so also when the work it guards fails or is cancelled
     pub(crate) fn guard(&self) -> Bump<'_> {
-        Bump(self)
+        Bump {
+            writes: self,
+            rollback: false,
+        }
     }
 
-    /// a guard for `statement`, unless it is one plain SELECT
+    /// moves the rollback count when dropped before [`Unsettled::settled`]: a statement inside a transaction that failed or was
+    /// cancelled, which the engine may have rolled back with it
+    pub(crate) fn unsettled(&self) -> Unsettled<'_> {
+        Unsettled(Some(self))
+    }
+
+    /// a guard for `statement`, unless it is one plain SELECT; one that may roll back also moves the rollback count
     pub(crate) fn after(&self, statement: &str) -> Option<Bump<'_>> {
         let select = statement
             .trim_start()
             .get(..6)
             .is_some_and(|head| head.eq_ignore_ascii_case("select"));
-        (!select || statement.contains(';')).then(|| self.guard())
+        (!select || statement.contains(';')).then(|| Bump {
+            writes: self,
+            rollback: statement
+                .as_bytes()
+                .windows(8)
+                .any(|word| word.eq_ignore_ascii_case(b"rollback")),
+        })
     }
 }
 
-pub(crate) struct Bump<'a>(&'a Writes);
+pub(crate) struct Unsettled<'a>(Option<&'a Writes>);
+
+impl Unsettled<'_> {
+    pub(crate) fn settled(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if let Some(writes) = self.0 {
+            writes.rolled_back();
+        }
+    }
+}
+
+pub(crate) struct Bump<'a> {
+    writes: &'a Writes,
+    rollback: bool,
+}
 
 impl Drop for Bump<'_> {
     fn drop(&mut self) {
-        self.0.bump();
+        if self.rollback {
+            self.writes.rolled_back();
+        } else {
+            self.writes.bump();
+        }
     }
 }
 

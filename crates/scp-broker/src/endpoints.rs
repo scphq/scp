@@ -1,13 +1,15 @@
 //! The endpoint table in memory. Temp triggers on the writer connection note the id of every row an insert, update or delete touched;
 //! a snapshot drains those ids and re-reads only their rows, so a scope read no longer scans the whole table. A rollback undoes the
-//! notes with the writes, so ids drained inside [`crate::store::transaction`] stay due until a snapshot outside one; a snapshot that
-//! fails or is cancelled part way reloads the whole table next time. A raw `SAVEPOINT` must run inside that wrapper. Writes to the
+//! notes with the writes, so ids drained inside [`crate::store::transaction`] stay due until a snapshot outside one, and are read
+//! again only once the store's rollback count ([`Storage::rollbacks`]) moved; a snapshot that fails or is cancelled part way reloads
+//! the whole table next time. A raw `SAVEPOINT` must run inside that wrapper. Writes to the
 //! groups, memberships and admin grants note a NULL id, and those small tables are read again whole. While the store's write count
 //! ([`Storage::writes`]) has not moved since the last refresh, a snapshot runs no statement at all, unless the rows hold reads of an
 //! open transaction and the caller is outside it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -26,6 +28,10 @@ const TRACK: &[&str] = &[
     "CREATE TEMP TRIGGER IF NOT EXISTS endpoints_touched_update AFTER UPDATE ON main.endpoints BEGIN INSERT INTO endpoints_touched (id) SELECT OLD.id WHERE NOT EXISTS (SELECT 1 FROM endpoints_touched WHERE id = OLD.id); INSERT INTO endpoints_touched (id) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM endpoints_touched WHERE id = NEW.id); END",
     "CREATE TEMP TRIGGER IF NOT EXISTS endpoints_touched_delete AFTER DELETE ON main.endpoints BEGIN INSERT INTO endpoints_touched (id) SELECT OLD.id WHERE NOT EXISTS (SELECT 1 FROM endpoints_touched WHERE id = OLD.id); END",
 ];
+
+/// how often a refresh that another statement overtook is retried before the whole table is read instead, and as often again before
+/// what was read is served
+const REFRESH_TRIES: u32 = 4;
 
 /// The other tables a scope reads; a write to any of them notes a NULL id.
 const SCOPE_TABLES: &[&str] = &["groups", "group_members", "admins"];
@@ -112,10 +118,14 @@ struct Cache {
     rows: Rows,
     scope: Arc<ScopeRows>,
     epoch: u64,
-    /// ids read inside an open transaction: a rollback undoes their writes and their notes alike, so they are read again
+    /// ids read inside an open transaction: a rollback undoes their writes and their notes alike, so after one they are read again
     unsure: HashSet<String>,
     /// the scope tables were read inside an open transaction
     scope_unsure: bool,
+    /// the whole table was read inside an open transaction
+    whole_unsure: bool,
+    /// the store's rollback count once the last refresh was done
+    rollbacks: Option<u64>,
     /// the store's write count once the last refresh was done: while it holds, the rows are current
     current: Option<u64>,
     /// the process of every row [`hooked`] holds, by id
@@ -127,6 +137,7 @@ pub struct Endpoints {
     tracked: bool,
     cache: Mutex<Cache>,
     derived: std::sync::Mutex<Option<Kept>>,
+    reads: AtomicU64,
 }
 
 /// Every endpoint row, and an epoch that moves whenever a row appears, goes, or changes outside the volatile columns.
@@ -156,6 +167,7 @@ impl Endpoints {
             tracked,
             cache: Mutex::new(Cache::default()),
             derived: std::sync::Mutex::new(None),
+            reads: AtomicU64::new(0),
         }
     }
 
@@ -205,10 +217,13 @@ impl Endpoints {
                 epoch: cache.epoch,
                 unsure: HashSet::new(),
                 scope_unsure: false,
+                whole_unsure: false,
+                rollbacks: store.rollbacks(),
                 current: store.writes(),
                 hooked: cache.hooked.clone(),
             }),
             derived: std::sync::Mutex::new(derived),
+            reads: AtomicU64::new(0),
         }))
     }
 
@@ -264,6 +279,11 @@ impl Endpoints {
         Ok(Some(processes.into_iter().cloned().collect()))
     }
 
+    /// how many endpoint rows the snapshots have read from the store so far
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
     async fn current(&self, store: &dyn Storage) -> StoreResult<MutexGuard<'_, Cache>> {
         let mut cache = self.cache.lock().await;
         let writes = store.writes();
@@ -272,16 +292,52 @@ impl Endpoints {
             && cache.loaded
             && writes.is_some()
             && writes == cache.current
-            && (open || (cache.unsure.is_empty() && !cache.scope_unsure))
+            && (open || (cache.unsure.is_empty() && !cache.scope_unsure && !cache.whole_unsure))
         {
             return Ok(cache);
         }
-        cache.current = None;
-        if !self.tracked || !cache.loaded {
-            if self.tracked {
-                store.all("DELETE FROM endpoints_touched", &[]).await?;
+        let mut tries = 0;
+        loop {
+            let read = self.refresh(store, &mut cache, open).await?;
+            tries += 1;
+            let rolled = read.is_some() && store.rollbacks() != read;
+            if !rolled {
+                cache.rollbacks = read;
             }
+            if (!rolled && store.writes() == cache.current) || tries >= 2 * REFRESH_TRIES {
+                cache.rollbacks = read;
+                return Ok(cache);
+            }
+            if tries >= REFRESH_TRIES {
+                cache.loaded = false;
+            }
+        }
+    }
+
+    /// reads what moved since the last refresh into `cache`, and the rollback count it went by; one that a rollback or another write
+    /// overtook is retried
+    async fn refresh(
+        &self,
+        store: &dyn Storage,
+        cache: &mut Cache,
+        open: bool,
+    ) -> StoreResult<Option<u64>> {
+        let writes = store.writes();
+        cache.current = None;
+        let loaded = cache.loaded;
+        cache.loaded = false;
+        let notes = if self.tracked {
+            store
+                .all("DELETE FROM endpoints_touched RETURNING id", &[])
+                .await?
+        } else {
+            Vec::new()
+        };
+        let rollbacks = store.rollbacks();
+        let rolled = rollbacks.is_none() || rollbacks != cache.rollbacks;
+        if !self.tracked || !loaded || (rolled && cache.whole_unsure) {
             let rows = store.all("SELECT * FROM endpoints", &[]).await?;
+            self.reads.fetch_add(rows.len() as u64, Ordering::Relaxed);
             cache.rows = Arc::new(
                 rows.into_iter()
                     .filter_map(|row| Some((id_of(&row)?, Arc::new(row))))
@@ -293,28 +349,29 @@ impl Endpoints {
                 .filter_map(|(id, row)| Some((id.clone(), hooked(row)?)))
                 .collect();
             cache.scope = Arc::new(scope_rows(store).await?);
-            cache.loaded = !open;
+            cache.loaded = true;
+            cache.whole_unsure = open;
             cache.unsure.clear();
             cache.scope_unsure = false;
             cache.epoch += 1;
-            cache.current = writes.map(|writes| writes + 1);
-            return Ok(cache);
+            cache.current = writes.map(|writes| writes + u64::from(self.tracked));
+            return Ok(rollbacks);
         }
-        cache.loaded = false;
-        let notes = store
-            .all("DELETE FROM endpoints_touched RETURNING id", &[])
-            .await?;
         let mut touched: HashSet<String> = notes.iter().filter_map(id_of).collect();
-        let scoped = cache.scope_unsure
+        let scoped = (rolled && cache.scope_unsure)
             || notes
                 .iter()
                 .any(|note| note.get("id") == Some(&SqlValue::Null));
-        touched.extend(cache.unsure.drain());
+        if rolled {
+            touched.extend(cache.unsure.iter().cloned());
+        }
         if open {
-            cache.unsure.clone_from(&touched);
-            cache.scope_unsure = scoped;
+            cache.unsure.extend(touched.iter().cloned());
+            cache.scope_unsure |= scoped;
         } else {
+            cache.unsure.clear();
             cache.scope_unsure = false;
+            cache.whole_unsure = false;
         }
         if scoped {
             cache.scope = Arc::new(scope_rows(store).await?);
@@ -333,6 +390,7 @@ impl Endpoints {
                     )
                     .await?
                 {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
                     if let Some(id) = id_of(&row) {
                         fresh.insert(id, row);
                     }
@@ -367,8 +425,8 @@ impl Endpoints {
             }
         }
         cache.loaded = true;
-        cache.current = writes.map(|writes| writes + 1);
-        Ok(cache)
+        cache.current = writes.map(|writes| writes + u64::from(self.tracked));
+        Ok(rollbacks)
     }
 }
 

@@ -988,6 +988,12 @@ impl Bridge {
             .into_iter()
             .filter(|(row, _)| core.mirrored(&self.config.mirror, row))
             .collect();
+        let mut local: HashMap<String, usize> = HashMap::new();
+        for (i, (_, v)) in rows.iter().enumerate() {
+            if let Some(address) = v["address"].as_str() {
+                local.entry(address.to_owned()).or_insert(i);
+            }
+        }
         let mut all: Vec<(Row, Value)> = Vec::new();
         let mut walked: HashSet<String> = HashSet::new();
         for (_, view) in rows.iter().filter(|(_, view)| reachable(view)) {
@@ -996,9 +1002,8 @@ impl Bridge {
                 if !walked.insert(address.clone()) {
                     break;
                 }
-                if let Some((_, view)) = rows.iter().find(|(_, v)| v["address"] == address.as_str())
-                {
-                    at = view["parent"].as_str().map(str::to_owned);
+                if let Some(&i) = local.get(&address) {
+                    at = rows[i].1["parent"].as_str().map(str::to_owned);
                 } else if let Some(found) = core
                     .local_row_at(&address)
                     .await?
@@ -1010,23 +1015,26 @@ impl Bridge {
             }
         }
         let known = self.link().known.clone();
+        let mut parents: HashMap<&str, usize> = HashMap::new();
+        for (i, (_, v)) in all.iter().enumerate() {
+            if let Some(address) = v["address"].as_str() {
+                parents.entry(address).or_insert(i);
+            }
+        }
         let index = |address: &str| -> Option<(bool, usize)> {
-            rows.iter()
-                .position(|(_, v)| v["address"] == address)
-                .map(|i| (true, i))
-                .or_else(|| {
-                    all.iter()
-                        .position(|(_, v)| v["address"] == address)
-                        .map(|i| (false, i))
-                })
+            local
+                .get(address)
+                .map(|&i| (true, i))
+                .or_else(|| parents.get(address).map(|&i| (false, i)))
         };
         let get = |(local, i): (bool, usize)| if local { &rows[i] } else { &all[i] };
-        let mut kept: Vec<(bool, usize)> = Vec::new();
+        let mut kept: HashSet<(bool, usize)> = HashSet::new();
         let mut sent: Vec<(bool, usize)> = Vec::new();
+        let mut queued: HashSet<(bool, usize)> = HashSet::new();
         for (i, (_, view)) in rows.iter().enumerate() {
             if !reachable(view) {
                 if known.contains(handle_in(view["address"].as_str().unwrap_or("")))
-                    && !sent.contains(&(true, i))
+                    && queued.insert((true, i))
                 {
                     sent.push((true, i));
                 }
@@ -1040,11 +1048,10 @@ impl Bridge {
                     }
                     other => other,
                 };
-                if kept.contains(&key) {
+                if !kept.insert(key) {
                     break;
                 }
-                kept.push(key);
-                if !sent.contains(&key) {
+                if queued.insert(key) {
                     sent.push(key);
                 }
                 at = get(key).1["parent"].as_str().and_then(index);

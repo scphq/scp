@@ -653,3 +653,176 @@ async fn the_hooked_processes_match_the_table_through_writes_transactions_and_ro
     assert_eq!(cached, vec!["pid:5".to_owned(), "pid:7:y".to_owned()]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn snapshots_inside_one_transaction_read_each_written_row_once() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    let endpoints = Endpoints::track(store.as_ref()).await;
+    cached(&endpoints, store.as_ref()).await;
+    let before = endpoints.reads();
+    let rows = 400;
+    transaction(store.clone(), async {
+        for i in 0..rows {
+            let id = format!("r{i}");
+            insert(store.as_ref(), &id).await;
+            assert!(value(&endpoints, store.as_ref(), &id, "id").await.is_some());
+        }
+        Ok::<(), StoreError>(())
+    })
+    .await
+    .expect("commit");
+    let (rows_now, _) = cached(&endpoints, store.as_ref()).await;
+    assert_eq!(rows_now, table(store.as_ref()).await);
+    let read = endpoints.reads() - before;
+    assert!(read <= 2 * rows, "{read} reads for {rows} rows");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_table_first_read_inside_a_transaction_is_read_again_after_its_rollback() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    insert(store.as_ref(), "a").await;
+    insert(store.as_ref(), "b").await;
+    let endpoints = Arc::new(Endpoints::track(store.as_ref()).await);
+    let (read, wrote) = tokio::sync::oneshot::channel();
+    let (finish, release) = tokio::sync::oneshot::channel::<()>();
+    let writer = tokio::spawn({
+        let (store, endpoints) = (store.clone(), endpoints.clone());
+        async move {
+            transaction(store.clone(), async {
+                store
+                    .all("DELETE FROM endpoints WHERE id = 'b'", &[])
+                    .await?;
+                insert(store.as_ref(), "c").await;
+                let (rows, _) = cached(&endpoints, store.as_ref()).await;
+                let first = rows == table(store.as_ref()).await;
+                insert(store.as_ref(), "d").await;
+                let (rows, _) = cached(&endpoints, store.as_ref()).await;
+                let _ = read.send(first && rows == table(store.as_ref()).await);
+                let _ = release.await;
+                Err::<(), _>(StoreError::Database("refused".into()))
+            })
+            .await
+        }
+    });
+    assert!(wrote.await.expect("read"));
+    let reader = tokio::spawn({
+        let (store, endpoints) = (store.clone(), endpoints.clone());
+        async move { cached(&endpoints, store.as_ref()).await.0 }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!reader.is_finished());
+    let _ = finish.send(());
+    assert!(writer.await.expect("writer").is_err());
+    let seen = reader.await.expect("reader");
+    assert_eq!(seen, table(store.as_ref()).await);
+    assert!(seen.contains_key("b") && !seen.contains_key("c") && !seen.contains_key("d"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_rollback_count_moves_on_rollbacks_and_failed_statements_only() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    let count = || store.rollbacks().expect("a rollback count");
+    let start = count();
+    insert(store.as_ref(), "a").await;
+    transaction(store.clone(), async {
+        insert(store.as_ref(), "b").await;
+        store.all("SAVEPOINT inner", &[]).await?;
+        assert_eq!(count(), start);
+        store.all("ROLLBACK TO inner", &[]).await?;
+        store.all("RELEASE inner", &[]).await?;
+        assert_eq!(count(), start + 1);
+        assert!(store.all("SELECT * FROM missing", &[]).await.is_err());
+        assert_eq!(count(), start + 2);
+        Ok::<(), StoreError>(())
+    })
+    .await
+    .expect("commit");
+    assert_eq!(count(), start + 2);
+    let refused = transaction(store.clone(), async {
+        Err::<(), _>(StoreError::Database("refused".into()))
+    })
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(count(), start + 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_snapshot_a_savepoint_rollback_overtakes_matches_one_state_of_the_table() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    insert(store.as_ref(), "a").await;
+    insert(store.as_ref(), "b").await;
+    let endpoints = Endpoints::track(store.as_ref()).await;
+    cached(&endpoints, store.as_ref()).await;
+    transaction(store.clone(), async {
+        let before = table(store.as_ref()).await;
+        store.all("SAVEPOINT inner", &[]).await?;
+        store
+            .all("UPDATE endpoints SET title = 'x' WHERE id = 'a'", &[])
+            .await?;
+        cached(&endpoints, store.as_ref()).await;
+        store
+            .all("UPDATE endpoints SET title = 'y' WHERE id = 'b'", &[])
+            .await?;
+        let during = table(store.as_ref()).await;
+        let ((seen, _), rolled) = tokio::join!(
+            cached(&endpoints, store.as_ref()),
+            store.all("ROLLBACK TO inner", &[])
+        );
+        rolled?;
+        store.all("RELEASE inner", &[]).await?;
+        assert!(seen == before || seen == during);
+        assert_eq!(cached(&endpoints, store.as_ref()).await.0, before);
+        Ok::<(), StoreError>(())
+    })
+    .await
+    .expect("commit");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_snapshot_another_write_overtakes_matches_one_state_of_the_table() {
+    let (store, dir) = open().await;
+    scp_broker::store::schema::migrate(store.as_ref(), 1)
+        .await
+        .expect("migrate");
+    insert(store.as_ref(), "a").await;
+    insert(store.as_ref(), "b").await;
+    let endpoints = Endpoints::track(store.as_ref()).await;
+    cached(&endpoints, store.as_ref()).await;
+    transaction(store.clone(), async {
+        store
+            .all("UPDATE endpoints SET title = 'x' WHERE id = 'a'", &[])
+            .await?;
+        let before = table(store.as_ref()).await;
+        let ((seen, _), wrote) = tokio::join!(
+            cached(&endpoints, store.as_ref()),
+            store.all(
+                "UPDATE endpoints SET title = 'z' WHERE id IN ('a', 'b')",
+                &[]
+            )
+        );
+        wrote?;
+        let after = table(store.as_ref()).await;
+        assert!(seen == before || seen == after);
+        assert_eq!(cached(&endpoints, store.as_ref()).await.0, after);
+        Ok::<(), StoreError>(())
+    })
+    .await
+    .expect("commit");
+    let _ = std::fs::remove_dir_all(dir);
+}

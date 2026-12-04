@@ -279,6 +279,10 @@ impl Storage for SqliteStore {
         Some(self.writes.now())
     }
 
+    fn rollbacks(&self) -> Option<u64> {
+        Some(self.writes.rollbacks())
+    }
+
     async fn touch(&self, id: &str, at: i64) -> StoreResult<bool> {
         if let Some(transaction) = super::active(self) {
             transaction
@@ -343,12 +347,13 @@ impl super::Transaction for SqliteTransaction {
     async fn all(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
         let mut writer = self.writer.lock().await;
         let _bump = self.writes.after(statement);
-        rows(
-            query(statement, params)
-                .fetch_all(&mut **writer)
-                .await
-                .map_err(database)?,
-        )
+        let unsettled = self.writes.unsettled();
+        let fetched = query(statement, params)
+            .fetch_all(&mut **writer)
+            .await
+            .map_err(database)?;
+        unsettled.settled();
+        rows(fetched)
     }
 
     async fn commit(&mut self) -> StoreResult<()> {
@@ -365,7 +370,7 @@ impl Drop for SqliteTransaction {
     fn drop(&mut self) {
         if self.open {
             SqliteTransactionManager::start_rollback(self.writer.get_mut());
-            self.writes.bump();
+            self.writes.rolled_back();
         }
     }
 }
