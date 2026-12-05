@@ -473,6 +473,14 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn put_endpoint(&self, account_id: &str, endpoint: Endpoint) -> Result<()>;
     /// List endpoints, optionally for one machine, ordered by machine/handle/id.
     async fn endpoints(&self, account_id: &str, machine: Option<&str>) -> Result<Vec<Endpoint>>;
+    /// The endpoints of one machine under these handles, by the machine/handle index, ordered by
+    /// handle; a handle no row holds is skipped.
+    async fn endpoints_named(
+        &self,
+        account_id: &str,
+        machine: &str,
+        handles: &[String],
+    ) -> Result<Vec<Endpoint>>;
     /// Delete an endpoint, returning false when absent.
     async fn remove_endpoint(&self, account_id: &str, id: &str) -> Result<bool>;
     /// Apply every supplied change in one transaction, scoped to this account.

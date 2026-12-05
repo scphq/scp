@@ -477,6 +477,26 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(s.endpoints("a", None).await.unwrap(), vec![ep.clone()]);
     assert!(s.endpoints("a", Some("other")).await.unwrap().is_empty());
     assert_eq!(
+        s.endpoints_named("a", "laptop", &[ep.handle.clone(), "absent".into()])
+            .await
+            .unwrap(),
+        vec![ep.clone()]
+    );
+    assert!(
+        s.endpoints_named("a", "other", std::slice::from_ref(&ep.handle))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let many: Vec<String> = (0..1200)
+        .map(|i| format!("h{i}"))
+        .chain([ep.handle.clone()])
+        .collect();
+    assert_eq!(
+        s.endpoints_named("a", "laptop", &many).await.unwrap(),
+        vec![ep.clone()]
+    );
+    assert_eq!(
         s.endpoints("b", None)
             .await
             .unwrap()
