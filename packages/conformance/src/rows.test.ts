@@ -178,6 +178,11 @@ describe.each(targetNames)("%s hub rows", (name) => {
       expect(listed.get(`${account}/alpha/y`)?.id).toBe(before.get(`${account}/alpha/x`));
       expect(listed.get(`${account}/beta/kid`)?.parent).toBe(`${account}/alpha/y`);
       expect(listed.get(`${account}/alpha/own`)?.parent).toBe(`${account}/alpha/x`);
+      await alpha.result("mirror", { endpoints: [view("moved", { was: "c" }), view("c")], full: false });
+      const reused = await ids();
+      expect(reused.get(`${account}/alpha/moved`)).toBe(before.get(`${account}/alpha/c`));
+      expect(reused.get(`${account}/alpha/c`)).toBeDefined();
+      expect(reused.get(`${account}/alpha/c`)).not.toBe(before.get(`${account}/alpha/c`));
     });
   });
 

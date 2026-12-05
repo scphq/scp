@@ -112,7 +112,8 @@ impl AccountHub {
             }
             let named = original
                 .iter()
-                .find(|e| e.machine == c.machine && e.handle == name);
+                .find(|e| e.machine == c.machine && e.handle == name)
+                .filter(|e| !moves.values().any(|id| id == &e.id));
             let old = moves
                 .get(&name)
                 .and_then(|id| original.iter().find(|e| &e.id == id))

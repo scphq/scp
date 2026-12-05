@@ -78,8 +78,17 @@ impl AccountHub {
             )],
             ..HubWrite::default()
         };
+        if let Some(m) = &bound {
+            changes
+                .require_machines
+                .push((name.into(), Some(m.token_id.clone())));
+        }
+        changes.require_endpoints.extend(
+            rows.iter()
+                .map(|e| (e.id.clone(), e.machine.clone(), e.handle.clone())),
+        );
         Self::retire(rows, true, &mut changes);
-        self.store.hub_write(&self.account_id, changes).await?;
+        self.write_bound(changes).await?;
         let keys:Vec<_>=self.connections.iter().filter(|(key,c)|key.as_str()!=id&&c.machine==name&&(c.role=="bridge"||!c.endpoint.is_empty())).map(|(key,c)|{if let Some(s)=&c.socket{s.finish(Closure{code:1008,reason:"machine released".into(),notification:Some(json!({"jsonrpc":"2.0","method":"revoked","params":{"reason":"machine released"}}).to_string())});}key.clone()}).collect();
         for key in keys {
             self.connections.remove(&key);
