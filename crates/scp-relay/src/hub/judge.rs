@@ -588,7 +588,7 @@ impl AccountHub {
         if self.judge_setup.is_none() {
             return Err(no_judge());
         }
-        let endpoints = self.endpoints().await?;
+        let endpoints = self.all_endpoints().await?;
         let holds = self.store.holds(&self.account_id, state, 200).await?;
         Ok(
             json!({"holds":holds.iter().map(|h|hold_view(&self.handle,&endpoints,h)).collect::<Vec<_>>()}),
@@ -719,7 +719,7 @@ impl AccountHub {
             ),
         )
         .await?;
-        let endpoints = self.endpoints().await?;
+        let endpoints = self.all_endpoints().await?;
         let resolved = self
             .store
             .hold(&self.account_id, id)
