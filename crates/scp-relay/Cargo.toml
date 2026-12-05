@@ -19,8 +19,8 @@ name = "scp-relay"
 path = "src/main.rs"
 
 [dependencies]
-scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=0.5.0", features = ["judge"] }
-scp-relay-store = { path = "../scp-relay-store", version = "=0.5.0" }
+scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=0.6.0", features = ["judge"] }
+scp-relay-store = { path = "../scp-relay-store", version = "=0.6.0" }
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true

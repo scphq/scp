@@ -2317,7 +2317,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scp-broker"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "scp-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "indexmap",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "scp-dev-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "scp-mcp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "libc",
@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "scp-relay-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "scp-relay-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "rand 0.8.5",
@@ -2448,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "scp-swarm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "libc",
