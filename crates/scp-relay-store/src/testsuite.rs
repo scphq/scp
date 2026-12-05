@@ -495,6 +495,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
             r#"{"waking_until":5,"rules":{"waking_until":null}}"#,
         ),
         ("idle", "w2", r#"{"waking_until":null}"#),
+        ("nul", "w3", r#"{"labels":{"k":"a\u0000b"}}"#),
     ] {
         s.put_endpoint(
             "a",
@@ -518,7 +519,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
         .collect();
     assert_eq!(waking, ["waking"]);
     assert_eq!(s.endpoints_waking("a", None).await.unwrap().len(), 1);
-    for id in ["waking", "idle"] {
+    for id in ["waking", "idle", "nul"] {
         s.remove_endpoint("a", id).await.unwrap();
     }
     let many: Vec<String> = (0..1200)

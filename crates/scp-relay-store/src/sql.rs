@@ -1163,9 +1163,7 @@ impl<T: Backend> RelayStore for T {
     async fn endpoints_waking(&self, a: &str, m: Option<&str>) -> Result<Vec<Endpoint>> {
         let waking = match self.db() {
             Database::Sqlite(_) => "json_extract(fields,'$.waking_until') IS NOT NULL",
-            Database::Postgres(_) => {
-                "(fields::jsonb->'waking_until') IS NOT NULL AND (fields::jsonb->'waking_until') <> 'null'::jsonb"
-            }
+            Database::Postgres(_) => "(fields::json->>'waking_until') IS NOT NULL",
         };
         match m {
             Some(m) => self.db().all(&format!("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 AND {waking} ORDER BY machine,handle,id"), args![a, m]).await,
