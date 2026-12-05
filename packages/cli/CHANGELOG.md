@@ -1,5 +1,13 @@
 # @scp-dev/cli
 
+## 1.9.2
+
+### Patch Changes
+
+- 38f9164: `swarm muse` names a `muse serve` that fails with its stderr even when serve closes its pipes before it exits. It reported the closed pipe instead (`swarm: write EPIPE` or `muse serve closed`), on both engines. It now waits for serve to exit and says `muse serve failed` with what serve wrote. Under Node, the TypeScript CLI also keeps its exit code when the reader of its stderr has gone; an unhandled `EPIPE` on stderr used to turn any exit into 1.
+- 38f9164: The native `swarm spawn` keeps reading a harness's output while up to 16 KiB of it waits for a slow reader, as the TypeScript CLI does, so the handback holds what the harness wrote even when the reader stops reading. It read the next chunk only after the previous one was written on, so a harness whose output arrived in two reads lost the second from its handback once the drain ran out.
+- 38f9164: `swarm spawn --fg` passes a signal on to the harness even when it comes just after the harness started, while the CLI is still setting up the run. The TypeScript CLI began listening for SIGINT, SIGQUIT, SIGTERM and SIGHUP only after the harness was running, so a signal in between ended the CLI and left the harness running without it. The router that hands a command to the native swarm as a child listens before it starts that child too.
+
 ## 1.9.1
 
 ### Patch Changes
