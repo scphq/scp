@@ -488,6 +488,39 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
             .unwrap()
             .is_empty()
     );
+    for (id, handle, fields) in [
+        (
+            "waking",
+            "w1",
+            r#"{"waking_until":5,"rules":{"waking_until":null}}"#,
+        ),
+        ("idle", "w2", r#"{"waking_until":null}"#),
+    ] {
+        s.put_endpoint(
+            "a",
+            Endpoint {
+                id: id.into(),
+                handle: handle.into(),
+                token_hash: None,
+                fields: fields.into(),
+                ..ep.clone()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let waking: Vec<String> = s
+        .endpoints_waking("a", Some("laptop"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(waking, ["waking"]);
+    assert_eq!(s.endpoints_waking("a", None).await.unwrap().len(), 1);
+    for id in ["waking", "idle"] {
+        s.remove_endpoint("a", id).await.unwrap();
+    }
     let many: Vec<String> = (0..1200)
         .map(|i| format!("h{i}"))
         .chain([ep.handle.clone()])

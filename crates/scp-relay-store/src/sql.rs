@@ -1161,9 +1161,15 @@ impl<T: Backend> RelayStore for T {
         match m {Some(m)=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 ORDER BY machine,handle,id",args![a,m]).await,None=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 ORDER BY machine,handle,id",args![a]).await}
     }
     async fn endpoints_waking(&self, a: &str, m: Option<&str>) -> Result<Vec<Endpoint>> {
+        let waking = match self.db() {
+            Database::Sqlite(_) => "json_extract(fields,'$.waking_until') IS NOT NULL",
+            Database::Postgres(_) => {
+                "(fields::jsonb->'waking_until') IS NOT NULL AND (fields::jsonb->'waking_until') <> 'null'::jsonb"
+            }
+        };
         match m {
-            Some(m) => self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 AND fields LIKE '%\"waking_until\":%' AND fields NOT LIKE '%\"waking_until\":null%' ORDER BY machine,handle,id", args![a, m]).await,
-            None => self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND fields LIKE '%\"waking_until\":%' AND fields NOT LIKE '%\"waking_until\":null%' ORDER BY machine,handle,id", args![a]).await,
+            Some(m) => self.db().all(&format!("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 AND {waking} ORDER BY machine,handle,id"), args![a, m]).await,
+            None => self.db().all(&format!("SELECT payload FROM endpoints WHERE account_id=$1 AND {waking} ORDER BY machine,handle,id"), args![a]).await,
         }
     }
     async fn endpoints_named(&self, a: &str, m: &str, handles: &[String]) -> Result<Vec<Endpoint>> {

@@ -447,13 +447,20 @@ impl AccountHub {
             .iter()
             .map(|e| format!("{}/{}", e.machine, e.handle))
             .collect();
+        let edges = |machine: &str, f: &Value| {
+            let mut next = Vec::new();
+            if let Some(p) = f["parent_ep"].as_str() {
+                next.push(format!("{machine}/{p}"));
+            }
+            if let Some(p) = f["parent_addr"].as_str() {
+                next.push(p.to_owned());
+            }
+            next
+        };
         let mut wanted: Vec<String> = parsed
             .values()
-            .filter_map(|(raw, _)| raw["parent_addr"].as_str().map(str::to_owned))
-            .chain(
-                rows.iter()
-                    .filter_map(|e| fields(e)["parent_addr"].as_str().map(str::to_owned)),
-            )
+            .flat_map(|(raw, _)| edges(machine, raw))
+            .chain(rows.iter().flat_map(|e| edges(&e.machine, &fields(e))))
             .collect();
         for _ in 0..128 {
             wanted.retain(|key| !held.contains(key));
@@ -476,12 +483,7 @@ impl AccountHub {
                     .endpoints_named(&self.account_id, &m, &handles)
                     .await?
                 {
-                    let f = fields(&e);
-                    if let Some(p) = f["parent_ep"].as_str() {
-                        wanted.push(format!("{}/{p}", e.machine));
-                    } else if let Some(p) = f["parent_addr"].as_str() {
-                        wanted.push(p.to_owned());
-                    }
+                    wanted.extend(edges(&e.machine, &fields(&e)));
                     rows.push(e);
                 }
             }
