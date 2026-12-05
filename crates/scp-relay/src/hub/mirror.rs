@@ -73,7 +73,14 @@ impl AccountHub {
                 sync = None;
             }
         }
-        let original = self.endpoints().await?;
+        let renames_any = parsed
+            .values()
+            .any(|(raw, _)| !string(raw, "was").is_empty());
+        let original = if renames_any || self.limits.cap("endpoints").is_some() {
+            self.endpoints().await?
+        } else {
+            self.mirror_rows(&c.machine, &parsed, full).await?
+        };
         let mut endpoints = original.clone();
         let at: HashMap<&str, usize> = original
             .iter()
@@ -385,17 +392,19 @@ impl AccountHub {
         if full || !announced.is_empty() {
             self.announce(&c.machine, announced, full, false).await?;
         }
+        let mut events = Vec::new();
         for v in &notifications {
             let before = by_id(v["id"].as_str().unwrap_or_default());
             if before.is_none_or(|e| fields(e)["presence"] != v["presence"])
                 || v.get("was").is_some()
             {
-                self.fleet(json!({"type":"presence","machine":c.machine,"endpoint":v["address"],"presence":v["presence"],"harness":v["harness"],"labels":v["labels"]}));
+                events.push(json!({"type":"presence","machine":c.machine,"endpoint":v["address"],"presence":v["presence"],"harness":v["harness"],"labels":v["labels"]}));
             }
             if before.is_some_and(|e| fields(e)["status"] != v["status"]) {
-                self.fleet(json!({"type":"status","machine":c.machine,"endpoint":v["address"],"status":v["status"]}));
+                events.push(json!({"type":"status","machine":c.machine,"endpoint":v["address"],"status":v["status"]}));
             }
         }
+        self.fleet_many(events);
         if full
             || notifications.iter().any(|v| {
                 v.get("was").is_some() || by_id(v["id"].as_str().unwrap_or_default()).is_none()
@@ -407,6 +416,82 @@ impl AccountHub {
         Ok(json!({"changed":notifications.len()}))
     }
 }
+impl AccountHub {
+    /// The rows a mirror without renames reads, by index: the rows its views name and their parents
+    /// (every row of the machine for a full one, whose sweep reads them all), and the rows their
+    /// `parent_addr` links lead through, so its cost follows the mirror and not the account
+    async fn mirror_rows(
+        &self,
+        machine: &str,
+        parsed: &BTreeMap<String, (Value, Value)>,
+        full: bool,
+    ) -> Result<Vec<Endpoint>> {
+        let mut rows = if full {
+            self.store
+                .endpoints(&self.account_id, Some(machine))
+                .await?
+        } else {
+            let mut handles: std::collections::BTreeSet<String> = parsed.keys().cloned().collect();
+            for (raw, _) in parsed.values() {
+                if let Some(parent) = raw["parent_ep"].as_str() {
+                    handles.insert(parent.to_owned());
+                }
+            }
+            let handles: Vec<String> = handles.into_iter().collect();
+            self.store
+                .endpoints_named(&self.account_id, machine, &handles)
+                .await?
+        };
+        rows.retain(|e| !super::retired(e));
+        let mut held: HashSet<String> = rows
+            .iter()
+            .map(|e| format!("{}/{}", e.machine, e.handle))
+            .collect();
+        let edges = |machine: &str, f: &Value| {
+            let mut next = Vec::new();
+            if let Some(p) = f["parent_ep"].as_str() {
+                next.push(format!("{machine}/{p}"));
+            }
+            if let Some(p) = f["parent_addr"].as_str() {
+                next.push(p.to_owned());
+            }
+            next
+        };
+        let mut wanted: Vec<String> = parsed
+            .values()
+            .flat_map(|(raw, _)| edges(machine, raw))
+            .chain(rows.iter().flat_map(|e| edges(&e.machine, &fields(e))))
+            .collect();
+        for _ in 0..128 {
+            wanted.retain(|key| !held.contains(key));
+            if wanted.is_empty() {
+                break;
+            }
+            let mut by_machine: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for key in wanted.drain(..) {
+                if let Some((m, h)) = key.rsplit_once('/') {
+                    by_machine
+                        .entry(m.to_owned())
+                        .or_default()
+                        .push(h.to_owned());
+                }
+                held.insert(key);
+            }
+            for (m, handles) in by_machine {
+                for e in self
+                    .store
+                    .endpoints_named(&self.account_id, &m, &handles)
+                    .await?
+                {
+                    wanted.extend(edges(&e.machine, &fields(&e)));
+                    rows.push(e);
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
 fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
     if !v.is_object() {
         return Err(invalid("an endpoint is an object"));

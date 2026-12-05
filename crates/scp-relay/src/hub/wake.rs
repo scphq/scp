@@ -224,7 +224,13 @@ impl AccountHub {
             }
         }
         let mut ended = Vec::new();
-        for mut e in self.endpoints().await? {
+        for mut e in self
+            .store
+            .endpoints_waking(&self.account_id, machine)
+            .await?
+            .into_iter()
+            .filter(|e| !super::retired(e))
+        {
             let mut f = fields(&e);
             if machine.is_none_or(|name| name == e.machine) && f["waking_until"].is_number() {
                 f.as_object_mut().unwrap().remove("waking_until");

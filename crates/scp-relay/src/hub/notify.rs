@@ -396,17 +396,29 @@ impl AccountHub {
             .filter(|e| kept.contains(e.id.as_str()))
             .collect()
     }
-    pub(super) fn notification(socket: &SocketHandle, method: &str, params: &Value) {
-        socket.send(json!({"jsonrpc":"2.0","method":method,"params":params}).to_string());
+    pub(super) fn fleet(&self, event: Value) {
+        self.fleet_many(vec![event]);
     }
-    pub(super) fn fleet(&self, mut event: Value) {
-        event["at"] = json!(iso(crate::now_ms()));
-        if let Some(dash) = super::dashboard::dashboard_event(&event) {
-            let _ = self.dashboard.send(dash);
+    /// fleet events of one call, queued on each watcher as one slot, so a mirror of many rows cannot fill a
+    /// watcher's queue and close it as a slow client
+    pub(super) fn fleet_many(&self, events: Vec<Value>) {
+        if events.is_empty() {
+            return;
         }
+        let at = json!(iso(crate::now_ms()));
+        let frames: Vec<String> = events
+            .into_iter()
+            .map(|mut event| {
+                event["at"] = at.clone();
+                if let Some(dash) = super::dashboard::dashboard_event(&event) {
+                    let _ = self.dashboard.send(dash);
+                }
+                json!({"jsonrpc":"2.0","method":"fleet","params":event}).to_string()
+            })
+            .collect();
         for c in self.connections.values().filter(|c| c.watching) {
             if let Some(s) = &c.socket {
-                Self::notification(s, "fleet", &event);
+                s.send_many(frames.clone());
             }
         }
     }
@@ -549,9 +561,12 @@ impl AccountHub {
                     .announce(&c.machine, updated.clone(), false, false)
                     .await;
             }
-            for view in updated {
-                self.fleet(json!({"type":"presence","machine":c.machine,"endpoint":view["address"],"presence":view["presence"]}));
-            }
+            self.fleet_many(
+                updated
+                    .iter()
+                    .map(|view| json!({"type":"presence","machine":c.machine,"endpoint":view["address"],"presence":view["presence"]}))
+                    .collect(),
+            );
             for endpoint in &adopted {
                 if let Ok(pending) = self.pending(endpoint, 0).await {
                     let _ = self.push(&pending).await;

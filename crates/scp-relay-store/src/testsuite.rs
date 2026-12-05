@@ -477,6 +477,60 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(s.endpoints("a", None).await.unwrap(), vec![ep.clone()]);
     assert!(s.endpoints("a", Some("other")).await.unwrap().is_empty());
     assert_eq!(
+        s.endpoints_named("a", "laptop", &[ep.handle.clone(), "absent".into()])
+            .await
+            .unwrap(),
+        vec![ep.clone()]
+    );
+    assert!(
+        s.endpoints_named("a", "other", std::slice::from_ref(&ep.handle))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (id, handle, fields) in [
+        (
+            "waking",
+            "w1",
+            r#"{"waking_until":5,"rules":{"waking_until":null}}"#,
+        ),
+        ("idle", "w2", r#"{"waking_until":null}"#),
+        ("nul", "w3", r#"{"labels":{"k":"a\u0000b"}}"#),
+    ] {
+        s.put_endpoint(
+            "a",
+            Endpoint {
+                id: id.into(),
+                handle: handle.into(),
+                token_hash: None,
+                fields: fields.into(),
+                ..ep.clone()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let waking: Vec<String> = s
+        .endpoints_waking("a", Some("laptop"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(waking, ["waking"]);
+    assert_eq!(s.endpoints_waking("a", None).await.unwrap().len(), 1);
+    for id in ["waking", "idle", "nul"] {
+        s.remove_endpoint("a", id).await.unwrap();
+    }
+    let many: Vec<String> = (0..1200)
+        .map(|i| format!("h{i}"))
+        .chain([ep.handle.clone()])
+        .collect();
+    assert_eq!(
+        s.endpoints_named("a", "laptop", &many).await.unwrap(),
+        vec![ep.clone()]
+    );
+    assert_eq!(
         s.endpoints("b", None)
             .await
             .unwrap()

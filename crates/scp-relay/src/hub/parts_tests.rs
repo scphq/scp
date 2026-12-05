@@ -289,3 +289,94 @@ fn a_list_past_one_part_names_only_rows_already_sent_and_a_delta_keeps_its_renam
     assert_eq!(together[0], "acme/m/a2500");
     assert_eq!(together.len(), 3);
 }
+
+#[tokio::test]
+async fn a_watcher_gets_a_big_mirror_s_fleet_events_without_filling_its_queue() {
+    let (hub, g) = super::tests::fixture().await;
+    let (account, id, _rx) = bridge(&hub, &g, "big").await;
+    let watcher = crate::random("socket_");
+    let (texts, mut rx) = mpsc::channel(32);
+    let (close, closed) = watch::channel(None);
+    account.lock().await.connections.insert(
+        watcher.clone(),
+        Connection {
+            grant: Some(g.clone()),
+            socket: Some(SocketHandle { texts, close }),
+            ..Connection::default()
+        },
+    );
+    for (n, (method, params)) in [
+        (
+            "hello",
+            json!({"protocol":"scp/1","bridge":true,"machine":"watcher"}),
+        ),
+        ("watch", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let answer = hub
+            .call(
+                &account,
+                &watcher,
+                request(n as i64 + 1, method, params),
+                false,
+            )
+            .await;
+        assert!(answer.get("error").is_none(), "{answer}");
+    }
+    while rx.try_recv().is_ok() {}
+    mirror(&hub, &account, &id, &rows(200, 30), "s1").await;
+    assert!(closed.borrow().is_none());
+    let events = frames(&mut rx)
+        .into_iter()
+        .filter(|f| f["method"] == "fleet" && f["params"]["type"] == "presence")
+        .count();
+    assert_eq!(events, 230);
+}
+
+#[tokio::test]
+async fn a_delta_that_closes_a_link_cycle_through_a_row_it_does_not_name_drops_the_link() {
+    let (hub, g) = super::tests::fixture().await;
+    let (account, id, _rx) = bridge(&hub, &g, "host").await;
+    let view = |handle: &str, extra: Value| {
+        let mut v = json!({"address":format!("me/{handle}"),"kind":"agent","presence":"online","harness":"cli","tree":handle,"parent_ep":null,"depth":0});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v
+    };
+    let call = |n: i64, params: Value| request(n, "mirror", params);
+    let first = hub
+        .call(
+            &account,
+            &id,
+            call(
+                2,
+                json!({"endpoints":[view("a", json!({})), view("c", json!({"parent_addr":"host/a"})), view("b", json!({"tree":"c","parent_ep":"c","depth":1}))],"full":true}),
+            ),
+            false,
+        )
+        .await;
+    assert!(first.get("error").is_none(), "{first}");
+    let delta = hub
+        .call(
+            &account,
+            &id,
+            call(
+                3,
+                json!({"endpoints":[view("a", json!({"parent_addr":"host/b"})), view("b", json!({"tree":"c","parent_ep":"c","depth":1}))]}),
+            ),
+            false,
+        )
+        .await;
+    assert!(delta.get("error").is_none(), "{delta}");
+    let held = account.lock().await;
+    let rows = held
+        .store
+        .endpoints(&held.account_id, Some("host"))
+        .await
+        .unwrap();
+    let a = rows.iter().find(|e| e.handle == "a").unwrap();
+    assert!(fields(a)["parent_addr"].is_null(), "{}", a.fields);
+}
