@@ -213,11 +213,9 @@ async fn refuse_and_redact_verdicts_apply_and_audit_without_bodies() {
     let j = judged(model, true).await;
     let refused = j.send(json!({"to":"direct/agent","body":"the plan"})).await;
     assert_eq!(refused["error"]["data"]["code"], "judge_refused");
-    assert!(
-        refused["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("the relay judge refused this message (local; private): ")
+    assert_eq!(
+        refused["error"]["data"],
+        json!({"code":"judge_refused","side":"local","categories":["private"],"reason":"model reason"})
     );
     let redacted = j
         .send(json!({"to":"direct/agent","body":"about Project Falcon today"}))

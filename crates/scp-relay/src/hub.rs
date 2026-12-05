@@ -106,7 +106,9 @@ mod dashboard;
 mod guards;
 mod hello;
 mod judge;
-pub use judge::{JudgeSetup, Review, hold as stored_hold, holds as stored_holds};
+pub use judge::{
+    JudgeSetup, Review, hold as stored_hold, holds as stored_holds, hub_credential_key,
+};
 mod limits;
 mod machines;
 mod mirror;
@@ -172,6 +174,8 @@ pub struct AccountHub {
     owner: std::sync::Weak<Mutex<AccountHub>>,
     judge: scp_core::judge::JudgeGate,
     judge_setup: Option<Arc<JudgeSetup>>,
+    /// credentials this process saw say hello on the hub, and so recorded as agent-side
+    hub_credentials: std::collections::HashSet<String>,
 }
 impl AccountHub {
     async fn initialize(&mut self) -> Result<()> {
@@ -225,7 +229,9 @@ impl AccountHub {
         p: &Value,
     ) -> Result<xacct::Dispatch> {
         if method == "hello" {
-            return self.hello(id, conn, p).await.map(xacct::Dispatch::Done);
+            let hello = self.hello(id, conn, p).await?;
+            self.mark_hub_credential(conn).await?;
+            return Ok(xacct::Dispatch::Done(hello));
         }
         if conn.role.is_empty() {
             return Err(Error::new("unauthorized", "call hello first"));
@@ -453,6 +459,7 @@ impl Hub {
                         dashboard: tokio::sync::broadcast::channel(256).0,
                         judge: judge::gate(&self.limits, self.judge.as_deref()),
                         judge_setup: self.judge.clone(),
+                        hub_credentials: std::collections::HashSet::new(),
                     })
                 })
             })

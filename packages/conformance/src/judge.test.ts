@@ -123,7 +123,7 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
     await judged(name, async ({ target, alpha, beta }) => {
       await target.judge("acme", true);
       const refused = await send(alpha, "the numbers STUB-REFUSE");
-      expect(refused.error?.data.code).toBe("judge_refused");
+      expect(refused.error?.data).toEqual({ code: "judge_refused", side: "local", categories: ["private"], reason: "the stub decided" } as never);
       expect(refused.error?.message).toStartWith("the relay judge refused this message (local; private): ");
       const redacted = (await send(alpha, "about Falcon STUB-REDACT")).result as SendResult & { redacted?: unknown };
       expect(redacted.redacted).toEqual({ n: 1, kinds: ["private"] });

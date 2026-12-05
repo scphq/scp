@@ -266,7 +266,28 @@ impl Review {
     }
 }
 
+/// The state key that records a credential which said hello on the hub: an agent-side credential, which reviews no holds.
+pub fn hub_credential_key(credential_id: &str) -> String {
+    format!("hub_credential:{credential_id}")
+}
+
 impl AccountHub {
+    pub(super) async fn mark_hub_credential(&mut self, conn: &Connection) -> Result<()> {
+        let Some(grant) = &conn.grant else {
+            return Ok(());
+        };
+        if self.hub_credentials.contains(&grant.token_id) {
+            return Ok(());
+        }
+        let key = hub_credential_key(&grant.token_id);
+        if self.store.state(&self.account_id, &key).await?.is_none() {
+            self.store
+                .put_state(&self.account_id, &key, Some("true"))
+                .await?;
+        }
+        self.hub_credentials.insert(grant.token_id.clone());
+        Ok(())
+    }
     async fn judging(&self) -> Result<bool> {
         Ok(self.judge_setup.is_some() && self.store.judge_enabled(&self.account_id).await?)
     }
@@ -411,13 +432,17 @@ impl AccountHub {
                 } else {
                     verdict.categories.join(", ")
                 };
-                Err(Error::new(
+                let mut error = Error::new(
                     "judge_refused",
                     &format!(
                         "the relay judge refused this message (local; {categories}): {}",
                         verdict.reason
                     ),
-                ))
+                );
+                error.details = Some(
+                    json!({"side":"local","categories":verdict.categories,"reason":verdict.reason}),
+                );
+                Err(error)
             }
             "hold" => self.hold(c, from, p, &verdict, &to, ttl, detail).await,
             "redact" => {

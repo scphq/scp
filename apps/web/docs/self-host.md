@@ -361,8 +361,8 @@ own beyond the `pairPer*` and `treePer*` rates, and no cap on held messages. The
 released, so other calls of the account go on while it reads. Messages to other accounts are not judged here.
 
 A held message reaches its sender as `held {hold_id, side: "local"}` and waits. Owners and admins list, release or refuse
-it through the API, with a credential of their own (one no machine links with, so an agent cannot use its machine's
-credential to review its own holds), or the operator from the shell while the relay runs:
+it through the API, with a credential of their own that never connected to the hub (so an agent cannot review its own
+holds with its machine's credential), or the operator from the shell while the relay runs:
 
 ```sh
 scp-relay holds list --account acme --state held
