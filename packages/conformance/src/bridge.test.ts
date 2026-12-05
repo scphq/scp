@@ -69,6 +69,39 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     if (errors.length) throw new AggregateError(errors, "fixture cleanup failed");
   });
 
+  test("a broker keeps each proxy row's id when another machine swaps two handles in one delta", async () => {
+    const alpha = await Wire.connect(target.url, token);
+    sockets.push(alpha);
+    await alpha.hello({ machine: "alpha", bridge: true });
+    const mirrored = (handle: string, title: string, was?: string) => ({
+      address: `me/${handle}`,
+      kind: "agent",
+      harness: "cli",
+      presence: "online",
+      tree: handle,
+      parent_ep: null,
+      depth: 0,
+      title,
+      ...(was ? { was } : {}),
+    });
+    await alpha.result("mirror", { endpoints: [mirrored("x", "X"), mirrored("y", "Y")], full: true });
+    type Proxy = { id: string; address: string; title: string | null };
+    const proxy = (rows: Proxy[], handle: string) => rows.find((row) => row.address.endsWith(`/alpha/${handle}`));
+    const rows = async () => (await desk.list()) as unknown as Proxy[];
+    const before = await waitFor(async () => {
+      const listed = await rows();
+      return proxy(listed, "x") && proxy(listed, "y") && listed;
+    }, "proxy rows");
+    const [x, y] = [proxy(before, "x")!, proxy(before, "y")!];
+    await alpha.result("mirror", { endpoints: [mirrored("y", "X", "x"), mirrored("x", "Y", "y")], full: false });
+    const after = await waitFor(async () => {
+      const listed = await rows();
+      return proxy(listed, "y")?.title === "X" && proxy(listed, "x")?.title === "Y" && listed;
+    }, "swapped proxy rows");
+    expect(proxy(after, "y")).toMatchObject({ id: x.id, title: "X" });
+    expect(proxy(after, "x")).toMatchObject({ id: y.id, title: "Y" });
+  });
+
   test("cloud status shows a linked broker's link in one shape", async () => {
     const m = machine("laptop");
     await m.start();
