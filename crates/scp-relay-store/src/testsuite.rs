@@ -1865,7 +1865,8 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
             .map(|a| a.id)
             .collect::<Vec<_>>(),
         ["a"]
-    );    let mut resolved = claimed;
+    );
+    let mut resolved = claimed;
     resolved.state = "released".into();
     resolved.by = Some("owner".into());
     resolved.resolved_at = Some(50);
