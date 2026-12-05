@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process"
+import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { accessSync, appendFileSync, constants, fstatSync, readFileSync, statSync } from "node:fs"
 import { createRequire } from "node:module"
 import { constants as osConstants } from "node:os"
@@ -176,12 +176,14 @@ const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2
 
 /** runs `bin` as a child with this process's stdio, forwarding signals; leaves with its exit code, or dies of its signal */
 function handOver(bin: string, argv: string[], env: Env): Promise<never> {
-  const child = spawn(bin, argv, { stdio: "inherit", env: { ...env, SCP_CLI_PARENT: `${process.pid}:${process.ppid}` } as NodeJS.ProcessEnv })
+  let running: ChildProcess | undefined
   const forwards = FORWARDED.map((signal) => {
-    const forward = () => child.kill(signal)
+    const forward = () => running?.kill(signal)
     process.on(signal, forward)
     return () => process.off(signal, forward)
   })
+  const child = spawn(bin, argv, { stdio: "inherit", env: { ...env, SCP_CLI_PARENT: `${process.pid}:${process.ppid}` } as NodeJS.ProcessEnv })
+  running = child
   return new Promise<never>(() => {
     child.once("error", (error) => {
       process.stderr.write(`swarm: the native swarm ${bin} did not start: ${error.message}\n`)
