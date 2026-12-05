@@ -219,6 +219,63 @@ fn assigned_secret(s: &str) -> bool {
     })
 }
 
+/// Unix ms of an RFC 3339 date-time (`T` or `t`, a real date, seconds 00 to 59, a fraction cut to
+/// milliseconds, `Z`, `z` or `+hh:mm`/`-hh:mm`), or None for anything else.
+pub(super) fn timestamp(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let digits = |part: &[u8]| -> Option<i64> {
+        part.iter().try_fold(0i64, |n, d| {
+            d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0'))
+        })
+    };
+    let (year, month, day) = (digits(&b[0..4])?, digits(&b[5..7])?, digits(&b[8..10])?);
+    let (hour, minute, second) = (digits(&b[11..13])?, digits(&b[14..16])?, digits(&b[17..19])?);
+    let mut rest = &b[19..];
+    let mut ms = 0;
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let len = fraction.iter().take_while(|d| d.is_ascii_digit()).count();
+        if len == 0 {
+            return None;
+        }
+        let mut cut = [b'0'; 3];
+        for (slot, d) in cut.iter_mut().zip(&fraction[..len]) {
+            *slot = *d;
+        }
+        ms = digits(&cut)?;
+        rest = &fraction[len..];
+    }
+    let offset = match rest {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h @ .., b':', m1, m2] if h.len() == 2 => {
+            let (h, m) = (digits(h)?, digits(&[*m1, *m2])?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            (h * 60 + m) * if *sign == b'-' { -1 } else { 1 }
+        }
+        _ => return None,
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let date = time::Date::from_calendar_date(
+        i32::try_from(year).ok()?,
+        time::Month::try_from(u8::try_from(month).ok()?).ok()?,
+        u8::try_from(day).ok()?,
+    )
+    .ok()?;
+    let days = i64::from(date.to_julian_day()) - 2_440_588;
+    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000 + ms - offset * 60_000)
+}
 pub(super) fn no_secret(s: &str) -> Result<()> {
     if secret(s) {
         Err(Error::new(
@@ -287,5 +344,42 @@ mod tests {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
+    }
+    #[test]
+    fn timestamps_are_rfc3339_date_times() {
+        let at = 1_764_928_800_000;
+        for (text, ms) in [
+            ("2025-12-05T10:00:00Z", at),
+            ("2025-12-05t10:00:00z", at),
+            ("2025-12-05T10:00:00.5Z", at + 500),
+            ("2025-12-05T10:00:00.123456789Z", at + 123),
+            ("2025-12-05T12:30:00+02:30", at),
+            ("2025-12-05T08:00:00-02:00", at),
+            ("2024-02-29T00:00:00Z", 1_709_164_800_000),
+            ("1970-01-01T00:00:00Z", 0),
+        ] {
+            assert_eq!(super::timestamp(text), Some(ms), "{text}");
+        }
+        for text in [
+            "2025-12-05",
+            "2025-12-05T10:00:00",
+            "2025-12-05 10:00:00Z",
+            "2025-12-05T10:00Z",
+            "2025-12-05T10:00:00.Z",
+            "2025-12-05T10:00:60Z",
+            "2025-12-05T24:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2025-13-01T00:00:00Z",
+            "2025-00-01T00:00:00Z",
+            "2025-12-00T00:00:00Z",
+            "2025-12-05T10:00:00+2:00",
+            "2025-12-05T10:00:00+0200",
+            "2025-12-05T10:00:00+24:00",
+            "Dec 5 2025 10:00:00 GMT",
+            "yesterday",
+            "",
+        ] {
+            assert_eq!(super::timestamp(text), None, "{text}");
+        }
     }
 }

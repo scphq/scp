@@ -67,11 +67,12 @@ impl AccountHub {
             return Err(Error::new("unauthorized", "cannot release this machine"));
         }
         let rows = self.store.endpoints(&self.account_id, Some(name)).await?;
-        let changes = HubWrite {
-            remove_endpoints: rows.iter().map(|e| e.id.clone()).collect(),
+        let count = rows.len();
+        let mut changes = HubWrite {
             remove_machines: vec![name.into()],
             ..HubWrite::default()
         };
+        Self::retire(rows, true, &mut changes);
         self.store.hub_write(&self.account_id, changes).await?;
         let keys:Vec<_>=self.connections.iter().filter(|(key,c)|key.as_str()!=id&&c.machine==name&&(c.role=="bridge"||!c.endpoint.is_empty())).map(|(key,c)|{if let Some(s)=&c.socket{s.finish(Closure{code:1008,reason:"machine released".into(),notification:Some(json!({"jsonrpc":"2.0","method":"revoked","params":{"reason":"machine released"}}).to_string())});}key.clone()}).collect();
         for key in keys {
@@ -79,7 +80,7 @@ impl AccountHub {
         }
         self.syncs.remove(name);
         self.announce(name, vec![], true, true).await?;
-        Ok(json!({"removed":name,"endpoints":rows.len()}))
+        Ok(json!({"removed":name,"endpoints":count}))
     }
 }
 

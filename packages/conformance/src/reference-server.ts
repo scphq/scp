@@ -514,13 +514,14 @@ const server = Bun.serve<Data>({
       return new Response(result.body === null ? null : JSON.stringify(result.body), { status: result.status, headers: result.headers });
     }
     if (path === "/v1/relay/ws") {
-      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return Response.json({ error: "upgrade_required" }, { status: 426 });
+      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
+        return Response.json({ error: "upgrade_required", message: "The hub is a WebSocket." }, { status: 426 });
       if (state.hub.full()) return Response.json({ error: "too_many_sockets" }, { status: 429 });
       if (stopping) return Response.json({ error: "unavailable" }, { status: 503 });
       if (srv.upgrade(request, { data: { account: token.account, grant: grant(token) } })) return;
-      return Response.json({ error: "upgrade_required" }, { status: 426 });
+      return Response.json({ error: "upgrade_required", message: "The hub is a WebSocket." }, { status: 426 });
     }
-    if (request.method !== "POST") return Response.json({ error: "method_not_allowed" }, { status: 405 });
+    if (request.method !== "POST") return Response.json({ error: "method_not_allowed", message: "POST a JSON-RPC request." }, { status: 405 });
     let body: unknown;
     try {
       body = await request.json();
@@ -559,7 +560,7 @@ const server = Bun.serve<Data>({
         if (String(message) === "ping") ws.send("pong");
         return;
       }
-      await account(ws.data.account).hub.message(ws.data.socket!, String(message));
+      await account(ws.data.account).hub.message(ws.data.socket!, message);
     },
     close(ws) {
       if (ws.data.dashboard) {

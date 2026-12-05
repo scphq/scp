@@ -404,6 +404,18 @@ impl Transaction {
             )
             .await?;
         }
+        for endpoint in changes.drop_unread {
+            let held = self.rows("SELECT DISTINCT message_id FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL", args![a, &endpoint]).await?;
+            self.execute(
+                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL",
+                args![a, &endpoint],
+            )
+            .await?;
+            for row in held {
+                let id = row.text("message_id")?;
+                self.execute("DELETE FROM messages WHERE account_id=$1 AND id=$2 AND kind<>'request' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=$2) AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.account_id=$1 AND r.reply_to=$2)",args![a, &id]).await?;
+            }
+        }
         for id in changes.remove_endpoints {
             self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2)",args![a,&id]).await?;
             self.execute(

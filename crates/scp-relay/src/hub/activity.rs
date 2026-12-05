@@ -78,7 +78,6 @@ impl AccountHub {
             let Some(to) = e["to"].as_array().filter(|a| a.len() <= 64) else {
                 continue;
             };
-            self.observe(&from.id, at);
             let mut recipients = Vec::new();
             let mut addresses = Vec::new();
             for t in to {
@@ -104,6 +103,7 @@ impl AccountHub {
             if recipients.is_empty() {
                 continue;
             }
+            self.observe(&from.id, at);
             recorded += 1;
             let mut event = json!({"type":"message","machine":c.machine,"local":true,"kind":e["kind"],"from":self.address(from),"to":addresses});
             for key in ["id", "thread"] {
@@ -157,10 +157,8 @@ impl AccountHub {
         let f = fields(e);
         let mirrored = f["active_at"]
             .as_str()
-            .and_then(|s| {
-                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-            })
-            .map(|t| ((t.unix_timestamp_nanos() / 1_000_000) as i64).min(now));
+            .and_then(validation::timestamp)
+            .map(|t| t.min(now));
         let own = if e.token_hash.is_some() {
             e.created_at.max(e.last_seen.unwrap_or(i64::MIN))
         } else {

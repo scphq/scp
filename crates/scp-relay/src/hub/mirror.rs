@@ -195,13 +195,7 @@ impl AccountHub {
             }
             f["auth"] = json!("account+bridge");
             let online = matches!(string(&f, "presence"), "online" | "idle");
-            let parsed_seen = raw["last_seen"]
-                .as_str()
-                .and_then(|s| {
-                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-                        .ok()
-                })
-                .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64);
+            let parsed_seen = raw["last_seen"].as_str().and_then(validation::timestamp);
             let e = Endpoint {
                 id: old
                     .as_ref()
@@ -399,7 +393,6 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
     if !v.is_object() {
         return Err(invalid("an endpoint is an object"));
     }
-    no_secret(&v.to_string())?;
     let address = v["address"]
         .as_str()
         .ok_or_else(|| invalid("an endpoint needs an address"))?;
@@ -415,13 +408,9 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
     if let Some(at) = v["active_at"]
         .as_str()
         .filter(|_| kind == "agent")
-        .and_then(|s| {
-            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-        })
+        .and_then(validation::timestamp)
     {
-        f["active_at"] = json!(iso(
-            ((at.unix_timestamp_nanos() / 1_000_000) as i64).min(crate::now_ms())
-        ));
+        f["active_at"] = json!(iso(at.min(crate::now_ms())));
     }
     for (key, max) in [("harness", 32), ("model", 128), ("cwd", 1024)] {
         f[key] = text(v.get(key), key, max)?;
@@ -499,7 +488,12 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
             .unwrap_or(Value::Null);
     }
     no_secret(name)?;
-    no_secret(&json!([f["model"], f["cwd"], f["labels"], f["status"], f["title"]]).to_string())?;
+    for scanned in [&f["model"], &f["cwd"], &f["status"]["note"], &f["title"]] {
+        if let Some(text) = scanned.as_str() {
+            no_secret(text)?;
+        }
+    }
+    no_secret(&f["labels"].to_string())?;
     Ok((name.into(), f))
 }
 

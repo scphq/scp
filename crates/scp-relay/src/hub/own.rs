@@ -141,7 +141,7 @@ impl AccountHub {
                 &format!("no message {reference} that you sent"),
             )
         })?;
-        let rows = self.endpoints().await?;
+        let rows = self.all_endpoints().await?;
         let recipients: Vec<Value> = self
             .store
             .message_deliveries(&self.account_id, &message.id)

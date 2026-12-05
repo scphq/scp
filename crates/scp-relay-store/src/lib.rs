@@ -262,6 +262,10 @@ pub struct HubWrite {
     pub remove_endpoints: Vec<String>,
     /// Delete every delivery for these endpoints without deleting their rows.
     pub clear_inboxes: Vec<String>,
+    /// Delete the unacknowledged deliveries of these endpoints, then each of their
+    /// messages that is no request, has no delivery left and no reply. Acknowledged
+    /// deliveries and the rows stay.
+    pub drop_unread: Vec<String>,
     /// Machine bindings to upsert, clearing their tombstones.
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.

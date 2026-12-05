@@ -57,28 +57,23 @@ impl AccountHub {
                 .store
                 .endpoints(&self.account_id, Some(&m.name))
                 .await?;
-            self.store
-                .hub_write(
-                    &self.account_id,
-                    HubWrite {
-                        events: vec![(
-                            scp_relay_store::EventLog::Audit,
-                            scp_relay_store::Event {
-                                id: 0,
-                                at: now,
-                                kind: "machine_expire".into(),
-                                endpoint: None,
-                                reference: Some(m.name.clone()),
-                                detail: json!({"machine":m.name,"endpoints":rows.len()})
-                                    .to_string(),
-                            },
-                        )],
-                        remove_machines: vec![m.name.clone()],
-                        remove_endpoints: rows.into_iter().map(|e| e.id).collect(),
-                        ..HubWrite::default()
+            let mut changes = HubWrite {
+                events: vec![(
+                    scp_relay_store::EventLog::Audit,
+                    scp_relay_store::Event {
+                        id: 0,
+                        at: now,
+                        kind: "machine_expire".into(),
+                        endpoint: None,
+                        reference: Some(m.name.clone()),
+                        detail: json!({"machine":m.name,"endpoints":rows.len()}).to_string(),
                     },
-                )
-                .await?;
+                )],
+                remove_machines: vec![m.name.clone()],
+                ..HubWrite::default()
+            };
+            Self::retire(rows, false, &mut changes);
+            self.store.hub_write(&self.account_id, changes).await?;
             self.announce(&m.name, vec![], true, true).await?;
         }
         for tomb in self.store.tombstones(&self.account_id).await? {
@@ -94,16 +89,12 @@ impl AccountHub {
                 .store
                 .endpoints(&self.account_id, Some(&tomb.name))
                 .await?;
-            self.store
-                .hub_write(
-                    &self.account_id,
-                    HubWrite {
-                        remove_machines: vec![tomb.name.clone()],
-                        remove_endpoints: endpoints.into_iter().map(|e| e.id).collect(),
-                        ..HubWrite::default()
-                    },
-                )
-                .await?;
+            let mut changes = HubWrite {
+                remove_machines: vec![tomb.name.clone()],
+                ..HubWrite::default()
+            };
+            Self::retire(endpoints, true, &mut changes);
+            self.store.hub_write(&self.account_id, changes).await?;
             self.announce(&tomb.name, vec![], true, true).await?;
         }
         self.buckets.retain(|_, b| !b.full(now));

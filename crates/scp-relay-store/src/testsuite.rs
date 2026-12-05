@@ -699,9 +699,78 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
         assert_eq!(s.pairs("b", None, None, 0, local).await.unwrap().len(), 1);
     }
     reply_suite(s.clone()).await;
+    drop_unread_suite(s.clone()).await;
     hub_suite(s.clone()).await;
     limits_suite(s.clone()).await;
     judge_suite(s.clone()).await;
+}
+async fn drop_unread_suite(s: Arc<dyn RelayStore>) {
+    let to = |endpoint: &str| NewDelivery {
+        endpoint: endpoint.into(),
+        expires_at: 1000,
+        state: "{}".into(),
+    };
+    let read = s
+        .store_message("a", message("gone-read"), vec![to("gone")], None)
+        .await
+        .unwrap()[0]
+        .clone();
+    s.update_delivery(
+        "a",
+        Delivery {
+            acked_at: Some(200),
+            ..read.clone()
+        },
+    )
+    .await
+    .unwrap();
+    s.store_message("a", message("gone-unread"), vec![to("gone")], None)
+        .await
+        .unwrap();
+    s.store_message("a", message("gone-shared"), vec![to("gone"), to("kept")], None)
+        .await
+        .unwrap();
+    let mut asked = message("gone-asked");
+    asked.kind = "request".into();
+    s.store_message("a", asked, vec![to("gone")], None)
+        .await
+        .unwrap();
+    s.store_message("a", message("gone-answered"), vec![to("gone")], None)
+        .await
+        .unwrap();
+    let mut answer = message("gone-answer");
+    answer.kind = "reply".into();
+    answer.reply_to = Some("gone-answered".into());
+    s.store_message("a", answer, vec![to("kept")], None)
+        .await
+        .unwrap();
+    s.hub_write(
+        "a",
+        HubWrite {
+            drop_unread: vec!["gone".into()],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    let left: Vec<_> = s
+        .deliveries("a", "gone", 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message_id)
+        .collect();
+    assert_eq!(left, ["gone-read"]);
+    for (id, kept) in [
+        ("gone-read", true),
+        ("gone-unread", false),
+        ("gone-shared", true),
+        ("gone-asked", true),
+        ("gone-answered", true),
+    ] {
+        assert_eq!(s.message("a", id).await.unwrap().is_some(), kept, "{id}");
+    }
+    assert_eq!(s.message_deliveries("a", "gone-shared").await.unwrap().len(), 1);
 }
 async fn reply_suite(s: Arc<dyn RelayStore>) {
     let mut request = message("asked");

@@ -622,7 +622,11 @@ export class RelayHub {
   }
 
   /** one JSON-RPC text frame from a socket; replies and pushes go out through socket.send */
-  async message(socket: HubSocket, text: string): Promise<void> {
+  async message(socket: HubSocket, text: string | ArrayBuffer | ArrayBufferView): Promise<void> {
+    if (typeof text !== "string") {
+      this.write(socket, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "text frames required", data: { code: "invalid_params" } } })
+      return
+    }
     if (new TextEncoder().encode(text).length > this.limits.frameBytes) {
       this.write(socket, { jsonrpc: "2.0", id: null, error: rpcError(new RelayError("too_large", `a frame is at most ${this.limits.frameBytes} bytes`)) })
       socket.close(1009, "frame too large")
@@ -1224,6 +1228,11 @@ export class RelayHub {
       this.save(socket)
       return { ...info, ...(conn.machine ? { machine: conn.machine } : {}) }
     }
+    if (
+      [bridge, human, params.claim !== undefined, params.resume !== undefined].filter(Boolean).length > 1 ||
+      (params.resume !== undefined && typeof params.resume !== "string")
+    )
+      throw new RelayError("invalid_params", "a hello names one of bridge, human, claim or resume, and a resume is a token")
     const machine = named as string
     const base = { ...info, machine }
     if (bridge && this.transient.has(socket)) throw new RelayError("invalid_params", "a bridge connects over the WebSocket")

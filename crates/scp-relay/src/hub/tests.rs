@@ -840,3 +840,47 @@ async fn a_yielding_bridge_binds_only_a_machine_no_other_bridge_holds() {
     assert!(taken.get("error").is_none(), "{taken}");
     assert_eq!(newer_closing.borrow().as_ref().unwrap().code, 4000);
 }
+#[tokio::test]
+async fn a_rejected_relay_notice_sends_no_notice_back() {
+    let (hub, g) = fixture().await;
+    let (account, id, _rx) = bridge(&hub, &g, "alpha").await;
+    let mirrored = hub
+        .call(
+            &account,
+            &id,
+            request(2, "mirror", json!({"endpoints":[view("x")],"full":true})),
+            false,
+        )
+        .await;
+    assert!(mirrored.get("error").is_none(), "{mirrored}");
+    let h = account.lock().await;
+    let x = h
+        .endpoints()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.handle == "x")
+        .unwrap();
+    h.post_notice(Some(&x), false, "a relay notice", HubWrite::default())
+        .await
+        .unwrap();
+    let seq = h.store.deliveries(&h.account_id, &x.id, 0).await.unwrap()[0].seq;
+    drop(h);
+    let rejected = hub
+        .call(
+            &account,
+            &id,
+            request(3, "reject", json!({"seq":seq,"code":"policy"})),
+            false,
+        )
+        .await;
+    assert_eq!(rejected["result"], json!({"rejected":true}), "{rejected}");
+    let h = account.lock().await;
+    assert!(
+        h.store
+            .deliveries(&h.account_id, "system", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

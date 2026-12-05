@@ -181,7 +181,11 @@ impl AccountHub {
             return Ok(());
         }
         let mut changes = HubWrite::default();
-        for mut e in self.store.endpoints(&self.account_id, None).await? {
+        let rows = self.store.endpoints(&self.account_id, None).await?;
+        if !rows.iter().any(|e| e.kind == "human" && e.machine.is_empty()) {
+            changes.endpoints.push(human_row(crate::now_ms()));
+        }
+        for mut e in rows {
             let mut f = fields(&e);
             if f["presence"] != "hibernated" {
                 f["presence"] = json!("offline");
@@ -268,11 +272,54 @@ impl AccountHub {
         };
         result.map(xacct::Dispatch::Done)
     }
+    /// The account's endpoints, without the rows a released or expired machine retired.
     async fn endpoints(&self) -> Result<Vec<Endpoint>> {
+        let mut rows = self.all_endpoints().await?;
+        rows.retain(|e| !retired(e));
+        Ok(rows)
+    }
+    /// Every endpoint row, retired ones included: what the messages and deliveries they keep name.
+    async fn all_endpoints(&self) -> Result<Vec<Endpoint>> {
         Ok(self.store.endpoints(&self.account_id, None).await?)
+    }
+    /// Retires the rows of a machine that is released or expires: each leaves the machine under the
+    /// handle `_gone_<id>`, offline and without its resume token, keeping its id, the messages it sent
+    /// and the deliveries it read. With `queue`, its unread deliveries go, and each of their messages
+    /// that no other delivery, reply or request keeps.
+    fn retire(rows: Vec<Endpoint>, queue: bool, changes: &mut HubWrite) {
+        for mut e in rows {
+            let mut f = fields(&e);
+            f["presence"] = json!("offline");
+            e.fields = f.to_string();
+            e.handle = format!("{GONE}{}", e.id);
+            e.machine = String::new();
+            e.token_hash = None;
+            if queue {
+                changes.drop_unread.push(e.id.clone());
+            }
+            changes.endpoints.push(e);
+        }
     }
     fn account_name(&self) -> &str {
         &self.handle
+    }
+}
+/// The handle prefix of a retired row.
+const GONE: &str = "_gone_";
+fn retired(e: &Endpoint) -> bool {
+    e.machine.is_empty() && e.handle.starts_with(GONE)
+}
+/// The account's own human endpoint, offline until a human hello claims it.
+fn human_row(now: i64) -> Endpoint {
+    Endpoint {
+        id: validation::new_id("ep_"),
+        machine: String::new(),
+        handle: String::new(),
+        kind: "human".into(),
+        token_hash: None,
+        last_seen: None,
+        created_at: now,
+        fields: json!({"presence":"offline","harness":"human","model":null,"cwd":null,"labels":{},"status":null,"title":null}).to_string(),
     }
 }
 /// Account registry shared by both transports.

@@ -54,13 +54,18 @@ impl AccountHub {
             return Ok(info);
         }
         let human = p["human"] == true;
-        if (human && p["bridge"] == true)
-            || (p.get("claim").is_some() && p.get("resume").is_some())
+        let bridge = p["bridge"] == true;
+        if [human, bridge, p.get("claim").is_some(), p.get("resume").is_some()]
+            .into_iter()
+            .filter(|role| *role)
+            .count()
+            > 1
             || p.get("resume").is_some_and(|v| !v.is_string())
         {
-            return Err(invalid("hello has conflicting or malformed roles"));
+            return Err(invalid(
+                "a hello names one of bridge, human, claim or resume, and a resume is a token",
+            ));
         }
-        let bridge = p["bridge"] == true;
         if bridge && conn.socket.is_none() {
             return Err(invalid("a bridge connects over the WebSocket"));
         }
@@ -307,7 +312,7 @@ impl AccountHub {
                 self.endpoint_room(&endpoints, 1)?;
             }
             let mut f = selected.as_ref().map(fields).unwrap_or_else(|| json!({"tree":name,"parent_ep":null,"parent_addr":null,"depth":0,"rules":null,"caps":null,"title":null,"wake":null,"incarnation":null}));
-            f["harness"] = if human { Value::Null } else { json!(harness) };
+            f["harness"] = json!(if human { "human" } else { harness.as_str() });
             f["model"] = text(claim.get("model"), "model", 128)?;
             f["cwd"] = text(claim.get("cwd"), "cwd", 1024)?;
             f["parent"] = text(claim.get("parent"), "parent", 128)?;
@@ -318,7 +323,12 @@ impl AccountHub {
             if selected.is_none() {
                 f["rules"] = own_rules;
             }
-            no_secret(&f.to_string())?;
+            for scanned in [&f["model"], &f["cwd"], &f["parent"]] {
+                if let Some(text) = scanned.as_str() {
+                    no_secret(text)?;
+                }
+            }
+            no_secret(&f["labels"].to_string())?;
             no_secret(&name)?;
             let joined = claim["exact"] == true
                 && selected

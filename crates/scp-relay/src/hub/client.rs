@@ -25,10 +25,15 @@ impl AccountHub {
                             || string(&f, "presence") != "offline"
                             || e.last_seen
                                 .is_some_and(|at| at > crate::now_ms() - 86400000))
-                        && p.get("kind").is_none_or(|v| v == &e.kind)
-                        && p.get("harness").is_none_or(|v| v == &f["harness"])
-                        && p.get("machine").is_none_or(|v| v == &e.machine)
-                        && p.get("presence").is_none_or(|v| v == &f["presence"])
+                        && p["kind"]
+                            .as_str()
+                            .filter(|k| matches!(*k, "agent" | "human"))
+                            .is_none_or(|k| k == e.kind)
+                        && p["harness"].as_str().is_none_or(|h| f["harness"] == h)
+                        && p["presence"]
+                            .as_str()
+                            .filter(|s| matches!(*s, "online" | "idle" | "offline"))
+                            .is_none_or(|s| f["presence"] == s)
                 });
                 Ok(json!({"endpoints":rows.iter().map(|e|self.view(e)).collect::<Vec<_>>()}))
             }
@@ -38,6 +43,8 @@ impl AccountHub {
                 {
                     c.watching = true;
                 }
+                let unset = json!({});
+                let p = if method == "watch" { &unset } else { p };
                 let rows = self.endpoints().await?;
                 let mut unread = json!({});
                 for e in rows.iter().filter(|e| e.kind != "system") {
@@ -70,7 +77,14 @@ impl AccountHub {
                     .await?;
                 let shown: std::collections::HashSet<_> =
                     endpoints.iter().filter_map(|e| e["id"].as_str()).collect();
-                let limit = p["activity"].as_u64().unwrap_or(20).min(1000) as usize;
+                let limit = if method == "watch" {
+                    20
+                } else {
+                    p["activity"]
+                        .as_f64()
+                        .filter(|n| n.is_finite())
+                        .map_or(50, |n| n.floor().clamp(1.0, 1000.0) as usize)
+                };
                 let mut activity: Vec<_> = activity
                     .iter()
                     .rev()

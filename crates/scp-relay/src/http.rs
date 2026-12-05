@@ -570,7 +570,11 @@ async fn rpc(
 ) -> ApiResult<Response> {
     let i = authenticate(&s, &request).await?;
     if method != Method::POST {
-        return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
+        return Ok((
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({"error":"method_not_allowed","message":"POST a JSON-RPC request."})),
+        )
+            .into_response());
     }
     // Escapes can shrink six raw bytes to one character, so the exact check runs in the hub.
     let ceiling = s
@@ -603,7 +607,11 @@ async fn ws(
         .and_then(|h| h.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
     {
-        return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
+        return Ok((
+            StatusCode::UPGRADE_REQUIRED,
+            Json(json!({"error":"upgrade_required","message":"The hub is a WebSocket."})),
+        )
+            .into_response());
     }
     let response = tokio_tungstenite::tungstenite::handshake::server::create_response_with_body(
         &request,

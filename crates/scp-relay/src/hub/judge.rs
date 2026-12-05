@@ -99,6 +99,8 @@ pub(super) fn endpoint_address(account: &str, e: &Endpoint) -> String {
         format!("{account}/")
     } else if e.kind == "system" {
         format!("{account}/relay")
+    } else if e.machine.is_empty() {
+        format!("{account}/{}", e.handle)
     } else {
         format!("{account}/{}/{}", e.machine, e.handle)
     }

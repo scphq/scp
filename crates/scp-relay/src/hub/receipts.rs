@@ -99,7 +99,10 @@ impl AccountHub {
                     deliveries: vec![d],
                     ..HubWrite::default()
                 };
-                if let Some(sender) = rows.iter().find(|e| e.id == m.from_ep) {
+                if let Some(sender) = rows
+                    .iter()
+                    .find(|e| e.id == m.from_ep && e.kind != "system")
+                {
                     self.post_notice(
                         Some(sender),
                         false,

@@ -188,6 +188,9 @@ impl AccountHub {
         if released {
             self.dashboard_endpoints(machine);
         }
+        if endpoints.is_empty() && !full {
+            return Ok(());
+        }
         let machines = self.store.machines(&self.account_id).await?;
         let bound = machines.iter().find(|m| m.name == machine);
         for c in self
@@ -395,7 +398,7 @@ impl AccountHub {
             .ok_or_else(|| Error::new("not_found", "message expired"))?;
         let mut value: Value = serde_json::from_str(&message.envelope)
             .map_err(|_| Error::new("unavailable", "invalid stored message"))?;
-        let endpoints = self.endpoints().await?;
+        let endpoints = self.all_endpoints().await?;
         if let Some(e) = endpoints.iter().find(|e| e.id == d.endpoint) {
             if value["to"].as_str().is_some_and(|s| s.contains(',')) {
                 value["to"] = json!(self.address(e));

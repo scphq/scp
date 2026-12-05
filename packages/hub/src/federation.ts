@@ -24,6 +24,7 @@ import {
   one,
   type PolicySubject,
   PRESENCES,
+  parseTimestamp,
   type Presence,
   randomHex,
   RelayCore,
@@ -1925,8 +1926,8 @@ export class FederatedCore extends RelayCore {
     }
     const presence = view.presence ?? "offline"
     if (!PRESENCES.includes(presence)) throw new RelayError("invalid_params", "presence is online, idle, offline or hibernated")
-    const parsedSeen = typeof view.last_seen === "string" ? Date.parse(view.last_seen) : Number.NaN
-    const parsedActive = kind === "agent" && typeof view.active_at === "string" ? Date.parse(view.active_at) : Number.NaN
+    const parsedSeen = parseTimestamp(view.last_seen)
+    const parsedActive = kind === "agent" ? parseTimestamp(view.active_at) : null
     const out = {
       handle,
       kind,
@@ -1936,8 +1937,8 @@ export class FederatedCore extends RelayCore {
       labels: JSON.stringify(cleanLabels(view.labels)),
       status,
       presence,
-      lastSeen: Number.isFinite(parsedSeen) ? parsedSeen : null,
-      activeAt: Number.isFinite(parsedActive) ? Math.min(parsedActive, this.now()) : null,
+      lastSeen: parsedSeen,
+      activeAt: parsedActive === null ? null : Math.min(parsedActive, this.now()),
       scope: kind === "agent" ? parseScope(view) : {},
       was: kind === "agent" && typeof view.was === "string" && validHandle(view.was) && view.was !== handle ? view.was : null,
     }
