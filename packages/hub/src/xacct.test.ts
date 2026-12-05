@@ -1081,7 +1081,7 @@ describe("machine waker for messages from other accounts", () => {
     env.bob.db.query(`INSERT INTO wake_limits (key, n, since) VALUES (?, 1, ?)`).run(`account:${env.alice.id}`, start)
     await env.alice.ok(env.laptop, "forward", forward("bob/desk/review", "capped"))
     await settle()
-    env.bob.db.query(`INSERT INTO machine_wakes (machine, next, fails) VALUES ('desk', 0, 0)`).run()
+    env.bob.db.query(`INSERT OR IGNORE INTO machine_wakes (machine, next, fails) VALUES ('desk', 0, 0)`).run()
     expect(env.bob.hub.clearWakeHold("desk")).toBe(1)
     await settle()
     expect(events).toEqual([])
@@ -1104,6 +1104,39 @@ describe("machine waker for messages from other accounts", () => {
     expect(env.bob.xinbox()).toBe(2)
   })
 
+  test("a new message only the sender cap refused wakes once, when the cap's window resets", async () => {
+    const events: any[] = []
+    const machineWake = async (event: any) => {
+      events.push(event)
+      return { ok: true }
+    }
+    const env = await asleep({ machineWake, wake: { crossAccount: true, senderAccountPerHour: 1, targetPerHour: Number.POSITIVE_INFINITY } })
+    const start = env.clock.now
+    env.bob.db.query(`INSERT INTO wake_limits (key, n, since) VALUES (?, 1, ?)`).run(`account:${env.alice.id}`, start)
+    const capped = await env.alice.ok(env.laptop, "forward", forward("bob/desk/review", "capped"))
+    await settle()
+    expect(events).toEqual([])
+    expect(retryAt(env)).toBe(start + 3_600_000)
+    env.bob.db.query(`UPDATE wake_limits SET since = ? WHERE key = ?`).run(start + 1_800_000, `account:${env.alice.id}`)
+    await env.alice.ok(env.laptop, "forward", forward("bob/desk/review", "capped later"))
+    await settle()
+    expect(retryAt(env)).toBe(start + 3_600_000)
+    env.bob.db.query(`UPDATE wake_limits SET since = ? WHERE key = ?`).run(start, `account:${env.alice.id}`)
+    env.clock.now = start + 3_599_999
+    await env.bob.hub.alarm(async () => true)
+    await settle()
+    expect(events).toEqual([])
+    env.clock.now = start + 3_600_000
+    await env.bob.hub.alarm(async () => true)
+    await settle()
+    expect(events.map((e) => e.message.id)).toEqual([capped.id])
+    expect(retryAt(env)).toBeNull()
+    env.clock.now += 120_000
+    await env.bob.hub.alarm(async () => true)
+    await settle()
+    expect(events.length).toBe(1)
+  })
+
   test("a retry at the reset that cannot load the contacts is kept and wakes once they load", async () => {
     const events: any[] = []
     const machineWake = async (event: any) => {
@@ -1115,7 +1148,7 @@ describe("machine waker for messages from other accounts", () => {
     env.bob.db.query(`INSERT INTO wake_limits (key, n, since) VALUES (?, 1, ?)`).run(`account:${env.alice.id}`, start)
     const sent = await env.alice.ok(env.laptop, "forward", forward("bob/desk/review", "capped"))
     await settle()
-    env.bob.db.query(`INSERT INTO machine_wakes (machine, next, fails) VALUES ('desk', 0, 0)`).run()
+    env.bob.db.query(`INSERT OR IGNORE INTO machine_wakes (machine, next, fails) VALUES ('desk', 0, 0)`).run()
     env.bob.hub.clearWakeHold("desk")
     await settle()
     env.bob.unknown.on = true
