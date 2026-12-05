@@ -586,18 +586,14 @@ impl Hub {
         let accounts: Vec<_> = self.accounts.lock().await.values().cloned().collect();
         for account in accounts {
             let mut hub = account.lock().await;
+            let wakes = waking.contains(&hub.account_id);
+            let holds = holding.contains(&hub.account_id);
             let done = if hub.initialize().await.is_err() {
                 Err(Error::new("unavailable", "storage unavailable"))
             } else if full {
                 hub.sweep().await
             } else {
-                let account_id = hub.account_id.clone();
-                hub.tick(
-                    waking.contains(&account_id),
-                    holding.contains(&account_id),
-                    now,
-                )
-                .await
+                hub.tick(wakes, holds, now).await
             };
             if done.is_err() {
                 tracing::warn!("hub sweep unavailable");
