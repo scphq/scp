@@ -2262,7 +2262,7 @@ export class RelayHub {
    * calls `machine`'s waker for its hibernated `recipient`: the embedder's `machineWake`, else the registered URL, signed. At most once per
    * debounce window (doubling after failures); an accepted call shows the row waking and holds further calls until it times out; a decline
    * counts toward nothing and holds calls for that message and its sender. With `fromAccountId`, a message from that other account, within
-   * its per-hour caps; a queued message's caller admits it itself. The state lives in storage, so an evicted or restarted hub keeps it.
+   * its per-hour caps, past which the alarm retries the queue once they reset; a queued message's caller admits it itself. The state lives in storage, so an evicted or restarted hub keeps it.
    * Metadata only
    */
   private machineWake(machine: string, recipient: string, message: Envelope, fromAccountId?: string): void {
@@ -2278,8 +2278,10 @@ export class RelayHub {
       ? null
       : one<{ wake_url: string | null; wake_secret: string | null }>(this.deps.sql, `SELECT wake_url, wake_secret FROM machines WHERE name = ?`, machine)
     if (!embedded && (!waker?.wake_url || !waker.wake_secret)) return
-    if (fromAccountId !== undefined && this.wakeAdmitted(fromAccountId, recipient, now) !== null) {
+    const reset = fromAccountId === undefined ? null : this.wakeAdmitted(fromAccountId, recipient, now)
+    if (reset !== null) {
       this.deps.log?.("relay_action", { account: this.account, machine, method: "machine_wake", code: "rate_limited" })
+      this.retryWake(machine, reset)
       return
     }
     const fails = state?.fails ?? 0
