@@ -121,11 +121,9 @@ impl AccountHub {
             .await?
             .into_iter()
             .find(|x| x.seq == seq && !x.acked)
-            && let Some(e) = rows.iter().find(|e| {
-                e.machine == c.machine
-                    && e.token_hash.is_none()
-                    && format!("{}/{}", e.machine, e.handle) == x.endpoint
-            })
+            && let Some(e) = rows
+                .iter()
+                .find(|e| e.machine == c.machine && e.token_hash.is_none() && e.id == x.endpoint)
         {
             self.store
                 .xack(

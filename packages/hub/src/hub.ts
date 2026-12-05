@@ -1585,7 +1585,7 @@ export class RelayHub {
     if (!me || !allowlisted(contact.allow, me.machine, me.handle, me.depth)) throw missing()
     const address = `${target.account}/${target.machine}/${target.handle || "me"}`
     const replyTo = (send.reply_to as string | undefined) ?? null
-    const parent = replyTo ? core.xreceived(me.remote, replyTo) : null
+    const parent = replyTo ? core.xreceived(me.id, replyTo) : null
     const answered = parent && parent.from_account === contact.peerId ? (JSON.parse(parent.message) as Envelope) : null
     const granted = answered && answered.from.address === address ? parent : null
     if (!granted && !core.crossAdmission(sender, "out", target).ok) throw missing()
@@ -1631,7 +1631,7 @@ export class RelayHub {
       created_at: now,
       expires_at: expiresAt,
       ...(granted?.grant ? { reply_grant: granted.grant, reply_grant_expires_at: granted.expires_at } : {}),
-      grant: replyGrant(this.deps.hash, this.xkey, id, own, contact.peerId, expiresAt),
+      grant: replyGrant(this.deps.hash, this.xkey, id, me.id, contact.peerId, expiresAt),
       ...(declared ? { limits: declared } : {}),
     }
     const verdict: GateVerdict = origin.judged
@@ -1689,7 +1689,7 @@ export class RelayHub {
       msg.reply_grant !== undefined &&
       grantExpiry !== undefined &&
       grantExpiry > this.now() &&
-      sameSecret(msg.reply_grant, replyGrant(this.deps.hash, this.xkey, msg.reply_to, address, fromAccountId, grantExpiry))
+      sameSecret(msg.reply_grant, replyGrant(this.deps.hash, this.xkey, msg.reply_to, target.id, fromAccountId, grantExpiry))
     const parts = msg.from.address.split("/")
     const peer = {
       account: contact.peerHandle,
@@ -1751,7 +1751,7 @@ export class RelayHub {
       id: msg.id,
       from_account: fromAccountId,
       client_id: msg.client_id,
-      endpoint: target.remote,
+      endpoint: target.id,
       sender: msg.from.address,
       message,
       thread: msg.thread,
@@ -1810,7 +1810,7 @@ export class RelayHub {
     const now = this.now()
     const { perMinute, perHour, perDay } = xlimits(contact.limits, msg.limits, this.contactCaps())
     const counts = [perMinute, perHour, perDay].some(Number.isFinite)
-      ? core.xcounts(fromAccountId, msg.from.address, target.remote, dayStart(now))
+      ? core.xcounts(fromAccountId, msg.from.address, target.id, dayStart(now))
       : { minute: 0, minuteAt: null, hour: 0, hourAt: null, day: 0 }
     const retry = (since: number | null, ms: number) => Math.max(1, Math.ceil(((since ?? now) + ms - now) / 1000))
     if (counts.minute >= perMinute)
@@ -1818,7 +1818,7 @@ export class RelayHub {
     if (counts.hour >= perHour)
       throw new RelayError("rate_limited", `${perHour} messages from ${msg.from.address} to ${msg.to} an hour`, retry(counts.hourAt, 3_600_000))
     if (counts.day >= perDay) throw new RelayError("rate_limited", `${perDay} messages from ${contact.peerHandle} today`, untilTomorrow(now))
-    if (core.xthreadCount(target.remote, msg.thread) >= this.limits.threadMax)
+    if (core.xthreadCount(target.id, msg.thread) >= this.limits.threadMax)
       throw new RelayError("loop_guard", `thread ${msg.thread} reached ${this.limits.threadMax} messages across accounts`)
     const cap = this.limits.storedBytes
     if (this.storedNow() + bytes > cap) throw new RelayError("inbox_full", `the receiving account's relay holds its cap of ${cap} bytes of messages`)

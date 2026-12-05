@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { delivered, forward, scenario, view } from "./scenarios";
+import { type Delivered, delivered, forward, scenario, view } from "./scenarios";
 import { enabled, hostedOmits, targetNames } from "./targets";
 
 describe.each(targetNames)("%s cross-account conformance", (name) => {
@@ -43,6 +43,38 @@ describe.each(targetNames)("%s cross-account conformance", (name) => {
         from: { auth: "contact", rel: "contact:b", account: "b" },
         body: { text: "reply" },
       });
+    });
+  });
+  test("cross-account mail and reply grants follow a renamed agent, and a new agent on the old handle gets none of them", async () => {
+    await scenario(name, async ({ target, bridge }) => {
+      const a = await bridge("a", "alpha", [view("source")]);
+      const b = await bridge("b", "beta", [view("target"), view("peer")]);
+      await target.contact("invite", "a", "b");
+      await target.contact("accept", "b", "a");
+      const sent = await forward(a, "b/beta/target", { kind: "request" });
+      expect((await delivered(b, sent.id)).endpoint).toBe("beta/target");
+      const toPeer = await forward(a, "b/beta/peer", { kind: "request" });
+      await delivered(b, toPeer.id);
+      const closed = { rules: { in: ["acct:other"], out: ["acct:other"] } };
+      await a.result("mirror", { endpoints: [view("source", closed)], full: false });
+      await b.result("mirror", { endpoints: [view("renamed", { was: "target", ...closed }), view("peer", closed)], full: false });
+      await b.result("mirror", { endpoints: [view("target", closed)], full: false });
+      const before = b.notifications("deliver").length;
+      await b.result("subscribe", { after: 0 });
+      const replayed = (b.notifications("deliver") as Delivered[]).slice(before).map((d) => [d.endpoint, d.message.id]);
+      expect(replayed).toContainEqual(["beta/renamed", sent.id]);
+      expect(replayed.filter(([endpoint]) => endpoint === "beta/target")).toEqual([]);
+      const reply = (from: string, replyTo: string) =>
+        b.call("forward", { from, params: { to: "a/alpha/source", reply_to: replyTo, kind: "reply", body: `reply from ${from}` } });
+      expect((await reply("target", sent.id)).error?.data.code).toBe("not_found");
+      const answered = await reply("renamed", sent.id);
+      expect(answered.error).toBeUndefined();
+      expect((await delivered(a, (answered.result as { id: string }).id)).endpoint).toBe("alpha/source");
+      await a.result("mirror", { endpoints: [view("moved", { was: "source", ...closed })], full: false });
+      await a.result("mirror", { endpoints: [view("source", closed)], full: false });
+      const delivers = a.notifications("deliver").length;
+      expect((await reply("peer", toPeer.id)).error?.data.code).toBe("not_found");
+      expect(a.notifications("deliver")).toHaveLength(delivers);
     });
   });
   test("ingress refuses strangers, pending invites, direction, allowlist, scopes and revoked contacts", async () => {

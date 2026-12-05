@@ -1642,7 +1642,7 @@ async fn xinbox_suite(s: Arc<dyn RelayStore>) {
         let x = XInbox {
             seq: 0,
             id: m.id.clone(),
-            endpoint: "desk/root".into(),
+            endpoint: "xe".into(),
             from_account: "xa".into(),
             sender: "xa/laptop/root".into(),
             client_id: format!("c{n}"),
@@ -1731,7 +1731,7 @@ async fn xinbox_suite(s: Arc<dyn RelayStore>) {
             XInbox {
                 seq: 0,
                 id: m.id.clone(),
-                endpoint: "desk/root".into(),
+                endpoint: "xe".into(),
                 from_account: "xa".into(),
                 sender: "xa/laptop/root".into(),
                 client_id: "last".into(),
@@ -2169,7 +2169,7 @@ mod tests {
                     .fetch_one($pool)
                     .await
                     .unwrap(),
-                6
+                7
             );
             for table in ["device_codes", "credentials", "members", "accounts"] {
                 sqlx::query(&format!("DELETE FROM {table}"))
@@ -2178,6 +2178,257 @@ mod tests {
                     .unwrap();
             }
         }};
+    }
+    macro_rules! seed_x {
+        ($pool:expr, $schemas:expr) => {{
+            sqlx::query("CREATE TABLE relay_migrations(name TEXT PRIMARY KEY,at BIGINT NOT NULL)").execute($pool).await.unwrap();
+            for (name, schema) in $schemas {
+                for statement in schema.split(';').filter(|s| !s.trim().is_empty()) {
+                    sqlx::query(statement).execute($pool).await.unwrap();
+                }
+                sqlx::query("INSERT INTO relay_migrations(name,at) VALUES($1,0)").bind(name).execute($pool).await.unwrap();
+            }
+            for statement in [
+                "INSERT INTO accounts(id,handle,created_at,payload) VALUES('xl','xl',0,'{}'),('xp','xp',0,'{}')",
+                "INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields) VALUES('xl','ep1','desk','renamed','agent',NULL,0,NULL,'{}','{}'),('xl','ep2','desk','root','agent',NULL,0,NULL,'{}','{}'),('xl','ep3','desk','other','agent',NULL,0,NULL,'{}','{}'),('xl','ep4','desk','fresh','agent',NULL,0,NULL,'{}','{}')",
+                "INSERT INTO messages(account_id,id,thread,reply_to,kind,from_ep,to_addr,created_at,expires_at,payload,envelope) VALUES('xl','m1','t',NULL,'message','xp/a/b','xl/desk/root',0,999,'{}','{}'),('xl','m2','t',NULL,'message','xp/a/b','xl/desk/root',0,999,'{}','{}'),('xl','m3','t',NULL,'message','xp/a/b','xl/desk/root',0,999,'{}','{}'),('xl','m4','t',NULL,'message','xp/a/b','xl/desk/other',0,999,'{}','{}'),('xl','m5','t',NULL,'message','xp/a/b','xl/desk/other',0,999,'{}','{}'),('xl','m6','t',NULL,'message','xp/a/b','xl/desk/fresh',0,999,'{}','{}'),('xl','m7','t',NULL,'message','xp/a/b','xl/desk/older',0,999,'{}','{}')",
+                "INSERT INTO deliveries(seq,account_id,message_id,endpoint,expires_at,acked_at,state) VALUES(101,'xl','m1','ep1',999,40,'{}'),(102,'xl','m2','ep2',999,40,'{}'),(103,'xl','m3','ep1',999,NULL,'{}'),(104,'xl','m4','ep3',999,NULL,'{}'),(105,'xl','m5','ep3',999,70,'{}'),(106,'xl','m6','ep4',999,95,'{}'),(107,'xl','m7','ep4',999,60,'{}')",
+                "INSERT INTO xinbox(account_id,seq,id,endpoint,from_account,sender,client_id,message,thread,reply_grant,expires_at,at) VALUES('xl',101,'m1','desk/root','xp','xp/a/b','c101','{}','t',NULL,999,0),('xl',102,'m2','desk/root','xp','xp/a/b','c102','{}','t',NULL,999,0),('xl',103,'m3','desk/root','xp','xp/a/b','c103','{}','t',NULL,999,0),('xl',104,'m4','desk/other','xp','xp/a/b','c104','{}','t',NULL,999,0),('xl',105,'m5','desk/other','xp','xp/a/b','c105','{}','t',NULL,999,0),('xl',106,'m6','desk/fresh','xp','xp/a/b','c106','{}','t',NULL,999,0),('xl',107,'m7','desk/older','xp','xp/a/b','c107','{}','t',NULL,999,0)",
+                "INSERT INTO xcursor(account_id,endpoint,acked_seq,at,old_seq,old_at) VALUES('xl','desk/root',102,50,7,3),('xl','desk/fresh',106,95,NULL,NULL),('xl','desk/older',107,60,NULL,NULL),('xl','gone/x',4,0,NULL,NULL)",
+            ] {
+                sqlx::query(statement).execute($pool).await.unwrap();
+            }
+        }};
+    }
+    macro_rules! check_x {
+        ($pool:expr, $s:expr) => {{
+            assert_eq!(
+                sqlx::query_as::<_, (i64, String)>(
+                    "SELECT seq,endpoint FROM xinbox WHERE account_id='xl' ORDER BY seq"
+                )
+                .fetch_all($pool)
+                .await
+                .unwrap(),
+                [
+                    (101, "ep1"),
+                    (102, "ep2"),
+                    (103, "ep1"),
+                    (104, "ep3"),
+                    (105, "ep3"),
+                    (106, "ep4"),
+                    (107, "ep4")
+                ]
+                .map(|(n, e)| (n, e.to_owned()))
+                .to_vec()
+            );
+            assert_eq!(
+                sqlx::query_as::<_, (String, i64, i64, Option<i64>, Option<i64>)>(
+                    "SELECT endpoint,acked_seq,at,old_seq,old_at FROM xcursor WHERE account_id='xl' ORDER BY endpoint"
+                )
+                .fetch_all($pool)
+                .await
+                .unwrap(),
+                [("ep1", 101, 50), ("ep2", 102, 50), ("ep4", 107, 95)]
+                    .map(|(e, n, at)| (e.to_owned(), n, at, None, None))
+                    .into_iter()
+                    .chain([("gone/x".to_owned(), 4, 0, None, None)])
+                    .collect::<Vec<_>>()
+            );
+            let s = $s;
+            s.contact_invite("xl", "xp", 0).await.unwrap();
+            s.contact_accept("xp", "xl", 0).await.unwrap();
+            let open = || async {
+                s.open_deliveries("xl", "ep3", 0, 500, 200)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|d| d.seq)
+                    .collect::<Vec<_>>()
+            };
+            let acked = || async {
+                s.xinbox("xl")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|x| x.seq == 105)
+                    .unwrap()
+                    .acked
+            };
+            assert!(acked().await);
+            assert_eq!(open().await, vec![104]);
+            assert_eq!(s.xack("xl", &["ep3".into()], &[104], 500).await.unwrap(), 1);
+            assert!(open().await.is_empty());
+            let mut m = message("msg_after_gap");
+            m.expires_at = 999;
+            let (x, _) = s
+                .xinsert(
+                    "xl",
+                    m.clone(),
+                    XInbox {
+                        seq: 0,
+                        id: m.id.clone(),
+                        endpoint: "ep3".into(),
+                        from_account: "xp".into(),
+                        sender: "xp/a/b".into(),
+                        client_id: "after-gap".into(),
+                        message: m.envelope.clone(),
+                        thread: m.thread.clone(),
+                        grant: None,
+                        expires_at: 999,
+                        at: 500,
+                        acked: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(open().await, vec![x.seq]);
+            assert_eq!(s.xack("xl", &["ep3".into()], &[x.seq], 500).await.unwrap(), 1);
+            assert!(open().await.is_empty());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT acked_seq FROM xcursor WHERE account_id='xl' AND endpoint='ep3'"
+                )
+                .fetch_one($pool)
+                .await
+                .unwrap(),
+                x.seq
+            );
+            assert!(acked().await);
+        }};
+    }
+    #[tokio::test]
+    async fn sqlite_xinbox_endpoint_ids() {
+        let base = std::env::var("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")
+            });
+        tokio::fs::create_dir_all(&base).await.unwrap();
+        let file = base.join(format!("store-test-{}.db", rand::random::<u64>()));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&file)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        seed_x!(
+            &pool,
+            [
+                (
+                    "0001_init",
+                    include_str!("../migrations/sqlite/0001_init.sql")
+                ),
+                (
+                    "0002_query_fields",
+                    include_str!("../migrations/sqlite/0002_query_fields.sql")
+                ),
+                (
+                    "0003_open_deliveries",
+                    include_str!("../migrations/sqlite/0003_open_deliveries.sql")
+                ),
+                (
+                    "0004_contacts",
+                    include_str!("../migrations/sqlite/0004_contacts.sql")
+                ),
+                (
+                    "0005_revocations",
+                    include_str!("../migrations/sqlite/0005_revocations.sql")
+                ),
+                (
+                    "0006_judge",
+                    include_str!("../migrations/sqlite/0006_judge.sql")
+                ),
+            ]
+        );
+        let s = SqliteStore::connect(&format!("sqlite://{}", file.display()))
+            .await
+            .unwrap();
+        check_x!(&pool, &s);
+        drop(s);
+        pool.close().await;
+        let _ = tokio::fs::remove_file(file).await;
+    }
+    #[tokio::test]
+    async fn postgres_xinbox_endpoint_ids() {
+        let Ok(url) = std::env::var("SCP_RELAY_TEST_PG") else {
+            eprintln!("skip PostgreSQL: SCP_RELAY_TEST_PG is unset");
+            return;
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect(&url)
+            .await
+            .expect("SCP_RELAY_TEST_PG is set but PostgreSQL is unreachable");
+        let name = format!("scp_relay_test_{:016x}", rand::random::<u64>());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let (base, query) = url.split_once('?').unwrap_or((&url, ""));
+        let (prefix, _) = base.rsplit_once('/').unwrap();
+        let test_url = format!(
+            "{prefix}/{name}{}",
+            if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            }
+        );
+        let task = tokio::spawn(async move {
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&test_url)
+                .await
+                .unwrap();
+            seed_x!(
+                &pool,
+                [
+                    (
+                        "0001_init",
+                        include_str!("../migrations/postgres/0001_init.sql")
+                    ),
+                    (
+                        "0002_query_fields",
+                        include_str!("../migrations/postgres/0002_query_fields.sql")
+                    ),
+                    (
+                        "0003_open_deliveries",
+                        include_str!("../migrations/postgres/0003_open_deliveries.sql")
+                    ),
+                    (
+                        "0004_contacts",
+                        include_str!("../migrations/postgres/0004_contacts.sql")
+                    ),
+                    (
+                        "0005_revocations",
+                        include_str!("../migrations/postgres/0005_revocations.sql")
+                    ),
+                    (
+                        "0006_judge",
+                        include_str!("../migrations/postgres/0006_judge.sql")
+                    ),
+                ]
+            );
+            sqlx::query("SELECT setval(pg_get_serial_sequence('deliveries','seq'),200)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let s = PostgresStore::connect(&test_url).await.unwrap();
+            check_x!(&pool, &s);
+            drop(s);
+            pool.close().await;
+        })
+        .await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+        task.unwrap();
     }
     #[tokio::test]
     async fn sqlite_memory() {

@@ -22,7 +22,7 @@ fn inbox_row(r: &DataRow) -> Result<XInbox> {
         grant: r.optional_text("reply_grant")?,
         expires_at: r.int("expires_at")?,
         at: r.int("at")?,
-        acked: r.int("seq")? <= r.int("cursor")?,
+        acked: r.int("seq")? <= r.int("cursor")? || r.optional_int("delivered")?.is_some(),
     })
 }
 impl Database {
@@ -145,7 +145,7 @@ impl Database {
         t.commit().await
     }
     pub(super) async fn xinbox(&self, a: &str) -> Result<Vec<XInbox>> {
-        self.rows("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 ORDER BY x.seq",args![a]).await?.iter().map(inbox_row).collect()
+        self.rows("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor,d.acked_at AS delivered FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 ORDER BY x.seq",args![a]).await?.iter().map(inbox_row).collect()
     }
     pub(super) async fn xinsert(&self, a: &str, m: Message, x: XInbox) -> Result<(XInbox, bool)> {
         valid(&x.message)?;
@@ -154,15 +154,17 @@ impl Database {
             return Err(StoreError::Conflict);
         }
         let mut t = self.begin(a).await?;
-        let prior=t.rows("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.from_account=$2 AND x.client_id=$3",args![a,&x.from_account,&x.client_id]).await?;
+        let prior=t.rows("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor,d.acked_at AS delivered FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 AND x.from_account=$2 AND x.client_id=$3",args![a,&x.from_account,&x.client_id]).await?;
         if let Some(row) = prior.first() {
             let out = inbox_row(row)?;
             t.commit().await?;
             return Ok((out, true));
         }
         t.execute("INSERT INTO messages(account_id,id,thread,reply_to,kind,from_ep,to_addr,created_at,expires_at,payload,envelope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",args![a,&m.id,&m.thread,&m.reply_to,&m.kind,&m.from_ep,&m.to_addr,m.created_at,m.expires_at,&json(&m)?,&m.envelope]).await?;
-        let endpoint=t.rows("SELECT id FROM endpoints WHERE account_id=$1 AND machine || '/' || handle=$2 AND token_hash IS NULL AND kind!='system'",args![a,&x.endpoint]).await?.first().ok_or(StoreError::NotFound)?.text("id")?;
-        let seq=t.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,'{}') RETURNING seq",args![a,&m.id,&endpoint,m.expires_at]).await?[0].int("seq")?;
+        if t.rows("SELECT id FROM endpoints WHERE account_id=$1 AND id=$2 AND token_hash IS NULL AND kind!='system'",args![a,&x.endpoint]).await?.is_empty() {
+            return Err(StoreError::NotFound);
+        }
+        let seq=t.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,'{}') RETURNING seq",args![a,&m.id,&x.endpoint,m.expires_at]).await?[0].int("seq")?;
         t.execute("INSERT INTO xinbox(account_id,seq,id,endpoint,from_account,sender,client_id,message,thread,reply_grant,expires_at,at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",args![a,seq,&x.id,&x.endpoint,&x.from_account,&x.sender,&x.client_id,&x.message,&x.thread,&x.grant,x.expires_at,x.at]).await?;
         t.commit().await?;
         Ok((XInbox { seq, ..x }, false))
@@ -228,21 +230,21 @@ impl Transaction {
         let mut count = 0;
         let max = seqs.iter().copied().max().unwrap_or(0);
         for endpoint in endpoints {
-            let remote=self.rows("SELECT machine || '/' || handle AS remote FROM endpoints WHERE account_id=$1 AND id=$2",args![a,endpoint]).await?.first().map(|r|r.text("remote")).transpose()?;
-            let Some(remote) = remote else {
-                continue;
-            };
             let mut to = 0;
-            for r in self.rows("SELECT x.seq FROM xinbox x WHERE x.account_id=$1 AND x.endpoint=$2 AND x.expires_at>$3 AND x.seq>COALESCE((SELECT acked_seq FROM xcursor WHERE account_id=$1 AND endpoint=$2),0) AND x.seq<=$4 ORDER BY x.seq",args![a,&remote,now,max]).await? {
+            for r in self.rows("SELECT x.seq,d.acked_at FROM xinbox x LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 AND x.endpoint=$2 AND x.expires_at>$3 AND x.seq>COALESCE((SELECT acked_seq FROM xcursor WHERE account_id=$1 AND endpoint=$2),0) AND x.seq<=$4 ORDER BY x.seq",args![a,endpoint,now,max]).await? {
                 let seq=r.int("seq")?;
+                if r.optional_int("acked_at")?.is_some() {
+                    to = seq;
+                    continue;
+                }
                 if !seqs.contains(&seq) { break; }
                 to=seq; count+=1;
             }
             if to == 0 {
                 continue;
             }
-            self.execute("INSERT INTO xcursor(account_id,endpoint,acked_seq,at) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,endpoint) DO UPDATE SET old_seq=CASE WHEN xcursor.old_at IS NULL OR excluded.at-xcursor.old_at>=86400000 THEN xcursor.acked_seq ELSE xcursor.old_seq END,old_at=CASE WHEN xcursor.old_at IS NULL OR excluded.at-xcursor.old_at>=86400000 THEN xcursor.at ELSE xcursor.old_at END,acked_seq=excluded.acked_seq,at=excluded.at",args![a,&remote,to,now]).await?;
-            self.execute("UPDATE deliveries SET acked_at=$1 WHERE account_id=$2 AND seq IN (SELECT seq FROM xinbox WHERE account_id=$2 AND endpoint=$3 AND seq<=$4)",args![now,a,&remote,to]).await?;
+            self.execute("INSERT INTO xcursor(account_id,endpoint,acked_seq,at) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,endpoint) DO UPDATE SET old_seq=CASE WHEN xcursor.old_at IS NULL OR excluded.at-xcursor.old_at>=86400000 THEN xcursor.acked_seq ELSE xcursor.old_seq END,old_at=CASE WHEN xcursor.old_at IS NULL OR excluded.at-xcursor.old_at>=86400000 THEN xcursor.at ELSE xcursor.old_at END,acked_seq=excluded.acked_seq,at=excluded.at",args![a,endpoint,to,now]).await?;
+            self.execute("UPDATE deliveries SET acked_at=$1 WHERE account_id=$2 AND seq IN (SELECT seq FROM xinbox WHERE account_id=$2 AND endpoint=$3 AND seq<=$4)",args![now,a,endpoint,to]).await?;
         }
         Ok(count)
     }

@@ -304,6 +304,26 @@ describe("cross-account messages between two account relays", () => {
     expect(desk.pushes("deliver")).toHaveLength(1)
   })
 
+  test("xinbox rows and cursors stored under <machine>/<handle> move to the endpoint id of the row holding it on the next start", async () => {
+    const { alice, bob, laptop, desk } = await linked()
+    const first = await alice.ok(laptop, "forward", forward("bob/desk/review", "acked"))
+    const second = await alice.ok(laptop, "forward", forward("bob/desk/review", "unread"))
+    const [acked] = desk.pushes("deliver")
+    expect(acked.message.id).toBe(first.id)
+    await bob.ok(desk, "ack", { seqs: [acked.seq] })
+    const id = (bob.db.query(`SELECT id FROM endpoints WHERE remote = 'desk/review'`).get() as { id: string }).id
+    bob.db.run(`UPDATE xinbox SET endpoint = 'desk/review'`)
+    bob.db.run(`UPDATE xcursor SET endpoint = 'desk/review'`)
+    bob.db.run(`DELETE FROM relay_migrations WHERE name = 'xinbox_endpoint_ids'`)
+    bob.wake()
+    expect(bob.db.query(`SELECT DISTINCT endpoint FROM xinbox`).all()).toEqual([{ endpoint: id }])
+    expect(bob.db.query(`SELECT endpoint FROM xcursor`).all()).toEqual([{ endpoint: id }])
+    const again = bob.connect()
+    await bob.ok(again, "hello", { protocol: PROTOCOL, machine: "desk", bridge: true })
+    await bob.ok(again, "subscribe", { after: 0 })
+    expect(again.pushes("deliver").map((p) => [p.endpoint, p.message.id])).toEqual([["desk/review", second.id]])
+  })
+
   test("one clean message and its ack write one reservation on the sending relay and at most two rows on the receiving one", async () => {
     const { alice, bob, laptop, desk } = await linked()
     alice.writes.n = 0
@@ -770,7 +790,7 @@ describe("cross-account messages between two account relays", () => {
 
     const { alice: sender, bob: full, laptop: from } = await linked()
     const insert = full.db.query(
-      `INSERT INTO xinbox (id, from_account, client_id, endpoint, sender, message, thread, grant, expires_at, at) VALUES (?, 'usr_z', ?, 'desk/review', 'zed/x/y', '{}', 'thr_z', NULL, ?, ?)`,
+      `INSERT INTO xinbox (id, from_account, client_id, endpoint, sender, message, thread, grant, expires_at, at) VALUES (?, 'usr_z', ?, (SELECT id FROM endpoints WHERE remote = 'desk/review'), 'zed/x/y', '{}', 'thr_z', NULL, ?, ?)`,
     )
     for (let i = 0; i < 1000; i++) insert.run(`msg_full${String(i).padStart(6, "0")}`, `z-${i}`, START + 86_400_000, START)
     expect(await sender.fails(from, "forward", forward("bob/desk/review", "one too many"))).toBe("inbox_full")

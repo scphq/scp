@@ -219,9 +219,12 @@ export function allowlisted(allow: XAllow[], machine: string, handle: string, de
   })
 }
 
-/** the reply grant a hub hands out with message `id` from its `address` to `peerId` until `expiresAt`, keyed by its own secret */
-export function replyGrant(hash: (value: string) => string, key: string, id: string, address: string, peerId: string, expiresAt: number): string {
-  return hash(`${key}|${id}|${address}|${peerId}|${expiresAt}|${key}`)
+/**
+ * the reply grant a hub hands out with message `id` from its endpoint `endpointId` to `peerId` until `expiresAt`, keyed by its own secret;
+ * bound to the endpoint, not its handle, so a rename keeps it and a new holder of the handle does not get it
+ */
+export function replyGrant(hash: (value: string) => string, key: string, id: string, endpointId: string, peerId: string, expiresAt: number): string {
+  return hash(`${key}|${id}|${endpointId}|${peerId}|${expiresAt}|${key}`)
 }
 
 /** the caps of a contact (pair a minute and an hour, account a day) under `caps`, lowered by what the other side declared when it did */

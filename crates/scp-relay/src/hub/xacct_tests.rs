@@ -203,6 +203,106 @@ async fn contact_delivery_and_reply_grant() {
         "not_found"
     );
 }
+fn closed(name: &str, was: Option<&str>) -> Value {
+    let mut v = view(name);
+    v["rules"] = json!({"in":["acct:other"],"out":["acct:other"]});
+    if let Some(was) = was {
+        v["was"] = json!(was);
+    }
+    v
+}
+impl Linked {
+    async fn mirror(&self, reverse: bool, endpoints: Value) {
+        let (account, id) = if reverse {
+            (&self.b, &self.bi)
+        } else {
+            (&self.a, &self.ai)
+        };
+        let result = self
+            .hub
+            .call(
+                account,
+                id,
+                request(9, "mirror", json!({"endpoints":endpoints,"full":false})),
+                false,
+            )
+            .await;
+        assert!(result.get("error").is_none(), "{result}");
+    }
+    async fn reply(&self, from: &str, to: &str, reply_to: &Value) -> Value {
+        self.hub
+            .call(
+                &self.b,
+                &self.bi,
+                request(
+                    10,
+                    "forward",
+                    json!({"from":from,"params":{"to":to,"reply_to":reply_to,"kind":"reply","body":"answer"}}),
+                ),
+                false,
+            )
+            .await
+    }
+}
+#[tokio::test]
+async fn cross_mail_and_reply_grant_follow_a_renamed_agent() {
+    let mut r = linked(None).await;
+    let sent = r.send(false, json!({"kind":"request"})).await;
+    assert!(sent["error"].is_null(), "{sent}");
+    let id = sent["result"]["id"].clone();
+    deliveries(&mut r.brx);
+    r.mirror(false, json!([closed("root", None)])).await;
+    r.mirror(
+        true,
+        json!([closed("renamed", Some("root")), closed("other", None)]),
+    )
+    .await;
+    r.mirror(true, json!([closed("root", None)])).await;
+    deliveries(&mut r.brx);
+    assert!(r.call_b("subscribe", json!({"after":0})).await["error"].is_null());
+    let replayed: Vec<_> = deliveries(&mut r.brx)
+        .iter()
+        .map(|d| (d["endpoint"].clone(), d["message"]["id"].clone()))
+        .collect();
+    assert!(
+        replayed.contains(&(json!("desk/renamed"), id.clone())),
+        "{replayed:?}"
+    );
+    assert!(
+        !replayed.iter().any(|(e, _)| e == "desk/root"),
+        "{replayed:?}"
+    );
+    assert_eq!(
+        r.reply("root", "acme/laptop/root", &id).await["error"]["data"]["code"],
+        "not_found"
+    );
+    deliveries(&mut r.arx);
+    let answered = r.reply("renamed", "acme/laptop/root", &id).await;
+    assert!(answered["error"].is_null(), "{answered}");
+    let back = deliveries(&mut r.arx);
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0]["endpoint"], "laptop/root");
+    assert_eq!(back[0]["message"]["reply_to"], id);
+}
+#[tokio::test]
+async fn reply_grant_does_not_follow_an_address_to_a_new_agent() {
+    let mut r = linked(None).await;
+    let sent = r
+        .send(false, json!({"to":"beta/desk/other","kind":"request"}))
+        .await;
+    assert!(sent["error"].is_null(), "{sent}");
+    let id = sent["result"]["id"].clone();
+    r.mirror(false, json!([closed("moved", Some("root"))]))
+        .await;
+    r.mirror(false, json!([closed("root", None)])).await;
+    r.mirror(true, json!([closed("other", None)])).await;
+    deliveries(&mut r.arx);
+    assert_eq!(
+        r.reply("other", "acme/laptop/root", &id).await["error"]["data"]["code"],
+        "not_found"
+    );
+    assert!(deliveries(&mut r.arx).is_empty());
+}
 #[tokio::test]
 async fn contact_direction_allowlist_and_scopes_fail_closed() {
     let r = linked(None).await;
