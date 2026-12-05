@@ -2699,6 +2699,10 @@ export class RelayHub {
     for (const socket of [...this.deps.sockets()]) {
       if (socket.conn.id !== caller.conn.id && this.boundMachine(socket.conn) === name) this.kick(socket, `machine ${name} was released`)
     }
+    if (this.boundMachine(caller.conn) === name && caller.conn.role === "client") {
+      caller.conn.endpoint = null
+      this.save(caller)
+    }
     const dropped = this.tx(() => {
       const count = core.dropMachine(name, { queue: true })
       this.deps.sql.all(`DELETE FROM machines WHERE name = ?`, name)

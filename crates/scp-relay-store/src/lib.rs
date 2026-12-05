@@ -255,6 +255,15 @@ pub struct HubWrite {
     /// account's write lock, so a write built from an earlier read cannot bring back a
     /// binding, its rows or its wake state that another relay process released since.
     pub require_machines: Vec<(String, Option<String>)>,
+    /// Machines this credential may bind: each must be unbound or bound to it, else
+    /// the write is a Conflict and changes nothing.
+    pub own_machines: Vec<(String, String)>,
+    /// Endpoints, by id, that must still sit on this machine under this handle, else
+    /// the write is a Conflict and changes nothing.
+    pub require_endpoints: Vec<(String, String, String)>,
+    /// State keys that must still hold this value (None: be absent), else the write is
+    /// a Conflict and changes nothing.
+    pub require_states: Vec<(String, Option<String>)>,
     /// Clear all hub data for this account before applying other changes.
     pub purge: bool,
     /// Prune expired hub data at this caller-supplied time.
@@ -271,6 +280,9 @@ pub struct HubWrite {
     /// messages that is no request, has no delivery left and no reply. Acknowledged
     /// deliveries and the rows stay.
     pub drop_unread: Vec<String>,
+    /// Delete the cross-account inbox rows (and with them their reply grants) of these
+    /// endpoints, given as `<machine>/<handle>`, read or not.
+    pub drop_xinbox: Vec<String>,
     /// Machine bindings to upsert, clearing their tombstones.
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.

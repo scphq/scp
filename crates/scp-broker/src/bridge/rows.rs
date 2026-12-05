@@ -7,8 +7,6 @@ use scp_core::protocol::{
 };
 use scp_core::scope::{PolicySubject, ScopeList, effective_selector, group_cap_key, matches};
 use serde_json::{Map, Value, json};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use super::{handle_part, is_foreign, machine_part, valid_account, valid_machine, valid_remote};
 use crate::claims::{clean_labels, hash, valid_handle, valid_harness};
@@ -39,10 +37,7 @@ fn bad(what: &str) -> RpcError {
 }
 
 pub fn parse_time(value: Option<&Value>) -> Option<i64> {
-    let text = value?.as_str()?;
-    OffsetDateTime::parse(text, &Rfc3339)
-        .ok()
-        .map(|at| (at.unix_timestamp_nanos() / 1_000_000) as i64)
+    scp_core::protocol::parse_timestamp(value?.as_str()?)
 }
 
 #[derive(Clone, Debug, PartialEq)]

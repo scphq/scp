@@ -280,17 +280,14 @@ impl AccountHub {
             && let Some(mut m) = machines.into_iter().find(|m| m.name == c.machine)
         {
             m.last_seen = Some(crate::now_ms());
-            changes
-                .require_machines
-                .push((m.name.clone(), Some(m.token_id.clone())));
             changes.machines.push(m);
         }
-        if self
-            .store
-            .hub_write(&self.account_id, changes)
-            .await
-            .is_ok()
-        {
+        if bound && let Some(g) = &c.grant {
+            changes
+                .require_machines
+                .push((c.machine.clone(), Some(g.token_id.clone())));
+        }
+        if self.write_rows(changes).await.is_ok() {
             if bound {
                 let _ = self
                     .announce(&c.machine, updated.clone(), false, false)
@@ -337,7 +334,9 @@ impl AccountHub {
     }
     pub(super) async fn revoke(&mut self, token: &str) {
         let tokens = std::collections::BTreeSet::from([token.to_owned()]);
-        let _ = revoke_tokens(self.store.as_ref(), &self.account_id, &tokens).await;
+        if self.revoked(&tokens).await.is_err() {
+            tracing::warn!("revocation unavailable");
+        }
     }
     /// credentials were revoked: their sockets close 1008 after a `revoked` notice, and their machines are released
     pub(super) async fn revoked(
@@ -385,17 +384,21 @@ pub(super) async fn revoke_tokens(
             user_id: Some(m.user_id),
             at: now,
         };
-        if store
-            .release_machine(account_id, &m.name, &m.token_id, tombstone)
-            .await?
-        {
-            let (log, event) = super::audit(
+        let release = HubWrite {
+            require_machines: vec![(m.name.clone(), Some(m.token_id.clone()))],
+            remove_machines: vec![m.name.clone()],
+            tombstones: vec![tombstone],
+            events: vec![super::audit(
                 "machine_unbind",
                 None,
                 Some(&m.name),
                 json!({"machine":m.name}),
-            );
-            store.append_event(account_id, log, event).await?;
+            )],
+            ..HubWrite::default()
+        };
+        match store.hub_write(account_id, release).await {
+            Ok(()) | Err(scp_relay_store::StoreError::Conflict) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     for token in tokens {

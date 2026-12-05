@@ -95,12 +95,12 @@ pub(super) fn gate(limits: &crate::http::Limits, setup: Option<&JudgeSetup>) -> 
     gate
 }
 pub(super) fn endpoint_address(account: &str, e: &Endpoint) -> String {
-    if e.kind == "human" && e.machine.is_empty() {
+    if super::retired(e) {
+        format!("{account}/{}", e.handle)
+    } else if e.kind == "human" && e.machine.is_empty() {
         format!("{account}/")
     } else if e.kind == "system" {
         format!("{account}/relay")
-    } else if e.machine.is_empty() {
-        format!("{account}/{}", e.handle)
     } else {
         format!("{account}/{}/{}", e.machine, e.handle)
     }

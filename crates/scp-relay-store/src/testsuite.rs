@@ -1766,6 +1766,43 @@ async fn xinbox_suite(s: Arc<dyn RelayStore>) {
     .await
     .unwrap();
     assert!(s.xinbox("xb").await.unwrap().is_empty());
+    for (n, endpoint) in ["desk/root", "desk/kept"].into_iter().enumerate() {
+        let mut m = message(&format!("msg_crossdrop{n}"));
+        m.created_at = 90_000_000;
+        m.expires_at = 99_000_000;
+        let x = XInbox {
+            seq: 0,
+            id: m.id.clone(),
+            endpoint: endpoint.into(),
+            from_account: "xa".into(),
+            sender: "xa/laptop/root".into(),
+            client_id: format!("drop{n}"),
+            message: m.envelope.clone(),
+            thread: m.thread.clone(),
+            grant: Some("grant".into()),
+            expires_at: m.expires_at,
+            at: 90_000_000,
+            acked: false,
+        };
+        s.xinsert("xb", m, x).await.unwrap();
+    }
+    s.hub_write(
+        "xb",
+        HubWrite {
+            drop_xinbox: vec!["desk/root".into()],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    let left: Vec<_> = s
+        .xinbox("xb")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|x| x.endpoint)
+        .collect();
+    assert_eq!(left, ["desk/kept"]);
 }
 
 async fn limits_suite(s: Arc<dyn RelayStore>) {

@@ -123,7 +123,7 @@ impl AccountHub {
                 } else {
                     rows.truncate(limit);
                 }
-                let endpoints = self.endpoints().await?;
+                let endpoints = self.all_endpoints().await?;
                 let rows: Vec<_> = rows
                     .iter()
                     .map(|event| {
@@ -226,7 +226,11 @@ impl AccountHub {
                             .to_owned();
                         f["status"] = json!({"state":state,"note":note});
                         e.fields = f.to_string();
-                        self.store.put_endpoint(&self.account_id, e.clone()).await?;
+                        self.write_rows(HubWrite {
+                            endpoints: vec![e.clone()],
+                            ..HubWrite::default()
+                        })
+                        .await?;
                         let view = self.view(&e);
                         self.announce(&e.machine, vec![view.clone()], false, false)
                             .await?;

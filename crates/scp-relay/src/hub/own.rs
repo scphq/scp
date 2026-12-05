@@ -57,7 +57,11 @@ impl AccountHub {
         let mut f = fields(&e);
         f["title"] = json!(title);
         e.fields = f.to_string();
-        self.store.put_endpoint(&self.account_id, e.clone()).await?;
+        self.write_rows(HubWrite {
+            endpoints: vec![e.clone()],
+            ..HubWrite::default()
+        })
+        .await?;
         self.audit("title", &e.id, json!({"title":title})).await?;
         let view = self.view(&e);
         self.announce(&e.machine, vec![view.clone()], false, false)
@@ -86,7 +90,11 @@ impl AccountHub {
         f["wake"] = Value::Null;
         e.fields = f.to_string();
         e.last_seen = Some(crate::now_ms());
-        self.store.put_endpoint(&self.account_id, e.clone()).await?;
+        self.write_rows(HubWrite {
+            endpoints: vec![e.clone()],
+            ..HubWrite::default()
+        })
+        .await?;
         self.audit("leave", &e.id, json!({"handle":e.handle}))
             .await?;
         let view = self.view(&e);
@@ -246,7 +254,7 @@ impl AccountHub {
         let Some(m) = found.pop().filter(|m| m.from_ep != e.id) else {
             return Ok(Value::Null);
         };
-        let rows = self.endpoints().await?;
+        let rows = self.all_endpoints().await?;
         let address = rows
             .iter()
             .find(|r| r.id == m.from_ep)

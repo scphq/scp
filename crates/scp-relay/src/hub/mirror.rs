@@ -101,6 +101,7 @@ impl AccountHub {
         if added > 0 {
             self.endpoint_room(&endpoints, added)?;
         }
+        let moves = moves(&original, &c.machine, &parsed, &renamed);
         for (name, (raw, mut f)) in parsed {
             seen.insert(name.clone());
             if seen.len() > 65536 {
@@ -109,20 +110,12 @@ impl AccountHub {
                     "mirror sync has too many endpoints",
                 ));
             }
-            let was = string(&raw, "was");
             let named = original
                 .iter()
                 .find(|e| e.machine == c.machine && e.handle == name);
-            let old = named
-                .filter(|_| !renamed.contains(name.as_str()))
-                .or_else(|| {
-                    original.iter().find(|e| {
-                        e.machine == c.machine
-                            && handle(was)
-                            && e.handle == was
-                            && e.token_hash.is_none()
-                    })
-                })
+            let old = moves
+                .get(&name)
+                .and_then(|id| original.iter().find(|e| &e.id == id))
                 .or(named)
                 .cloned();
             let existing = old
@@ -230,7 +223,7 @@ impl AccountHub {
             .filter(|e| e.machine == c.machine && e.kind == "agent" && e.token_hash.is_none())
             .map(|e| (e.handle.as_str(), e))
             .collect();
-        let renaming: BTreeMap<_, _> = renames
+        let renaming: BTreeMap<String, String> = renames
             .iter()
             .filter_map(|(id, was)| {
                 placed
@@ -238,6 +231,10 @@ impl AccountHub {
                     .find(|row| &row.id == id)
                     .map(|row| (was.clone(), row.handle.clone()))
             })
+            .collect();
+        let followed: BTreeMap<&String, &String> = renaming
+            .iter()
+            .filter(|(was, _)| !renaming.values().any(|to| to == *was))
             .collect();
         for e in &mut endpoints {
             let mut f = fields(e);
@@ -267,10 +264,20 @@ impl AccountHub {
                     f["parent_addr"] = Value::Null;
                 }
             }
+            let supplied = e.machine == c.machine
+                && raw_views
+                    .get(&e.handle)
+                    .is_some_and(|view| view.get("parent_addr").is_some());
             if let Some(parent) = f["parent_addr"]
                 .as_str()
                 .and_then(|addr| addr.strip_prefix(&format!("{}/", c.machine)))
-                .and_then(|name| renaming.get(name))
+                .and_then(|name| {
+                    if supplied {
+                        followed.get(&name.to_owned()).copied()
+                    } else {
+                        renaming.get(name)
+                    }
+                })
             {
                 f["parent_addr"] = json!(format!("{}/{}", c.machine, parent));
             }
@@ -600,5 +607,46 @@ fn rename_refs(value: &mut Value, renames: &BTreeMap<String, String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// The rows a mirror's `was` moves, by the handle each moves to, read before any moves (SPEC 14.2):
+/// a handle the same mirror renames away is free for another row, so a swap or a chain keeps each
+/// row's id and queued mail, and a move onto a handle a row keeps is dropped, so that view updates
+/// the row it names.
+fn moves(
+    original: &[Endpoint],
+    machine: &str,
+    parsed: &BTreeMap<String, (Value, Value)>,
+    away: &HashSet<String>,
+) -> HashMap<String, String> {
+    let row = |name: &str| {
+        original
+            .iter()
+            .find(|e| e.machine == machine && e.handle == name)
+    };
+    let mut moves: Vec<(String, String)> = Vec::new();
+    let mut taken = HashSet::new();
+    for (name, (raw, _)) in parsed {
+        let was = string(raw, "was");
+        if was.is_empty() || !handle(was) || (row(name).is_some() && !away.contains(name)) {
+            continue;
+        }
+        let Some(old) = row(was).filter(|old| old.token_hash.is_none()) else {
+            continue;
+        };
+        if taken.insert(old.id.clone()) {
+            moves.push((name.clone(), old.id.clone()));
+        }
+    }
+    loop {
+        let leaving: HashSet<String> = moves.iter().map(|(_, id)| id.clone()).collect();
+        let before = moves.len();
+        moves.retain(|(name, id)| {
+            row(name).is_none_or(|held| &held.id == id || leaving.contains(&held.id))
+        });
+        if moves.len() == before {
+            return moves.into_iter().collect();
+        }
     }
 }

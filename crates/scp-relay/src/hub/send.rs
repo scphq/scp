@@ -554,7 +554,10 @@ impl AccountHub {
         f["received_at"] = json!(now);
         f["received_hop"] = json!(old.max(hop));
         e.fields = f.to_string();
-        self.store.put_endpoint(&self.account_id, e).await?;
-        Ok(())
+        self.write_rows(HubWrite {
+            endpoints: vec![e],
+            ..HubWrite::default()
+        })
+        .await
     }
 }

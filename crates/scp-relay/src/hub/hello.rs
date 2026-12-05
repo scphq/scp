@@ -186,6 +186,9 @@ impl AccountHub {
                     json!({"machine":machine,"kind":kind}),
                 ));
             }
+            changes
+                .own_machines
+                .push((machine.into(), g.token_id.clone()));
             changes.machines.push(Machine {
                 name: machine.into(),
                 token_id: g.token_id.clone(),
@@ -218,7 +221,7 @@ impl AccountHub {
                 Some(machine),
                 json!({"machine":machine}),
             ));
-            self.store.hub_write(&self.account_id, changes).await?;
+            self.write_rows(changes).await?;
             self.connections.insert(id.into(), next);
             let replaced: Vec<String> = self
                 .connections
@@ -397,7 +400,14 @@ impl AccountHub {
             .events
             .push(super::audit(claimed.0, Some(&endpoint.id), None, claimed.1));
         changes.events.extend(bind);
-        self.store.hub_write(&self.account_id, changes).await?;
+        if endpoints.iter().any(|e| e.id == endpoint.id) {
+            changes.require_endpoints.push((
+                endpoint.id.clone(),
+                endpoint.machine.clone(),
+                endpoint.handle.clone(),
+            ));
+        }
+        self.write_bound(changes).await?;
         next.role = "client".into();
         next.endpoint = endpoint.id.clone();
         next.tty = p["tty"] == true;

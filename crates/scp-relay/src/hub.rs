@@ -252,7 +252,11 @@ impl AccountHub {
                 .is_none_or(|at| at <= crate::now_ms() - 10_000)
         {
             endpoint.last_seen = Some(crate::now_ms());
-            self.store.put_endpoint(&self.account_id, endpoint).await?;
+            self.write_rows(HubWrite {
+                endpoints: vec![endpoint],
+                ..HubWrite::default()
+            })
+            .await?;
         }
         if method == "list" && p["contacts"] == true {
             return Ok(xacct::Dispatch::List(
@@ -279,11 +283,23 @@ impl AccountHub {
     /// `unauthorized`, and nothing is written.
     async fn write_bound(&self, changes: HubWrite) -> Result<()> {
         match self.store.hub_write(&self.account_id, changes).await {
-            Err(scp_relay_store::StoreError::Conflict) => {
-                Err(Error::new("unauthorized", "the machine was released"))
-            }
+            Err(scp_relay_store::StoreError::Conflict) => Err(Error::new(
+                "unauthorized",
+                "the machine or endpoint was released",
+            )),
             done => Ok(done?),
         }
+    }
+    /// Applies a write of rows read earlier only while each still sits on the machine and handle
+    /// it was read with: a row another relay process retired since stays retired, `unauthorized`.
+    async fn write_rows(&self, mut changes: HubWrite) -> Result<()> {
+        let held: Vec<_> = changes
+            .endpoints
+            .iter()
+            .map(|e| (e.id.clone(), e.machine.clone(), e.handle.clone()))
+            .collect();
+        changes.require_endpoints.extend(held);
+        self.write_bound(changes).await
     }
     /// The account's endpoints, without the rows a released or expired machine retired.
     async fn endpoints(&self) -> Result<Vec<Endpoint>> {
@@ -304,6 +320,11 @@ impl AccountHub {
             let mut f = fields(&e);
             f["presence"] = json!("offline");
             e.fields = f.to_string();
+            if queue {
+                changes
+                    .drop_xinbox
+                    .push(format!("{}/{}", e.machine, e.handle));
+            }
             e.handle = format!("{GONE}{}", e.id);
             e.machine = String::new();
             e.token_hash = None;
@@ -607,7 +628,8 @@ impl Hub {
             let mut hub = account.lock().await;
             let wakes = waking.contains(&hub.account_id);
             let holds = holding.contains(&hub.account_id);
-            let done = if hub.initialize().await.is_err() {
+            let fresh = !hub.initialized && !wakes && !holds;
+            let done = if !fresh && hub.initialize().await.is_err() {
                 Err(Error::new("unavailable", "storage unavailable"))
             } else if full {
                 hub.sweep().await

@@ -126,10 +126,11 @@ describe.each(targetNames)("%s hub rows", (name) => {
 
   test("machines_rm retires the machine's rows and keeps the messages they sent and read", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
-      const alpha = await bridge("alpha", [view("x"), view("y")]);
+      const alpha = await bridge("alpha", [view("x"), view("y"), { address: "me/", kind: "human", presence: "online" }]);
       const client = await connect();
       await client.hello({ machine: "desk", claim: { handle: "agent" } });
       const x = (await rows(client)).find((row) => row.address === `${account}/alpha/x`)!;
+      const human = (await rows(client)).find((row) => row.address === `${account}/alpha/`)!;
       await alpha.result("subscribe", { after: 0 });
       const read = await client.result<{ id: string }>("send", { to: "alpha/x", body: "read" });
       const unread = await client.result<{ id: string }>("send", { to: "alpha/y", body: "unread" });
@@ -137,7 +138,8 @@ describe.each(targetNames)("%s hub rows", (name) => {
       const pushed = await waitFor(() => alpha.notifications("deliver").find((d) => (d.message as { id: string }).id === read.id), "delivery");
       await alpha.result("ack", { seqs: [pushed.seq] });
       const sent = await alpha.result<{ id: string }>("forward", { from: "x", params: { to: "desk/agent", body: "from x" } });
-      expect(await client.result("machines_rm", { name: "alpha" })).toEqual({ removed: "alpha", endpoints: 2 });
+      const said = await alpha.result<{ id: string }>("forward", { from: "", params: { to: "desk/agent", body: "from the machine's human" } });
+      expect(await client.result("machines_rm", { name: "alpha" })).toEqual({ removed: "alpha", endpoints: 3 });
       const gone = `${account}/_gone_${x.id}`;
       const receipts = await client.result<{ recipients: { address: string; read_at: string | null }[] }>("receipts", { id: read.id });
       expect(receipts.recipients).toHaveLength(1);
@@ -147,12 +149,45 @@ describe.each(targetNames)("%s hub rows", (name) => {
       expect((await client.result<{ recipients: unknown[] }>("receipts", { id: asked.id })).recipients).toEqual([]);
       const { messages } = await client.result<{ messages: { id: string; from: { address: string } }[] }>("inbox", {});
       expect(messages.find((m) => m.id === sent.id)?.from.address).toBe(gone);
+      expect(messages.find((m) => m.id === said.id)?.from.address).toBe(`${account}/_gone_${human.id}`);
       expect((await rows(client)).map((row) => row.address).filter((address) => address.includes("alpha") || address.includes("_gone_"))).toEqual([]);
       expect(await failure(client, "send", { to: "alpha/x", reply_to: sent.id, body: "back" })).toBe("not_found");
       const again = await bridge("alpha", [view("x")]);
       expect(await again.result("subscribe", { after: 0 })).toMatchObject({ replayed: 0 });
       const fresh = (await rows(client)).find((row) => row.address === `${account}/alpha/x`)!;
       expect(fresh.id).not.toBe(x.id);
+    });
+  });
+
+  test("a rename onto a handle a row keeps is dropped, and links follow a swap by id unless the delta names them", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      const alpha = await bridge("alpha", [view("a"), view("b"), view("c"), view("x"), view("y")]);
+      await bridge("beta", [view("kid", { parent_addr: "alpha/x" })]);
+      const client = await connect();
+      await client.hello({ observe: true });
+      const ids = async () => new Map((await rows(client)).map((row) => [row.address, row.id]));
+      const before = await ids();
+      expect(await alpha.result("mirror", { endpoints: [view("b", { was: "a" }), view("c", { was: "b" })], full: false })).toHaveProperty("changed");
+      const chained = await ids();
+      for (const handle of ["a", "b", "c"]) expect(chained.get(`${account}/alpha/${handle}`)).toBe(before.get(`${account}/alpha/${handle}`));
+      await alpha.result("mirror", {
+        endpoints: [view("y", { was: "x" }), view("x", { was: "y" }), view("own", { parent_addr: "alpha/x" })],
+        full: false,
+      });
+      const listed = new Map((await rows(client)).map((row) => [row.address, row]));
+      expect(listed.get(`${account}/alpha/y`)?.id).toBe(before.get(`${account}/alpha/x`));
+      expect(listed.get(`${account}/beta/kid`)?.parent).toBe(`${account}/alpha/y`);
+      expect(listed.get(`${account}/alpha/own`)?.parent).toBe(`${account}/alpha/x`);
+    });
+  });
+
+  test("a client that releases its own machine no longer acts as its endpoint", async () => {
+    await fixture(target, async ({ connect }) => {
+      const client = await connect();
+      await client.hello({ machine: "desk", claim: { handle: "agent" } });
+      expect(await client.result("machines_rm", { name: "desk" })).toEqual({ removed: "desk", endpoints: 1 });
+      expect(await failure(client, "whoami", {})).toBe("unauthorized");
+      expect(await failure(client, "send", { to: "desk/agent", body: "still here?" })).toBe("unauthorized");
     });
   });
 

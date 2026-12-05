@@ -235,7 +235,7 @@ impl AccountHub {
                 changes.endpoints.push(e);
             }
         }
-        self.store.hub_write(&self.account_id, changes).await?;
+        self.write_rows(changes).await?;
         for e in ended {
             self.wake_presence(&e, false);
         }
@@ -354,7 +354,15 @@ impl AccountHub {
         sender: Option<(&str, i64)>,
     ) -> Result<bool> {
         let now = crate::now_ms();
-        let state = self.wake_state(machine).await?.unwrap_or_default();
+        let read = self
+            .store
+            .state(&self.account_id, &wake_key(machine))
+            .await?;
+        let state: WakeState = match &read {
+            Some(raw) => serde_json::from_str(raw)
+                .map_err(|_| Error::new("unavailable", "invalid wake state"))?,
+            None => WakeState::default(),
+        };
         if state.next > now {
             return Ok(false);
         }
@@ -382,17 +390,24 @@ impl AccountHub {
         let scheduled = after(now, self.wake_options.debounce_s);
         let id = crate::random("wake_");
         let held = state.declined.filter(|d| d.until.is_none_or(|at| at > now));
-        self.set_wake_state(
-            machine,
-            &WakeState {
-                next: scheduled,
-                fails: state.fails,
-                call: Some(id.clone()),
-                declined: held.clone(),
-                retry_at: state.retry_at,
-            },
-        )
-        .await?;
+        let reserved = WakeState {
+            next: scheduled,
+            fails: state.fails,
+            call: Some(id.clone()),
+            declined: held.clone(),
+            retry_at: state.retry_at,
+        };
+        let reservation = HubWrite {
+            require_machines: vec![(machine.into(), None)],
+            require_states: vec![(wake_key(machine), read)],
+            states: vec![(wake_key(machine), Some(json!(reserved).to_string()))],
+            ..HubWrite::default()
+        };
+        match self.store.hub_write(&self.account_id, reservation).await {
+            Ok(()) => {}
+            Err(scp_relay_store::StoreError::Conflict) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
         let from_account = message["from"]["account"].as_str().unwrap_or(&self.handle);
         let address = self.address(&target);
         let event = json!({"scp":1,"event":"machine_wake","account":self.handle,"machine":machine,"endpoints":[address],"message":{"id":message["id"],"from":message["from"]["address"],"kind":message["kind"],"thread":message["thread"],"created_at":message["created_at"]},"from_account":from_account,"same_account":from_account==self.handle});
@@ -494,7 +509,8 @@ impl AccountHub {
         changes
             .states
             .push((wake_key(&call.machine), Some(json!(state).to_string())));
-        self.store.hub_write(&self.account_id, changes).await?;
+        changes.require_machines.push((call.machine.clone(), None));
+        self.write_rows(changes).await?;
         if let Some(e) = marked {
             self.wake_presence(&e, true);
         }
@@ -626,7 +642,7 @@ impl AccountHub {
                 changes.endpoints.push(e);
             }
         }
-        self.store.hub_write(&self.account_id, changes).await?;
+        self.write_rows(changes).await?;
         for e in ended {
             self.wake_presence(&e, false);
         }

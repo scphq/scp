@@ -1,7 +1,8 @@
 use super::*;
 impl AccountHub {
     /// The work of a maintenance tick between full sweeps: machine wakes when the account has wake
-    /// state, judge holds when it has hold work, and the cross-account counters' write-back.
+    /// state, judge holds when it has hold work, the mail of contacts that went away, and the
+    /// cross-account counters' write-back.
     pub(super) async fn tick(&mut self, waking: bool, holding: bool, now: i64) -> Result<()> {
         if waking && self.sweep_wakes(now).await.is_err() {
             tracing::warn!("machine wake sweep unavailable");
@@ -9,6 +10,7 @@ impl AccountHub {
         if holding && self.judge_sweep(now).await.is_err() {
             tracing::warn!("judge hold sweep unavailable");
         }
+        self.store.xprune(&self.account_id).await?;
         self.xcounters
             .true_up(self.store.as_ref(), &self.account_id, now, None)
             .await

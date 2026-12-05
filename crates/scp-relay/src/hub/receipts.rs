@@ -2,6 +2,27 @@ use super::*;
 use validation::{pattern, seqs};
 
 impl AccountHub {
+    /// The open deliveries of `endpoint`, and those of `seqs` that expired but are not yet swept,
+    /// which an acknowledgement or a refusal still settles.
+    async fn unacked(
+        &self,
+        endpoint: &str,
+        seqs: &[i64],
+    ) -> Result<Vec<scp_relay_store::Delivery>> {
+        let mut open = self.pending(endpoint, 0).await?;
+        if seqs.iter().all(|seq| open.iter().any(|d| d.seq == *seq)) {
+            return Ok(open);
+        }
+        for d in self.store.deliveries(&self.account_id, endpoint, 0).await? {
+            if d.acked_at.is_none()
+                && seqs.contains(&d.seq)
+                && !open.iter().any(|kept| kept.seq == d.seq)
+            {
+                open.push(d);
+            }
+        }
+        Ok(open)
+    }
     pub(super) async fn ack(&self, c: &Connection, p: &Value) -> Result<Value> {
         let requested = seqs(p)?;
         let cross = self.store.xinbox(&self.account_id).await?;
@@ -9,18 +30,43 @@ impl AccountHub {
         let mut changes = HubWrite::default();
         let now = crate::now_ms();
         let mut local = 0;
-        for mut e in self.endpoints().await?.into_iter().filter(|e| {
+        let mut held = Vec::new();
+        for e in self.endpoints().await?.into_iter().filter(|e| {
             if c.role == "bridge" {
                 e.machine == c.machine && e.token_hash.is_none()
             } else {
                 e.id == c.endpoint
             }
         }) {
+            let open = self.pending(&e.id, 0).await?;
+            held.push((e, open));
+        }
+        let missing: Vec<i64> = requested
+            .iter()
+            .copied()
+            .filter(|seq| {
+                !held
+                    .iter()
+                    .any(|(_, open)| open.iter().any(|d| d.seq == *seq))
+            })
+            .collect();
+        if !missing.is_empty() {
+            for (e, open) in &mut held {
+                for d in self.unacked(&e.id, &missing).await? {
+                    if missing.contains(&d.seq) && !open.iter().any(|kept| kept.seq == d.seq) {
+                        open.push(d);
+                    }
+                }
+            }
+        }
+        for (mut e, open) in held {
             xendpoints.push(e.id.clone());
             let mut messages = Vec::new();
-            for mut d in self.pending(&e.id, 0).await? {
+            for mut d in open {
                 if requested.contains(&d.seq) && !cross.iter().any(|x| x.seq == d.seq) {
-                    messages.push(self.delivery_value(&d, false).await?);
+                    if let Ok(message) = self.delivery_value(&d, false).await {
+                        messages.push(message);
+                    }
                     d.acked_at = Some(now);
                     changes.deliveries.push(d);
                     local += 1;
@@ -96,7 +142,7 @@ impl AccountHub {
             .filter(|e| e.machine == c.machine && e.token_hash.is_none())
         {
             if let Some(mut d) = self
-                .pending(&e.id, 0)
+                .unacked(&e.id, &[seq])
                 .await?
                 .into_iter()
                 .find(|d| d.seq == seq)

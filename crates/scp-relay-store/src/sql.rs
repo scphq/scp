@@ -346,6 +346,35 @@ impl Transaction {
                 return Err(StoreError::Conflict);
             }
         }
+        for (name, token) in &changes.own_machines {
+            let other = self
+                .rows(
+                    "SELECT name FROM machines WHERE account_id=$1 AND name=$2 AND token_id<>$3",
+                    args![a, name, token],
+                )
+                .await?;
+            if !other.is_empty() {
+                return Err(StoreError::Conflict);
+            }
+        }
+        for (id, machine, handle) in &changes.require_endpoints {
+            let held = self.rows("SELECT id FROM endpoints WHERE account_id=$1 AND id=$2 AND machine=$3 AND handle=$4", args![a, id, machine, handle]).await?;
+            if held.is_empty() {
+                return Err(StoreError::Conflict);
+            }
+        }
+        for (key, value) in &changes.require_states {
+            let held = self
+                .rows(
+                    "SELECT payload FROM hub_state WHERE account_id=$1 AND key=$2",
+                    args![a, key],
+                )
+                .await?;
+            let current = held.first().map(|row| row.text("payload")).transpose()?;
+            if current.as_ref() != value.as_ref() {
+                return Err(StoreError::Conflict);
+            }
+        }
         if let Some(now) = changes.sweep_at {
             self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq)))",args![a,now.saturating_sub(86400000),now]).await?;
             self.execute(
@@ -421,6 +450,13 @@ impl Transaction {
             self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2)",args![a,&endpoint]).await?;
             self.execute(
                 "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
+                args![a, &endpoint],
+            )
+            .await?;
+        }
+        for endpoint in changes.drop_xinbox {
+            self.execute(
+                "DELETE FROM xinbox WHERE account_id=$1 AND endpoint=$2",
                 args![a, &endpoint],
             )
             .await?;

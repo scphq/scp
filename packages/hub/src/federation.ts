@@ -1486,7 +1486,7 @@ export class FederatedCore extends RelayCore {
       this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE seq = ?`, this.now(), seq as number)
       this.audit("reject", row.endpoint, row.message_id, { code, machine })
       const sender = this.byId(row.from_ep)
-      if (!sender || sender.kind === "system") return { notice: null }
+      if (!sender || sender.kind === "system" || sender.handle.startsWith(GONE_PREFIX)) return { notice: null }
       const recipient = this.byId(row.endpoint)!
       const noticeSeq = this.noticeTo(sender.id, `${this.address(recipient)} refused message ${row.message_id} (${code}).`)
       return { notice: { seq: noticeSeq, endpoint: sender.id } }
