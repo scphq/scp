@@ -1,5 +1,5 @@
 import { privateDir, relayDir } from "@scp-dev/broker"
-import { spawn, spawnSync } from "node:child_process"
+import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import {
   closeSync,
@@ -775,11 +775,34 @@ export function runHarness(
     const group = options.group === true && !tty && process.stdout.isTTY !== true && process.stderr.isTTY !== true
     const input = options.stdin ?? "inherit"
     const piped = typeof input === "object" ? input : undefined
-    const child = spawn(argv[0]!, argv.slice(1), {
-      stdio: [typeof input === "object" ? "pipe" : input, capture ? "pipe" : "inherit", captureErr ? "pipe" : "inherit"],
-      env,
-      detached: group,
+    let running: ChildProcess | undefined
+    const handlers = FORWARDED.map((signal) => {
+      const handler = () => {
+        if (tty && (signal === "SIGINT" || signal === "SIGQUIT")) return
+        if (!running || running.exitCode !== null || running.signalCode !== null) return
+        try {
+          if (group && running.pid) process.kill(-running.pid, signal)
+          else running.kill(signal)
+        } catch {}
+      }
+      process.on(signal, handler)
+      return [signal, handler] as const
     })
+    const unlisten = () => {
+      for (const [signal, handler] of handlers) process.off(signal, handler)
+    }
+    let child: ChildProcess
+    try {
+      child = spawn(argv[0]!, argv.slice(1), {
+        stdio: [typeof input === "object" ? "pipe" : input, capture ? "pipe" : "inherit", captureErr ? "pipe" : "inherit"],
+        env,
+        detached: group,
+      })
+    } catch (error) {
+      unlisten()
+      throw error
+    }
+    running = child
     const unlaunch = museLaunchFile(argv, env, child.pid)
     if (piped && child.stdin) {
       child.stdin.on("error", () => {})
@@ -798,18 +821,6 @@ export function runHarness(
         if (--open === 0) for (const fn of drained.splice(0)) fn()
       })
     }
-    const handlers = FORWARDED.map((signal) => {
-      const handler = () => {
-        if (tty && (signal === "SIGINT" || signal === "SIGQUIT")) return
-        if (child.exitCode !== null || child.signalCode !== null) return
-        try {
-          if (group && child.pid) process.kill(-child.pid, signal)
-          else child.kill(signal)
-        } catch {}
-      }
-      process.on(signal, handler)
-      return [signal, handler] as const
-    })
     const done = async (code: number) => {
       if (settled) return
       settled = true
@@ -822,7 +833,7 @@ export function runHarness(
         clearTimeout(timer)
       }
       if (capture) await new Promise<void>((next) => out.write("", () => next()))
-      for (const [signal, handler] of handlers) process.off(signal, handler)
+      unlisten()
       resolve({
         code,
         tail: stdout?.bytes() ?? new Uint8Array(),

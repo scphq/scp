@@ -1859,6 +1859,7 @@ async function daemon(idle: string | undefined, policyFile: string | undefined):
 
 export async function run(argv: string[]): Promise<never> {
   process.stdout.on("error", closedPipe)
+  process.stderr.on("error", () => {})
   trackWrites(process.stdout)
   trackWrites(process.stderr)
   let code: number

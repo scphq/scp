@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, wri
 import { join } from "node:path"
 import { type Broker, startBroker } from "@scp-dev/broker"
 import { walkNow } from "./common"
-import { harnessLineage, readPsTable, SHELL_PS_TIMEOUT_MS, spawnerKey } from "./identity"
+import { harnessLineage, PS_TIMEOUT_MS, readPsTable, SHELL_PS_TIMEOUT_MS, spawnerKey } from "./identity"
 import { nativeMcpEnv } from "./testing/fixtures"
 
 setDefaultTimeout(60_000)
@@ -29,6 +29,13 @@ function padded(): string {
   const pad = join(root, "pad")
   writeFileSync(pad, `2147483000 1 Thu Oct 16 09:00:00 2026 pad ${"x".repeat(2 * 1024 * 1024)}\n`)
   return fakePs("padded", `/bin/ps "$@" || exit $?\ncase "$*" in *args=*) cat '${pad}' ;; esac`)
+}
+
+/** a table holding this test process, as `ps -axo pid=,ppid=,lstart=,args=` prints it, without running the real ps */
+function canned(name: string, extra = ""): string {
+  const table = join(root, `${name}.table`)
+  writeFileSync(table, `${process.pid} ${process.ppid} Thu Oct 16 09:00:00 2026 bun test\n${extra}`)
+  return table
 }
 
 function withPath<T>(bin: string, run: () => T): T {
@@ -57,13 +64,15 @@ afterAll(async () => {
 })
 
 test("the process table reads past a 1 MiB ps output", () => {
-  const table = withPath(padded(), () => readPsTable(SHELL_PS_TIMEOUT_MS))
+  const file = canned("big", `2147483000 1 Thu Oct 16 09:00:00 2026 pad ${"x".repeat(2 * 1024 * 1024)}\n`)
+  const bin = fakePs("big", `exec cat '${file}'`)
+  const table = withPath(bin, () => readPsTable(SHELL_PS_TIMEOUT_MS))
   expect(table?.get(process.pid)).toBeDefined()
   expect(table?.get(2147483000)?.args.length).toBeGreaterThan(2_000_000)
 })
 
 test("a shell read waits out a slow ps that a hook's deadline gives up on", () => {
-  const bin = fakePs("slow", 'sleep 2\nexec /bin/ps "$@"')
+  const bin = fakePs("slow", `sleep ${(PS_TIMEOUT_MS + 100) / 1000}\nexec cat '${canned("slow")}'`)
   expect(withPath(bin, () => readPsTable())).toBeUndefined()
   expect(withPath(bin, () => readPsTable(SHELL_PS_TIMEOUT_MS))?.get(process.pid)).toBeDefined()
 })

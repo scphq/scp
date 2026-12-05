@@ -43,7 +43,7 @@ type Engine = "ts" | "native"
 
 /** one fake harness for every launcher: records how it was started, and plays the part `$FAKE` asks for */
 const FAKE = `#!${process.execPath}
-import { writeFileSync, appendFileSync, readFileSync, existsSync } from "node:fs"
+import { writeFileSync, appendFileSync, readFileSync, existsSync, closeSync, writeSync } from "node:fs"
 import { spawn } from "node:child_process"
 const root = process.env.FAKE_ROOT
 const args = process.argv.slice(2)
@@ -105,6 +105,13 @@ if (args[0] === "app-server") {
   record("muse")
   if (process.env.FAKE_APP === "die") {
     console.error("serve boom")
+    process.exit(3)
+  }
+  if (process.env.FAKE_APP === "hangup") {
+    writeSync(2, "serve boom\\n")
+    closeSync(0)
+    closeSync(1)
+    await pause(500)
     process.exit(3)
   }
   writeFileSync(root + "/muse.pid", String(process.pid))
@@ -496,6 +503,18 @@ describe.skipIf(!swarmBinary || !node)("swarm muse: the native swarm runs it as 
     const died = await run(m, "muse", [], { FAKE_APP: "die" })
     expect(died.code).toBe(125)
     expect(died.stderr).toContain("swarm muse: muse serve failed\nserve boom\n")
+  })
+
+  test("a serve that closes its pipes before it exits is named with its stderr, not the closed pipe", async () => {
+    for (const engine of ["ts", "native"] as Engine[]) {
+      const m = machine(engine)
+      await museMachine(m)
+      const died = await run(m, "muse", [], { FAKE_APP: "hangup" })
+      expect(died.code).toBe(125)
+      expect(died.stderr).toContain("swarm muse: muse serve failed\nserve boom\n")
+      expect(died.stderr).not.toContain("EPIPE")
+      expect(died.stderr).not.toContain("muse serve closed")
+    }
   })
 
   test("usage errors and mount hints", async () => {
