@@ -987,7 +987,10 @@ impl Core {
                 .await?
                 .is_none();
             let renamed = match &view.was {
-                Some(was) => self.by_remote(&format!("{machine}/{was}")).await?.is_some(),
+                Some(was) => self
+                    .by_remote(&format!("{machine}/{was}"))
+                    .await?
+                    .is_some_and(|old| text(&old, "token_hash").is_none()),
                 None => false,
             };
             if fresh && !renamed {
@@ -997,35 +1000,64 @@ impl Core {
         if added > 0 {
             self.check_cap(added).await?;
         }
+        let mut moved = Vec::new();
+        for (handle, row) in self.renames(machine, &parsed).await? {
+            let id = text(&row, "id").unwrap_or_default().to_owned();
+            let from = text(&row, "remote").unwrap_or_default().to_owned();
+            let children: Vec<String> = self
+                .store
+                .all(
+                    "SELECT id FROM endpoints WHERE parent_addr = ?",
+                    &[sv(&from)],
+                )
+                .await?
+                .iter()
+                .filter_map(|child| text(child, "id").map(str::to_owned))
+                .collect();
+            self.store
+                .all(
+                    "UPDATE endpoints SET remote = NULL WHERE id = ?",
+                    &[sv(&id)],
+                )
+                .await?;
+            moved.push((id, from, format!("{machine}/{handle}"), children));
+        }
+        for (id, _, to, children) in &moved {
+            self.store
+                .all(
+                    "UPDATE endpoints SET remote = ? WHERE id = ?",
+                    &[sv(to), sv(id)],
+                )
+                .await?;
+            for child in children {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET parent_addr = ? WHERE id = ?",
+                        &[sv(to), sv(child)],
+                    )
+                    .await?;
+            }
+            self.state
+                .addresses
+                .insert(id.clone(), super::remote_address(to));
+        }
+        let targets: HashSet<&str> = moved.iter().map(|(_, _, to, _)| to.as_str()).collect();
+        let followed: HashMap<&str, &str> = moved
+            .iter()
+            .filter(|(_, from, _, _)| !targets.contains(from.as_str()))
+            .map(|(_, from, to, _)| (from.as_str(), to.as_str()))
+            .collect();
         let mut seen = HashSet::new();
         let mut batch: Vec<(ParsedView, String, Option<Row>)> = Vec::new();
-        for view in parsed {
+        for mut view in parsed {
             let remote = format!("{machine}/{}", view.handle);
             seen.insert(remote.clone());
-            let mut before = self.by_remote(&remote).await?;
-            if before.is_none()
-                && let Some(was) = &view.was
-                && let Some(old) = self.by_remote(&format!("{machine}/{was}")).await?
-                && text(&old, "token_hash").is_none()
+            if let Some(Some(link)) = &view.scope.parent_addr
+                && let Some(to) = followed.get(link.as_str())
             {
-                let id = text(&old, "id").unwrap_or_default().to_owned();
-                self.store
-                    .all(
-                        "UPDATE endpoints SET remote = ? WHERE id = ?",
-                        &[sv(&remote), sv(&id)],
-                    )
-                    .await?;
-                self.store
-                    .all(
-                        "UPDATE endpoints SET parent_addr = ? WHERE parent_addr = ?",
-                        &[sv(&remote), sv(format!("{machine}/{was}"))],
-                    )
-                    .await?;
-                self.state
-                    .addresses
-                    .insert(id.clone(), super::remote_address(&remote));
-                before = self.by_id(&id).await?;
+                view.scope.parent_addr = Some(Some((*to).to_owned()));
             }
+            let before = self.by_remote(&remote).await?;
             if before
                 .as_ref()
                 .is_some_and(|b| text(b, "token_hash").is_some())
@@ -1147,6 +1179,64 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    /// the mirrored rows a delta's `was` moves, with the handle each moves to, all read before any moves (SPEC 14.2): a handle the
+    /// same delta renames away is free for another row, so a swap or a chain keeps each row's id and queued mail, and a move onto a
+    /// handle a row keeps is dropped, so that view updates the row it names
+    async fn renames(
+        &self,
+        machine: &str,
+        views: &[ParsedView],
+    ) -> Result<Vec<(String, Row)>, RpcError> {
+        let away: HashSet<&str> = views.iter().filter_map(|v| v.was.as_deref()).collect();
+        let mut moves: Vec<(String, Row)> = Vec::new();
+        let mut taken = HashSet::new();
+        for view in views {
+            let Some(was) = &view.was else { continue };
+            if !away.contains(view.handle.as_str())
+                && self
+                    .by_remote(&format!("{machine}/{}", view.handle))
+                    .await?
+                    .is_some()
+            {
+                continue;
+            }
+            let Some(old) = self.by_remote(&format!("{machine}/{was}")).await? else {
+                continue;
+            };
+            let id = text(&old, "id").unwrap_or_default().to_owned();
+            if text(&old, "token_hash").is_some() || !taken.insert(id) {
+                continue;
+            }
+            moves.retain(|(handle, _)| handle != &view.handle);
+            moves.push((view.handle.clone(), old));
+        }
+        loop {
+            let leaving: HashSet<String> = moves
+                .iter()
+                .map(|(_, row)| text(row, "id").unwrap_or_default().to_owned())
+                .collect();
+            let mut kept = Vec::with_capacity(moves.len());
+            for (handle, row) in std::mem::take(&mut moves) {
+                let id = text(&row, "id").unwrap_or_default();
+                let blocked = self
+                    .by_remote(&format!("{machine}/{handle}"))
+                    .await?
+                    .is_some_and(|held| {
+                        let held = text(&held, "id").unwrap_or_default();
+                        held != id && !leaving.contains(held)
+                    });
+                if !blocked {
+                    kept.push((handle, row));
+                }
+            }
+            let dropped = kept.len() < leaving.len();
+            moves = kept;
+            if !dropped {
+                return Ok(moves);
+            }
+        }
     }
 
     /// an agent row's place, rules, caps, title and incarnation after a view: what it left out stays, unless the endpoint is a new incarnation
