@@ -226,7 +226,6 @@ pub fn after_cut_key(text: &str) -> Option<&str> {
     (!text[..end.start()].contains("-----BEGIN ")).then_some(&text[end.end()..])
 }
 
-
 fn attr(value: &str) -> String {
     strip_control(value)
         .replace('&', "&amp;")

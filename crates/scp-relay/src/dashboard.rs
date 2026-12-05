@@ -93,7 +93,10 @@ fn reviewed_by(i: &Identity) -> String {
         .unwrap_or_else(|| i.member.name.clone())
 }
 fn hub_error(error: Value) -> ApiError {
-    let code = error["data"]["code"].as_str().unwrap_or("unavailable").to_owned();
+    let code = error["data"]["code"]
+        .as_str()
+        .unwrap_or("unavailable")
+        .to_owned();
     let status = match code.as_str() {
         "not_found" => StatusCode::NOT_FOUND,
         "invalid_params" => StatusCode::BAD_REQUEST,

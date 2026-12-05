@@ -3,7 +3,8 @@ use scp_core::judge::provider::{JudgeClient, ProviderError};
 
 #[derive(Default)]
 struct Model {
-    answers: std::sync::Mutex<std::collections::VecDeque<std::result::Result<String, ProviderError>>>,
+    answers:
+        std::sync::Mutex<std::collections::VecDeque<std::result::Result<String, ProviderError>>>,
     calls: AtomicUsize,
     gate: Option<Arc<tokio::sync::Semaphore>>,
     asked: Notify,
@@ -80,7 +81,11 @@ async fn judged(model: Model, enabled: bool) -> Judged {
         .call(
             &account,
             &bridge,
-            request(2, "mirror", json!({"endpoints":[view("sender")],"full":true})),
+            request(
+                2,
+                "mirror",
+                json!({"endpoints":[view("sender")],"full":true}),
+            ),
             false,
         )
         .await;
@@ -120,7 +125,10 @@ impl Judged {
                 ]),
             )
             .await;
-        inbox[1]["result"]["messages"].as_array().cloned().unwrap_or_default()
+        inbox[1]["result"]["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
     }
     async fn audit(&self) -> Vec<scp_relay_store::Event> {
         let id = self.account.lock().await.account_id.clone();
@@ -172,7 +180,9 @@ impl Judged {
 #[tokio::test]
 async fn the_judge_asks_nothing_until_the_account_turns_it_on() {
     let j = judged(Model::default(), false).await;
-    let sent = j.send(json!({"to":"direct/agent","body":"plain work"})).await;
+    let sent = j
+        .send(json!({"to":"direct/agent","body":"plain work"}))
+        .await;
     assert!(sent.get("error").is_none(), "{sent}");
     assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
     let id = j.grant.user_id.clone();
@@ -181,7 +191,9 @@ async fn the_judge_asks_nothing_until_the_account_turns_it_on() {
         .set_judge_enabled(&id, true, crate::now_ms())
         .await
         .unwrap();
-    let sent = j.send(json!({"to":"direct/agent","body":"more work"})).await;
+    let sent = j
+        .send(json!({"to":"direct/agent","body":"more work"}))
+        .await;
     assert!(sent.get("error").is_none(), "{sent}");
     assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
     assert_eq!(j.inbox().await.len(), 2);
@@ -192,7 +204,11 @@ async fn refuse_and_redact_verdicts_apply_and_audit_without_bodies() {
     let model = Model::default();
     model.answers.lock().unwrap().extend([
         Ok(answer("refuse", &["private"], &[])),
-        Ok(answer("redact", &["private"], &[("Project Falcon", "private")])),
+        Ok(answer(
+            "redact",
+            &["private"],
+            &[("Project Falcon", "private")],
+        )),
     ]);
     let j = judged(model, true).await;
     let refused = j.send(json!({"to":"direct/agent","body":"the plan"})).await;
@@ -212,10 +228,7 @@ async fn refuse_and_redact_verdicts_apply_and_audit_without_bodies() {
     );
     let inbox = j.inbox().await;
     assert_eq!(inbox.len(), 1);
-    assert_eq!(
-        inbox[0]["body"]["text"],
-        "about [redacted private] today"
-    );
+    assert_eq!(inbox[0]["body"]["text"], "about [redacted private] today");
     let audit = j.audit().await;
     assert_eq!(
         audit.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
@@ -278,7 +291,10 @@ async fn a_hold_waits_for_review_then_releases_or_refuses_and_tells_the_sender()
     let held = j
         .send(json!({"to":"direct/agent","body":"the secret plan","client_id":"c1"}))
         .await;
-    let hold_id = held["result"]["held"]["hold_id"].as_str().unwrap().to_owned();
+    let hold_id = held["result"]["held"]["hold_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(held["result"]["held"]["side"], "local");
     assert_eq!(held["result"]["deliveries"], json!([]));
     let again = j
@@ -316,7 +332,10 @@ async fn a_hold_waits_for_review_then_releases_or_refuses_and_tells_the_sender()
         .await;
     assert_eq!(duplicate["result"]["duplicate"], true);
     let second = j.send(json!({"to":"direct/agent","body":"another"})).await;
-    let second = second["result"]["held"]["hold_id"].as_str().unwrap().to_owned();
+    let second = second["result"]["held"]["hold_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let refused = j
         .hub
         .judge_refuse(&account, &second, "not for this team", "owner@example.test")
@@ -330,12 +349,23 @@ async fn a_hold_waits_for_review_then_releases_or_refuses_and_tells_the_sender()
         .unwrap_err();
     assert_eq!(missing["data"]["code"], "not_found");
     let notices = j.sender_notices().await;
-    assert!(notices.iter().any(|n| n.contains(&format!("held for review as {hold_id} was released by your human with redactions"))));
-    assert!(notices.iter().any(|n| n.ends_with("was refused by your human: not for this team")));
+    assert!(notices.iter().any(|n| n.contains(&format!(
+        "held for review as {hold_id} was released by your human with redactions"
+    ))));
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.ends_with("was refused by your human: not for this team"))
+    );
     let kinds: Vec<_> = j.audit().await.into_iter().map(|e| e.kind).collect();
     assert_eq!(
         kinds,
-        ["judge_hold", "judge_override", "judge_hold", "judge_override"]
+        [
+            "judge_hold",
+            "judge_override",
+            "judge_hold",
+            "judge_override"
+        ]
     );
 }
 
@@ -348,11 +378,17 @@ async fn a_review_left_in_the_store_is_applied_by_the_sweep_and_expiry_is_told()
     ]);
     let j = judged(model, true).await;
     let first = j.send(json!({"to":"direct/agent","body":"first"})).await;
-    let first = first["result"]["held"]["hold_id"].as_str().unwrap().to_owned();
+    let first = first["result"]["held"]["hold_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let second = j
         .send(json!({"to":"direct/agent","body":"second","ttl_s":1}))
         .await;
-    let second = second["result"]["held"]["hold_id"].as_str().unwrap().to_owned();
+    let second = second["result"]["held"]["hold_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let id = j.grant.user_id.clone();
     let mut hold = j.hub.store.hold(&id, &first).await.unwrap().unwrap();
     hold.review = Some(
@@ -372,11 +408,12 @@ async fn a_review_left_in_the_store_is_applied_by_the_sweep_and_expiry_is_told()
     assert_eq!(j.inbox().await.len(), 1);
     let kinds: Vec<_> = j.audit().await.into_iter().map(|e| e.kind).collect();
     assert!(kinds.contains(&"judge_expire".to_owned()));
-    assert!(j
-        .sender_notices()
-        .await
-        .iter()
-        .any(|n| n.contains("expired without review")));
+    assert!(
+        j.sender_notices()
+            .await
+            .iter()
+            .any(|n| n.contains("expired without review"))
+    );
 }
 
 #[tokio::test]
@@ -398,7 +435,8 @@ async fn the_model_is_asked_with_the_account_free() {
     j.model.asked.notified().await;
     let listed = tokio::time::timeout(
         Duration::from_secs(2),
-        j.hub.call(&j.account, &j.bridge, request(9, "list", json!({})), false),
+        j.hub
+            .call(&j.account, &j.bridge, request(9, "list", json!({})), false),
     )
     .await
     .expect("the account answers while the model judges");
@@ -429,7 +467,11 @@ async fn an_ask_held_for_review_returns_at_once() {
                     "hello",
                     json!({"protocol":"scp/1","machine":"direct","claim":{"handle":"asker"}})
                 ),
-                request(2, "ask", json!({"to":"agent","body":"question","wait_s":20}))
+                request(
+                    2,
+                    "ask",
+                    json!({"to":"agent","body":"question","wait_s":20})
+                )
             ]),
         ),
     )

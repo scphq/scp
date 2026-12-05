@@ -1840,7 +1840,11 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(s.holds("a", Some("refused"), 10).await.unwrap(), vec![]);
     assert_eq!(s.holds("a", None, 1).await.unwrap().len(), 1);
     assert_eq!(
-        s.waiting_hold("a", "ep1", "c-h1").await.unwrap().unwrap().id,
+        s.waiting_hold("a", "ep1", "c-h1")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
         "h1"
     );
     assert!(s.waiting_hold("a", "ep2", "c-h1").await.unwrap().is_none());
@@ -1867,7 +1871,11 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     resolved.by = Some("owner".into());
     resolved.resolved_at = Some(50);
     resolved.params = "{\"bytes\":1}".into();
-    assert!(s.update_hold("a", resolved.clone(), "releasing").await.unwrap());
+    assert!(
+        s.update_hold("a", resolved.clone(), "releasing")
+            .await
+            .unwrap()
+    );
     assert_eq!(s.hold("a", "h1").await.unwrap(), Some(resolved));
     assert!(s.waiting_hold("a", "ep1", "c-h1").await.unwrap().is_none());
     s.put_judge_sent("a", "ep1", "c1", "f1", "{\"id\":\"m1\"}", 40)
@@ -2059,4 +2067,3 @@ mod tests {
         task.unwrap();
     }
 }
-

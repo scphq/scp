@@ -404,7 +404,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     wait,
                 },
         } => {
-            let review = Review::new("release", &by, None, redacted).map_err(std::io::Error::other)?;
+            let review =
+                Review::new("release", &by, None, redacted).map_err(std::io::Error::other)?;
             review_hold(store.as_ref(), &account, &id, review, wait).await?;
         }
         Command::Holds {
@@ -588,7 +589,10 @@ async fn health(mut listen: SocketAddr) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-async fn known(store: &dyn RelayStore, handle: &str) -> Result<Account, Box<dyn std::error::Error>> {
+async fn known(
+    store: &dyn RelayStore,
+    handle: &str,
+) -> Result<Account, Box<dyn std::error::Error>> {
     Ok(store
         .account(handle)
         .await?
@@ -778,4 +782,3 @@ mod tests {
         assert!(health("127.0.0.1:0".parse().unwrap()).await.is_err());
     }
 }
-

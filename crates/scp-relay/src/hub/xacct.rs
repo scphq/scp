@@ -1070,8 +1070,7 @@ impl Hub {
                 ));
             }
             drop(hub);
-            let answers =
-                futures_util::future::join_all(calls.iter().map(|call| call.ask())).await;
+            let answers = futures_util::future::join_all(calls.iter().map(|call| call.ask())).await;
             hub = account.lock().await;
             hub.judge.deposit(calls, answers);
             round += 1;

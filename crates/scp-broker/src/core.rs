@@ -69,8 +69,13 @@ impl Core {
                 .insert(id.clone(), crate::views::address(row));
         }
         let judge = crate::judge::JudgeGate::new(
-            ["pairPerMinute", "pairPerHour", "treePerMinute", "treePerHour"]
-                .map(|key| limits.get(key)),
+            [
+                "pairPerMinute",
+                "pairPerHour",
+                "treePerMinute",
+                "treePerHour",
+            ]
+            .map(|key| limits.get(key)),
         );
         let wakers = crate::wake::Wakers::new(
             policy_file.parent().map_or_else(

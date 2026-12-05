@@ -225,7 +225,10 @@ impl Database {
                     "0005_revocations",
                     include_str!("../migrations/sqlite/0005_revocations.sql"),
                 ),
-                ("0006_judge", include_str!("../migrations/sqlite/0006_judge.sql")),
+                (
+                    "0006_judge",
+                    include_str!("../migrations/sqlite/0006_judge.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -248,7 +251,10 @@ impl Database {
                     "0005_revocations",
                     include_str!("../migrations/postgres/0005_revocations.sql"),
                 ),
-                ("0006_judge", include_str!("../migrations/postgres/0006_judge.sql")),
+                (
+                    "0006_judge",
+                    include_str!("../migrations/postgres/0006_judge.sql"),
+                ),
             ],
         };
         for (name, sql) in migrations {

@@ -645,8 +645,12 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Accounts with a held message that carries a review request.
     async fn review_accounts(&self) -> Result<Vec<Account>>;
     /// Drop resolved holds at or before one boundary and judged-send records at or before another.
-    async fn purge_holds(&self, account_id: &str, resolved_before: i64, sent_before: i64)
-    -> Result<()>;
+    async fn purge_holds(
+        &self,
+        account_id: &str,
+        resolved_before: i64,
+        sent_before: i64,
+    ) -> Result<()>;
     /// A judged send's fingerprint and result under its client id, recorded after `since`.
     async fn judge_sent(
         &self,

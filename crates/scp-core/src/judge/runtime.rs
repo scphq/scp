@@ -282,11 +282,7 @@ impl JudgeGate {
     }
 
     /// reads the answers of calls made off the core into verdicts the next round uses in place of calling again
-    pub fn deposit(
-        &mut self,
-        calls: Vec<Call>,
-        answers: Vec<Result<String, ProviderError>>,
-    ) {
+    pub fn deposit(&mut self, calls: Vec<Call>, answers: Vec<Result<String, ProviderError>>) {
         for (call, answer) in calls.into_iter().zip(answers) {
             let key = call.key.clone();
             let verdict = self.settle(call, answer);

@@ -78,7 +78,13 @@ fn policy(model: Value) -> Value {
 /// An account's judge state: budgets per endpoint and lineage tree as the hub's pair and tree rates.
 pub(super) fn gate(limits: &crate::http::Limits, setup: Option<&JudgeSetup>) -> JudgeGate {
     let mut gate = JudgeGate::new(
-        ["pairPerMinute", "pairPerHour", "treePerMinute", "treePerHour"].map(|k| limits.cap(k)),
+        [
+            "pairPerMinute",
+            "pairPerHour",
+            "treePerMinute",
+            "treePerHour",
+        ]
+        .map(|k| limits.cap(k)),
     );
     if let Some(setup) = setup {
         if let Some(client) = &setup.client {
@@ -117,7 +123,10 @@ fn no_judge() -> Error {
 }
 fn targets(p: &Value) -> Vec<String> {
     match &p["to"] {
-        Value::Array(a) => a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect(),
+        Value::Array(a) => a
+            .iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+            .collect(),
         Value::String(s) => vec![s.clone()],
         v => vec![v.to_string()],
     }
@@ -236,9 +245,10 @@ impl Review {
         let reason = match action {
             "release" => None,
             "refuse" => {
-                let reason = reason.map(str::trim).filter(|r| !r.is_empty()).ok_or(
-                    "give a reason for refusing the message, in at most 280 characters",
-                )?;
+                let reason = reason
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .ok_or("give a reason for refusing the message, in at most 280 characters")?;
                 if reason.chars().count() > 280 {
                     return Err("give a reason of at most 280 characters".into());
                 }
@@ -346,9 +356,7 @@ impl AccountHub {
             Some(v) => v
                 .as_i64()
                 .filter(|n| *n > 0 && *n as u64 <= LIMITS.ttl_max_s)
-                .ok_or_else(|| {
-                    invalid(&format!("ttl_s must be 1 to {}", LIMITS.ttl_max_s))
-                })?,
+                .ok_or_else(|| invalid(&format!("ttl_s must be 1 to {}", LIMITS.ttl_max_s)))?,
         };
         if let Some(client_id) = client_id.as_str()
             && let Some(seen) = self.judge_seen(from, client_id, p).await?
@@ -356,16 +364,17 @@ impl AccountHub {
             return Ok(seen);
         }
         let to: Vec<String> = recipients.iter().map(|e| self.address(e)).collect();
-        let tree = fields(&sender)["tree"]
-            .as_str()
-            .unwrap_or(from)
-            .to_owned();
+        let tree = fields(&sender)["tree"].as_str().unwrap_or(from).to_owned();
         self.judge
             .spend(from, &tree, crate::now_ms())
             .map_err(|e| Error::rate(&e.message, e.retry_after))?;
         let verdict = self
             .judge
-            .judge(body, &self.address(&sender), &[(BOUNDARY.to_owned(), to.clone())])
+            .judge(
+                body,
+                &self.address(&sender),
+                &[(BOUNDARY.to_owned(), to.clone())],
+            )
             .await;
         if self.judge.has_pending() {
             return Err(Error::new(
@@ -548,7 +557,12 @@ impl AccountHub {
     }
 
     /// Delivers a held message as its sender, as stored or redacted: every check of a send runs again.
-    pub(super) async fn hold_release(&mut self, id: &str, redacted: bool, by: &str) -> Result<Value> {
+    pub(super) async fn hold_release(
+        &mut self,
+        id: &str,
+        redacted: bool,
+        by: &str,
+    ) -> Result<Value> {
         if self.judge_setup.is_none() {
             return Err(no_judge());
         }
@@ -575,8 +589,8 @@ impl AccountHub {
         let mut sent = params.clone();
         let mut redactions = None;
         if redacted {
-            let spans: Vec<Redaction> = serde_json::from_value(verdict["redactions"].clone())
-                .unwrap_or_default();
+            let spans: Vec<Redaction> =
+                serde_json::from_value(verdict["redactions"].clone()).unwrap_or_default();
             let applied = apply_redactions(params["body"].as_str().unwrap_or(""), &spans);
             if applied.n == 0 {
                 self.store
@@ -676,7 +690,13 @@ impl AccountHub {
     }
 
     /// Marks a hold resolved and purges its body and the judge's quotes of it.
-    async fn resolve_hold(&self, mut hold: Hold, state: &str, by: Option<&str>, expect: &str) -> Result<()> {
+    async fn resolve_hold(
+        &self,
+        mut hold: Hold,
+        state: &str,
+        by: Option<&str>,
+        expect: &str,
+    ) -> Result<()> {
         let mut params = parsed(&hold.params)?;
         let body = params
             .as_object_mut()
@@ -716,7 +736,11 @@ impl AccountHub {
                 continue;
             }
             let detail = stored_detail(&hold)?;
-            if self.resolve_hold(hold.clone(), "expired", None, "held").await.is_err() {
+            if self
+                .resolve_hold(hold.clone(), "expired", None, "held")
+                .await
+                .is_err()
+            {
                 continue;
             }
             self.judge_audit("judge_expire", &hold.from_ep, Some(&hold.id), detail)

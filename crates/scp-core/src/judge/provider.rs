@@ -28,7 +28,9 @@ pub fn base_url(raw: &str) -> Result<String, String> {
         .ok_or("the judge URL is http:// or https://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') || raw.contains(['?', '#', ' ']) {
-        return Err("the judge URL names a host, without credentials, a query or a fragment".into());
+        return Err(
+            "the judge URL names a host, without credentials, a query or a fragment".into(),
+        );
     }
     let host = if let Some(v6) = authority.strip_prefix('[') {
         v6.split(']').next().unwrap_or_default()
@@ -73,7 +75,11 @@ pub fn model<'a>(id: &'a str, base: Option<&str>) -> Result<Model<'a>, ProviderE
     };
     let url = format!(
         "{base}/{}",
-        if blocks { "messages" } else { "chat/completions" }
+        if blocks {
+            "messages"
+        } else {
+            "chat/completions"
+        }
     );
     Ok(Model {
         name,
