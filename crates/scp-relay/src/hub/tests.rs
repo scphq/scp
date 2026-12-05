@@ -1,6 +1,6 @@
 use super::*;
 
-async fn fixture() -> (Arc<Hub>, Grant) {
+pub(in crate::hub) async fn fixture() -> (Arc<Hub>, Grant) {
     fixture_limits(&[]).await
 }
 async fn fixture_limits(overrides: &[&str]) -> (Arc<Hub>, Grant) {

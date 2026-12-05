@@ -24,7 +24,7 @@ import {
   XLIMITS,
   type XListed,
 } from "@scp-dev/core"
-import { type FederatedCore, HUB_LIMITS, type LOCAL_EVENT_KINDS, LOCAL_EVENTS, type RemoteView } from "@scp-dev/hub"
+import { endpointParts, type FederatedCore, type LOCAL_EVENT_KINDS, LOCAL_EVENTS, type RemoteView, SyncTracker, syncPart } from "@scp-dev/hub"
 import type { Outbox, OutboxEntry } from "./outbox"
 
 /** what the broker gives the bridge: waking local waiters, telling local watchers, the local policy's state */
@@ -155,8 +155,6 @@ const CONNECT_TIMEOUT_MS = 15_000
 const STATUS_TIMEOUT_MS = 5000
 /** closes after which a link that was up asks the hub whether it is updating */
 const ABNORMAL_CLOSES = new Set([1001, 1006, 1012])
-/** room left in the hub's frame for the JSON-RPC envelope around a mirror's endpoints */
-const MIRROR_FRAME_BYTES = HUB_LIMITS.frameBytes - 1024
 /** an inject that throws this many times in a row is rejected to the hub as a dead letter */
 const DEAD_LETTER_ATTEMPTS = 3
 
@@ -188,7 +186,6 @@ export function startBridge(options: BridgeOptions): Bridge {
   const replyTimeoutMs = options.replyTimeoutMs ?? 15_000
   const Socket = options.webSocket ?? (WebSocket as unknown as WebSocketWithHeaders)
   const log = hooks.log ?? ((line: string) => console.error(line))
-  const encoder = new TextEncoder()
 
   let token = options.token
   let ws: WebSocket | null = null
@@ -222,6 +219,8 @@ export function startBridge(options: BridgeOptions): Bridge {
   let localQueue: object[] = []
   /** handles of this machine the hub may show reachable on this link: the last full mirror's reachable rows and later deltas */
   let known = new Set<string>()
+  /** the other machines' full lists the hub is sending in parts */
+  const syncs = new SyncTracker()
   let localTimer: ReturnType<typeof setTimeout> | undefined
   /** the hub is updating: no link attempts until its rollout is done, `until` passed, or a relink */
   let updating: { notice: RolloutNotice; since: string; until: number } | null = null
@@ -405,10 +404,11 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   async function handshake(socket: WebSocket) {
-    const hello = await request<{ account: string; endpoints: RemoteView[]; others?: string[] }>("hello", {
+    const hello = await request<{ account: string; endpoints: RemoteView[]; follow?: unknown; others?: string[] }>("hello", {
       protocol: PROTOCOL,
       machine,
       bridge: true,
+      parts: true,
       ...(yielding ? { yield: true } : {}),
     })
     account = hello.account
@@ -416,7 +416,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     core.setOthers(account, Array.isArray(hello.others) ? hello.others.filter((name): name is string => typeof name === "string") : [])
     ready = true
     known = new Set()
-    applyRemote(hello.endpoints, true)
+    const follow = Array.isArray(hello.follow) ? hello.follow.filter((name): name is string => typeof name === "string") : []
+    applyRemote(hello.endpoints, true, new Set(follow))
     linkPending(false)
     await Promise.all(fullMirror().map((params) => request("mirror", params)))
     await request("watch")
@@ -512,23 +513,38 @@ export function startBridge(options: BridgeOptions): Bridge {
    * the other machines' endpoints, grouped by machine; with `full`, a known machine the hub no longer lists was released and its rows go,
    * as do rows mirrored under this machine's own name from before it was renamed back to it
    */
-  function applyRemote(views: RemoteView[], full: boolean) {
+  function applyRemote(views: RemoteView[], full: boolean, follow: ReadonlySet<string> = new Set()) {
     const byMachine = new Map<string, RemoteView[]>()
     for (const view of views) {
       if (view.machine === machine) continue
-      byMachine.set(view.machine, [...(byMachine.get(view.machine) ?? []), view])
+      const list = byMachine.get(view.machine)
+      if (list) list.push(view)
+      else byMachine.set(view.machine, [view])
     }
     if (full) {
       core.dropMachine(machine)
-      for (const view of core.remoteViews()) if (view.machine !== account && !byMachine.has(view.machine)) core.dropMachine(view.machine)
+      for (const name of new Set(core.remoteViews().map((view) => view.machine)))
+        if (name !== account && !byMachine.has(name) && !follow.has(name)) core.dropMachine(name)
     }
     for (const [name, list] of byMachine) {
       try {
-        core.mirror(name, list, { full })
+        core.mirror(name, list, { full, views: Infinity })
       } catch (error) {
         log(`relay bridge: the endpoints of ${name} were not applied: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+  }
+
+  /**
+   * one `endpoints` notification of another machine. A list in parts applies each part as a delta, and its last part, when every part came
+   * in order, marks offline what the whole list left out; a list of one frame applies whatever its size
+   */
+  function applyEndpoints(name: string, endpoints: unknown, full: boolean, sync: unknown) {
+    const part = syncPart(sync)
+    if (!part) return core.mirror(name, endpoints, { full, views: Infinity })
+    const taken = syncs.take(name, part)
+    core.mirror(name, endpoints, { full: taken.closing, ...(taken.seen ? { seen: taken.seen } : {}) })
+    taken.commit()
   }
 
   /** the claims' pending links under a parent on another machine, tried again once its endpoints arrived; with `sync`, a link goes out at once */
@@ -646,19 +662,7 @@ export function startBridge(options: BridgeOptions): Bridge {
    * only what the whole sync left out, once its last frame is in; the first keeps `full`.
    */
   function fullMirror(): { endpoints: object[]; full: boolean; sync?: { id: string; part: number; parts: number } }[] {
-    const frames: object[][] = [[]]
-    let bytes = 0
-    for (const view of localViews()) {
-      const size = encoder.encode(JSON.stringify(view)).length + 1
-      if (size > MIRROR_FRAME_BYTES)
-        throw new RelayError("too_large", `${(view as { address: string }).address} mirrors ${size} bytes, over the hub's ${MIRROR_FRAME_BYTES} byte frame`)
-      if (bytes + size > MIRROR_FRAME_BYTES) {
-        frames.push([])
-        bytes = 0
-      }
-      frames.at(-1)!.push(view)
-      bytes += size
-    }
+    const frames = endpointParts(localViews())
     if (frames.length === 1) return [{ endpoints: frames[0]!, full: true }]
     const id = newId("sync")
     return frames.map((endpoints, i) => ({ endpoints, full: i === 0, sync: { id, part: i + 1, parts: frames.length } }))
@@ -714,8 +718,10 @@ export function startBridge(options: BridgeOptions): Bridge {
         if (typeof params.machine !== "string" || params.machine === machine) return
         if (typeof params.own === "boolean") core.setOther(params.machine, !params.own)
         try {
-          if (params.released === true) core.dropMachine(params.machine)
-          else core.mirror(params.machine, params.endpoints, { full: params.full === true })
+          if (params.released === true) {
+            syncs.forget(params.machine)
+            core.dropMachine(params.machine)
+          } else applyEndpoints(params.machine, params.endpoints, params.full === true, params.sync)
         } catch (error) {
           log(`relay bridge: the endpoints of ${params.machine} were not applied: ${error instanceof Error ? error.message : String(error)}`)
         }

@@ -302,3 +302,99 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     expect(encodes).toBeLessThan(20)
   })
 })
+
+const BIG_ROWS = (process.env.SCALE_BIG_ROWS ?? "8000,20000").split(",").map(Number)
+const FRAME = 262_144
+
+/** every frame a socket was sent, notifications too */
+class Recorder extends Socket {
+  all: any[] = []
+  override send(text: string): void {
+    super.send(text)
+    this.all.push(JSON.parse(text))
+  }
+}
+
+describe.each(BIG_ROWS)("one machine of %i rows", (rows) => {
+  const clock = { now: START }
+  const db = new Database(":memory:")
+  const live = new Set<Socket>()
+  const hub = new RelayHub({
+    sql: { all: <T>(query: string, ...params: any[]) => db.query(query).all(...params) as T[] },
+    hash: (value) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
+    transaction: (fn) => db.transaction(fn)(),
+    now: () => clock.now,
+    sockets: () => [...live],
+    save: () => {},
+    limits: { ...HUB_LIMITS, machines: Infinity, endpoints: Infinity, sockets: Infinity, storedBytes: Infinity },
+  })
+  hub.init({ user: "acme" })
+  let nextId = 1
+  const connect = (token: string) => {
+    const socket = new Recorder(RelayHub.connection(grant(token)), live)
+    live.add(socket)
+    return socket
+  }
+  const rpc = async (socket: Socket, method: string, params: unknown = {}) => {
+    const id = nextId++
+    await hub.message(socket, JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+    const frame = socket.frames.find((f) => f.id === id) ?? (socket as Recorder).all.find((f) => f.id === null && f.error)
+    if (!frame) throw new Error(`${method}: no response`)
+    if (frame.error) throw new Error(`${method}: ${JSON.stringify(frame.error)}`)
+    return frame.result
+  }
+  const listed = (socket: Recorder, hello: any) =>
+    hello.endpoints.length + socket.all.filter((f) => f.method === "endpoints").reduce((sum: number, f: any) => sum + f.params.endpoints.length, 0)
+  const largest = (socket: Recorder) => Math.max(...socket.all.map((f) => JSON.stringify(f).length))
+
+  test("a fresh bridge that asks for parts gets every row in frames within the hub's frame, and one that does not gets today's single list", async () => {
+    for (let m = 0; m < 3; m++) {
+      const small = connect(`tok_s${m}`)
+      await rpc(small, "hello", { protocol: PROTOCOL, machine: `s${m}`, bridge: true })
+      await rpc(small, "mirror", { endpoints: Array.from({ length: 50 }, (_, i) => view(`s${m}`, i)), full: true })
+    }
+    const big = connect("tok_big")
+    await rpc(big, "hello", { protocol: PROTOCOL, machine: "big", bridge: true })
+    const watcher = connect("tok_watch")
+    await rpc(watcher, "hello", { protocol: PROTOCOL, machine: "watch", bridge: true, parts: true })
+    watcher.all = []
+    const views = Array.from({ length: rows }, (_, i) => view("big", i))
+    const parts = Math.ceil(rows / 400)
+    const mirrorStarted = performance.now()
+    for (let p = 0; p < parts; p++)
+      await rpc(big, "mirror", { endpoints: views.slice(p * 400, (p + 1) * 400), full: p === 0, sync: { id: "big", part: p + 1, parts } })
+    const mirrorMs = performance.now() - mirrorStarted
+    const announced = watcher.all.filter((f) => f.method === "endpoints" && f.params.sync)
+    expect(announced.length).toBeGreaterThan(1)
+    expect(largest(watcher)).toBeLessThanOrEqual(FRAME)
+
+    const rss = process.memoryUsage().rss
+    const paged = connect("tok_paged")
+    let started = performance.now()
+    const hello = await rpc(paged, "hello", { protocol: PROTOCOL, machine: "paged", bridge: true, parts: true })
+    const pagedMs = performance.now() - started
+    const pagedRss = process.memoryUsage().rss - rss
+    expect(hello.follow).toEqual(["big"])
+    expect(listed(paged, hello)).toBe(rows + 150)
+    expect(largest(paged)).toBeLessThanOrEqual(FRAME)
+
+    const single = connect("tok_single")
+    started = performance.now()
+    const whole = await rpc(single, "hello", { protocol: PROTOCOL, machine: "single", bridge: true })
+    const singleMs = performance.now() - started
+    expect(whole.endpoints.length).toBe(rows + 150)
+    if (process.env.SCALE_REPORT)
+      console.table({
+        rows,
+        mirrorMs: Math.round(mirrorMs),
+        pagedHelloMs: Math.round(pagedMs),
+        pagedFrames: paged.all.length,
+        pagedLargestFrame: largest(paged),
+        pagedBytes: paged.bytes,
+        pagedRssDelta: pagedRss,
+        announcedParts: announced.length,
+        singleHelloMs: Math.round(singleMs),
+        singleFrame: largest(single),
+      })
+  }, 120_000)
+})

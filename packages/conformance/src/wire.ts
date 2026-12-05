@@ -10,10 +10,16 @@ export type Frame = {
 export class Wire {
   readonly frames: Frame[] = [];
   private id = 0;
+  /** calls waiting on their response, by id: a response settles its call as it arrives rather than at the next poll */
+  private readonly waiting = new Map<number, (frame: Frame) => void>();
   closeCode: number | undefined;
   framesAtClose: number | undefined;
   private constructor(readonly ws: WebSocket) {
-    ws.addEventListener("message", (event) => this.frames.push(JSON.parse(String(event.data)) as Frame));
+    ws.addEventListener("message", (event) => {
+      const frame = JSON.parse(String(event.data)) as Frame;
+      this.frames.push(frame);
+      if (frame.id !== undefined) this.waiting.get(frame.id)?.(frame);
+    });
     ws.addEventListener("close", (event) => {
       this.framesAtClose = this.frames.length;
       this.closeCode = event.code;
@@ -33,13 +39,24 @@ export class Wire {
       throw error;
     }
   }
-  async call(method: string, params: object = {}) {
+  async call(method: string, params: object = {}, timeoutMs = 10000) {
     const id = ++this.id;
+    const answered = new Promise<Frame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.waiting.delete(id);
+        reject(new Error(`timed out waiting for ${method} response`));
+      }, timeoutMs);
+      this.waiting.set(id, (frame) => {
+        clearTimeout(timer);
+        this.waiting.delete(id);
+        resolve(frame);
+      });
+    });
     this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-    return await waitFor(() => this.frames.find((frame) => frame.id === id), `${method} response`);
+    return await answered;
   }
-  async result<T>(method: string, params: object = {}): Promise<T> {
-    const frame = await this.call(method, params);
+  async result<T>(method: string, params: object = {}, timeoutMs?: number): Promise<T> {
+    const frame = await this.call(method, params, timeoutMs);
     if (frame.error) throw new Error(`${method}: ${JSON.stringify(frame.error)}`);
     return frame.result as T;
   }

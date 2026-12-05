@@ -326,7 +326,7 @@ jobs:
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ${{ runner.temp }}/scp-compat
-          key: scp-compat-${{ runner.os }}-${{ hashFiles('packages/conformance/compat/package-lock.json') }}
+          key: scp-compat-${{ runner.os }}-${{ hashFiles('packages/conformance/compat/package-lock.json', 'packages/conformance/compat-1.9/package-lock.json') }}
 
       - uses: dtolnay/rust-toolchain@5059963b1731bf1580991b5f3b1eecfb5da406c0 # 1.98.0
 
@@ -376,6 +376,6 @@ jobs:
           SCP_BROKER_BIN: ${{ github.workspace }}/crates/target/debug/scp-broker
           SCP_CONFORMANCE_TARGETS: ts,rust-sqlite
         run: |
-          files="packages/conformance/src/cli.test.ts packages/conformance/src/lifecycle.test.ts packages/conformance/src/wire-hub.test.ts packages/conformance/src/compat.test.ts packages/conformance/src/bridge.test.ts"
+          files="packages/conformance/src/cli.test.ts packages/conformance/src/lifecycle.test.ts packages/conformance/src/wire-hub.test.ts packages/conformance/src/compat.test.ts packages/conformance/src/bridge.test.ts packages/conformance/src/parts.test.ts"
           SCP_MACHINE_BROKERS=rust SCP_SWARM_BIN=${{ github.workspace }}/crates/target/debug/swarm bun test $files
           SCP_MACHINE_BROKERS=mixed bun test $files

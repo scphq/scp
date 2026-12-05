@@ -1,3 +1,4 @@
+import { PART_VIEWS } from "./parts"
 import {
   type Admission,
   ACCOUNT_HANDLE,
@@ -812,17 +813,26 @@ export class FederatedCore extends RelayCore {
    * (a new `incarnation`). A row is written only when something in it changed. `seen` gathers the remotes of a full mirror sent in several
    * frames: each frame adds its own, and the closing `full` one counts every remote in it as listed.
    */
-  mirror(machine: string, views: unknown, options: { full?: boolean; auth?: RelayAuth; seen?: Set<string> } = {}): MirrorChange[] {
+  mirror(
+    machine: string,
+    views: unknown,
+    options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
+  ): MirrorChange[] {
     this.checkMachine(machine)
     if (!Array.isArray(views)) throw new RelayError("invalid_params", "endpoints must be a list")
-    if (views.length > (this.endpointCap ?? 4096))
+    if (this.endpointCap !== null && views.length > this.endpointCap)
       throw new RelayError(
         "too_large",
-        this.endpointCap === null
-          ? "at most 4096 endpoints"
-          : `at most ${this.endpointCap} endpoints on this relay, and this mirror carries ${views.length}; the deployment raises the endpoints key of SCP_LIMITS`,
+        `at most ${this.endpointCap} endpoints on this relay, and this mirror carries ${views.length}; the deployment raises the endpoints key of SCP_LIMITS`,
       )
+    const most = options.views ?? (this.endpointCap === null ? PART_VIEWS : Infinity)
+    if (views.length > most) throw new RelayError("too_large", `at most ${most} endpoints`)
     const parsed = [...new Map(views.map((view) => this.parseView(view)).map((view) => [view.handle, view])).values()]
+    if (options.syncEndpoints !== undefined) {
+      const seen = options.seen ?? new Set<string>()
+      const listed = seen.size + parsed.filter((view) => !seen.has(`${machine}/${view.handle}`)).length
+      if (listed > options.syncEndpoints) throw new RelayError("too_large", "mirror sync has too many endpoints")
+    }
     const auth = options.auth ?? null
     return this.tx(() => {
       const now = this.now()
@@ -2117,7 +2127,7 @@ export class FederatedCore extends RelayCore {
 
   /** refuses `adding` more rows past the endpoint cap, naming the count it would reach */
   private checkCap(adding = 1): void {
-    if (this.endpointCap === null) return
+    if (this.endpointCap === null || this.endpointCap === Infinity) return
     const live = one<{ n: number }>(
       this.sql,
       `SELECT COUNT(*) AS n FROM endpoints WHERE kind != 'system' AND substr(handle, 1, ?) != ?`,
