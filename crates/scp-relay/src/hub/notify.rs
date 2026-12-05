@@ -396,9 +396,6 @@ impl AccountHub {
             .filter(|e| kept.contains(e.id.as_str()))
             .collect()
     }
-    pub(super) fn notification(socket: &SocketHandle, method: &str, params: &Value) {
-        socket.send(json!({"jsonrpc":"2.0","method":method,"params":params}).to_string());
-    }
     pub(super) fn fleet(&self, event: Value) {
         self.fleet_many(vec![event]);
     }
