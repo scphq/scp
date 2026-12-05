@@ -1,5 +1,44 @@
 # @scp-dev/cli
 
+## 1.9.0
+
+### Minor Changes
+
+- 0f93ebf: Bridges in both brokers wait out a hub update instead of hammering it. On the hub's `rollout` notice or close 4012, or on a drop while `GET /v1/rollout` reports an update, a bridge enters the state `updating` and logs that once. `cloud status` then shows "hub updating (rollout …), reconnecting when it's done". The bridge reads the rollout status at the hub's pace and links again after a random delay within the hub's spread. Sends made while it waits go to an outbox in the broker's database, which keeps them across restarts and caps them at 1000 per sender. Each answers `queued: true` under its `client_id`, and the outbox sends them in order once the bridge links again. `cloud_status` gains `state` and `rollout`.
+
+### Patch Changes
+
+- 475da0a: The native broker's bridge mirrors a connected agent again after it has been idle for more than a day. Its full mirror and deltas left out every agent with no activity in the last day, including one whose session was still live, which the TypeScript bridge keeps. Other machines could then not reach that agent until it acted.
+- 475da0a: A bridge the hub turns away no longer stays down until its broker restarts. After a 1008 close, or a handshake refused `unauthorized` or `invalid_params`, it keeps showing that refusal and tries again every 5 minutes, reading its credential again each time, so a hub fault or a deploy that refused it by mistake never strands a machine; a refused try logs nothing new. A bridge replaced by a newer one for the same machine tries again at the same cadence with `yield: true` in its hello, which the hub refuses while the newer bridge is connected without closing it, so the older one takes the machine only once it is free. `swarm login`, `swarm cloud enable` and `swarm up` still relink at once. `SCP_BRIDGE_PARKED_MS` sets the interval for tests.
+- 475da0a: A parked bridge that the hub turns away for an update stays parked: it keeps showing the refusal that parked it and its 5-minute cadence, instead of switching to the update wait. A relink requested while an attempt was under way still starts a fresh attempt at once when that attempt is turned away for an update or the hub stops answering it. A bridge that hung up on a hub that stopped answering, during its handshake too, reads the rollout status once in both brokers, and the native broker no longer reports a closed link as linked while it reads that status. `cloud_status` shows `state: "parked"` while a bridge is parked.
+- 9feee41: The native broker no longer spins after linking to a hub with many endpoints. Reading an endpoint inside a transaction re-read every row the transaction had written so far, so a first sync of N remote endpoints read on the order of N² rows under the core lock. Rows written inside a transaction are now read again only after a rollback.
+- 0f93ebf: The spec describes rolling hub updates. A hub that restarts, upgrades or is too busy to take another bridge sends a `rollout` notification and closes the bridge with 4012, rather than dropping it. It serves `GET /v1/rollout` so a waiting bridge knows when to link again, and it admits bridge handshakes up to `bridgeHandshakes` at a time. While a bridge waits, it keeps forwards in a local outbox and sends them once it links again. `@scp-dev/core` and the native core gain the close code, the notification and status types and `SendResult.queued`.
+- 673bb3c: The native broker writes the session marker after a join, rename, rehome, hand-off, relink and leave, as the TypeScript broker does (SPEC Appendix E.6). It wrote none, so in manual join mode (`swarm setup --join manual`) every session stayed dark to its hooks and its MCP server after `swarm join`: `relay_join` and `relay_whoami` answered "this session has not joined the relay", hooks made no claims, and steers stayed unread until the session ended.
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [0f93ebf]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [63b373b]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [09ca09e]
+- Updated dependencies [8a19510]
+- Updated dependencies [0f93ebf]
+- Updated dependencies [0f93ebf]
+- Updated dependencies [475da0a]
+- Updated dependencies [b66e87a]
+- Updated dependencies [475da0a]
+- Updated dependencies [b66e87a]
+- Updated dependencies [b66e87a]
+  - @scp-dev/broker@0.14.0
+  - @scp-dev/hub@0.14.0
+  - @scp-dev/core@0.19.0
+  - @scp-dev/mcp@0.5.28
+
 ## 1.8.15
 
 ### Patch Changes

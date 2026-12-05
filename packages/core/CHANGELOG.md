@@ -1,5 +1,18 @@
 # @scp-dev/core
 
+## 0.19.0
+
+### Minor Changes
+
+- 0f93ebf: The spec describes rolling hub updates. A hub that restarts, upgrades or is too busy to take another bridge sends a `rollout` notification and closes the bridge with 4012, rather than dropping it. It serves `GET /v1/rollout` so a waiting bridge knows when to link again, and it admits bridge handshakes up to `bridgeHandshakes` at a time. While a bridge waits, it keeps forwards in a local outbox and sends them once it links again. `@scp-dev/core` and the native core gain the close code, the notification and status types and `SendResult.queued`.
+
+### Patch Changes
+
+- 475da0a: Add `doSql`, a wrapper that holds any `Sql` to Durable Object SQLite's per-statement limits (bound parameters, statement length, value size, LIKE pattern length) and counts what ran, so tests catch a query the hosted hub would refuse.
+- 475da0a: The hub's next-alarm check, which runs after every call, reads only the waking rows and the unread deliveries through two partial indexes, instead of walking every mirrored endpoint and every acked delivery; a watch's unread counts read only unread deliveries too.
+- 63b373b: Pass id lists to SQL as one JSON parameter, so a hosted hub with more than about 100 listed endpoints no longer fails `watch` and bridge handshakes on the Durable Object's bound-parameter limit.
+- 475da0a: A bridge's `hello` and a machine's full `endpoints` notification read the rows they list once, instead of reading each row's tree and parent again: about 4 SQL statements per listed endpoint down to a handful per call, and a machine's rows found through the `remote` index rather than a scan of every endpoint.
+
 ## 0.18.16
 
 ### Patch Changes
