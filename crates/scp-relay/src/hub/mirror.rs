@@ -392,17 +392,19 @@ impl AccountHub {
         if full || !announced.is_empty() {
             self.announce(&c.machine, announced, full, false).await?;
         }
+        let mut events = Vec::new();
         for v in &notifications {
             let before = by_id(v["id"].as_str().unwrap_or_default());
             if before.is_none_or(|e| fields(e)["presence"] != v["presence"])
                 || v.get("was").is_some()
             {
-                self.fleet(json!({"type":"presence","machine":c.machine,"endpoint":v["address"],"presence":v["presence"],"harness":v["harness"],"labels":v["labels"]}));
+                events.push(json!({"type":"presence","machine":c.machine,"endpoint":v["address"],"presence":v["presence"],"harness":v["harness"],"labels":v["labels"]}));
             }
             if before.is_some_and(|e| fields(e)["status"] != v["status"]) {
-                self.fleet(json!({"type":"status","machine":c.machine,"endpoint":v["address"],"status":v["status"]}));
+                events.push(json!({"type":"status","machine":c.machine,"endpoint":v["address"],"status":v["status"]}));
             }
         }
+        self.fleet_many(events);
         if full
             || notifications.iter().any(|v| {
                 v.get("was").is_some() || by_id(v["id"].as_str().unwrap_or_default()).is_none()

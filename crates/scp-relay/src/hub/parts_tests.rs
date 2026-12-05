@@ -289,3 +289,48 @@ fn a_list_past_one_part_names_only_rows_already_sent_and_a_delta_keeps_its_renam
     assert_eq!(together[0], "acme/m/a2500");
     assert_eq!(together.len(), 3);
 }
+
+#[tokio::test]
+async fn a_watcher_gets_a_big_mirror_s_fleet_events_without_filling_its_queue() {
+    let (hub, g) = super::tests::fixture().await;
+    let (account, id, _rx) = bridge(&hub, &g, "big").await;
+    let watcher = crate::random("socket_");
+    let (texts, mut rx) = mpsc::channel(32);
+    let (close, closed) = watch::channel(None);
+    account.lock().await.connections.insert(
+        watcher.clone(),
+        Connection {
+            grant: Some(g.clone()),
+            socket: Some(SocketHandle { texts, close }),
+            ..Connection::default()
+        },
+    );
+    for (n, (method, params)) in [
+        (
+            "hello",
+            json!({"protocol":"scp/1","bridge":true,"machine":"watcher"}),
+        ),
+        ("watch", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let answer = hub
+            .call(
+                &account,
+                &watcher,
+                request(n as i64 + 1, method, params),
+                false,
+            )
+            .await;
+        assert!(answer.get("error").is_none(), "{answer}");
+    }
+    while rx.try_recv().is_ok() {}
+    mirror(&hub, &account, &id, &rows(200, 30), "s1").await;
+    assert!(closed.borrow().is_none());
+    let events = frames(&mut rx)
+        .into_iter()
+        .filter(|f| f["method"] == "fleet" && f["params"]["type"] == "presence")
+        .count();
+    assert_eq!(events, 230);
+}
