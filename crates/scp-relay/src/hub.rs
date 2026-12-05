@@ -106,9 +106,7 @@ mod dashboard;
 mod guards;
 mod hello;
 mod judge;
-pub use judge::{
-    JudgeSetup, Review, hold as stored_hold, holds as stored_holds, hub_credential_key,
-};
+pub use judge::{JudgeSetup, Review, hold as stored_hold, holds as stored_holds};
 mod limits;
 mod machines;
 mod mirror;

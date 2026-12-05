@@ -266,11 +266,6 @@ impl Review {
     }
 }
 
-/// The state key that records a credential which said hello on the hub: an agent-side credential, which reviews no holds.
-pub fn hub_credential_key(credential_id: &str) -> String {
-    format!("hub_credential:{credential_id}")
-}
-
 impl AccountHub {
     pub(super) async fn mark_hub_credential(&mut self, conn: &Connection) -> Result<()> {
         let Some(grant) = &conn.grant else {
@@ -279,12 +274,9 @@ impl AccountHub {
         if self.hub_credentials.contains(&grant.token_id) {
             return Ok(());
         }
-        let key = hub_credential_key(&grant.token_id);
-        if self.store.state(&self.account_id, &key).await?.is_none() {
-            self.store
-                .put_state(&self.account_id, &key, Some("true"))
-                .await?;
-        }
+        self.store
+            .mark_hub_credential(&self.account_id, &grant.token_id, crate::now_ms())
+            .await?;
         self.hub_credentials.insert(grant.token_id.clone());
         Ok(())
     }

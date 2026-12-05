@@ -1395,6 +1395,20 @@ impl<T: Backend> RelayStore for T {
         self.db().execute("INSERT INTO judge_settings(account_id,enabled,updated_at) VALUES($1,$2,$3) ON CONFLICT(account_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at",args![a,i64::from(enabled),now]).await?;
         Ok(())
     }
+    async fn mark_hub_credential(&self, a: &str, credential: &str, now: i64) -> Result<()> {
+        self.db().execute("INSERT INTO hub_credentials(account_id,credential_id,at) VALUES($1,$2,$3) ON CONFLICT(account_id,credential_id) DO NOTHING",args![a,credential,now]).await?;
+        Ok(())
+    }
+    async fn hub_credential(&self, a: &str, credential: &str) -> Result<bool> {
+        Ok(!self
+            .db()
+            .rows(
+                "SELECT 1 AS found FROM hub_credentials WHERE account_id=$1 AND credential_id=$2",
+                args![a, credential],
+            )
+            .await?
+            .is_empty())
+    }
     async fn put_hold(&self, a: &str, h: Hold) -> Result<()> {
         valid(&h.params)?;
         valid(&h.origin)?;

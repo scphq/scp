@@ -92,13 +92,9 @@ async fn reviewer(s: &AppState, request: &AuthRequest) -> ApiResult<Identity> {
         .iter()
         .any(|m| m.token_id == i.credential.id)
         || s.store
-            .state(
-                &i.account.id,
-                &crate::hub::hub_credential_key(&i.credential.id),
-            )
+            .hub_credential(&i.account.id, &i.credential.id)
             .await
-            .map_err(backend)?
-            .is_some();
+            .map_err(backend)?;
     if linked {
         return Err(ApiError(
             StatusCode::FORBIDDEN,

@@ -626,6 +626,10 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn judge_enabled(&self, account_id: &str) -> Result<bool>;
     /// Turn the account's relay judge on or off. Kept across hub purges.
     async fn set_judge_enabled(&self, account_id: &str, enabled: bool, now: i64) -> Result<()>;
+    /// Record that a credential connected to the account's hub. Kept across hub purges.
+    async fn mark_hub_credential(&self, account_id: &str, credential_id: &str, now: i64) -> Result<()>;
+    /// Whether a credential ever connected to the account's hub.
+    async fn hub_credential(&self, account_id: &str, credential_id: &str) -> Result<bool>;
     /// Insert a hold; a repeated id is a conflict.
     async fn put_hold(&self, account_id: &str, hold: Hold) -> Result<()>;
     async fn hold(&self, account_id: &str, id: &str) -> Result<Option<Hold>>;

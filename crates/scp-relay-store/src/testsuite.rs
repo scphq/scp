@@ -1808,6 +1808,11 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     s.set_judge_enabled("a", true, 5).await.unwrap();
     assert!(s.judge_enabled("a").await.unwrap());
     assert!(!s.judge_enabled("b").await.unwrap());
+    assert!(!s.hub_credential("a", "cred1").await.unwrap());
+    s.mark_hub_credential("a", "cred1", 5).await.unwrap();
+    s.mark_hub_credential("a", "cred1", 6).await.unwrap();
+    assert!(s.hub_credential("a", "cred1").await.unwrap());
+    assert!(!s.hub_credential("b", "cred1").await.unwrap());
     let held = |id: &str, at: i64| Hold {
         id: id.into(),
         from_ep: "ep1".into(),
@@ -1905,6 +1910,7 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     .unwrap();
     assert!(s.hold("a", "h2").await.unwrap().is_none());
     assert!(s.judge_enabled("a").await.unwrap());
+    assert!(s.hub_credential("a", "cred1").await.unwrap());
     s.set_judge_enabled("a", false, 6).await.unwrap();
     assert!(!s.judge_enabled("a").await.unwrap());
 }
