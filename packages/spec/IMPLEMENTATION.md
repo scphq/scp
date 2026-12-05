@@ -237,7 +237,8 @@ Changes take effect when the broker restarts (`init`, `listen`, `on` and `off` s
 
 ### Hosted relay judge
 
-- The hosted relay's judge is a `local`-side judge per org, off until an org owner turns it on in the console. The policy is fixed (`enforce`, fail `open`, `timeout_s` 12, effort `medium`, boundary `*` to `*`, no budgets or hold cap); the deployment sets the provider (`openrouter` by default, `openai` or `anthropic`), the model and the key, with no default model. Without a model or a key nothing is judged, pre-filter included.
+- The hosted relay's judge is a `local`-side judge per org, off until an org owner turns it on in the console. The policy is fixed (`enforce`, fail `open`, `timeout_s` 12, effort `medium`, boundary `*` to `*`, no budgets or hold cap); the deployment sets the provider (`openrouter` by default, `openai` or `anthropic`), the model and the key, with no default model, and optionally `JUDGE_BASE_URL`, an API base of the provider's shape (https, or http to a loopback host) in place of its public one. Without a model or a key nothing is judged, pre-filter included.
+- The Rust relay runs the same judge from the same settings (`JUDGE_*`, or `serve --judge-model`, `--judge-provider`, `--judge-url`), off per account until an owner or admin turns it on through the dashboard API or the operator with `scp-relay judge on`. Holds are reviewed through `/v1/dashboard/holds` or `scp-relay holds`; the command leaves the review in the store and the running relay applies it in its next sweep. Model calls run with the account released, and the send is dispatched again with the answers, every check read anew, at most three times.
 
 - Local holds are swept every 10 minutes; holds of the egress and ingress gates every 15 minutes.
 

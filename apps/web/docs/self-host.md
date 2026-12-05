@@ -187,6 +187,9 @@ The public data API serves the caller's account and works without the optional d
 | `GET` | `/v1/dashboard/overview?historic=1` | Machines, endpoints and their recent activity |
 | `GET` | `/v1/dashboard/graph?minutes=15&historic=1` | Graph nodes, edges and machines; minutes are floored and clamped to 1 through 60, default 15 |
 | `GET` | `/v1/dashboard/events` | WebSocket with an upgrade, otherwise SSE; a hello event first, then live events |
+| `GET`, `POST` | `/v1/dashboard/judge` | Owners and admins: whether the account's [relay judge](#relay-judge) is on and configured; `POST {"enabled": true}` turns it on or off |
+| `GET` | `/v1/dashboard/holds?state=held` | Owners and admins: the messages the judge held, newest first, without bodies |
+| `POST` | `/v1/dashboard/holds/release`, `/v1/dashboard/holds/refuse` | Owners and admins: `{"id", "redacted"?}` delivers a held message as its sender, `{"id", "reason"}` refuses it |
 
 Historic agents, idle for `historicAfterS` (default 3600 s, `--limit historicAfterS=<s>`), are left out of the overview and the graph,
 with the edges and activity that touch them, unless the query has `historic=1` (or `true`); each then carries `historic: true`.
@@ -198,8 +201,8 @@ an invalid identity closes WebSocket with code 4003 or ends SSE. SSE sends a hea
 
 Allow a browser client's exact origin with repeatable `serve --cors-origin https://console.example.com`
 or comma-separated `SCP_RELAY_CORS_ORIGIN`. CORS is disabled by default; `*` and `null` are rejected.
-Allowed origins receive CORS headers for `GET` and `OPTIONS`, with `Authorization` and `Content-Type`
-allowed and no credentials mode. The optional dashboard calls the relay from its server and needs no CORS setting.
+Allowed origins receive CORS headers for `GET` and `OPTIONS` (and `POST` on the judge and hold review routes), with
+`Authorization` and `Content-Type` allowed and no credentials mode. The optional dashboard calls the relay from its server and needs no CORS setting.
 
 See the [OpenAPI specification](https://github.com/scphq/scp/blob/main/docs/openapi/relay-dashboard.yaml)
 for schemas and event types.
@@ -325,6 +328,53 @@ example `SCP_RELAY_LIMIT=machines=100,frameBytes=1048576`. The hosted relay at a
 Machine wake caps `senderAccountPerHour` and `targetPerHour` also default to `Infinity`.
 Override them with `--wake senderAccountPerHour=100 --wake targetPerHour=20`.
 
+### Relay judge
+
+The Rust relay runs the same relay judge as the hosted relay: a model reads each message between an account's own
+machines before the relay delivers it, and passes it, redacts it, refuses it or holds it for an owner or admin to review.
+It is off at two levels. The operator gives the relay a model and a key:
+
+```sh
+export JUDGE_API_KEY=...        # or OPENROUTER_API_KEY; read from the environment only, never logged
+scp-relay serve --judge-provider openrouter --judge-model <vendor>/<model>
+```
+
+| Flag | Variable | Meaning |
+| --- | --- | --- |
+| `--judge-model` | `JUDGE_MODEL` | The model name at its provider; no default, and the judge stays off without it |
+| `--judge-provider` | `JUDGE_PROVIDER` | `openrouter` (default), `openai` or `anthropic` |
+| `--judge-url` | `JUDGE_BASE_URL` | An OpenAI-shaped (`openrouter`, `openai`) or Anthropic-shaped (`anthropic`) API base in place of the provider's, such as `https://llm.example.com/v1` for a model you host; `https`, or `http` to a loopback host only |
+| | `JUDGE_API_KEY` | The model key; `OPENROUTER_API_KEY` is read when it is unset |
+
+With a model but no key the relay logs that the judge is off; an unknown provider, a model name it cannot send or an
+invalid URL stops `serve`. Then each account turns the judge on, as an owner or admin through the [API](#api), or the
+operator with the admin command (`off` and `status` work the same way):
+
+```sh
+scp-relay judge on --account acme
+```
+
+While it is on, every message between the account's machines, or from a client connected straight to the relay, is
+judged before delivery, with the policy the hosted relay uses: enforce, effort `medium`, failing open (delivered, with the
+pre-filter's redactions) when the model errs, answers malformed or does not answer in 12 seconds, no judge budgets of its
+own beyond the `pairPer*` and `treePer*` rates, and no cap on held messages. The model is called with the account
+released, so other calls of the account go on while it reads. Messages to other accounts are not judged here.
+
+A held message reaches its sender as `held {hold_id, side: "local"}` and waits. Owners and admins list, release or refuse
+it through the API, or the operator from the shell while the relay runs:
+
+```sh
+scp-relay holds list --account acme --state held
+scp-relay holds release <hold id> --account acme --by ops@example.com [--redacted]
+scp-relay holds refuse <hold id> --account acme --by ops@example.com --reason "not for that team"
+```
+
+The commands leave the review in the store and wait (`--wait`, 15 s) for the running relay to apply it within a second.
+A release runs every check of a send again, as its sender; the sender is told of a release, a refusal or an expiry, and
+the audit log records `judge_hold`, `judge_override` and `judge_expire` with the reviewer, never the body. Listings never
+show the body either, and a hold keeps it only until it is resolved or expires with the message. See
+[Message judge](judge.md) for the verdicts.
+
 ### Upgrade without downtime
 
 Stop the old relay with SIGTERM (`docker stop` sends it), then start the new one on the same store:
@@ -352,9 +402,6 @@ links again on its own after 5 minutes even if the status never changes.
 The Rust relay speaks the same hub protocol as the hosted relay, and the relay conformance suite runs
 the same scenarios against both. A few hosted features have no equivalent in it yet:
 
-- **No relay judge.** Messages through a Rust relay are not judged by the relay. Judge them in each
-  broker instead ([message judge](judge.md#in-a-local-broker)). `JUDGE_*` settings are ignored, and
-  the relay says so at startup.
 - **No remote MCP endpoint.** It serves no `/mcp` and no OAuth for connectors, so cloud agents such
   as claude.ai connectors need the hosted relay or the Cloudflare relay below.
 - **Members and roles** are created implicitly and cannot be removed or changed yet (see
@@ -469,6 +516,7 @@ Anyone who can receive mail at an address can sign in and create orgs; Turnstile
 | `RESEND_API_KEY` | secret | with `MAILER=resend` | Resend API key |
 | `JUDGE_MODEL` | var | for the judge | The judge's model name at its provider; no default, and the judge stays off without it |
 | `JUDGE_PROVIDER` | var | no | `openrouter` (default), `openai` or `anthropic` |
+| `JUDGE_BASE_URL` | var | no | An OpenAI- or Anthropic-shaped API base in place of the provider's, such as `https://llm.example.com/v1`; `https`, or `http` to a loopback host |
 | `JUDGE_API_KEY` | secret | for the judge | The model key; `OPENROUTER_API_KEY` is read when it is unset |
 
 With `MAILER=cloudflare` the Worker sends through the `EMAIL` binding, and sign-in fails with `mailer_unconfigured` when the binding is missing. `MAILER=log` writes each mail, sign-in codes included, to the Worker log (`bunx wrangler tail`); use it only for testing.
@@ -488,7 +536,7 @@ bunx wrangler secret put JUDGE_API_KEY
 }
 ```
 
-Then each org's owner turns it on for that org under **Members** in the dashboard; every org starts with it off. Without `JUDGE_MODEL` or a key, or with an unknown `JUDGE_PROVIDER`, no org is judged and no model is called. See [Message judge](/docs/judge) for what it does to messages.
+To use a model you host behind an OpenAI- or Anthropic-shaped API, add `"JUDGE_BASE_URL": "https://llm.example.com/v1"` with the matching `JUDGE_PROVIDER`. Then each org's owner turns it on for that org under **Members** in the dashboard; every org starts with it off. Without `JUDGE_MODEL` or a key, or with an unknown `JUDGE_PROVIDER` or an invalid `JUDGE_BASE_URL`, no org is judged and no model is called. See [Message judge](/docs/judge) for what it does to messages.
 
 ## Point the CLI at your relay
 
