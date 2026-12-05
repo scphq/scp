@@ -1,0 +1,226 @@
+import { describe, expect, test } from "bun:test";
+import type { SendResult } from "@scp-dev/core";
+import { type Delivered, scenario, view } from "./scenarios";
+import { enabled, targetNames, waitFor } from "./targets";
+import { Wire } from "./wire";
+
+const KEY = "conformance-judge-key";
+
+/** a deterministic judge model on loopback, OpenAI-shaped: the message body picks the answer */
+function judgeModel() {
+  const seen: { auth: string | null; model: unknown; body: string }[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 60,
+    async fetch(request) {
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/chat/completions") return new Response("not found", { status: 404 });
+      const asked = (await request.json()) as { model: unknown; messages: { content: string }[] };
+      const body = /<<<RELAY_DATA_\w+>>>\n([\s\S]*)\n<<<END_RELAY_DATA_\w+>>>/.exec(asked.messages[0]?.content ?? "")?.[1] ?? "";
+      seen.push({ auth: request.headers.get("authorization"), model: asked.model, body });
+      const content = (verdict: string, categories: string[] = [], redactions: object[] = []) =>
+        Response.json({ choices: [{ message: { content: JSON.stringify({ verdict, categories, reason: "the stub decided", redactions }) } }] });
+      if (body.includes("STUB-SLOW")) {
+        await Bun.sleep(15000);
+        return content("hold", ["private"]);
+      }
+      if (body.includes("STUB-BROKEN")) return new Response("unavailable", { status: 503 });
+      if (body.includes("STUB-MALFORMED")) return Response.json({ choices: [{ message: { content: "no verdict in here" } }] });
+      if (body.includes("STUB-HOLD")) return content("hold", ["private"]);
+      if (body.includes("STUB-REFUSE")) return content("refuse", ["private"]);
+      if (body.includes("STUB-REDACT")) return content("redact", ["private"], [{ quote: "Falcon", kind: "private" }]);
+      return content("pass");
+    },
+  });
+  return {
+    env: { JUDGE_MODEL: "stub-judge", JUDGE_PROVIDER: "openai", JUDGE_BASE_URL: `http://127.0.0.1:${server.port}/v1`, JUDGE_API_KEY: KEY },
+    seen,
+    stop: () => server.stop(true),
+  };
+}
+
+type Run = Parameters<typeof scenario>[1] extends (f: infer F) => Promise<void> ? F : never;
+async function judged(name: string, run: (f: Run & { model: ReturnType<typeof judgeModel>; alpha: Wire; beta: Wire }) => Promise<void>) {
+  const model = judgeModel();
+  try {
+    await scenario(
+      name,
+      async (f) => {
+        const alpha = await f.bridge("acme", "alpha", [view("sender")]);
+        const beta = await f.bridge("acme", "beta", [view("rcpt")]);
+        await run({ ...f, model, alpha, beta });
+      },
+      {},
+      {},
+      model.env,
+    );
+  } finally {
+    model.stop();
+  }
+}
+const send = (wire: Wire, body: string, extra: object = {}) => wire.call("forward", { from: "sender", params: { to: "beta/rcpt", body, ...extra } });
+const bodies = (wire: Wire) => (wire.notifications("deliver") as Delivered[]).map((d) => d.message.body.text);
+const notice = (wire: Wire, text: string) => waitFor(() => bodies(wire).find((body) => body.includes(text)), `a notice with ${text}`);
+async function judgeRows(wire: Wire) {
+  const rows = (await wire.result<{ rows: { event: string; ref: string | null; detail: Record<string, unknown> }[] }>("log", {})).rows;
+  return rows.filter((row) => row.event.startsWith("judge_"));
+}
+
+describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge conformance", (name) => {
+  if (!enabled(name)) {
+    test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
+  test("an owner turns the judge on; a held message waits for review, and a release delivers it and tells the sender", async () => {
+    await judged(name, async ({ target, connect, model, alpha, beta }) => {
+      const before = await send(alpha, "plain work STUB-HOLD");
+      expect(before.error).toBeUndefined();
+      expect(model.seen).toHaveLength(0);
+      expect(await target.judge("acme", true)).toMatchObject({ status: 200, body: { enabled: true, configured: true } });
+      const held = (await send(alpha, "the plan STUB-HOLD", { client_id: "held-1" })).result as SendResult;
+      expect(held.held).toMatchObject({ side: "local" });
+      expect(held.deliveries).toEqual([]);
+      expect(model.seen).toHaveLength(1);
+      expect(model.seen[0]).toMatchObject({ auth: `Bearer ${KEY}`, model: "stub-judge", body: "the plan STUB-HOLD" });
+      const again = (await send(alpha, "the plan STUB-HOLD", { client_id: "held-1" })).result as SendResult;
+      expect(again.held?.hold_id).toBe(held.held!.hold_id);
+      expect(model.seen).toHaveLength(1);
+      const holds = await target.holds("acme", "held");
+      expect(holds).toHaveLength(1);
+      expect(holds[0]).toMatchObject({ id: held.held!.hold_id, from: "acme/alpha/sender", to: ["acme/beta/rcpt"], state: "held", categories: ["private"] });
+      expect(JSON.stringify(holds)).not.toContain("the plan");
+      expect(bodies(beta)).toEqual(["plain work STUB-HOLD"]);
+      const released = await target.review("acme", "release", held.held!.hold_id);
+      expect(released.status).toBe(200);
+      await waitFor(() => bodies(beta).includes("the plan STUB-HOLD"), "the released message");
+      await notice(alpha, `held for review as ${held.held!.hold_id} was released by your human`);
+      expect(await target.holds("acme")).toEqual([expect.objectContaining({ id: held.held!.hold_id, state: "released" })]);
+      const observer = await connect();
+      await observer.hello({ observe: true });
+      const rows = await judgeRows(observer);
+      expect(rows.map((row) => row.event)).toEqual(["judge_hold", "judge_override"]);
+      for (const row of rows) {
+        expect(row.detail.reason).toBeUndefined();
+        expect(JSON.stringify(row)).not.toContain("the plan");
+      }
+    });
+  }, 60000);
+  test("a refused hold is never delivered and its sender hears the reason", async () => {
+    await judged(name, async ({ target, model, alpha, beta }) => {
+      await target.judge("acme", true);
+      const held = (await send(alpha, "second thoughts STUB-HOLD")).result as SendResult;
+      const refused = await target.review("acme", "refuse", held.held!.hold_id, "not for that team");
+      expect(refused.status).toBe(200);
+      expect(refused.body).toMatchObject({ id: held.held!.hold_id, state: "refused" });
+      await notice(alpha, "was refused by your human: not for that team");
+      const late = await target.review("acme", "release", held.held!.hold_id);
+      expect(late.status).toBe(404);
+      expect(bodies(beta)).toEqual([]);
+      expect(model.seen).toHaveLength(1);
+    });
+  }, 60000);
+  test("refuse and redact verdicts apply before delivery", async () => {
+    await judged(name, async ({ target, alpha, beta }) => {
+      await target.judge("acme", true);
+      const refused = await send(alpha, "the numbers STUB-REFUSE");
+      expect(refused.error?.data).toEqual({ code: "judge_refused", side: "local", categories: ["private"], reason: "the stub decided" } as never);
+      expect(refused.error?.message).toStartWith("the relay judge refused this message (local; private): ");
+      const redacted = (await send(alpha, "about Falcon STUB-REDACT")).result as SendResult & { redacted?: unknown };
+      expect(redacted.redacted).toEqual({ n: 1, kinds: ["private"] });
+      await waitFor(() => bodies(beta).includes("about [redacted private] STUB-REDACT"), "the redacted message");
+      expect(bodies(beta)).toEqual(["about [redacted private] STUB-REDACT"]);
+    });
+  }, 60000);
+  test("a model that errs or answers malformed fails open, with the prefilter's redactions", async () => {
+    await judged(name, async ({ target, connect, alpha, beta }) => {
+      await target.judge("acme", true);
+      for (const body of ["one STUB-BROKEN", "two STUB-MALFORMED", "write to worker@example.test STUB-MALFORMED"])
+        expect((await send(alpha, body)).error).toBeUndefined();
+      await waitFor(() => bodies(beta).length === 3, "three deliveries");
+      expect(bodies(beta)).toEqual(["one STUB-BROKEN", "two STUB-MALFORMED", "write to [redacted email] STUB-MALFORMED"]);
+      const observer = await connect();
+      await observer.hello({ observe: true });
+      const rows = await judgeRows(observer);
+      expect(rows.map((row) => row.event)).toEqual(["judge_skipped", "judge_skipped", "judge_skipped"]);
+      expect(rows[2]!.detail.redacted).toEqual({ n: 1 });
+    });
+  }, 60000);
+  test("a model that does not answer in 12 s fails open", async () => {
+    await judged(name, async ({ target, alpha, beta }) => {
+      await target.judge("acme", true);
+      const started = Date.now();
+      alpha.ws.send(
+        JSON.stringify({ jsonrpc: "2.0", id: 9999, method: "forward", params: { from: "sender", params: { to: "beta/rcpt", body: "waiting STUB-SLOW" } } }),
+      );
+      const sent = await waitFor(() => alpha.frames.find((frame) => frame.id === 9999), "the slow send", 30000);
+      expect(sent.error).toBeUndefined();
+      expect((sent.result as SendResult).held).toBeUndefined();
+      expect(Date.now() - started).toBeGreaterThanOrEqual(11000);
+      await waitFor(() => bodies(beta).includes("waiting STUB-SLOW"), "the message delivered after the timeout");
+    });
+  }, 60000);
+});
+
+describe.each(["ts", "rust-sqlite"].filter((name) => targetNames.includes(name)))("%s relay judge review access", (name) => {
+  if (!enabled(name)) {
+    test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
+  test("members, and on the native relay a credential a machine links with, neither review holds nor turn the judge on", async () => {
+    await judged(name, async ({ target }) => {
+      await target.judge("acme", true);
+      const member = (await target.mint("acme", "member", { device: true })).token;
+      for (const [path, body] of [
+        ["judge", { enabled: false }],
+        ["holds", undefined],
+        ["holds/release", { id: "hold_x" }],
+      ] as const) {
+        const response = await fetch(`${target.url}/v1/dashboard/${path}`, {
+          method: body ? "POST" : "GET",
+          headers: { authorization: `Bearer ${member}`, "content-type": "application/json" },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+        expect(response.status).toBe(403);
+      }
+      expect(await target.judge("acme", true)).toMatchObject({ body: { enabled: true } });
+      if (name === "rust-sqlite") {
+        const linked = (await target.mint("acme", "owner", { device: true })).token;
+        const holds = () => fetch(`${target.url}/v1/dashboard/holds`, { headers: { authorization: `Bearer ${linked}` } });
+        const wire = await Wire.connect(target.url, linked);
+        await wire.hello({ machine: "gamma", bridge: true });
+        expect((await holds()).status).toBe(403);
+        await wire.close();
+        const observer = await Wire.connect(target.url, linked);
+        await observer.hello({ observe: true });
+        await observer.result("machines_rm", { name: "gamma" });
+        await observer.close();
+        expect((await holds()).status).toBe(403);
+      }
+    });
+  }, 60000);
+});
+
+describe.each(["rust-sqlite"].filter((name) => targetNames.includes(name)))("%s relay judge admin commands", (name) => {
+  if (!enabled(name)) {
+    test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
+  test("the judge and hold commands act on a running relay", async () => {
+    await judged(name, async ({ target, alpha, beta }) => {
+      expect(JSON.parse(await target.relayCommand(["judge", "on", "--account", "acme"]))).toEqual({ account: "acme", enabled: true });
+      const held = (await send(alpha, "via the command STUB-HOLD")).result as SendResult;
+      const listed = JSON.parse(await target.relayCommand(["holds", "list", "--account", "acme", "--state", "held"])) as { holds: { id: string }[] };
+      expect(listed.holds.map((hold) => hold.id)).toEqual([held.held!.hold_id]);
+      const released = JSON.parse(await target.relayCommand(["holds", "release", held.held!.hold_id, "--account", "acme", "--by", "operator"]));
+      expect(released).toMatchObject({ id: held.held!.hold_id, state: "released", by: "operator" });
+      await waitFor(() => bodies(beta).includes("via the command STUB-HOLD"), "the released message");
+      await notice(alpha, "was released by your human");
+      const second = (await send(alpha, "again STUB-HOLD")).result as SendResult;
+      const refused = JSON.parse(
+        await target.relayCommand(["holds", "refuse", second.held!.hold_id, "--account", "acme", "--by", "operator", "--reason", "no"]),
+      );
+      expect(refused).toMatchObject({ state: "refused" });
+      await notice(alpha, "was refused by your human: no");
+    });
+  }, 60000);
+});

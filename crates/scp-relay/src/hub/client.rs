@@ -114,6 +114,9 @@ impl AccountHub {
                     .iter()
                     .map(|event| {
                         let mut value = event_view(event);
+                        if event.kind.starts_with("judge_") {
+                            super::judge::detail_for_agents(&mut value["detail"]);
+                        }
                         if let Some(endpoint) = endpoints
                             .iter()
                             .find(|e| Some(&e.id) == event.endpoint.as_ref())
@@ -147,7 +150,7 @@ impl AccountHub {
                         if method == "ask" {
                             send["kind"] = json!("request");
                         }
-                        self.send_message(c, &c.endpoint, &send, 0, false).await
+                        self.judged_send(c, &c.endpoint, &send, 0).await
                     }
                     "inbox" => self.inbox(c, p).await,
                     "ask_wait" => {

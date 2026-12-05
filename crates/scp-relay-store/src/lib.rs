@@ -228,6 +228,25 @@ pub enum EventLog {
     Audit,
 }
 
+/// A message the account's judge held for review. `params`, `origin` and `verdict` are JSON text; once
+/// resolved, `params` keeps the body's size and hash in place of the body. `review` is a reviewer's
+/// request the hub has yet to apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub id: String,
+    pub from_ep: String,
+    pub client_id: Option<String>,
+    pub params: String,
+    pub origin: String,
+    pub verdict: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub state: String,
+    pub by: Option<String>,
+    pub resolved_at: Option<i64>,
+    pub review: Option<String>,
+}
+
 /// One atomic account-state update. Endpoint removals also discard their deliveries.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
@@ -603,6 +622,63 @@ pub trait RelayStore: Send + Sync + 'static {
     ) -> Result<Vec<PairEvent>>;
     /// Append activity/audit, ignoring input id and returning a monotonic id.
     async fn append_event(&self, account_id: &str, log: EventLog, event: Event) -> Result<i64>;
+    /// Whether the account turned its relay judge on; off when never set.
+    async fn judge_enabled(&self, account_id: &str) -> Result<bool>;
+    /// Turn the account's relay judge on or off. Kept across hub purges.
+    async fn set_judge_enabled(&self, account_id: &str, enabled: bool, now: i64) -> Result<()>;
+    /// Record that a credential connected to the account's hub. Kept across hub purges.
+    async fn mark_hub_credential(
+        &self,
+        account_id: &str,
+        credential_id: &str,
+        now: i64,
+    ) -> Result<()>;
+    /// Whether a credential ever connected to the account's hub.
+    async fn hub_credential(&self, account_id: &str, credential_id: &str) -> Result<bool>;
+    /// Insert a hold; a repeated id is a conflict.
+    async fn put_hold(&self, account_id: &str, hold: Hold) -> Result<()>;
+    async fn hold(&self, account_id: &str, id: &str) -> Result<Option<Hold>>;
+    /// Holds newest first, optionally in one state.
+    async fn holds(&self, account_id: &str, state: Option<&str>, limit: i64) -> Result<Vec<Hold>>;
+    /// The sender's held or releasing hold under a client id.
+    async fn waiting_hold(
+        &self,
+        account_id: &str,
+        from_ep: &str,
+        client_id: &str,
+    ) -> Result<Option<Hold>>;
+    /// Held holds that expired by `now` or carry a review request, oldest first.
+    async fn due_holds(&self, account_id: &str, now: i64) -> Result<Vec<Hold>>;
+    /// Replace a hold's mutable fields while it is in state `expect`; false when it is not.
+    async fn update_hold(&self, account_id: &str, hold: Hold, expect: &str) -> Result<bool>;
+    /// Accounts with a hold a sweep has work for: a review request, an expiry by `now`, or a release
+    /// claimed when the relay stopped.
+    async fn hold_accounts(&self, now: i64) -> Result<Vec<Account>>;
+    /// Drop resolved holds at or before one boundary and judged-send records at or before another.
+    async fn purge_holds(
+        &self,
+        account_id: &str,
+        resolved_before: i64,
+        sent_before: i64,
+    ) -> Result<()>;
+    /// A judged send's fingerprint and result under its client id, recorded after `since`.
+    async fn judge_sent(
+        &self,
+        account_id: &str,
+        from_ep: &str,
+        client_id: &str,
+        since: i64,
+    ) -> Result<Option<(String, String)>>;
+    /// Record or replace a judged send's fingerprint and result.
+    async fn put_judge_sent(
+        &self,
+        account_id: &str,
+        from_ep: &str,
+        client_id: &str,
+        fingerprint: &str,
+        result: &str,
+        now: i64,
+    ) -> Result<()>;
     /// List activity/audit after id, ascending by id.
     async fn events(&self, account_id: &str, log: EventLog, after: i64) -> Result<Vec<Event>>;
     /// Delete pair events and activity/audit older than before atomically.

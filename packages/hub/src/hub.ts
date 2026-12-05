@@ -390,10 +390,12 @@ type Params = Record<string, unknown>
 
 const iso = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString())
 
+/** a refusal on the wire: only `judge_refused` carries structured detail (its side, categories and, locally, the reason) */
 function rpcError(error: unknown): { code: number; message: string; data?: { code: string; retry_after?: number } } {
   if (!(error instanceof RelayError)) return { code: -32603, message: "internal error", data: { code: "unavailable" } }
   const code = error.code === "method_not_found" ? -32601 : error.code === "invalid_params" ? -32602 : -32000
-  return { code, message: error.message, data: { code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) } }
+  const detail = error.code === "judge_refused" ? error.detail : undefined
+  return { code, message: error.message, data: { ...detail, code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) } }
 }
 
 /** a frame's place in a full mirror sent in several frames (`part` of `parts` under one `id`), or null for a mirror of one frame */

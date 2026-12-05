@@ -16,9 +16,10 @@ use axum::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::get,
+    routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt, stream};
+use scp_relay_store::Role;
 use serde_json::{Value, json};
 use std::{collections::HashMap, convert::Infallible, time::Duration};
 
@@ -72,6 +73,147 @@ async fn session(
     Ok(Json(
         json!({"org":{"handle":i.account.handle,"name":i.account.handle},"member":{"id":i.member.id,"name":i.member.name,"role":i.member.role},"members":members.into_iter().map(|m|json!({"id":m.id,"name":m.name})).collect::<Vec<_>>(),"devices":devices,"tokens":tokens,"scoped":i.scoped}),
     ))
+}
+/// Owners and admins review held messages and turn the judge on or off, with a credential that never connected to the
+/// hub, so the agents of a machine cannot review their own holds; members do not.
+async fn reviewer(s: &AppState, request: &AuthRequest) -> ApiResult<Identity> {
+    let i = identity(s, request).await?;
+    if !matches!(i.member.role, Role::Owner | Role::Admin) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            json!({"error":"forbidden","message":"only owners and admins review held messages"}),
+        ));
+    }
+    let linked = s
+        .store
+        .machines(&i.account.id)
+        .await
+        .map_err(backend)?
+        .iter()
+        .any(|m| m.token_id == i.credential.id)
+        || s.store
+            .hub_credential(&i.account.id, &i.credential.id)
+            .await
+            .map_err(backend)?;
+    if linked {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            json!({"error":"forbidden","message":"a credential that connects to the hub reviews no held messages: use one of your own"}),
+        ));
+    }
+    Ok(i)
+}
+fn reviewed_by(i: &Identity) -> String {
+    i.member
+        .email
+        .clone()
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| i.member.name.clone())
+}
+fn hub_error(error: Value) -> ApiError {
+    let code = error["data"]["code"]
+        .as_str()
+        .unwrap_or("unavailable")
+        .to_owned();
+    let status = match code.as_str() {
+        "not_found" => StatusCode::NOT_FOUND,
+        "invalid_params" => StatusCode::BAD_REQUEST,
+        "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::CONFLICT,
+    };
+    ApiError(
+        status,
+        json!({"error":code,"message":error["message"],"data":error["data"]}),
+    )
+}
+fn bad_request(message: &str) -> ApiError {
+    ApiError(
+        StatusCode::BAD_REQUEST,
+        json!({"error":"invalid_request","message":message}),
+    )
+}
+fn body_object(body: &[u8]) -> ApiResult<serde_json::Map<String, Value>> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(bad_request("the body is a JSON object")),
+    }
+}
+async fn judge(
+    State(s): State<AppState>,
+    RequestAuth(request): RequestAuth,
+    method: Method,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    let i = reviewer(&s, &request).await?;
+    if method == Method::POST {
+        let enabled = body_object(&body)?
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| bad_request("enabled is true or false"))?;
+        s.store
+            .set_judge_enabled(&i.account.id, enabled, now_ms())
+            .await
+            .map_err(backend)?;
+    }
+    let enabled = s
+        .store
+        .judge_enabled(&i.account.id)
+        .await
+        .map_err(backend)?;
+    Ok(Json(
+        json!({"enabled":enabled,"configured":s.hub.judge_configured()}),
+    ))
+}
+async fn holds(
+    State(s): State<AppState>,
+    RequestAuth(request): RequestAuth,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let i = reviewer(&s, &request).await?;
+    if !s.hub.judge_configured() {
+        return Ok(Json(json!({"holds":[]})));
+    }
+    s.hub
+        .judge_holds(&i.account, query.get("state").map(String::as_str))
+        .await
+        .map(Json)
+        .map_err(hub_error)
+}
+async fn hold_review(
+    State(s): State<AppState>,
+    RequestAuth(request): RequestAuth,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    let i = reviewer(&s, &request).await?;
+    let body = body_object(&body)?;
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .ok_or_else(|| bad_request("name the hold's id"))?;
+    let review = crate::hub::Review::new(
+        &action,
+        &reviewed_by(&i),
+        body.get("reason").and_then(Value::as_str),
+        body.get("redacted") == Some(&Value::Bool(true)),
+    )
+    .map_err(|message| bad_request(&message))?;
+    let result = if review.action == "release" {
+        s.hub
+            .judge_release(&i.account, id, review.redacted, &review.by)
+            .await
+    } else {
+        s.hub
+            .judge_refuse(
+                &i.account,
+                id,
+                review.reason.as_deref().unwrap_or(""),
+                &review.by,
+            )
+            .await
+    };
+    result.map(Json).map_err(hub_error)
 }
 fn include_historic(query: &HashMap<String, String>) -> bool {
     query
@@ -212,6 +354,14 @@ async fn headers(
             })
         })
         .cloned();
+    let methods = if ["/v1/dashboard/judge", "/v1/dashboard/holds/"]
+        .iter()
+        .any(|path| request.uri().path().starts_with(path))
+    {
+        "GET, POST, OPTIONS"
+    } else {
+        "GET, OPTIONS"
+    };
     let mut response = if request.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -229,7 +379,7 @@ async fn headers(
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            "GET, OPTIONS".parse().unwrap(),
+            methods.parse().unwrap(),
         );
         headers.insert(header::ACCESS_CONTROL_MAX_AGE, "600".parse().unwrap());
     }
@@ -254,6 +404,20 @@ pub(crate) fn routes(router: Router<AppState>, state: &AppState) -> Router<AppSt
                 "/v1/dashboard/events",
                 get(events).options(|| async { StatusCode::NO_CONTENT }),
             )
+            .route(
+                "/v1/dashboard/judge",
+                get(judge)
+                    .post(judge)
+                    .options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/v1/dashboard/holds",
+                get(holds).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/v1/dashboard/holds/{action}",
+                post(hold_review).options(|| async { StatusCode::NO_CONTENT }),
+            )
             .layer(middleware::from_fn_with_state(state.clone(), headers)),
     )
 }
@@ -268,7 +432,7 @@ mod tests {
             .filter_map(|part| part.split('"').nth(1))
             .filter(|path| path.starts_with(concat!("/v1/", "dashboard/")))
             .collect();
-        assert_eq!(paths.len(), 4);
+        assert_eq!(paths.len(), 7);
         assert_eq!(yaml.matches("name: historic").count(), 2);
         assert_eq!(yaml.matches("        historic:").count(), 2);
         assert!(yaml.contains("        active_at:"));

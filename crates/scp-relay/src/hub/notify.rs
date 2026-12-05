@@ -6,13 +6,7 @@ const SURFACE_FRAME_ROWS: usize = 512;
 
 impl AccountHub {
     pub(super) fn address(&self, e: &Endpoint) -> String {
-        if e.kind == "human" && e.machine.is_empty() {
-            format!("{}/", self.account_name())
-        } else if e.kind == "system" {
-            format!("{}/relay", self.account_name())
-        } else {
-            format!("{}/{}/{}", self.account_name(), e.machine, e.handle)
-        }
+        super::judge::endpoint_address(self.account_name(), e)
     }
     pub(super) fn view(&self, e: &Endpoint) -> Value {
         let f = fields(e);

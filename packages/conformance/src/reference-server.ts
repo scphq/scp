@@ -2,8 +2,19 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { type CrossAccountLink, newId, PASS_GATE, ROLLOUT_CACHE_S, ROLLOUT_DEFAULTS, sha256Hex, type Sql, type SqlValue, type XContact } from "@scp-dev/core";
-import { HUB_LIMITS, type HubGrant, type HubLimits, type HubSocket, type HubWakeOptions, parseHubLimits, RelayHub } from "@scp-dev/hub";
+import {
+  type CrossAccountLink,
+  newId,
+  PASS_GATE,
+  RelayError,
+  ROLLOUT_CACHE_S,
+  ROLLOUT_DEFAULTS,
+  sha256Hex,
+  type Sql,
+  type SqlValue,
+  type XContact,
+} from "@scp-dev/core";
+import { HUB_LIMITS, type HubGrant, type HubLimits, type HubSocket, type HubWakeOptions, judgeFromEnv, parseHubLimits, RelayHub } from "@scp-dev/hub";
 import type { ServerWebSocket } from "bun";
 import type { ContactOp, ContactOptions, MintOptions } from "./targets";
 
@@ -55,6 +66,7 @@ credentials.exec(
 );
 credentials.exec(`CREATE TABLE IF NOT EXISTS contacts (account TEXT, peer TEXT, state TEXT, config TEXT, PRIMARY KEY (account, peer));
 CREATE TABLE IF NOT EXISTS contact_invites (account TEXT, at INTEGER);
+CREATE TABLE IF NOT EXISTS judge (account TEXT PRIMARY KEY, enabled INTEGER);
 CREATE TABLE IF NOT EXISTS devices (hash TEXT PRIMARY KEY, user_code TEXT UNIQUE, label TEXT, expires_at INTEGER, last_poll_at INTEGER, state TEXT, account TEXT, member TEXT)`);
 type Config = Pick<XContact, "allow" | "dir" | "limits">;
 const defaults = (): Config => ({ allow: [{ machine: "*", sel: "tree:root" }], dir: "both", limits: null });
@@ -170,6 +182,19 @@ function subscribe(name: string, listener: (event: unknown) => void) {
   };
 }
 const accounts = new Map<string, Account>();
+/** the operator's judge, as the hosted relay reads it from its env; each account's owners turn it on */
+const env = process.env;
+const judgeSetup = judgeFromEnv({
+  JUDGE_MODEL: env.JUDGE_MODEL,
+  JUDGE_PROVIDER: env.JUDGE_PROVIDER,
+  JUDGE_BASE_URL: env.JUDGE_BASE_URL,
+  JUDGE_API_KEY: env.JUDGE_API_KEY,
+  OPENROUTER_API_KEY: env.OPENROUTER_API_KEY,
+});
+const judgeOn = (name: string) => (credentials.query("SELECT enabled FROM judge WHERE account = ?").get(name) as { enabled: number } | null)?.enabled === 1;
+function configureJudge(name: string, hub: RelayHub) {
+  hub.configureJudge(judgeSetup && judgeOn(name) ? judgeSetup.policy : undefined, judgeSetup?.options);
+}
 /** this process, in its rollout notices and status: a restarted server answers under a new id */
 const instance = newId("relay");
 let stopping = false;
@@ -195,6 +220,7 @@ function account(name: string): Account {
     },
   });
   hub.init({ user: name });
+  configureJudge(name, hub);
   const state = { db, hub, sockets };
   accounts.set(name, state);
   const alarm = () =>
@@ -250,6 +276,42 @@ function mint(account: string, member: string, opts: MintOptions) {
     );
   return { token, credentialId: id };
 }
+/** the dashboard's judge toggle and hold review, for owners and admins */
+async function judgeRoute(request: Request, path: string, token: Token, state: Account, json: (value: unknown, status?: number) => Response) {
+  if (token.role !== "owner" && (token.role as string) !== "admin")
+    return json({ error: "forbidden", message: "only owners and admins review held messages" }, 403);
+  const bad = (message: string) => json({ error: "invalid_request", message }, 400);
+  let body: Record<string, unknown> = {};
+  if (request.method === "POST") {
+    const parsed = await request.json().catch(() => null);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return bad("the body is a JSON object");
+    body = parsed as Record<string, unknown>;
+  }
+  if (path === "/v1/dashboard/judge") {
+    if (request.method === "POST") {
+      if (typeof body.enabled !== "boolean") return bad("enabled is true or false");
+      credentials.query("INSERT OR REPLACE INTO judge (account, enabled) VALUES (?, ?)").run(token.account, Number(body.enabled));
+      configureJudge(token.account, state.hub);
+    }
+    return json({ enabled: judgeOn(token.account), configured: judgeSetup !== null });
+  }
+  try {
+    if (path === "/v1/dashboard/holds") {
+      if (!judgeSetup || !judgeOn(token.account)) return json({ holds: [] });
+      return json({ holds: state.hub.holds(new URL(request.url).searchParams.get("state") ?? undefined) });
+    }
+    const id = typeof body.id === "string" && body.id && body.id.length <= 128 ? body.id : null;
+    if (!id) return bad("name the hold's id");
+    if (path.endsWith("/release")) return json(await state.hub.holdRelease(id, { redacted: body.redacted === true, by: token.member }));
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (!reason || reason.length > 280) return bad("give a reason for refusing the message, in at most 280 characters");
+    return json(state.hub.holdRefuse(id, reason, token.member));
+  } catch (error) {
+    if (!(error instanceof RelayError)) throw error;
+    const status = error.code === "not_found" ? 404 : error.code === "invalid_params" ? 400 : error.code === "unavailable" ? 503 : 409;
+    return json({ error: error.code, message: error.message, data: { code: error.code } }, status);
+  }
+}
 const [hostname, port] = values.listen!.split(":");
 const server = Bun.serve<Data>({
   hostname: hostname!,
@@ -257,13 +319,17 @@ const server = Bun.serve<Data>({
   idleTimeout: 65,
   async fetch(request, srv) {
     const path = new URL(request.url).pathname;
-    if (["session", "overview", "graph", "events"].some((route) => path === `/v1/dashboard/${route}`)) {
+    const judging = path === "/v1/dashboard/judge" || path === "/v1/dashboard/holds" || /^\/v1\/dashboard\/holds\/(release|refuse)$/.test(path);
+    if (judging || ["session", "overview", "graph", "events"].some((route) => path === `/v1/dashboard/${route}`)) {
       const headers = new Headers({ "cache-control": "no-store", vary: "origin" });
       const origin = request.headers.get("origin");
       if (origin && values["cors-origin"]?.includes(origin)) {
         headers.set("access-control-allow-origin", origin);
         headers.set("access-control-allow-headers", "authorization, content-type");
-        headers.set("access-control-allow-methods", "GET, OPTIONS");
+        headers.set(
+          "access-control-allow-methods",
+          path === "/v1/dashboard/judge" || path.startsWith("/v1/dashboard/holds/") ? "GET, POST, OPTIONS" : "GET, OPTIONS",
+        );
         headers.set("access-control-max-age", "600");
       }
       const json = (value: unknown, status = 200) => Response.json(value, { status, headers });
@@ -271,6 +337,7 @@ const server = Bun.serve<Data>({
       const token = authenticate(request);
       if (token instanceof Response) return json({ error: "unauthorized" }, 401);
       const state = account(token.account);
+      if (judging) return judgeRoute(request, path, token, state, json);
       if (path.endsWith("/session")) {
         const members = credentials.query("SELECT DISTINCT member AS id, member AS name FROM tokens WHERE account = ?").all(token.account);
         const counts = credentials

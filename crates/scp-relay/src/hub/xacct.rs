@@ -1038,6 +1038,9 @@ impl Hub {
         .await;
         result.map_err(|e| e.wire())
     }
+    /// Dispatches `method`. A judged send whose judge must ask the model leaves those calls: they run with the account
+    /// released, and the request is dispatched again with their answers, every check read anew, so what commits is judged
+    /// against the state it commits to. Past three rounds of moving recipients it is refused.
     pub(super) async fn execute(
         &self,
         account: &Arc<Mutex<AccountHub>>,
@@ -1045,8 +1048,33 @@ impl Hub {
         method: &str,
         p: &Value,
     ) -> Result<Value> {
-        let step = account.lock().await.dispatch(connection, method, p).await?;
-        self.complete(account, step).await
+        let mut hub = account.lock().await;
+        let mut charged = Vec::new();
+        let mut round = 0;
+        loop {
+            hub.judge.begin_round(true, std::mem::take(&mut charged));
+            let step = hub.dispatch(connection, method, p, round == 0).await;
+            charged = hub.judge.take_charged();
+            let calls = hub.judge.take_pending();
+            hub.judge.end_round();
+            if calls.is_empty() {
+                drop(hub);
+                return self.complete(account, step?).await;
+            }
+            if round + 1 >= 3 {
+                hub.judge.abandon(calls);
+                hub.judge.refund(charged);
+                return Err(Error::new(
+                    "unavailable",
+                    "the recipients kept changing while the relay judge ran: send again",
+                ));
+            }
+            drop(hub);
+            let answers = futures_util::future::join_all(calls.iter().map(|call| call.ask())).await;
+            hub = account.lock().await;
+            hub.judge.deposit(calls, answers);
+            round += 1;
+        }
     }
     pub(super) async fn poll(
         &self,

@@ -3,14 +3,13 @@ use scp_relay::auth::{AuthChain, Cidr, HeaderMapConfig, NativeAuth, TrustedHeade
 use scp_relay::{
     admin,
     http::{AppState, Limits, router},
+    hub::{JudgeSetup, Review, stored_hold, stored_holds},
     normalize_code, now_ms,
 };
-use scp_relay_store::{Role, StoreError, connect};
+use scp_relay_store::{Account, RelayStore, Role, StoreError, connect};
 use serde_json::json;
 use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
 
-/// The hosted relay's judge settings, which this relay has no judge to apply.
-const JUDGE_SETTINGS: [&str; 3] = ["JUDGE_MODEL", "JUDGE_PROVIDER", "JUDGE_API_KEY"];
 #[derive(Parser)]
 #[command(name = "scp-relay", version, about = "Self-hosted SCP relay")]
 struct Cli {
@@ -93,6 +92,29 @@ enum Command {
         trusted_header_map: Option<std::path::PathBuf>,
         #[arg(long = "wake")]
         wake: Vec<String>,
+        /// The relay judge's model at its provider; with a key in JUDGE_API_KEY or OPENROUTER_API_KEY,
+        /// an account's owners or admins can turn the judge on
+        #[arg(long, env = "JUDGE_MODEL")]
+        judge_model: Option<String>,
+        /// The judge model's provider: openrouter (default), openai or anthropic
+        #[arg(long, env = "JUDGE_PROVIDER")]
+        judge_provider: Option<String>,
+        /// An OpenAI- or Anthropic-shaped API base in place of the provider's, such as
+        /// https://llm.example.com/v1; http only to a loopback host
+        #[arg(long, env = "JUDGE_BASE_URL")]
+        judge_url: Option<String>,
+    },
+    /// Turn an account's relay judge on or off, or show it
+    Judge {
+        #[arg(value_enum)]
+        state: JudgeState,
+        #[arg(long, env = "SCP_RELAY_ACCOUNT")]
+        account: String,
+    },
+    /// Review the messages an account's relay judge held
+    Holds {
+        #[command(subcommand)]
+        command: HoldsCommand,
     },
     Account {
         #[command(subcommand)]
@@ -118,6 +140,49 @@ enum Command {
     Device {
         #[command(subcommand)]
         command: DeviceCommand,
+    },
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum JudgeState {
+    On,
+    Off,
+    Status,
+}
+#[derive(Subcommand)]
+enum HoldsCommand {
+    /// The account's held messages, newest first, without bodies
+    List {
+        #[arg(long, env = "SCP_RELAY_ACCOUNT")]
+        account: String,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Deliver a held message as its sender; the running relay applies it
+    Release {
+        id: String,
+        #[arg(long, env = "SCP_RELAY_ACCOUNT")]
+        account: String,
+        /// Who reviewed it, as the audit log records
+        #[arg(long)]
+        by: String,
+        /// Release with the judge's redactions applied
+        #[arg(long)]
+        redacted: bool,
+        /// Seconds to wait for the running relay to apply it
+        #[arg(long, default_value_t = 15)]
+        wait: u64,
+    },
+    /// Refuse a held message, telling its sender why; the running relay applies it
+    Refuse {
+        id: String,
+        #[arg(long, env = "SCP_RELAY_ACCOUNT")]
+        account: String,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value_t = 15)]
+        wait: u64,
     },
 }
 #[derive(Subcommand)]
@@ -211,16 +276,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             trusted_header_email,
             trusted_header_map,
             wake,
+            judge_model,
+            judge_provider,
+            judge_url,
         } => {
-            let judge: Vec<&str> = JUDGE_SETTINGS
-                .into_iter()
-                .filter(|key| std::env::var_os(key).is_some())
-                .collect();
-            if !judge.is_empty() {
-                tracing::warn!(
-                    settings = judge.join(","),
-                    "relay judging is not supported on this relay; judge in the brokers instead"
-                );
+            let judge = JudgeSetup::new(
+                judge_model.as_deref(),
+                judge_provider.as_deref(),
+                judge_url.as_deref(),
+                |name| std::env::var(name).ok(),
+            )
+            .map_err(std::io::Error::other)?;
+            match &judge {
+                Some(judge) => tracing::info!(model = judge.model(), "relay judge configured"),
+                None if judge_model.is_some() => tracing::warn!(
+                    "relay judge off: set its key in JUDGE_API_KEY or OPENROUTER_API_KEY"
+                ),
+                None => {}
             }
             let mut configured = Limits::default();
             match std::env::var("SCP_LIMITS") {
@@ -283,6 +355,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let url = format!("http://{addr}");
             let state = AppState::new(store, public_url.unwrap_or_else(|| url.clone()), configured)
                 .with_wake(waking)
+                .with_judge(judge)
                 .with_auth(chain)
                 .with_cors_origins(cors_origin);
             let hub = state.hub.clone();
@@ -301,6 +374,53 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let _ = maintenance.await;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), draining.wait_closed())
                 .await;
+        }
+        Command::Judge { state, account } => {
+            let a = known(store.as_ref(), &account).await?;
+            match state {
+                JudgeState::On => store.set_judge_enabled(&a.id, true, now_ms()).await?,
+                JudgeState::Off => store.set_judge_enabled(&a.id, false, now_ms()).await?,
+                JudgeState::Status => {}
+            }
+            let enabled = store.judge_enabled(&a.id).await?;
+            println!("{}", json!({"account":a.handle,"enabled":enabled}));
+        }
+        Command::Holds {
+            command: HoldsCommand::List { account, state },
+        } => {
+            let a = known(store.as_ref(), &account).await?;
+            println!(
+                "{}",
+                stored_holds(store.as_ref(), &a, state.as_deref()).await?
+            );
+        }
+        Command::Holds {
+            command:
+                HoldsCommand::Release {
+                    id,
+                    account,
+                    by,
+                    redacted,
+                    wait,
+                },
+        } => {
+            let review =
+                Review::new("release", &by, None, redacted).map_err(std::io::Error::other)?;
+            review_hold(store.as_ref(), &account, &id, review, wait).await?;
+        }
+        Command::Holds {
+            command:
+                HoldsCommand::Refuse {
+                    id,
+                    account,
+                    by,
+                    reason,
+                    wait,
+                },
+        } => {
+            let review =
+                Review::new("refuse", &by, Some(&reason), false).map_err(std::io::Error::other)?;
+            review_hold(store.as_ref(), &account, &id, review, wait).await?;
         }
         Command::Account {
             command: AccountCommand::Create { handle },
@@ -467,6 +587,76 @@ async fn health(mut listen: SocketAddr) -> Result<(), Box<dyn std::error::Error>
         return Err(std::io::Error::other("relay is unhealthy").into());
     }
     Ok(())
+}
+
+async fn known(
+    store: &dyn RelayStore,
+    handle: &str,
+) -> Result<Account, Box<dyn std::error::Error>> {
+    Ok(store
+        .account(handle)
+        .await?
+        .ok_or_else(|| std::io::Error::other(format!("unknown account: {handle}")))?)
+}
+/// Leaves a review on a held message for the running relay, which delivers or refuses it as a reviewer in the
+/// dashboard would, and waits for the outcome.
+async fn review_hold(
+    store: &dyn RelayStore,
+    account: &str,
+    id: &str,
+    review: Review,
+    wait: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let a = known(store, account).await?;
+    let missing = || std::io::Error::other(format!("no held message {id}"));
+    let mut hold = store
+        .hold(&a.id, id)
+        .await?
+        .filter(|h| h.state == "held" && h.expires_at > now_ms())
+        .ok_or_else(missing)?;
+    let wanted = if review.action == "release" {
+        "released"
+    } else {
+        "refused"
+    };
+    hold.review = Some(serde_json::to_string(&review)?);
+    if !store.update_hold(&a.id, hold, "held").await? {
+        return Err(missing().into());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let current = store.hold(&a.id, id).await?.ok_or_else(missing)?;
+        if current.state == wanted {
+            println!("{}", stored_hold(store, &a, id).await?.unwrap_or_default());
+            return Ok(());
+        }
+        if !matches!(current.state.as_str(), "held" | "releasing") {
+            return Err(std::io::Error::other(format!("hold {id} is {}", current.state)).into());
+        }
+        let failed = current
+            .review
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<Review>(r).ok())
+            .and_then(|r| r.failed);
+        if let Some(failed) = failed {
+            let mut cleared = current;
+            cleared.review = None;
+            store.update_hold(&a.id, cleared, "held").await?;
+            return Err(std::io::Error::other(format!(
+                "the relay could not {} hold {id}: {}",
+                review.action,
+                failed["message"].as_str().unwrap_or("unavailable")
+            ))
+            .into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::other(format!(
+                "no running relay applied the review of hold {id} within {wait} s; one applies it once it runs"
+            ))
+            .into());
+        }
+    }
 }
 
 #[cfg(test)]

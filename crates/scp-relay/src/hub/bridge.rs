@@ -48,8 +48,7 @@ impl AccountHub {
                 }
                 let mut origin = c.clone();
                 origin.tty = p["tty"] == true;
-                self.send_message(&origin, &sender.id, &params, hop, false)
-                    .await
+                self.judged_send(&origin, &sender.id, &params, hop).await
             }
             "subscribe" => {
                 let after = cursor(p)?;

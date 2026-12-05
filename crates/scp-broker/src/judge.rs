@@ -1,10 +1,8 @@
 mod holds;
-mod pii;
 mod policy;
-pub mod provider;
-pub mod runtime;
 mod subjects;
-pub mod verdict;
+
+pub use scp_core::judge::{provider, runtime, verdict};
 
 pub use policy::parse_policy;
 pub use runtime::JudgeGate;
@@ -239,11 +237,13 @@ impl Core {
                 "100 of your messages wait for review by your human",
             ));
         }
-        self.judge.spend(
-            endpoint,
-            text(&sender, "tree").unwrap_or(endpoint),
-            now_ms(),
-        )?;
+        self.judge
+            .spend(
+                endpoint,
+                text(&sender, "tree").unwrap_or(endpoint),
+                now_ms(),
+            )
+            .map_err(budget_refused)?;
         let verdict = self.judge.judge(body, &address(&sender), &groups).await;
         if self.judge.has_pending() {
             return Err(RpcError::new(
@@ -399,6 +399,16 @@ impl Core {
     }
 }
 
+fn budget_refused(exhausted: runtime::Exhausted) -> RpcError {
+    let mut error = RpcError::new(ErrorCode::RateLimited, exhausted.message);
+    error
+        .data
+        .as_mut()
+        .expect("error data")
+        .extra
+        .insert("retry_after".into(), json!(exhausted.retry_after));
+    error
+}
 fn no_hold(id: &str) -> RpcError {
     RpcError::new(ErrorCode::NotFound, format!("no held message {id}"))
 }

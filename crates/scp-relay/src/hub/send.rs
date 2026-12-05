@@ -41,6 +41,94 @@ impl AccountHub {
         }
         result
     }
+    /// The message a send replies to, its `to` entries, and the distinct endpoints they reach, each in the sender's scope.
+    pub(super) async fn send_targets(
+        &self,
+        c: &Connection,
+        from: &str,
+        p: &Value,
+        kind: &str,
+        sender: &Endpoint,
+        rows: &[Endpoint],
+    ) -> Result<(Option<StoredMessage>, Vec<Value>, Vec<Endpoint>)> {
+        self.send_targets_checked(c, from, p, kind, sender, rows, false)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn send_targets_checked(
+        &self,
+        c: &Connection,
+        from: &str,
+        p: &Value,
+        kind: &str,
+        sender: &Endpoint,
+        rows: &[Endpoint],
+        notice: bool,
+    ) -> Result<(Option<StoredMessage>, Vec<Value>, Vec<Endpoint>)> {
+        let parent = if let Some(id) = p.get("reply_to") {
+            let id = id
+                .as_str()
+                .ok_or_else(|| invalid("reply_to must be a message id"))?;
+            let m = self
+                .store
+                .message(&self.account_id, id)
+                .await?
+                .ok_or_else(|| Error::new("not_found", "no message to reply to"))?;
+            if !self
+                .store
+                .thread_member(&self.account_id, &m.thread, from)
+                .await?
+            {
+                return Err(Error::new(
+                    "not_found",
+                    "message is not in this endpoint's threads",
+                ));
+            }
+            Some(m)
+        } else {
+            None
+        };
+        let targets = if let Some(a) = p["to"].as_array() {
+            a.clone()
+        } else {
+            vec![p["to"].clone()]
+        };
+        if targets.is_empty() || targets.len() as u64 > LIMITS.recipients {
+            return Err(invalid(&format!(
+                "to takes 1 to {} addresses",
+                LIMITS.recipients
+            )));
+        }
+        let mut recipients = Vec::new();
+        for target in &targets {
+            if target == "tree:children" || target.as_str().is_some_and(|s| s.starts_with("group:"))
+            {
+                return Err(Error::new("not_found", "fan-out is local to a broker"));
+            } else {
+                let e = self.resolve(target, &c.machine, rows)?;
+                let solicited = kind == "reply"
+                    && parent
+                        .as_ref()
+                        .is_some_and(|m| m.from_ep == e.id && e.id != from)
+                    && self
+                        .store
+                        .message_deliveries(
+                            &self.account_id,
+                            parent.as_ref().map_or("", |m| m.id.as_str()),
+                        )
+                        .await?
+                        .iter()
+                        .any(|d| d.endpoint == from);
+                if !notice && !scope::allowed(sender, e, rows, solicited, c.tty) {
+                    return Err(Error::new("not_found", "no endpoint at address"));
+                }
+                recipients.push(e.clone());
+            }
+        }
+        let mut unique = std::collections::HashSet::new();
+        recipients.retain(|e| unique.insert(e.id.clone()));
+        Ok((parent, targets, recipients))
+    }
     async fn send_inner(
         &mut self,
         c: &Connection,
@@ -123,68 +211,9 @@ impl AccountHub {
             .unwrap_or("")
             .to_owned();
         let now = crate::now_ms();
-        let parent = if let Some(id) = p.get("reply_to") {
-            let id = id
-                .as_str()
-                .ok_or_else(|| invalid("reply_to must be a message id"))?;
-            let m = self
-                .store
-                .message(&self.account_id, id)
-                .await?
-                .ok_or_else(|| Error::new("not_found", "no message to reply to"))?;
-            if !self
-                .store
-                .thread_member(&self.account_id, &m.thread, from)
-                .await?
-            {
-                return Err(Error::new(
-                    "not_found",
-                    "message is not in this endpoint's threads",
-                ));
-            }
-            Some(m)
-        } else {
-            None
-        };
-        let targets = if let Some(a) = p["to"].as_array() {
-            a.clone()
-        } else {
-            vec![p["to"].clone()]
-        };
-        if targets.is_empty() || targets.len() as u64 > LIMITS.recipients {
-            return Err(invalid(&format!(
-                "to takes 1 to {} addresses",
-                LIMITS.recipients
-            )));
-        }
-        let mut recipients = Vec::new();
-        for target in &targets {
-            if target == "tree:children" || target.as_str().is_some_and(|s| s.starts_with("group:"))
-            {
-                return Err(Error::new("not_found", "fan-out is local to a broker"));
-            } else {
-                let e = self.resolve(target, &c.machine, &rows)?;
-                let solicited = kind == "reply"
-                    && parent
-                        .as_ref()
-                        .is_some_and(|m| m.from_ep == e.id && e.id != from)
-                    && self
-                        .store
-                        .message_deliveries(
-                            &self.account_id,
-                            parent.as_ref().map_or("", |m| m.id.as_str()),
-                        )
-                        .await?
-                        .iter()
-                        .any(|d| d.endpoint == from);
-                if !notice && !scope::allowed(sender, e, &rows, solicited, c.tty) {
-                    return Err(Error::new("not_found", "no endpoint at address"));
-                }
-                recipients.push(e.clone());
-            }
-        }
-        let mut unique = std::collections::HashSet::new();
-        recipients.retain(|e| unique.insert(e.id.clone()));
+        let (parent, targets, recipients) = self
+            .send_targets_checked(c, from, p, kind, sender, &rows, notice)
+            .await?;
         if recipients.len() > 64 {
             return Err(Error::new(
                 "too_large",

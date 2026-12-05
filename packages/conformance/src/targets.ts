@@ -13,7 +13,7 @@ export type ContactOptions = { allow?: XAllow[]; dir?: "in" | "out" | "both"; li
 export type MintOptions = { device?: boolean; name?: string; expiresIn?: number };
 
 export interface Target {
-  start(limits?: Record<string, number>, wake?: Partial<HubWakeOptions>, extraServeArgs?: string[]): Promise<{ url: string }>;
+  start(limits?: Record<string, number>, wake?: Partial<HubWakeOptions>, extraServeArgs?: string[], env?: Record<string, string>): Promise<{ url: string }>;
   mint(account: string, member: string, opts?: MintOptions): Promise<{ token: string; credentialId: string }>;
   revoke(credentialId: string): Promise<void>;
   contact(op: ContactOp, account: string, peer: string, opts?: ContactOptions): Promise<{ account: string; peer: string; state: string | null }>;
@@ -80,13 +80,16 @@ export class ProcessTarget implements Target {
   private docker?: DockerTarget;
   private extraServeArgs: string[] = [];
   private adminUrl?: string;
+  private env: Record<string, string> = {};
+  private owners = new Map<string, string>();
   private get adminRoute() {
     return this.name === "ts" || this.name === "hosted";
   }
   constructor(readonly name: string) {
     if (name === "docker") this.docker = new DockerTarget();
   }
-  async start(limits: Record<string, number> = {}, wake: Partial<HubWakeOptions> = {}, extraServeArgs: string[] = []) {
+  async start(limits: Record<string, number> = {}, wake: Partial<HubWakeOptions> = {}, extraServeArgs: string[] = [], env: Record<string, string> = {}) {
+    this.env = env;
     if (this.name === "hosted" && Object.keys(wake).length) throw new Error("the hosted relay takes no wake options");
     const rustWake = Object.fromEntries(Object.entries(wake).filter(([, value]) => typeof value !== "number" || Number.isFinite(value)));
     if (this.docker) {
@@ -126,7 +129,12 @@ export class ProcessTarget implements Target {
     for (const [key, value] of Object.entries(this.limits)) args.push("--limit", `${key}=${value}`);
     for (const [key, value] of Object.entries(this.wake).filter(([, value]) => typeof value !== "number" || Number.isFinite(value)))
       args.push("--wake", `${key}=${value}`);
-    const child = Bun.spawn(args, { env: { ...process.env, SCP_CONFORMANCE_ADMIN: this.secret }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(args, {
+      env: { ...process.env, ...this.env, SCP_CONFORMANCE_ADMIN: this.secret },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     this.child = child;
     let listening = "";
     let stderr = "";
@@ -228,6 +236,60 @@ export class ProcessTarget implements Target {
       this.store,
       ...(op === "approve" ? ["--account", account!, "--member", member!] : []),
     ]);
+  }
+  /** the account owner's credential for the dashboard API */
+  private async owner(account: string) {
+    let token = this.owners.get(account);
+    if (!token) {
+      token = (await this.mint(account, "owner", { device: true })).token;
+      this.owners.set(account, token);
+    }
+    return token;
+  }
+  private async dashboard(account: string, path: string, body?: object) {
+    const response = await fetch(`${this.url}/v1/dashboard/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { authorization: `Bearer ${await this.owner(account)}`, ...(body ? { "content-type": "application/json" } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  }
+  /** an owner turns the account's relay judge on or off: the dashboard API, or the hosted console */
+  async judge(account: string, enabled: boolean): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (this.name !== "hosted") return this.dashboard(account, "judge", { enabled });
+    await this.owner(account);
+    const response = await fetch(`${this.adminUrl}/_admin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.secret}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "judge", account, enabled }),
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  }
+  /** the account's held messages as an owner reviews them */
+  async holds(account: string, state?: string): Promise<Record<string, unknown>[]> {
+    const listed =
+      this.name === "hosted"
+        ? await this.hostedJudge({ action: "holds", account, ...(state ? { state } : {}) })
+        : await this.dashboard(account, `holds${state ? `?state=${state}` : ""}`);
+    if (listed.status !== 200) throw new Error(`holds failed: ${listed.status} ${JSON.stringify(listed.body)}`);
+    return listed.body.holds as Record<string, unknown>[];
+  }
+  /** an owner releases or refuses a held message */
+  async review(account: string, review: "release" | "refuse", id: string, reason?: string) {
+    if (this.name === "hosted") return this.hostedJudge({ action: "hold", account, review, id, by: "owner", ...(reason === undefined ? {} : { reason }) });
+    return this.dashboard(account, `holds/${review}`, { id, ...(reason === undefined ? {} : { reason }) });
+  }
+  private async hostedJudge(body: object) {
+    const response = await fetch(`${this.adminUrl}/_admin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.secret}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  }
+  /** the store-level admin command of the native relay, run beside the serving process */
+  async relayCommand(args: string[], timeoutMs = 30000) {
+    return command([resolve(relayBinary!), ...args, "--store", this.store], process.env, timeoutMs);
   }
   async restart() {
     if (this.docker) return this.docker.restart();

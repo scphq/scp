@@ -225,6 +225,10 @@ impl Database {
                     "0005_revocations",
                     include_str!("../migrations/sqlite/0005_revocations.sql"),
                 ),
+                (
+                    "0006_judge",
+                    include_str!("../migrations/sqlite/0006_judge.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -246,6 +250,10 @@ impl Database {
                 (
                     "0005_revocations",
                     include_str!("../migrations/postgres/0005_revocations.sql"),
+                ),
+                (
+                    "0006_judge",
+                    include_str!("../migrations/postgres/0006_judge.sql"),
                 ),
             ],
         };
@@ -358,6 +366,8 @@ impl Transaction {
                 "machines",
                 "machine_tombstones",
                 "hub_state",
+                "judge_holds",
+                "judge_sent",
                 "pair_events",
                 "local_events",
                 "activity",
@@ -1367,10 +1377,128 @@ impl<T: Backend> RelayStore for T {
         }
         t.commit().await
     }
+
+    async fn judge_enabled(&self, a: &str) -> Result<bool> {
+        Ok(self
+            .db()
+            .rows(
+                "SELECT enabled FROM judge_settings WHERE account_id=$1",
+                args![a],
+            )
+            .await?
+            .first()
+            .map(|r| r.int("enabled"))
+            .transpose()?
+            .is_some_and(|n| n != 0))
+    }
+    async fn set_judge_enabled(&self, a: &str, enabled: bool, now: i64) -> Result<()> {
+        self.db().execute("INSERT INTO judge_settings(account_id,enabled,updated_at) VALUES($1,$2,$3) ON CONFLICT(account_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at",args![a,i64::from(enabled),now]).await?;
+        Ok(())
+    }
+    async fn mark_hub_credential(&self, a: &str, credential: &str, now: i64) -> Result<()> {
+        self.db().execute("INSERT INTO hub_credentials(account_id,credential_id,at) VALUES($1,$2,$3) ON CONFLICT(account_id,credential_id) DO NOTHING",args![a,credential,now]).await?;
+        Ok(())
+    }
+    async fn hub_credential(&self, a: &str, credential: &str) -> Result<bool> {
+        Ok(!self
+            .db()
+            .rows(
+                "SELECT 1 AS found FROM hub_credentials WHERE account_id=$1 AND credential_id=$2",
+                args![a, credential],
+            )
+            .await?
+            .is_empty())
+    }
+    async fn put_hold(&self, a: &str, h: Hold) -> Result<()> {
+        valid(&h.params)?;
+        valid(&h.origin)?;
+        valid(&h.verdict)?;
+        self.db().execute("INSERT INTO judge_holds(account_id,id,from_ep,client_id,params,origin,verdict,created_at,expires_at,state,reviewed_by,resolved_at,review) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",args![a,&h.id,&h.from_ep,&h.client_id,&h.params,&h.origin,&h.verdict,h.created_at,h.expires_at,&h.state,&h.by,h.resolved_at,&h.review]).await?;
+        Ok(())
+    }
+    async fn hold(&self, a: &str, id: &str) -> Result<Option<Hold>> {
+        Ok(self
+            .db()
+            .rows(
+                &format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND id=$2"),
+                args![a, id],
+            )
+            .await?
+            .first()
+            .map(hold)
+            .transpose()?)
+    }
+    async fn holds(&self, a: &str, state: Option<&str>, limit: i64) -> Result<Vec<Hold>> {
+        self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND ($2 IS NULL OR state=$2) ORDER BY created_at DESC,id DESC LIMIT $3"),args![a,&state.map(str::to_owned),limit]).await?.iter().map(hold).collect()
+    }
+    async fn waiting_hold(&self, a: &str, from: &str, client_id: &str) -> Result<Option<Hold>> {
+        Ok(self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND from_ep=$2 AND client_id=$3 AND state IN ('held','releasing') ORDER BY created_at DESC LIMIT 1"),args![a,from,client_id]).await?.first().map(hold).transpose()?)
+    }
+    async fn due_holds(&self, a: &str, now: i64) -> Result<Vec<Hold>> {
+        self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND state='held' AND (expires_at<=$2 OR review IS NOT NULL) ORDER BY created_at,id"),args![a,now]).await?.iter().map(hold).collect()
+    }
+    async fn update_hold(&self, a: &str, h: Hold, expect: &str) -> Result<bool> {
+        valid(&h.params)?;
+        valid(&h.verdict)?;
+        Ok(self.db().execute("UPDATE judge_holds SET params=$3,verdict=$4,state=$5,reviewed_by=$6,resolved_at=$7,review=$8 WHERE account_id=$1 AND id=$2 AND state=$9",args![a,&h.id,&h.params,&h.verdict,&h.state,&h.by,h.resolved_at,&h.review,expect]).await? == 1)
+    }
+    async fn hold_accounts(&self, now: i64) -> Result<Vec<Account>> {
+        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM judge_holds h WHERE h.account_id=a.id AND ((h.state='held' AND (h.review IS NOT NULL OR h.expires_at<=$1)) OR h.state='releasing'))", args![now])
+            .await?.iter().map(DataRow::payload).collect()
+    }
+    async fn purge_holds(&self, a: &str, resolved_before: i64, sent_before: i64) -> Result<()> {
+        let mut t = self.db().begin(a).await?;
+        t.execute("DELETE FROM judge_holds WHERE account_id=$1 AND state IN ('released','refused','expired') AND resolved_at<=$2",args![a,resolved_before]).await?;
+        t.execute(
+            "DELETE FROM judge_sent WHERE account_id=$1 AND created_at<=$2",
+            args![a, sent_before],
+        )
+        .await?;
+        t.commit().await
+    }
+    async fn judge_sent(
+        &self,
+        a: &str,
+        from: &str,
+        client_id: &str,
+        since: i64,
+    ) -> Result<Option<(String, String)>> {
+        self.db().rows("SELECT fingerprint,result FROM judge_sent WHERE account_id=$1 AND from_ep=$2 AND client_id=$3 AND created_at>$4",args![a,from,client_id,since]).await?.first().map(|r|Ok((r.text("fingerprint")?,r.text("result")?))).transpose()
+    }
+    async fn put_judge_sent(
+        &self,
+        a: &str,
+        from: &str,
+        client_id: &str,
+        fingerprint: &str,
+        result: &str,
+        now: i64,
+    ) -> Result<()> {
+        valid(result)?;
+        self.db().execute("INSERT INTO judge_sent(account_id,from_ep,client_id,fingerprint,result,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,from_ep,client_id) DO UPDATE SET fingerprint=excluded.fingerprint,result=excluded.result,created_at=excluded.created_at",args![a,from,client_id,fingerprint,result,now]).await?;
+        Ok(())
+    }
 }
 fn event_table(log: EventLog) -> &'static str {
     match log {
         EventLog::Activity => "activity",
         EventLog::Audit => "audit",
     }
+}
+const HOLD: &str = "id,from_ep,client_id,params,origin,verdict,created_at,expires_at,state,reviewed_by,resolved_at,review";
+fn hold(r: &DataRow) -> Result<Hold> {
+    Ok(Hold {
+        id: r.text("id")?,
+        from_ep: r.text("from_ep")?,
+        client_id: r.optional_text("client_id")?,
+        params: r.text("params")?,
+        origin: r.text("origin")?,
+        verdict: r.text("verdict")?,
+        created_at: r.int("created_at")?,
+        expires_at: r.int("expires_at")?,
+        state: r.text("state")?,
+        by: r.optional_text("reviewed_by")?,
+        resolved_at: r.optional_int("resolved_at")?,
+        review: r.optional_text("review")?,
+    })
 }
