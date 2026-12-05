@@ -1581,8 +1581,9 @@ describe("broker commands", () => {
       { id: unknownId, name: "stray", state: "working", role: "unknown", endpoint: null, cwd: f.home },
     ])
     const printed: string[] = []
-    const log = spyOn(console, "log").mockImplementation((line) => {
-      printed.push(String(line))
+    const log = spyOn(process.stdout, "write").mockImplementation((line) => {
+      printed.push(String(line).trimEnd())
+      return true
     })
     try {
       expect(await claudeBgCommand("ls", [], f.env, () => {}, f.deps)).toBe(0)

@@ -36,36 +36,60 @@ function isSocket(fd: number): boolean {
   }
 }
 
+type WriteCallback = (error?: Error | null) => void
+
+/** per tracked stream, the callback of its latest non-empty write */
+const lastWrites = new WeakMap<NodeJS.WriteStream, Promise<void>>()
+
 /**
- * process.exit drops what a pipe has not taken yet, and an empty write's callback does not wait for it under Bun, so the streams
- * are ended first; a reader that never drains them gets at most `waitMs`. A socket is only flushed: ending it shuts down writing
- * for every process sharing it, so the shell that ran this command would die of SIGPIPE on its next write
+ * records, for {@link exitFlushed}, when the stream's latest non-empty write is taken. Under Bun that callback is the only sign that a
+ * socket took everything before it: an empty write's callback, `writableLength` and `writableNeedDrain` say nothing of what Bun still holds
  */
-export async function exitFlushed(code: number, waitMs = 10_000): Promise<never> {
+export function trackWrites(stream: NodeJS.WriteStream): void {
+  if (lastWrites.has(stream)) return
+  lastWrites.set(stream, Promise.resolve())
+  const write = stream.write.bind(stream) as (chunk: string | Uint8Array, encoding?: BufferEncoding, callback?: WriteCallback) => boolean
+  stream.write = ((chunk: string | Uint8Array, encoding?: BufferEncoding | WriteCallback, callback?: WriteCallback) => {
+    if (typeof encoding === "function") [encoding, callback] = [undefined, encoding]
+    if (!chunk.length) return write(chunk, encoding, callback)
+    let written!: () => void
+    lastWrites.set(stream, new Promise<void>((resolve) => (written = resolve)))
+    return write(chunk, encoding, (error) => {
+      written()
+      callback?.(error)
+    })
+  }) as typeof stream.write
+}
+
+/**
+ * exits once stdout and stderr took everything: process.exit drops what a pipe or socket has not taken yet. A pipe is ended; a socket
+ * waits for its last write ({@link trackWrites}), since ending it shuts down writing for every process sharing it and the shell that ran
+ * this command would die of SIGPIPE on its next write. A slow reader holds the exit as long as it reads, as for any program writing to it
+ */
+export async function exitFlushed(code: number): Promise<never> {
   const ended = (stream: NodeJS.WriteStream, fd: number) =>
     new Promise<void>((resolve) => {
       try {
         if (!isSocket(fd)) stream.end(() => resolve())
+        else if (lastWrites.has(stream)) void lastWrites.get(stream)!.then(resolve)
         else if (stream.writableNeedDrain) stream.once("drain", () => resolve())
-        else stream.write("", () => resolve())
+        else resolve()
       } catch {
         resolve()
       }
     })
-  let timer: ReturnType<typeof setTimeout> | undefined
-  await Promise.race([Promise.all([ended(process.stdout, 1), ended(process.stderr, 2)]), new Promise<void>((resolve) => (timer = setTimeout(resolve, waitMs)))])
-  clearTimeout(timer)
+  await Promise.all([ended(process.stdout, 1), ended(process.stderr, 2)])
   process.exit(code)
 }
 
 export function printTable(rows: string[][]): void {
   const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)))
   for (const row of rows)
-    console.log(
-      row
+    process.stdout.write(
+      `${row
         .map((cell, column) => cell.padEnd(widths[column]!))
         .join("  ")
-        .trimEnd(),
+        .trimEnd()}\n`,
     )
 }
 

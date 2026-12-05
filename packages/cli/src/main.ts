@@ -64,7 +64,7 @@ import { mismatchReport, relinkReport } from "./relink"
 import type { RelayTransport } from "./remote"
 import type { MountEngine } from "./setup"
 import type { UpValues } from "./up"
-import { exitFlushed, FAILED, note, parseSeconds, printTable, SELF } from "./term"
+import { exitFlushed, FAILED, note, parseSeconds, printTable, SELF, trackWrites } from "./term"
 import { safeCwd } from "./cwd"
 
 /** how long the built-in spawn waker may take to have its runner hold the worker's endpoint */
@@ -1859,6 +1859,8 @@ async function daemon(idle: string | undefined, policyFile: string | undefined):
 
 export async function run(argv: string[]): Promise<never> {
   process.stdout.on("error", closedPipe)
+  trackWrites(process.stdout)
+  trackWrites(process.stderr)
   let code: number
   try {
     code = await relayMain(argv)
