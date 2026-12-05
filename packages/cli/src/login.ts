@@ -45,8 +45,8 @@ export async function login(values: { token?: string; label?: string; "no-browse
   const { url } = activeRelay(env)
   const token = values.token !== undefined ? values.token.trim() : env.SCP_TOKEN?.trim()
   const done = (who: Fields) => {
-    if (values.json) console.log(JSON.stringify(publicWhoami(who)))
-    else console.log(`logged in to ${url} as ${who.email ?? "?"} in ${who.org ?? "?"}`)
+    if (values.json) process.stdout.write(`${JSON.stringify(publicWhoami(who))}\n`)
+    else process.stdout.write(`logged in to ${url} as ${who.email ?? "?"} in ${who.org ?? "?"}\n`)
     return 0
   }
   if (values.token !== undefined && !token) throw new RelayUsage("--token needs a nonempty token")

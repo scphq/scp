@@ -137,8 +137,8 @@ export function relayVerb(positionals: string[], asJson: boolean, env: Env = pro
   if (action === "use" && text !== undefined && positionals.length === 2) {
     const url = checkRelayUrl(text)
     writePrivateJson(join(configDir(env), "config.json"), { ...readObject<Record<string, unknown>>(join(configDir(env), "config.json")), relay: url })
-    if (asJson) console.log(JSON.stringify({ url }))
-    else console.log(`saved relay ${url}`)
+    if (asJson) process.stdout.write(`${JSON.stringify({ url })}\n`)
+    else process.stdout.write(`saved relay ${url}\n`)
     if (env.SCP_RELAY !== undefined) note("$SCP_RELAY still selects the active relay")
     return 0
   }
@@ -146,8 +146,8 @@ export function relayVerb(positionals: string[], asJson: boolean, env: Env = pro
     const relay = activeRelay(env)
     const credential = relayCredential(env, relay.url)
     const result = { ...relay, credential: credential.token ? "found" : "missing", credential_source: credential.source }
-    if (asJson) console.log(JSON.stringify(result))
-    else console.log(`${relay.url} (${relay.source}); credential ${result.credential}${credential.source ? ` (${credential.source})` : ""}`)
+    if (asJson) process.stdout.write(`${JSON.stringify(result)}\n`)
+    else process.stdout.write(`${relay.url} (${relay.source}); credential ${result.credential}${credential.source ? ` (${credential.source})` : ""}\n`)
     return 0
   }
   throw new RelayUsage(`${CLI_NAME} relay takes use <url> or show`)
@@ -162,8 +162,8 @@ export function logoutMain(positionals: string[], asJson: boolean, env: Env = pr
   if (positionals.length) throw new RelayUsage(`${CLI_NAME} logout takes no arguments`)
   const { url } = activeRelay(env)
   const removed = removeCredential(env, url)
-  if (asJson) console.log(JSON.stringify({ url, removed, env_token: !!env.SCP_TOKEN?.trim() }))
-  else console.log(removed ? `logged out of ${url}` : `no stored login for ${url}`)
+  if (asJson) process.stdout.write(`${JSON.stringify({ url, removed, env_token: !!env.SCP_TOKEN?.trim() })}\n`)
+  else process.stdout.write(`${removed ? `logged out of ${url}` : `no stored login for ${url}`}\n`)
   if (env.SCP_TOKEN?.trim()) note("$SCP_TOKEN still applies")
   return 0
 }

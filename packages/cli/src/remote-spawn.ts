@@ -146,7 +146,12 @@ async function hubMachine(client: { request<T>(method: string, params?: object):
 }
 
 /** `swarm spawn --via <runner>`: hand the spawn to a runner that starts the worker on another machine, linked under the caller */
-export async function viaSpawn(values: Values, command: string[], cwd: string, out: (line: string) => void = (line) => console.log(line)): Promise<number> {
+export async function viaSpawn(
+  values: Values,
+  command: string[],
+  cwd: string,
+  out: (line: string) => void = (line) => process.stdout.write(`${line}\n`),
+): Promise<number> {
   const via = values.via as string
   const extra = (Object.keys(values) as Option[]).find((key) => !VIA_FLAGS.includes(key))
   if (extra)
