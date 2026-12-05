@@ -826,11 +826,20 @@ describe("swarm spawn", () => {
       `#!/bin/sh\necho $$ > '${held}/pid'\ntrap 'echo term > "${marker}"; exit 9' TERM\nkill -TERM $PPID\n: > '${sent}'\nwhile :; do sleep 0.1; done\n`,
     )
     for (const name of ["ps", "muse"]) chmodSync(join(held, name), 0o755)
-    const spawned = await swarm(["spawn", "--fg", "--name", "sigw", "--", "muse", "exec", "go"], env({ PATH: `${held}:${bin}:${process.env.PATH}` }))
-    const harness = Number(readFileSync(join(held, "pid"), "utf8"))
-    if (alive(harness)) process.kill(harness, "SIGKILL")
-    expect(spawned.code).toBe(9)
-    expect(readFileSync(marker, "utf8")).toBe("term\n")
+    const child = Bun.spawn([process.execPath, "--no-env-file", entry, "spawn", "--fg", "--name", "sigw", "--", "muse", "exec", "go"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      env: { ...process.env, ...env({ PATH: `${held}:${bin}:${process.env.PATH}` }) },
+    })
+    try {
+      expect(await child.exited).toBe(9)
+      expect(readFileSync(marker, "utf8")).toBe("term\n")
+    } finally {
+      child.kill("SIGKILL")
+      const harness = existsSync(join(held, "pid")) ? Number(readFileSync(join(held, "pid"), "utf8")) : 0
+      if (harness && alive(harness)) process.kill(harness, "SIGKILL")
+    }
   })
 
   test("a signal to a detached runner reaches the harness's whole process group", async () => {
