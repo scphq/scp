@@ -1,5 +1,38 @@
 # @scp-dev/relay
 
+## 0.5.0
+
+### Minor Changes
+
+- 0f93ebf: Hubs hand bridges over on a restart instead of dropping them. The TypeScript hub and the self-hosted relay admit at most `bridgeHandshakes` bridges (default 8) at a time that have not finished their first full mirror. They turn the rest away with a `rollout` notice and close code 4012, so a bridge waits for a spread-out turn rather than all of them mirroring at once. The self-hosted relay sends every socket that notice and 4012 on SIGTERM, then answers `GET /v1/rollout` under a new id once it is back. The hosted relay serves `GET /v1/rollout` from KV and the edge cache, never from an org's hub, and takes rollout steps at `POST /v1/admin/rollout` with `ROLLOUT_SECRET`. `/health` reports the Worker version.
+- 0f93ebf: `bun run rollout` deploys the relay Worker gradually instead of all at once. It uploads a version, deploys it to 10% of the org hubs and then to all of them, and checks `/health` and `/v1/rollout` between the steps. It keeps `GET /v1/rollout` current through `POST /v1/admin/rollout`, and rolls back to the previous version if a check fails. A change to the Durable Object migrations falls back to a single `wrangler deploy`. The Deploy workflow uses the script and no longer redeploys the relay for broker-only changes.
+
+### Patch Changes
+
+- b66e87a: The hosted relay checks the bearer credential before the hub path's method and upgrade, as the native relay and the self-hosted hub do, so an unauthenticated request to `/v1/relay/ws` without an upgrade is 401 rather than 426. SPEC 14.1 states the order. The relay conformance suite gains a `hosted` target that runs the hosted relay in workerd with Durable Object SQLite and D1.
+- 475da0a: The hub's alarm asks about every open grant before it waits on any, and the hosted relay answers them with one D1 query per credential kind, so an org with more open credentials than D1's per-invocation query cap no longer has its later checks fail and its sockets closed.
+- b66e87a: The native relay starts on SPEC Appendix D's limits: frames of at most 262144 bytes (it allowed 16 MiB) and 10 refusal audit rows per minute per code (it kept them all). With `frameBytes=Infinity` it reported `null` in `hello` while still enforcing 16 MiB; it now reports the 16 MiB its transport keeps. Every hub skips a limit key it does not know with a warning instead of refusing to start, so `SCP_LIMITS` shared between relay versions no longer stops one, and a duration given as `0` or `null` keeps its default on the native relay as on the TypeScript hub. SPEC 14.1 states these rules and the hosted relay's lifted caps.
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [63b373b]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [09ca09e]
+- Updated dependencies [8a19510]
+- Updated dependencies [0f93ebf]
+- Updated dependencies [0f93ebf]
+- Updated dependencies [475da0a]
+- Updated dependencies [b66e87a]
+- Updated dependencies [475da0a]
+- Updated dependencies [b66e87a]
+- Updated dependencies [b66e87a]
+  - @scp-dev/hub@0.14.0
+  - @scp-dev/core@0.19.0
+
 ## 0.4.28
 
 ### Patch Changes

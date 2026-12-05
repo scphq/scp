@@ -1,5 +1,35 @@
 # @scp-dev/hub
 
+## 0.14.0
+
+### Minor Changes
+
+- 0f93ebf: Hubs hand bridges over on a restart instead of dropping them. The TypeScript hub and the self-hosted relay admit at most `bridgeHandshakes` bridges (default 8) at a time that have not finished their first full mirror. They turn the rest away with a `rollout` notice and close code 4012, so a bridge waits for a spread-out turn rather than all of them mirroring at once. The self-hosted relay sends every socket that notice and 4012 on SIGTERM, then answers `GET /v1/rollout` under a new id once it is back. The hosted relay serves `GET /v1/rollout` from KV and the edge cache, never from an org's hub, and takes rollout steps at `POST /v1/admin/rollout` with `ROLLOUT_SECRET`. `/health` reports the Worker version.
+
+### Patch Changes
+
+- 475da0a: A bridge the hub turns away no longer stays down until its broker restarts. After a 1008 close, or a handshake refused `unauthorized` or `invalid_params`, it keeps showing that refusal and tries again every 5 minutes, reading its credential again each time, so a hub fault or a deploy that refused it by mistake never strands a machine; a refused try logs nothing new. A bridge replaced by a newer one for the same machine tries again at the same cadence with `yield: true` in its hello, which the hub refuses while the newer bridge is connected without closing it, so the older one takes the machine only once it is free. `swarm login`, `swarm cloud enable` and `swarm up` still relink at once. `SCP_BRIDGE_PARKED_MS` sets the interval for tests.
+- 475da0a: The hub's next-alarm check, which runs after every call, reads only the waking rows and the unread deliveries through two partial indexes, instead of walking every mirrored endpoint and every acked delivery; a watch's unread counts read only unread deliveries too.
+- 475da0a: A direct client's hello, title, status or leave sends the other bridges that one endpoint's view without building the view of every endpoint on its machine first.
+- 63b373b: Pass id lists to SQL as one JSON parameter, so a hosted hub with more than about 100 listed endpoints no longer fails `watch` and bridge handshakes on the Durable Object's bound-parameter limit.
+- 475da0a: A fleet notification is encoded once for every watching connection instead of once per connection.
+- 475da0a: A bridge's `hello` and a machine's full `endpoints` notification read the rows they list once, instead of reading each row's tree and parent again: about 4 SQL statements per listed endpoint down to a handful per call, and a machine's rows found through the `remote` index rather than a scan of every endpoint.
+- 475da0a: Paths scoped to one machine (a bridge's hello adoption, close, full mirror, subscribe and machine expiry, and the check for a known other account) find its rows by a range on the `remote` index instead of comparing a substring of every endpoint, or walking every mirrored row through the token index.
+- 475da0a: A bridge's mirror reads the rows it names (each view's own, its former handle's and its parent's) in one statement and keeps them current as it writes, instead of reading each row two to four times; a full mirror's sweep of left-out rows builds their views from the rows it read.
+- 09ca09e: A full mirror on the hub now sends offline a row mirrored hibernated that it leaves out, as it already did for live rows, so a historic hibernated agent a bridge no longer mirrors stops showing hibernated and calling the machine waker. A bridge's `hello` and the full `endpoints` notification after a full mirror leave out other machines' agents that are historic, offline, not hibernated and carry no wake, the rows a bridge's own full mirror leaves out, and the full notification still carries every row the mirror changed. A machine with thousands of old rows no longer makes each of its reconnects resend all of them to every other bridge, and the hosted hub encodes each fan-out frame once.
+- 8a19510: Renames in one mirror delta now apply together on the TypeScript hub, as on the Rust relay. When a machine swaps two agents' handles in one delta (`a` becomes `b` and `b` becomes `a`), each row keeps its id, so mail queued for an agent stays with it under its new handle. Before this change, the hub matched each view to the row that held the handle before, and queued mail went to the other agent.
+- 475da0a: An agent the hub left out of a bridge's `hello` and full `endpoints` notifications as historic, offline and without a wake now reaches the other bridges as soon as the hub sees it act. A message from or to it, or an event, sends the other bridges a delta with that agent after its parents, ahead of the message's delivery. Before this change, a machine that got a message from such an agent knew its sender only as an unplaced stand-in, and its new sends to that agent failed with `not_found` until its bridge linked again.
+- b66e87a: A sync part 1 that repeats an id already in progress, or comes again after that id's parts arrived out of order, ends the sync on the TypeScript hub as SPEC 14.2 and the native relay say: it and every later part of that id apply as deltas and mark nothing offline. The hub restarted the sync instead, so a bridge retrying a sync under the same id could send rows offline that the sync had already carried. On both hubs a sync part the hub refuses, by its endpoint cap or as malformed, now leaves the sync as it was, so the closing part still sweeps.
+- 475da0a: The hub's alarm asks about every open grant before it waits on any, and the hosted relay answers them with one D1 query per credential kind, so an org with more open credentials than D1's per-invocation query cap no longer has its later checks fail and its sockets closed.
+- b66e87a: The native relay answers the hub client methods `title`, `peers`, `receipts`, `message` and `leave` (SPEC Appendix A), which it refused as unknown, so `swarm --cloud title`, `peers`, `status <id>` and `leave` failed against a self-hosted native relay while they worked on the hosted one. A connection that leaves no longer acts as the endpoint it left on either hub, and on the native relay the endpoint stays online while another connection still holds it. Without an endpoint, every hub client call is refused `unauthorized`.
+- b66e87a: The native relay starts on SPEC Appendix D's limits: frames of at most 262144 bytes (it allowed 16 MiB) and 10 refusal audit rows per minute per code (it kept them all). With `frameBytes=Infinity` it reported `null` in `hello` while still enforcing 16 MiB; it now reports the 16 MiB its transport keeps. Every hub skips a limit key it does not know with a warning instead of refusing to start, so `SCP_LIMITS` shared between relay versions no longer stops one, and a duration given as `0` or `null` keeps its default on the native relay as on the TypeScript hub. SPEC 14.1 states these rules and the hosted relay's lifted caps.
+- Updated dependencies [475da0a]
+- Updated dependencies [475da0a]
+- Updated dependencies [63b373b]
+- Updated dependencies [475da0a]
+- Updated dependencies [0f93ebf]
+  - @scp-dev/core@0.19.0
+
 ## 0.13.16
 
 ### Patch Changes
