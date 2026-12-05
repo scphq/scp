@@ -54,3 +54,4 @@ export {
   type Origin as JudgeOrigin,
 } from "./judge-gate"
 export { type JudgeEnv, judgeFromEnv } from "./judge-env"
+export { endpointParts, PART_BYTES, PART_VIEWS, referencedFirst, renameGroup, SYNC_ENDPOINTS, SYNC_PARTS, type SyncPart, SyncTracker, syncPart } from "./parts"

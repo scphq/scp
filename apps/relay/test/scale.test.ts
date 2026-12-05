@@ -27,12 +27,14 @@ class Rpc {
   private readonly waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   bytes = 0;
   largest = 0;
+  readonly notes: any[] = [];
   private constructor(private readonly ws: WebSocket) {
     ws.addEventListener("message", (event) => {
       const text = String(event.data);
       this.bytes += text.length;
       this.largest = Math.max(this.largest, text.length);
       const frame = JSON.parse(text);
+      if (frame.method) this.notes.push(frame);
       const pending = frame.id === undefined || frame.id === null ? undefined : this.waiting.get(frame.id);
       if (!pending) return;
       this.waiting.delete(frame.id);
@@ -174,5 +176,52 @@ describe(`the hosted hub in workerd at scale (${MACHINES} machines of ${PER_MACH
     }
     if (process.env.SCALE_REPORT) console.table(timings);
     for (const socket of [...bridges, client, fresh]) socket.close();
+  }, 600_000);
+});
+
+const BIG_ROWS = (process.env.SCALE_BIG_ROWS ?? "8000,20000").split(",").map(Number);
+
+describe.each(BIG_ROWS)("the hosted hub in workerd with one machine of %i rows", (rows) => {
+  test("a fresh bridge that asks for parts lists every row in frames within one part, and one that does not gets one list", async () => {
+    const owner = new Browser(relay);
+    const handle = `big${rows}`;
+    await owner.signIn(`${handle}-owner@example.com`);
+    await owner.post("/orgs", { handle });
+    await owner.get(`/orgs/${handle}`);
+    const token = await deviceLogin(owner, "fleet");
+    const origin = await relay.listening();
+    const now = Date.now();
+    const timings: Record<string, number> = { rows };
+    const big = await Rpc.open(origin, token);
+    await big.call("hello", { protocol: PROTOCOL, machine: "big", bridge: true });
+    const watcher = await Rpc.open(origin, token);
+    await watcher.call("hello", { protocol: PROTOCOL, machine: "watcher", bridge: true, parts: true });
+    const views = Array.from({ length: rows }, (_, i) => view("big", i, now));
+    const parts = Math.ceil(rows / 500);
+    let started = performance.now();
+    for (let p = 0; p < parts; p++)
+      await big.call("mirror", { endpoints: views.slice(p * 500, (p + 1) * 500), full: p === 0, sync: { id: "sync_big", part: p + 1, parts } });
+    timings.mirror = Math.round(performance.now() - started);
+    const fresh = await Rpc.open(origin, token);
+    started = performance.now();
+    const hello = await fresh.call("hello", { protocol: PROTOCOL, machine: "fresh", bridge: true, parts: true });
+    expect(hello.follow).toEqual(["big"]);
+    const count = () => hello.endpoints.length + fresh.notes.filter((f) => f.method === "endpoints").reduce((sum, f) => sum + f.params.endpoints.length, 0);
+    while (count() < rows && performance.now() - started < 60_000) await Bun.sleep(10);
+    timings.pagedHello = Math.round(performance.now() - started);
+    timings.pagedFrames = fresh.notes.length + 1;
+    timings.pagedLargest = fresh.largest;
+    expect(count()).toBeGreaterThanOrEqual(rows);
+    expect(fresh.largest).toBeLessThanOrEqual(262_144);
+    const single = await Rpc.open(origin, token);
+    started = performance.now();
+    const whole = await single.call("hello", { protocol: PROTOCOL, machine: "single", bridge: true });
+    timings.singleHello = Math.round(performance.now() - started);
+    timings.singleFrame = single.largest;
+    expect(whole.endpoints.length).toBe(count());
+    await Bun.sleep(200);
+    expect(watcher.largest).toBeLessThanOrEqual(262_144);
+    if (process.env.SCALE_REPORT) console.table(timings);
+    for (const socket of [big, watcher, fresh, single]) socket.close();
   }, 600_000);
 });

@@ -33,13 +33,13 @@ export class Wire {
       throw error;
     }
   }
-  async call(method: string, params: object = {}) {
+  async call(method: string, params: object = {}, timeoutMs?: number) {
     const id = ++this.id;
     this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-    return await waitFor(() => this.frames.find((frame) => frame.id === id), `${method} response`);
+    return await waitFor(() => this.frames.find((frame) => frame.id === id), `${method} response`, timeoutMs);
   }
-  async result<T>(method: string, params: object = {}): Promise<T> {
-    const frame = await this.call(method, params);
+  async result<T>(method: string, params: object = {}, timeoutMs?: number): Promise<T> {
+    const frame = await this.call(method, params, timeoutMs);
     if (frame.error) throw new Error(`${method}: ${JSON.stringify(frame.error)}`);
     return frame.result as T;
   }

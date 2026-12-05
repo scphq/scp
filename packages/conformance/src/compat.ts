@@ -6,8 +6,12 @@ import { command } from "./targets";
 
 export const COMPAT_VERSION = "0.11.3";
 export const COMPAT_FIXTURE = resolve(import.meta.dir, "../compat");
+/** the release before endpoint lists in parts */
+export const PARTS_COMPAT_VERSION = "1.9.0";
+export const PARTS_COMPAT_FIXTURE = resolve(import.meta.dir, "../compat-1.9");
 
-export async function compatProgram(): Promise<{ program: string[]; cleanup: () => void }> {
+/** the pinned CLI of `fixture` installed outside the workspace; a release other than COMPAT_VERSION gets its own folder under SCP_COMPAT_DIR */
+export async function compatProgram(fixture = COMPAT_FIXTURE, pinned = COMPAT_VERSION): Promise<{ program: string[]; cleanup: () => void }> {
   let version: string;
   try {
     version = (await command(["node", "--version"])).trim();
@@ -18,7 +22,7 @@ export async function compatProgram(): Promise<{ program: string[]; cleanup: () 
   if (!match || Number(match[1]) < 22 || (Number(match[1]) === 22 && Number(match[2]) < 13)) {
     throw new Error(`Pinned broker compatibility requires Node 22.13 or newer on PATH (found ${version})`);
   }
-  const root = compatDirectory ? resolve(compatDirectory) : mkdtempSync(join(tmpdir(), "scp-compat-"));
+  const root = compatDirectory ? resolve(compatDirectory, pinned === COMPAT_VERSION ? "." : pinned) : mkdtempSync(join(tmpdir(), "scp-compat-"));
   const cleanup = () => {
     if (!compatDirectory) rmSync(root, { recursive: true, force: true });
   };
@@ -33,19 +37,16 @@ export async function compatProgram(): Promise<{ program: string[]; cleanup: () 
       throw new Error("SCP_COMPAT_DIR must be outside the workspace");
     }
     const pkg = join(root, "node_modules/@scp-dev/cli");
-    const lockfile = readFileSync(join(COMPAT_FIXTURE, "package-lock.json"));
+    const lockfile = readFileSync(join(fixture, "package-lock.json"));
     const installed = () => {
       try {
-        return (
-          readFileSync(join(root, "package-lock.json")).equals(lockfile) &&
-          JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version === COMPAT_VERSION
-        );
+        return readFileSync(join(root, "package-lock.json")).equals(lockfile) && JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version === pinned;
       } catch {
         return false;
       }
     };
     if (!installed()) {
-      for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(COMPAT_FIXTURE, file), join(root, file));
+      for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(fixture, file), join(root, file));
       await command(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], process.env, 120000, root);
     }
     if (!installed()) throw new Error("pinned CLI version or lockfile mismatch");

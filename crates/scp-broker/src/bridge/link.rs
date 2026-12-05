@@ -25,6 +25,15 @@ use crate::core::{Core, SharedCore, now_ms, text, timestamp};
 use crate::proto::RpcError;
 use crate::store::Row;
 
+/// the largest message and frame the bridge reads from the hub: above any one frame a hub sends, a hosted hub's 32 MiB platform cap included
+const HUB_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn hub_socket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(HUB_MESSAGE_BYTES))
+        .max_frame_size(Some(HUB_MESSAGE_BYTES))
+}
+
 /// the endpoints one mirrorNow frame carries
 const MIRROR_NOW_BATCH: usize = 32;
 /// local deliveries waiting for the next batch; past this, new ones are dropped until it is sent
@@ -111,8 +120,89 @@ pub fn reachable(view: &Value) -> bool {
         || !matches!(view.get("wake"), None | Some(Value::Null)) && view["wake"] != "none"
 }
 
-/// the frames a full mirror goes out in, each within the hub's frame; several share a sync and only the first keeps `full`
+/// the handles of its machine a view names: its parent, and the endpoints its caps were granted by or reach through
+fn refs_of(view: &Value) -> Vec<String> {
+    let mut refs: Vec<String> = view["parent_ep"]
+        .as_str()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let mut add = |value: &Value| {
+        if let Some(handle) = value.as_str().and_then(|v| v.strip_prefix("ep:")) {
+            refs.push(handle.to_owned());
+        }
+    };
+    for cap in view["caps"]["caps"].as_array().into_iter().flatten() {
+        add(&cap["by"]);
+        for entry in cap["sels"].as_array().into_iter().flatten() {
+            add(&entry["via"]);
+        }
+    }
+    for list in view["caps"]["allow"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+    {
+        for entry in list.as_array().into_iter().flatten() {
+            add(&entry["via"]);
+        }
+    }
+    refs
+}
+
+/// `views` with every view after the views of the same list it names, where no cycle prevents it, so a part never names a row a later part brings
+fn referenced_first(views: Vec<Value>) -> Vec<Value> {
+    let handle = |view: &Value| {
+        let address = view["address"].as_str().unwrap_or_default();
+        address.rsplit('/').next().unwrap_or_default().to_owned()
+    };
+    let by_handle: HashMap<String, usize> = views
+        .iter()
+        .enumerate()
+        .map(|(i, view)| (handle(view), i))
+        .collect();
+    let mut placed = vec![false; views.len()];
+    let mut open = vec![false; views.len()];
+    let mut order = Vec::with_capacity(views.len());
+    for root in 0..views.len() {
+        if placed[root] {
+            continue;
+        }
+        let mut stack = vec![(root, refs_of(&views[root]))];
+        open[root] = true;
+        while let Some((at, refs)) = stack.last_mut() {
+            let at = *at;
+            if let Some(next) = refs.pop() {
+                if let Some(&i) = by_handle.get(&next)
+                    && !placed[i]
+                    && !open[i]
+                {
+                    open[i] = true;
+                    stack.push((i, refs_of(&views[i])));
+                }
+                continue;
+            }
+            stack.pop();
+            open[at] = false;
+            placed[at] = true;
+            order.push(at);
+        }
+    }
+    let mut slots: Vec<Option<Value>> = views.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// the frames a full mirror goes out in, each within the hub's frame; several share a sync and only the first keeps `full`, and each view
+/// comes after the views it names
 pub fn mirror_frames(views: Vec<Value>, sync_id: &str) -> Result<Vec<Value>, RpcError> {
+    let frames = mirror_parts(views.clone(), sync_id)?;
+    if frames.len() == 1 {
+        return Ok(frames);
+    }
+    mirror_parts(referenced_first(views), sync_id)
+}
+
+fn mirror_parts(views: Vec<Value>, sync_id: &str) -> Result<Vec<Value>, RpcError> {
     let mut frames: Vec<Vec<Value>> = vec![Vec::new()];
     let mut bytes = 0;
     for view in views {
@@ -126,7 +216,10 @@ pub fn mirror_frames(views: Vec<Value>, sync_id: &str) -> Result<Vec<Value>, Rpc
                 ),
             ));
         }
-        if bytes + size > MIRROR_FRAME_BYTES {
+        if frames.last().is_some_and(|last| {
+            !last.is_empty()
+                && (last.len() >= super::rows::PART_VIEWS || bytes + size > MIRROR_FRAME_BYTES)
+        }) {
             frames.push(Vec::new());
             bytes = 0;
         }
@@ -206,6 +299,93 @@ enum Command {
 enum Inbound {
     Endpoints(Map<String, Value>),
     Fleet(Map<String, Value>),
+}
+
+/// a frame's place in a list sent in several frames (`part` of `parts` under one `id`), None for a list of one frame
+fn sync_part(value: Option<&Value>) -> Result<Option<(String, u64, u64)>, RpcError> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let id = value["id"].as_str().unwrap_or_default();
+    let part = value["part"].as_u64().unwrap_or(0);
+    let parts = value["parts"].as_u64().unwrap_or(0);
+    if id.is_empty()
+        || id.encode_utf16().count() > 64
+        || parts == 0
+        || parts > super::rows::SYNC_PARTS
+        || part == 0
+        || part > parts
+    {
+        return Err(RpcError::invalid_params(
+            "sync is { id, part, parts } of a full mirror in several frames",
+        ));
+    }
+    Ok(Some((id.to_owned(), part, parts)))
+}
+
+struct OpenSync {
+    id: String,
+    parts: u64,
+    next: u64,
+    seen: HashSet<String>,
+}
+
+/// where this bridge is in the other machines' lists the hub sends in parts, one open list per machine
+#[derive(Default)]
+struct Syncs {
+    open: HashMap<String, OpenSync>,
+    /// the last 256 `(machine, id)` whose parts came out of order: their later parts, a new part 1 too, apply as deltas
+    broken: std::collections::VecDeque<(String, String)>,
+}
+
+impl Syncs {
+    /// one part of `machine`'s list: each applies as a delta, and the last, when every part came in order, marks offline what the list left out
+    async fn apply(
+        &mut self,
+        core: &mut Core,
+        machine: &str,
+        endpoints: &Value,
+        (id, part, parts): (String, u64, u64),
+    ) -> Result<(), RpcError> {
+        let broken = self.broken.iter().any(|(m, i)| m == machine && *i == id);
+        if part == 1 && !broken && self.open.get(machine).is_none_or(|s| s.id != id) {
+            self.open.insert(
+                machine.to_owned(),
+                OpenSync {
+                    id: id.clone(),
+                    parts,
+                    next: 1,
+                    seen: HashSet::new(),
+                },
+            );
+        }
+        let intact = self
+            .open
+            .get(machine)
+            .is_some_and(|s| s.id == id && s.parts == parts && s.next == part);
+        let closing = intact && part == parts;
+        let seen = if intact {
+            self.open.get(machine).map(|s| s.seen.clone())
+        } else {
+            Some(HashSet::new())
+        };
+        let listed = core.mirror_part(machine, endpoints, closing, seen).await?;
+        if intact && !closing {
+            if let Some(open) = self.open.get_mut(machine) {
+                open.next += 1;
+                open.seen = listed;
+            }
+        } else {
+            self.open.remove(machine);
+        }
+        if !intact && !broken {
+            if self.broken.len() >= 256 {
+                self.broken.pop_front();
+            }
+            self.broken.push_back((machine.to_owned(), id));
+        }
+        Ok(())
+    }
 }
 
 struct Link {
@@ -954,23 +1134,25 @@ impl Bridge {
                 return;
             }
         };
-        let socket =
-            match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
-                .await
-            {
-                Ok(Ok((socket, _))) => socket,
-                _ => {
-                    let message = format!("cannot connect to {} (1006)", self.config.url);
-                    let mut link = self.link();
-                    if link.updating.is_some() {
-                        link.recheck = Some(message);
-                        return;
-                    }
-                    drop(link);
-                    self.down(message, false);
+        let socket = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(request, Some(hub_socket_config()), false),
+        )
+        .await
+        {
+            Ok(Ok((socket, _))) => socket,
+            _ => {
+                let message = format!("cannot connect to {} (1006)", self.config.url);
+                let mut link = self.link();
+                if link.updating.is_some() {
+                    link.recheck = Some(message);
                     return;
                 }
-            };
+                drop(link);
+                self.down(message, false);
+                return;
+            }
+        };
         let (mut sink, mut stream) = socket.split();
         let (writer, mut outgoing) = mpsc::unbounded_channel::<Message>();
         let hang_up = Arc::new(Notify::new());
@@ -1010,6 +1192,14 @@ impl Bridge {
                     }));
                 }
                 Ok(_) => {}
+                Err(tokio_tungstenite::tungstenite::Error::Capacity(error)) => {
+                    let why = format!(
+                        "a frame from the hub is over this bridge's {HUB_MESSAGE_BYTES} byte limit ({error})"
+                    );
+                    log(&format!("relay bridge: {why}"));
+                    close = Some((1009, why));
+                    break;
+                }
                 Err(_) => break,
             }
         }
@@ -1208,8 +1398,7 @@ impl Bridge {
     }
 
     async fn handshake_steps(&self, core: &SharedCore, generation: u64) -> Result<(), Failure> {
-        let mut params =
-            json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true});
+        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true});
         if self.link().yielding {
             params["yield"] = json!(true);
         }
@@ -1232,7 +1421,13 @@ impl Bridge {
                 link.known.clear();
                 link.sent.clear();
             }
-            self.apply_remote(&mut guard, &hello["endpoints"], true)
+            let follow: HashSet<String> = hello["follow"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            self.apply_remote(&mut guard, &hello["endpoints"], true, &follow)
                 .await;
             link_pending(&mut guard, false).await;
             self.full_mirror(&mut guard)
@@ -1319,7 +1514,13 @@ impl Bridge {
     }
 
     /// the other machines' endpoints, grouped by machine; with `full`, a known machine the hub no longer lists was released
-    async fn apply_remote(&self, core: &mut Core, views: &Value, full: bool) {
+    async fn apply_remote(
+        &self,
+        core: &mut Core,
+        views: &Value,
+        full: bool,
+        follow: &HashSet<String>,
+    ) {
         let mut by_machine: Vec<(String, Vec<Value>)> = Vec::new();
         for view in views.as_array().into_iter().flatten() {
             let Some(machine) = view["machine"].as_str() else {
@@ -1338,6 +1539,7 @@ impl Bridge {
             let account = core.federation.account.clone();
             for machine in core.remote_machines().await.unwrap_or_default() {
                 if Some(&machine) != account.as_ref()
+                    && !follow.contains(&machine)
                     && !by_machine.iter().any(|(m, _)| *m == machine)
                 {
                     let _ = core.drop_machine(&machine).await;
@@ -1713,6 +1915,7 @@ impl Bridge {
         core: SharedCore,
         mut receiver: mpsc::UnboundedReceiver<Inbound>,
     ) {
+        let mut syncs = Syncs::default();
         while let Some(inbound) = receiver.recv().await {
             let mut guard = core.lock().await;
             match inbound {
@@ -1727,17 +1930,21 @@ impl Bridge {
                     if let Some(own) = params.get("own").and_then(Value::as_bool) {
                         super::set_other(machine, !own);
                     }
+                    let endpoints = params.get("endpoints").unwrap_or(&Value::Null);
                     let applied = if params.get("released") == Some(&Value::Bool(true)) {
+                        syncs.open.remove(machine);
                         guard.drop_machine(machine).await.map(|_| ())
                     } else {
-                        let full = params.get("full") == Some(&Value::Bool(true));
-                        guard
-                            .mirror(
-                                machine,
-                                params.get("endpoints").unwrap_or(&Value::Null),
-                                full,
-                            )
-                            .await
+                        match sync_part(params.get("sync")) {
+                            Ok(Some(part)) => {
+                                syncs.apply(&mut guard, machine, endpoints, part).await
+                            }
+                            Ok(None) => {
+                                let full = params.get("full") == Some(&Value::Bool(true));
+                                guard.mirror(machine, endpoints, full).await
+                            }
+                            Err(error) => Err(error),
+                        }
                     };
                     if let Err(error) = applied {
                         log(&format!(
@@ -1965,6 +2172,147 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_full_mirror_splits_at_the_part_view_bound_too() {
+        let views: Vec<Value> = (0..9000)
+            .map(|i| json!({"address": format!("me/a{i}")}))
+            .collect();
+        let frames = mirror_frames(views, "sync_1").unwrap();
+        let sizes: Vec<usize> = frames
+            .iter()
+            .map(|f| f["endpoints"].as_array().map_or(0, Vec::len))
+            .collect();
+        assert_eq!(sizes, vec![4096, 4096, 808]);
+    }
+
+    #[test]
+    fn a_full_mirror_past_one_part_sends_a_parent_before_its_children() {
+        let mut views: Vec<Value> = (0..5000)
+            .map(|i| json!({"address": format!("me/c{i}"), "parent_ep": "root"}))
+            .collect();
+        views.push(json!({"address": "me/root", "parent_ep": null}));
+        let frames = mirror_frames(views, "s").unwrap();
+        assert_eq!(frames[0]["endpoints"][0]["address"], "me/root");
+        assert_eq!(frames[0]["full"], true);
+        assert_eq!(frames[1]["sync"]["part"], 2);
+    }
+
+    async fn core() -> Core {
+        let dir = std::env::temp_dir().join(format!("scp-parts-{:032x}", rand::random::<u128>()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let paths = crate::paths::Paths::new(dir.clone());
+        let mut core = Core::new(
+            Arc::new(crate::store::sqlite::SqliteStore::open(&paths.database).unwrap()),
+            crate::proto::Limits::default(),
+            paths,
+            dir.join("policy.json"),
+        )
+        .await
+        .unwrap();
+        core.federation.machine = Some("laptop".into());
+        core
+    }
+
+    fn agents(range: std::ops::Range<usize>) -> Vec<Value> {
+        range
+            .map(|i| json!({"address": format!("me/a{i}"), "kind": "agent", "harness": "cli", "presence": "online", "tree": format!("a{i}"), "parent_ep": null, "depth": 0}))
+            .collect()
+    }
+
+    async fn live(core: &Core) -> Vec<String> {
+        core.store
+            .all(
+                "SELECT remote FROM endpoints WHERE remote LIKE 'desk/%' AND connections > 0",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|row| text(row, "remote").map(str::to_owned))
+            .collect()
+    }
+
+    async fn send_parts(core: &mut Core, syncs: &mut Syncs, views: Vec<Value>, id: &str) {
+        let parts = views.len().div_ceil(1000) as u64;
+        for (i, chunk) in views.chunks(1000).enumerate() {
+            let part = sync_part(Some(&json!({"id": id, "part": i + 1, "parts": parts})))
+                .unwrap()
+                .unwrap();
+            syncs
+                .apply(core, "desk", &Value::Array(chunk.to_vec()), part)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_in_parts_applies_every_row_and_its_last_part_marks_what_it_left_out_offline() {
+        let mut core = core().await;
+        let mut syncs = Syncs::default();
+        send_parts(&mut core, &mut syncs, agents(0..6030), "s1").await;
+        assert_eq!(live(&core).await.len(), 6030);
+        send_parts(&mut core, &mut syncs, agents(0..5030), "s2").await;
+        let left = live(&core).await;
+        assert_eq!(left.len(), 5030);
+        assert!(!left.contains(&"desk/a5030".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn the_last_part_marks_a_hibernated_row_it_left_out_offline() {
+        let mut core = core().await;
+        let mut syncs = Syncs::default();
+        let mut views = agents(0..1500);
+        views[1200]["presence"] = json!("hibernated");
+        views[1200]["wake"] = json!("hook:vm");
+        send_parts(&mut core, &mut syncs, views, "s1").await;
+        send_parts(&mut core, &mut syncs, agents(0..1200), "s2").await;
+        let rows = core
+            .store
+            .all(
+                "SELECT mirrored_presence FROM endpoints WHERE remote = 'desk/a1200'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(&rows[0], "mirrored_presence"), Some("offline"));
+    }
+
+    #[tokio::test]
+    async fn a_part_out_of_order_ends_its_list_without_a_sweep() {
+        let mut core = core().await;
+        let mut syncs = Syncs::default();
+        send_parts(&mut core, &mut syncs, agents(0..3000), "s1").await;
+        let views = agents(0..2000);
+        for (i, chunk) in views.chunks(1000).enumerate().rev() {
+            let part = sync_part(Some(&json!({"id": "s2", "part": i + 1, "parts": 2})))
+                .unwrap()
+                .unwrap();
+            syncs
+                .apply(&mut core, "desk", &Value::Array(chunk.to_vec()), part)
+                .await
+                .unwrap();
+        }
+        assert_eq!(live(&core).await.len(), 3000);
+    }
+
+    #[tokio::test]
+    async fn a_list_of_one_frame_applies_whatever_its_size_and_a_part_keeps_its_bounds() {
+        let mut core = core().await;
+        core.mirror("desk", &Value::Array(agents(0..6030)), true)
+            .await
+            .unwrap();
+        assert_eq!(live(&core).await.len(), 6030);
+        let mut syncs = Syncs::default();
+        let part = sync_part(Some(&json!({"id": "big", "part": 1, "parts": 2})))
+            .unwrap()
+            .unwrap();
+        let refused = syncs
+            .apply(&mut core, "desk", &Value::Array(agents(0..4097)), part)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.data.map(|d| d.code), Some(ErrorCode::TooLarge));
     }
 
     #[test]

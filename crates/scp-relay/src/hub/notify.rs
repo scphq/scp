@@ -1,8 +1,245 @@
 use super::*;
 use scp_relay_store::{Delivery, Tombstone};
+use std::collections::HashSet;
 
 /// the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes
 const SURFACE_FRAME_ROWS: usize = 512;
+/// the most views one part of an endpoint list carries
+pub(super) const PART_VIEWS: usize = 4096;
+/// the most bytes one part's views take, a frame less room for its envelope
+pub(super) const PART_BYTES: usize = 262_144 - 1024;
+/// the most parts one sync is sent in
+pub(super) const SYNC_PARTS: usize = 4096;
+
+/// the bytes `view` takes in a part
+pub(super) fn part_bytes(view: &Value) -> usize {
+    serde_json::to_string(view).map_or(0, |text| text.len()) + 1
+}
+
+/// the handles of its machine a view names: its parent, and the endpoints its caps were granted by or reach through
+fn refs_of(view: &Value) -> Vec<String> {
+    let mut refs: Vec<String> = view["parent_ep"]
+        .as_str()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let mut add = |value: &Value| {
+        if let Some(handle) = value.as_str().and_then(|v| v.strip_prefix("ep:")) {
+            refs.push(handle.to_owned());
+        }
+    };
+    for cap in view["caps"]["caps"].as_array().into_iter().flatten() {
+        add(&cap["by"]);
+        for entry in cap["sels"].as_array().into_iter().flatten() {
+            add(&entry["via"]);
+        }
+    }
+    for list in view["caps"]["allow"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+    {
+        for entry in list.as_array().into_iter().flatten() {
+            add(&entry["via"]);
+        }
+    }
+    refs
+}
+
+/// `views` with every view after the views of the same list it names, where no cycle prevents it, so a part never names a row a later part brings
+fn referenced_first(views: Vec<Value>) -> Vec<Value> {
+    let handle = |view: &Value| {
+        let address = view["address"].as_str().unwrap_or_default();
+        address.rsplit('/').next().unwrap_or_default().to_owned()
+    };
+    let by_handle: HashMap<String, usize> = views
+        .iter()
+        .enumerate()
+        .map(|(i, view)| (handle(view), i))
+        .collect();
+    let mut placed = vec![false; views.len()];
+    let mut open = vec![false; views.len()];
+    let mut order = Vec::with_capacity(views.len());
+    for root in 0..views.len() {
+        if placed[root] {
+            continue;
+        }
+        let mut stack = vec![(root, refs_of(&views[root]))];
+        open[root] = true;
+        while let Some((at, refs)) = stack.last_mut() {
+            let at = *at;
+            if let Some(next) = refs.pop() {
+                if let Some(&i) = by_handle.get(&next)
+                    && !placed[i]
+                    && !open[i]
+                {
+                    open[i] = true;
+                    stack.push((i, refs_of(&views[i])));
+                }
+                continue;
+            }
+            stack.pop();
+            open[at] = false;
+            placed[at] = true;
+            order.push(at);
+        }
+    }
+    let mut slots: Vec<Option<Value>> = views.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// a delta's views that must apply in one frame: those that carry `was`, those whose handle a `was` names, and every view of the delta they
+/// name, transitively, so the frame never names a row a later frame brings; the rest go after it
+fn rename_group(views: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let handle = |view: &Value| {
+        view["address"]
+            .as_str()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let renamed: HashSet<String> = views
+        .iter()
+        .filter_map(|v| v["was"].as_str().map(str::to_owned))
+        .collect();
+    let by_handle: HashMap<String, usize> = views
+        .iter()
+        .enumerate()
+        .map(|(i, view)| (handle(view), i))
+        .collect();
+    let mut joined: Vec<bool> = views
+        .iter()
+        .map(|v| v.get("was").is_some_and(|was| !was.is_null()) || renamed.contains(&handle(v)))
+        .collect();
+    let mut queue: Vec<usize> = (0..views.len()).filter(|&i| joined[i]).collect();
+    while let Some(at) = queue.pop() {
+        for r in refs_of(&views[at]) {
+            if let Some(&i) = by_handle.get(&r)
+                && !joined[i]
+            {
+                joined[i] = true;
+                queue.push(i);
+            }
+        }
+    }
+    let mut together = Vec::new();
+    let mut rest = Vec::new();
+    for (i, view) in views.into_iter().enumerate() {
+        if joined[i] {
+            together.push(view);
+        } else {
+            rest.push(view);
+        }
+    }
+    (referenced_first(together), rest)
+}
+
+/// `views` in parts of at most PART_VIEWS views and PART_BYTES bytes; a single view over the byte bound is too_large. A list that takes more
+/// than one part goes out with each view after the views it names
+pub(super) fn endpoint_parts(views: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+    let parts = split(views)?;
+    if parts.len() == 1 {
+        return Ok(parts);
+    }
+    split(referenced_first(parts.into_iter().flatten().collect()))
+}
+
+fn split(views: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+    let mut parts: Vec<Vec<Value>> = vec![Vec::new()];
+    let mut bytes = 0;
+    for view in views {
+        let size = part_bytes(&view);
+        if size > PART_BYTES {
+            return Err(Error::new(
+                "too_large",
+                &format!(
+                    "{} mirrors {size} bytes, over the hub's {PART_BYTES} byte frame",
+                    string(&view, "address")
+                ),
+            ));
+        }
+        let fits = parts.last().is_some_and(|last| {
+            last.is_empty() || (last.len() < PART_VIEWS && bytes + size <= PART_BYTES)
+        });
+        if fits {
+            bytes += size;
+            if let Some(last) = parts.last_mut() {
+                last.push(view);
+            }
+        } else {
+            bytes = size;
+            parts.push(vec![view]);
+        }
+    }
+    Ok(parts)
+}
+
+/// an `endpoints` notification as the frames it is sent in: one when its views fit a part, else parts in order. A full list's parts share a
+/// `sync` and only the first says `full`, so a bridge that knows no sync applies the first as full and the rest as deltas. A delta's
+/// renames, which apply together, stay in one frame whatever its size
+pub(super) fn endpoint_frames(
+    machine: &str,
+    endpoints: Vec<Value>,
+    full: bool,
+    released: bool,
+    own: Option<bool>,
+) -> Result<Vec<String>> {
+    let frame = |endpoints: Vec<Value>, full: bool, sync: Option<Value>| {
+        let mut p = json!({"machine":machine,"endpoints":endpoints,"full":full});
+        if let Some(sync) = sync {
+            p["sync"] = sync;
+        }
+        if released {
+            p["released"] = json!(true);
+        }
+        if let Some(own) = own {
+            p["own"] = json!(own);
+        }
+        json!({"jsonrpc":"2.0","method":"endpoints","params":p}).to_string()
+    };
+    let total = endpoints.len();
+    let mut parts = endpoint_parts(endpoints)?;
+    if parts.len() == 1 {
+        return Ok(vec![frame(parts.pop().unwrap_or_default(), full, None)]);
+    }
+    if !full {
+        let views: Vec<Value> = parts.into_iter().flatten().collect();
+        let (together, rest) = rename_group(views);
+        let mut frames = Vec::new();
+        if !together.is_empty() {
+            frames.push(frame(together, false, None));
+        }
+        if !rest.is_empty() {
+            frames.extend(
+                endpoint_parts(rest)?
+                    .into_iter()
+                    .map(|part| frame(part, false, None)),
+            );
+        }
+        return Ok(frames);
+    }
+    if parts.len() > SYNC_PARTS {
+        return Err(Error::new(
+            "too_large",
+            &format!("{machine} lists {total} endpoints, over {SYNC_PARTS} parts"),
+        ));
+    }
+    let id = format!("sync_{}", &crate::random("")[..32]);
+    let count = parts.len();
+    Ok(parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            frame(
+                part,
+                i == 0,
+                Some(json!({"id":id,"part":i + 1,"parts":count})),
+            )
+        })
+        .collect())
+}
 
 impl AccountHub {
     pub(super) fn address(&self, e: &Endpoint) -> String {
@@ -193,30 +430,49 @@ impl AccountHub {
         }
         let machines = self.store.machines(&self.account_id).await?;
         let bound = machines.iter().find(|m| m.name == machine);
-        for c in self
+        let mut frames: HashMap<Option<bool>, Vec<String>> = HashMap::new();
+        for (id, c) in self
             .connections
-            .values()
-            .filter(|c| c.role == "bridge" && c.machine != machine)
+            .iter()
+            .filter(|(_, c)| c.role == "bridge" && c.machine != machine)
         {
             if let Some(s) = &c.socket {
-                let mut p = json!({"machine":machine,"endpoints":endpoints,"full":full});
-                if let Some(bound) = bound {
-                    p["own"] = json!(
-                        c.grant
-                            .as_ref()
-                            .is_some_and(|g| g.actor_id == bound.actor_id)
-                    );
+                let own = bound.map(|bound| {
+                    c.grant
+                        .as_ref()
+                        .is_some_and(|g| g.actor_id == bound.actor_id)
+                });
+                let list = match frames.entry(own) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                        endpoint_frames(machine, endpoints.clone(), full, released, own)
+                            .inspect_err(|error| {
+                                tracing::warn!(machine, error = %error.message, "the endpoints of a machine were not announced");
+                            })?,
+                    ),
+                };
+                let mut held = self.follow_ups.lock().ok();
+                match held.as_mut().and_then(|held| held.get_mut(id)) {
+                    Some(pending) => pending.extend(list.iter().cloned()),
+                    None => {
+                        s.send_many(list.clone());
+                    }
                 }
-                if released {
-                    p["released"] = json!(true);
-                }
-                Self::notification(s, "endpoints", &p);
             }
         }
         Ok(())
     }
+    /// the frames held for a bridge until its hello's response is out
+    pub(super) fn take_follow_ups(&self, id: &str) -> Vec<String> {
+        self.follow_ups
+            .lock()
+            .ok()
+            .and_then(|mut held| held.remove(id))
+            .unwrap_or_default()
+    }
     pub(super) async fn closed(&mut self, id: &str, replaced: bool) {
         self.handshakes.remove(id);
+        self.take_follow_ups(id);
         let Some(c) = self.connections.get(id).cloned() else {
             return;
         };
