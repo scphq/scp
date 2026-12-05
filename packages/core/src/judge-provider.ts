@@ -21,6 +21,30 @@ export const JUDGE_PROVIDERS: Readonly<Record<string, JudgeProvider>> = {
   anthropic: { url: "https://api.anthropic.com/v1/messages", shape: "anthropic" },
 }
 
+const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i
+
+/** an operator's API base (`.../v1`) in place of a provider's public one: https, or http to a loopback host only; throws otherwise */
+export function judgeBaseUrl(raw: string): string {
+  let url: URL
+  try {
+    url = new URL(raw.trim())
+  } catch {
+    throw new Error("the judge URL is http:// or https://")
+  }
+  if (url.username || url.password || url.search || url.hash || /[?#]/.test(raw)) throw new Error("the judge URL names a host, without credentials, a query or a fragment")
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.test(url.hostname)))
+    throw new Error("the judge URL is https, or http to a loopback host")
+  return url.href.replace(/\/+$/, "")
+}
+
+/** the providers of {@link JUDGE_PROVIDERS} with `base` in place of each one's public API base */
+export function judgeProvidersAt(base: string): Record<string, JudgeProvider> {
+  const at = judgeBaseUrl(base)
+  return Object.fromEntries(
+    Object.entries(JUDGE_PROVIDERS).map(([name, p]) => [name, { ...p, url: `${at}/${p.shape === "anthropic" ? "messages" : "chat/completions"}` }]),
+  )
+}
+
 /** the most output tokens, reasoning included, a judge answer may take on any provider */
 export const JUDGE_MAX_OUTPUT_TOKENS = 4096
 

@@ -105,6 +105,8 @@ mod client;
 mod dashboard;
 mod guards;
 mod hello;
+mod judge;
+pub use judge::{JudgeSetup, Review, hold as stored_hold, holds as stored_holds};
 mod limits;
 mod machines;
 mod mirror;
@@ -168,6 +170,8 @@ pub struct AccountHub {
     wake_options: WakeOptions,
     dashboard: tokio::sync::broadcast::Sender<Value>,
     owner: std::sync::Weak<Mutex<AccountHub>>,
+    judge: scp_core::judge::JudgeGate,
+    judge_setup: Option<Arc<JudgeSetup>>,
 }
 impl AccountHub {
     async fn initialize(&mut self) -> Result<()> {
@@ -184,10 +188,18 @@ impl AccountHub {
             changes.endpoints.push(e);
         }
         self.store.hub_write(&self.account_id, changes).await?;
+        self.recover_holds().await?;
         self.initialized = true;
         Ok(())
     }
-    async fn dispatch(&mut self, id: &str, method: &str, p: &Value) -> Result<xacct::Dispatch> {
+    /// `charge`: false when the request is dispatched again with its judge's answers, its calls already spent
+    async fn dispatch(
+        &mut self,
+        id: &str,
+        method: &str,
+        p: &Value,
+        charge: bool,
+    ) -> Result<xacct::Dispatch> {
         self.initialize().await?;
         let conn = self
             .connections
@@ -195,7 +207,9 @@ impl AccountHub {
             .cloned()
             .ok_or_else(|| Error::new("unauthorized", "connection closed"))?;
         self.refuse_denied(id, &conn).await?;
-        self.spend(id, &conn, method, p, crate::now_ms()).await?;
+        if charge {
+            self.spend(id, &conn, method, p, crate::now_ms()).await?;
+        }
         if !p.is_object() {
             return Err(invalid("params must be an object"));
         }
@@ -267,6 +281,7 @@ pub struct Hub {
     drained: Notify,
     gate: Arc<dyn xacct::Gate>,
     wake_options: WakeOptions,
+    judge: Option<Arc<JudgeSetup>>,
 }
 /// Tracks an accepted upgrade until its socket task has finished.
 pub struct SocketLease(Arc<Hub>, Arc<AtomicUsize>);
@@ -307,6 +322,7 @@ impl Hub {
             drained: Notify::new(),
             gate: Arc::new(xacct::PassGate),
             wake_options: WakeOptions::default(),
+            judge: None,
         }
     }
     /// Closes the sockets whose credential was revoked, by this process or another one writing
@@ -361,6 +377,23 @@ impl Hub {
             gate,
             ..Self::new(store, limits)
         }
+    }
+    /// Judge each account's own sends once its owners turned the judge on.
+    pub fn with_judge(mut self, judge: Option<JudgeSetup>) -> Self {
+        self.judge = judge.map(Arc::new);
+        self
+    }
+    /// A registry over the same store with this one's wake and judge settings, and `wake` when given.
+    pub(crate) fn rebuilt(&self, wake: Option<WakeOptions>) -> Self {
+        Self {
+            judge: self.judge.clone(),
+            ..Self::new(self.store.clone(), self.limits.clone())
+                .with_wake(wake.unwrap_or_else(|| self.wake_options.clone()))
+        }
+    }
+    /// Whether this relay has a judge model and key configured.
+    pub fn judge_configured(&self) -> bool {
+        self.judge.is_some()
     }
     /// Configure machine webhook calls for every account.
     pub fn with_wake(mut self, options: WakeOptions) -> Self {
@@ -418,6 +451,8 @@ impl Hub {
                         wake_options: self.wake_options.clone(),
                         owner: owner.clone(),
                         dashboard: tokio::sync::broadcast::channel(256).0,
+                        judge: judge::gate(&self.limits, self.judge.as_deref()),
+                        judge_setup: self.judge.clone(),
                     })
                 })
             })
@@ -440,6 +475,10 @@ impl Hub {
                     match self.store.wake_accounts().await {
                         Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
                         Err(_) => tracing::warn!("wake account recovery unavailable"),
+                    }
+                    match self.store.review_accounts().await {
+                        Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
+                        Err(_) => tracing::warn!("hold review recovery unavailable"),
                     }
                     let accounts: Vec<_> = self.accounts.lock().await.values().cloned().collect();
                     for account in accounts {
@@ -532,7 +571,10 @@ impl Hub {
             self.execute(account, connection, method, &p).await
         };
         let result = match result {
-            Ok(mut value) if matches!(method, "inbox" | "ask" | "ask_wait") => {
+            Ok(mut value)
+                if matches!(method, "inbox" | "ask" | "ask_wait")
+                    && value.get("held").is_none_or(Value::is_null) =>
+            {
                 let limit = if http {
                     self.limits.duration("httpWaitS", 25)
                 } else {

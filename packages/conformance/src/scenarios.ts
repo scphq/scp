@@ -29,6 +29,7 @@ export async function scenario(
   }) => Promise<void>,
   limits: Record<string, number> = {},
   wake: Partial<HubWakeOptions> = {},
+  env: Record<string, string> = {},
 ) {
   const target = new ProcessTarget(name);
   const sockets: Wire[] = [];
@@ -45,7 +46,7 @@ export async function scenario(
   };
   const errors: unknown[] = [];
   try {
-    await target.start(limits, wake);
+    await target.start(limits, wake, [], env);
     await run({
       target,
       connect,

@@ -39,6 +39,10 @@ for (const entry of values.limit ?? []) {
   limits[key] = value === "Infinity" ? null : Number(value);
 }
 
+const judgeEnv = Object.fromEntries(
+  ["JUDGE_MODEL", "JUDGE_PROVIDER", "JUDGE_BASE_URL", "JUDGE_API_KEY", "OPENROUTER_API_KEY"].flatMap((key) => (process.env[key] ? [[key, process.env[key]]] : [])),
+);
+
 const out = await Bun.build({
   entrypoints: [join(relay, "src/index.ts")],
   target: "browser",
@@ -79,7 +83,10 @@ const mf = new Miniflare({
     TURNSTILE_SITE_KEY: "1x00000000000000000000AA",
     TURNSTILE_SECRET: "1x0000000000000000000000000000000AA",
     ...(Object.keys(limits).length ? { SCP_LIMITS: JSON.stringify(limits) } : {}),
+    ...judgeEnv,
   },
+  // the Worker's fetches go out through this process, so a judge model stub on loopback answers under global_fetch_strictly_public
+  ...(judgeEnv.JUDGE_BASE_URL ? { outboundService: (request: Request) => fetch(request) } : {}),
 });
 await mf.ready;
 const db = await mf.getD1Database("DB");
@@ -177,6 +184,31 @@ async function device(action: "approve" | "deny", shown: string, account?: strin
     .run();
 }
 
+/** the console's judge toggle and hold review: D1 and the org's hub as the signed-in dashboard drives them */
+async function judge(body: Record<string, string | number | boolean | undefined>): Promise<Response> {
+  const orgId = `org_${String(body.account)}`;
+  const ns = await mf.getDurableObjectNamespace("HUB");
+  const hub = ns.get(ns.idFromName(`hub:${orgId}`));
+  const call = (path: string, payload?: object) =>
+    hub.fetch(
+      `https://hub.internal${path}`,
+      payload ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) } : { method: "GET" },
+    );
+  if (body.action === "judge") {
+    await db
+      .prepare("UPDATE orgs SET judge_enabled = ? WHERE id = ?")
+      .bind(body.enabled ? 1 : 0, orgId)
+      .run();
+    const res = await call("/judge", { enabled: body.enabled === true });
+    return new Response(await res.text(), { status: res.status, headers: { "content-type": "application/json" } });
+  }
+  const res =
+    body.action === "holds"
+      ? await call(`/holds${body.state ? `?state=${encodeURIComponent(String(body.state))}` : ""}`)
+      : await call(`/holds/${String(body.review)}`, { id: body.id, by: body.by, ...(body.reason === undefined ? {} : { reason: body.reason }) });
+  return new Response(await res.text(), { status: res.status, headers: { "content-type": "application/json" } });
+}
+
 const admin = Bun.serve({
   hostname: host,
   port: 0,
@@ -201,6 +233,7 @@ const admin = Bun.serve({
         await device(body.action, String(body.userCode), body.account as string | undefined, body.member as string | undefined);
         return Response.json({ ok: true });
       }
+      if (body.action === "judge" || body.action === "holds" || body.action === "hold") return await judge(body);
       return Response.json({ error: "unsupported", message: `the hosted relay has no ${String(body.action)}` }, { status: 501 });
     } catch (error) {
       return Response.json({ error: "failed", message: String(error) }, { status: 500 });

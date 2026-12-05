@@ -186,6 +186,247 @@ paths:
       responses:
         "204":
           description: Preflight
+  /v1/dashboard/judge:
+    get:
+      operationId: judge
+      description: Owners and admins only. Whether the account's relay judge is on, and whether this relay has a
+        judge model and key configured; without both, nothing is judged.
+      responses:
+        "200":
+          description: The account's judge state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeState"
+        "401":
+          description: Missing or invalid identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: The caller is not an owner or admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "503":
+          description: Authentication backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Store or hub failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: setJudge
+      description: Owners and admins only. Turns the account's relay judge on or off.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled:
+                  type: boolean
+              required:
+                - enabled
+      responses:
+        "200":
+          description: The account's judge state after the change
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeState"
+        "400":
+          description: enabled is missing or not a boolean
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "401":
+          description: Missing or invalid identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: The caller is not an owner or admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "503":
+          description: Authentication backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Store or hub failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    options:
+      security: []
+      description: Exact configured origins receive allow-origin, allow-headers authorization and content-type,
+        allow-methods GET, POST and OPTIONS, max-age 600 and Vary origin. No credentials. Unknown origins receive no
+        access-control headers.
+      responses:
+        "204":
+          description: Preflight
+  /v1/dashboard/holds:
+    get:
+      operationId: holds
+      description: Owners and admins only. The account's held messages, newest first, at most 200, never their bodies.
+      parameters:
+        - in: query
+          name: state
+          schema:
+            type: string
+            enum: [held, releasing, released, refused, expired]
+      responses:
+        "200":
+          description: Held messages
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  holds:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Hold"
+                required:
+                  - holds
+        "401":
+          description: Missing or invalid identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: The caller is not an owner or admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "503":
+          description: Authentication backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Store or hub failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    options:
+      security: []
+      description: Exact configured origins receive allow-origin, allow-headers authorization and content-type,
+        allow-methods GET and OPTIONS, max-age 600 and Vary origin. No credentials. Unknown origins receive no
+        access-control headers.
+      responses:
+        "204":
+          description: Preflight
+  /v1/dashboard/holds/{action}:
+    post:
+      operationId: reviewHold
+      description: Owners and admins only. `release` delivers a held message as its sender, every send check run
+        again, with the judge's redactions when `redacted` is true; `refuse` refuses it with a reason. The sender is
+        told either way, and the audit log records `judge_override` with the reviewer's email, or name without one.
+      parameters:
+        - in: path
+          name: action
+          required: true
+          schema:
+            type: string
+            enum: [release, refuse]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id:
+                  type: string
+                redacted:
+                  type: boolean
+                reason:
+                  type: string
+                  maxLength: 280
+                  description: Required to refuse
+              required:
+                - id
+      responses:
+        "200":
+          description: A release answers the send result, a refusal the resolved hold
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Hold"
+                  - type: object
+                    additionalProperties: true
+        "400":
+          description: Invalid input, or a redacted release of a hold without redactions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "404":
+          description: No held message with this id, or no judge on this relay
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "409":
+          description: The release was refused by a send check
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "401":
+          description: Missing or invalid identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: The caller is not an owner or admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JudgeError"
+        "503":
+          description: Authentication backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Store or hub failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    options:
+      security: []
+      description: Exact configured origins receive allow-origin, allow-headers authorization and content-type,
+        allow-methods POST and OPTIONS, max-age 600 and Vary origin. No credentials. Unknown origins receive no
+        access-control headers.
+      responses:
+        "204":
+          description: Preflight
 components:
   securitySchemes:
     bearerAuth:
@@ -203,6 +444,66 @@ components:
       description: Default email header for trusted-header auth, also accepted without a user header.
         Must come from a configured trusted proxy.
   schemas:
+    JudgeError:
+      type: object
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+        data:
+          type: object
+      required:
+        - error
+    JudgeState:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        configured:
+          type: boolean
+      required:
+        - enabled
+        - configured
+    Hold:
+      type: object
+      properties:
+        id:
+          type: string
+        from:
+          type: string
+        to:
+          type: array
+          items:
+            type: string
+        state:
+          type: string
+          enum: [held, releasing, released, refused, expired]
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        categories:
+          type: array
+          items:
+            type: string
+        reason:
+          type: string
+        boundary:
+          type: string
+        source:
+          type: string
+          enum: [prefilter, model, cache, error]
+        bytes:
+          type: integer
+        by:
+          type: [string, "null"]
+        resolved_at:
+          type: [string, "null"]
+          format: date-time
+      required: [id, from, to, state, created_at, expires_at, categories, reason, boundary, source, bytes, by, resolved_at]
     Error:
       type: object
       properties:

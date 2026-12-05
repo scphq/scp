@@ -53,3 +53,4 @@ export {
   type JudgeLimits,
   type Origin as JudgeOrigin,
 } from "./judge-gate"
+export { type JudgeEnv, judgeFromEnv } from "./judge-env"

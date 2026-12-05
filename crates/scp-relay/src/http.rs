@@ -201,7 +201,12 @@ impl AppState {
     }
     /// Configure machine webhook calls before serving requests.
     pub fn with_wake(mut self, options: crate::hub::WakeOptions) -> Self {
-        self.hub = Arc::new(Hub::new(self.store.clone(), self.limits.clone()).with_wake(options));
+        self.hub = Arc::new(self.hub.rebuilt(Some(options)));
+        self
+    }
+    /// Configure the relay judge before serving requests; None leaves every account unjudged.
+    pub fn with_judge(mut self, judge: Option<crate::hub::JudgeSetup>) -> Self {
+        self.hub = Arc::new(self.hub.rebuilt(None).with_judge(judge));
         self
     }
     /// Build shared state for a listener and its HTTP and WebSocket routes.

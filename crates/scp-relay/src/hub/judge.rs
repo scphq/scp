@@ -1,0 +1,841 @@
+//! The relay judge of an account's own sends, as a hosted hub runs it, and the holds it keeps for review.
+use super::*;
+use scp_core::judge::{
+    JudgeGate, hash,
+    provider::{self, JudgeClient},
+    verdict::{Redaction, Verdict, apply_redactions},
+};
+use scp_core::protocol::LIMITS;
+use scp_core::scrub::{find_secret, strip_control};
+use scp_relay_store::{Account, Event, EventLog, Hold, RelayStore};
+use validation::server_fields;
+
+const KEY_ENVS: [&str; 2] = ["JUDGE_API_KEY", "OPENROUTER_API_KEY"];
+const BOUNDARY: &str = "* to *";
+
+/// An operator's relay judge: it enforces, fails open when the model errs or does not answer in 12 s,
+/// and judges every send between an account's own endpoints, with no budget of its own.
+pub struct JudgeSetup {
+    policy: Value,
+    client: Option<Arc<dyn JudgeClient>>,
+}
+impl JudgeSetup {
+    /// The judge of `provider/model` (provider `openrouter` when unset), at `url` in place of the
+    /// provider's public API base, keyed by `JUDGE_API_KEY` or else `OPENROUTER_API_KEY` as `key`
+    /// reads them. None without a model or a key; an error for a provider, model or URL it cannot call.
+    pub fn new(
+        model: Option<&str>,
+        provider_name: Option<&str>,
+        url: Option<&str>,
+        key: impl Fn(&str) -> Option<String>,
+    ) -> std::result::Result<Option<Self>, String> {
+        let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+            return Ok(None);
+        };
+        let provider_name = provider_name
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("openrouter");
+        let id = format!("{provider_name}/{model}");
+        let url = url
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(provider::base_url)
+            .transpose()?;
+        provider::model(&id, url.as_deref()).map_err(|_| {
+            "the judge provider is openrouter, openai or anthropic, and the model a name of at most 128 letters, digits and ._:/-".to_owned()
+        })?;
+        let Some(key_env) = KEY_ENVS
+            .into_iter()
+            .find(|name| key(name).is_some_and(|k| !k.trim().is_empty()))
+        else {
+            return Ok(None);
+        };
+        let mut model = json!({"id":id,"effort":"medium","key_env":key_env});
+        if let Some(url) = url {
+            model["url"] = json!(url);
+        }
+        Ok(Some(Self {
+            policy: policy(model),
+            client: None,
+        }))
+    }
+    /// The same judge asking `client` in place of a provider.
+    pub fn with_client(model: &str, client: Arc<dyn JudgeClient>) -> Self {
+        Self {
+            policy: policy(json!({"id":model,"effort":"medium","key_env":KEY_ENVS[0]})),
+            client: Some(client),
+        }
+    }
+    /// The `provider/name` the judge asks.
+    pub fn model(&self) -> &str {
+        self.policy["model"]["id"].as_str().unwrap_or_default()
+    }
+}
+fn policy(model: Value) -> Value {
+    json!({"mode":"enforce","fail":"open","timeout_s":12,"model":model,"budget":{"per_minute":"Infinity","per_hour":"Infinity"},"boundaries":[{"from":"*","to":"*"}]})
+}
+/// An account's judge state: budgets per endpoint and lineage tree as the hub's pair and tree rates.
+pub(super) fn gate(limits: &crate::http::Limits, setup: Option<&JudgeSetup>) -> JudgeGate {
+    let mut gate = JudgeGate::new(
+        ["pairPerMinute", "pairPerHour", "treePerMinute", "treePerHour"].map(|k| limits.cap(k)),
+    );
+    if let Some(setup) = setup {
+        if let Some(client) = &setup.client {
+            gate.set_client(client.clone());
+        }
+        gate.configure(Some(&setup.policy));
+    }
+    gate
+}
+pub(super) fn endpoint_address(account: &str, e: &Endpoint) -> String {
+    if e.kind == "human" && e.machine.is_empty() {
+        format!("{account}/")
+    } else if e.kind == "system" {
+        format!("{account}/relay")
+    } else {
+        format!("{account}/{}/{}", e.machine, e.handle)
+    }
+}
+/// A judge audit row as an agent reads it: no reason, and of the redactions only their count.
+pub(super) fn detail_for_agents(detail: &mut Value) {
+    if let Some(map) = detail.as_object_mut() {
+        map.remove("reason");
+        match map.remove("redacted").and_then(|r| r.get("n").cloned()) {
+            Some(n) if n.is_number() => {
+                map.insert("redacted".into(), json!({"n":n}));
+            }
+            _ => {}
+        }
+    }
+}
+fn no_hold(id: &str) -> Error {
+    Error::new("not_found", &format!("no held message {id}"))
+}
+fn no_judge() -> Error {
+    Error::new("not_found", "this relay has no judge")
+}
+fn targets(p: &Value) -> Vec<String> {
+    match &p["to"] {
+        Value::Array(a) => a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect(),
+        Value::String(s) => vec![s.clone()],
+        v => vec![v.to_string()],
+    }
+}
+/// What makes two sends under one client_id the same message.
+fn fingerprint(p: &Value) -> String {
+    let mut to: Vec<String> = targets(p);
+    to.sort();
+    let mut paths: Vec<_> = p["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| a["path"].clone())
+        .collect();
+    paths.sort_by_key(Value::to_string);
+    let get = |k: &str, default: Value| p.get(k).cloned().unwrap_or(default);
+    hash(
+        &json!([
+            to,
+            p.get("body"),
+            get("kind", json!("message")),
+            get("thread", Value::Null),
+            get("reply_to", Value::Null),
+            get("data_class", json!("public")),
+            paths,
+            get("mime", Value::Null),
+            get("ttl_s", json!(LIMITS.ttl_default_s)),
+            get("require_reply", Value::Null)
+        ])
+        .to_string(),
+    )
+}
+fn held_result(id: &str, p: &Value) -> Value {
+    json!({"id":id,"thread":p.get("thread").and_then(Value::as_str).unwrap_or(""),"hop":0,"deliveries":[],"held":{"hold_id":id,"side":"local"}})
+}
+fn detail(verdict: &Verdict, body: &str, to: &[String]) -> Value {
+    let mut detail = json!({"side":"local","boundary":BOUNDARY,"prompt_version":verdict.prompt_version,"categories":verdict.categories,"sha256":hash(body),"verdict":verdict.verdict,"source":verdict.source,"reason":verdict.reason,"to":to});
+    if let Some(model) = &verdict.model {
+        detail["model"] = json!(model);
+    }
+    if let Some(ms) = verdict.ms {
+        detail["ms"] = json!(ms);
+    }
+    detail
+}
+fn parsed(raw: &str) -> Result<Value> {
+    serde_json::from_str(raw).map_err(|_| Error::new("unavailable", "invalid stored hold"))
+}
+fn stored_detail(hold: &Hold) -> Result<Value> {
+    let verdict = parsed(&hold.verdict)?;
+    let params = parsed(&hold.params)?;
+    let mut detail = json!({"side":"local","boundary":verdict["boundary"],"prompt_version":verdict["prompt_version"],"categories":verdict["categories"],"sha256":params["sha256"].as_str().map(str::to_owned).unwrap_or_else(||hash(params["body"].as_str().unwrap_or(""))),"verdict":verdict["verdict"],"to":verdict["to"]});
+    if let Some(model) = verdict.get("model") {
+        detail["model"] = model.clone();
+    }
+    Ok(detail)
+}
+/// A hold as a reviewer lists it: never the body.
+pub(super) fn hold_view(account: &str, endpoints: &[Endpoint], hold: &Hold) -> Value {
+    let params: Value = serde_json::from_str(&hold.params).unwrap_or(Value::Null);
+    let verdict: Value = serde_json::from_str(&hold.verdict).unwrap_or(Value::Null);
+    let from = endpoints
+        .iter()
+        .find(|e| e.id == hold.from_ep)
+        .map_or_else(|| hold.from_ep.clone(), |e| endpoint_address(account, e));
+    json!({"id":hold.id,"from":from,"to":verdict["to"],"state":hold.state,"created_at":iso(hold.created_at),"expires_at":iso(hold.expires_at),"categories":verdict["categories"],"reason":verdict["reason"],"boundary":verdict["boundary"],"source":verdict["source"],"bytes":params["bytes"].as_u64().unwrap_or_else(||params["body"].as_str().unwrap_or("").len() as u64),"by":hold.by,"resolved_at":hold.resolved_at.map(iso)})
+}
+/// The holds of an account, newest first, read from the store.
+pub async fn holds(
+    store: &dyn RelayStore,
+    account: &Account,
+    state: Option<&str>,
+) -> std::result::Result<Value, scp_relay_store::StoreError> {
+    let endpoints = store.endpoints(&account.id, None).await?;
+    let holds = store.holds(&account.id, state, 200).await?;
+    Ok(
+        json!({"holds":holds.iter().map(|h|hold_view(&account.handle,&endpoints,h)).collect::<Vec<_>>()}),
+    )
+}
+/// One hold of an account as a reviewer lists it, read from the store.
+pub async fn hold(
+    store: &dyn RelayStore,
+    account: &Account,
+    id: &str,
+) -> std::result::Result<Option<Value>, scp_relay_store::StoreError> {
+    let Some(hold) = store.hold(&account.id, id).await? else {
+        return Ok(None);
+    };
+    let endpoints = store.endpoints(&account.id, None).await?;
+    Ok(Some(hold_view(&account.handle, &endpoints, &hold)))
+}
+/// A reviewer's decision the hub applies while it runs: release, optionally redacted, or refuse with a reason.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Review {
+    pub action: String,
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<Value>,
+}
+impl Review {
+    /// Checks a reviewer's input as the console takes it.
+    pub fn new(
+        action: &str,
+        by: &str,
+        reason: Option<&str>,
+        redacted: bool,
+    ) -> std::result::Result<Self, String> {
+        let by = by.trim();
+        if by.is_empty() || by.chars().count() > 254 {
+            return Err("name who reviewed the hold, in at most 254 characters".into());
+        }
+        let reason = match action {
+            "release" => None,
+            "refuse" => {
+                let reason = reason.map(str::trim).filter(|r| !r.is_empty()).ok_or(
+                    "give a reason for refusing the message, in at most 280 characters",
+                )?;
+                if reason.chars().count() > 280 {
+                    return Err("give a reason of at most 280 characters".into());
+                }
+                Some(strip_control(reason))
+            }
+            _ => return Err("a review releases or refuses".into()),
+        };
+        Ok(Self {
+            action: action.into(),
+            by: by.into(),
+            reason,
+            redacted: redacted && action == "release",
+            failed: None,
+        })
+    }
+}
+
+impl AccountHub {
+    async fn judging(&self) -> Result<bool> {
+        Ok(self.judge_setup.is_some() && self.store.judge_enabled(&self.account_id).await?)
+    }
+    async fn judge_audit(
+        &self,
+        kind: &str,
+        endpoint: &str,
+        reference: Option<&str>,
+        detail: Value,
+    ) -> Result<()> {
+        self.store
+            .append_event(
+                &self.account_id,
+                EventLog::Audit,
+                Event {
+                    id: 0,
+                    at: crate::now_ms(),
+                    kind: kind.into(),
+                    endpoint: Some(endpoint.into()),
+                    reference: reference.map(str::to_owned),
+                    detail: detail.to_string(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+    /// A status message from the relay to the sender of a held message; a sender that is gone hears nothing.
+    async fn judge_notice(&self, endpoint: &str, text: &str) -> Result<()> {
+        let Some(sender) = self
+            .endpoints()
+            .await?
+            .into_iter()
+            .find(|e| e.id == endpoint)
+        else {
+            return Ok(());
+        };
+        match self
+            .post_notice(Some(&sender), false, text, HubWrite::default())
+            .await
+        {
+            Err(e) if e.code == "unavailable" => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// A send or ask of this account: judged before delivery while the account's judge is on, else delivered as it is.
+    pub(super) async fn judged_send(
+        &mut self,
+        c: &Connection,
+        from: &str,
+        p: &Value,
+        floor: u64,
+    ) -> Result<Value> {
+        let Some(body) = p["body"]
+            .as_str()
+            .filter(|b| b.len() as u64 <= LIMITS.body_bytes && find_secret(b).is_none())
+        else {
+            return self.send_message(c, from, p, floor, false).await;
+        };
+        if !self.judging().await? {
+            return self.send_message(c, from, p, floor, false).await;
+        }
+        let rows = self.endpoints().await?;
+        let Some(sender) = rows.iter().find(|e| e.id == from).cloned() else {
+            return self.send_message(c, from, p, floor, false).await;
+        };
+        if self.has_foreign(&p["to"]) {
+            let to = targets(p);
+            self.judge_audit("judge_skipped", from, None, json!({"side":"local","boundary":"other account","prompt_version":scp_core::judge::verdict::PROMPT_VERSION,"categories":[],"sha256":hash(body),"verdict":"skipped","reason":"other_account_judged_by_hub","to":to})).await?;
+            return self.send_message(c, from, p, floor, false).await;
+        }
+        let kind = p.get("kind").and_then(Value::as_str).unwrap_or("message");
+        let checked = match server_fields(p) {
+            Ok(()) => self.send_targets(c, from, p, kind, &sender, &rows).await,
+            Err(e) => Err(e),
+        };
+        let (Ok((_, _, recipients)), Ok(client_id)) =
+            (checked, text(p.get("client_id"), "client_id", 128))
+        else {
+            return self.send_message(c, from, p, floor, false).await;
+        };
+        if recipients.is_empty() {
+            return self.send_message(c, from, p, floor, false).await;
+        }
+        let ttl = match p.get("ttl_s") {
+            None => LIMITS.ttl_default_s as i64,
+            Some(v) => v
+                .as_i64()
+                .filter(|n| *n > 0 && *n as u64 <= LIMITS.ttl_max_s)
+                .ok_or_else(|| {
+                    invalid(&format!("ttl_s must be 1 to {}", LIMITS.ttl_max_s))
+                })?,
+        };
+        if let Some(client_id) = client_id.as_str()
+            && let Some(seen) = self.judge_seen(from, client_id, p).await?
+        {
+            return Ok(seen);
+        }
+        let to: Vec<String> = recipients.iter().map(|e| self.address(e)).collect();
+        let tree = fields(&sender)["tree"]
+            .as_str()
+            .unwrap_or(from)
+            .to_owned();
+        self.judge
+            .spend(from, &tree, crate::now_ms())
+            .map_err(|e| Error::rate(&e.message, e.retry_after))?;
+        let verdict = self
+            .judge
+            .judge(body, &self.address(&sender), &[(BOUNDARY.to_owned(), to.clone())])
+            .await;
+        if self.judge.has_pending() {
+            return Err(Error::new(
+                "unavailable",
+                "the relay judge answers once the account is released",
+            ));
+        }
+        let mut detail = detail(&verdict, body, &to);
+        match verdict.verdict.as_str() {
+            "refuse" => {
+                self.judge_audit("judge_refuse", from, None, detail).await?;
+                let categories = if verdict.categories.is_empty() {
+                    "no category".to_owned()
+                } else {
+                    verdict.categories.join(", ")
+                };
+                Err(Error::new(
+                    "judge_refused",
+                    &format!(
+                        "the relay judge refused this message (local; {categories}): {}",
+                        verdict.reason
+                    ),
+                ))
+            }
+            "hold" => self.hold(c, from, p, &verdict, &to, ttl, detail).await,
+            "redact" => {
+                let applied = apply_redactions(body, &verdict.redactions);
+                let mut sent = p.clone();
+                sent["body"] = json!(applied.text);
+                let mut result = self.send_message(c, from, &sent, floor, false).await?;
+                let redacted = json!({"n":applied.n,"kinds":applied.kinds});
+                detail["redacted"] = redacted.clone();
+                result["redacted"] = redacted;
+                self.judge_audit(
+                    if verdict.source == "error" {
+                        "judge_skipped"
+                    } else {
+                        "judge_redact"
+                    },
+                    from,
+                    result["id"].as_str(),
+                    detail,
+                )
+                .await?;
+                self.judge_remember(from, p, &result).await?;
+                Ok(result)
+            }
+            _ => {
+                let result = self.send_message(c, from, p, floor, false).await?;
+                if verdict.source == "error" {
+                    self.judge_audit("judge_skipped", from, result["id"].as_str(), detail)
+                        .await?;
+                }
+                self.judge_remember(from, p, &result).await?;
+                Ok(result)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn hold(
+        &mut self,
+        c: &Connection,
+        from: &str,
+        p: &Value,
+        verdict: &Verdict,
+        to: &[String],
+        ttl: i64,
+        detail: Value,
+    ) -> Result<Value> {
+        let now = crate::now_ms();
+        let id = validation::new_id("hold_");
+        let mut stored = p.clone();
+        if stored.get("client_id").is_none_or(Value::is_null) {
+            stored["client_id"] = json!(id);
+        }
+        let mut record = serde_json::to_value(verdict)
+            .map_err(|_| Error::new("unavailable", "the hold could not be stored"))?;
+        record["boundary"] = json!(BOUNDARY);
+        record["to"] = json!(to);
+        self.store
+            .put_hold(
+                &self.account_id,
+                Hold {
+                    id: id.clone(),
+                    from_ep: from.into(),
+                    client_id: stored["client_id"].as_str().map(str::to_owned),
+                    params: stored.to_string(),
+                    origin: json!({"tty":c.tty,"machine":c.machine}).to_string(),
+                    verdict: record.to_string(),
+                    created_at: now,
+                    expires_at: now + ttl * 1000,
+                    state: "held".into(),
+                    by: None,
+                    resolved_at: None,
+                    review: None,
+                },
+            )
+            .await?;
+        self.judge_audit("judge_hold", from, Some(&id), detail)
+            .await?;
+        Ok(held_result(&id, p))
+    }
+
+    /// An earlier judged send or waiting hold under the send's client_id: the same message is answered as before, another one refused.
+    async fn judge_seen(&self, from: &str, client_id: &str, p: &Value) -> Result<Option<Value>> {
+        let reused = || {
+            invalid(&format!(
+                "client_id {client_id} was already used for a different message"
+            ))
+        };
+        if let Some(held) = self
+            .store
+            .waiting_hold(&self.account_id, from, client_id)
+            .await?
+        {
+            if fingerprint(&parsed(&held.params)?) != fingerprint(p) {
+                return Err(reused());
+            }
+            return Ok(Some(held_result(&held.id, p)));
+        }
+        let since = crate::now_ms() - LIMITS.idempotency_s as i64 * 1000;
+        if let Some((seen, result)) = self
+            .store
+            .judge_sent(&self.account_id, from, client_id, since)
+            .await?
+        {
+            if seen != fingerprint(p) {
+                return Err(reused());
+            }
+            let mut result = parsed(&result)?;
+            result["duplicate"] = json!(true);
+            return Ok(Some(result));
+        }
+        Ok(None)
+    }
+
+    async fn judge_remember(&self, from: &str, p: &Value, result: &Value) -> Result<()> {
+        if let Some(client_id) = p.get("client_id").and_then(Value::as_str)
+            && result["duplicate"] != true
+        {
+            self.store
+                .put_judge_sent(
+                    &self.account_id,
+                    from,
+                    client_id,
+                    &fingerprint(p),
+                    &result.to_string(),
+                    crate::now_ms(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Holds a release left claimed when the relay stopped wait for review again.
+    pub(super) async fn recover_holds(&self) -> Result<()> {
+        for mut hold in self
+            .store
+            .holds(&self.account_id, Some("releasing"), 1000)
+            .await?
+        {
+            hold.state = "held".into();
+            self.store
+                .update_hold(&self.account_id, hold, "releasing")
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn holds_view(&self, state: Option<&str>) -> Result<Value> {
+        if self.judge_setup.is_none() {
+            return Err(no_judge());
+        }
+        let endpoints = self.endpoints().await?;
+        let holds = self.store.holds(&self.account_id, state, 200).await?;
+        Ok(
+            json!({"holds":holds.iter().map(|h|hold_view(&self.handle,&endpoints,h)).collect::<Vec<_>>()}),
+        )
+    }
+
+    /// Delivers a held message as its sender, as stored or redacted: every check of a send runs again.
+    pub(super) async fn hold_release(&mut self, id: &str, redacted: bool, by: &str) -> Result<Value> {
+        if self.judge_setup.is_none() {
+            return Err(no_judge());
+        }
+        let now = crate::now_ms();
+        let Some(mut hold) = self
+            .store
+            .hold(&self.account_id, id)
+            .await?
+            .filter(|h| h.state == "held" && h.expires_at > now)
+        else {
+            return Err(no_hold(id));
+        };
+        let held = hold.clone();
+        hold.state = "releasing".into();
+        if !self
+            .store
+            .update_hold(&self.account_id, hold.clone(), "held")
+            .await?
+        {
+            return Err(no_hold(id));
+        }
+        let params = parsed(&hold.params)?;
+        let verdict = parsed(&hold.verdict)?;
+        let mut sent = params.clone();
+        let mut redactions = None;
+        if redacted {
+            let spans: Vec<Redaction> = serde_json::from_value(verdict["redactions"].clone())
+                .unwrap_or_default();
+            let applied = apply_redactions(params["body"].as_str().unwrap_or(""), &spans);
+            if applied.n == 0 {
+                self.store
+                    .update_hold(&self.account_id, held, "releasing")
+                    .await?;
+                return Err(invalid(&format!(
+                    "hold {id} has no redactions: release it as it is or refuse it"
+                )));
+            }
+            sent["body"] = json!(applied.text);
+            redactions = Some(json!({"n":applied.n,"kinds":applied.kinds}));
+        }
+        let origin = parsed(&hold.origin)?;
+        let conn = Connection {
+            machine: string(&origin, "machine").into(),
+            tty: origin["tty"] == true,
+            ..Connection::default()
+        };
+        let mut result = match self
+            .send_message(&conn, &hold.from_ep, &sent, 0, false)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                self.store
+                    .update_hold(&self.account_id, held, "releasing")
+                    .await?;
+                return Err(error);
+            }
+        };
+        if let Some(redactions) = &redactions {
+            result["redacted"] = redactions.clone();
+        }
+        self.judge_remember(&hold.from_ep, &params, &result).await?;
+        let mut detail = stored_detail(&hold)?;
+        self.resolve_hold(hold.clone(), "released", Some(by), "releasing")
+            .await?;
+        detail["by"] = json!(by);
+        detail["action"] = json!(if redactions.is_some() {
+            "release_redacted"
+        } else {
+            "release"
+        });
+        if let Some(redactions) = redactions {
+            detail["redacted"] = redactions;
+        }
+        self.judge_audit("judge_override", &hold.from_ep, Some(id), detail)
+            .await?;
+        self.judge_notice(
+            &hold.from_ep,
+            &format!(
+                "relay: your message held for review as {id} was released by your human{} and delivered as {}",
+                if redacted { " with redactions" } else { "" },
+                string(&result, "id")
+            ),
+        )
+        .await?;
+        Ok(result)
+    }
+
+    /// Refuses a held message: it is never delivered, and its sender hears the reviewer's reason.
+    pub(super) async fn hold_refuse(&mut self, id: &str, reason: &str, by: &str) -> Result<Value> {
+        if self.judge_setup.is_none() {
+            return Err(no_judge());
+        }
+        self.expire_holds(crate::now_ms()).await?;
+        let Some(hold) = self
+            .store
+            .hold(&self.account_id, id)
+            .await?
+            .filter(|h| h.state == "held")
+        else {
+            return Err(no_hold(id));
+        };
+        let mut detail = stored_detail(&hold)?;
+        self.resolve_hold(hold.clone(), "refused", Some(by), "held")
+            .await?;
+        detail["by"] = json!(by);
+        detail["action"] = json!("refuse");
+        detail["reason"] = json!(reason);
+        self.judge_audit("judge_override", &hold.from_ep, Some(id), detail)
+            .await?;
+        self.judge_notice(
+            &hold.from_ep,
+            &format!(
+                "relay: your message held for review as {id} was refused by your human: {reason}"
+            ),
+        )
+        .await?;
+        let endpoints = self.endpoints().await?;
+        let resolved = self
+            .store
+            .hold(&self.account_id, id)
+            .await?
+            .ok_or_else(|| no_hold(id))?;
+        Ok(hold_view(&self.handle, &endpoints, &resolved))
+    }
+
+    /// Marks a hold resolved and purges its body and the judge's quotes of it.
+    async fn resolve_hold(&self, mut hold: Hold, state: &str, by: Option<&str>, expect: &str) -> Result<()> {
+        let mut params = parsed(&hold.params)?;
+        let body = params
+            .as_object_mut()
+            .and_then(|p| p.remove("body"))
+            .unwrap_or(Value::Null);
+        let body = body.as_str().unwrap_or("");
+        params["bytes"] = json!(body.len());
+        params["sha256"] = json!(hash(body));
+        let mut verdict = parsed(&hold.verdict)?;
+        verdict["redactions"] = json!(
+            verdict["redactions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| json!({"kind":r["kind"]}))
+                .collect::<Vec<_>>()
+        );
+        hold.params = params.to_string();
+        hold.verdict = verdict.to_string();
+        hold.state = state.into();
+        hold.by = by.map(str::to_owned);
+        hold.resolved_at = Some(crate::now_ms());
+        hold.review = None;
+        if !self
+            .store
+            .update_hold(&self.account_id, hold.clone(), expect)
+            .await?
+        {
+            return Err(no_hold(&hold.id));
+        }
+        Ok(())
+    }
+
+    async fn expire_holds(&self, now: i64) -> Result<()> {
+        for hold in self.store.due_holds(&self.account_id, now).await? {
+            if hold.expires_at > now {
+                continue;
+            }
+            let detail = stored_detail(&hold)?;
+            if self.resolve_hold(hold.clone(), "expired", None, "held").await.is_err() {
+                continue;
+            }
+            self.judge_audit("judge_expire", &hold.from_ep, Some(&hold.id), detail)
+                .await?;
+            self.judge_notice(
+                &hold.from_ep,
+                &format!(
+                    "relay: your message held for review as {} expired without review and was not delivered",
+                    hold.id
+                ),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Expires holds past their message's time to live, applies reviews a reviewer left in the store, and drops resolved holds past
+    /// the audit window.
+    pub(super) async fn judge_sweep(&mut self, now: i64) -> Result<()> {
+        self.expire_holds(now).await?;
+        for hold in self.store.due_holds(&self.account_id, now).await? {
+            let Some(review) = hold
+                .review
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<Review>(r).ok())
+                .filter(|r| r.failed.is_none())
+            else {
+                continue;
+            };
+            let applied = if review.action == "release" {
+                self.hold_release(&hold.id, review.redacted, &review.by)
+                    .await
+                    .map(|_| ())
+            } else {
+                self.hold_refuse(&hold.id, review.reason.as_deref().unwrap_or(""), &review.by)
+                    .await
+                    .map(|_| ())
+            };
+            if let Err(error) = applied
+                && let Some(mut current) = self.store.hold(&self.account_id, &hold.id).await?
+                && current.state == "held"
+            {
+                current.review = Some(
+                    json!(Review {
+                        failed: Some(json!({"code":error.code,"message":error.message})),
+                        ..review
+                    })
+                    .to_string(),
+                );
+                self.store
+                    .update_hold(&self.account_id, current, "held")
+                    .await?;
+            }
+        }
+        self.store
+            .purge_holds(
+                &self.account_id,
+                now - LIMITS.audit_keep_s as i64 * 1000,
+                now - LIMITS.idempotency_s as i64 * 1000,
+            )
+            .await?;
+        self.judge.sweep(now);
+        Ok(())
+    }
+}
+
+impl Hub {
+    async fn judge_account(&self, account: &Account) -> Arc<Mutex<AccountHub>> {
+        self.account_by_id(&account.id, &account.handle).await
+    }
+    /// The account's held messages, newest first, without bodies. This is a host API.
+    pub async fn judge_holds(
+        &self,
+        account: &Account,
+        state: Option<&str>,
+    ) -> std::result::Result<Value, Value> {
+        let hub = self.judge_account(account).await;
+        let mut local = hub.lock().await;
+        let result = async {
+            local.initialize().await?;
+            local.holds_view(state).await
+        }
+        .await;
+        result.map_err(|e| e.wire())
+    }
+    /// Releases a held message as its sender. This is a host API.
+    pub async fn judge_release(
+        &self,
+        account: &Account,
+        id: &str,
+        redacted: bool,
+        by: &str,
+    ) -> std::result::Result<Value, Value> {
+        let hub = self.judge_account(account).await;
+        let mut local = hub.lock().await;
+        let result = async {
+            local.initialize().await?;
+            let result = local.hold_release(id, redacted, by).await?;
+            local.surface().await?;
+            Ok(result)
+        }
+        .await;
+        result.map_err(|e: Error| e.wire())
+    }
+    /// Refuses a held message with the reviewer's reason. This is a host API.
+    pub async fn judge_refuse(
+        &self,
+        account: &Account,
+        id: &str,
+        reason: &str,
+        by: &str,
+    ) -> std::result::Result<Value, Value> {
+        let hub = self.judge_account(account).await;
+        let mut local = hub.lock().await;
+        let result = async {
+            local.initialize().await?;
+            local.hold_refuse(id, reason, by).await
+        }
+        .await;
+        result.map_err(|e| e.wire())
+    }
+}

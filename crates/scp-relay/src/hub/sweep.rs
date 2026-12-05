@@ -5,6 +5,9 @@ impl AccountHub {
         if self.sweep_wakes(now).await.is_err() {
             tracing::warn!("machine wake sweep unavailable");
         }
+        if self.judge_sweep(now).await.is_err() {
+            tracing::warn!("judge hold sweep unavailable");
+        }
         self.store.xprune(&self.account_id).await?;
         self.xcounters
             .true_up(self.store.as_ref(), &self.account_id, now, None)

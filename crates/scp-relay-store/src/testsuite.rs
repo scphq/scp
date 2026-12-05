@@ -701,6 +701,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     reply_suite(s.clone()).await;
     hub_suite(s.clone()).await;
     limits_suite(s.clone()).await;
+    judge_suite(s.clone()).await;
 }
 async fn reply_suite(s: Arc<dyn RelayStore>) {
     let mut request = message("asked");
@@ -1802,6 +1803,104 @@ async fn credential_counts_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(s.credential_counts("a", 49).await.unwrap(), (0, 0));
 }
 
+async fn judge_suite(s: Arc<dyn RelayStore>) {
+    assert!(!s.judge_enabled("a").await.unwrap());
+    s.set_judge_enabled("a", true, 5).await.unwrap();
+    assert!(s.judge_enabled("a").await.unwrap());
+    assert!(!s.judge_enabled("b").await.unwrap());
+    let held = |id: &str, at: i64| Hold {
+        id: id.into(),
+        from_ep: "ep1".into(),
+        client_id: Some(format!("c-{id}")),
+        params: "{\"body\":\"x\"}".into(),
+        origin: "{}".into(),
+        verdict: "{}".into(),
+        created_at: at,
+        expires_at: at + 100,
+        state: "held".into(),
+        by: None,
+        resolved_at: None,
+        review: None,
+    };
+    s.put_hold("a", held("h1", 10)).await.unwrap();
+    s.put_hold("a", held("h2", 20)).await.unwrap();
+    assert!(matches!(
+        s.put_hold("a", held("h1", 30)).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(s.hold("b", "h1").await.unwrap().is_none());
+    let listed: Vec<_> = s
+        .holds("a", None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    assert_eq!(listed, ["h2", "h1"]);
+    assert_eq!(s.holds("a", Some("refused"), 10).await.unwrap(), vec![]);
+    assert_eq!(s.holds("a", None, 1).await.unwrap().len(), 1);
+    assert_eq!(
+        s.waiting_hold("a", "ep1", "c-h1").await.unwrap().unwrap().id,
+        "h1"
+    );
+    assert!(s.waiting_hold("a", "ep2", "c-h1").await.unwrap().is_none());
+    let mut claimed = held("h1", 10);
+    claimed.state = "releasing".into();
+    assert!(s.update_hold("a", claimed.clone(), "held").await.unwrap());
+    assert!(!s.update_hold("a", claimed.clone(), "held").await.unwrap());
+    assert_eq!(s.due_holds("a", 1000).await.unwrap().len(), 1);
+    let mut reviewed = held("h2", 20);
+    reviewed.review = Some("{\"action\":\"refuse\"}".into());
+    assert!(s.update_hold("a", reviewed, "held").await.unwrap());
+    assert_eq!(s.due_holds("a", 0).await.unwrap()[0].id, "h2");
+    assert_eq!(
+        s.review_accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>(),
+        ["a"]
+    );
+    let mut resolved = claimed;
+    resolved.state = "released".into();
+    resolved.by = Some("owner".into());
+    resolved.resolved_at = Some(50);
+    resolved.params = "{\"bytes\":1}".into();
+    assert!(s.update_hold("a", resolved.clone(), "releasing").await.unwrap());
+    assert_eq!(s.hold("a", "h1").await.unwrap(), Some(resolved));
+    assert!(s.waiting_hold("a", "ep1", "c-h1").await.unwrap().is_none());
+    s.put_judge_sent("a", "ep1", "c1", "f1", "{\"id\":\"m1\"}", 40)
+        .await
+        .unwrap();
+    s.put_judge_sent("a", "ep1", "c1", "f2", "{\"id\":\"m2\"}", 45)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.judge_sent("a", "ep1", "c1", 0).await.unwrap(),
+        Some(("f2".into(), "{\"id\":\"m2\"}".into()))
+    );
+    assert!(s.judge_sent("a", "ep1", "c1", 45).await.unwrap().is_none());
+    assert!(s.judge_sent("b", "ep1", "c1", 0).await.unwrap().is_none());
+    s.purge_holds("a", 50, 45).await.unwrap();
+    assert!(s.hold("a", "h1").await.unwrap().is_none());
+    assert!(s.hold("a", "h2").await.unwrap().is_some());
+    assert!(s.judge_sent("a", "ep1", "c1", 0).await.unwrap().is_none());
+    s.hub_write(
+        "a",
+        HubWrite {
+            purge: true,
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(s.hold("a", "h2").await.unwrap().is_none());
+    assert!(s.judge_enabled("a").await.unwrap());
+    s.set_judge_enabled("a", false, 6).await.unwrap();
+    assert!(!s.judge_enabled("a").await.unwrap());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1862,7 +1961,7 @@ mod tests {
                     .fetch_one($pool)
                     .await
                     .unwrap(),
-                5
+                6
             );
             for table in ["device_codes", "credentials", "members", "accounts"] {
                 sqlx::query(&format!("DELETE FROM {table}"))
@@ -1960,3 +2059,4 @@ mod tests {
         task.unwrap();
     }
 }
+

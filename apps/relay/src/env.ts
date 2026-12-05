@@ -24,6 +24,8 @@ export interface Env {
   JUDGE_PROVIDER?: string;
   /** the model name at JUDGE_PROVIDER; without it, or without a key, no org is judged */
   JUDGE_MODEL?: string;
+  /** an OpenAI- or Anthropic-shaped API base in place of JUDGE_PROVIDER's public one: https, or http to a loopback host */
+  JUDGE_BASE_URL?: string;
 }
 
 export type Role = "owner" | "admin" | "member";
