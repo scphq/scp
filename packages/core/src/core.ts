@@ -4808,7 +4808,7 @@ export class RelayCore {
     this.sql.all(
       `DELETE FROM endpoints WHERE kind = 'agent' AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
        AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL)
-       AND id NOT IN (SELECT spawner FROM spawn_via)`,
+       AND id NOT IN (SELECT spawner FROM spawn_via) AND NOT (${this.purgeKeeps()})`,
       now - LIMITS.handleBoundS * 1000,
     )
     this.sql.all(`DELETE FROM audit WHERE at <= ${SQL_NOW_MS} - ${LIMITS.auditKeepS * 1000}`)
@@ -6882,6 +6882,11 @@ export class RelayCore {
       sql: "MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0)) >= ?",
       params: [since],
     }
+  }
+
+  /** an SQL condition over `endpoints` for the idle rows {@link sweep} keeps anyway: a subclass's rows that still hold something of their own */
+  protected purgeKeeps(): string {
+    return "0"
   }
 
   /** a further SQL condition for {@link recent}: a subclass's rows that list as hibernated by a column of its own */

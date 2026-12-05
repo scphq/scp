@@ -229,6 +229,10 @@ impl Database {
                     "0006_judge",
                     include_str!("../migrations/sqlite/0006_judge.sql"),
                 ),
+                (
+                    "0007_xinbox_endpoint_ids",
+                    include_str!("../migrations/sqlite/0007_xinbox_endpoint_ids.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -254,6 +258,10 @@ impl Database {
                 (
                     "0006_judge",
                     include_str!("../migrations/postgres/0006_judge.sql"),
+                ),
+                (
+                    "0007_xinbox_endpoint_ids",
+                    include_str!("../migrations/postgres/0007_xinbox_endpoint_ids.sql"),
                 ),
             ],
         };
@@ -1285,7 +1293,7 @@ impl<T: Backend> RelayStore for T {
         now: i64,
         limit: usize,
     ) -> Result<Vec<Delivery>> {
-        self.db().rows("SELECT d.seq,d.message_id,d.endpoint,d.expires_at,d.acked_at,d.rejected_at,d.rejection,d.state FROM deliveries d JOIN endpoints e ON e.account_id=d.account_id AND e.id=d.endpoint LEFT JOIN xinbox x ON x.account_id=d.account_id AND x.seq=d.seq WHERE d.account_id=$1 AND e.machine=$2 AND e.token_hash IS NULL AND ((x.seq IS NULL AND d.seq>$3) OR (x.seq>$6 AND x.endpoint=e.machine || '/' || e.handle AND EXISTS (SELECT 1 FROM contacts c WHERE c.account_id=x.account_id AND c.peer_id=x.from_account AND c.state='active' AND c.dir!='out'))) AND d.expires_at>$4 AND d.acked_at IS NULL AND d.rejected_at IS NULL ORDER BY d.seq LIMIT $5",args![a,machine,after,now,limit.clamp(1,200) as i64,xafter]).await?.iter().map(delivery).collect()
+        self.db().rows("SELECT d.seq,d.message_id,d.endpoint,d.expires_at,d.acked_at,d.rejected_at,d.rejection,d.state FROM deliveries d JOIN endpoints e ON e.account_id=d.account_id AND e.id=d.endpoint LEFT JOIN xinbox x ON x.account_id=d.account_id AND x.seq=d.seq WHERE d.account_id=$1 AND e.machine=$2 AND e.token_hash IS NULL AND ((x.seq IS NULL AND d.seq>$3) OR (x.seq>$6 AND x.endpoint=e.id AND EXISTS (SELECT 1 FROM contacts c WHERE c.account_id=x.account_id AND c.peer_id=x.from_account AND c.state='active' AND c.dir!='out'))) AND d.expires_at>$4 AND d.acked_at IS NULL AND d.rejected_at IS NULL ORDER BY d.seq LIMIT $5",args![a,machine,after,now,limit.clamp(1,200) as i64,xafter]).await?.iter().map(delivery).collect()
     }
     async fn thread_member(&self, a: &str, thread: &str, endpoint: &str) -> Result<bool> {
         Ok(!self.db().rows("SELECT 1 FROM messages m WHERE m.account_id=$1 AND m.thread=$2 AND (m.from_ep=$3 OR EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=m.account_id AND d.message_id=m.id AND d.endpoint=$3)) LIMIT 1",args![a,thread,endpoint]).await?.is_empty())
@@ -1347,10 +1355,10 @@ impl<T: Backend> RelayStore for T {
         now: i64,
         limit: usize,
     ) -> Result<Vec<Delivery>> {
-        self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND seq>$3 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$4 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.machine || '/' || e.handle)) ORDER BY seq LIMIT $5", args![a,e,after,now,limit.clamp(1,200) as i64]).await?.iter().map(delivery).collect()
+        self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND seq>$3 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$4 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id)) ORDER BY seq LIMIT $5", args![a,e,after,now,limit.clamp(1,200) as i64]).await?.iter().map(delivery).collect()
     }
     async fn open_delivery_count(&self, a: &str, e: &str, now: i64) -> Result<i64> {
-        self.db().rows("SELECT COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.machine || '/' || e.handle))", args![a,e,now]).await?[0].int("n")
+        self.db().rows("SELECT COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id))", args![a,e,now]).await?[0].int("n")
     }
     async fn reply_delivery(
         &self,

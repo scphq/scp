@@ -193,6 +193,7 @@ const XACCT_MIGRATION = [
   `CREATE TABLE IF NOT EXISTS xcursor (endpoint TEXT PRIMARY KEY, acked_seq INTEGER NOT NULL, at INTEGER, old_seq INTEGER, old_at INTEGER) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS xstate (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS xcounters (contact TEXT PRIMARY KEY, day INTEGER, sent INTEGER, at INTEGER) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS xinbox_endpoint ON xinbox (endpoint, seq)`,
 ]
 
 /**
@@ -211,6 +212,7 @@ export interface XInboxRow {
   id: string
   from_account: string
   client_id: string
+  /** the id of the mirrored row it was delivered to, which a rename keeps and a new holder of the handle does not get */
   endpoint: string
   /** the sender's address in its account */
   sender: string
@@ -321,7 +323,27 @@ export class FederatedCore extends RelayCore {
     this.sql.all(`CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS endpoints_waking ON endpoints (waking_until) WHERE waking_until IS NOT NULL`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS deliveries_unacked ON deliveries (expires_at, endpoint) WHERE acked_at IS NULL`)
-    if (this.xinbox) for (const statement of XACCT_MIGRATION) this.sql.all(statement)
+    if (this.xinbox) {
+      for (const statement of XACCT_MIGRATION) this.sql.all(statement)
+      this.migrateXinboxIds()
+    }
+  }
+
+  /** xinbox and xcursor rows keyed by `<machine>/<handle>`, from before they were keyed by endpoint id, moved to the row holding it */
+  private migrateXinboxIds(): void {
+    const name = "xinbox_endpoint_ids"
+    if (one(this.sql, `SELECT name FROM relay_migrations WHERE name = ?`, name)) return
+    for (const table of ["xinbox", "xcursor"])
+      this.sql.all(
+        `UPDATE ${table} SET endpoint = (SELECT e.id FROM endpoints e WHERE e.remote = ${table}.endpoint)
+         WHERE endpoint IN (SELECT remote FROM endpoints WHERE remote IS NOT NULL)`,
+      )
+    this.sql.all(`INSERT INTO relay_migrations (name, at) VALUES (?, ?)`, name, this.now())
+  }
+
+  /** a row that cross-account mail was delivered to stays while xinbox keeps that mail, so the mail never outlives the row it follows */
+  protected override purgeKeeps(): string {
+    return this.xinbox ? "id IN (SELECT endpoint FROM xinbox)" : "0"
   }
 
   protected override unreadCounts(now: number): { endpoint: string; n: number }[] {
@@ -1157,7 +1179,7 @@ export class FederatedCore extends RelayCore {
     )
     if (options.queue && this.xinbox) {
       this.xfloor()
-      this.sql.all(`DELETE FROM xinbox WHERE endpoint >= ? AND endpoint < ?`, ...prefixRange(`${machine}/`))
+      this.sql.all(`DELETE FROM xinbox WHERE endpoint IN (SELECT value FROM json_each(?))`, JSON.stringify(rows.map((row) => row.id)))
     }
     if (options.queue) {
       for (const { id } of rows) {
@@ -1444,7 +1466,7 @@ export class FederatedCore extends RelayCore {
         }),
       )
     if (!this.xinbox) return deliveries
-    const others = this.xinboxPage(`x.endpoint >= ? AND x.endpoint < ? AND x.seq > ?`, [...prefixRange(`${machine}/`), xafter], limit)
+    const others = this.xinboxPage(`e.remote >= ? AND e.remote < ? AND x.seq > ?`, [...prefixRange(`${machine}/`), xafter], limit)
     return others.length ? [...deliveries, ...others].sort((a, b) => a.seq - b.seq).slice(0, limit) : deliveries
   }
 
@@ -1570,7 +1592,7 @@ export class FederatedCore extends RelayCore {
       .map((row) => this.xview(row))
   }
 
-  /** the xinbox row `id` delivered to `<machine>/<handle>`, or null */
+  /** the xinbox row `id` delivered to the endpoint `endpoint` (an id), or null */
   xreceived(endpoint: string, id: string): XInboxRow | null {
     return this.xinbox ? (one<XInboxRow>(this.sql, `SELECT * FROM xinbox WHERE endpoint = ? AND id = ?`, endpoint, id) ?? null) : null
   }
@@ -1623,7 +1645,7 @@ export class FederatedCore extends RelayCore {
       this.sql,
       `SELECT (SELECT COUNT(*) FROM xinbox x WHERE x.endpoint = ? AND x.expires_at > ? AND x.seq > COALESCE((SELECT acked_seq FROM xcursor WHERE endpoint = x.endpoint), 0))
          + (SELECT COUNT(*) FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ?) AS n`,
-      endpoint.remote,
+      endpoint.id,
       now,
       endpoint.id,
       now,
@@ -1697,7 +1719,7 @@ export class FederatedCore extends RelayCore {
     if (!this.xfrom?.size) return []
     return this.sql
       .all<{ seq: number; endpoint: string; message: string; recipient: string }>(
-        `SELECT x.seq AS seq, x.endpoint AS endpoint, x.message AS message, e.id AS recipient FROM xinbox x JOIN endpoints e ON e.remote = x.endpoint AND e.token_hash IS NULL
+        `SELECT x.seq AS seq, e.remote AS endpoint, x.message AS message, e.id AS recipient FROM xinbox x JOIN endpoints e ON e.id = x.endpoint AND e.remote IS NOT NULL AND e.token_hash IS NULL
          WHERE ${where} AND x.expires_at > ? AND x.from_account IN (SELECT value FROM json_each(?))
          AND x.seq > COALESCE((SELECT acked_seq FROM xcursor WHERE endpoint = x.endpoint), 0) ORDER BY x.seq LIMIT ?`,
         ...params,
@@ -1708,13 +1730,14 @@ export class FederatedCore extends RelayCore {
       .map((row) => ({ seq: row.seq, endpoint: row.endpoint, recipient: row.recipient, mirrored: true, message: JSON.parse(row.message) as Envelope }))
   }
 
-  /** the endpoint of an unacked xinbox seq of `machine`, or null */
+  /** the endpoint id of an unacked xinbox seq of `machine`'s mirrored rows, or null */
   private ownXinbox(machine: string, seq: number): string | null {
     if (!this.xinbox) return null
     return (
       one<{ endpoint: string }>(
         this.sql,
-        `SELECT x.endpoint AS endpoint FROM xinbox x WHERE x.seq = ? AND x.endpoint >= ? AND x.endpoint < ? AND x.seq > COALESCE((SELECT acked_seq FROM xcursor WHERE endpoint = x.endpoint), 0)`,
+        `SELECT x.endpoint AS endpoint FROM xinbox x JOIN endpoints e ON e.id = x.endpoint WHERE x.seq = ? AND e.remote >= ? AND e.remote < ? AND e.token_hash IS NULL
+         AND x.seq > COALESCE((SELECT acked_seq FROM xcursor WHERE endpoint = x.endpoint), 0)`,
         seq,
         ...prefixRange(`${machine}/`),
       )?.endpoint ?? null
@@ -1766,7 +1789,7 @@ export class FederatedCore extends RelayCore {
     let xinbox = 0
     if (this.xinbox) {
       this.xfloor()
-      xinbox = this.sql.all(`DELETE FROM xinbox WHERE endpoint = ? RETURNING seq`, row.remote).length
+      xinbox = this.sql.all(`DELETE FROM xinbox WHERE endpoint = ? RETURNING seq`, row.id).length
     }
     const deliveries = this.sql.all(`DELETE FROM deliveries WHERE endpoint = ? RETURNING seq`, row.id).length
     this.audit("mirror_reset", row.id, null, { target: row.remote, xinbox, deliveries })

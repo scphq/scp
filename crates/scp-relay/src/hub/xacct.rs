@@ -161,8 +161,8 @@ fn allowlisted(allow: &[XAllow], e: &Endpoint) -> bool {
         }
     })
 }
-fn grant(key: &str, id: &str, address: &str, peer: &str, expiry: i64) -> String {
-    crate::hash(&format!("{key}|{id}|{address}|{peer}|{expiry}|{key}"))
+fn grant(key: &str, id: &str, endpoint: &str, peer: &str, expiry: i64) -> String {
+    crate::hash(&format!("{key}|{id}|{endpoint}|{peer}|{expiry}|{key}"))
 }
 fn same_secret(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
@@ -420,7 +420,7 @@ impl AccountHub {
                 .into_iter()
                 .find(|x| {
                     x.id == *id
-                        && x.endpoint == remote(sender)
+                        && x.endpoint == sender.id
                         && x.from_account == contact.peer_id
                         && serde_json::from_str::<Value>(&x.message)
                             .ok()
@@ -528,7 +528,7 @@ impl AccountHub {
                     .as_ref()
                     .filter(|x| x.grant.is_some())
                     .map(|x| x.expires_at),
-                grant: Some(grant(&key, &id, &own, &contact.peer_id, expiry)),
+                grant: Some(grant(&key, &id, &sender.id, &contact.peer_id, expiry)),
                 limits: contact.config.limits.clone().filter(|l| {
                     l.per_minute.is_some() || l.per_hour.is_some() || l.per_day.is_some()
                 }),
@@ -654,7 +654,7 @@ impl AccountHub {
             .zip(msg.reply_grant_expires_at)
             .is_some_and(|((id, g), expiry)| {
                 expiry > crate::now_ms()
-                    && same_secret(g, &grant(&key, id, &address, from_account, expiry))
+                    && same_secret(g, &grant(&key, id, &target.id, from_account, expiry))
             });
         if !granted && !scope::cross_allowed(target, "in", &contact.peer_handle, &rows) {
             return Err(missing());
@@ -769,7 +769,7 @@ impl AccountHub {
                 XInbox {
                     seq: 0,
                     id: msg.id.clone(),
-                    endpoint: remote(target),
+                    endpoint: target.id.clone(),
                     from_account: from_account.into(),
                     sender: msg.from.address.clone(),
                     client_id: msg.client_id.clone(),
@@ -796,7 +796,7 @@ impl AccountHub {
             .filter(|c| c.role == "bridge" && c.subscribed && c.machine == target.machine)
         {
             if let Some(socket) = &c.socket {
-                socket.send(json!({"jsonrpc":"2.0","method":"deliver","params":{"seq":x.seq,"endpoint":x.endpoint,"message":envelope}}).to_string());
+                socket.send(json!({"jsonrpc":"2.0","method":"deliver","params":{"seq":x.seq,"endpoint":remote(target),"message":envelope}}).to_string());
                 pushed = true;
             }
         }
@@ -829,7 +829,7 @@ impl AccountHub {
         let inbox = self.store.xinbox(&self.account_id).await?;
         let (minute, hour, day) =
             xcounters::caps(&self.limits, c.config.limits.as_ref(), msg.limits.as_ref());
-        let to = remote(target);
+        let to = &target.id;
         for (cap, ms, unit) in [(minute, 60_000, "minute"), (hour, 3_600_000, "hour")] {
             if cap == i64::MAX {
                 continue;
@@ -839,7 +839,7 @@ impl AccountHub {
                 .filter(|x| {
                     x.from_account == peer
                         && x.sender == msg.from.address
-                        && x.endpoint == to
+                        && x.endpoint == *to
                         && x.at > now - ms
                 })
                 .map(|x| x.at)
@@ -869,7 +869,7 @@ impl AccountHub {
         if let Some(limit) = self.limits.cap("threadMax")
             && inbox
                 .iter()
-                .filter(|x| x.endpoint == to && x.thread == msg.thread)
+                .filter(|x| x.endpoint == *to && x.thread == msg.thread)
                 .count() as u64
                 >= limit
         {
@@ -897,7 +897,7 @@ impl AccountHub {
         // Include retained unread receipts even when a contact was just revoked.
         let cross = inbox
             .iter()
-            .filter(|x| x.endpoint == to && !x.acked && x.expires_at > now)
+            .filter(|x| x.endpoint == *to && !x.acked && x.expires_at > now)
             .count() as i64;
         let local = self
             .store
