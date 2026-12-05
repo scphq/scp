@@ -473,6 +473,13 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn put_endpoint(&self, account_id: &str, endpoint: Endpoint) -> Result<()>;
     /// List endpoints, optionally for one machine, ordered by machine/handle/id.
     async fn endpoints(&self, account_id: &str, machine: Option<&str>) -> Result<Vec<Endpoint>>;
+    /// The endpoints, optionally of one machine, whose fields hold a non-null `waking_until`, ordered by
+    /// machine/handle/id: what a wake that ends has to clear, read without the account's other rows.
+    async fn endpoints_waking(
+        &self,
+        account_id: &str,
+        machine: Option<&str>,
+    ) -> Result<Vec<Endpoint>>;
     /// The endpoints of one machine under these handles, by the machine/handle index, ordered by
     /// handle; a handle no row holds is skipped.
     async fn endpoints_named(

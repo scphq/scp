@@ -1160,6 +1160,12 @@ impl<T: Backend> RelayStore for T {
     async fn endpoints(&self, a: &str, m: Option<&str>) -> Result<Vec<Endpoint>> {
         match m {Some(m)=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 ORDER BY machine,handle,id",args![a,m]).await,None=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 ORDER BY machine,handle,id",args![a]).await}
     }
+    async fn endpoints_waking(&self, a: &str, m: Option<&str>) -> Result<Vec<Endpoint>> {
+        match m {
+            Some(m) => self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 AND fields LIKE '%\"waking_until\":%' AND fields NOT LIKE '%\"waking_until\":null%' ORDER BY machine,handle,id", args![a, m]).await,
+            None => self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND fields LIKE '%\"waking_until\":%' AND fields NOT LIKE '%\"waking_until\":null%' ORDER BY machine,handle,id", args![a]).await,
+        }
+    }
     async fn endpoints_named(&self, a: &str, m: &str, handles: &[String]) -> Result<Vec<Endpoint>> {
         let mut rows = Vec::new();
         for chunk in handles.chunks(500) {
