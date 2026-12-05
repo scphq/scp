@@ -185,14 +185,16 @@ describe.each(["ts", "rust-sqlite"].filter((name) => targetNames.includes(name))
       expect(await target.judge("acme", true)).toMatchObject({ body: { enabled: true } });
       if (name === "rust-sqlite") {
         const linked = (await target.mint("acme", "owner", { device: true })).token;
+        const holds = () => fetch(`${target.url}/v1/dashboard/holds`, { headers: { authorization: `Bearer ${linked}` } });
         const wire = await Wire.connect(target.url, linked);
-        try {
-          await wire.hello({ machine: "gamma", bridge: true });
-          const response = await fetch(`${target.url}/v1/dashboard/holds`, { headers: { authorization: `Bearer ${linked}` } });
-          expect(response.status).toBe(403);
-        } finally {
-          await wire.close();
-        }
+        await wire.hello({ machine: "gamma", bridge: true });
+        expect((await holds()).status).toBe(403);
+        await wire.close();
+        const observer = await Wire.connect(target.url, linked);
+        await observer.hello({ observe: true });
+        await observer.result("machines_rm", { name: "gamma" });
+        await observer.close();
+        expect((await holds()).status).toBe(403);
       }
     });
   }, 60000);
