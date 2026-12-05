@@ -286,6 +286,11 @@ impl MuseHost {
         });
     }
 
+    /// whether `error` is the end of its pipes to muse serve, rather than a reply
+    pub fn closed_by(&self, error: &str) -> bool {
+        self.closed.borrow().as_deref() == Some(error)
+    }
+
     /// `message` with the JSON-RPC version first
     pub fn send(&self, message: Vec<(&str, Json)>) -> Result<(), String> {
         if let Some(error) = self.closed.borrow().clone() {
@@ -515,6 +520,9 @@ pub fn answer_request(host: &Rc<MuseHost>, message: &Json, output: &Rc<Spool>) {
     });
 }
 
+/// how long muse serve may take to exit once it closed its pipes, before it is stopped
+const CLOSED_EXIT: Duration = Duration::from_millis(2000);
+
 fn failure_head() -> String {
     format!("{CLI_NAME} muse: muse serve failed")
 }
@@ -604,8 +612,22 @@ impl Run<'_> {
             .map_err(|e| io_fail(e.to_string()))?;
         *self.unlaunch.borrow_mut() = Some(written);
         let started = tokio::select! {
-            session = self.session() => Some(session.map_err(io_fail)?),
+            session = self.session() => Some(session),
             _ = self.latch.done() => None,
+        };
+        let started = match started {
+            Some(Err(error)) if self.host.closed_by(&error) => {
+                if tokio::time::timeout(CLOSED_EXIT, self.latch.done())
+                    .await
+                    .is_err()
+                {
+                    self.server.terminate(TERMINATE_MS).await;
+                }
+                None
+            }
+            Some(Err(error)) => return Err(io_fail(error)),
+            Some(Ok(session)) => Some(session),
+            None => None,
         };
         if self.stopping.get() {
             return Ok(0);

@@ -168,6 +168,11 @@ export class MuseHost implements Transport {
     })
   }
 
+  /** whether `error` is the end of its pipes to muse serve, rather than a reply */
+  closedBy(error: unknown): boolean {
+    return this.closed !== undefined && error === this.closed
+  }
+
   close(error = new Error("muse serve closed")): void {
     this.closed ??= error
     for (const pending of this.pending.values()) {
@@ -258,6 +263,9 @@ export function answerRequest(host: Pick<MuseHost, "send" | "request">, message:
     })
     .catch((error: unknown) => log(`${CLI_NAME} muse: could not decline: ${String(error)}`))
 }
+
+/** how long muse serve may take to exit once it closed its pipes, before it is stopped */
+const CLOSED_EXIT_MS = 2000
 
 async function terminate(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null || !child.pid) return
@@ -362,7 +370,13 @@ export async function museCommand(args: string[]): Promise<number> {
           ? await host.request("session/resume", { commandId: uuidv7(), sessionId: launch.resume, excludeItems: true })
           : await host.request("session/start", { commandId: uuidv7(), approvalMode: launch.approvalMode, workspaceRoot: cwd })
         return (result.session as Json).sessionId as string
-      })(),
+      })().catch(async (error: unknown) => {
+        if (!host.closedBy(error)) throw error
+        const exited = await Promise.race([done.then(() => true), new Promise<false>((resolve) => setTimeout(() => resolve(false), CLOSED_EXIT_MS))])
+        if (!exited) await terminate(server)
+        await done
+        return undefined
+      }),
       done.then(() => undefined),
     ])
     if (stopping) return 0

@@ -1,14 +1,16 @@
 import { Database } from "bun:sqlite"
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test"
 import { spawn } from "node:child_process"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { type Broker, startBroker } from "@scp-dev/broker"
+import { ensureBuilt } from "./testing/fixtures"
 
 setDefaultTimeout(60_000)
 
 const ROWS = 6000
 const entry = join(import.meta.dir, "cli.ts")
+const node = Bun.which("node")
 let root: string
 let broker: Broker
 
@@ -59,4 +61,46 @@ test("status --json and the plain list reach a slow reader whole", async () => {
   expect((JSON.parse(status.text) as { endpoints: unknown[] }).endpoints.length).toBeGreaterThanOrEqual(ROWS)
   const plain = await slowRead(["list", "--all", "--human"])
   expect(plain.text.split("\n").filter((line) => line.includes("me/seeded-"))).toHaveLength(ROWS)
+})
+
+/** the CLI as a shell command line, under Bun and, when it is installed, under Node from the build */
+function runtimes(): [string, string][] {
+  const quote = (word: string) => `'${word.replaceAll("'", "'\\''")}'`
+  const bun = [process.execPath, "--no-env-file", entry].map(quote).join(" ")
+  if (!node) return [["bun", bun]]
+  ensureBuilt()
+  return [
+    ["bun", bun],
+    ["node", [node, join(import.meta.dir, "..", "dist", "cli.js")].map(quote).join(" ")],
+  ]
+}
+
+/** the exit code of the pipeline's first command, and what was left on stderr */
+async function piped(pipeline: string): Promise<{ code: number; stderr: string }> {
+  const status = join(root, `status-${crypto.randomUUID()}`)
+  const child = Bun.spawn(["bash", "-c", `${pipeline}; echo "\${PIPESTATUS[0]}" > '${status}'`], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "pipe",
+    env: { ...process.env, SCP_DIR: join(root, "state") },
+  })
+  const stderr = await new Response(child.stderr).text()
+  await child.exited
+  return { code: Number(readFileSync(status, "utf8").trim()), stderr }
+}
+
+test("a reader that stops after the first line ends the command quietly", async () => {
+  for (const [runtime, cli] of runtimes()) {
+    for (const args of ["list --all", "list --all --json --human", "status --json"]) {
+      const run = await piped(`${cli} ${args} | head -1 >/dev/null`)
+      expect({ runtime, args, ...run }).toEqual({ runtime, args, code: 0, stderr: "" })
+    }
+  }
+})
+
+test("an error keeps its exit code when the reader of stderr is gone", async () => {
+  for (const [runtime, cli] of runtimes()) {
+    const run = await piped(`${cli} send 2>&1 >/dev/null | (exec 0<&-; true)`)
+    expect({ runtime, code: run.code }).toEqual({ runtime, code: 125 })
+  }
 })
