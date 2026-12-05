@@ -964,3 +964,23 @@ async fn a_relay_sharing_the_store_cannot_bring_back_a_machine_another_released(
             .is_empty()
     );
 }
+
+#[test]
+fn a_released_machine_drops_its_cross_account_mail_by_endpoint_id() {
+    let mut changes = HubWrite::default();
+    AccountHub::retire(
+        vec![Endpoint {
+            id: "ep_root".into(),
+            machine: "desk".into(),
+            handle: "root".into(),
+            kind: "agent".into(),
+            token_hash: None,
+            last_seen: None,
+            created_at: 0,
+            fields: "{}".into(),
+        }],
+        true,
+        &mut changes,
+    );
+    assert_eq!(changes.drop_xinbox, vec!["ep_root".to_owned()]);
+}
