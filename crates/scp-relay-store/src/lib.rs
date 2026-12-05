@@ -281,7 +281,7 @@ pub struct HubWrite {
     /// deliveries and the rows stay.
     pub drop_unread: Vec<String>,
     /// Delete the cross-account inbox rows (and with them their reply grants) of these
-    /// endpoints, given as `<machine>/<handle>`, read or not.
+    /// endpoints, given by id, read or not.
     pub drop_xinbox: Vec<String>,
     /// Machine bindings to upsert, clearing their tombstones.
     pub machines: Vec<Machine>,

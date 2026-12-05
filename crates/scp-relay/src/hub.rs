@@ -335,9 +335,7 @@ impl AccountHub {
             f["presence"] = json!("offline");
             e.fields = f.to_string();
             if queue {
-                changes
-                    .drop_xinbox
-                    .push(format!("{}/{}", e.machine, e.handle));
+                changes.drop_xinbox.push(e.id.clone());
             }
             e.handle = format!("{GONE}{}", e.id);
             e.machine = String::new();
