@@ -70,6 +70,12 @@ impl AccountHub {
         let count = rows.len();
         let mut changes = HubWrite {
             remove_machines: vec![name.into()],
+            events: vec![super::audit(
+                "machine_release",
+                None,
+                Some(name),
+                json!({"machine":name,"endpoints":count}),
+            )],
             ..HubWrite::default()
         };
         Self::retire(rows, true, &mut changes);

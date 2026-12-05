@@ -8,6 +8,7 @@ impl AccountHub {
         let mut xendpoints = Vec::new();
         let mut changes = HubWrite::default();
         let now = crate::now_ms();
+        let mut local = 0;
         for mut e in self.endpoints().await?.into_iter().filter(|e| {
             if c.role == "bridge" {
                 e.machine == c.machine && e.token_hash.is_none()
@@ -22,6 +23,7 @@ impl AccountHub {
                     messages.push(self.delivery_value(&d, false).await?);
                     d.acked_at = Some(now);
                     changes.deliveries.push(d);
+                    local += 1;
                 }
             }
             if let Some(hop) = messages.iter().filter_map(|v| v["hop"].as_u64()).max() {
@@ -39,6 +41,18 @@ impl AccountHub {
                 e.fields = f.to_string();
                 changes.endpoints.push(e);
             }
+        }
+        if local > 0 {
+            changes.events.push(if c.role == "bridge" {
+                super::audit(
+                    "ack",
+                    None,
+                    None,
+                    json!({"machine":c.machine,"count":local}),
+                )
+            } else {
+                super::audit("ack", Some(&c.endpoint), None, json!({"count":local}))
+            });
         }
         let count = self
             .store
@@ -97,6 +111,12 @@ impl AccountHub {
                 d.rejection = Some(code.into());
                 let changes = HubWrite {
                     deliveries: vec![d],
+                    events: vec![super::audit(
+                        "reject",
+                        Some(&e.id),
+                        Some(&m.id),
+                        json!({"code":code,"machine":c.machine}),
+                    )],
                     ..HubWrite::default()
                 };
                 if let Some(sender) = rows

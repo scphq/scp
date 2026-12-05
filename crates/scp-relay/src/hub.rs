@@ -317,6 +317,25 @@ impl AccountHub {
         &self.handle
     }
 }
+/// An audit row of the hub's log, appended with the write that carries it.
+fn audit(
+    kind: &str,
+    endpoint: Option<&str>,
+    reference: Option<&str>,
+    detail: Value,
+) -> (scp_relay_store::EventLog, scp_relay_store::Event) {
+    (
+        scp_relay_store::EventLog::Audit,
+        scp_relay_store::Event {
+            id: 0,
+            at: crate::now_ms(),
+            kind: kind.into(),
+            endpoint: endpoint.map(str::to_owned),
+            reference: reference.map(str::to_owned),
+            detail: detail.to_string(),
+        },
+    )
+}
 /// How often maintenance sweeps every account's retention, expiries and idle state.
 const SWEEP_MS: i64 = 10 * 60_000;
 /// The handle prefix of a retired row.

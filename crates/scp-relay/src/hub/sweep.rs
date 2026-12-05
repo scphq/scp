@@ -104,6 +104,12 @@ impl AccountHub {
                 .await?;
             let mut changes = HubWrite {
                 remove_machines: vec![tomb.name.clone()],
+                events: vec![super::audit(
+                    "machine_forget",
+                    None,
+                    Some(&tomb.name),
+                    json!({"machine":tomb.name,"endpoints":endpoints.len()}),
+                )],
                 ..HubWrite::default()
             };
             Self::retire(endpoints, true, &mut changes);

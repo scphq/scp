@@ -354,8 +354,15 @@ impl AccountHub {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let sockets = ids.len();
         for id in ids {
             self.kick(&id, "the token was revoked", 1008).await;
+        }
+        if sockets > 0 {
+            let (log, event) = super::audit("revoke", None, None, json!({"sockets":sockets}));
+            self.store
+                .append_event(&self.account_id, log, event)
+                .await?;
         }
         revoke_tokens(self.store.as_ref(), &self.account_id, tokens).await
     }
@@ -378,9 +385,18 @@ pub(super) async fn revoke_tokens(
             user_id: Some(m.user_id),
             at: now,
         };
-        store
+        if store
             .release_machine(account_id, &m.name, &m.token_id, tombstone)
-            .await?;
+            .await?
+        {
+            let (log, event) = super::audit(
+                "machine_unbind",
+                None,
+                Some(&m.name),
+                json!({"machine":m.name}),
+            );
+            store.append_event(account_id, log, event).await?;
+        }
     }
     for token in tokens {
         let key = format!("denied:{token}");
