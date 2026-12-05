@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Subprocess } from "bun";
@@ -67,9 +67,41 @@ export async function command(args: string[], env: Record<string, string | undef
     await terminate(child);
   }
 }
+/** whether `pid` still runs */
+function running(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** a relay process this test process does not parent, so the runner, which kills its children on a test's timeout, leaves it to the target */
+type Relay = { pid: number; gone: () => boolean };
+
+async function terminateRelay(relay: Relay) {
+  if (relay.gone()) return;
+  const signal = (name: NodeJS.Signals) => {
+    try {
+      process.kill(relay.pid, name);
+    } catch {}
+  };
+  signal("SIGTERM");
+  const kill = Date.now() + 2000;
+  let killed = false;
+  while (!relay.gone()) {
+    if (!killed && Date.now() >= kill) {
+      signal("SIGKILL");
+      killed = true;
+    }
+    await Bun.sleep(20);
+  }
+}
+
 export class ProcessTarget implements Target {
   url = "";
-  private child?: Subprocess;
+  private relay?: Relay;
   private root = mkdtempSync(join(tmpdir(), "scp-conformance-target-"));
   private secret = crypto.randomUUID();
   private store = `sqlite://${join(this.root, "relay.db")}`;
@@ -129,13 +161,20 @@ export class ProcessTarget implements Target {
     for (const [key, value] of Object.entries(this.limits)) args.push("--limit", `${key}=${value}`);
     for (const [key, value] of Object.entries(this.wake).filter(([, value]) => typeof value !== "number" || Number.isFinite(value)))
       args.push("--wake", `${key}=${value}`);
-    const child = Bun.spawn(args, {
+    const pidFile = join(this.root, "relay.pid");
+    rmSync(pidFile, { force: true });
+    const child = Bun.spawn(["/bin/sh", "-c", '"$@" & echo $! > "$0"', pidFile, ...args], {
       env: { ...process.env, ...this.env, SCP_CONFORMANCE_ADMIN: this.secret },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     });
-    this.child = child;
+    const started = await child.exited;
+    if (started !== 0) throw new Error(`the relay did not start (${started})`);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    let closed = false;
+    const relay: Relay = { pid, gone: () => closed || !running(pid) };
+    this.relay = relay;
     let listening = "";
     let stderr = "";
     void new Response(child.stderr).text().then((text) => {
@@ -161,10 +200,11 @@ export class ProcessTarget implements Target {
           }
         }
       }
+      closed = true;
     })();
     this.url = await waitFor(
       () => {
-        if (child.exitCode !== null) throw new Error(`relay exited (${child.exitCode}): ${stderr}`);
+        if (relay.gone()) throw new Error(`relay exited: ${stderr}`);
         return listening;
       },
       `${this.name} listening`,
@@ -293,12 +333,12 @@ export class ProcessTarget implements Target {
   }
   async restart() {
     if (this.docker) return this.docker.restart();
-    if (this.child) await terminate(this.child);
+    if (this.relay) await terminateRelay(this.relay);
     await this.launch();
   }
   /** stops the relay process gracefully and keeps its data, for {@link resume} */
   async halt() {
-    if (this.child) await terminate(this.child);
+    if (this.relay) await terminateRelay(this.relay);
   }
   async resume() {
     await this.launch();
@@ -306,7 +346,7 @@ export class ProcessTarget implements Target {
   async stop() {
     try {
       if (this.docker) await this.docker.stop();
-      if (this.child) await terminate(this.child);
+      if (this.relay) await terminateRelay(this.relay);
     } finally {
       try {
         if (this.admin && this.database) await this.admin.unsafe(`DROP DATABASE IF EXISTS ${this.database} WITH (FORCE)`);
