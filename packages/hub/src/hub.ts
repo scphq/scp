@@ -2281,7 +2281,8 @@ export class RelayHub {
     const reset = fromAccountId === undefined ? null : this.wakeAdmitted(fromAccountId, recipient, now)
     if (reset !== null) {
       this.deps.log?.("relay_action", { account: this.account, machine, method: "machine_wake", code: "rate_limited" })
-      this.retryWake(machine, reset)
+      const pending = one<{ retry_at: number | null }>(this.deps.sql, `SELECT retry_at FROM machine_wakes WHERE machine = ?`, machine)?.retry_at ?? null
+      this.retryWake(machine, pending === null ? reset : Math.min(pending, reset))
       return
     }
     const fails = state?.fails ?? 0

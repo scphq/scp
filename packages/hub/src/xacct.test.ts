@@ -1117,6 +1117,11 @@ describe("machine waker for messages from other accounts", () => {
     await settle()
     expect(events).toEqual([])
     expect(retryAt(env)).toBe(start + 3_600_000)
+    env.bob.db.query(`UPDATE wake_limits SET since = ? WHERE key = ?`).run(start + 1_800_000, `account:${env.alice.id}`)
+    await env.alice.ok(env.laptop, "forward", forward("bob/desk/review", "capped later"))
+    await settle()
+    expect(retryAt(env)).toBe(start + 3_600_000)
+    env.bob.db.query(`UPDATE wake_limits SET since = ? WHERE key = ?`).run(start, `account:${env.alice.id}`)
     env.clock.now = start + 3_599_999
     await env.bob.hub.alarm(async () => true)
     await settle()

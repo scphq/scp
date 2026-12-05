@@ -383,7 +383,8 @@ impl AccountHub {
                 return Ok(false);
             }
             if let Some(reset) = self.wake_admitted(sender, recipient, now, seq).await? {
-                self.retry_wake(machine, reset).await?;
+                let at = state.retry_at.map_or(reset, |pending| pending.min(reset));
+                self.retry_wake(machine, at).await?;
                 return Ok(false);
             }
         }
