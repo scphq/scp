@@ -1766,6 +1766,16 @@ async fn xinbox_suite(s: Arc<dyn RelayStore>) {
     .await
     .unwrap();
     assert!(s.xinbox("xb").await.unwrap().is_empty());
+    s.put_endpoint(
+        "xb",
+        Endpoint {
+            id: "xkept".into(),
+            handle: "kept".into(),
+            ..e.clone()
+        },
+    )
+    .await
+    .unwrap();
     for (n, endpoint) in ["desk/root", "desk/kept"].into_iter().enumerate() {
         let mut m = message(&format!("msg_crossdrop{n}"));
         m.created_at = 90_000_000;
