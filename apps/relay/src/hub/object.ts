@@ -257,7 +257,7 @@ export class OrgHub extends DurableObject<Env> {
     }
     const socket = hubSocketOf(ws);
     if (!socket || !(await this.ready())) return;
-    await this.hub.message(socket, typeof message === "string" ? message : new TextDecoder().decode(message));
+    await this.hub.message(socket, message);
     await this.arm();
   }
 

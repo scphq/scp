@@ -250,6 +250,20 @@ pub struct Hold {
 /// One atomic account-state update. Endpoint removals also discard their deliveries.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
+    /// Machines that must still be bound, each to this credential when one is given;
+    /// otherwise the write is a Conflict and changes nothing. Checked first, under the
+    /// account's write lock, so a write built from an earlier read cannot bring back a
+    /// binding, its rows or its wake state that another relay process released since.
+    pub require_machines: Vec<(String, Option<String>)>,
+    /// Machines this credential may bind: each must be unbound or bound to it, else
+    /// the write is a Conflict and changes nothing.
+    pub own_machines: Vec<(String, String)>,
+    /// Endpoints, by id, that must still sit on this machine under this handle, else
+    /// the write is a Conflict and changes nothing.
+    pub require_endpoints: Vec<(String, String, String)>,
+    /// State keys that must still hold this value (None: be absent), else the write is
+    /// a Conflict and changes nothing.
+    pub require_states: Vec<(String, Option<String>)>,
     /// Clear all hub data for this account before applying other changes.
     pub purge: bool,
     /// Prune expired hub data at this caller-supplied time.
@@ -262,6 +276,13 @@ pub struct HubWrite {
     pub remove_endpoints: Vec<String>,
     /// Delete every delivery for these endpoints without deleting their rows.
     pub clear_inboxes: Vec<String>,
+    /// Delete the unacknowledged deliveries of these endpoints, then each of their
+    /// messages that is no request, has no delivery left and no reply. Acknowledged
+    /// deliveries and the rows stay.
+    pub drop_unread: Vec<String>,
+    /// Delete the cross-account inbox rows (and with them their reply grants) of these
+    /// endpoints, given as `<machine>/<handle>`, read or not.
+    pub drop_xinbox: Vec<String>,
     /// Machine bindings to upsert, clearing their tombstones.
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
@@ -317,6 +338,9 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn account(&self, handle: &str) -> Result<Option<Account>>;
     /// Accounts with persisted machine wake state, for resuming maintenance.
     async fn wake_accounts(&self) -> Result<Vec<Account>>;
+    /// Accounts holding any hub data (endpoints, machines, tombstones, messages, state
+    /// or judge holds), so maintenance reaches every one after a restart.
+    async fn hub_accounts(&self) -> Result<Vec<Account>>;
     /// Insert a member. Duplicate id or account/name is Conflict.
     async fn create_member(&self, member: Member) -> Result<()>;
     /// Return an existing account/name or insert the supplied member atomically.

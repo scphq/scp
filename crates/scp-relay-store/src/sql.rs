@@ -325,6 +325,56 @@ impl Transaction {
         .await
     }
     async fn hub_write(&mut self, a: &str, changes: HubWrite) -> Result<()> {
+        for (name, token) in &changes.require_machines {
+            let bound = match token {
+                Some(token) => {
+                    self.rows(
+                        "SELECT name FROM machines WHERE account_id=$1 AND name=$2 AND token_id=$3",
+                        args![a, name, token],
+                    )
+                    .await?
+                }
+                None => {
+                    self.rows(
+                        "SELECT name FROM machines WHERE account_id=$1 AND name=$2",
+                        args![a, name],
+                    )
+                    .await?
+                }
+            };
+            if bound.is_empty() {
+                return Err(StoreError::Conflict);
+            }
+        }
+        for (name, token) in &changes.own_machines {
+            let other = self
+                .rows(
+                    "SELECT name FROM machines WHERE account_id=$1 AND name=$2 AND token_id<>$3",
+                    args![a, name, token],
+                )
+                .await?;
+            if !other.is_empty() {
+                return Err(StoreError::Conflict);
+            }
+        }
+        for (id, machine, handle) in &changes.require_endpoints {
+            let held = self.rows("SELECT id FROM endpoints WHERE account_id=$1 AND id=$2 AND machine=$3 AND handle=$4", args![a, id, machine, handle]).await?;
+            if held.is_empty() {
+                return Err(StoreError::Conflict);
+            }
+        }
+        for (key, value) in &changes.require_states {
+            let held = self
+                .rows(
+                    "SELECT payload FROM hub_state WHERE account_id=$1 AND key=$2",
+                    args![a, key],
+                )
+                .await?;
+            let current = held.first().map(|row| row.text("payload")).transpose()?;
+            if current.as_ref() != value.as_ref() {
+                return Err(StoreError::Conflict);
+            }
+        }
         if let Some(now) = changes.sweep_at {
             self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq)))",args![a,now.saturating_sub(86400000),now]).await?;
             self.execute(
@@ -403,6 +453,25 @@ impl Transaction {
                 args![a, &endpoint],
             )
             .await?;
+        }
+        for endpoint in changes.drop_xinbox {
+            self.execute(
+                "DELETE FROM xinbox WHERE account_id=$1 AND endpoint=$2",
+                args![a, &endpoint],
+            )
+            .await?;
+        }
+        for endpoint in changes.drop_unread {
+            let held = self.rows("SELECT DISTINCT message_id FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL", args![a, &endpoint]).await?;
+            self.execute(
+                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL",
+                args![a, &endpoint],
+            )
+            .await?;
+            for row in held {
+                let id = row.text("message_id")?;
+                self.execute("DELETE FROM messages WHERE account_id=$1 AND id=$2 AND kind<>'request' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=$2) AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.account_id=$1 AND r.reply_to=$2)",args![a, &id]).await?;
+            }
         }
         for id in changes.remove_endpoints {
             self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2)",args![a,&id]).await?;
@@ -647,6 +716,10 @@ impl<T: Backend> RelayStore for T {
                 args![handle],
             )
             .await
+    }
+    async fn hub_accounts(&self) -> Result<Vec<Account>> {
+        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM endpoints e WHERE e.account_id=a.id) OR EXISTS (SELECT 1 FROM machines m WHERE m.account_id=a.id) OR EXISTS (SELECT 1 FROM machine_tombstones t WHERE t.account_id=a.id) OR EXISTS (SELECT 1 FROM messages g WHERE g.account_id=a.id) OR EXISTS (SELECT 1 FROM hub_state s WHERE s.account_id=a.id) OR EXISTS (SELECT 1 FROM judge_holds h WHERE h.account_id=a.id)", args![])
+            .await?.iter().map(DataRow::payload).collect()
     }
     async fn wake_accounts(&self) -> Result<Vec<Account>> {
         self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM hub_state s WHERE s.account_id=a.id AND s.key LIKE 'wake_state:%')", args![])

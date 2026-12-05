@@ -101,6 +101,7 @@ impl AccountHub {
         if added > 0 {
             self.endpoint_room(&endpoints, added)?;
         }
+        let moves = moves(&original, &c.machine, &parsed, &renamed);
         for (name, (raw, mut f)) in parsed {
             seen.insert(name.clone());
             if seen.len() > 65536 {
@@ -109,20 +110,13 @@ impl AccountHub {
                     "mirror sync has too many endpoints",
                 ));
             }
-            let was = string(&raw, "was");
             let named = original
                 .iter()
-                .find(|e| e.machine == c.machine && e.handle == name);
-            let old = named
-                .filter(|_| !renamed.contains(name.as_str()))
-                .or_else(|| {
-                    original.iter().find(|e| {
-                        e.machine == c.machine
-                            && handle(was)
-                            && e.handle == was
-                            && e.token_hash.is_none()
-                    })
-                })
+                .find(|e| e.machine == c.machine && e.handle == name)
+                .filter(|e| !moves.values().any(|id| id == &e.id));
+            let old = moves
+                .get(&name)
+                .and_then(|id| original.iter().find(|e| &e.id == id))
                 .or(named)
                 .cloned();
             let existing = old
@@ -195,13 +189,7 @@ impl AccountHub {
             }
             f["auth"] = json!("account+bridge");
             let online = matches!(string(&f, "presence"), "online" | "idle");
-            let parsed_seen = raw["last_seen"]
-                .as_str()
-                .and_then(|s| {
-                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-                        .ok()
-                })
-                .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64);
+            let parsed_seen = raw["last_seen"].as_str().and_then(validation::timestamp);
             let e = Endpoint {
                 id: old
                     .as_ref()
@@ -236,7 +224,7 @@ impl AccountHub {
             .filter(|e| e.machine == c.machine && e.kind == "agent" && e.token_hash.is_none())
             .map(|e| (e.handle.as_str(), e))
             .collect();
-        let renaming: BTreeMap<_, _> = renames
+        let renaming: BTreeMap<String, String> = renames
             .iter()
             .filter_map(|(id, was)| {
                 placed
@@ -244,6 +232,10 @@ impl AccountHub {
                     .find(|row| &row.id == id)
                     .map(|row| (was.clone(), row.handle.clone()))
             })
+            .collect();
+        let followed: BTreeMap<&String, &String> = renaming
+            .iter()
+            .filter(|(was, _)| !renaming.values().any(|to| to == *was))
             .collect();
         for e in &mut endpoints {
             let mut f = fields(e);
@@ -273,10 +265,20 @@ impl AccountHub {
                     f["parent_addr"] = Value::Null;
                 }
             }
+            let supplied = e.machine == c.machine
+                && raw_views
+                    .get(&e.handle)
+                    .is_some_and(|view| view.get("parent_addr").is_some());
             if let Some(parent) = f["parent_addr"]
                 .as_str()
                 .and_then(|addr| addr.strip_prefix(&format!("{}/", c.machine)))
-                .and_then(|name| renaming.get(name))
+                .and_then(|name| {
+                    if supplied {
+                        followed.get(&name.to_owned()).copied()
+                    } else {
+                        renaming.get(name)
+                    }
+                })
             {
                 f["parent_addr"] = json!(format!("{}/{}", c.machine, parent));
             }
@@ -329,9 +331,16 @@ impl AccountHub {
                 }
                 notifications.push(view);
             }
-            changes.endpoints.push(e);
+            if old != Some(&e) {
+                changes.endpoints.push(e);
+            }
         }
-        self.store.hub_write(&self.account_id, changes).await?;
+        if let Some(g) = &c.grant {
+            changes
+                .require_machines
+                .push((c.machine.clone(), Some(g.token_id.clone())));
+        }
+        self.write_bound(changes).await?;
         if notifications.iter().any(|v| {
             v["presence"] == "hibernated"
                 && original
@@ -399,7 +408,6 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
     if !v.is_object() {
         return Err(invalid("an endpoint is an object"));
     }
-    no_secret(&v.to_string())?;
     let address = v["address"]
         .as_str()
         .ok_or_else(|| invalid("an endpoint needs an address"))?;
@@ -415,13 +423,9 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
     if let Some(at) = v["active_at"]
         .as_str()
         .filter(|_| kind == "agent")
-        .and_then(|s| {
-            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-        })
+        .and_then(validation::timestamp)
     {
-        f["active_at"] = json!(iso(
-            ((at.unix_timestamp_nanos() / 1_000_000) as i64).min(crate::now_ms())
-        ));
+        f["active_at"] = json!(iso(at.min(crate::now_ms())));
     }
     for (key, max) in [("harness", 32), ("model", 128), ("cwd", 1024)] {
         f[key] = text(v.get(key), key, max)?;
@@ -499,7 +503,12 @@ fn parse(v: &Value, grant: Option<&Grant>) -> Result<(String, Value)> {
             .unwrap_or(Value::Null);
     }
     no_secret(name)?;
-    no_secret(&json!([f["model"], f["cwd"], f["labels"], f["status"], f["title"]]).to_string())?;
+    for scanned in [&f["model"], &f["cwd"], &f["status"]["note"], &f["title"]] {
+        if let Some(text) = scanned.as_str() {
+            no_secret(text)?;
+        }
+    }
+    no_secret(&f["labels"].to_string())?;
     Ok((name.into(), f))
 }
 
@@ -599,5 +608,46 @@ fn rename_refs(value: &mut Value, renames: &BTreeMap<String, String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// The rows a mirror's `was` moves, by the handle each moves to, read before any moves (SPEC 14.2):
+/// a handle the same mirror renames away is free for another row, so a swap or a chain keeps each
+/// row's id and queued mail, and a move onto a handle a row keeps is dropped, so that view updates
+/// the row it names.
+fn moves(
+    original: &[Endpoint],
+    machine: &str,
+    parsed: &BTreeMap<String, (Value, Value)>,
+    away: &HashSet<String>,
+) -> HashMap<String, String> {
+    let row = |name: &str| {
+        original
+            .iter()
+            .find(|e| e.machine == machine && e.handle == name)
+    };
+    let mut moves: Vec<(String, String)> = Vec::new();
+    let mut taken = HashSet::new();
+    for (name, (raw, _)) in parsed {
+        let was = string(raw, "was");
+        if was.is_empty() || !handle(was) || (row(name).is_some() && !away.contains(name)) {
+            continue;
+        }
+        let Some(old) = row(was).filter(|old| old.token_hash.is_none()) else {
+            continue;
+        };
+        if taken.insert(old.id.clone()) {
+            moves.push((name.clone(), old.id.clone()));
+        }
+    }
+    loop {
+        let leaving: HashSet<String> = moves.iter().map(|(_, id)| id.clone()).collect();
+        let before = moves.len();
+        moves.retain(|(name, id)| {
+            row(name).is_none_or(|held| &held.id == id || leaving.contains(&held.id))
+        });
+        if moves.len() == before {
+            return moves.into_iter().collect();
+        }
     }
 }

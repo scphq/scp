@@ -188,6 +188,9 @@ impl AccountHub {
         if released {
             self.dashboard_endpoints(machine);
         }
+        if endpoints.is_empty() && !full {
+            return Ok(());
+        }
         let machines = self.store.machines(&self.account_id).await?;
         let bound = machines.iter().find(|m| m.name == machine);
         for c in self
@@ -279,12 +282,12 @@ impl AccountHub {
             m.last_seen = Some(crate::now_ms());
             changes.machines.push(m);
         }
-        if self
-            .store
-            .hub_write(&self.account_id, changes)
-            .await
-            .is_ok()
-        {
+        if bound && let Some(g) = &c.grant {
+            changes
+                .require_machines
+                .push((c.machine.clone(), Some(g.token_id.clone())));
+        }
+        if self.write_rows(changes).await.is_ok() {
             if bound {
                 let _ = self
                     .announce(&c.machine, updated.clone(), false, false)
@@ -331,7 +334,9 @@ impl AccountHub {
     }
     pub(super) async fn revoke(&mut self, token: &str) {
         let tokens = std::collections::BTreeSet::from([token.to_owned()]);
-        let _ = revoke_tokens(self.store.as_ref(), &self.account_id, &tokens).await;
+        if self.revoked(&tokens).await.is_err() {
+            tracing::warn!("revocation unavailable");
+        }
     }
     /// credentials were revoked: their sockets close 1008 after a `revoked` notice, and their machines are released
     pub(super) async fn revoked(
@@ -348,8 +353,15 @@ impl AccountHub {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let sockets = ids.len();
         for id in ids {
             self.kick(&id, "the token was revoked", 1008).await;
+        }
+        if sockets > 0 {
+            let (log, event) = super::audit("revoke", None, None, json!({"sockets":sockets}));
+            self.store
+                .append_event(&self.account_id, log, event)
+                .await?;
         }
         revoke_tokens(self.store.as_ref(), &self.account_id, tokens).await
     }
@@ -372,9 +384,22 @@ pub(super) async fn revoke_tokens(
             user_id: Some(m.user_id),
             at: now,
         };
-        store
-            .release_machine(account_id, &m.name, &m.token_id, tombstone)
-            .await?;
+        let release = HubWrite {
+            require_machines: vec![(m.name.clone(), Some(m.token_id.clone()))],
+            remove_machines: vec![m.name.clone()],
+            tombstones: vec![tombstone],
+            events: vec![super::audit(
+                "machine_unbind",
+                None,
+                Some(&m.name),
+                json!({"machine":m.name}),
+            )],
+            ..HubWrite::default()
+        };
+        match store.hub_write(account_id, release).await {
+            Ok(()) | Err(scp_relay_store::StoreError::Conflict) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     for token in tokens {
         let key = format!("denied:{token}");
@@ -395,7 +420,7 @@ impl AccountHub {
             .ok_or_else(|| Error::new("not_found", "message expired"))?;
         let mut value: Value = serde_json::from_str(&message.envelope)
             .map_err(|_| Error::new("unavailable", "invalid stored message"))?;
-        let endpoints = self.endpoints().await?;
+        let endpoints = self.all_endpoints().await?;
         if let Some(e) = endpoints.iter().find(|e| e.id == d.endpoint) {
             if value["to"].as_str().is_some_and(|s| s.contains(',')) {
                 value["to"] = json!(self.address(e));

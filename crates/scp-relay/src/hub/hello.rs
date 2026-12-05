@@ -54,13 +54,23 @@ impl AccountHub {
             return Ok(info);
         }
         let human = p["human"] == true;
-        if (human && p["bridge"] == true)
-            || (p.get("claim").is_some() && p.get("resume").is_some())
+        let bridge = p["bridge"] == true;
+        if [
+            human,
+            bridge,
+            p.get("claim").is_some(),
+            p.get("resume").is_some(),
+        ]
+        .into_iter()
+        .filter(|role| *role)
+        .count()
+            > 1
             || p.get("resume").is_some_and(|v| !v.is_string())
         {
-            return Err(invalid("hello has conflicting or malformed roles"));
+            return Err(invalid(
+                "a hello names one of bridge, human, claim or resume, and a resume is a token",
+            ));
         }
-        let bridge = p["bridge"] == true;
         if bridge && conn.socket.is_none() {
             return Err(invalid("a bridge connects over the WebSocket"));
         }
@@ -77,6 +87,7 @@ impl AccountHub {
         let bound = machines.iter().find(|m| m.name == machine);
         let mut changes = HubWrite::default();
         changes.states.push(("idle_since".into(), None));
+        let mut bind = None;
         if !human {
             if bound.is_some_and(|m| m.token_id != g.token_id) {
                 let _ = self
@@ -162,17 +173,28 @@ impl AccountHub {
                 ));
             }
             let now = crate::now_ms();
+            let kind = if bridge || bound.is_some_and(|m| m.kind == "bridge") {
+                "bridge"
+            } else {
+                "client"
+            };
+            if bound.is_none() {
+                bind = Some(super::audit(
+                    "machine_bind",
+                    None,
+                    Some(machine),
+                    json!({"machine":machine,"kind":kind}),
+                ));
+            }
+            changes
+                .own_machines
+                .push((machine.into(), g.token_id.clone()));
             changes.machines.push(Machine {
                 name: machine.into(),
                 token_id: g.token_id.clone(),
                 actor_id: g.actor_id.clone(),
                 user_id: g.user_id.clone(),
-                kind: if bridge || bound.is_some_and(|m| m.kind == "bridge") {
-                    "bridge"
-                } else {
-                    "client"
-                }
-                .into(),
+                kind: kind.into(),
                 created_at: bound.map_or(now, |m| m.created_at),
                 last_seen: Some(now),
             });
@@ -192,7 +214,14 @@ impl AccountHub {
                     changes.endpoints.push(e.clone());
                 }
             }
-            self.store.hub_write(&self.account_id, changes).await?;
+            changes.events.extend(bind);
+            changes.events.push(super::audit(
+                "bridge",
+                None,
+                Some(machine),
+                json!({"machine":machine}),
+            ));
+            self.write_rows(changes).await?;
             self.connections.insert(id.into(), next);
             let replaced: Vec<String> = self
                 .connections
@@ -235,6 +264,7 @@ impl AccountHub {
         let now = crate::now_ms();
         let mut token = None;
         let mut endpoint;
+        let claimed;
         if let Some(resume) = p.get("resume").and_then(Value::as_str) {
             endpoint = endpoints
                 .iter()
@@ -247,6 +277,7 @@ impl AccountHub {
             f["labels"] = labels(f.get("labels"), Some(g))?;
             f["presence"] = json!("online");
             endpoint.fields = f.to_string();
+            claimed = ("resume", json!({}));
         } else {
             let empty = json!({});
             let claim = p.get("claim").unwrap_or(&empty);
@@ -307,7 +338,7 @@ impl AccountHub {
                 self.endpoint_room(&endpoints, 1)?;
             }
             let mut f = selected.as_ref().map(fields).unwrap_or_else(|| json!({"tree":name,"parent_ep":null,"parent_addr":null,"depth":0,"rules":null,"caps":null,"title":null,"wake":null,"incarnation":null}));
-            f["harness"] = if human { Value::Null } else { json!(harness) };
+            f["harness"] = json!(if human { "human" } else { harness.as_str() });
             f["model"] = text(claim.get("model"), "model", 128)?;
             f["cwd"] = text(claim.get("cwd"), "cwd", 1024)?;
             f["parent"] = text(claim.get("parent"), "parent", 128)?;
@@ -318,7 +349,12 @@ impl AccountHub {
             if selected.is_none() {
                 f["rules"] = own_rules;
             }
-            no_secret(&f.to_string())?;
+            for scanned in [&f["model"], &f["cwd"], &f["parent"]] {
+                if let Some(text) = scanned.as_str() {
+                    no_secret(text)?;
+                }
+            }
+            no_secret(&f["labels"].to_string())?;
             no_secret(&name)?;
             let joined = claim["exact"] == true
                 && selected
@@ -328,6 +364,16 @@ impl AccountHub {
             if !joined && !human {
                 token = Some(secret.clone());
             }
+            claimed = (
+                "claim",
+                if human {
+                    json!({"handle":"","harness":"human","tty":p["tty"] == true})
+                } else if joined {
+                    json!({"handle":format!("{machine}/{name}"),"harness":harness,"joined":true})
+                } else {
+                    json!({"handle":format!("{machine}/{name}"),"harness":harness})
+                },
+            );
             let token_hash = if human {
                 None
             } else if joined {
@@ -350,7 +396,18 @@ impl AccountHub {
         }
         endpoint.last_seen = Some(now);
         changes.endpoints.push(endpoint.clone());
-        self.store.hub_write(&self.account_id, changes).await?;
+        changes
+            .events
+            .push(super::audit(claimed.0, Some(&endpoint.id), None, claimed.1));
+        changes.events.extend(bind);
+        if endpoints.iter().any(|e| e.id == endpoint.id) {
+            changes.require_endpoints.push((
+                endpoint.id.clone(),
+                endpoint.machine.clone(),
+                endpoint.handle.clone(),
+            ));
+        }
+        self.write_bound(changes).await?;
         next.role = "client".into();
         next.endpoint = endpoint.id.clone();
         next.tty = p["tty"] == true;

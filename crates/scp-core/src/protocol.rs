@@ -1103,6 +1103,80 @@ pub const SERVER_FIELDS: [&str; 9] = [
     "link",
 ];
 
+/// Unix milliseconds of an RFC 3339 date-time (SPEC 2.3): `T` or `t`, a real calendar date,
+/// seconds 00 to 59, any fraction cut to milliseconds, and `Z`, `z` or `+hh:mm`/`-hh:mm`. Anything
+/// else is not a timestamp.
+pub fn parse_timestamp(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let digits = |part: &[u8]| -> Option<i64> {
+        part.iter().try_fold(0i64, |n, d| {
+            d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0'))
+        })
+    };
+    let (year, month, day) = (digits(&b[0..4])?, digits(&b[5..7])?, digits(&b[8..10])?);
+    let (hour, minute, second) = (
+        digits(&b[11..13])?,
+        digits(&b[14..16])?,
+        digits(&b[17..19])?,
+    );
+    let mut rest = &b[19..];
+    let mut ms = 0;
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let len = fraction.iter().take_while(|d| d.is_ascii_digit()).count();
+        if len == 0 {
+            return None;
+        }
+        let mut cut = [b'0'; 3];
+        for (slot, d) in cut.iter_mut().zip(&fraction[..len]) {
+            *slot = *d;
+        }
+        ms = digits(&cut)?;
+        rest = &fraction[len..];
+    }
+    let offset = match rest {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let (h, m) = (digits(&[*h1, *h2])?, digits(&[*m1, *m2])?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            (h * 60 + m) * if *sign == b'-' { -1 } else { 1 }
+        }
+        _ => return None,
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000 + ms - offset * 60_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1423,6 +1497,48 @@ mod tests {
         for value in [json!("me/worker"), json!(["me/a", "me/b"])] {
             let to: SendTo = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(to).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn timestamps_are_rfc3339_date_times() {
+        let at = 1_764_928_800_000;
+        for (text, ms) in [
+            ("2025-12-05T10:00:00Z", at),
+            ("2025-12-05t10:00:00z", at),
+            ("2025-12-05T10:00:00.5Z", at + 500),
+            ("2025-12-05T10:00:00.123456789Z", at + 123),
+            ("2025-12-05T12:30:00+02:30", at),
+            ("2025-12-05T08:00:00-02:00", at),
+            ("2024-02-29T00:00:00Z", 1_709_164_800_000),
+            ("2000-02-29T00:00:00Z", 951_782_400_000),
+            ("1970-01-01T00:00:00Z", 0),
+            ("1969-12-31T23:59:59.5Z", -500),
+            ("0001-01-01T00:00:00Z", -62_135_596_800_000),
+        ] {
+            assert_eq!(super::parse_timestamp(text), Some(ms), "{text}");
+        }
+        for text in [
+            "2025-12-05",
+            "2025-12-05T10:00:00",
+            "2025-12-05 10:00:00Z",
+            "2025-12-05T10:00Z",
+            "2025-12-05T10:00:00.Z",
+            "2025-12-05T10:00:60Z",
+            "2025-12-05T24:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2025-13-01T00:00:00Z",
+            "2025-00-01T00:00:00Z",
+            "2025-12-00T00:00:00Z",
+            "2025-12-05T10:00:00+2:00",
+            "2025-12-05T10:00:00+0200",
+            "2025-12-05T10:00:00+24:00",
+            "Dec 5 2025 10:00:00 GMT",
+            "yesterday",
+            "",
+        ] {
+            assert_eq!(super::parse_timestamp(text), None, "{text}");
         }
     }
 }

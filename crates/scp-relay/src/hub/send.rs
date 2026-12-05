@@ -484,12 +484,13 @@ impl AccountHub {
     pub(super) async fn inbox(&self, c: &Connection, p: &Value) -> Result<Value> {
         let after = cursor(p)?;
         let limit = match p.get("limit") {
-            None => 100,
+            None | Some(Value::Null) => 100,
             Some(v) => v
-                .as_u64()
-                .filter(|v| *v > 0)
-                .ok_or_else(|| invalid("limit must be positive"))?
-                .min(100) as usize,
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| invalid("limit is a number"))?
+                .floor()
+                .clamp(1.0, 100.0) as usize,
         };
         let deliveries = self
             .store
@@ -553,7 +554,10 @@ impl AccountHub {
         f["received_at"] = json!(now);
         f["received_hop"] = json!(old.max(hop));
         e.fields = f.to_string();
-        self.store.put_endpoint(&self.account_id, e).await?;
-        Ok(())
+        self.write_rows(HubWrite {
+            endpoints: vec![e],
+            ..HubWrite::default()
+        })
+        .await
     }
 }

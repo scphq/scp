@@ -233,6 +233,7 @@ impl AccountHub {
         let _ = self.store.put_state(&self.account_id, &key, None).await;
         if matches!(result, Ok(CredentialLookup::Revoked)) {
             self.revoke(&g.token_id).await;
+            return false;
         }
         let valid = if let Ok(CredentialLookup::Active(identity)) = result {
             let fresh = crate::http::grant(&identity);

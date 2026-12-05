@@ -219,6 +219,7 @@ fn assigned_secret(s: &str) -> bool {
     })
 }
 
+pub(super) use scp_core::protocol::parse_timestamp as timestamp;
 pub(super) fn no_secret(s: &str) -> Result<()> {
     if secret(s) {
         Err(Error::new(

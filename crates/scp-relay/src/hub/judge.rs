@@ -95,7 +95,9 @@ pub(super) fn gate(limits: &crate::http::Limits, setup: Option<&JudgeSetup>) -> 
     gate
 }
 pub(super) fn endpoint_address(account: &str, e: &Endpoint) -> String {
-    if e.kind == "human" && e.machine.is_empty() {
+    if super::retired(e) {
+        format!("{account}/{}", e.handle)
+    } else if e.kind == "human" && e.machine.is_empty() {
         format!("{account}/")
     } else if e.kind == "system" {
         format!("{account}/relay")
@@ -586,7 +588,7 @@ impl AccountHub {
         if self.judge_setup.is_none() {
             return Err(no_judge());
         }
-        let endpoints = self.endpoints().await?;
+        let endpoints = self.all_endpoints().await?;
         let holds = self.store.holds(&self.account_id, state, 200).await?;
         Ok(
             json!({"holds":holds.iter().map(|h|hold_view(&self.handle,&endpoints,h)).collect::<Vec<_>>()}),
@@ -717,7 +719,7 @@ impl AccountHub {
             ),
         )
         .await?;
-        let endpoints = self.endpoints().await?;
+        let endpoints = self.all_endpoints().await?;
         let resolved = self
             .store
             .hold(&self.account_id, id)

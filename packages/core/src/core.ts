@@ -7419,6 +7419,7 @@ export class RelayCore {
   }
 
   protected address(row: EndpointRow): string {
+    if (row.handle.startsWith(GONE_PREFIX)) return `${this.user}/${row.handle}`
     if (row.kind === "human") return `${this.user}/`
     if (row.kind === "system") return `${this.user}/relay`
     return `${this.user}/${row.handle}`

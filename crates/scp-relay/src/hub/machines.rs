@@ -67,19 +67,35 @@ impl AccountHub {
             return Err(Error::new("unauthorized", "cannot release this machine"));
         }
         let rows = self.store.endpoints(&self.account_id, Some(name)).await?;
-        let changes = HubWrite {
-            remove_endpoints: rows.iter().map(|e| e.id.clone()).collect(),
+        let count = rows.len();
+        let mut changes = HubWrite {
             remove_machines: vec![name.into()],
+            events: vec![super::audit(
+                "machine_release",
+                None,
+                Some(name),
+                json!({"machine":name,"endpoints":count}),
+            )],
             ..HubWrite::default()
         };
-        self.store.hub_write(&self.account_id, changes).await?;
+        if let Some(m) = &bound {
+            changes
+                .require_machines
+                .push((name.into(), Some(m.token_id.clone())));
+        }
+        changes.require_endpoints.extend(
+            rows.iter()
+                .map(|e| (e.id.clone(), e.machine.clone(), e.handle.clone())),
+        );
+        Self::retire(rows, true, &mut changes);
+        self.write_bound(changes).await?;
         let keys:Vec<_>=self.connections.iter().filter(|(key,c)|key.as_str()!=id&&c.machine==name&&(c.role=="bridge"||!c.endpoint.is_empty())).map(|(key,c)|{if let Some(s)=&c.socket{s.finish(Closure{code:1008,reason:"machine released".into(),notification:Some(json!({"jsonrpc":"2.0","method":"revoked","params":{"reason":"machine released"}}).to_string())});}key.clone()}).collect();
         for key in keys {
             self.connections.remove(&key);
         }
         self.syncs.remove(name);
         self.announce(name, vec![], true, true).await?;
-        Ok(json!({"removed":name,"endpoints":rows.len()}))
+        Ok(json!({"removed":name,"endpoints":count}))
     }
 }
 

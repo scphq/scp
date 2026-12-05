@@ -86,7 +86,7 @@ async fn dashboard_views_match_snapshot_and_aggregate_pair_tables() {
     assert_eq!(overview["machines"][0]["online"], true);
     assert_eq!(overview["machines"][1]["kind"], "revoked");
     let graph = hub.graph(&a, 15).await.unwrap();
-    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 3);
     assert_eq!(graph["machines"][0]["actor"], g.actor_id);
     assert!(graph["machines"][1]["actor"].is_null());
     assert_eq!(
@@ -217,11 +217,11 @@ async fn historic_filters_and_observed_activity() {
         .await
         .unwrap();
     let listed = observer(&hub, &g, "list", json!({})).await;
-    assert_eq!(listed["result"]["endpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["result"]["endpoints"].as_array().unwrap().len(), 2);
     for p in [json!({"all":true}), json!({"historic":true})] {
         let listed = observer(&hub, &g, "list", p).await;
         let rows = listed["result"]["endpoints"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(
             rows.iter()
                 .find(|e| e["address"] == "acme/host/stale")
@@ -234,20 +234,20 @@ async fn historic_filters_and_observed_activity() {
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
     let graph = hub.graph(&a, 15).await.unwrap();
-    assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
     assert!(graph["edges"].as_array().unwrap().is_empty());
     let graph = hub.graph_historic(&a, 15, true).await.unwrap();
-    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 3);
     assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
     assert_eq!(
         hub.overview_historic(&a, 20, true).await.unwrap()["endpoints"]
             .as_array()
             .unwrap()
             .len(),
-        2
+        3
     );
     let sent = hub
         .call(
@@ -349,7 +349,13 @@ async fn local_events_observe_event_time_for_sender_and_recipients() {
         .await;
     assert!(response.get("error").is_none(), "{response}");
     let mut h = account.lock().await;
-    let rows = h.endpoints().await.unwrap();
+    let rows: Vec<_> = h
+        .endpoints()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "agent")
+        .collect();
     let c = Connection {
         machine: "host".into(),
         ..Connection::default()

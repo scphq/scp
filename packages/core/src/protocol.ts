@@ -224,6 +224,22 @@ export interface ActivityRow {
 export const MESSAGE_KINDS: readonly MessageKind[] = ["message", "request", "reply", "status"]
 export const STATUS_STATES: readonly StatusState[] = ["working", "waiting", "blocked", "done"]
 
+const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/
+
+/** ms since the epoch of an RFC 3339 date-time (a real date, seconds 00 to 59, a fraction cut to milliseconds), or null for anything else */
+export function parseTimestamp(value: unknown): number | null {
+  const m = typeof value === "string" ? TIMESTAMP.exec(value) : null
+  if (!m) return null
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number]
+  const [offsetHours, offsetMinutes] = [Number(m[9] ?? 0), Number(m[10] ?? 0)]
+  if (hour > 23 || minute > 59 || second > 59 || offsetHours > 23 || offsetMinutes > 59) return null
+  const date = new Date(0)
+  date.setUTCFullYear(year, month - 1, day)
+  if (month < 1 || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null
+  date.setUTCHours(hour, minute, second, Number((m[7] ?? "").padEnd(3, "0").slice(0, 3)))
+  return date.getTime() - (m[8] === "-" ? -1 : 1) * (offsetHours * 60 + offsetMinutes) * 60_000
+}
+
 const HANDLE = /^[a-z0-9][a-z0-9._-]{0,62}$/
 const RESERVED = new Set(["user", "me", "relay"])
 const HARNESS = /^[a-z0-9][a-z0-9-]{0,31}$/

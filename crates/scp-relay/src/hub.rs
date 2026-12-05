@@ -181,7 +181,14 @@ impl AccountHub {
             return Ok(());
         }
         let mut changes = HubWrite::default();
-        for mut e in self.store.endpoints(&self.account_id, None).await? {
+        let rows = self.store.endpoints(&self.account_id, None).await?;
+        if !rows
+            .iter()
+            .any(|e| e.kind == "human" && e.machine.is_empty())
+        {
+            changes.endpoints.push(human_row(crate::now_ms()));
+        }
+        for mut e in rows {
             let mut f = fields(&e);
             if f["presence"] != "hibernated" {
                 f["presence"] = json!("offline");
@@ -245,7 +252,11 @@ impl AccountHub {
                 .is_none_or(|at| at <= crate::now_ms() - 10_000)
         {
             endpoint.last_seen = Some(crate::now_ms());
-            self.store.put_endpoint(&self.account_id, endpoint).await?;
+            self.write_rows(HubWrite {
+                endpoints: vec![endpoint],
+                ..HubWrite::default()
+            })
+            .await?;
         }
         if method == "list" && p["contacts"] == true {
             return Ok(xacct::Dispatch::List(
@@ -268,11 +279,102 @@ impl AccountHub {
         };
         result.map(xacct::Dispatch::Done)
     }
+    /// Applies a write that requires machine bindings: one another relay process released since is
+    /// `unauthorized`, and nothing is written.
+    async fn write_bound(&self, changes: HubWrite) -> Result<()> {
+        match self.store.hub_write(&self.account_id, changes).await {
+            Err(scp_relay_store::StoreError::Conflict) => Err(Error::new(
+                "unauthorized",
+                "the machine or endpoint was released",
+            )),
+            done => Ok(done?),
+        }
+    }
+    /// Applies a write of rows read earlier only while each still sits on the machine and handle
+    /// it was read with: a row another relay process retired since stays retired, `unauthorized`.
+    async fn write_rows(&self, mut changes: HubWrite) -> Result<()> {
+        let held: Vec<_> = changes
+            .endpoints
+            .iter()
+            .map(|e| (e.id.clone(), e.machine.clone(), e.handle.clone()))
+            .collect();
+        changes.require_endpoints.extend(held);
+        self.write_bound(changes).await
+    }
+    /// The account's endpoints, without the rows a released or expired machine retired.
     async fn endpoints(&self) -> Result<Vec<Endpoint>> {
+        let mut rows = self.all_endpoints().await?;
+        rows.retain(|e| !retired(e));
+        Ok(rows)
+    }
+    /// Every endpoint row, retired ones included: what the messages and deliveries they keep name.
+    async fn all_endpoints(&self) -> Result<Vec<Endpoint>> {
         Ok(self.store.endpoints(&self.account_id, None).await?)
+    }
+    /// Retires the rows of a machine that is released or expires: each leaves the machine under the
+    /// handle `_gone_<id>`, offline and without its resume token, keeping its id, the messages it sent
+    /// and the deliveries it read. With `queue`, its unread deliveries go, and each of their messages
+    /// that no other delivery, reply or request keeps.
+    fn retire(rows: Vec<Endpoint>, queue: bool, changes: &mut HubWrite) {
+        for mut e in rows {
+            let mut f = fields(&e);
+            f["presence"] = json!("offline");
+            e.fields = f.to_string();
+            if queue {
+                changes
+                    .drop_xinbox
+                    .push(format!("{}/{}", e.machine, e.handle));
+            }
+            e.handle = format!("{GONE}{}", e.id);
+            e.machine = String::new();
+            e.token_hash = None;
+            if queue {
+                changes.drop_unread.push(e.id.clone());
+            }
+            changes.endpoints.push(e);
+        }
     }
     fn account_name(&self) -> &str {
         &self.handle
+    }
+}
+/// An audit row of the hub's log, appended with the write that carries it.
+fn audit(
+    kind: &str,
+    endpoint: Option<&str>,
+    reference: Option<&str>,
+    detail: Value,
+) -> (scp_relay_store::EventLog, scp_relay_store::Event) {
+    (
+        scp_relay_store::EventLog::Audit,
+        scp_relay_store::Event {
+            id: 0,
+            at: crate::now_ms(),
+            kind: kind.into(),
+            endpoint: endpoint.map(str::to_owned),
+            reference: reference.map(str::to_owned),
+            detail: detail.to_string(),
+        },
+    )
+}
+/// How often maintenance sweeps every account's retention, expiries and idle state.
+const SWEEP_MS: i64 = 10 * 60_000;
+/// The handle prefix of a retired row.
+const GONE: &str = "_gone_";
+fn retired(e: &Endpoint) -> bool {
+    e.machine.is_empty() && e.handle.starts_with(GONE)
+}
+/// The account's own human endpoint, offline until a human hello claims it.
+fn human_row(now: i64) -> Endpoint {
+    Endpoint {
+        id: validation::new_id("ep_"),
+        machine: String::new(),
+        handle: String::new(),
+        kind: "human".into(),
+        token_hash: None,
+        last_seen: None,
+        created_at: now,
+        fields: json!({"presence":"offline","harness":"human","model":null,"cwd":null,"labels":{},"status":null,"title":null}).to_string(),
     }
 }
 /// Account registry shared by both transports.
@@ -463,36 +565,82 @@ impl Hub {
             })
             .clone()
     }
-    /// Sweep account retention and idle bindings until server shutdown.
+    /// Sweep account retention and idle bindings until server shutdown: each second the machine
+    /// wakes of the accounts that have wake state and the judge holds of those with hold work, and
+    /// every `SWEEP_MS`, starting at once, every account that holds hub data, loaded or not.
     pub async fn maintain(self: Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut swept = None;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = interval.tick() => {
-                    if self.store.purge_device_codes(crate::now_ms()).await.is_err() {
-                        tracing::warn!("device code sweep unavailable");
-                    }
-                    if self.close_revoked().await.is_err() {
-                        tracing::warn!("revocation sweep unavailable");
-                    }
-                    match self.store.wake_accounts().await {
-                        Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
-                        Err(_) => tracing::warn!("wake account recovery unavailable"),
-                    }
-                    match self.store.hold_accounts(crate::now_ms()).await {
-                        Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
-                        Err(_) => tracing::warn!("hold review recovery unavailable"),
-                    }
-                    let accounts: Vec<_> = self.accounts.lock().await.values().cloned().collect();
+                _ = interval.tick() => swept = self.maintain_once(swept).await,
+            }
+        }
+    }
+    /// One maintenance tick; `swept` is when the last full sweep began, and the result when this
+    /// one's did.
+    async fn maintain_once(&self, swept: Option<i64>) -> Option<i64> {
+        let now = crate::now_ms();
+        if self.store.purge_device_codes(now).await.is_err() {
+            tracing::warn!("device code sweep unavailable");
+        }
+        if self.close_revoked().await.is_err() {
+            tracing::warn!("revocation sweep unavailable");
+        }
+        let mut waking = std::collections::HashSet::new();
+        match self.store.wake_accounts().await {
+            Ok(accounts) => {
+                for account in accounts {
+                    self.account_by_id(&account.id, &account.handle).await;
+                    waking.insert(account.id);
+                }
+            }
+            Err(_) => tracing::warn!("wake account recovery unavailable"),
+        }
+        let mut holding = std::collections::HashSet::new();
+        match self.store.hold_accounts(now).await {
+            Ok(accounts) => {
+                for account in accounts {
+                    self.account_by_id(&account.id, &account.handle).await;
+                    holding.insert(account.id);
+                }
+            }
+            Err(_) => tracing::warn!("hold review recovery unavailable"),
+        }
+        let mut full = swept.is_none_or(|at| now.saturating_sub(at) >= SWEEP_MS);
+        if full {
+            match self.store.hub_accounts().await {
+                Ok(accounts) => {
                     for account in accounts {
-                        let mut hub = account.lock().await;
-                        if hub.initialize().await.is_err() || hub.sweep().await.is_err() { tracing::warn!("hub sweep unavailable"); }
+                        self.account_by_id(&account.id, &account.handle).await;
                     }
+                }
+                Err(_) => {
+                    tracing::warn!("hub account sweep unavailable");
+                    full = false;
                 }
             }
         }
+        let accounts: Vec<_> = self.accounts.lock().await.values().cloned().collect();
+        for account in accounts {
+            let mut hub = account.lock().await;
+            let wakes = waking.contains(&hub.account_id);
+            let holds = holding.contains(&hub.account_id);
+            let fresh = !hub.initialized && !wakes && !holds;
+            let done = if !fresh && hub.initialize().await.is_err() {
+                Err(Error::new("unavailable", "storage unavailable"))
+            } else if full {
+                hub.sweep().await
+            } else {
+                hub.tick(wakes, holds, now).await
+            };
+            if done.is_err() {
+                tracing::warn!("hub sweep unavailable");
+            }
+        }
+        if full { Some(now) } else { swept }
     }
     /// The JSON-RPC answer to a request above `frameBytes`.
     pub fn oversized(&self) -> Value {

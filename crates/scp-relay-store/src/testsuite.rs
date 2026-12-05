@@ -699,9 +699,156 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
         assert_eq!(s.pairs("b", None, None, 0, local).await.unwrap().len(), 1);
     }
     reply_suite(s.clone()).await;
+    drop_unread_suite(s.clone()).await;
+    require_suite(s.clone()).await;
     hub_suite(s.clone()).await;
     limits_suite(s.clone()).await;
     judge_suite(s.clone()).await;
+}
+async fn require_suite(s: Arc<dyn RelayStore>) {
+    let held = |token: &str| Machine {
+        name: "held".into(),
+        token_id: token.into(),
+        actor_id: "member".into(),
+        user_id: "a".into(),
+        kind: "bridge".into(),
+        created_at: 1,
+        last_seen: Some(1),
+    };
+    s.put_machine("a", held("tok_one")).await.unwrap();
+    let write = |require: Vec<(String, Option<String>)>| HubWrite {
+        require_machines: require,
+        states: vec![("wake:held".into(), Some("{}".into()))],
+        machines: vec![Machine {
+            last_seen: Some(9),
+            ..held("tok_one")
+        }],
+        ..HubWrite::default()
+    };
+    for require in [
+        vec![("held".to_owned(), Some("tok_two".to_owned()))],
+        vec![("gone".to_owned(), None)],
+        vec![("held".to_owned(), None), ("gone".to_owned(), None)],
+    ] {
+        assert!(matches!(
+            s.hub_write("a", write(require)).await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(s.state("a", "wake:held").await.unwrap().is_none());
+        assert_eq!(s.machines("a").await.unwrap(), vec![held("tok_one")]);
+    }
+    s.hub_write("a", write(vec![("held".into(), Some("tok_one".into()))]))
+        .await
+        .unwrap();
+    assert_eq!(s.machines("a").await.unwrap()[0].last_seen, Some(9));
+    assert!(s.state("a", "wake:held").await.unwrap().is_some());
+    assert!(
+        s.release_machine(
+            "a",
+            "held",
+            "tok_one",
+            Tombstone {
+                name: "held".into(),
+                actor_id: None,
+                user_id: None,
+                at: 10,
+            },
+        )
+        .await
+        .unwrap()
+    );
+    assert!(matches!(
+        s.hub_write("a", write(vec![("held".into(), None)])).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(s.machines("a").await.unwrap().is_empty());
+    assert!(s.remove_tombstone("a", "held").await.unwrap());
+    assert!(
+        s.hub_accounts()
+            .await
+            .unwrap()
+            .iter()
+            .any(|account| account.id == "a")
+    );
+}
+async fn drop_unread_suite(s: Arc<dyn RelayStore>) {
+    let to = |endpoint: &str| NewDelivery {
+        endpoint: endpoint.into(),
+        expires_at: 1000,
+        state: "{}".into(),
+    };
+    let read = s
+        .store_message("a", message("gone-read"), vec![to("gone")], None)
+        .await
+        .unwrap()[0]
+        .clone();
+    s.update_delivery(
+        "a",
+        Delivery {
+            acked_at: Some(200),
+            ..read.clone()
+        },
+    )
+    .await
+    .unwrap();
+    s.store_message("a", message("gone-unread"), vec![to("gone")], None)
+        .await
+        .unwrap();
+    s.store_message(
+        "a",
+        message("gone-shared"),
+        vec![to("gone"), to("kept")],
+        None,
+    )
+    .await
+    .unwrap();
+    let mut asked = message("gone-asked");
+    asked.kind = "request".into();
+    s.store_message("a", asked, vec![to("gone")], None)
+        .await
+        .unwrap();
+    s.store_message("a", message("gone-answered"), vec![to("gone")], None)
+        .await
+        .unwrap();
+    let mut answer = message("gone-answer");
+    answer.kind = "reply".into();
+    answer.reply_to = Some("gone-answered".into());
+    s.store_message("a", answer, vec![to("kept")], None)
+        .await
+        .unwrap();
+    s.hub_write(
+        "a",
+        HubWrite {
+            drop_unread: vec!["gone".into()],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    let left: Vec<_> = s
+        .deliveries("a", "gone", 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message_id)
+        .collect();
+    assert_eq!(left, ["gone-read"]);
+    for (id, kept) in [
+        ("gone-read", true),
+        ("gone-unread", false),
+        ("gone-shared", true),
+        ("gone-asked", true),
+        ("gone-answered", true),
+    ] {
+        assert_eq!(s.message("a", id).await.unwrap().is_some(), kept, "{id}");
+    }
+    assert_eq!(
+        s.message_deliveries("a", "gone-shared")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 async fn reply_suite(s: Arc<dyn RelayStore>) {
     let mut request = message("asked");
@@ -1619,6 +1766,53 @@ async fn xinbox_suite(s: Arc<dyn RelayStore>) {
     .await
     .unwrap();
     assert!(s.xinbox("xb").await.unwrap().is_empty());
+    s.put_endpoint(
+        "xb",
+        Endpoint {
+            id: "xkept".into(),
+            handle: "kept".into(),
+            ..e.clone()
+        },
+    )
+    .await
+    .unwrap();
+    for (n, endpoint) in ["desk/root", "desk/kept"].into_iter().enumerate() {
+        let mut m = message(&format!("msg_crossdrop{n}"));
+        m.created_at = 90_000_000;
+        m.expires_at = 99_000_000;
+        let x = XInbox {
+            seq: 0,
+            id: m.id.clone(),
+            endpoint: endpoint.into(),
+            from_account: "xa".into(),
+            sender: "xa/laptop/root".into(),
+            client_id: format!("drop{n}"),
+            message: m.envelope.clone(),
+            thread: m.thread.clone(),
+            grant: Some("grant".into()),
+            expires_at: m.expires_at,
+            at: 90_000_000,
+            acked: false,
+        };
+        s.xinsert("xb", m, x).await.unwrap();
+    }
+    s.hub_write(
+        "xb",
+        HubWrite {
+            drop_xinbox: vec!["desk/root".into()],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    let left: Vec<_> = s
+        .xinbox("xb")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|x| x.endpoint)
+        .collect();
+    assert_eq!(left, ["desk/kept"]);
 }
 
 async fn limits_suite(s: Arc<dyn RelayStore>) {

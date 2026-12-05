@@ -483,8 +483,8 @@ async fn historic_dashboard_query_includes_flagged_agents() {
                 &account.id,
                 Endpoint {
                     id: id.into(),
-                    machine: "host".into(),
-                    handle: id.into(),
+                    machine: if kind == "human" { "" } else { "host" }.into(),
+                    handle: if kind == "human" { "" } else { id }.into(),
                     kind: kind.into(),
                     token_hash: None,
                     last_seen: Some(old),

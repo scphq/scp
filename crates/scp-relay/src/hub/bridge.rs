@@ -93,7 +93,10 @@ impl AccountHub {
             }
             "local_events" => self.local_events(c, p).await,
             "list" | "watch" => self.client_method(id, c, method, p).await,
-            "machine_wake" => self.set_machine_wake(&c.machine, p).await,
+            "machine_wake" => {
+                let token = c.grant.as_ref().map(|g| g.token_id.as_str());
+                self.set_machine_wake(&c.machine, token, p).await
+            }
             _ => Err(Error::new("method_not_found", "no method on a bridge")),
         }
     }

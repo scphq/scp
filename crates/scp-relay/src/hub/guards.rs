@@ -279,17 +279,7 @@ impl AccountHub {
             .iter()
             .find(|e| e.kind == "human" && e.machine.is_empty())
             .cloned()
-            .unwrap_or(Endpoint {
-                id: "human".into(),
-                machine: "".into(),
-                handle: "".into(),
-                kind: "human".into(),
-                token_hash: None,
-                last_seen: None,
-                created_at: now,
-                fields: json!({"presence":"offline","harness":null,"model":null,"labels":{}})
-                    .to_string(),
-            });
+            .unwrap_or_else(|| super::human_row(now));
         let system = Endpoint {
             id: "system".into(),
             machine: "".into(),

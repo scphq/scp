@@ -344,7 +344,7 @@ async fn mirror_caps_count_other_machines_and_preserve_existing_rows() {
         )
         .await;
     assert_eq!(code(&response), "too_large");
-    assert_eq!(account.lock().await.endpoints().await.unwrap().len(), 2);
+    assert_eq!(account.lock().await.endpoints().await.unwrap().len(), 3);
     let response = hub
         .call(
             &account,
@@ -473,7 +473,7 @@ async fn mirror_swaps_and_rename_chains_preserve_endpoint_identity() {
         .await;
     assert_eq!(response["result"]["changed"], 2, "{response}");
     let swapped = account.lock().await.endpoints().await.unwrap();
-    for endpoint in &swapped {
+    for endpoint in swapped.iter().filter(|e| e.kind == "agent") {
         assert_eq!(fields(endpoint)["tree"], endpoint.handle);
     }
     assert_eq!(

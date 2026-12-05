@@ -492,9 +492,14 @@ async fn late_outcomes_cannot_replace_new_registration_hibernation_or_clear() {
             let mut hub = e.local.lock().await;
             let c = hub.connections[&id].clone();
             if reset == "registration" {
-                hub.set_machine_wake("desk", &json!({"url":server.url,"secret":SECRET}))
-                    .await
-                    .unwrap();
+                let token = c.grant.as_ref().map(|g| g.token_id.clone());
+                hub.set_machine_wake(
+                    "desk",
+                    token.as_deref(),
+                    &json!({"url":server.url,"secret":SECRET}),
+                )
+                .await
+                .unwrap();
             } else {
                 hub.mirror(&c, &json!({"endpoints":[view("review")]}))
                     .await
