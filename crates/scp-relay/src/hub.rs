@@ -182,7 +182,10 @@ impl AccountHub {
         }
         let mut changes = HubWrite::default();
         let rows = self.store.endpoints(&self.account_id, None).await?;
-        if !rows.iter().any(|e| e.kind == "human" && e.machine.is_empty()) {
+        if !rows
+            .iter()
+            .any(|e| e.kind == "human" && e.machine.is_empty())
+        {
             changes.endpoints.push(human_row(crate::now_ms()));
         }
         for mut e in rows {

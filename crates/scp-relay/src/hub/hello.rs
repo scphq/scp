@@ -55,10 +55,15 @@ impl AccountHub {
         }
         let human = p["human"] == true;
         let bridge = p["bridge"] == true;
-        if [human, bridge, p.get("claim").is_some(), p.get("resume").is_some()]
-            .into_iter()
-            .filter(|role| *role)
-            .count()
+        if [
+            human,
+            bridge,
+            p.get("claim").is_some(),
+            p.get("resume").is_some(),
+        ]
+        .into_iter()
+        .filter(|role| *role)
+        .count()
             > 1
             || p.get("resume").is_some_and(|v| !v.is_string())
         {

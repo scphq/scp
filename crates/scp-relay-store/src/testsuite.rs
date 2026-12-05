@@ -727,9 +727,14 @@ async fn drop_unread_suite(s: Arc<dyn RelayStore>) {
     s.store_message("a", message("gone-unread"), vec![to("gone")], None)
         .await
         .unwrap();
-    s.store_message("a", message("gone-shared"), vec![to("gone"), to("kept")], None)
-        .await
-        .unwrap();
+    s.store_message(
+        "a",
+        message("gone-shared"),
+        vec![to("gone"), to("kept")],
+        None,
+    )
+    .await
+    .unwrap();
     let mut asked = message("gone-asked");
     asked.kind = "request".into();
     s.store_message("a", asked, vec![to("gone")], None)
@@ -770,7 +775,13 @@ async fn drop_unread_suite(s: Arc<dyn RelayStore>) {
     ] {
         assert_eq!(s.message("a", id).await.unwrap().is_some(), kept, "{id}");
     }
-    assert_eq!(s.message_deliveries("a", "gone-shared").await.unwrap().len(), 1);
+    assert_eq!(
+        s.message_deliveries("a", "gone-shared")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 async fn reply_suite(s: Arc<dyn RelayStore>) {
     let mut request = message("asked");

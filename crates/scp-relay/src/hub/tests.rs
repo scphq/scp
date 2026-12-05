@@ -245,7 +245,7 @@ async fn mirror_sync_rename_placement_and_scope_caps() {
             .unwrap()["presence"],
         "offline"
     );
-    let secret=hub.call(&account,&id,call(6,json!({"endpoints":[{"address":"me/secret","kind":"agent","token":format!("kre_{}","a".repeat(64))}]})),false).await;
+    let secret=hub.call(&account,&id,call(6,json!({"endpoints":[{"address":"me/secret","kind":"agent","model":format!("kre_{}","a".repeat(64))}]})),false).await;
     assert_eq!(secret["error"]["data"]["code"], "secret_refused");
     let invalid = hub
         .call(

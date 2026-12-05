@@ -238,7 +238,11 @@ pub(super) fn timestamp(s: &str) -> Option<i64> {
         })
     };
     let (year, month, day) = (digits(&b[0..4])?, digits(&b[5..7])?, digits(&b[8..10])?);
-    let (hour, minute, second) = (digits(&b[11..13])?, digits(&b[14..16])?, digits(&b[17..19])?);
+    let (hour, minute, second) = (
+        digits(&b[11..13])?,
+        digits(&b[14..16])?,
+        digits(&b[17..19])?,
+    );
     let mut rest = &b[19..];
     let mut ms = 0;
     if let Some(fraction) = rest.strip_prefix(b".") {
