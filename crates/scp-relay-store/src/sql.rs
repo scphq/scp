@@ -325,6 +325,27 @@ impl Transaction {
         .await
     }
     async fn hub_write(&mut self, a: &str, changes: HubWrite) -> Result<()> {
+        for (name, token) in &changes.require_machines {
+            let bound = match token {
+                Some(token) => {
+                    self.rows(
+                        "SELECT name FROM machines WHERE account_id=$1 AND name=$2 AND token_id=$3",
+                        args![a, name, token],
+                    )
+                    .await?
+                }
+                None => {
+                    self.rows(
+                        "SELECT name FROM machines WHERE account_id=$1 AND name=$2",
+                        args![a, name],
+                    )
+                    .await?
+                }
+            };
+            if bound.is_empty() {
+                return Err(StoreError::Conflict);
+            }
+        }
         if let Some(now) = changes.sweep_at {
             self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq)))",args![a,now.saturating_sub(86400000),now]).await?;
             self.execute(
@@ -659,6 +680,10 @@ impl<T: Backend> RelayStore for T {
                 args![handle],
             )
             .await
+    }
+    async fn hub_accounts(&self) -> Result<Vec<Account>> {
+        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM endpoints e WHERE e.account_id=a.id) OR EXISTS (SELECT 1 FROM machines m WHERE m.account_id=a.id) OR EXISTS (SELECT 1 FROM machine_tombstones t WHERE t.account_id=a.id) OR EXISTS (SELECT 1 FROM messages g WHERE g.account_id=a.id) OR EXISTS (SELECT 1 FROM hub_state s WHERE s.account_id=a.id)", args![])
+            .await?.iter().map(DataRow::payload).collect()
     }
     async fn wake_accounts(&self) -> Result<Vec<Account>> {
         self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM hub_state s WHERE s.account_id=a.id AND s.key LIKE 'wake_state:%')", args![])

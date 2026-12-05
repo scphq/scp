@@ -280,6 +280,9 @@ impl AccountHub {
             && let Some(mut m) = machines.into_iter().find(|m| m.name == c.machine)
         {
             m.last_seen = Some(crate::now_ms());
+            changes
+                .require_machines
+                .push((m.name.clone(), Some(m.token_id.clone())));
             changes.machines.push(m);
         }
         if self

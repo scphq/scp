@@ -336,22 +336,15 @@ async fn periodic_expiry_releases_idle_clients_and_preserves_bridges() {
     .await;
     let (_, bridge_id, _) = bridge(&hub, &g, "durable").await;
     account.lock().await.closed(&bridge_id, false).await;
-    let maintenance = tokio::spawn(hub.clone().maintain());
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            let machines = observer(&hub, &g, "machines", json!({})).await;
-            let machines = machines["result"]["machines"].as_array().unwrap();
-            if !machines.iter().any(|m| m["name"] == "idle") {
-                assert!(machines.iter().any(|m| m["name"] == "durable"));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
-    hub.shutdown();
-    maintenance.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    hub.maintain_once(None).await;
+    let machines = observer(&hub, &g, "machines", json!({})).await;
+    let machines = machines["result"]["machines"].as_array().unwrap();
+    assert!(
+        !machines.iter().any(|m| m["name"] == "idle"),
+        "{machines:?}"
+    );
+    assert!(machines.iter().any(|m| m["name"] == "durable"));
 }
 
 #[tokio::test]
@@ -879,6 +872,93 @@ async fn a_rejected_relay_notice_sends_no_notice_back() {
     assert!(
         h.store
             .deliveries(&h.account_id, "system", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+#[tokio::test]
+async fn maintenance_sweeps_an_account_no_one_touched_since_a_restart() {
+    let (hub, g) = fixture().await;
+    let now = crate::now_ms();
+    hub.store
+        .put_machine(
+            &g.user_id,
+            scp_relay_store::Machine {
+                name: "idle".into(),
+                token_id: g.token_id.clone(),
+                actor_id: g.actor_id.clone(),
+                user_id: g.user_id.clone(),
+                kind: "client".into(),
+                created_at: now - 10_000,
+                last_seen: Some(now - 10_000),
+            },
+        )
+        .await
+        .unwrap();
+    let mut limits = crate::http::Limits::default();
+    limits.apply("clientMachineIdleS=1").unwrap();
+    let restarted = Hub::new(hub.store.clone(), limits);
+    let swept = restarted.maintain_once(None).await;
+    assert!(swept.is_some());
+    assert!(hub.store.machines(&g.user_id).await.unwrap().is_empty());
+    assert_eq!(restarted.maintain_once(swept).await, swept);
+}
+#[tokio::test]
+async fn a_relay_sharing_the_store_cannot_bring_back_a_machine_another_released() {
+    let (hub, g) = fixture().await;
+    let other = Arc::new(Hub::new(hub.store.clone(), crate::http::Limits::default()));
+    let (account, id, _rx) = bridge(&hub, &g, "desk").await;
+    let mirrored = hub
+        .call(
+            &account,
+            &id,
+            request(2, "mirror", json!({"endpoints":[view("x")],"full":true})),
+            false,
+        )
+        .await;
+    assert!(mirrored.get("error").is_none(), "{mirrored}");
+    let released = observer(&other, &g, "machines_rm", json!({"name":"desk"})).await;
+    assert_eq!(released["result"]["removed"], "desk", "{released}");
+    let again = hub
+        .call(
+            &account,
+            &id,
+            request(
+                3,
+                "mirror",
+                json!({"endpoints":[view("x"), view("y")],"full":true}),
+            ),
+            false,
+        )
+        .await;
+    assert_eq!(again["error"]["data"]["code"], "unauthorized", "{again}");
+    let waker = hub
+        .call(
+            &account,
+            &id,
+            request(
+                4,
+                "machine_wake",
+                json!({"url":"https://wake.example/hook","secret":"0123456789abcdef"}),
+            ),
+            false,
+        )
+        .await;
+    assert_eq!(waker["error"]["data"]["code"], "unauthorized", "{waker}");
+    account.lock().await.closed(&id, false).await;
+    let store = &hub.store;
+    assert!(store.machines(&g.user_id).await.unwrap().is_empty());
+    assert!(
+        store
+            .state(&g.user_id, "wake:desk")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .endpoints(&g.user_id, Some("desk"))
             .await
             .unwrap()
             .is_empty()

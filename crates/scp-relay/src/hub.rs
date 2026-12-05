@@ -275,6 +275,16 @@ impl AccountHub {
         };
         result.map(xacct::Dispatch::Done)
     }
+    /// Applies a write that requires machine bindings: one another relay process released since is
+    /// `unauthorized`, and nothing is written.
+    async fn write_bound(&self, changes: HubWrite) -> Result<()> {
+        match self.store.hub_write(&self.account_id, changes).await {
+            Err(scp_relay_store::StoreError::Conflict) => {
+                Err(Error::new("unauthorized", "the machine was released"))
+            }
+            done => Ok(done?),
+        }
+    }
     /// The account's endpoints, without the rows a released or expired machine retired.
     async fn endpoints(&self) -> Result<Vec<Endpoint>> {
         let mut rows = self.all_endpoints().await?;
@@ -307,6 +317,8 @@ impl AccountHub {
         &self.handle
     }
 }
+/// How often maintenance sweeps every account's retention, expiries and idle state.
+const SWEEP_MS: i64 = 10 * 60_000;
 /// The handle prefix of a retired row.
 const GONE: &str = "_gone_";
 fn retired(e: &Endpoint) -> bool {
@@ -513,36 +525,85 @@ impl Hub {
             })
             .clone()
     }
-    /// Sweep account retention and idle bindings until server shutdown.
+    /// Sweep account retention and idle bindings until server shutdown: each second the machine
+    /// wakes of the accounts that have wake state and the judge holds of those with hold work, and
+    /// every `SWEEP_MS`, starting at once, every account that holds hub data, loaded or not.
     pub async fn maintain(self: Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut swept = None;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = interval.tick() => {
-                    if self.store.purge_device_codes(crate::now_ms()).await.is_err() {
-                        tracing::warn!("device code sweep unavailable");
-                    }
-                    if self.close_revoked().await.is_err() {
-                        tracing::warn!("revocation sweep unavailable");
-                    }
-                    match self.store.wake_accounts().await {
-                        Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
-                        Err(_) => tracing::warn!("wake account recovery unavailable"),
-                    }
-                    match self.store.hold_accounts(crate::now_ms()).await {
-                        Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
-                        Err(_) => tracing::warn!("hold review recovery unavailable"),
-                    }
-                    let accounts: Vec<_> = self.accounts.lock().await.values().cloned().collect();
+                _ = interval.tick() => swept = self.maintain_once(swept).await,
+            }
+        }
+    }
+    /// One maintenance tick; `swept` is when the last full sweep began, and the result when this
+    /// one's did.
+    async fn maintain_once(&self, swept: Option<i64>) -> Option<i64> {
+        let now = crate::now_ms();
+        if self.store.purge_device_codes(now).await.is_err() {
+            tracing::warn!("device code sweep unavailable");
+        }
+        if self.close_revoked().await.is_err() {
+            tracing::warn!("revocation sweep unavailable");
+        }
+        let mut waking = std::collections::HashSet::new();
+        match self.store.wake_accounts().await {
+            Ok(accounts) => {
+                for account in accounts {
+                    self.account_by_id(&account.id, &account.handle).await;
+                    waking.insert(account.id);
+                }
+            }
+            Err(_) => tracing::warn!("wake account recovery unavailable"),
+        }
+        let mut holding = std::collections::HashSet::new();
+        match self.store.hold_accounts(now).await {
+            Ok(accounts) => {
+                for account in accounts {
+                    self.account_by_id(&account.id, &account.handle).await;
+                    holding.insert(account.id);
+                }
+            }
+            Err(_) => tracing::warn!("hold review recovery unavailable"),
+        }
+        let mut full = swept.is_none_or(|at| now.saturating_sub(at) >= SWEEP_MS);
+        if full {
+            match self.store.hub_accounts().await {
+                Ok(accounts) => {
                     for account in accounts {
-                        let mut hub = account.lock().await;
-                        if hub.initialize().await.is_err() || hub.sweep().await.is_err() { tracing::warn!("hub sweep unavailable"); }
+                        self.account_by_id(&account.id, &account.handle).await;
                     }
+                }
+                Err(_) => {
+                    tracing::warn!("hub account sweep unavailable");
+                    full = false;
                 }
             }
         }
+        let accounts: Vec<_> = self.accounts.lock().await.values().cloned().collect();
+        for account in accounts {
+            let mut hub = account.lock().await;
+            let done = if hub.initialize().await.is_err() {
+                Err(Error::new("unavailable", "storage unavailable"))
+            } else if full {
+                hub.sweep().await
+            } else {
+                let account_id = hub.account_id.clone();
+                hub.tick(
+                    waking.contains(&account_id),
+                    holding.contains(&account_id),
+                    now,
+                )
+                .await
+            };
+            if done.is_err() {
+                tracing::warn!("hub sweep unavailable");
+            }
+        }
+        if full { Some(now) } else { swept }
     }
     /// The JSON-RPC answer to a request above `frameBytes`.
     pub fn oversized(&self) -> Value {

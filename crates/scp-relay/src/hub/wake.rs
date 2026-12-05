@@ -143,14 +143,12 @@ impl AccountHub {
             .transpose()
     }
     async fn set_wake_state(&self, machine: &str, state: &WakeState) -> Result<()> {
-        self.store
-            .put_state(
-                &self.account_id,
-                &wake_key(machine),
-                Some(&json!(state).to_string()),
-            )
-            .await?;
-        Ok(())
+        self.write_bound(HubWrite {
+            require_machines: vec![(machine.into(), None)],
+            states: vec![(wake_key(machine), Some(json!(state).to_string()))],
+            ..HubWrite::default()
+        })
+        .await
     }
     async fn wake_audit(&self, machine: &str, kind: &str, detail: Value) -> Result<()> {
         self.store
@@ -174,7 +172,12 @@ impl AccountHub {
             .await?;
         Ok(())
     }
-    pub(super) async fn set_machine_wake(&self, machine: &str, p: &Value) -> Result<Value> {
+    pub(super) async fn set_machine_wake(
+        &self,
+        machine: &str,
+        token: Option<&str>,
+        p: &Value,
+    ) -> Result<Value> {
         let url = p.get("url").filter(|v| !v.is_null());
         let registration = if let Some(url) = url {
             let url = url.as_str().filter(|s| wake_url(s)).ok_or_else(|| {
@@ -190,13 +193,16 @@ impl AccountHub {
         } else {
             None
         };
-        self.store
-            .put_state(
-                &self.account_id,
-                &format!("wake:{machine}"),
-                registration.as_deref(),
-            )
-            .await?;
+        let mut changes = HubWrite {
+            states: vec![(format!("wake:{machine}"), registration)],
+            ..HubWrite::default()
+        };
+        if let Some(token) = token {
+            changes
+                .require_machines
+                .push((machine.into(), Some(token.into())));
+        }
+        self.write_bound(changes).await?;
         self.forget_wake_hold(Some(machine)).await?;
         self.wake_audit(
             machine,

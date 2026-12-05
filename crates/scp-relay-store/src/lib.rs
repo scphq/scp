@@ -250,6 +250,11 @@ pub struct Hold {
 /// One atomic account-state update. Endpoint removals also discard their deliveries.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
+    /// Machines that must still be bound, each to this credential when one is given;
+    /// otherwise the write is a Conflict and changes nothing. Checked first, under the
+    /// account's write lock, so a write built from an earlier read cannot bring back a
+    /// binding, its rows or its wake state that another relay process released since.
+    pub require_machines: Vec<(String, Option<String>)>,
     /// Clear all hub data for this account before applying other changes.
     pub purge: bool,
     /// Prune expired hub data at this caller-supplied time.
@@ -321,6 +326,9 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn account(&self, handle: &str) -> Result<Option<Account>>;
     /// Accounts with persisted machine wake state, for resuming maintenance.
     async fn wake_accounts(&self) -> Result<Vec<Account>>;
+    /// Accounts holding any hub data (endpoints, machines, tombstones, messages or
+    /// state), so maintenance reaches every one after a restart.
+    async fn hub_accounts(&self) -> Result<Vec<Account>>;
     /// Insert a member. Duplicate id or account/name is Conflict.
     async fn create_member(&self, member: Member) -> Result<()>;
     /// Return an existing account/name or insert the supplied member atomically.

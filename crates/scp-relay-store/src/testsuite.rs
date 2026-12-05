@@ -700,9 +700,76 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     }
     reply_suite(s.clone()).await;
     drop_unread_suite(s.clone()).await;
+    require_suite(s.clone()).await;
     hub_suite(s.clone()).await;
     limits_suite(s.clone()).await;
     judge_suite(s.clone()).await;
+}
+async fn require_suite(s: Arc<dyn RelayStore>) {
+    let held = |token: &str| Machine {
+        name: "held".into(),
+        token_id: token.into(),
+        actor_id: "member".into(),
+        user_id: "a".into(),
+        kind: "bridge".into(),
+        created_at: 1,
+        last_seen: Some(1),
+    };
+    s.put_machine("a", held("tok_one")).await.unwrap();
+    let write = |require: Vec<(String, Option<String>)>| HubWrite {
+        require_machines: require,
+        states: vec![("wake:held".into(), Some("{}".into()))],
+        machines: vec![Machine {
+            last_seen: Some(9),
+            ..held("tok_one")
+        }],
+        ..HubWrite::default()
+    };
+    for require in [
+        vec![("held".to_owned(), Some("tok_two".to_owned()))],
+        vec![("gone".to_owned(), None)],
+        vec![("held".to_owned(), None), ("gone".to_owned(), None)],
+    ] {
+        assert!(matches!(
+            s.hub_write("a", write(require)).await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(s.state("a", "wake:held").await.unwrap().is_none());
+        assert_eq!(s.machines("a").await.unwrap(), vec![held("tok_one")]);
+    }
+    s.hub_write("a", write(vec![("held".into(), Some("tok_one".into()))]))
+        .await
+        .unwrap();
+    assert_eq!(s.machines("a").await.unwrap()[0].last_seen, Some(9));
+    assert!(s.state("a", "wake:held").await.unwrap().is_some());
+    assert!(
+        s.release_machine(
+            "a",
+            "held",
+            "tok_one",
+            Tombstone {
+                name: "held".into(),
+                actor_id: None,
+                user_id: None,
+                at: 10,
+            },
+        )
+        .await
+        .unwrap()
+    );
+    assert!(matches!(
+        s.hub_write("a", write(vec![("held".into(), None)])).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(s.machines("a").await.unwrap().is_empty());
+    assert!(s.remove_tombstone("a", "held").await.unwrap());
+    assert!(
+        s.hub_accounts()
+            .await
+            .unwrap()
+            .iter()
+            .any(|account| account.id == "a")
+    );
 }
 async fn drop_unread_suite(s: Arc<dyn RelayStore>) {
     let to = |endpoint: &str| NewDelivery {

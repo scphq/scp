@@ -323,9 +323,16 @@ impl AccountHub {
                 }
                 notifications.push(view);
             }
-            changes.endpoints.push(e);
+            if old != Some(&e) {
+                changes.endpoints.push(e);
+            }
         }
-        self.store.hub_write(&self.account_id, changes).await?;
+        if let Some(g) = &c.grant {
+            changes
+                .require_machines
+                .push((c.machine.clone(), Some(g.token_id.clone())));
+        }
+        self.write_bound(changes).await?;
         if notifications.iter().any(|v| {
             v["presence"] == "hibernated"
                 && original
