@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { DEFAULT_JUDGE_EFFORT, HttpJudgeClient, JUDGE_PROVIDERS, JudgeProviderError } from "./judge-provider"
+import { DEFAULT_JUDGE_EFFORT, HttpJudgeClient, JUDGE_PROVIDERS, JudgeProviderError, judgeBaseUrl, judgeProvidersAt } from "./judge-provider"
 
 const KEY = "sk-test-0123456789abcdefghijklmnopqrstuvwxyz"
 const MODEL = "openai/judge-mini"
@@ -148,5 +148,29 @@ describe("HttpJudgeClient", () => {
   test("an unknown provider or a bad model id is refused up front", () => {
     expect(() => new HttpJudgeClient({ key: KEY, model: "acme/x" })).toThrow()
     expect(() => new HttpJudgeClient({ key: KEY, model: "openai" })).toThrow()
+  })
+})
+
+describe("an operator's judge URL", () => {
+  test("is https, or http to a loopback host, without credentials, a query or a fragment", () => {
+    expect(judgeBaseUrl("https://llm.example.com/v1/")).toBe("https://llm.example.com/v1")
+    for (const ok of ["http://127.0.0.1:8000/v1", "http://localhost:9/v1", "http://[::1]:9/v1"]) expect(judgeBaseUrl(ok)).toBe(ok)
+    for (const bad of [
+      "http://llm.example.com/v1",
+      "ftp://x/v1",
+      "https://u:p@llm.example.com/v1",
+      "https://llm.example.com/v1?a=1",
+      "https://llm.example.com/v1#x",
+      "nope",
+    ])
+      expect(() => judgeBaseUrl(bad)).toThrow()
+  })
+  test("replaces each provider's public base with the path of its shape", async () => {
+    const providers = judgeProvidersAt("http://127.0.0.1:9/v1")
+    expect(providers.openai!.url).toBe("http://127.0.0.1:9/v1/chat/completions")
+    expect(providers.anthropic!.url).toBe("http://127.0.0.1:9/v1/messages")
+    const { fetch, calls } = fakeFetch(() => Response.json({ choices: [{ message: { content: "ok" } }] }))
+    await new HttpJudgeClient({ key: KEY, model: MODEL, providers, fetch }).judge("p", { signal: new AbortController().signal })
+    expect(calls[0]!.url).toBe("http://127.0.0.1:9/v1/chat/completions")
   })
 })
