@@ -87,7 +87,7 @@ pub fn parse_policy(value: &Value) -> Result<Value, RpcError> {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| bad("model.id is provider/name"))?;
-        super::provider::model(id)
+        super::provider::model(id, None)
             .map_err(|_| bad("model.id is provider/name with a known provider"))?;
         let effort = m
             .get("effort")

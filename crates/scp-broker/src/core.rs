@@ -68,7 +68,10 @@ impl Core {
                 .addresses
                 .insert(id.clone(), crate::views::address(row));
         }
-        let judge = crate::judge::JudgeGate::new(&limits);
+        let judge = crate::judge::JudgeGate::new(
+            ["pairPerMinute", "pairPerHour", "treePerMinute", "treePerHour"]
+                .map(|key| limits.get(key)),
+        );
         let wakers = crate::wake::Wakers::new(
             policy_file.parent().map_or_else(
                 || PathBuf::from("wakers.json"),

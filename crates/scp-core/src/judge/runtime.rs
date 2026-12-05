@@ -7,9 +7,20 @@ use sha2::{Digest, Sha256};
 
 use super::provider::{HttpJudgeClient, JudgeClient, ProviderError};
 use super::verdict::{PROMPT_VERSION, Verdict, parse_verdict, prefilter, prompt, sort_categories};
-use crate::core::now_ms;
-use crate::proto::{Limits, RpcError};
-use scp_core::protocol::ErrorCode;
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// A judge budget a send would pass: its message, and the seconds until it has room again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exhausted {
+    pub message: String,
+    pub retry_after: i64,
+}
 
 pub fn hash(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
@@ -172,7 +183,7 @@ pub struct Shadow {
 
 #[derive(Default)]
 pub struct JudgeGate {
-    pub(crate) policy: Option<Value>,
+    pub policy: Option<Value>,
     version: String,
     client: Option<Arc<dyn JudgeClient>>,
     injected: Option<Arc<dyn JudgeClient>>,
@@ -187,19 +198,14 @@ pub struct JudgeGate {
     answers: HashMap<String, Verdict>,
     /// the budget entries this request's last judgement charged, refunded when it is judged again
     charged: Vec<(String, i64)>,
-    pub(crate) shadow: Option<Shadow>,
+    pub shadow: Option<Shadow>,
 }
 
 impl JudgeGate {
-    pub fn new(limits: &Limits) -> Self {
+    /// `rates`: judged sends per endpoint per minute and hour, then per lineage tree per minute and hour; None is uncapped
+    pub fn new(rates: [Option<u64>; 4]) -> Self {
         Self {
-            rates: [
-                "pairPerMinute",
-                "pairPerHour",
-                "treePerMinute",
-                "treePerHour",
-            ]
-            .map(|key| limits.get(key).map(|n| n as usize)),
+            rates: rates.map(|n| n.map(|n| n as usize)),
             ..Default::default()
         }
     }
@@ -222,14 +228,14 @@ impl JudgeGate {
         self.client = Some(client);
     }
 
-    pub(crate) fn sweep(&mut self, now: i64) {
+    pub fn sweep(&mut self, now: i64) {
         self.spent
             .retain(|_, times| times.last().is_some_and(|at| *at > now - 3_600_000));
     }
 
     /// starts a round of a request: with `defer`, model calls wait for [`Self::take_pending`]; `refund` is what an earlier round of
     /// the same request charged, given back so this round is charged against the budgets as they stand now
-    pub(crate) fn begin_round(&mut self, defer: bool, refund: Vec<(String, i64)>) {
+    pub fn begin_round(&mut self, defer: bool, refund: Vec<(String, i64)>) {
         self.deferring = defer;
         self.refund(refund);
         self.charged.clear();
@@ -237,7 +243,7 @@ impl JudgeGate {
         self.shadow = None;
     }
 
-    pub(crate) fn refund(&mut self, charges: Vec<(String, i64)>) {
+    pub fn refund(&mut self, charges: Vec<(String, i64)>) {
         for (key, at) in charges {
             if let Some(spent) = self.spent.get_mut(&key)
                 && let Some(i) = spent.iter().rposition(|t| *t == at)
@@ -248,26 +254,26 @@ impl JudgeGate {
     }
 
     /// what this round charged the budgets
-    pub(crate) fn take_charged(&mut self) -> Vec<(String, i64)> {
+    pub fn take_charged(&mut self) -> Vec<(String, i64)> {
         std::mem::take(&mut self.charged)
     }
 
     /// ends a round: answers it did not use are dropped, so no later request reads them
-    pub(crate) fn end_round(&mut self) {
+    pub fn end_round(&mut self) {
         self.deferring = false;
         self.answers.clear();
     }
 
-    pub(crate) fn has_pending(&self) -> bool {
+    pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 
-    pub(crate) fn take_pending(&mut self) -> Vec<Call> {
+    pub fn take_pending(&mut self) -> Vec<Call> {
         std::mem::take(&mut self.pending)
     }
 
     /// lets go of calls that will not be made, so a breaker probe among them does not stay taken
-    pub(crate) fn abandon(&mut self, calls: Vec<Call>) {
+    pub fn abandon(&mut self, calls: Vec<Call>) {
         for call in calls {
             if call.fail == "prefilter" {
                 self.breaker.release(&call.scope, call.admission);
@@ -276,7 +282,7 @@ impl JudgeGate {
     }
 
     /// reads the answers of calls made off the core into verdicts the next round uses in place of calling again
-    pub(crate) fn deposit(
+    pub fn deposit(
         &mut self,
         calls: Vec<Call>,
         answers: Vec<Result<String, ProviderError>>,
@@ -288,10 +294,16 @@ impl JudgeGate {
         }
     }
 
-    pub(crate) fn spend(&mut self, from: &str, tree: &str, now: i64) -> Result<(), RpcError> {
+    pub fn spend(&mut self, from: &str, tree: &str, now: i64) -> Result<(), Exhausted> {
         let policy = self.policy.as_ref().expect("judge policy");
-        let minute = policy["budget"]["per_minute"].as_u64().unwrap_or(120) as usize;
-        let hour = policy["budget"]["per_hour"].as_u64().unwrap_or(1200) as usize;
+        let minute = match &policy["budget"]["per_minute"] {
+            Value::Null => Some(120),
+            v => v.as_u64().map(|n| n as usize),
+        };
+        let hour = match &policy["budget"]["per_hour"] {
+            Value::Null => Some(1200),
+            v => v.as_u64().map(|n| n as usize),
+        };
         let budgets = [
             (
                 format!("ep:{from}"),
@@ -305,7 +317,7 @@ impl JudgeGate {
                 self.rates[3],
                 "from this lineage tree",
             ),
-            ("*".to_owned(), Some(minute), Some(hour), "on this broker"),
+            ("*".to_owned(), minute, hour, "on this broker"),
         ];
         for (key, minute, hour, what) in &budgets {
             let spent = self.spent.entry(key.clone()).or_default();
@@ -316,15 +328,10 @@ impl JudgeGate {
                 };
                 let times: Vec<_> = spent.iter().filter(|at| **at > now - window).collect();
                 if times.len() >= limit {
-                    let mut error = RpcError::new(
-                        ErrorCode::RateLimited,
-                        format!("{limit} judged messages {what} in {} s", window / 1000),
-                    );
-                    error.data.as_mut().expect("error data").extra.insert(
-                        "retry_after".into(),
-                        json!(((times[0] + window - now + 999) / 1000).max(1)),
-                    );
-                    return Err(error);
+                    return Err(Exhausted {
+                        message: format!("{limit} judged messages {what} in {} s", window / 1000),
+                        retry_after: ((times[0] + window - now + 999) / 1000).max(1),
+                    });
                 }
             }
         }
@@ -335,7 +342,7 @@ impl JudgeGate {
         Ok(())
     }
 
-    pub(crate) async fn judge(
+    pub async fn judge(
         &mut self,
         body: &str,
         from: &str,

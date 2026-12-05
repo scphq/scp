@@ -13,14 +13,42 @@ pub trait JudgeClient: Send + Sync {
     async fn judge(&self, prompt: &str) -> Result<String, ProviderError>;
 }
 
-pub(crate) struct Model<'a> {
-    name: &'a str,
-    url: &'static str,
-    blocks: bool,
-    completion_cap: bool,
+pub struct Model<'a> {
+    pub name: &'a str,
+    pub url: String,
+    pub blocks: bool,
+    pub completion_cap: bool,
 }
 
-pub(crate) fn model(id: &str) -> Result<Model<'_>, ProviderError> {
+/// An operator's API base in place of a provider's public one: https, or http to a loopback host only.
+pub fn base_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = raw
+        .split_once("://")
+        .ok_or("the judge URL is http:// or https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || raw.contains(['?', '#', ' ']) {
+        return Err("the judge URL names a host, without credentials, a query or a fragment".into());
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" => Ok(raw.to_owned()),
+        "http" if loopback => Ok(raw.to_owned()),
+        "http" => Err("the judge URL is https, or http to a loopback host".into()),
+        _ => Err("the judge URL is http:// or https://".into()),
+    }
+}
+
+/// The provider and model of a `provider/name` id; `base` replaces the provider's public API base (`.../v1`).
+pub fn model<'a>(id: &'a str, base: Option<&str>) -> Result<Model<'a>, ProviderError> {
     let (provider, name) = id.split_once('/').ok_or(ProviderError::Rejected)?;
     if name.is_empty()
         || name.len() > 128
@@ -31,26 +59,22 @@ pub(crate) fn model(id: &str) -> Result<Model<'_>, ProviderError> {
         return Err(ProviderError::Rejected);
     }
     let (url, blocks, completion_cap) = if provider == concat!("open", "ai") {
-        (
-            concat!("https://api.open", "ai.com/v1/chat/completions"),
-            false,
-            true,
-        )
+        (concat!("https://api.open", "ai.com/v1"), false, true)
     } else if provider == concat!("open", "router") {
-        (
-            concat!("https://open", "router.ai/api/v1/chat/completions"),
-            false,
-            false,
-        )
+        (concat!("https://open", "router.ai/api/v1"), false, false)
     } else if provider == concat!("anth", "ropic") {
-        (
-            concat!("https://api.anth", "ropic.com/v1/messages"),
-            true,
-            false,
-        )
+        (concat!("https://api.anth", "ropic.com/v1"), true, false)
     } else {
         return Err(ProviderError::Rejected);
     };
+    let base = match base {
+        Some(base) => base_url(base).map_err(|_| ProviderError::Rejected)?,
+        None => url.to_owned(),
+    };
+    let url = format!(
+        "{base}/{}",
+        if blocks { "messages" } else { "chat/completions" }
+    );
     Ok(Model {
         name,
         url,
@@ -75,7 +99,7 @@ impl HttpJudgeClient {
         }
     }
 
-    pub(crate) fn key(config: &Value) -> Option<String> {
+    pub fn key(config: &Value) -> Option<String> {
         if let Some(env) = config["key_env"].as_str() {
             std::env::var(env).ok().filter(|s| !s.is_empty())
         } else {
@@ -91,10 +115,13 @@ impl HttpJudgeClient {
 impl JudgeClient for HttpJudgeClient {
     async fn judge(&self, prompt: &str) -> Result<String, ProviderError> {
         let key = Self::key(&self.config).ok_or(ProviderError::NoKey)?;
-        let m = model(self.config["id"].as_str().ok_or(ProviderError::Rejected)?)?;
+        let m = model(
+            self.config["id"].as_str().ok_or(ProviderError::Rejected)?,
+            self.config["url"].as_str(),
+        )?;
         let effort = self.config["effort"].as_str().unwrap_or("medium");
         let mut body = json!({"model":m.name,"messages":[{"role":"user","content":prompt}]});
-        let mut request = self.http.post(m.url);
+        let mut request = self.http.post(&m.url);
         if m.blocks {
             body["max_tokens"] = json!(4096);
             body["output_config"] = json!({"effort":effort});
