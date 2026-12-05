@@ -55,7 +55,6 @@ import {
   type XRelease,
   xlimits,
 } from "@scp-dev/core"
-import { endpointParts, PART_BYTES, renameGroup, PART_VIEWS, SYNC_ENDPOINTS, SYNC_PARTS, SyncTracker, syncPart } from "./parts"
 import { FederatedCore, MACHINE_NAME, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
 import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits } from "./judge-gate"
 
@@ -103,8 +102,6 @@ export interface HubConn {
   subscribed: boolean
   /** whether a human client said a terminal is attached */
   tty?: boolean
-  /** a bridge that said in hello it takes endpoint lists in parts */
-  parts?: boolean
 }
 
 /** a bound machine, or a revoked token's name kept as a tombstone */
@@ -362,7 +359,6 @@ const HUB_MIGRATION = [
 export const LOCAL_EVENT_KINDS = ["message", "request", "reply", "status", "handback", "spawn"] as const
 /** the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes */
 const SURFACE_FRAME_ROWS = 512
-const encoder = new TextEncoder()
 /** events per `local_events` frame, recipients per event, and how far back an event's `at` may lie */
 export const LOCAL_EVENTS = { perFrame: 200, recipients: 64, maxAgeMs: 300_000 } as const
 const LOCAL_KEEP_MS = 3_600_000
@@ -400,6 +396,26 @@ function rpcError(error: unknown): { code: number; message: string; data?: { cod
   const code = error.code === "method_not_found" ? -32601 : error.code === "invalid_params" ? -32602 : -32000
   const detail = error.code === "judge_refused" ? error.detail : undefined
   return { code, message: error.message, data: { ...detail, code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) } }
+}
+
+/** a frame's place in a full mirror sent in several frames (`part` of `parts` under one `id`), or null for a mirror of one frame */
+function mirrorSync(value: unknown): { id: string; part: number; parts: number } | null {
+  if (value === undefined || value === null) return null
+  const { id, part, parts } = value as { id?: unknown; part?: unknown; parts?: unknown }
+  if (
+    typeof id !== "string" ||
+    !id ||
+    id.length > 64 ||
+    !Number.isInteger(parts) ||
+    (parts as number) < 1 ||
+    (parts as number) > 4096 ||
+    !Number.isInteger(part) ||
+    (part as number) < 1 ||
+    (part as number) > (parts as number)
+  ) {
+    throw new RelayError("invalid_params", "sync is { id, part, parts } of a full mirror in several frames")
+  }
+  return { id, part: part as number, parts: parts as number }
 }
 
 function serverFields(params: Params): void {
@@ -464,9 +480,9 @@ export class RelayHub {
   private readonly transient = new Set<HubSocket>()
   private readonly gone = new Set<string>()
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
-  private readonly syncs = new SyncTracker()
-  /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
-  private readonly followUps = new Map<HubSocket, string[]>()
+  private readonly syncs = new Map<string, { id: string; parts: number; next: number; seen: Set<string> }>()
+  /** the last 256 `<machine>/<sync id>` whose parts came out of order: their later parts, a new part 1 too, apply as deltas */
+  private brokenSyncs: string[] = []
   private stored: number | null = null
   private denied: Map<string, number> | null = null
   private xcounters: XCounters | null = null
@@ -630,10 +646,7 @@ export class RelayHub {
     }
     const response = await this.handle(socket, request as Request)
     this.surface()
-    const follow = this.followUps.get(socket)
-    this.followUps.delete(socket)
     if (response) this.write(socket, response)
-    for (const frame of follow ?? []) this.writeText(socket, frame)
   }
 
   /** the socket closed (any reason) */
@@ -1203,7 +1216,7 @@ export class RelayHub {
     this.deps.sql.all(`DELETE FROM hub_state WHERE key = 'idle_since'`)
     const info = {
       account: this.account,
-      capabilities: [...CAPABILITIES, "endpoint_parts"],
+      capabilities: CAPABILITIES,
       server_time: new Date(this.now()).toISOString(),
       limits: wireLimits({ ...LIMITS, ...this.limits }),
     }
@@ -1259,16 +1272,7 @@ export class RelayHub {
         this.release(other, true)
       }
       core.record("bridge", null, machine, { machine })
-      conn.parts = params.parts === true
-      this.save(socket)
-      const views = core.remoteViews({ except: machine, reachable: true })
-      const { endpoints, follow } = conn.parts ? this.helloParts(views) : { endpoints: views, follow: new Map<string, RemoteView[]>() }
-      if (follow.size)
-        this.followUps.set(
-          socket,
-          [...follow].flatMap(([name, rows]) => this.endpointFrames({ machine: name, endpoints: rows, full: true }, this.ownBy(name, socket))),
-        )
-      return { ...base, endpoints, ...(follow.size ? { follow: [...follow.keys()] } : {}), others: this.othersOf(conn.grant, machine) }
+      return { ...base, endpoints: core.remoteViews({ except: machine, reachable: true }), others: this.othersOf(conn.grant, machine) }
     }
 
     if (one<{ kind: string }>(this.deps.sql, `SELECT kind FROM machines WHERE name = ?`, machine)?.kind === "bridge") {
@@ -1451,29 +1455,31 @@ export class RelayHub {
     const machine = conn.machine!
     switch (method) {
       case "mirror": {
-        const sync = syncPart(params.sync)
+        const sync = mirrorSync(params.sync)
         if (!sync) {
           const full = params.full === true
-          const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), {
-            full,
-            auth: "account+bridge",
-            seen: new Set(),
-            syncEndpoints: SYNC_ENDPOINTS,
-          })
+          const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), { full, auth: "account+bridge" })
           if (full) this.handshakes.delete(conn.id)
           this.announce(machine, changes, full)
           return { changed: changes.length }
         }
-        const taken = this.syncs.take(machine, sync)
+        const key = `${machine}/${sync.id}`
+        const broken = this.brokenSyncs.includes(key)
+        let state = this.syncs.get(machine)
+        if (sync.part === 1 && !broken && state?.id !== sync.id) state = { id: sync.id, parts: sync.parts, next: 1, seen: new Set() }
+        const intact = state !== undefined && state.id === sync.id && state.parts === sync.parts && state.next === sync.part
+        const closing = intact && sync.part === sync.parts
+        const seen = intact ? new Set(state!.seen) : undefined
         const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), {
-          full: taken.closing,
+          full: closing,
           auth: "account+bridge",
-          syncEndpoints: SYNC_ENDPOINTS,
-          ...(taken.seen ? { seen: taken.seen } : {}),
+          ...(seen ? { seen } : {}),
         })
-        taken.commit()
-        if (taken.closing) this.handshakes.delete(conn.id)
-        this.announce(machine, changes, taken.closing)
+        if (intact && !closing) this.syncs.set(machine, { ...state!, next: state!.next + 1, seen: seen! })
+        else this.syncs.delete(machine)
+        if (closing) this.handshakes.delete(conn.id)
+        if (!intact && !broken) this.brokenSyncs = [...this.brokenSyncs.slice(-255), key]
+        this.announce(machine, changes, closing)
         return { changed: changes.length }
       }
       case "forward": {
@@ -2390,84 +2396,19 @@ export class RelayHub {
   }
 
   /** `own` tells each bridge whether a bound machine is its member's own device */
-  private toBridges(machine: string, params: { machine: string; endpoints: RemoteView[]; full: boolean; released?: boolean }): void {
-    const bound = this.boundBy(machine)
-    const frames = new Map<boolean | undefined, string[]>()
+  private toBridges(machine: string, params: Record<string, unknown>): void {
+    const bound = one<{ actor_id: string | null }>(this.deps.sql, `SELECT actor_id FROM machines WHERE name = ?`, machine)
+    const frames = new Map<boolean | undefined, string>()
     for (const socket of this.deps.sockets()) {
       if (socket.conn.role !== "bridge" || socket.conn.machine === machine) continue
       const own = bound ? (bound.actor_id ?? null) === (socket.conn.grant.actorId ?? null) : undefined
-      let list = frames.get(own)
-      if (list === undefined) {
-        list = this.endpointFrames(params, own)
-        frames.set(own, list)
+      let frame = frames.get(own)
+      if (frame === undefined) {
+        frame = JSON.stringify({ jsonrpc: "2.0", method: "endpoints", params: { ...params, ...(own === undefined ? {} : { own }) } })
+        frames.set(own, frame)
       }
-      const held = this.followUps.get(socket)
-      if (held) held.push(...list)
-      else for (const frame of list) this.writeText(socket, frame)
+      this.writeText(socket, frame)
     }
-  }
-
-  private boundBy(machine: string): { actor_id: string | null } | undefined {
-    return one<{ actor_id: string | null }>(this.deps.sql, `SELECT actor_id FROM machines WHERE name = ?`, machine)
-  }
-
-  /** whether `machine` is bound by the member of `socket`'s grant, unknown for a machine no one bound */
-  private ownBy(machine: string, socket: HubSocket): boolean | undefined {
-    const bound = this.boundBy(machine)
-    return bound ? (bound.actor_id ?? null) === (socket.conn.grant.actorId ?? null) : undefined
-  }
-
-  /**
-   * an `endpoints` notification as the frames it is sent in: one when its views fit a part, else parts in order. A full list's parts
-   * share a `sync` and only the first says `full`, so a bridge that knows no sync applies the first as full and the rest as deltas. A
-   * delta's renames, which apply together, stay in one frame whatever its size
-   */
-  private endpointFrames(params: { machine: string; endpoints: RemoteView[]; full: boolean; released?: boolean }, own: boolean | undefined): string[] {
-    const frame = (extra: Record<string, unknown>) =>
-      JSON.stringify({ jsonrpc: "2.0", method: "endpoints", params: { ...params, ...extra, ...(own === undefined ? {} : { own }) } })
-    let parts: RemoteView[][]
-    try {
-      parts = endpointParts(params.endpoints)
-    } catch (error) {
-      this.deps.log?.("relay_action", { account: this.account, machine: params.machine, method: "endpoints", code: "too_large", error: String(error) })
-      throw error
-    }
-    if (parts.length === 1) return [frame({})]
-    if (!params.full) {
-      const { together, rest } = renameGroup(params.endpoints)
-      return [
-        ...(together.length ? [frame({ endpoints: together })] : []),
-        ...(rest.length ? endpointParts(rest).map((endpoints) => frame({ endpoints })) : []),
-      ]
-    }
-    if (parts.length > SYNC_PARTS) {
-      const error = new RelayError("too_large", `${params.machine} lists ${params.endpoints.length} endpoints, over ${SYNC_PARTS} parts`)
-      this.deps.log?.("relay_action", { account: this.account, machine: params.machine, method: "endpoints", code: "too_large", error: error.message })
-      throw error
-    }
-    const id = newId("sync")
-    return parts.map((endpoints, i) => frame({ endpoints, full: i === 0, sync: { id, part: i + 1, parts: parts.length } }))
-  }
-
-  /** a paged hello's `endpoints`: whole machines while they fit one part, in order; every other machine follows the response as its own full list */
-  private helloParts(views: RemoteView[]): { endpoints: RemoteView[]; follow: Map<string, RemoteView[]> } {
-    const byMachine = new Map<string, RemoteView[]>()
-    for (const view of views) {
-      const list = byMachine.get(view.machine)
-      if (list) list.push(view)
-      else byMachine.set(view.machine, [view])
-    }
-    const endpoints: RemoteView[] = []
-    const follow = new Map<string, RemoteView[]>()
-    let bytes = 0
-    for (const [name, rows] of byMachine) {
-      const size = rows.reduce((sum, view) => sum + encoder.encode(JSON.stringify(view)).length + 1, 0)
-      if (endpoints.length + rows.length <= PART_VIEWS && bytes + size <= PART_BYTES) {
-        endpoints.push(...rows)
-        bytes += size
-      } else follow.set(name, rows)
-    }
-    return { endpoints, follow }
   }
 
   /** the machines of other members than the grant's, which a bridge shows under the account handle */

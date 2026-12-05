@@ -65,15 +65,6 @@ impl SocketHandle {
             Err(_) => false,
         }
     }
-    /// Queue frames that go out back to back in one slot of the queue, so a list in parts cannot fill it. Compact JSON holds no raw
-    /// newline, so the writer splits them on it.
-    pub fn send_many(&self, texts: Vec<String>) -> bool {
-        match texts.len() {
-            0 => true,
-            1 => self.send(texts.into_iter().next().unwrap_or_default()),
-            _ => self.send(texts.join("\n")),
-        }
-    }
     /// Queue a text frame, waiting up to 10 s for room; a client that drains no faster is closed 1013.
     async fn send_wait(&self, text: String) -> bool {
         let mut closing = self.close.subscribe();
@@ -144,8 +135,6 @@ struct Connection {
     watching: bool,
     subscribed: bool,
     tty: bool,
-    /// a bridge that said in hello it takes endpoint lists in parts
-    parts: bool,
 }
 #[derive(Clone)]
 struct SyncState {
@@ -165,9 +154,6 @@ pub struct AccountHub {
     /// the rows `observe` moved since `surface` last ran that it had seen no activity of within historicAfterS, each with the activity seen before
     touched: HashMap<String, Option<i64>>,
     broken_syncs: std::collections::VecDeque<(String, String)>,
-    /// frames a bridge gets right after its hello's response, by connection id: the machines that hello named in `follow`, then any
-    /// announcement made meanwhile
-    follow_ups: std::sync::Mutex<HashMap<String, Vec<String>>>,
     /// Bridge links still on their first full mirror, by connection id: machine and start.
     handshakes: HashMap<String, (String, i64)>,
     /// the last mirror committed a full one, its sync's last part intact
@@ -557,7 +543,6 @@ impl Hub {
                         observed_activity: HashMap::new(),
                         touched: HashMap::new(),
                         broken_syncs: std::collections::VecDeque::new(),
-                        follow_ups: std::sync::Mutex::default(),
                         handshakes: HashMap::new(),
                         mirrored_full: false,
                         limits: self.limits.clone(),
@@ -944,28 +929,6 @@ impl Hub {
                     break;
                 };
                 let (message, terminal) = match output {
-                    Output::Text(text) if text.contains('\n') => {
-                        let mut lines = text.split('\n').map(str::to_owned).collect::<Vec<_>>();
-                        let last = lines.pop().unwrap_or_default();
-                        let mut sent = true;
-                        for line in lines {
-                            if !matches!(
-                                tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    sink.send(Message::Text(line.into()))
-                                )
-                                .await,
-                                Ok(Ok(()))
-                            ) {
-                                sent = false;
-                                break;
-                            }
-                        }
-                        if !sent {
-                            break;
-                        }
-                        (Message::Text(last.into()), false)
-                    }
                     Output::Text(text) => (Message::Text(text.into()), false),
                     Output::Close(closure) => {
                         if let Some(notification) = closure.notification
@@ -1045,16 +1008,9 @@ impl Hub {
                             continue;
                         }
                         let replay = string(&body, "method") == "subscribe";
-                        let hello = string(&body, "method") == "hello";
                         let response=self.call(&account,&socket_id,body,false).await;
                         if !response.is_null() {
-                            let sent = if replay { handle.send_wait(response.to_string()).await } else if hello {
-                                let hub = account.lock().await;
-                                let follow = hub.take_follow_ups(&socket_id);
-                                let sent = handle.send(response.to_string()) && handle.send_many(follow);
-                                drop(hub);
-                                sent
-                            } else { handle.send(response.to_string()) };
+                            let sent = if replay { handle.send_wait(response.to_string()).await } else { handle.send(response.to_string()) };
                             if !sent { break; }
                             self.ack_response(&account, &socket_id, &response).await;
                         }
@@ -1134,7 +1090,3 @@ mod transport_tests {
 #[cfg(test)]
 #[path = "hub/tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "hub/parts_tests.rs"]
-mod parts_tests;

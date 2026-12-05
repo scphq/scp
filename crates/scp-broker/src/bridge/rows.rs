@@ -20,11 +20,6 @@ use crate::views::not_found;
 use crate::world::{HUMAN_HANDLE, World};
 
 pub const GONE_PREFIX: &str = "_gone_";
-/// the most views one part of an endpoint list carries
-pub const PART_VIEWS: usize = 4096;
-/// the most parts one sync is sent in
-pub const SYNC_PARTS: u64 = 4096;
-
 const REFS: [&str; 4] = ["human", "policy", "inherited", "gone"];
 const SCOPE_BYTES: usize = 16 * 1024;
 const DEPTH_MAX: i64 = 16;
@@ -942,27 +937,13 @@ impl Core {
         .await
     }
 
-    /// upserts a machine's endpoints from its views, a list of any size; `full` marks its mirrored rows missing from the list offline
+    /// upserts a machine's endpoints from its views; `full` marks its mirrored rows missing from the list offline
     pub async fn mirror(
         &mut self,
         machine: &str,
         views: &Value,
         full: bool,
     ) -> Result<(), RpcError> {
-        self.mirror_part(machine, views, full, None)
-            .await
-            .map(|_| ())
-    }
-
-    /// one part of a list in several: at most PART_VIEWS views, applied after the remotes `seen` the list's earlier parts carried, which a
-    /// `full` part counts as listed too. Answers the remotes listed so far; with no `seen` the list is one of any size
-    pub async fn mirror_part(
-        &mut self,
-        machine: &str,
-        views: &Value,
-        full: bool,
-        seen: Option<HashSet<String>>,
-    ) -> Result<HashSet<String>, RpcError> {
         if !valid_machine(machine) {
             return Err(RpcError::invalid_params(format!(
                 "machine {} is not a valid name",
@@ -972,11 +953,8 @@ impl Core {
         let views = views
             .as_array()
             .ok_or_else(|| RpcError::invalid_params("endpoints must be a list"))?;
-        if seen.is_some() && views.len() > PART_VIEWS {
-            return Err(RpcError::new(
-                ErrorCode::TooLarge,
-                format!("at most {PART_VIEWS} endpoints"),
-            ));
+        if views.len() > 4096 {
+            return Err(RpcError::new(ErrorCode::TooLarge, "at most 4096 endpoints"));
         }
         let now = now_ms();
         let mut parsed: Vec<ParsedView> = Vec::new();
@@ -992,11 +970,7 @@ impl Core {
             }
         }
         let store = self.store.clone();
-        crate::store::transaction(
-            store,
-            self.apply_mirror(machine, parsed, full, now, seen.unwrap_or_default()),
-        )
-        .await
+        crate::store::transaction(store, self.apply_mirror(machine, parsed, full, now)).await
     }
 
     async fn apply_mirror(
@@ -1005,8 +979,7 @@ impl Core {
         parsed: Vec<ParsedView>,
         full: bool,
         now: i64,
-        mut seen: HashSet<String>,
-    ) -> Result<HashSet<String>, RpcError> {
+    ) -> Result<(), RpcError> {
         let mut added = 0;
         for view in &parsed {
             let fresh = self
@@ -1074,6 +1047,7 @@ impl Core {
             .filter(|(_, from, _, _)| !targets.contains(from.as_str()))
             .map(|(_, from, to, _)| (from.as_str(), to.as_str()))
             .collect();
+        let mut seen = HashSet::new();
         let mut batch: Vec<(ParsedView, String, Option<Row>)> = Vec::new();
         for mut view in parsed {
             let remote = format!("{machine}/{}", view.handle);
@@ -1189,28 +1163,22 @@ impl Core {
             let missing = self
                 .store
                 .all(
-                    "SELECT id, remote, mirrored_presence FROM endpoints WHERE substr(remote, 1, ?) = ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')",
+                    "SELECT id, remote FROM endpoints WHERE substr(remote, 1, ?) = ? AND token_hash IS NULL AND connections > 0",
                     &[SqlValue::Int(prefix.len() as i64), sv(&prefix)],
                 )
                 .await?;
             for row in missing {
                 if text(&row, "remote").is_some_and(|r| !seen.contains(r)) {
-                    let (sql, params) = if text(&row, "mirrored_presence") == Some("hibernated") {
-                        (
-                            "UPDATE endpoints SET connections = 0, mirrored_presence = 'offline', waking_until = NULL WHERE id = ?",
-                            vec![opt(text(&row, "id"))],
-                        )
-                    } else {
-                        (
+                    self.store
+                        .all(
                             "UPDATE endpoints SET connections = 0, last_seen = ? WHERE id = ?",
-                            vec![SqlValue::Int(now), opt(text(&row, "id"))],
+                            &[SqlValue::Int(now), opt(text(&row, "id"))],
                         )
-                    };
-                    self.store.all(sql, &params).await?;
+                        .await?;
                 }
             }
         }
-        Ok(seen)
+        Ok(())
     }
 
     /// the mirrored rows a delta's `was` moves, with the handle each moves to, all read before any moves (SPEC 14.2): a handle the

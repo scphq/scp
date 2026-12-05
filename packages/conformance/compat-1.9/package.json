@@ -1,7 +1,0 @@
-{
-  "name": "scp-compat-fixture",
-  "private": true,
-  "dependencies": {
-    "@scp-dev/cli": "1.9.0"
-  }
-}

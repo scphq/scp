@@ -30,7 +30,7 @@ impl AccountHub {
         {
             return Err(invalid("invalid machine name"));
         }
-        let mut info = json!({"account":g.account,"capabilities":["inbox.wait","ask","scopes","groups","endpoint_parts"],"server_time":iso(crate::now_ms()),"limits":self.report_limits()});
+        let mut info = json!({"account":g.account,"capabilities":["inbox.wait","ask","scopes","groups"],"server_time":iso(crate::now_ms()),"limits":self.report_limits()});
         if !machine.is_empty() {
             info["machine"] = json!(machine);
         }
@@ -201,8 +201,6 @@ impl AccountHub {
         }
         if bridge {
             next.role = "bridge".into();
-            let parts = p["parts"] == true;
-            next.parts = parts;
             let mut endpoints = self.endpoints().await?;
             for e in &mut endpoints {
                 if e.machine == machine
@@ -244,37 +242,12 @@ impl AccountHub {
                 .filter(|e| !e.machine.is_empty() && e.machine != machine)
                 .cloned()
                 .collect();
-            let views: Vec<Value> = self
-                .reachable_rows(&others, |_| false)
-                .into_iter()
-                .map(|e| self.view(e))
-                .collect();
-            if parts {
-                let (inline, follow) = hello_parts(views);
-                let mut frames = Vec::new();
-                for (name, rows) in &follow {
-                    let own = machines
-                        .iter()
-                        .find(|m| &m.name == name)
-                        .map(|m| m.actor_id == g.actor_id);
-                    frames.extend(super::notify::endpoint_frames(
-                        name,
-                        rows.clone(),
-                        true,
-                        false,
-                        own,
-                    )?);
-                }
-                info["endpoints"] = json!(inline);
-                if !follow.is_empty() {
-                    info["follow"] = json!(follow.iter().map(|(name, _)| name).collect::<Vec<_>>());
-                    if let Ok(mut held) = self.follow_ups.lock() {
-                        held.insert(id.into(), frames);
-                    }
-                }
-            } else {
-                info["endpoints"] = json!(views);
-            }
+            info["endpoints"] = json!(
+                self.reachable_rows(&others, |_| false)
+                    .into_iter()
+                    .map(|e| self.view(e))
+                    .collect::<Vec<_>>()
+            );
             info["others"] = json!(
                 machines
                     .iter()
@@ -503,31 +476,4 @@ fn harness_fits(held: &Value, claimed: &str) -> bool {
         || held
             .as_str()
             .is_some_and(|s| matches!(s, "cli" | "hook" | "mcp" | "shell"))
-}
-
-/// a paged hello's `endpoints`: whole machines while they fit one part, in order; every other machine follows the response as its own full list
-fn hello_parts(views: Vec<Value>) -> (Vec<Value>, Vec<(String, Vec<Value>)>) {
-    let mut by_machine: Vec<(String, Vec<Value>)> = Vec::new();
-    for view in views {
-        let name = string(&view, "machine").to_owned();
-        match by_machine.iter_mut().find(|(m, _)| *m == name) {
-            Some((_, rows)) => rows.push(view),
-            None => by_machine.push((name, vec![view])),
-        }
-    }
-    let mut inline = Vec::new();
-    let mut follow = Vec::new();
-    let mut bytes = 0;
-    for (name, rows) in by_machine {
-        let size: usize = rows.iter().map(super::notify::part_bytes).sum();
-        if inline.len() + rows.len() <= super::notify::PART_VIEWS
-            && bytes + size <= super::notify::PART_BYTES
-        {
-            bytes += size;
-            inline.extend(rows);
-        } else {
-            follow.push((name, rows));
-        }
-    }
-    (inline, follow)
 }

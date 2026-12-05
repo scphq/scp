@@ -75,17 +75,6 @@ impl AccountHub {
         }
         let original = self.endpoints().await?;
         let mut endpoints = original.clone();
-        let at: HashMap<&str, usize> = original
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.id.as_str(), i))
-            .collect();
-        let on_machine: HashMap<&str, &Endpoint> = original
-            .iter()
-            .filter(|e| e.machine == c.machine)
-            .map(|e| (e.handle.as_str(), e))
-            .collect();
-        let by_id = |id: &str| at.get(id).map(|&i| &original[i]);
         let mut changes = HubWrite::default();
         let now = crate::now_ms();
         let raw_views: BTreeMap<String, Value> = parsed
@@ -102,8 +91,11 @@ impl AccountHub {
             .iter()
             .filter(|(name, (raw, _))| {
                 let was = string(raw, "was");
-                !(on_machine.contains_key(name.as_str())
-                    || (handle(was) && on_machine.get(was).is_some_and(|e| e.token_hash.is_none())))
+                !original.iter().any(|e| {
+                    e.machine == c.machine
+                        && (e.handle == **name
+                            || (handle(was) && e.handle == was && e.token_hash.is_none()))
+                })
             })
             .count() as u64;
         if added > 0 {
@@ -118,14 +110,18 @@ impl AccountHub {
                     "mirror sync has too many endpoints",
                 ));
             }
-            let named = on_machine
-                .get(name.as_str())
-                .copied()
+            let named = original
+                .iter()
+                .find(|e| e.machine == c.machine && e.handle == name)
                 .filter(|e| !moves.values().any(|id| id == &e.id));
-            let old = moves.get(&name).and_then(|id| by_id(id)).or(named).cloned();
+            let old = moves
+                .get(&name)
+                .and_then(|id| original.iter().find(|e| &e.id == id))
+                .or(named)
+                .cloned();
             let existing = old
                 .as_ref()
-                .and_then(|old| at.get(old.id.as_str()).copied());
+                .and_then(|old| endpoints.iter().position(|e| e.id == old.id));
             if old.is_none() {
                 self.endpoint_room(&endpoints, 1)?;
             }
@@ -253,7 +249,7 @@ impl AccountHub {
                     f["parent_ep"] = parent;
                     f["depth"] = depth;
                 } else {
-                    let previous = by_id(&e.id).map(fields);
+                    let previous = original.iter().find(|row| row.id == e.id).map(fields);
                     let fresh = previous.as_ref().is_some_and(|old| {
                         !old["incarnation"].is_null() && old["incarnation"] != f["incarnation"]
                     });
@@ -317,7 +313,7 @@ impl AccountHub {
         }
         let mut notifications = Vec::new();
         for e in endpoints {
-            let old = by_id(&e.id);
+            let old = original.iter().find(|old| old.id == e.id);
             let shown = |e: &Endpoint| {
                 let mut f = fields(e);
                 if let Some(o) = f.as_object_mut() {
@@ -326,8 +322,7 @@ impl AccountHub {
                 f
             };
             let changed = old.is_none_or(|old| {
-                *old != e
-                    && (old.handle != e.handle || old.kind != e.kind || shown(old) != shown(&e))
+                old.handle != e.handle || old.kind != e.kind || shown(old) != shown(&e)
             });
             if changed && e.machine == c.machine {
                 let mut view = self.view(&e);
@@ -348,7 +343,9 @@ impl AccountHub {
         self.write_bound(changes).await?;
         if notifications.iter().any(|v| {
             v["presence"] == "hibernated"
-                && by_id(v["id"].as_str().unwrap_or_default())
+                && original
+                    .iter()
+                    .find(|e| e.id == v["id"])
                     .is_none_or(|e| fields(e)["presence"] != "hibernated")
         }) {
             self.forget_wake_hold(Some(&c.machine)).await?;
@@ -386,7 +383,7 @@ impl AccountHub {
             self.announce(&c.machine, announced, full, false).await?;
         }
         for v in &notifications {
-            let before = by_id(v["id"].as_str().unwrap_or_default());
+            let before = original.iter().find(|e| e.id == v["id"]);
             if before.is_none_or(|e| fields(e)["presence"] != v["presence"])
                 || v.get("was").is_some()
             {
@@ -397,9 +394,9 @@ impl AccountHub {
             }
         }
         if full
-            || notifications.iter().any(|v| {
-                v.get("was").is_some() || by_id(v["id"].as_str().unwrap_or_default()).is_none()
-            })
+            || notifications
+                .iter()
+                .any(|v| v.get("was").is_some() || !original.iter().any(|e| e.id == v["id"]))
         {
             self.dashboard_endpoints(&c.machine);
         }
