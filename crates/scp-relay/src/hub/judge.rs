@@ -322,12 +322,26 @@ impl AccountHub {
     ) -> Result<Value> {
         let Some(body) = p["body"]
             .as_str()
-            .filter(|b| b.len() as u64 <= LIMITS.body_bytes && find_secret(b).is_none())
+            .filter(|b| b.len() as u64 <= LIMITS.body_bytes)
         else {
             return self.send_message(c, from, p, floor, false).await;
         };
         if !self.judging().await? {
             return self.send_message(c, from, p, floor, false).await;
+        }
+        if find_secret(body).is_some() {
+            let _ = self
+                .refusal(
+                    Some(from),
+                    None,
+                    json!({"code":"secret_refused"}),
+                    crate::now_ms(),
+                )
+                .await;
+            return Err(Error::new(
+                "secret_refused",
+                "the input looks like it carries a credential",
+            ));
         }
         let rows = self.endpoints().await?;
         let Some(sender) = rows.iter().find(|e| e.id == from).cloned() else {
@@ -364,7 +378,13 @@ impl AccountHub {
             return Ok(seen);
         }
         let to: Vec<String> = recipients.iter().map(|e| self.address(e)).collect();
-        let tree = fields(&sender)["tree"].as_str().unwrap_or(from).to_owned();
+        let tree = fields(&sender)["tree"]
+            .as_str()
+            .and_then(|root| {
+                rows.iter()
+                    .find(|e| e.machine == sender.machine && e.handle == root)
+            })
+            .map_or_else(|| from.to_owned(), |root| root.id.clone());
         self.judge
             .spend(from, &tree, crate::now_ms())
             .map_err(|e| Error::rate(&e.message, e.retry_after))?;

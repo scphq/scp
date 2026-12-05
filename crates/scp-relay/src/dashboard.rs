@@ -74,13 +74,26 @@ async fn session(
         json!({"org":{"handle":i.account.handle,"name":i.account.handle},"member":{"id":i.member.id,"name":i.member.name,"role":i.member.role},"members":members.into_iter().map(|m|json!({"id":m.id,"name":m.name})).collect::<Vec<_>>(),"devices":devices,"tokens":tokens,"scoped":i.scoped}),
     ))
 }
-/// Owners and admins review held messages and turn the judge on or off; members do not.
+/// Owners and admins review held messages and turn the judge on or off, with a credential no machine links with, so
+/// the agents of a machine cannot review their own holds; members do not.
 async fn reviewer(s: &AppState, request: &AuthRequest) -> ApiResult<Identity> {
     let i = identity(s, request).await?;
     if !matches!(i.member.role, Role::Owner | Role::Admin) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             json!({"error":"forbidden","message":"only owners and admins review held messages"}),
+        ));
+    }
+    if s.store
+        .machines(&i.account.id)
+        .await
+        .map_err(backend)?
+        .iter()
+        .any(|m| m.token_id == i.credential.id)
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            json!({"error":"forbidden","message":"a credential a machine links with reviews no held messages: use one of your own"}),
         ));
     }
     Ok(i)

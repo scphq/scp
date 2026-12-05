@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { SendResult } from "@scp-dev/core";
 import { type Delivered, scenario, view } from "./scenarios";
 import { enabled, targetNames, waitFor } from "./targets";
-import type { Wire } from "./wire";
+import { Wire } from "./wire";
 
 const KEY = "conformance-judge-key";
 
@@ -166,7 +166,7 @@ describe.each(["ts", "rust-sqlite"].filter((name) => targetNames.includes(name))
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
-  test("members neither review holds nor turn the judge on", async () => {
+  test("members, and on the native relay a credential a machine links with, neither review holds nor turn the judge on", async () => {
     await judged(name, async ({ target }) => {
       await target.judge("acme", true);
       const member = (await target.mint("acme", "member", { device: true })).token;
@@ -183,6 +183,17 @@ describe.each(["ts", "rust-sqlite"].filter((name) => targetNames.includes(name))
         expect(response.status).toBe(403);
       }
       expect(await target.judge("acme", true)).toMatchObject({ body: { enabled: true } });
+      if (name === "rust-sqlite") {
+        const linked = (await target.mint("acme", "owner", { device: true })).token;
+        const wire = await Wire.connect(target.url, linked);
+        try {
+          await wire.hello({ machine: "gamma", bridge: true });
+          const response = await fetch(`${target.url}/v1/dashboard/holds`, { headers: { authorization: `Bearer ${linked}` } });
+          expect(response.status).toBe(403);
+        } finally {
+          await wire.close();
+        }
+      }
     });
   }, 60000);
 });

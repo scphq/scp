@@ -479,3 +479,14 @@ async fn an_ask_held_for_review_returns_at_once() {
     .expect("a held ask answers at once");
     assert!(asked[1]["result"]["held"]["hold_id"].is_string(), "{asked}");
 }
+
+#[tokio::test]
+async fn a_credential_in_a_judged_body_is_refused_unread() {
+    let j = judged(Model::default(), true).await;
+    let refused = j
+        .send(json!({"to":"direct/agent","body":"use bearer\u{feff}0123456789abcdefXYZ now"}))
+        .await;
+    assert_eq!(refused["error"]["data"]["code"], "secret_refused");
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
+    assert!(j.inbox().await.is_empty());
+}

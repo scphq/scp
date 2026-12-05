@@ -476,7 +476,7 @@ impl Hub {
                         Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
                         Err(_) => tracing::warn!("wake account recovery unavailable"),
                     }
-                    match self.store.review_accounts().await {
+                    match self.store.hold_accounts(crate::now_ms()).await {
                         Ok(accounts) => for account in accounts { self.account_by_id(&account.id, &account.handle).await; },
                         Err(_) => tracing::warn!("hold review recovery unavailable"),
                     }

@@ -1428,8 +1428,8 @@ impl<T: Backend> RelayStore for T {
         valid(&h.verdict)?;
         Ok(self.db().execute("UPDATE judge_holds SET params=$3,verdict=$4,state=$5,reviewed_by=$6,resolved_at=$7,review=$8 WHERE account_id=$1 AND id=$2 AND state=$9",args![a,&h.id,&h.params,&h.verdict,&h.state,&h.by,h.resolved_at,&h.review,expect]).await? == 1)
     }
-    async fn review_accounts(&self) -> Result<Vec<Account>> {
-        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM judge_holds h WHERE h.account_id=a.id AND h.review IS NOT NULL AND h.state='held')", args![])
+    async fn hold_accounts(&self, now: i64) -> Result<Vec<Account>> {
+        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM judge_holds h WHERE h.account_id=a.id AND ((h.state='held' AND (h.review IS NOT NULL OR h.expires_at<=$1)) OR h.state='releasing'))", args![now])
             .await?.iter().map(DataRow::payload).collect()
     }
     async fn purge_holds(&self, a: &str, resolved_before: i64, sent_before: i64) -> Result<()> {

@@ -1858,15 +1858,14 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     assert!(s.update_hold("a", reviewed, "held").await.unwrap());
     assert_eq!(s.due_holds("a", 0).await.unwrap()[0].id, "h2");
     assert_eq!(
-        s.review_accounts()
+        s.hold_accounts(0)
             .await
             .unwrap()
             .into_iter()
             .map(|a| a.id)
             .collect::<Vec<_>>(),
         ["a"]
-    );
-    let mut resolved = claimed;
+    );    let mut resolved = claimed;
     resolved.state = "released".into();
     resolved.by = Some("owner".into());
     resolved.resolved_at = Some(50);

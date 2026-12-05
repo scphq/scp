@@ -642,8 +642,9 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn due_holds(&self, account_id: &str, now: i64) -> Result<Vec<Hold>>;
     /// Replace a hold's mutable fields while it is in state `expect`; false when it is not.
     async fn update_hold(&self, account_id: &str, hold: Hold, expect: &str) -> Result<bool>;
-    /// Accounts with a held message that carries a review request.
-    async fn review_accounts(&self) -> Result<Vec<Account>>;
+    /// Accounts with a hold a sweep has work for: a review request, an expiry by `now`, or a release
+    /// claimed when the relay stopped.
+    async fn hold_accounts(&self, now: i64) -> Result<Vec<Account>>;
     /// Drop resolved holds at or before one boundary and judged-send records at or before another.
     async fn purge_holds(
         &self,
