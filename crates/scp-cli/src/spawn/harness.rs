@@ -28,6 +28,8 @@ const HEAD_BYTES: usize = 4096;
 /// how long after the harness exits its output may still drain, from a process it left holding the pipe
 const DRAIN: Duration = Duration::from_secs(2);
 const CHUNK: usize = 64 * 1024;
+/// how much a tee reads ahead of the stream it writes on to, as Node buffers a stream's writes before it pauses the pipe
+const AHEAD_BYTES: usize = 16 * 1024;
 /// time for an agent shell's pipe to provide data before falling back to /dev/null
 pub const STDIN_WAIT_MS: u64 = 300;
 
@@ -98,26 +100,49 @@ fn bounded(gave_up: &AtomicBool, write: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// writes on to stdout, stderr or `fd` off the runtime, returning when `bytes` were taken, so a slow reader holds back only its own pipe
-async fn write_on(fd: i32, bytes: Vec<u8>) {
-    let _ = tokio::task::spawn_blocking(move || match fd {
+/// writes on to stdout, stderr or `fd` off the runtime, done when `bytes` were taken, so a slow reader holds back only its own pipe
+fn write_on(fd: i32, bytes: Vec<u8>) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || match fd {
         1 => term::print_bytes(&bytes),
         2 => term::eprint_bytes(&bytes),
         fd => write_fd(fd, &bytes),
     })
-    .await;
 }
 
-/// keeps what `from` gives in `kept` as it writes it on unchanged, waiting for each write, until the pipe ends
+/// keeps what `from` gives in `kept` as it writes it on unchanged, one write at a time, reading on while less than AHEAD_BYTES wait
+/// for the write, until the pipe ends and what it gave was written
 async fn tee(mut from: impl AsyncRead + Unpin, fd: i32, kept: Rc<RefCell<Kept>>) {
     let mut buffer = vec![0u8; CHUNK];
+    let mut waiting = Vec::new();
+    let mut writing: Option<tokio::task::JoinHandle<()>> = None;
+    let mut open = true;
     loop {
-        let count = match from.read(&mut buffer).await {
-            Ok(0) | Err(_) => return,
-            Ok(count) => count,
+        if writing.is_none() && !waiting.is_empty() {
+            writing = Some(write_on(fd, std::mem::take(&mut waiting)));
+        }
+        let Some(write) = writing.as_mut() else {
+            if !open {
+                return;
+            }
+            match from.read(&mut buffer).await {
+                Ok(0) | Err(_) => open = false,
+                Ok(count) => {
+                    kept.borrow_mut().add(&buffer[..count]);
+                    waiting.extend_from_slice(&buffer[..count]);
+                }
+            }
+            continue;
         };
-        kept.borrow_mut().add(&buffer[..count]);
-        write_on(fd, buffer[..count].to_vec()).await;
+        tokio::select! {
+            _ = write => writing = None,
+            read = from.read(&mut buffer), if open && waiting.len() < AHEAD_BYTES => match read {
+                Ok(0) | Err(_) => open = false,
+                Ok(count) => {
+                    kept.borrow_mut().add(&buffer[..count]);
+                    waiting.extend_from_slice(&buffer[..count]);
+                }
+            },
+        }
     }
 }
 
@@ -456,19 +481,35 @@ mod tests {
         fds
     }
 
+    /// closes `0` when dropped
+    struct Closing(i32);
+
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            // SAFETY: closes the descriptor this was given, which nothing else closes
+            unsafe { libc::close(self.0) };
+        }
+    }
+
     #[test]
     fn a_reader_that_never_reads_holds_the_handback_for_the_drain_only() {
         let _signals = crate::spawn::signals::tests::SERIAL.lock();
         let fds = full_pipe();
+        let _write_end = Closing(fds[1]);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        let _read_end = Closing(fds[0]);
         let local = tokio::task::LocalSet::new();
-        let argv: Vec<String> = ["sh", "-c", "head -c 5000 /dev/zero >&2; echo out; exit 3"]
-            .iter()
-            .map(|w| (*w).to_owned())
-            .collect();
+        let argv: Vec<String> = [
+            "sh",
+            "-c",
+            "head -c 4000 /dev/zero >&2; sleep 0.2; head -c 1000 /dev/zero >&2; echo out; exit 3",
+        ]
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect();
         let env: Env = std::env::vars().collect();
         let started = Instant::now();
         let run = local.block_on(&runtime, async {
@@ -489,13 +530,6 @@ mod tests {
         );
         assert_eq!(run.code, 3);
         assert_eq!(run.err.len(), 5000);
-        drop(local);
-        runtime.shutdown_background();
-        // SAFETY: closes the pipe opened above
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
     }
 
     #[test]
