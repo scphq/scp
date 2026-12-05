@@ -1161,10 +1161,14 @@ impl<T: Backend> RelayStore for T {
         match m {Some(m)=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 ORDER BY machine,handle,id",args![a,m]).await,None=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 ORDER BY machine,handle,id",args![a]).await}
     }
     async fn endpoints_waking(&self, a: &str, m: Option<&str>) -> Result<Vec<Endpoint>> {
-        let waking = match self.db() {
-            Database::Sqlite(_) => "json_extract(fields,'$.waking_until') IS NOT NULL",
-            Database::Postgres(_) => "(fields::json->>'waking_until') IS NOT NULL",
-        };
+        let waking = format!(
+            "({})",
+            "-0123456789"
+                .chars()
+                .map(|c| format!("fields LIKE '%\"waking_until\":{c}%'"))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        );
         match m {
             Some(m) => self.db().all(&format!("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 AND {waking} ORDER BY machine,handle,id"), args![a, m]).await,
             None => self.db().all(&format!("SELECT payload FROM endpoints WHERE account_id=$1 AND {waking} ORDER BY machine,handle,id"), args![a]).await,
