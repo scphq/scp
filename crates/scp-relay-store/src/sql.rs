@@ -718,7 +718,7 @@ impl<T: Backend> RelayStore for T {
             .await
     }
     async fn hub_accounts(&self) -> Result<Vec<Account>> {
-        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM endpoints e WHERE e.account_id=a.id) OR EXISTS (SELECT 1 FROM machines m WHERE m.account_id=a.id) OR EXISTS (SELECT 1 FROM machine_tombstones t WHERE t.account_id=a.id) OR EXISTS (SELECT 1 FROM messages g WHERE g.account_id=a.id) OR EXISTS (SELECT 1 FROM hub_state s WHERE s.account_id=a.id)", args![])
+        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM endpoints e WHERE e.account_id=a.id) OR EXISTS (SELECT 1 FROM machines m WHERE m.account_id=a.id) OR EXISTS (SELECT 1 FROM machine_tombstones t WHERE t.account_id=a.id) OR EXISTS (SELECT 1 FROM messages g WHERE g.account_id=a.id) OR EXISTS (SELECT 1 FROM hub_state s WHERE s.account_id=a.id) OR EXISTS (SELECT 1 FROM judge_holds h WHERE h.account_id=a.id)", args![])
             .await?.iter().map(DataRow::payload).collect()
     }
     async fn wake_accounts(&self) -> Result<Vec<Account>> {

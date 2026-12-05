@@ -338,8 +338,8 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn account(&self, handle: &str) -> Result<Option<Account>>;
     /// Accounts with persisted machine wake state, for resuming maintenance.
     async fn wake_accounts(&self) -> Result<Vec<Account>>;
-    /// Accounts holding any hub data (endpoints, machines, tombstones, messages or
-    /// state), so maintenance reaches every one after a restart.
+    /// Accounts holding any hub data (endpoints, machines, tombstones, messages, state
+    /// or judge holds), so maintenance reaches every one after a restart.
     async fn hub_accounts(&self) -> Result<Vec<Account>>;
     /// Insert a member. Duplicate id or account/name is Conflict.
     async fn create_member(&self, member: Member) -> Result<()>;
