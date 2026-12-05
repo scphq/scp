@@ -134,7 +134,8 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
   test("a model that errs or answers malformed fails open, with the prefilter's redactions", async () => {
     await judged(name, async ({ target, connect, alpha, beta }) => {
       await target.judge("acme", true);
-      for (const body of ["one STUB-BROKEN", "two STUB-MALFORMED", "write to worker@example.test STUB-MALFORMED"]) expect((await send(alpha, body)).error).toBeUndefined();
+      for (const body of ["one STUB-BROKEN", "two STUB-MALFORMED", "write to worker@example.test STUB-MALFORMED"])
+        expect((await send(alpha, body)).error).toBeUndefined();
       await waitFor(() => bodies(beta).length === 3, "three deliveries");
       expect(bodies(beta)).toEqual(["one STUB-BROKEN", "two STUB-MALFORMED", "write to [redacted email] STUB-MALFORMED"]);
       const observer = await connect();
@@ -148,7 +149,9 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
     await judged(name, async ({ target, alpha, beta }) => {
       await target.judge("acme", true);
       const started = Date.now();
-      alpha.ws.send(JSON.stringify({ jsonrpc: "2.0", id: 9999, method: "forward", params: { from: "sender", params: { to: "beta/rcpt", body: "waiting STUB-SLOW" } } }));
+      alpha.ws.send(
+        JSON.stringify({ jsonrpc: "2.0", id: 9999, method: "forward", params: { from: "sender", params: { to: "beta/rcpt", body: "waiting STUB-SLOW" } } }),
+      );
       const sent = await waitFor(() => alpha.frames.find((frame) => frame.id === 9999), "the slow send", 30000);
       expect(sent.error).toBeUndefined();
       expect((sent.result as SendResult).held).toBeUndefined();

@@ -40,7 +40,9 @@ for (const entry of values.limit ?? []) {
 }
 
 const judgeEnv = Object.fromEntries(
-  ["JUDGE_MODEL", "JUDGE_PROVIDER", "JUDGE_BASE_URL", "JUDGE_API_KEY", "OPENROUTER_API_KEY"].flatMap((key) => (process.env[key] ? [[key, process.env[key]]] : [])),
+  ["JUDGE_MODEL", "JUDGE_PROVIDER", "JUDGE_BASE_URL", "JUDGE_API_KEY", "OPENROUTER_API_KEY"].flatMap((key) =>
+    process.env[key] ? [[key, process.env[key]]] : [],
+  ),
 );
 
 const out = await Bun.build({

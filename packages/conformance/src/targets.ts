@@ -129,7 +129,12 @@ export class ProcessTarget implements Target {
     for (const [key, value] of Object.entries(this.limits)) args.push("--limit", `${key}=${value}`);
     for (const [key, value] of Object.entries(this.wake).filter(([, value]) => typeof value !== "number" || Number.isFinite(value)))
       args.push("--wake", `${key}=${value}`);
-    const child = Bun.spawn(args, { env: { ...process.env, ...this.env, SCP_CONFORMANCE_ADMIN: this.secret }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(args, {
+      env: { ...process.env, ...this.env, SCP_CONFORMANCE_ADMIN: this.secret },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     this.child = child;
     let listening = "";
     let stderr = "";

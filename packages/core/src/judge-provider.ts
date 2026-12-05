@@ -31,7 +31,8 @@ export function judgeBaseUrl(raw: string): string {
   } catch {
     throw new Error("the judge URL is http:// or https://")
   }
-  if (url.username || url.password || url.search || url.hash || /[?#]/.test(raw)) throw new Error("the judge URL names a host, without credentials, a query or a fragment")
+  if (url.username || url.password || url.search || url.hash || /[?#]/.test(raw))
+    throw new Error("the judge URL names a host, without credentials, a query or a fragment")
   if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.test(url.hostname)))
     throw new Error("the judge URL is https, or http to a loopback host")
   return url.href.replace(/\/+$/, "")

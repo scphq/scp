@@ -2,7 +2,18 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { type CrossAccountLink, newId, PASS_GATE, RelayError, ROLLOUT_CACHE_S, ROLLOUT_DEFAULTS, sha256Hex, type Sql, type SqlValue, type XContact } from "@scp-dev/core";
+import {
+  type CrossAccountLink,
+  newId,
+  PASS_GATE,
+  RelayError,
+  ROLLOUT_CACHE_S,
+  ROLLOUT_DEFAULTS,
+  sha256Hex,
+  type Sql,
+  type SqlValue,
+  type XContact,
+} from "@scp-dev/core";
 import { HUB_LIMITS, type HubGrant, type HubLimits, type HubSocket, type HubWakeOptions, judgeFromEnv, parseHubLimits, RelayHub } from "@scp-dev/hub";
 import type { ServerWebSocket } from "bun";
 import type { ContactOp, ContactOptions, MintOptions } from "./targets";
@@ -315,7 +326,10 @@ const server = Bun.serve<Data>({
       if (origin && values["cors-origin"]?.includes(origin)) {
         headers.set("access-control-allow-origin", origin);
         headers.set("access-control-allow-headers", "authorization, content-type");
-        headers.set("access-control-allow-methods", path === "/v1/dashboard/judge" || path.startsWith("/v1/dashboard/holds/") ? "GET, POST, OPTIONS" : "GET, OPTIONS");
+        headers.set(
+          "access-control-allow-methods",
+          path === "/v1/dashboard/judge" || path.startsWith("/v1/dashboard/holds/") ? "GET, POST, OPTIONS" : "GET, OPTIONS",
+        );
         headers.set("access-control-max-age", "600");
       }
       const json = (value: unknown, status = 200) => Response.json(value, { status, headers });
