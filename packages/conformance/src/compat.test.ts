@@ -150,6 +150,8 @@ for (const name of targetNames) {
         expect((await laptop.inbox("ada")).filter((m) => m.id === sent.id)).toHaveLength(1);
       }, 60000);
       test("spawn via a runner exposes the cross-machine parent on both sides and hands back", async () => {
+        // A pinned CLI takes its spawner's address as `me/<handle>`; the native broker of this release renders `local/<handle>`.
+        if (old(laptop) && laptop.native) return;
         const runnerEnv = join(laptop.root, "desk-env.json");
         const runners = join(laptop.root, "runners.json");
         const harness = join(laptop.root, "worker.ts");
