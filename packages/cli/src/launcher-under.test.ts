@@ -100,6 +100,11 @@ test("background mount retains explicit placement and its claim links across bro
     await until(async () => (await observer.request<Listed>("list", { all: true })).endpoints.find((e) => e.address === "account/laptop/lead"))
     const deps = { connect: async () => RelayClient.connect(b.socket) }
     expect(await attribute("pi", { under: "me/vm/lead" }, {}, root, () => {}, deps)).toEqual({ env: { SCP_UNDER: "local/lead" }, parent: "local/lead" })
+    for (const under of ["local/vm/lead", "account/vm/lead"]) expect((await attribute("pi", { under }, {}, root, () => {}, deps))?.parent).toBe("local/lead")
+    expect(await attribute("pi", { under: "other/vm/lead" }, {}, root, () => {}, deps)).toEqual({
+      env: { SCP_UNDER: "other/vm/lead" },
+      parent: "other/vm/lead",
+    })
     await expect(attribute("pi", { under: "me/laptop/lead" }, {}, root, () => {}, { connect: async () => RelayClient.connect(solo.socket) })).rejects.toThrow(
       "not linked to a hub",
     )

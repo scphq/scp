@@ -234,6 +234,7 @@ const admin = Bun.serve({
         await revoke(String(body.credentialId));
         return Response.json({ ok: true });
       }
+      if (body.action === "approve" && RESERVED_ACCOUNTS.includes(String(body.account))) return Response.json({ error: "invalid" }, { status: 400 });
       if (body.action === "approve" || body.action === "deny") {
         await device(body.action, String(body.userCode), body.account as string | undefined, body.member as string | undefined);
         return Response.json({ ok: true });

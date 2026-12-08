@@ -38,11 +38,11 @@ pub struct Placement<'a> {
 pub const ATTRIBUTE_TIMEOUT_MS: u64 = 5000;
 
 /// `<org>/<machine>/<handle>` (`local/` or `me/` in place of `<org>/`): the machine and the handle
-fn machine_address(address: &str) -> Option<(&str, &str)> {
+fn machine_address(address: &str) -> Option<(&str, &str, &str)> {
     let (org, rest) = address.split_once('/')?;
     let (machine, handle) = rest.split_once('/')?;
     (valid_account(org) && valid_machine(machine) && !handle.is_empty() && !handle.contains('/'))
-        .then_some((machine, handle))
+        .then_some((org, machine, handle))
 }
 
 /// an explicit parent address, checked before a harness starts
@@ -54,7 +54,7 @@ pub fn validate_under(under: Option<&str>, root: bool) -> Result<(), Fail> {
         return Err(usage("--under and --root cannot be used together"));
     }
     let handle = match machine_address(under) {
-        Some((_, handle)) => handle,
+        Some((_, _, handle)) => handle,
         None => scp_core::address::without_local(under),
     };
     if !valid_handle(handle) {
@@ -115,7 +115,7 @@ async fn place_under(
     warn: &dyn Fn(&str),
 ) -> Result<Attribution, Fail> {
     let mut parent = under.to_owned();
-    if let Some((machine, handle)) = machine_address(under) {
+    if let Some((org, machine, handle)) = machine_address(under) {
         let dir = broker_dir(broker, env);
         let shown = dir.to_string_lossy().into_owned();
         let ms = ATTRIBUTE_TIMEOUT_MS;
@@ -142,7 +142,9 @@ async fn place_under(
                 )));
             }
             if linked.and_then(Value::as_str) == Some(machine) {
-                return Ok(Some(format!("local/{handle}")));
+                let own = scp_core::address::LOCAL_USERS.contains(&org)
+                    || get(&bridge, "account").and_then(Value::as_str) == Some(org);
+                return Ok(own.then(|| format!("local/{handle}")));
             }
             if get(&bridge, "connected") == Some(&Value::Bool(false)) {
                 let why = get(&bridge, "last_error")

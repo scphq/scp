@@ -527,6 +527,7 @@ const server = Bun.serve<Data>({
           return Response.json({ error: "conflict" }, { status: 409 });
         }
       }
+      if (body.action === "approve" && RESERVED_ACCOUNTS.includes(body.account)) return Response.json({ error: "invalid" }, { status: 400 });
       if (body.action === "approve" || body.action === "deny") {
         credentials
           .query("UPDATE devices SET state = ?, account = ?, member = ? WHERE user_code = ? AND state = 'pending' AND expires_at > ?")

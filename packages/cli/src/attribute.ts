@@ -1,5 +1,5 @@
 import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
-import { CLI_NAME, RelayError, validHandle, withoutLocal } from "@scp-dev/core"
+import { CLI_NAME, isLocalUser, RelayError, validHandle, withoutLocal } from "@scp-dev/core"
 import { RelayUsage, spawnEnvironment, startDaemon, terminalAttached, type Walk, walkNow } from "./common"
 import { CODEX_THREAD, codexShell } from "./identity"
 
@@ -23,14 +23,14 @@ export type AttributeDeps = {
 /** how long a launcher waits on the broker for attribution before it starts the session unlinked */
 export const ATTRIBUTE_TIMEOUT_MS = 5000
 
-const MACHINE_ADDRESS = /^[a-z0-9][a-z0-9-]{0,63}\/([a-z0-9][a-z0-9-]{0,31})\/([^/]+)$/
+const MACHINE_ADDRESS = /^([a-z0-9][a-z0-9-]{0,63})\/([a-z0-9][a-z0-9-]{0,31})\/([^/]+)$/
 
 /** an explicit parent address, checked before a harness starts */
 export function validateUnder(under: string | undefined, root?: boolean): void {
   if (under === undefined) return
   if (root) throw new RelayUsage("--under and --root cannot be used together")
   const remote = MACHINE_ADDRESS.exec(under)
-  const handle = remote ? remote[2]! : withoutLocal(under)
+  const handle = remote ? remote[3]! : withoutLocal(under)
   if (!validHandle(handle)) throw new RelayUsage(`--under ${JSON.stringify(under)} is not a valid agent address`)
 }
 
@@ -73,13 +73,16 @@ export async function attribute(
         }
         client = connected
         await client.hello({ observe: true })
-        const bridge = await client.request<{ enabled: boolean; machine?: string; connected?: boolean; last_error?: string | null }>("cloud_status")
+        const bridge = await client.request<{ enabled: boolean; machine?: string; account?: string | null; connected?: boolean; last_error?: string | null }>(
+          "cloud_status",
+        )
         if (!bridge.enabled || !bridge.machine)
           throw new RelayUsage(
-            `--under ${parent} names an agent on machine ${remote[1]}, but this relay broker is not linked to a hub (${CLI_NAME} login, then ${CLI_NAME} cloud enable)`,
+            `--under ${parent} names an agent on machine ${remote[2]}, but this relay broker is not linked to a hub (${CLI_NAME} login, then ${CLI_NAME} cloud enable)`,
           )
-        if (bridge.machine === remote[1]) parent = `local/${remote[2]}`
-        else if (bridge.connected === false)
+        if (bridge.machine === remote[2]) {
+          if (isLocalUser(remote[1]!) || remote[1] === bridge.account) parent = `local/${remote[3]}`
+        } else if (bridge.connected === false)
           warn(
             `${CLI_NAME} ${launcher}: this relay broker is not linked to the hub yet (${bridge.last_error ?? "connecting"}); the session starts as a root and links under ${parent} once the link is up (${CLI_NAME} whoami shows why it is not)`,
           )
