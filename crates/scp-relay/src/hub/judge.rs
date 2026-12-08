@@ -282,7 +282,7 @@ impl AccountHub {
         self.hub_credentials.insert(grant.token_id.clone());
         Ok(())
     }
-    async fn judging(&self) -> Result<bool> {
+    pub(super) async fn judging(&self) -> Result<bool> {
         Ok(self.judge_setup.is_some() && self.store.judge_enabled(&self.account_id).await?)
     }
     async fn judge_audit(
@@ -369,6 +369,10 @@ impl AccountHub {
         }
         let kind = p.get("kind").and_then(Value::as_str).unwrap_or("message");
         let checked = match server_fields(p) {
+            Ok(()) if p["to"].as_str().is_some_and(scp_core::topic::is_topic) => self
+                .topic_audience(&sender, &p["to"], &rows, sender.kind == "human" && c.tty)
+                .await
+                .map(|audience| (None, Vec::new(), audience)),
             Ok(()) => self.send_targets(c, from, p, kind, &sender, &rows).await,
             Err(e) => Err(e),
         };

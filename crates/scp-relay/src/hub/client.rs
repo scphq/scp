@@ -142,6 +142,7 @@ impl AccountHub {
                     .collect();
                 Ok(json!({"rows":rows}))
             }
+            "topics" if c.endpoint.is_empty() && self.topics => self.topics_observed(p).await,
             "machines" => self.machines().await,
             "machines_rm" => self.remove_machine(id, c, p).await,
             _ => {
@@ -159,7 +160,23 @@ impl AccountHub {
                     .ok_or_else(|| Error::new("unauthorized", "endpoint released"))?;
                 match method {
                     "whoami" => Ok(self.view(&e)),
+                    m if !self.topics && super::topics::topic_method(m) => {
+                        Err(Error::new("method_not_found", "no method"))
+                    }
+                    "publish" => {
+                        let send = publish_params(p)?;
+                        self.judged_send(c, &c.endpoint, &send, 0).await
+                    }
+                    m if super::topics::topic_method(m) => {
+                        let actor = super::topics::Actor {
+                            endpoint: e.clone(),
+                            tty: c.tty,
+                            narrow: false,
+                        };
+                        self.topic_call(actor, m, p).await
+                    }
                     "send" | "ask" => {
+                        no_topic(&p["to"])?;
                         let mut send = p.clone();
                         if method == "ask" {
                             send["kind"] = json!("request");
@@ -248,4 +265,36 @@ impl AccountHub {
             }
         }
     }
+}
+
+/// A topic is published to, never sent to.
+pub(super) fn no_topic(to: &Value) -> Result<()> {
+    let topic = match to {
+        Value::Array(list) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|t| scp_core::topic::is_topic(t)),
+        v => v.as_str().filter(|t| scp_core::topic::is_topic(t)),
+    };
+    match topic {
+        Some(t) => Err(invalid(&format!("{} is a topic: use publish", t.trim()))),
+        None => Ok(()),
+    }
+}
+
+/// A publish's parameters as the send path takes them: its topic as `to`.
+pub(super) fn publish_params(p: &Value) -> Result<Value> {
+    if p.get("to").is_some() {
+        return Err(invalid("a publish names its topic, not to"));
+    }
+    let topic = p["topic"]
+        .as_str()
+        .filter(|t| scp_core::topic::is_topic(t))
+        .ok_or_else(|| invalid("topic is <org>/#<name>"))?;
+    let mut send = p.clone();
+    if let Some(map) = send.as_object_mut() {
+        map.remove("topic");
+        map.insert("to".into(), json!(topic));
+    }
+    Ok(send)
 }

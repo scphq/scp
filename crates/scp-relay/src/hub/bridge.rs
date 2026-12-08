@@ -18,7 +18,57 @@ impl AccountHub {
                 }
                 result
             }
+            "topic_forward" if self.topics => {
+                let from = p["from"]
+                    .as_str()
+                    .filter(|s| !s.contains('/'))
+                    .ok_or_else(|| invalid("from is a handle on the bridge's own machine"))?;
+                let method = p["method"]
+                    .as_str()
+                    .filter(|m| super::topics::topic_method(m))
+                    .ok_or_else(|| invalid("method is a topic method"))?;
+                let rows = self.endpoints().await?;
+                let sender = rows
+                    .iter()
+                    .find(|e| e.machine == c.machine && e.handle == from && e.token_hash.is_none())
+                    .cloned()
+                    .ok_or_else(|| Error::new("not_found", "no mirrored sender"))?;
+                if sender.kind == "human" && c.grant.as_ref().is_none_or(|g| g.scoped) {
+                    return Err(Error::new(
+                        "unauthorized",
+                        "a scoped token acts as an agent: its machine's human reaches no topics",
+                    ));
+                }
+                let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+                if !params.is_object() {
+                    return Err(invalid("params must be an object"));
+                }
+                let narrow = p["narrow"] == true;
+                let mut origin = c.clone();
+                origin.tty = p["tty"] == true && !narrow;
+                if method == "publish" {
+                    let hop = match p.get("hop_floor") {
+                        None => 0,
+                        Some(v) => v
+                            .as_u64()
+                            .filter(|n| *n <= 1000)
+                            .ok_or_else(|| invalid("hop_floor is a hop count"))?,
+                    };
+                    if hop > 0 {
+                        self.received(&sender.id, &[json!({"hop":hop-1})]).await?;
+                    }
+                    let send = super::client::publish_params(&params)?;
+                    return self.judged_send(&origin, &sender.id, &send, hop).await;
+                }
+                let actor = super::topics::Actor {
+                    endpoint: sender,
+                    tty: origin.tty,
+                    narrow,
+                };
+                self.topic_call(actor, method, &params).await
+            }
             "forward" => {
+                super::client::no_topic(&p["params"]["to"])?;
                 let from = p["from"]
                     .as_str()
                     .filter(|s| !s.contains('/'))

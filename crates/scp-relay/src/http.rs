@@ -22,7 +22,7 @@ use std::{collections::BTreeMap, sync::Arc};
 /// Runtime hub limits; None removes a cap. Operational durations remain finite.
 #[derive(Clone, Debug)]
 pub struct Limits(pub BTreeMap<String, Option<u64>>);
-const PROTOCOL_KEYS: [&str; 13] = [
+const PROTOCOL_KEYS: [&str; 17] = [
     "userPerDay",
     "hopMax",
     "threadMax",
@@ -36,6 +36,10 @@ const PROTOCOL_KEYS: [&str; 13] = [
     "treePerHour",
     "treePauseS",
     "historicAfterS",
+    "topicPerMinute",
+    "topicSubscribers",
+    "topicsMax",
+    "topicRetainMax",
 ];
 const HUB_DURATIONS: [&str; 6] = [
     "clientMachineIdleS",
@@ -202,6 +206,11 @@ impl AppState {
     /// Configure machine webhook calls before serving requests.
     pub fn with_wake(mut self, options: crate::hub::WakeOptions) -> Self {
         self.hub = Arc::new(self.hub.rebuilt(Some(options)));
+        self
+    }
+    /// Serve global topics, or not, before serving requests.
+    pub fn with_topics(mut self, topics: bool) -> Self {
+        self.hub = Arc::new(self.hub.rebuilt(None).with_topics(topics));
         self
     }
     /// Configure the relay judge before serving requests; None leaves every account unjudged.

@@ -214,6 +214,52 @@ impl AccountHub {
         }
         Ok(())
     }
+    /// The first per-recipient check a topic delivery from `sender` to `e` fails, as its code: a paused pair, the pair rates, inbox
+    /// capacity. `all` holds the last hour's pair events.
+    pub(super) async fn recipient_refusal(
+        &self,
+        sender: &Endpoint,
+        e: &Endpoint,
+        all: &[scp_relay_store::PairEvent],
+        now: i64,
+    ) -> Result<Option<String>> {
+        if self
+            .paused(&pair_key(&sender.id, &e.id), now)
+            .await?
+            .is_some()
+        {
+            return Ok(Some("loop_guard".into()));
+        }
+        for (key, seconds, both) in [
+            ("pairBurst", 10, true),
+            ("pairPerMinute", 60, false),
+            ("pairPerHour", 3600, false),
+        ] {
+            let Some(limit) = self.limits.cap(key) else {
+                continue;
+            };
+            let events = all
+                .iter()
+                .filter(|p| {
+                    p.at > now - seconds * 1000
+                        && ((p.from_ep == sender.id && p.to_ep == e.id)
+                            || (both && p.from_ep == e.id && p.to_ep == sender.id))
+                })
+                .count();
+            if events as u64 >= limit {
+                return Ok(Some("rate_limited".into()));
+            }
+        }
+        if self
+            .store
+            .open_delivery_count(&self.account_id, &e.id, now)
+            .await?
+            >= 1000
+        {
+            return Ok(Some("inbox_full".into()));
+        }
+        Ok(None)
+    }
     pub(super) async fn ping_pong(
         &self,
         sender: &Endpoint,

@@ -7,7 +7,7 @@ import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./tar
 import { Wire } from "./wire";
 
 /** the hubs that serve topics so far; the others list the scenarios as todo */
-const topicHubs = new Set(["ts", "hosted"]);
+const topicHubs = new Set(["ts", "hosted", "rust-sqlite", "rust-pg"]);
 
 type Published = { id: string; topic: string; seq: number; reached: number; queued: number; refused: number; refusals?: { address: string; code: string }[] };
 type Delivery = { seq: number; endpoint: string; message: { id: string; via?: string; to: string; from: { address: string }; body: { text: string } } };
@@ -278,7 +278,11 @@ describe.each(targetNames)("%s hub topics", (name) => {
   });
 });
 
-describe.each(targetNames.filter((name) => name === "ts"))("%s topics between linked brokers", (name) => {
+describe.each(targetNames.filter((name) => name === "ts" || name.startsWith("rust-")))("%s topics between linked brokers", (name) => {
+  if (!enabled(name)) {
+    test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
   if (machineBrokers) {
     test.todo("native brokers forward global topics");
     return;

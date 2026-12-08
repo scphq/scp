@@ -726,12 +726,13 @@ impl AccountHub {
         wait: bool,
     ) -> Result<()> {
         let endpoints = self.endpoints().await?;
+        let mut batches: HashMap<String, (super::SocketHandle, Vec<String>)> = HashMap::new();
         for d in deliveries {
             let Some(e) = endpoints.iter().find(|e| e.id == d.endpoint) else {
                 continue;
             };
             let mut pushed = false;
-            for c in self.connections.values().filter(|c| {
+            for (id, c) in self.connections.iter().filter(|(_, c)| {
                 c.role == "bridge"
                     && c.subscribed
                     && c.machine == e.machine
@@ -745,7 +746,11 @@ impl AccountHub {
                             return Err(Error::new("unavailable", "connection closed"));
                         }
                     } else {
-                        s.send(frame);
+                        batches
+                            .entry(id.clone())
+                            .or_insert_with(|| (s.clone(), Vec::new()))
+                            .1
+                            .push(frame);
                     }
                 }
             }
@@ -762,6 +767,9 @@ impl AccountHub {
                     tracing::warn!("machine wake unavailable");
                 }
             }
+        }
+        for (socket, frames) in batches.into_values() {
+            socket.send_many(frames);
         }
         Ok(())
     }

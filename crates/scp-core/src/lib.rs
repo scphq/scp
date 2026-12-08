@@ -8,3 +8,4 @@ pub mod rollout;
 pub mod scope;
 #[cfg(feature = "judge")]
 pub mod scrub;
+pub mod topic;

@@ -125,6 +125,7 @@ mod receipts;
 mod scope;
 mod send;
 mod sweep;
+mod topics;
 mod validation;
 mod wake;
 pub use wake::WakeOptions;
@@ -181,6 +182,7 @@ pub struct AccountHub {
     refusals: HashMap<String, limits::Refusals>,
     sockets: Arc<AtomicUsize>,
     revalidation_errors: HashMap<String, i64>,
+    topics: bool,
     wake_options: WakeOptions,
     dashboard: tokio::sync::broadcast::Sender<Value>,
     owner: std::sync::Weak<Mutex<AccountHub>>,
@@ -400,6 +402,7 @@ pub struct Hub {
     gate: Arc<dyn xacct::Gate>,
     wake_options: WakeOptions,
     judge: Option<Arc<JudgeSetup>>,
+    topics: bool,
 }
 /// Tracks an accepted upgrade until its socket task has finished.
 pub struct SocketLease(Arc<Hub>, Arc<AtomicUsize>);
@@ -441,6 +444,7 @@ impl Hub {
             gate: Arc::new(xacct::PassGate),
             wake_options: WakeOptions::default(),
             judge: None,
+            topics: true,
         }
     }
     /// Closes the sockets whose credential was revoked, by this process or another one writing
@@ -505,9 +509,15 @@ impl Hub {
     pub(crate) fn rebuilt(&self, wake: Option<WakeOptions>) -> Self {
         Self {
             judge: self.judge.clone(),
+            topics: self.topics,
             ..Self::new(self.store.clone(), self.limits.clone())
                 .with_wake(wake.unwrap_or_else(|| self.wake_options.clone()))
         }
+    }
+    /// Whether this relay serves global topics (SPEC section 20); without them it answers as a relay from before topics.
+    pub fn with_topics(mut self, topics: bool) -> Self {
+        self.topics = topics;
+        self
     }
     /// Whether this relay has a judge model and key configured.
     pub fn judge_configured(&self) -> bool {
@@ -568,6 +578,7 @@ impl Hub {
                         sockets: Arc::new(AtomicUsize::new(0)),
                         revalidation_errors: HashMap::new(),
                         wake_options: self.wake_options.clone(),
+                        topics: self.topics,
                         owner: owner.clone(),
                         dashboard: tokio::sync::broadcast::channel(256).0,
                         judge: judge::gate(&self.limits, self.judge.as_deref()),

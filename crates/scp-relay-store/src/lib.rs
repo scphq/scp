@@ -141,6 +141,38 @@ pub struct Machine {
     pub created_at: i64,
     pub last_seen: Option<i64>,
 }
+/// A topic of an account (SPEC section 20). `recent` is the JSON list of its publish times within the last minute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicRecord {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub access: String,
+    pub publish: String,
+    pub retain: i64,
+    pub seq: i64,
+    pub created_at: i64,
+    pub last_at: Option<i64>,
+    pub recent: String,
+}
+/// One endpoint's subscription to a topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicSub {
+    pub endpoint: String,
+    pub cursor: i64,
+    pub muted: bool,
+    pub at: i64,
+}
+/// A contact account's endpoint's subscription, keyed by that account and the endpoint's id on its own hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicXSub {
+    pub peer_account: String,
+    pub peer: String,
+    pub address: String,
+    pub cursor: i64,
+    pub muted: bool,
+    pub at: i64,
+}
 /// A revoked machine binding that restricts who may reclaim its name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
@@ -300,6 +332,25 @@ pub struct HubWrite {
     pub states: Vec<(String, Option<String>)>,
     /// Events to append, ignoring their input ids.
     pub events: Vec<(EventLog, Event)>,
+    /// Topic rows to write: a new one with None, else an update applied only while the row's sequence is still the given one,
+    /// otherwise the write is a Conflict and changes nothing.
+    pub topics: Vec<(TopicRecord, Option<i64>)>,
+    /// Topics to delete with their members, subscriptions and retained message references.
+    pub remove_topics: Vec<String>,
+    /// Members to upsert, by topic and endpoint, with whether each may publish; None removes one.
+    pub topic_members: Vec<(String, String, Option<bool>)>,
+    /// Subscriptions to upsert by topic; None removes the endpoint's.
+    pub topic_subs: Vec<(String, String, Option<TopicSub>)>,
+    /// Contact subscriptions to upsert by topic, peer account and peer id; None removes one.
+    pub topic_xsubs: Vec<(String, String, String, Option<TopicXSub>)>,
+    /// Cursors to set: topic, cursor, and the subscribed endpoints it moves for.
+    pub topic_cursors: Vec<(String, i64, Vec<String>)>,
+    /// Retained message references to add: topic, sequence, message id.
+    pub topic_retained: Vec<(String, i64, String)>,
+    /// Retained references to drop at or below each topic's sequence floor.
+    pub topic_retain_floor: Vec<(String, i64)>,
+    /// Delete the unacknowledged deliveries of topic messages to these endpoints.
+    pub drop_topic_unread: Vec<String>,
 }
 
 /// Backend contract for host authentication and per-account hub state.
@@ -519,6 +570,14 @@ pub trait RelayStore: Send + Sync + 'static {
         idempotency: Option<Idempotency>,
         changes: HubWrite,
     ) -> Result<Vec<Delivery>>;
+    /// Add deliveries of a stored message and apply `changes`, all in ONE transaction. Return the deliveries with their sequences.
+    async fn add_deliveries(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        deliveries: Vec<NewDelivery>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>>;
     /// Read a message by account/id.
     async fn message(&self, account_id: &str, id: &str) -> Result<Option<Message>>;
     /// Count messages created at or after since, excluding the relay's stable
@@ -724,6 +783,19 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Delete pair events and activity/audit older than before atomically.
     /// Caller enforces retention policy; the backend never reads wall time.
     async fn purge_events(&self, account_id: &str, before: i64) -> Result<()>;
+    // Topics.
+    /// Every topic of the account, by name.
+    async fn topics(&self, account_id: &str) -> Result<Vec<TopicRecord>>;
+    /// The topic of that name.
+    async fn topic(&self, account_id: &str, name: &str) -> Result<Option<TopicRecord>>;
+    /// A topic's members: endpoint and whether it may publish.
+    async fn topic_members(&self, account_id: &str, topic: &str) -> Result<Vec<(String, bool)>>;
+    /// A topic's subscriptions, oldest first.
+    async fn topic_subs(&self, account_id: &str, topic: &str) -> Result<Vec<TopicSub>>;
+    /// A topic's contact subscriptions, oldest first.
+    async fn topic_xsubs(&self, account_id: &str, topic: &str) -> Result<Vec<TopicXSub>>;
+    /// A topic's retained message references, oldest first: sequence and message id.
+    async fn topic_retained(&self, account_id: &str, topic: &str) -> Result<Vec<(i64, String)>>;
 }
 
 #[cfg(any(test, feature = "testsuite"))]

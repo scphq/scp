@@ -92,6 +92,20 @@ fn delivery(r: &DataRow) -> Result<Delivery> {
         state: r.text("state")?,
     })
 }
+fn topic_row(r: &DataRow) -> Result<TopicRecord> {
+    Ok(TopicRecord {
+        id: r.text("id")?,
+        name: r.text("name")?,
+        owner: r.text("owner")?,
+        access: r.text("access")?,
+        publish: r.text("publish")?,
+        retain: r.int("retain")?,
+        seq: r.int("seq")?,
+        created_at: r.int("created_at")?,
+        last_at: r.optional_int("last_at")?,
+        recent: r.text("recent")?,
+    })
+}
 impl DataRow {
     fn text(&self, k: &str) -> Result<String> {
         match self {
@@ -233,6 +247,10 @@ impl Database {
                     "0007_xinbox_endpoint_ids",
                     include_str!("../migrations/sqlite/0007_xinbox_endpoint_ids.sql"),
                 ),
+                (
+                    "0008_topics",
+                    include_str!("../migrations/sqlite/0008_topics.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -262,6 +280,10 @@ impl Database {
                 (
                     "0007_xinbox_endpoint_ids",
                     include_str!("../migrations/postgres/0007_xinbox_endpoint_ids.sql"),
+                ),
+                (
+                    "0008_topics",
+                    include_str!("../migrations/postgres/0008_topics.sql"),
                 ),
             ],
         };
@@ -409,12 +431,18 @@ impl Transaction {
             .await?;
             self.execute("DELETE FROM activity WHERE account_id=$1 AND id NOT IN (SELECT id FROM activity WHERE account_id=$1 ORDER BY id DESC LIMIT 5000)",args![a]).await?;
             self.execute("DELETE FROM hub_state WHERE account_id=$1 AND CASE WHEN key LIKE 'pause:%' THEN CAST(payload AS BIGINT) END <= $2",args![a,now]).await?;
+            self.execute("DELETE FROM topic_retained WHERE account_id=$1 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account_id=topic_retained.account_id AND m.id=topic_retained.message_id AND m.expires_at>$2)",args![a,now]).await?;
         }
         if let Some(before) = changes.denied_before {
             self.execute("DELETE FROM hub_state WHERE account_id=$1 AND key LIKE 'denied:%' AND CAST(payload AS BIGINT)<=$2", args![a, before]).await?;
         }
         if changes.purge {
             for table in [
+                "topic_members",
+                "topic_subs",
+                "topic_xsubs",
+                "topic_retained",
+                "topics",
                 "xinbox",
                 "xcursor",
                 "deliveries",
@@ -559,6 +587,93 @@ impl Transaction {
             self.execute(
                 &format!("INSERT INTO {table}(account_id,from_ep,to_ep,at) VALUES($1,$2,$3,$4)"),
                 args![a, &e.from_ep, &e.to_ep, e.at],
+            )
+            .await?;
+        }
+        self.topic_write(a, changes.topics, changes.remove_topics)
+            .await?;
+        for (topic, endpoint, publish) in changes.topic_members {
+            match publish {
+                Some(publish) => self.execute("INSERT INTO topic_members(account_id,topic,endpoint,publish) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,topic,endpoint) DO UPDATE SET publish=excluded.publish",args![a,&topic,&endpoint,i64::from(publish)]).await?,
+                None => self.execute("DELETE FROM topic_members WHERE account_id=$1 AND topic=$2 AND endpoint=$3",args![a,&topic,&endpoint]).await?,
+            };
+        }
+        for (topic, endpoint, sub) in changes.topic_subs {
+            match sub {
+                Some(sub) => self.execute("INSERT INTO topic_subs(account_id,topic,endpoint,cursor,muted,at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,topic,endpoint) DO UPDATE SET cursor=excluded.cursor,muted=excluded.muted,at=excluded.at",args![a,&topic,&endpoint,sub.cursor,i64::from(sub.muted),sub.at]).await?,
+                None => self.execute("DELETE FROM topic_subs WHERE account_id=$1 AND topic=$2 AND endpoint=$3",args![a,&topic,&endpoint]).await?,
+            };
+        }
+        for (topic, peer_account, peer, sub) in changes.topic_xsubs {
+            match sub {
+                Some(sub) => self.execute("INSERT INTO topic_xsubs(account_id,topic,peer_account,peer,address,cursor,muted,at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(account_id,topic,peer_account,peer) DO UPDATE SET address=excluded.address,cursor=excluded.cursor,muted=excluded.muted,at=excluded.at",args![a,&topic,&peer_account,&peer,&sub.address,sub.cursor,i64::from(sub.muted),sub.at]).await?,
+                None => self.execute("DELETE FROM topic_xsubs WHERE account_id=$1 AND topic=$2 AND peer_account=$3 AND peer=$4",args![a,&topic,&peer_account,&peer]).await?,
+            };
+        }
+        for (topic, cursor, endpoints) in changes.topic_cursors {
+            let list = json(&endpoints)?;
+            let sql = match self {
+                Self::Sqlite(_) => {
+                    "UPDATE topic_subs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND endpoint IN (SELECT value FROM json_each($4))"
+                }
+                Self::Postgres(_) => {
+                    "UPDATE topic_subs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND endpoint IN (SELECT jsonb_array_elements_text(CAST($4 AS jsonb)))"
+                }
+            };
+            self.execute(sql, args![a, &topic, cursor, &list]).await?;
+        }
+        for (topic, seq, message) in changes.topic_retained {
+            self.execute("INSERT INTO topic_retained(account_id,topic,seq,message_id) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,topic,seq) DO UPDATE SET message_id=excluded.message_id",args![a,&topic,seq,&message]).await?;
+        }
+        for (topic, floor) in changes.topic_retain_floor {
+            self.execute(
+                "DELETE FROM topic_retained WHERE account_id=$1 AND topic=$2 AND seq<=$3",
+                args![a, &topic, floor],
+            )
+            .await?;
+        }
+        for endpoint in changes.drop_topic_unread {
+            self.execute("DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE account_id=$1 AND envelope LIKE '%\"via\":%')",args![a,&endpoint]).await?;
+        }
+        Ok(())
+    }
+
+    /// Topic rows: an insert for a new one, an update only while its sequence is the one it was read at; then the removals.
+    async fn topic_write(
+        &mut self,
+        a: &str,
+        topics: Vec<(TopicRecord, Option<i64>)>,
+        remove: Vec<String>,
+    ) -> Result<()> {
+        for (t, expect) in topics {
+            valid(&t.recent)?;
+            match expect {
+                None => {
+                    self.execute("INSERT INTO topics(account_id,id,name,owner,access,publish,retain,seq,created_at,last_at,recent) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",args![a,&t.id,&t.name,&t.owner,&t.access,&t.publish,t.retain,t.seq,t.created_at,t.last_at,&t.recent]).await?;
+                }
+                Some(seq) => {
+                    if self.execute("UPDATE topics SET owner=$3,access=$4,publish=$5,retain=$6,seq=$7,last_at=$8,recent=$9 WHERE account_id=$1 AND id=$2 AND seq=$10",args![a,&t.id,&t.owner,&t.access,&t.publish,t.retain,t.seq,t.last_at,&t.recent,seq]).await? == 0 {
+                        return Err(StoreError::Conflict);
+                    }
+                }
+            }
+        }
+        for id in remove {
+            for table in [
+                "topic_members",
+                "topic_subs",
+                "topic_xsubs",
+                "topic_retained",
+            ] {
+                self.execute(
+                    &format!("DELETE FROM {table} WHERE account_id=$1 AND topic=$2"),
+                    args![a, &id],
+                )
+                .await?;
+            }
+            self.execute(
+                "DELETE FROM topics WHERE account_id=$1 AND id=$2",
+                args![a, &id],
             )
             .await?;
         }
@@ -1215,6 +1330,34 @@ impl<T: Backend> RelayStore for T {
     ) -> Result<Vec<Delivery>> {
         self.route_message(a, m, ds, i, HubWrite::default()).await
     }
+    async fn add_deliveries(
+        &self,
+        a: &str,
+        message: &str,
+        ds: Vec<NewDelivery>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>> {
+        let mut t = self.db().begin(a).await?;
+        let mut out = Vec::with_capacity(ds.len());
+        for d in ds {
+            valid(&d.state)?;
+            let rows = t.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5) RETURNING seq",args![a,message,&d.endpoint,d.expires_at,&d.state]).await?;
+            let seq = rows.first().ok_or(StoreError::NotFound)?.int("seq")?;
+            out.push(Delivery {
+                seq,
+                message_id: message.to_owned(),
+                endpoint: d.endpoint,
+                expires_at: d.expires_at,
+                acked_at: None,
+                rejected_at: None,
+                rejection: None,
+                state: d.state,
+            });
+        }
+        t.hub_write(a, changes).await?;
+        t.commit().await?;
+        Ok(out)
+    }
     async fn route_message(
         &self,
         a: &str,
@@ -1423,6 +1566,72 @@ impl<T: Backend> RelayStore for T {
         .await?;
         t.commit().await?;
         Ok(n)
+    }
+    async fn topics(&self, a: &str) -> Result<Vec<TopicRecord>> {
+        self.db()
+            .rows(
+                "SELECT * FROM topics WHERE account_id=$1 ORDER BY name",
+                args![a],
+            )
+            .await?
+            .iter()
+            .map(topic_row)
+            .collect()
+    }
+    async fn topic(&self, a: &str, name: &str) -> Result<Option<TopicRecord>> {
+        self.db()
+            .rows(
+                "SELECT * FROM topics WHERE account_id=$1 AND name=$2",
+                args![a, name],
+            )
+            .await?
+            .first()
+            .map(topic_row)
+            .transpose()
+    }
+    async fn topic_members(&self, a: &str, topic: &str) -> Result<Vec<(String, bool)>> {
+        self.db()
+            .rows("SELECT endpoint,publish FROM topic_members WHERE account_id=$1 AND topic=$2 ORDER BY endpoint", args![a, topic])
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("endpoint")?, r.int("publish")? != 0)))
+            .collect()
+    }
+    async fn topic_subs(&self, a: &str, topic: &str) -> Result<Vec<TopicSub>> {
+        self.db()
+            .rows("SELECT endpoint,cursor,muted,at FROM topic_subs WHERE account_id=$1 AND topic=$2 ORDER BY at,endpoint", args![a, topic])
+            .await?
+            .iter()
+            .map(|r| Ok(TopicSub { endpoint: r.text("endpoint")?, cursor: r.int("cursor")?, muted: r.int("muted")? != 0, at: r.int("at")? }))
+            .collect()
+    }
+    async fn topic_xsubs(&self, a: &str, topic: &str) -> Result<Vec<TopicXSub>> {
+        self.db()
+            .rows(
+                "SELECT * FROM topic_xsubs WHERE account_id=$1 AND topic=$2 ORDER BY at,peer",
+                args![a, topic],
+            )
+            .await?
+            .iter()
+            .map(|r| {
+                Ok(TopicXSub {
+                    peer_account: r.text("peer_account")?,
+                    peer: r.text("peer")?,
+                    address: r.text("address")?,
+                    cursor: r.int("cursor")?,
+                    muted: r.int("muted")? != 0,
+                    at: r.int("at")?,
+                })
+            })
+            .collect()
+    }
+    async fn topic_retained(&self, a: &str, topic: &str) -> Result<Vec<(i64, String)>> {
+        self.db()
+            .rows("SELECT seq,message_id FROM topic_retained WHERE account_id=$1 AND topic=$2 ORDER BY seq", args![a, topic])
+            .await?
+            .iter()
+            .map(|r| Ok((r.int("seq")?, r.text("message_id")?)))
+            .collect()
     }
     async fn state(&self, a: &str, k: &str) -> Result<Option<String>> {
         self.db()
