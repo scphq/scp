@@ -114,6 +114,10 @@ export interface Bridge {
   local?(event: LocalDelivery): void
   /** the endpoints of other accounts this account's contacts let it reach */
   contacts(): Promise<XListed[]>
+  /** whether the hub serves global topics */
+  topics?(): boolean
+  /** a method on a global topic, on behalf of the local endpoint `from` */
+  topicForward?(from: string, method: string, params: Record<string, unknown>, origin?: { tty?: boolean; narrow?: boolean }): Promise<unknown>
   /** sets (or with a null url clears) the URL the hub calls to wake this machine; the secret signs those calls and is never shown again */
   machineWake?(params: { url: string | null; secret?: string }): Promise<{ set: boolean }>
   status(): BridgeStatus
@@ -206,6 +210,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   let since = new Date().toISOString()
   let attempt = 0
   let account: string | null = null
+  let hubTopics = false
   let revokedReason: string | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let nextId = 1
@@ -406,14 +411,16 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   async function handshake(socket: WebSocket) {
-    const hello = await request<{ account: string; endpoints: RemoteView[]; follow?: unknown; others?: string[] }>("hello", {
+    const hello = await request<{ account: string; endpoints: RemoteView[]; follow?: unknown; others?: string[]; capabilities?: unknown }>("hello", {
       protocol: PROTOCOL,
       machine,
       bridge: true,
       parts: true,
+      topics: true,
       ...(yielding ? { yield: true } : {}),
     })
     account = hello.account
+    hubTopics = Array.isArray(hello.capabilities) && hello.capabilities.includes("topics")
     core.setAliases([account])
     core.setOthers(account, Array.isArray(hello.others) ? hello.others.filter((name): name is string => typeof name === "string") : [])
     ready = true
@@ -1197,7 +1204,58 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   connect()
-  return { forward, changed, mirrorNow, resync, renamed, activity, local, contacts, machineWake, status, relink, stop }
+  /** a method on a global topic: checked here as a forward is, then the hub runs it as `from` */
+  async function topicForward(
+    from: string,
+    method: string,
+    params: Record<string, unknown>,
+    origin: { tty?: boolean; narrow?: boolean } = {},
+  ): Promise<unknown> {
+    const handle = handleOf(from)
+    if (handle === null)
+      throw new RelayError(
+        "policy_refused",
+        `${core.addressOf(from)} is not mirrored to the hub (the bridge's mirror selectors), so it can't reach global topics`,
+      )
+    const sent = { ...params }
+    if (method === "publish") {
+      if (sent.data_class === "private" && !options.privateOk)
+        throw new RelayError(
+          "data_class_refused",
+          "a private message stays on this machine; allow private messages in the bridge configuration to publish them",
+        )
+      if (sent.attachments !== undefined) throw new RelayError("invalid_params", "a global topic takes no attachments")
+      const secret = typeof sent.body === "string" ? findSecret(sent.body) : null
+      if (secret) throw new RelayError("secret_refused", `the message looks like it carries a credential (${secret}); send a reference instead`)
+    }
+    if (!connected) throw unavailable()
+    if (flushing) await flushing
+    return request("topic_forward", {
+      from: handle,
+      method,
+      params: sent,
+      ...(method === "publish" ? { hop_floor: core.causalHop(from) } : {}),
+      ...(origin.tty === undefined ? {} : { tty: origin.tty }),
+      ...(origin.narrow ? { narrow: true } : {}),
+    })
+  }
+
+  return {
+    forward,
+    changed,
+    mirrorNow,
+    resync,
+    renamed,
+    activity,
+    local,
+    contacts,
+    machineWake,
+    status,
+    relink,
+    stop,
+    topics: () => hubTopics,
+    topicForward,
+  }
 }
 
 /** the handle an address ends in ("" for a human's `<...>/`) */

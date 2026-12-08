@@ -19,6 +19,7 @@ import {
   HUMAN_HANDLE,
   HOP_FLOOR_MAX,
   LIMITS,
+  parseTopic,
   MESSAGE_KINDS,
   type MessageRow,
   newId,
@@ -68,6 +69,9 @@ const AUTHS: readonly RelayAuth[] = ["local-uid", "account", "account+bridge", "
 /** a hibernated agent's shown wake, its provider's hook */
 const HOOK_WAKE = /^hook:[a-z0-9][a-z0-9-]{0,31}$/
 
+/** the topic a delivered message came through: a last segment `#<name>` */
+const TOPIC_VIA = /^[^#]*#[a-z0-9][a-z0-9._-]{0,62}$/
+
 export interface FederatedOptions extends CoreOptions {
   /** this host's own machine name; addresses naming it stay local */
   machine?: string
@@ -81,6 +85,8 @@ export interface FederatedOptions extends CoreOptions {
   refusalsPerMinute?: number
   /** the hosted relay's cross-account tables: messages from other accounts in xinbox, in one seq space with deliveries */
   xinbox?: boolean
+  /** a hub's global topics `<account>/#<name>`: whether a machine's endpoints may take part, by machine (null for the hub's own rows) */
+  topics?: (machine: string | null) => boolean
 }
 
 interface FederatedRow extends EndpointRow {
@@ -295,6 +301,7 @@ export class FederatedCore extends RelayCore {
   private readonly refusalsPerMinute: number | null
   private readonly refusals = new Map<string, { minute: number; written: number; suppressed: number }>()
   private readonly xinbox: boolean
+  private readonly topicMachines: ((machine: string | null) => boolean) | null
   private xfrom: Set<string> | null = null
   /** per row, the latest activity this relay saw of another machine's endpoint; lost on restart, a full mirror refills it */
   private readonly observed = new Map<string, number>()
@@ -311,6 +318,63 @@ export class FederatedCore extends RelayCore {
     this.endpointCap = options.endpointCap ?? null
     this.refusalsPerMinute = options.refusalsPerMinute ?? null
     this.xinbox = options.xinbox === true
+    this.topicMachines = options.topics ?? null
+  }
+
+  protected override topicName(address: unknown): string {
+    if (!this.topicMachines) return super.topicName(address)
+    const ref = parseTopic(address, [])
+    if (ref.org === null || !(ref.org === this.user || this.aliases.has(ref.org))) throw unreachable(address)
+    return ref.name
+  }
+
+  protected override topicAddress(name: string): string {
+    return this.topicMachines ? `${this.user}/#${name}` : super.topicAddress(name)
+  }
+
+  /** on a hub: the account's own agents and humans, on a machine that takes topics */
+  protected override topicLocal(row: EndpointRow): boolean {
+    if (!this.topicMachines) return super.topicLocal(row)
+    const remote = (row as FederatedRow).remote
+    return (
+      (row.kind === "agent" || row.kind === "human") &&
+      !row.handle.startsWith(GONE_PREFIX) &&
+      !(remote && isForeign(remote)) &&
+      this.topicMachines(remote ? machinePart(remote) : null)
+    )
+  }
+
+  /** on a hub, descent follows parents on one machine and links across machines */
+  protected override topicBelow(row: EndpointRow, ancestor: EndpointRow): boolean {
+    if (!this.topicMachines) return super.topicBelow(row, ancestor)
+    return row.id !== ancestor.id && this.reachesUp(row, new Set([ancestor.id]))
+  }
+
+  protected override topicSameTree(row: EndpointRow, owner: EndpointRow): boolean {
+    if (!this.topicMachines) return super.topicSameTree(row, owner)
+    return this.reachesUp(row, new Set([this.topOf(owner).id]))
+  }
+
+  /**
+   * on a hub, a subscriber on the publisher's own machine is left to that machine's broker, which knows the trees the hub sees only as
+   * mirrored rows and checks scope again when the delivery arrives
+   */
+  protected override topicScopeRefusal(sender: EndpointRow, row: EndpointRow, unverified: boolean): string | null {
+    const [a, b] = [(sender as FederatedRow).remote, (row as FederatedRow).remote]
+    if (this.topicMachines && a && b && !isForeign(a) && !isForeign(b) && machinePart(a) === machinePart(b)) return null
+    return super.topicScopeRefusal(sender, row, unverified)
+  }
+
+  /** the topmost row above `row`, following parents on its machine and a link across machines */
+  private topOf(row: EndpointRow): EndpointRow {
+    const seen = new Set<string>()
+    let at = row
+    for (;;) {
+      seen.add(at.id)
+      const up = at.parent_ep ? this.byId(at.parent_ep) : at.parent_addr ? this.byKey(at.parent_addr) : undefined
+      if (!up || seen.has(up.id) || seen.size > LIMITS.depthMax * 4) return at
+      at = up
+    }
   }
 
   protected override migrateSchema(): void {
@@ -1316,8 +1380,8 @@ export class FederatedCore extends RelayCore {
       const unacked = this.inboxFull(endpoint, sender, message)
       if (unacked !== null) return { sender, unacked }
       this.sql.all(
-        `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, via)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         message.id,
         message.thread,
         message.reply_to,
@@ -1333,6 +1397,7 @@ export class FederatedCore extends RelayCore {
         checked.expiresAt,
         message.from.claims.tty === undefined ? null : message.from.claims.tty ? 1 : 0,
         message.require_reply === true && message.kind === "request" ? 1 : null,
+        message.via ?? null,
       )
       const seq = this.insertDelivery(message.id, endpoint, checked.expiresAt)
       this.audit("inject", endpoint, message.id, { from: message.from.address, hop: message.hop })
@@ -1950,6 +2015,7 @@ export class FederatedCore extends RelayCore {
     )
       throw bad("attachments")
     if (!Number.isInteger(message.hop) || message.hop < 0) throw bad("hop")
+    if (message.via !== undefined && (typeof message.via !== "string" || message.via.length > 160 || !TOPIC_VIA.test(message.via))) throw bad("via")
     const from = message.from
     if (!from || typeof from.address !== "string" || typeof from.user !== "string" || !from.claims || !AUTHS.includes(from.auth)) throw bad("sender")
     if (from.claims.tty !== undefined && typeof from.claims.tty !== "boolean") throw bad("sender")

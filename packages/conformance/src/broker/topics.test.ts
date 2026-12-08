@@ -330,6 +330,52 @@ brokerSuite("broker topics", (start) => {
     expect(await publish(la, "local/#pp", "4")).toMatchObject({ reached: 0, refused: 1, refusals: [{ address: "me/main", code: "loop_guard" }] });
   });
 
+  test("replay is refused while the policy fails to load", async () => {
+    const broker = await start({ policy: { rules: [] } });
+    const { main, wa } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#pol", retain: 2 });
+    await publish(main, "local/#pol", "kept");
+    broker.target.writePolicy("{ not json");
+    expect(await refusal(wa.request("subscribe", { topic: "local/#pol", replay: true }))).toBe("policy_refused");
+    expect(await texts(wa)).toEqual([]);
+    broker.target.writePolicy({ rules: [] });
+    expect(await wa.request("subscribe", { topic: "local/#pol", replay: true })).toMatchObject({ replayed: 1 });
+  });
+
+  test("a refusal that names a private topic is not shown to a watcher who cannot see the topic", async () => {
+    const broker = await start();
+    const { la, wa } = await fleet(broker);
+    const lb = await placed(broker, "lb", 400, [100]);
+    await la.request("topic_create", { topic: "local/#secret", publish: "restricted" });
+    expect(await refusal(publish(wa, "local/#secret", "x"))).toBe("scope_refused");
+    expect(JSON.stringify(await lb.request("log", { limit: 100 }))).not.toContain("#secret");
+    expect(JSON.stringify(await la.request("log", { limit: 100 }))).toContain("#secret");
+  });
+
+  test("replayed messages count toward the pair limits as they are delivered", async () => {
+    const broker = await start({ limits: { pairPerMinute: 1 } });
+    const { main, wa } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#pl", retain: 2 });
+    await publish(main, "local/#pl", "one");
+    await publish(main, "local/#pl", "two");
+    expect(await wa.request("subscribe", { topic: "local/#pl", replay: true })).toMatchObject({ replayed: 1 });
+    expect(await texts(wa)).toEqual(["one"]);
+  });
+
+  test("a muted subscriber the topic stops admitting loses its subscription at once", async () => {
+    const broker = await start();
+    const { main, other } = await fleet(broker);
+    const human = await broker.human();
+    await human.request("group", { action: "create", name: "qa" });
+    await human.request("group", { action: "add", name: "qa", endpoint: "other" });
+    await main.request("topic_create", { topic: "local/#m", open: "group:qa" });
+    await other.request("subscribe", { topic: "local/#m" });
+    await other.request("mute", { topic: "local/#m", muted: true });
+    await human.request("group", { action: "remove", name: "qa", endpoint: "other" });
+    await human.request("group", { action: "add", name: "qa", endpoint: "other" });
+    expect((await other.request<{ topics: Topic[] }>("topics")).topics[0]).toMatchObject({ subscribed: false, subscribers: 1 });
+  });
+
   test("a limited subscriber is refused alone while the others get the message, and idempotency repeats the result", async () => {
     const broker = await start({ limits: { pairPerMinute: 1 } });
     const { main, la, wa } = await fleet(broker);

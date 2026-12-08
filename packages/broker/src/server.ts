@@ -19,6 +19,7 @@ import {
   parseTopic,
   type Published,
   type PublishResult,
+  type TopicView,
   parsePolicy,
   PREAMBLE,
   type Presence,
@@ -1319,26 +1320,30 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         for (const field of SERVER_FIELDS) if (field in params) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
         if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
         if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is local/#<name> or <org>/#<name>")
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
         const attachments = checkAttachments(params.attachments, s)
         const { topic, ...rest } = params
         const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic), ...(attachments ? { attachments } : {}) } as SendParams
         const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
-        return publishWire(await judge.send(me, send, origin, deliver), String(topic))
+        const audience = core.topicAudience(me, topic, s.data.tty !== undefined && !atTerminal(s))
+        const judged: Deliver = async (from, sent, at) => publishNow(from, sent, at, audience) as unknown as SendResult
+        return publishWire(await judge.send(me, send, origin, judged), String(topic))
       }
       case "subscribe": {
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        loadPolicy()
+        if (policyError && params.replay !== undefined && params.replay !== false) throw new RelayError("policy_refused", policyError)
         const subscribed = core.subscribe(me, { topic: params.topic, replay: params.replay }, (from, to) => judge.crosses(from, to))
         if (subscribed.seqs.length) wake(me)
         return wireSubscribed(subscribed)
       }
       case "unsubscribe":
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         return core.unsubscribe(me, { topic: params.topic })
       case "mute":
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         return core.mute(me, { topic: params.topic, muted: params.muted })
       case "holds":
         return { holds: judge.holds(optional(reviewer(s, params), "state")) }
@@ -1606,9 +1611,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   /** a publish to a local topic: the core fans it out, then each subscriber is woken and the watchers told */
-  function publishNow(from: string, send: SendParams, origin: { tty?: boolean; unverified?: boolean }): Published {
-    globalTopic(send.to)
-    const result = core.publish(from, send, origin)
+  /** `audience`, the subscribers the judge saw: another one across a boundary it enforces is refused, as it was never judged for */
+  function publishNow(from: string, send: SendParams, origin: { tty?: boolean; unverified?: boolean }, audience?: Set<string>): Published {
+    const result = core.publish(from, send, origin, audience ? (to) => audience.has(to) || !judge.crosses(from, to) : undefined)
     if (!result.duplicate) {
       for (const delivery of result.deliveries) wake(delivery.endpoint)
       notifyFleet({
@@ -1625,11 +1630,20 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return result
   }
 
-  /** refuses a topic of the org's hub: this broker serves local topics, a hub the org's */
-  function globalTopic(address: unknown): void {
-    if (typeof address !== "string" || parseTopic(address, ["me", "local", core.user]).org === null) return
+  /** whether `address` names a topic of the org's hub, which this broker forwards; refused when it has no hub or the hub serves no topics */
+  function globalTopic(address: unknown): boolean {
+    if (typeof address !== "string" || parseTopic(address, ["me", "local", core.user]).org === null) return false
     if (!bridge) throw new RelayError("not_found", `no topic ${address.trim()}: this broker is not linked to a hub (${CLI_NAME} cloud enable)`)
-    throw new RelayError("unavailable", `the hub does not serve topics yet, so ${address.trim()} cannot be reached; local topics are local/#<name>`)
+    if (!bridge.topics?.() || !bridge.topicForward)
+      throw new RelayError("unavailable", `the hub does not serve topics, so ${address.trim()} cannot be reached; local topics are local/#<name>`)
+    return true
+  }
+
+  /** a method on a global topic, sent to the hub as the connection's endpoint: a lineage shell only narrows there too */
+  function forwardTopic(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
+    const from = s.data.lineage ?? s.data.endpoint ?? core.humanId()
+    const narrow = s.data.lineage !== undefined && s.data.own !== true
+    return bridge!.topicForward!(from, method, params, { ...(s.data.tty === undefined ? {} : { tty: atTerminal(s) }), ...(narrow ? { narrow } : {}) })
   }
 
   /** held messages are reviewed only by the human at a terminal: never an agent, a script or a relay message */
@@ -1653,9 +1667,18 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return runners
           .enrich(core.list({ ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }))
           .then((endpoints) => ({ endpoints }))
-      case "topics":
-        if (params.topic !== undefined) globalTopic(params.topic)
-        return core.topics(viewer ?? null, { topic: params.topic })
+      case "topics": {
+        if (params.topic !== undefined && globalTopic(params.topic)) return forwardTopic(s, method, params)
+        const local = core.topics(viewer ?? null, { topic: params.topic })
+        if (params.topic !== undefined || !bridge?.topics?.() || !bridge.status().connected) return local
+        return forwardTopic(s, method, {}).then(
+          (global) => ({ topics: [...local.topics, ...((global as { topics?: TopicView[] }).topics ?? [])] }),
+          (error) => {
+            if (error instanceof RelayError && error.code === "unavailable") return local
+            throw error
+          },
+        )
+      }
       case "snapshot":
         return {
           ...core.snapshot({
@@ -1733,16 +1756,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       case "group":
         return core.group(actor, params as Parameters<FederatedCore["group"]>[1])
       case "topic_create":
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         return core.topicCreate(actor, params)
       case "topic_add":
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         return core.topicAdd(actor, params)
       case "topic_open":
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         return core.topicOpen(actor, params)
       case "topic_rm":
-        globalTopic(params.topic)
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         return core.topicRm(actor, params)
       case "admin":
         return core.admin(actor, params as Parameters<FederatedCore["admin"]>[1])

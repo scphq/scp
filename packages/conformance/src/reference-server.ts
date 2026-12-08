@@ -43,6 +43,7 @@ const { values } = parseArgs({
     limit: { type: "string", multiple: true },
     wake: { type: "string", multiple: true },
     "cors-origin": { type: "string", multiple: true },
+    "no-topics": { type: "boolean" },
   },
 });
 const limits: Partial<HubLimits> = {
@@ -232,6 +233,7 @@ function account(name: string): Account {
     instance,
     crossAccount: linkOf(name),
     fetch: globalThis.fetch,
+    ...(values["no-topics"] ? { topics: false } : {}),
     wake,
     dashboard: (event) => {
       for (const listener of dashboardListeners.get(name) ?? []) listener(event);

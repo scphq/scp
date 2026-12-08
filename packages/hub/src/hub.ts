@@ -38,6 +38,10 @@ import {
   type SendParams,
   type SendResult,
   SERVER_FIELDS,
+  isTopicAddress,
+  type Published,
+  type PublishResult,
+  type ScopeActor,
   type Sql,
   SYSTEM_HANDLE,
   sameSecret,
@@ -232,6 +236,8 @@ export interface HubDeps {
   machineWake?: (event: MachineWakeEvent) => Promise<{ ok: boolean; status?: number; declined?: WakeDecline }>
   /** overrides of {@link HUB_WAKE}, how and how often the machine waker is called */
   wake?: Partial<HubWakeOptions>
+  /** whether the hub serves global topics (default true); without them it answers as a hub from before topics */
+  topics?: boolean
 }
 
 /** machine waker options; `Infinity` disables a per-hour cap or makes a decline hold until it clears */
@@ -403,6 +409,16 @@ function rpcError(error: unknown): { code: number; message: string; data?: { cod
   return { code, message: error.message, data: { ...detail, code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) } }
 }
 
+const TOPIC_METHODS = new Set(["topic_create", "topic_add", "topic_open", "topic_rm", "topics", "subscribe", "unsubscribe", "mute", "publish"])
+
+/** a publish's wire result: no per-subscriber deliveries; a held one reaches nobody yet */
+function publishWire(result: SendResult | Published, topic: string): PublishResult {
+  if (result.held)
+    return { id: result.id, thread: result.thread, hop: result.hop, topic: topic.trim(), seq: 0, reached: 0, queued: 0, refused: 0, held: result.held }
+  const { deliveries: _, ...rest } = result as Published
+  return rest as PublishResult
+}
+
 function serverFields(params: Params): void {
   for (const field of SERVER_FIELDS) if (field in params) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
 }
@@ -519,6 +535,7 @@ export class RelayHub {
       refusalsPerMinute: this.limits.refusalsPerMinute,
       capEverySender: true,
       xinbox: this.deps.crossAccount !== undefined,
+      ...(this.deps.topics === false ? {} : { topics: (machine: string | null) => machine === null || this.topicMachine(machine) }),
       endpointRetireS: Number.POSITIVE_INFINITY,
       historicAfterS: this.limits.historicAfterS,
     })
@@ -529,6 +546,7 @@ export class RelayHub {
       if (!columns.includes("actor_id")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN actor_id TEXT`)
       if (!columns.includes("wake_url")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN wake_url TEXT`)
       if (!columns.includes("wake_secret")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN wake_secret TEXT`)
+      if (!columns.includes("topics")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN topics INTEGER`)
       const wakeColumns = this.deps.sql.all<{ name: string }>(`PRAGMA table_info(machine_wakes)`).map((c) => c.name)
       if (!wakeColumns.includes("retry_at")) this.deps.sql.all(`ALTER TABLE machine_wakes ADD COLUMN retry_at INTEGER`)
       core.migrate()
@@ -1205,7 +1223,7 @@ export class RelayHub {
     this.deps.sql.all(`DELETE FROM hub_state WHERE key = 'idle_since'`)
     const info = {
       account: this.account,
-      capabilities: [...CAPABILITIES, "endpoint_parts"],
+      capabilities: [...CAPABILITIES, "endpoint_parts", ...(this.deps.topics === false ? [] : ["topics"])],
       server_time: new Date(this.now()).toISOString(),
       limits: wireLimits({ ...LIMITS, ...this.limits }),
     }
@@ -1261,6 +1279,7 @@ export class RelayHub {
         this.release(other, true)
       }
       core.record("bridge", null, machine, { machine })
+      this.deps.sql.all(`UPDATE machines SET topics = ? WHERE name = ?`, params.topics === true ? 1 : 0, machine)
       conn.parts = params.parts === true
       this.save(socket)
       const views = core.remoteViews({ except: machine, reachable: true })
@@ -1373,6 +1392,9 @@ export class RelayHub {
             .log({ since: params.since as number | undefined, limit: params.limit as number | undefined })
             .map((row) => (row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row)),
         }
+      case "topics":
+        if (!me && this.deps.topics !== false) return core.topics(null, { topic: params.topic })
+        break
       case "machines":
         return { machines: this.machineList() }
       case "machines_rm":
@@ -1419,6 +1441,17 @@ export class RelayHub {
         if (typeof params.id !== "string") throw new RelayError("invalid_params", "id is the request's message id")
         return this.awaitReply(socket, me, params.id, this.waitMs(socket, params.wait_s))
       }
+      case "topic_create":
+      case "topic_add":
+      case "topic_open":
+      case "topic_rm":
+      case "topics":
+      case "subscribe":
+      case "unsubscribe":
+      case "mute":
+      case "publish":
+        if (this.deps.topics === false) break
+        return this.topicCall(conn.machine, me, method, params, conn.tty === undefined ? {} : { tty: conn.tty })
       case "inbox": {
         const query = { after: params.after as number | undefined, limit: params.limit as number | undefined }
         const deadline = Date.now() + this.waitMs(socket, params.wait_s)
@@ -1493,6 +1526,17 @@ export class RelayHub {
         const origin = { tty: params.tty === true }
         if (gate) return gate.send(sender, send as unknown as SendParams, { ...origin, machine }, this.deliverJudged)
         return this.deliverOn(machine, sender, send as unknown as SendParams, origin)
+      }
+      case "topic_forward": {
+        if (this.deps.topics === false) break
+        const sender = core.remoteEndpoint(machine, params.from)
+        if (typeof params.method !== "string" || !TOPIC_METHODS.has(params.method)) throw new RelayError("invalid_params", "method is a topic method")
+        const asked = params.hop_floor ?? 0
+        if (!Number.isInteger(asked) || (asked as number) < 0 || (asked as number) > HOP_FLOOR_MAX)
+          throw new RelayError("invalid_params", "hop_floor is a hop count")
+        const floor = Math.min(asked as number, core.rates.hopMax + 1)
+        if (params.method === "publish" && floor > 0) core.markReceived(sender, floor - 1)
+        return this.topicCall(machine, sender, params.method, object(params.params, "params"), { tty: params.tty === true }, params.narrow === true)
       }
       case "subscribe": {
         const after = params.after ?? 0
@@ -1911,11 +1955,79 @@ export class RelayHub {
     return result
   }
 
-  private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) => this.deliverOn(machine ?? null, from, send, origin)
+  private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) =>
+    isTopicAddress(send.to)
+      ? (this.publishOn(machine ?? null, from, send, origin) as unknown as SendResult)
+      : this.deliverOn(machine ?? null, from, send, origin)
+
+  /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
+  private publishOn(machine: string | null, from: string, send: SendParams, origin: { tty?: boolean }, admit?: (to: string) => boolean): Published {
+    const core = this.relay
+    const bytes = this.room(from, send.body)
+    const result = core.within(machine, () => core.publish(from, send, origin, admit))
+    if (!result.duplicate) {
+      this.stash(bytes)
+      this.delivered(from, result as unknown as SendResult, send.kind ?? "message", result.topic)
+    }
+    return result
+  }
+
+  /** whether a machine's endpoints take part in topics: a client machine, or one whose bridge said `topics` */
+  private topicMachine(machine: string): boolean {
+    const row = one<{ kind: string; topics: number | null }>(this.deps.sql, `SELECT kind, topics FROM machines WHERE name = ?`, machine)
+    return row !== undefined && (row.kind === "client" || row.topics === 1)
+  }
+
+  /** a topic method as `me` on `machine`: a client's own call, or one a bridge forwarded for its endpoint */
+  private async topicCall(machine: string | null, me: string, method: string, params: Params, origin: { tty?: boolean }, narrow = false): Promise<unknown> {
+    const core = this.relay
+    const row = core.whoami(me)
+    const actor: ScopeActor =
+      row.kind === "human" ? { kind: "human", tty: origin.tty === true && !narrow } : { kind: "endpoint", id: me, auth: narrow ? "lineage" : "session" }
+    if (!core.topicMember(me)) throw new RelayError("invalid_params", `${row.address} is on a machine whose broker does not serve topics`)
+    switch (method) {
+      case "topic_create":
+        return core.within(machine, () => core.topicCreate(actor, params))
+      case "topic_add":
+        return core.within(machine, () => core.topicAdd(actor, params))
+      case "topic_open":
+        return core.within(machine, () => core.topicOpen(actor, params))
+      case "topic_rm":
+        return core.within(machine, () => core.topicRm(actor, params))
+      case "topics":
+        return core.within(machine, () => core.topics(me, { topic: params.topic }))
+      case "subscribe": {
+        const gate = this.judgeGate()
+        const done = core.within(machine, () =>
+          core.subscribe(me, { topic: params.topic, replay: params.replay }, gate ? (from, to) => gate.crosses(from, to) : undefined),
+        )
+        for (const seq of done.seqs) this.route(seq, me)
+        return { topic: done.topic, cursor: done.cursor, replayed: done.replayed }
+      }
+      case "unsubscribe":
+        return core.within(machine, () => core.unsubscribe(me, { topic: params.topic }))
+      case "mute":
+        return core.within(machine, () => core.mute(me, { topic: params.topic, muted: params.muted }))
+      case "publish": {
+        serverFields(params)
+        if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
+        if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is <org>/#<name>")
+        const { topic, attachments: _, ...rest } = params
+        const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic) } as SendParams
+        const gate = this.judgeGate()
+        if (!gate) return publishWire(this.publishOn(machine, me, send, origin), String(topic))
+        const audience = core.within(machine, () => core.topicAudience(me, topic))
+        const judged: Deliver = async (from, sent, at) =>
+          this.publishOn(at.machine ?? null, from, sent, at, (to) => audience.has(to) || !gate.crosses(from, to)) as unknown as SendResult
+        return publishWire(await gate.send(me, send, { ...origin, machine }, judged), String(topic))
+      }
+    }
+    throw new RelayError("method_not_found", `no method ${method}`)
+  }
 
   // push and wait
 
-  private delivered(from: string, result: SendResult, kind: string): void {
+  private delivered(from: string, result: SendResult, kind: string, via?: string): void {
     const core = this.relay
     core.observe(from)
     for (const delivery of result.deliveries) core.observe(delivery.endpoint)
@@ -1930,6 +2042,7 @@ export class RelayHub {
       from: core.addressOf(from),
       to: result.deliveries.map((d) => d.address),
       hop: result.hop,
+      ...(via ? { via } : {}),
     })
   }
 
