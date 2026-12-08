@@ -744,11 +744,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (!s.data.watching || s.data.closed) continue
       const viewer = viewerOf(s)
       let bytes: Uint8Array
-      if (viewer === undefined)
-        bytes = s.data.legacy
-          ? encodeLine(legacyAddresses({ jsonrpc: "2.0", method: "fleet", params: { at, ...event } }))
-          : (line ??= encodeLine({ jsonrpc: "2.0", method: "fleet", params: { at, ...event } }))
-      else {
+      if (viewer === undefined) {
+        const frame = { jsonrpc: "2.0", method: "fleet", params: { at, ...event } }
+        if (s.data.legacy) bytes = encodeLine(legacyAddresses(frame))
+        else {
+          line ??= encodeLine(frame)
+          bytes = line
+        }
+      } else {
         let seen = views.get(viewer)
         if (!seen) {
           seen = core.visibleTo(viewer)
