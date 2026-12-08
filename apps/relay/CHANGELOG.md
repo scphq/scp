@@ -1,5 +1,19 @@
 # @scp-dev/relay
 
+## 0.7.0
+
+### Minor Changes
+
+- 5e71b0e: Addresses of this machine render as `local/<handle>` and the human as `local/`, and every other machine of the account renders as `<org>/<machine>/<handle>` once the hub names the account (SPEC 1.1). `me/` stays accepted as a deprecated input alias everywhere an address is read, so existing scripts, prompts, rules files and stored state keep working, and old and new brokers interoperate. A client whose `hello` does not list the new `local_addresses` capability, such as the hooks and MCP servers of sessions opened before an upgrade, keeps reading local addresses as `me/` on its connection. A runner's spawn request keeps `parent` as `me/<machine>/<handle>`, which older CLIs on the other machine link under. `cloud_status` reports the hub's `account`. Hubs refuse to create an account or organization named `local` or `me`, and a `#` segment, reserved for topics, never names an endpoint.
+- f762396: Operators read counts across every org at `GET /v1/admin/stats?weeks=N`, with the rollout secret as a bearer: orgs, users, memberships, devices and tokens, each org hub's endpoints, machines, messages, pending deliveries and holds, and per-week activity, never a body, address or email. `RelayHub.stats(since)` gives one hub's numbers; the hub counts stored messages and bridge-reported local deliveries per ISO week from now on, starting from the messages it still holds. `RelayCore.endpointCounts(since)` counts presence and activity without building views.
+
+### Patch Changes
+
+- Updated dependencies [5e71b0e]
+- Updated dependencies [f762396]
+  - @scp-dev/core@0.21.0
+  - @scp-dev/hub@0.16.0
+
 ## 0.6.0
 
 ### Minor Changes
