@@ -1282,7 +1282,9 @@ export class FederatedCore extends RelayCore {
           id,
         )) {
           this.sql.all(
-            `DELETE FROM messages WHERE id = ? AND kind != 'request' AND NOT EXISTS (SELECT 1 FROM deliveries WHERE message_id = ?) AND NOT EXISTS (SELECT 1 FROM messages WHERE reply_to = ?)`,
+            `DELETE FROM messages WHERE id = ? AND kind != 'request' AND NOT EXISTS (SELECT 1 FROM deliveries WHERE message_id = ?) AND NOT EXISTS (SELECT 1 FROM messages WHERE reply_to = ?)
+             AND NOT EXISTS (SELECT 1 FROM topic_retained WHERE message_id = ?)`,
+            message_id,
             message_id,
             message_id,
             message_id,
