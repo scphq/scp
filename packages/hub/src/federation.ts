@@ -1391,7 +1391,7 @@ export class FederatedCore extends RelayCore {
       const remote = (sender as FederatedRow).remote
       const unverified = sender.kind === "human" && message.from.claims.tty === false
       if (remote && isForeign(remote)) this.checkForeignIn(sender, recipient, parent)
-      else if (!(remote && this.answersUnknown(message, parent))) this.checkScope(sender, recipient, this.address(recipient), parent, unverified)
+      else this.checkScope(sender, recipient, this.address(recipient), parent, unverified)
     }
     return this.checkPolicy(this.addressOf(sender.id), this.addressOf(endpoint))
   }
@@ -1497,14 +1497,6 @@ export class FederatedCore extends RelayCore {
       now + ttl * 1000,
       result.topic,
     )
-  }
-
-  /**
-   * a reply from another machine of the account to a message this broker does not hold: one its endpoint published to a global topic and
-   * whose publish was held and released at the hub. The hub admitted it only from an endpoint that got that message, under the mirrored rules
-   */
-  private answersUnknown(message: Envelope, parent: MessageRow | undefined): boolean {
-    return !this.topicMachines && message.kind === "reply" && typeof message.reply_to === "string" && parent === undefined
   }
 
   /** on a broker, a reply to this endpoint's publish from another machine's endpoint the hub delivered it to: the hub checked it got it */
