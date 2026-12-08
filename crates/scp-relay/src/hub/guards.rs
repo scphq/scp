@@ -5,6 +5,10 @@ fn pair_key(a: &str, b: &str) -> String {
     ids.sort();
     format!("pause:pair:{}", crate::hash(&json!(ids).to_string()))
 }
+/// where a tree's recent publishes are kept, beside its pause
+fn published_key(tree: &str) -> String {
+    tree.replacen("pause:tree:", "published:tree:", 1)
+}
 fn tree_key(e: &Endpoint) -> String {
     format!(
         "pause:tree:{}",
@@ -144,6 +148,17 @@ impl AccountHub {
             }
         }
         let sends = recipients.iter().filter(|e| e.kind != "human").count();
+        self.tree_guard(sender, sends, &all, now).await
+    }
+    /// The tree checks of a send from `sender` counting `sends` messages: a paused tree, and the tree rates over `all`, the last hour's
+    /// pair events, where a publish counts once whatever its subscribers.
+    pub(super) async fn tree_guard(
+        &mut self,
+        sender: &Endpoint,
+        sends: usize,
+        all: &[scp_relay_store::PairEvent],
+        now: i64,
+    ) -> Result<()> {
         if sender.kind == "agent" && sends > 0 {
             let key = tree_key(sender);
             if let Some(retry) = self.paused(&key, now).await? {
@@ -176,14 +191,27 @@ impl AccountHub {
                 let Some(limit) = self.limits.cap(rate_key) else {
                     continue;
                 };
+                let published: Vec<(i64, usize)> = self
+                    .store
+                    .state(&self.account_id, &published_key(&key))
+                    .await?
+                    .and_then(|v| serde_json::from_str(&v).ok())
+                    .unwrap_or_default();
+                let since = now - seconds * 1000;
+                let fanned: usize = published
+                    .iter()
+                    .filter(|(at, _)| *at > since)
+                    .map(|(_, n)| n.saturating_sub(1))
+                    .sum();
                 let count = all
                     .iter()
                     .filter(|p| {
-                        p.at > now - seconds * 1000
+                        p.at > since
                             && members.contains(&p.from_ep.as_str())
                             && rows.iter().any(|e| e.id == p.to_ep && e.kind != "human")
                     })
-                    .count();
+                    .count()
+                    .saturating_sub(fanned);
                 if (count + sends) as u64 > limit {
                     let pause = self.limits.duration("treePauseS", 600);
                     let change = HubWrite {
@@ -336,6 +364,27 @@ impl AccountHub {
         );
         all.sort_by(|a, b| (a.at, &a.from_ep, &a.to_ep).cmp(&(b.at, &b.from_ep, &b.to_ep)));
         Ok(all)
+    }
+    /// The state change recording that a publish by `sender` at `now` reached `n` agents, so the tree rates count it once.
+    pub(super) async fn tree_published(
+        &self,
+        sender: &Endpoint,
+        n: usize,
+        now: i64,
+    ) -> Result<Option<(String, Option<String>)>> {
+        if sender.kind != "agent" || n < 2 {
+            return Ok(None);
+        }
+        let key = published_key(&tree_key(sender));
+        let mut published: Vec<(i64, usize)> = self
+            .store
+            .state(&self.account_id, &key)
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        published.retain(|(at, _)| *at > now - 3_600_000);
+        published.push((now, n));
+        Ok(Some((key, Some(json!(published).to_string()))))
     }
     pub(super) async fn ping_pong(
         &self,

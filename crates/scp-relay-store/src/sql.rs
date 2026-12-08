@@ -354,6 +354,26 @@ impl Transaction {
         )
         .await
     }
+    async fn texts(&mut self, sql: &str, args: Vec<Bind>, column: &str) -> Result<Vec<String>> {
+        self.rows(sql, args)
+            .await?
+            .iter()
+            .map(|r| r.text(column))
+            .collect()
+    }
+    /// Delete these messages where no delivery and no topic's retained mail holds them any longer.
+    async fn drop_orphans(&mut self, a: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let list = serde_json::to_string(ids).map_err(|e| StoreError::Backend(e.to_string()))?;
+        let within = match self {
+            Self::Sqlite(_) => "SELECT value FROM json_each($2)",
+            Self::Postgres(_) => "SELECT jsonb_array_elements_text(CAST($2 AS jsonb))",
+        };
+        self.execute(&format!("DELETE FROM messages WHERE account_id=$1 AND id IN ({within}) AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=messages.id) AND NOT EXISTS (SELECT 1 FROM topic_retained t WHERE t.account_id=$1 AND t.message_id=messages.id)"), args![a, &list]).await?;
+        Ok(())
+    }
     /// Insert one message's deliveries in one statement, returning each one's seq in order.
     async fn insert_deliveries(
         &mut self,
@@ -452,7 +472,9 @@ impl Transaction {
             }
         }
         if let Some(now) = changes.sweep_at {
-            self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq)))",args![a,now.saturating_sub(86400000),now]).await?;
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq))", args![a, now.saturating_sub(86400000), now], "id").await?;
+            self.execute("DELETE FROM deliveries WHERE account_id=$1 AND seq IN (SELECT x.seq FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq)))",args![a,now.saturating_sub(86400000),now]).await?;
+            self.drop_orphans(a, &ids).await?;
             self.execute(
                 "DELETE FROM messages WHERE account_id=$1 AND expires_at<=$2",
                 args![a, now.saturating_sub(LIMITS.purge_after_s as i64 * 1000)],
@@ -529,12 +551,13 @@ impl Transaction {
             self.execute(&format!("INSERT INTO {}(account_id,at,kind,endpoint,reference,detail) VALUES($1,$2,$3,$4,$5,$6)",event_table(log)),args![a,e.at,&e.kind,&e.endpoint,&e.reference,&e.detail]).await?;
         }
         for endpoint in changes.clear_inboxes {
-            self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2)",args![a,&endpoint]).await?;
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
             self.execute(
                 "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
                 args![a, &endpoint],
             )
             .await?;
+            self.drop_orphans(a, &ids).await?;
         }
         for endpoint in changes.drop_xinbox {
             self.execute(
@@ -552,16 +575,17 @@ impl Transaction {
             .await?;
             for row in held {
                 let id = row.text("message_id")?;
-                self.execute("DELETE FROM messages WHERE account_id=$1 AND id=$2 AND kind<>'request' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=$2) AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.account_id=$1 AND r.reply_to=$2)",args![a, &id]).await?;
+                self.execute("DELETE FROM messages WHERE account_id=$1 AND id=$2 AND kind<>'request' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=$2) AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.account_id=$1 AND r.reply_to=$2) AND NOT EXISTS (SELECT 1 FROM topic_retained t WHERE t.account_id=$1 AND t.message_id=$2)",args![a, &id]).await?;
             }
         }
         for id in changes.remove_endpoints {
-            self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2)",args![a,&id]).await?;
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &id], "id").await?;
             self.execute(
                 "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
                 args![a, &id],
             )
             .await?;
+            self.drop_orphans(a, &ids).await?;
             self.execute(
                 "DELETE FROM endpoints WHERE account_id=$1 AND id=$2",
                 args![a, &id],
@@ -716,7 +740,19 @@ impl Transaction {
                 self.execute("UPDATE idempotency SET result=$4,payload=$5 WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client, &result, &json(&stored)?]).await?;
             }
         }
+        for (topic, cursor) in changes.topic_xcursors {
+            self.execute(
+                "UPDATE topic_xsubs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND muted=0",
+                args![a, &topic, cursor],
+            )
+            .await?;
+        }
         for endpoint in changes.drop_topic_unread {
+            self.execute(
+                "DELETE FROM topic_subs WHERE account_id=$1 AND endpoint=$2",
+                args![a, &endpoint],
+            )
+            .await?;
             self.execute("DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE account_id=$1 AND envelope LIKE '%\"via\":%')",args![a,&endpoint]).await?;
         }
         Ok(())
@@ -1435,6 +1471,33 @@ impl<T: Backend> RelayStore for T {
                 rejection: None,
                 state: d.state,
             });
+        }
+        t.hub_write(a, changes).await?;
+        t.commit().await?;
+        Ok(out)
+    }
+    async fn add_deliveries_many(
+        &self,
+        a: &str,
+        many: Vec<(String, Vec<NewDelivery>)>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>> {
+        let mut t = self.db().begin(a).await?;
+        let mut out = Vec::new();
+        for (message, ds) in many {
+            let seqs = t.insert_deliveries(a, &message, &ds).await?;
+            for (d, seq) in ds.into_iter().zip(seqs) {
+                out.push(Delivery {
+                    seq,
+                    message_id: message.clone(),
+                    endpoint: d.endpoint,
+                    expires_at: d.expires_at,
+                    acked_at: None,
+                    rejected_at: None,
+                    rejection: None,
+                    state: d.state,
+                });
+            }
         }
         t.hub_write(a, changes).await?;
         t.commit().await?;

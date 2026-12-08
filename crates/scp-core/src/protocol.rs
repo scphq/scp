@@ -114,7 +114,7 @@ pub struct ScopeCap {
 }
 
 pub const CAPABILITIES: [&str; 4] = ["inbox.wait", "ask", "scopes", "groups"];
-pub const BROKER_CAPABILITIES: [&str; 7] = [
+pub const BROKER_CAPABILITIES: [&str; 8] = [
     "inbox.wait",
     "ask",
     "scopes",
@@ -122,6 +122,7 @@ pub const BROKER_CAPABILITIES: [&str; 7] = [
     "peek",
     "judge",
     "holds",
+    "topics",
 ];
 
 macro_rules! limits {

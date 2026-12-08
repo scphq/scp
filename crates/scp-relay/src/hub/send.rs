@@ -12,9 +12,6 @@ impl AccountHub {
         floor: u64,
         notice: bool,
     ) -> Result<Value> {
-        if !notice && p["to"].as_str().is_some_and(scp_core::topic::is_topic) {
-            return self.publish(c, from, p, floor).await;
-        }
         if !notice && let Err(error) = self.room(&p["body"]).await {
             let _ = self
                 .refusal(
@@ -25,6 +22,9 @@ impl AccountHub {
                 )
                 .await;
             return Err(error);
+        }
+        if !notice && p["to"].as_str().is_some_and(scp_core::topic::is_topic) {
+            return self.publish(c, from, p, floor).await;
         }
         let result = self.send_inner(c, from, p, floor, notice).await;
         if let Err(error) = &result

@@ -711,7 +711,7 @@ impl AccountHub {
                 let f = fields(sender);
                 value["from"]["claims"]["harness"] = f["harness"].clone();
                 value["from"]["claims"]["model"] = f["model"].clone();
-                if let Some(rel) = scope::relation(sender, e) {
+                if let Some(rel) = scope::relation(sender, e).filter(|_| value["via"].is_null()) {
                     value["from"]["rel"] = json!(if sender.kind == "human"
                         && value["from"]["claims"]["tty"] == false
                     {

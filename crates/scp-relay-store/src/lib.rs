@@ -349,8 +349,10 @@ pub struct HubWrite {
     pub topic_retained: Vec<(String, i64, String)>,
     /// Retained references to drop at or below each topic's sequence floor.
     pub topic_retain_floor: Vec<(String, i64)>,
-    /// Delete the unacknowledged deliveries of topic messages to these endpoints.
+    /// Delete the topic subscriptions of these endpoints and the unacknowledged deliveries of topic messages to them.
     pub drop_topic_unread: Vec<String>,
+    /// Move every unmuted contact subscription of these topics to this sequence.
+    pub topic_xcursors: Vec<(String, i64)>,
     /// Replace the stored result of a send keyed by sender and client id, as a publish settles its contact deliveries.
     pub idempotency_results: Vec<(String, String, String)>,
 }
@@ -578,6 +580,13 @@ pub trait RelayStore: Send + Sync + 'static {
         account_id: &str,
         message_id: &str,
         deliveries: Vec<NewDelivery>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>>;
+    /// `add_deliveries` for several stored messages, all in ONE transaction with `changes`.
+    async fn add_deliveries_many(
+        &self,
+        account_id: &str,
+        deliveries: Vec<(String, Vec<NewDelivery>)>,
         changes: HubWrite,
     ) -> Result<Vec<Delivery>>;
     /// Read a message by account/id.

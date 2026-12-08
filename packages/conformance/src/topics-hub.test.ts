@@ -266,6 +266,71 @@ describe.each(targetNames)("%s hub topics", (name) => {
     });
   });
 
+  test("a topic delivery carries no relation, and an agent client's log shows no topic it may not see", async () => {
+    await fixture(target, async ({ account, token, bridge }) => {
+      const a = await bridge("a", [view("boss"), view("w", { tree: "boss", parent_ep: "boss", depth: 1 })]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#secret` });
+      await topic(a, "boss", "topic_create", { topic: `${account}/#shared`, open: "org" });
+      await topic(a, "w", "subscribe", { topic: `${account}/#secret` });
+      const sent = (await topic(a, "boss", "publish", { topic: `${account}/#secret`, body: "to the tree" })) as Published;
+      const got = await waitFor(() => deliveries(a, sent.id).find((d) => d.endpoint === "a/w"), "child delivery");
+      expect((got.message.from as { rel?: string }).rel).toBeUndefined();
+      const client = await Wire.connect(target.url, token);
+      try {
+        await client.hello({ machine: "laptop", claim: { handle: "cli", harness: "cli" } });
+        const text = JSON.stringify((await client.result<{ rows: unknown[] }>("log", { limit: 1000 })).rows);
+        expect(text).toContain("#shared");
+        expect(text).not.toContain("#secret");
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
+  test("the machine's human without a terminal changes no topic", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const human = {
+        ...view("x"),
+        address: "me/",
+        kind: "human",
+        harness: null,
+        tree: null,
+        parent_ep: null,
+        depth: null,
+        incarnation: null,
+        wake: undefined,
+      };
+      const a = await bridge("a", [view("boss"), human]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#t` });
+      for (const [method, params] of [
+        ["topic_open", { to: "all" }],
+        ["topic_add", { endpoint: "a/boss" }],
+        ["topic_rm", {}],
+      ] as const) {
+        const frame = await a.call("topic_forward", { from: "", method, params: { topic: `${account}/#t`, ...params }, tty: false });
+        expect(frame.error?.data?.code).toBe("scope_refused");
+      }
+      expect(await topic(a, "", "topic_open", { topic: `${account}/#t`, to: "org" }, { tty: true })).toMatchObject({ access: "org" });
+    });
+  });
+
+  test("a bridge that withdraws topics and comes back has no subscriptions left", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("a", [view("boss")]);
+      const b = await bridge("b", [view("peer")]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#w`, open: "org", subscribe: false });
+      await topic(b, "peer", "subscribe", { topic: `${account}/#w` });
+      await b.close();
+      const old = await bridge("b", [view("peer")], false);
+      await old.close();
+      const again = await bridge("b", [view("peer")]);
+      const sent = (await topic(a, "boss", "publish", { topic: `${account}/#w`, body: "after" })) as Published;
+      expect(sent.reached + sent.queued).toBe(0);
+      await Bun.sleep(200);
+      expect(deliveries(again, sent.id)).toEqual([]);
+    });
+  });
+
   test("a narrow-only shell forwarded by a bridge does not open a topic", async () => {
     await fixture(target, async ({ account, bridge }) => {
       const a = await bridge("a", [view("boss")]);
@@ -276,6 +341,53 @@ describe.each(targetNames)("%s hub topics", (name) => {
       expect(await topic(a, "boss", "topic_open", { topic: `${account}/#n`, to: "org" })).toMatchObject({ access: "org" });
     });
   });
+});
+
+describe.each(targetNames)("%s hub topic limits", (name) => {
+  if (!enabled(name)) {
+    test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
+  if (!topicHubs.has(name)) {
+    test.todo("topic limits on this hub");
+    return;
+  }
+  const limited = async (limits: Record<string, number>, run: Parameters<typeof fixture>[1]) => {
+    const target = new ProcessTarget(name);
+    await target.start(limits);
+    try {
+      await fixture(target, run);
+    } finally {
+      await target.stop();
+    }
+  };
+
+  test("a publish counts once toward its tree's rate, and a tree past it publishes no more", async () => {
+    await limited({ treePerMinute: 3 }, async ({ account, bridge }) => {
+      const a = await bridge("a", [view("boss")]);
+      const handles = ["s1", "s2", "s3", "s4"];
+      const b = await bridge(
+        "b",
+        handles.map((h) => view(h)),
+      );
+      await topic(a, "boss", "topic_create", { topic: `${account}/#rate`, open: "org", subscribe: false });
+      for (const h of handles) await topic(b, h, "subscribe", { topic: `${account}/#rate` });
+      for (let i = 0; i < 3; i++) expect(await topic(a, "boss", "publish", { topic: `${account}/#rate`, body: `p${i}` })).toMatchObject({ reached: 4 });
+      const refused = await a.call("topic_forward", { from: "boss", method: "publish", params: { topic: `${account}/#rate`, body: "past" } });
+      expect(refused.error?.data?.code).toBe("loop_guard");
+    });
+  }, 30000);
+
+  test("a publish is refused once the account holds its cap of stored bytes", async () => {
+    await limited({ storedBytes: 1500 }, async ({ account, bridge }) => {
+      const a = await bridge("a", [view("boss")]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#full`, open: "org", subscribe: false });
+      const body = "x".repeat(1000);
+      expect(await topic(a, "boss", "publish", { topic: `${account}/#full`, body })).toMatchObject({ reached: 0 });
+      const refused = await a.call("topic_forward", { from: "boss", method: "publish", params: { topic: `${account}/#full`, body } });
+      expect(refused.error?.data?.code).toBe("too_large");
+    });
+  }, 30000);
 });
 
 describe.each(targetNames.filter((name) => name === "ts" || name.startsWith("rust-")))("%s topics between linked brokers", (name) => {

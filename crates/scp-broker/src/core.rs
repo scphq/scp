@@ -119,7 +119,7 @@ impl Core {
     }
 
     pub fn hello_result(&self, endpoint: Value, token: Option<String>) -> Value {
-        let mut result = json!({"endpoint": endpoint, "capabilities": BROKER_CAPABILITIES, "server_time": timestamp(now_ms()), "limits": self.limits, "preamble": PREAMBLE, "broker": self.broker_info()});
+        let mut result = json!({"endpoint": endpoint, "capabilities": BROKER_CAPABILITIES.iter().filter(|c| **c != "topics").collect::<Vec<_>>(), "server_time": timestamp(now_ms()), "limits": self.limits, "preamble": PREAMBLE, "broker": self.broker_info()});
         if let Some(token) = token {
             result["token"] = json!(token);
         }

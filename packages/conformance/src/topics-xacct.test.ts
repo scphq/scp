@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type Delivered, delivered, forward, scenario, view } from "./scenarios";
-import { enabled, hostedOmits, targetNames } from "./targets";
+import { enabled, hostedOmits, targetNames, waitFor } from "./targets";
 import type { Wire } from "./wire";
 
 /** the hubs that serve topics to contacts so far; the others list the scenarios as todo */
@@ -94,6 +94,36 @@ describe.each(targetNames)("%s topics across accounts", (name) => {
       expect(await ok<Published>(a, "source", "publish", { topic: "a/#t", body: "y" })).toMatchObject({ reached: 1, refused: 0 });
       await target.contact("update", "b", "a", { dir: "out" });
       expect(await ok<Published>(a, "source", "publish", { topic: "a/#t", body: "z" })).toMatchObject({ reached: 0, refused: 1 });
+    });
+  });
+
+  test("a contact subscriber's cursor follows publishes, one subscriber's fresh incarnation leaves another's mail, and a machine without topics subscribes to none", async () => {
+    await scenario(name, async ({ target, connect }) => {
+      const bridge = async (account: string, machine: string, endpoints: object[], topics = true) => {
+        const wire = await connect(account);
+        await wire.hello({ machine, bridge: true, ...(topics ? { topics: true } : {}) });
+        await wire.result("mirror", { endpoints, full: true });
+        await wire.result("subscribe", { after: 0 });
+        return wire;
+      };
+      const a = await bridge("a", "alpha", [view("source")]);
+      const b = await bridge("b", "beta", [view("t1"), view("t2")]);
+      const old = await bridge("b", "old", [view("legacy")], false);
+      await target.contact("invite", "a", "b");
+      await target.contact("accept", "b", "a");
+      await ok(a, "source", "topic_create", { topic: "a/#s", open: "all", subscribe: false });
+      expect(await code(old, "legacy", "subscribe", { topic: "a/#s" })).toBe("invalid_params");
+      await ok(b, "t1", "subscribe", { topic: "a/#s" });
+      await ok(b, "t2", "subscribe", { topic: "a/#s" });
+      const sent = await ok<Published & { seq: number }>(a, "source", "publish", { topic: "a/#s", body: "shared" });
+      expect(sent).toMatchObject({ reached: 2 });
+      expect(await ok(b, "t2", "subscribe", { topic: "a/#s" })).toMatchObject({ cursor: sent.seq });
+      await b.result("mirror", { endpoints: [view("t1", { incarnation: "t1.2" })], full: false });
+      await b.close();
+      const back = await bridge("b", "beta", [view("t1", { incarnation: "t1.2" }), view("t2")]);
+      await waitFor(() => (back.notifications("deliver") as Delivered[]).find((d) => d.message.id === sent.id && d.endpoint === "beta/t2"), "t2's delivery");
+      await old.close();
+      await back.close();
     });
   });
 

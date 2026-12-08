@@ -881,12 +881,21 @@ impl Hub {
         let mut local = hub.lock().await;
         let result = async {
             local.initialize().await?;
+            local.topic_fanout = None;
             let result = local.hold_release(id, redacted, by).await?;
             local.surface().await?;
-            Ok(result)
+            Ok::<_, Error>((result, local.topic_fanout.take()))
         }
         .await;
-        result.map_err(|e: Error| e.wire())
+        drop(local);
+        match result {
+            Ok((result, Some(mut fanout))) => {
+                fanout.result = result;
+                self.fanout(&hub, fanout).await.map_err(|e| e.wire())
+            }
+            Ok((result, None)) => Ok(result),
+            Err(e) => Err(e.wire()),
+        }
     }
     /// Refuses a held message with the reviewer's reason. This is a host API.
     pub async fn judge_refuse(

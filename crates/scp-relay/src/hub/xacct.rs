@@ -833,8 +833,24 @@ impl AccountHub {
         target: &Endpoint,
         bytes: usize,
     ) -> Result<()> {
-        let now = crate::now_ms();
         let inbox = self.store.xinbox(&self.account_id).await?;
+        let stored = self.store.stored_bytes(&self.account_id).await?;
+        self.xadmit_in(&inbox, stored, peer, c, msg, target, bytes)
+            .await
+    }
+    /// `xadmit` against an inbox and a stored size already read, as one topic delivery reads them once for all its subscribers.
+    #[allow(clippy::too_many_arguments)]
+    async fn xadmit_in(
+        &self,
+        inbox: &[XInbox],
+        stored: u64,
+        peer: &str,
+        c: &Contact,
+        msg: &XMessage,
+        target: &Endpoint,
+        bytes: usize,
+    ) -> Result<()> {
+        let now = crate::now_ms();
         let (minute, hour, day) =
             xcounters::caps(&self.limits, c.config.limits.as_ref(), msg.limits.as_ref());
         let to = &target.id;
@@ -890,13 +906,7 @@ impl AccountHub {
             ));
         }
         let cap = self.limits.cap("storedBytes").unwrap_or(u64::MAX);
-        if self
-            .store
-            .stored_bytes(&self.account_id)
-            .await?
-            .saturating_add(bytes as u64)
-            > cap
-        {
+        if stored.saturating_add(bytes as u64) > cap {
             return Err(Error::new(
                 "inbox_full",
                 &format!("the receiving account's relay holds its cap of {cap} bytes of messages"),
@@ -907,14 +917,13 @@ impl AccountHub {
             .iter()
             .filter(|x| x.endpoint == *to && !x.acked && x.expires_at > now)
             .count() as i64;
+        let seqs: std::collections::HashSet<i64> = inbox.iter().map(|x| x.seq).collect();
         let local = self
             .store
             .deliveries(&self.account_id, &target.id, 0)
             .await?
             .iter()
-            .filter(|d| {
-                d.acked_at.is_none() && d.expires_at > now && !inbox.iter().any(|x| x.seq == d.seq)
-            })
+            .filter(|d| d.acked_at.is_none() && d.expires_at > now && !seqs.contains(&d.seq))
             .count() as i64;
         if local + cross >= 1000 {
             return Err(Error::new(
@@ -1656,7 +1665,8 @@ impl AccountHub {
         let (mut reached, mut queued, mut refused) = (0usize, 0usize, 0usize);
         let mut pending: Vec<Endpoint> = Vec::new();
         let first = envelope_of(&msg.body, "").to_string().len();
-        let inbox = self.store.xinbox(&self.account_id).await?;
+        let mut inbox = self.store.xinbox(&self.account_id).await?;
+        let mut stored = self.store.stored_bytes(&self.account_id).await?;
         for id in all.iter().collect::<std::collections::BTreeSet<_>>() {
             let Some(target) = rows.iter().find(|e| &e.id == id && mirrored(e)) else {
                 gone.push(id.clone());
@@ -1684,7 +1694,15 @@ impl AccountHub {
                 ..msg.clone()
             };
             if self
-                .xadmit(from_account, &contact, &routed, target, first)
+                .xadmit_in(
+                    &inbox,
+                    stored,
+                    from_account,
+                    &contact,
+                    &routed,
+                    target,
+                    first,
+                )
                 .await
                 .is_err()
             {
@@ -1725,6 +1743,7 @@ impl AccountHub {
         let envelope = envelope_of(&body, "");
         let encoded = envelope.to_string();
         let now = crate::now_ms();
+        let mut landed: Vec<(Endpoint, i64)> = Vec::new();
         for target in pending {
             let routed = XMessage {
                 to: remote(&target),
@@ -1732,7 +1751,15 @@ impl AccountHub {
                 ..msg.clone()
             };
             if self
-                .xadmit(from_account, &contact, &routed, &target, encoded.len())
+                .xadmit_in(
+                    &inbox,
+                    stored,
+                    from_account,
+                    &contact,
+                    &routed,
+                    &target,
+                    encoded.len(),
+                )
                 .await
                 .is_err()
             {
@@ -1775,21 +1802,55 @@ impl AccountHub {
                 continue;
             }
             self.observe(&target.id, now);
-            let mut pushed = false;
-            for c in self
+            stored = stored.saturating_add(encoded.len() as u64);
+            inbox.push(x.clone());
+            landed.push((target, x.seq));
+        }
+        let mut batches: std::collections::BTreeMap<
+            String,
+            (super::SocketHandle, Vec<String>, Vec<usize>),
+        > = std::collections::BTreeMap::new();
+        for (i, (target, seq)) in landed.iter().enumerate() {
+            for (id, c) in self
                 .connections
-                .values()
-                .filter(|c| c.role == "bridge" && c.subscribed && c.machine == target.machine)
+                .iter()
+                .filter(|(_, c)| c.role == "bridge" && c.subscribed && c.machine == target.machine)
             {
                 if let Some(socket) = &c.socket {
-                    socket.send(json!({"jsonrpc":"2.0","method":"deliver","params":{"seq":x.seq,"endpoint":remote(&target),"message":envelope}}).to_string());
-                    pushed = true;
+                    let batch = batches
+                        .entry(id.clone())
+                        .or_insert_with(|| (socket.clone(), Vec::new(), Vec::new()));
+                    batch.1.push(json!({"jsonrpc":"2.0","method":"deliver","params":{"seq":seq,"endpoint":remote(target),"message":envelope}}).to_string());
+                    batch.2.push(i);
                 }
             }
+        }
+        let mut pushed = vec![false; landed.len()];
+        for (socket, frames, targets) in batches.into_values() {
+            if socket.send_many(frames) {
+                for i in targets {
+                    pushed[i] = true;
+                }
+            }
+        }
+        for ((target, seq), pushed) in landed.iter().zip(pushed) {
             if pushed {
                 reached += 1;
-            } else {
-                queued += 1;
+                continue;
+            }
+            queued += 1;
+            if self.wake_options.cross_account
+                && self
+                    .machine_wake(
+                        &target.machine,
+                        &target.id,
+                        &envelope,
+                        Some((from_account, *seq)),
+                    )
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("machine wake unavailable");
             }
         }
         self.surface().await?;

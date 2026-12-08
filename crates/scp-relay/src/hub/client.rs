@@ -124,6 +124,23 @@ impl AccountHub {
                     rows.truncate(limit);
                 }
                 let endpoints = self.all_endpoints().await?;
+                if self.topics
+                    && let Some(viewer) = endpoints.iter().find(|e| e.id == c.endpoint)
+                {
+                    let live = self.endpoints().await?;
+                    let mut seen = HashMap::new();
+                    let mut kept = Vec::with_capacity(rows.len());
+                    for event in rows {
+                        let text = json!([event.reference, event.detail]).to_string();
+                        if self
+                            .topic_names_shown(viewer, &text, &live, &mut seen)
+                            .await?
+                        {
+                            kept.push(event);
+                        }
+                    }
+                    rows = kept;
+                }
                 let rows: Vec<_> = rows
                     .iter()
                     .map(|event| {

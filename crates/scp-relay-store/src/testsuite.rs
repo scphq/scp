@@ -35,6 +35,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     assert!(s.account("absent").await.unwrap().is_none());
     credential_counts_suite(s.clone()).await;
     contacts_suite(s.clone()).await;
+    topics_suite(s.clone()).await;
     xinbox_suite(s.clone()).await;
     for account in [&a, &b] {
         let m = Member {
@@ -2163,6 +2164,151 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     assert!(!s.judge_enabled("a").await.unwrap());
 }
 
+async fn topics_suite(s: Arc<dyn RelayStore>) {
+    s.create_account(Account {
+        id: "topics".into(),
+        handle: "topics".into(),
+        created_at: 0,
+    })
+    .await
+    .unwrap();
+    let a = "topics";
+    let endpoint = |id: &str| Endpoint {
+        id: id.into(),
+        machine: "host".into(),
+        handle: id.into(),
+        kind: "agent".into(),
+        token_hash: None,
+        last_seen: None,
+        created_at: 0,
+        fields: "{}".into(),
+    };
+    s.hub_write(
+        a,
+        HubWrite {
+            endpoints: vec![
+                endpoint("p"),
+                endpoint("s1"),
+                endpoint("s2"),
+                endpoint("s3"),
+            ],
+            topics: vec![(
+                TopicRecord {
+                    id: "t1".into(),
+                    name: "news".into(),
+                    owner: "p".into(),
+                    access: "org".into(),
+                    publish: "subscribers".into(),
+                    retain: 1,
+                    seq: 1,
+                    created_at: 0,
+                    last_at: None,
+                    recent: "[]".into(),
+                },
+                None,
+            )],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    let message = |id: &str| Message {
+        id: id.into(),
+        thread: "t".into(),
+        reply_to: None,
+        kind: "message".into(),
+        from_ep: "p".into(),
+        to_addr: "topics/#news".into(),
+        created_at: 0,
+        expires_at: i64::MAX / 2,
+        envelope: "{}".into(),
+    };
+    let to = |e: &str| NewDelivery {
+        endpoint: e.into(),
+        expires_at: i64::MAX / 2,
+        state: "{}".into(),
+    };
+    let out = s
+        .route_message(
+            a,
+            message("m1"),
+            vec![to("s3"), to("s1"), to("s2")],
+            None,
+            HubWrite {
+                pairs: ["s3", "s1", "s2"]
+                    .iter()
+                    .map(|e| {
+                        (
+                            PairEvent {
+                                from_ep: "p".into(),
+                                to_ep: (*e).into(),
+                                at: 5,
+                            },
+                            false,
+                        )
+                    })
+                    .collect(),
+                topic_retained: vec![("t1".into(), 1, "m1".into())],
+                ..HubWrite::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.iter().map(|d| d.endpoint.as_str()).collect::<Vec<_>>(),
+        ["s3", "s1", "s2"]
+    );
+    let mut seqs: Vec<_> = out.iter().map(|d| d.seq).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    assert_eq!(seqs.len(), 3);
+    assert_eq!(
+        s.pairs(a, Some("p"), None, 0, false).await.unwrap().len(),
+        3
+    );
+    assert_eq!(
+        s.pairs(a, None, Some("s1"), 0, false).await.unwrap().len(),
+        1
+    );
+    let counts = s
+        .open_delivery_counts(a, &["s1".into(), "s2".into(), "none".into()], 0)
+        .await
+        .unwrap();
+    assert_eq!((counts.get("s1"), counts.get("none")), (Some(&1), None));
+    s.hub_write(
+        a,
+        HubWrite {
+            states: vec![
+                ("k1".into(), Some("1".into())),
+                ("k2".into(), Some("2".into())),
+            ],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    let states = s.states(a, &["k1".into(), "k3".into()]).await.unwrap();
+    assert_eq!(
+        states.into_iter().collect::<Vec<_>>(),
+        [("k1".to_owned(), "1".to_owned())]
+    );
+    s.hub_write(
+        a,
+        HubWrite {
+            drop_unread: vec!["s1".into(), "s2".into(), "s3".into()],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(s.message(a, "m1").await.unwrap().is_some());
+    let many = s
+        .add_deliveries_many(a, vec![("m1".into(), vec![to("s1")])], HubWrite::default())
+        .await
+        .unwrap();
+    assert_eq!(many.len(), 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2223,7 +2369,7 @@ mod tests {
                     .fetch_one($pool)
                     .await
                     .unwrap(),
-                7
+                8
             );
             for table in ["device_codes", "credentials", "members", "accounts"] {
                 sqlx::query(&format!("DELETE FROM {table}"))

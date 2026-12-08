@@ -354,6 +354,41 @@ impl AccountHub {
         Ok(())
     }
 
+    /// Whether every topic address in `text` names a topic `viewer` may see: one it is admitted to or stewards.
+    pub(super) async fn topic_names_shown(
+        &self,
+        viewer: &Endpoint,
+        text: &str,
+        rows: &[Endpoint],
+        seen: &mut HashMap<String, bool>,
+    ) -> Result<bool> {
+        static TOPIC_IN_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?:[A-Za-z0-9._-]+/)?#[a-z0-9][a-z0-9._-]{0,62}")
+                .expect("valid pattern")
+        });
+        for found in TOPIC_IN_TEXT.find_iter(text) {
+            let address = found.as_str();
+            if let Some(&shown) = seen.get(address) {
+                if !shown {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let topic = match self.topic_name(&json!(address)) {
+                Ok(name) => self.topic_load(&name).await?,
+                Err(_) => None,
+            };
+            let shown = topic.is_some_and(|t| {
+                Self::topic_admits(&t, viewer, rows, true) || Self::topic_steward(&t, viewer, rows)
+            });
+            seen.insert(address.to_owned(), shown);
+            if !shown {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// A topic method other than publish, as the actor.
     pub(super) async fn topic_call(
         &mut self,
@@ -385,6 +420,15 @@ impl AccountHub {
         let name = self.topic_name(&p["topic"])?;
         if method == "topic_create" {
             return self.topic_create(&actor, &name, p, &rows).await;
+        }
+        if matches!(method, "topic_add" | "topic_open" | "topic_rm")
+            && me.kind == "human"
+            && !actor.tty
+        {
+            return Err(Error::new(
+                "scope_refused",
+                "only the human at a terminal sets caps, grants, groups and admins",
+            ));
         }
         let missing = || {
             Error::new(
@@ -598,13 +642,15 @@ impl AccountHub {
                 changes
                     .topic_subs
                     .push((topic_id.clone(), me.id.clone(), Some(sub)));
-                self.topic_write(changes).await?;
                 let deliveries = match after {
                     Some(after) => {
-                        self.topic_replay(&t, &me, after, &rows, &machines, now)
+                        self.topic_replay(&t, &me, after, &rows, &machines, changes)
                             .await?
                     }
-                    None => Vec::new(),
+                    None => {
+                        self.topic_write(changes).await?;
+                        Vec::new()
+                    }
                 };
                 let replayed = deliveries.len();
                 self.push(&deliveries).await?;
@@ -756,13 +802,16 @@ impl AccountHub {
         after: i64,
         rows: &[Endpoint],
         machines: &[Machine],
-        now: i64,
+        mut changes: HubWrite,
     ) -> Result<Vec<scp_relay_store::Delivery>> {
+        let now = crate::now_ms();
         if self.judging().await? {
+            self.topic_write(changes).await?;
             return Ok(Vec::new());
         }
         let bridges = bridged(machines);
-        let mut out = Vec::new();
+        let mut planned = Vec::new();
+        let all = self.sender_pairs(&row.id, now - 3_600_000).await?;
         for (seq, id) in self
             .store
             .topic_retained(&self.account_id, &t.row.id)
@@ -792,41 +841,43 @@ impl AccountHub {
             {
                 continue;
             }
-            let all = self
-                .store
-                .pairs(&self.account_id, None, None, now - 3_600_000, false)
-                .await?;
-            match self.recipient_refusal(sender, row, &all, now).await? {
+            let mut pairs: Vec<scp_relay_store::PairEvent> = all.clone();
+            pairs.extend(changes.pairs.iter().map(|(e, _)| e.clone()));
+            match self.recipient_refusal(sender, row, &pairs, now).await? {
                 Some(code) if code == "inbox_full" => break,
                 Some(_) => continue,
                 None => {}
             }
-            let delivered = self
+            if self
                 .store
-                .add_deliveries(
-                    &self.account_id,
-                    &id,
-                    vec![NewDelivery {
-                        endpoint: row.id.clone(),
-                        expires_at: message.expires_at,
-                        state: "{}".into(),
-                    }],
-                    HubWrite {
-                        pairs: vec![(
-                            PairEvent {
-                                from_ep: sender.id.clone(),
-                                to_ep: row.id.clone(),
-                                at: now,
-                            },
-                            false,
-                        )],
-                        ..HubWrite::default()
-                    },
-                )
-                .await?;
-            out.extend(delivered);
+                .open_delivery_count(&self.account_id, &row.id, now)
+                .await?
+                + planned.len() as i64
+                >= 1000
+            {
+                break;
+            }
+            planned.push((
+                id.clone(),
+                vec![NewDelivery {
+                    endpoint: row.id.clone(),
+                    expires_at: message.expires_at,
+                    state: "{}".into(),
+                }],
+            ));
+            changes.pairs.push((
+                PairEvent {
+                    from_ep: sender.id.clone(),
+                    to_ep: row.id.clone(),
+                    at: now,
+                },
+                false,
+            ));
         }
-        Ok(out)
+        self.store
+            .add_deliveries_many(&self.account_id, planned, changes)
+            .await
+            .map_err(conflict)
     }
 
     /// The subscribers a publish from `from` reaches now, as a judge reads them.
@@ -957,6 +1008,24 @@ impl AccountHub {
             }
             let mut result: Value = serde_json::from_str(&seen.result)
                 .map_err(|_| Error::new("unavailable", "invalid stored result"))?;
+            if let Some(object) = result.as_object_mut()
+                && let Some(at) = object.remove("pending_at").and_then(|v| v.as_i64())
+            {
+                let waiting = object
+                    .remove("pending_contacts")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if at > now - 600_000 {
+                    return Err(Error::rate(
+                        &format!(
+                            "the publish under client_id {client_id} is still reaching subscribers of other accounts"
+                        ),
+                        1,
+                    ));
+                }
+                let refused = object.get("refused").and_then(Value::as_u64).unwrap_or(0);
+                object.insert("refused".into(), json!(refused + waiting));
+            }
             result["duplicate"] = json!(true);
             return Ok(result);
         }
@@ -996,6 +1065,18 @@ impl AccountHub {
         }
         self.send_guards(&sender, &[], &thread, None, kind, now)
             .await?;
+        if sender.kind == "agent" {
+            let tree = if self.limits.cap("treePerMinute").is_some()
+                || self.limits.cap("treePerHour").is_some()
+            {
+                self.store
+                    .pairs(&self.account_id, None, None, now - 3_600_000, false)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            self.tree_guard(&sender, 1, &tree, now).await?;
+        }
         let mut recent = t.recent();
         recent.retain(|at| *at > now - 60_000);
         if let Some(limit) = self.limits.cap("topicPerMinute")
@@ -1053,6 +1134,9 @@ impl AccountHub {
             .chain(t.subs.contains_key(from).then(|| from.to_owned()))
             .collect();
         changes.topic_cursors.push((t.row.id.clone(), seq, moved));
+        if t.contacts > 0 {
+            changes.topic_xcursors.push((t.row.id.clone(), seq));
+        }
         if t.row.retain > 0 {
             changes
                 .topic_retained
@@ -1109,6 +1193,10 @@ impl AccountHub {
         changes
             .states
             .extend(self.ping_pong(&sender, &accepted, now).await?);
+        let agents = accepted.iter().filter(|e| e.kind != "human").count();
+        changes
+            .states
+            .extend(self.tree_published(&sender, agents, now).await?);
         let codes: Vec<&str> = refusals
             .iter()
             .map(|(_, c)| c.as_str())
@@ -1121,12 +1209,29 @@ impl AccountHub {
             Some(&id),
             json!({"topic":address,"kind":kind,"hop":hop,"thread":thread,"bytes":body.len(),"data_class":data_class,"reached":accepted.len()-queued,"queued":queued,"refused":refusals.len(),"codes":codes}),
         ));
-        let idem = (!client_id.is_empty()).then(|| Idempotency {
-            from_ep: from.into(),
-            client_id: client_id.clone(),
-            payload_hash: payload,
-            result: result.to_string(),
-            created_at: now,
+        let waiting = if t.row.access == "all" && !client_id.is_empty() {
+            self.store
+                .topic_xsubs(&self.account_id, &t.row.id)
+                .await?
+                .iter()
+                .filter(|x| !x.muted)
+                .count()
+        } else {
+            0
+        };
+        let idem = (!client_id.is_empty()).then(|| {
+            let mut stored = result.clone();
+            if waiting > 0 {
+                stored["pending_at"] = json!(now);
+                stored["pending_contacts"] = json!(waiting);
+            }
+            Idempotency {
+                from_ep: from.into(),
+                client_id: client_id.clone(),
+                payload_hash: payload,
+                result: stored.to_string(),
+                created_at: now,
+            }
         });
         let deliveries = self
             .store
@@ -1198,6 +1303,20 @@ impl AccountHub {
         };
         if method == "publish" || method == "topics" {
             return Ok(None);
+        }
+        let foreign = params["topic"]
+            .as_str()
+            .and_then(|text| topic::parse(text, &[]))
+            .and_then(|t| t.org)
+            .is_some_and(|org| org != self.account_name());
+        if foreign {
+            let machines = self.store.machines(&self.account_id).await?;
+            if !self.topic_local(&sender, &machines).await? {
+                return Err(invalid(&format!(
+                    "{} is on a machine whose broker does not serve topics",
+                    self.address(&sender)
+                )));
+            }
         }
         self.xtopic_step(&sender, &method, &params).await
     }
