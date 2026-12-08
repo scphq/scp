@@ -3,6 +3,7 @@
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { RESERVED_ACCOUNTS } from "@scp-dev/core";
 
 const relay = resolve(import.meta.dir, "../../../apps/relay");
 type D1 = {
@@ -220,6 +221,7 @@ const admin = Bun.serve({
     if (req.headers.get("authorization") !== `Bearer ${secret}`) return new Response("unauthorized", { status: 401 });
     const body = (await req.json()) as Record<string, string | number | boolean | undefined>;
     try {
+      if (body.action === "mint" && RESERVED_ACCOUNTS.includes(String(body.account))) return Response.json({ error: "invalid" }, { status: 400 });
       if (body.action === "mint")
         return Response.json(
           await mint(String(body.account), String(body.member), {

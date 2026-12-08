@@ -8,6 +8,7 @@ import {
   newId,
   PASS_GATE,
   RelayError,
+  RESERVED_ACCOUNTS,
   ROLLOUT_CACHE_S,
   ROLLOUT_DEFAULTS,
   sha256Hex,
@@ -538,7 +539,8 @@ const server = Bun.serve<Data>({
           );
         return Response.json({ ok: true });
       }
-      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(body.account)) return Response.json({ error: "invalid" }, { status: 400 });
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(body.account) || RESERVED_ACCOUNTS.includes(body.account))
+        return Response.json({ error: "invalid" }, { status: 400 });
       return Response.json(mint(body.account, body.member, body));
     }
     if (["/v1/device/code", "/v1/device/token"].includes(path) && request.method === "POST") {

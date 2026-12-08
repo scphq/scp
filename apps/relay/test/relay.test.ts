@@ -133,6 +133,7 @@ describe("organizations and invites", () => {
     await a.follow(created);
     expect((await a.post("/orgs", { handle: "acme", name: "Again" })).status).toBe(409);
     expect((await a.post("/orgs", { handle: "Bad Handle" })).status).toBe(400);
+    for (const handle of ["local", "me"]) expect((await a.post("/orgs", { handle })).status).toBe(409);
 
     await a.get("/orgs/acme");
     const since = relay.mails.length;

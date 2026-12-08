@@ -1,3 +1,4 @@
+import { RESERVED_ACCOUNTS } from "@scp-dev/core";
 import type { Env, Role, User } from "./env";
 import { closeGrants, hubOverview } from "./hub/routes";
 import { type Html, html, stamp } from "./html";
@@ -8,8 +9,8 @@ import { DAY, HttpError, normalizeEmail, randomId, randomSecret, sha256 } from "
 import { back, type Ctx, field, page, readForm } from "./web";
 
 export const HANDLE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-/** handles a route under `/orgs/` already takes */
-const RESERVED = new Set(["new"]);
+/** handles a route under `/orgs/` already takes, and the local user parts of an address */
+const RESERVED = new Set(["new", ...RESERVED_ACCOUNTS]);
 const INVITE_TTL = 7 * DAY;
 
 export interface Org {

@@ -4,7 +4,7 @@ import { ProcessTarget, waitFor } from "./targets";
 import { Wire } from "./wire";
 
 export const view = (handle: string, extra: object = {}) => ({
-  address: `me/${handle}`,
+  address: `local/${handle}`,
   kind: "agent",
   harness: "cli",
   labels: {},
