@@ -165,6 +165,8 @@ export interface XTopicDelivered {
   reached: number
   queued: number
   refused: number
+  /** the named endpoints the receiving hub no longer has, whose subscriptions the topic's hub drops */
+  gone?: string[]
 }
 
 /** a topic delivery from another account's hub, checked as its message would be */

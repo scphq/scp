@@ -156,4 +156,36 @@ describe.each(targetNames)("%s topics across accounts", (name) => {
       { contactPerMinute: 1 },
     );
   });
+
+  test("narrowing and reopening a topic drops contact subscriptions, a gone subscriber is dropped, and a retry answers the final counts", async () => {
+    await scenario(name, async ({ target, connect }) => {
+      const bridge = async (account: string, machine: string, endpoints: object[]) => {
+        const wire = await connect(account);
+        await wire.hello({ machine, bridge: true, topics: true });
+        await wire.result("mirror", { endpoints, full: true });
+        await wire.result("subscribe", { after: 0 });
+        return wire;
+      };
+      const a = await bridge("a", "alpha", [view("source")]);
+      const b = await bridge("b", "beta", [view("target")]);
+      const lab = await bridge("b", "lab", [view("visitor")]);
+      await target.contact("invite", "a", "b");
+      await target.contact("accept", "b", "a");
+      await ok(a, "source", "topic_create", { topic: "a/#n", open: "all", subscribe: false });
+      await ok(b, "target", "subscribe", { topic: "a/#n" });
+      await ok(a, "source", "topic_open", { topic: "a/#n", to: "org" });
+      await ok(a, "source", "topic_open", { topic: "a/#n", to: "all" });
+      expect(await ok<Published>(a, "source", "publish", { topic: "a/#n", body: "x" })).toMatchObject({ reached: 0, refused: 0 });
+      await ok(b, "target", "subscribe", { topic: "a/#n" });
+      await ok(lab, "visitor", "subscribe", { topic: "a/#n" });
+      const first = await ok<Published>(a, "source", "publish", { topic: "a/#n", body: "y", client_id: " c2 " });
+      expect(first).toMatchObject({ reached: 2 });
+      expect(await ok<Published>(a, "source", "publish", { topic: "a/#n", body: "y", client_id: " c2 " })).toMatchObject({ reached: 2, duplicate: true });
+      const owner = await connect("b");
+      await owner.hello({ machine: "console", observe: true });
+      await owner.result("machines_rm", { name: "lab" });
+      expect(await ok<Published>(a, "source", "publish", { topic: "a/#n", body: "z" })).toMatchObject({ reached: 1, refused: 1 });
+      expect((await ok<{ topics: { subscribers: number }[] }>(a, "source", "topics", { topic: "a/#n" })).topics).toMatchObject([{ subscribers: 1 }]);
+    });
+  });
 });

@@ -411,6 +411,17 @@ export class FederatedCore extends RelayCore {
     return { contacts: [...byAccount].map(([account, endpoints]) => ({ account, endpoints })), refused }
   }
 
+  /** drops contact subscriptions their own hub reported gone: endpoints it no longer has */
+  dropContactSubscribers(topic: string, account: string, peers: string[]): void {
+    if (!this.topicMachines || !peers.length) return
+    this.sql.all(
+      `DELETE FROM topic_xsubs WHERE topic = (SELECT id FROM topics WHERE name = ?) AND account = ? AND peer IN (SELECT value FROM json_each(?))`,
+      this.topicName(topic),
+      account,
+      JSON.stringify(peers),
+    )
+  }
+
   protected override topicContactCount(topic: TopicRow): number {
     return this.topicMachines ? one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_xsubs WHERE topic = ?`, topic.id)!.n : 0
   }
@@ -450,12 +461,15 @@ export class FederatedCore extends RelayCore {
       from,
       to,
     )
-    if (this.xinbox)
+    if (this.xinbox) {
+      this.xfloor()
       this.sql.all(
-        `DELETE FROM xinbox WHERE json_extract(message, '$.via') IS NOT NULL AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)`,
+        `DELETE FROM xinbox WHERE json_extract(message, '$.via') IS NOT NULL AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)
+         AND seq > COALESCE((SELECT acked_seq FROM xcursor WHERE xcursor.endpoint = xinbox.endpoint), 0)`,
         from,
         to,
       )
+    }
     this.pruneTopics()
   }
 
@@ -1470,7 +1484,7 @@ export class FederatedCore extends RelayCore {
       const parent =
         message.kind === "reply" && message.reply_to ? one<MessageRow>(this.sql, `SELECT * FROM messages WHERE id = ?`, message.reply_to) : undefined
       const remote = (sender as FederatedRow).remote
-      const unverified = sender.kind === "human" && message.from.claims.tty === false
+      const unverified = sender.kind === "human" && !remote && message.from.claims.tty === false
       if (remote && isForeign(remote)) this.checkForeignIn(sender, recipient, parent)
       else this.checkScope(sender, recipient, this.address(recipient), parent, unverified)
     }

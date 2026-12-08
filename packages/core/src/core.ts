@@ -111,6 +111,8 @@ const NOISE_PRUNE_ROWS = 5000
 const SQL_NOW_MS = `CAST(strftime('%s', 'now') AS INTEGER) * 1000`
 /** a topic address inside audit text: an optional user or org part, then `#<name>` */
 const TOPIC_IN_TEXT = /(?:[A-Za-z0-9._-]+\/)?#[a-z0-9][a-z0-9._-]{0,62}/g
+/** how long a retried publish waits for its first try to reach other accounts' subscribers before it answers the counts stored so far */
+const PUBLISH_SETTLE_MS = 60_000
 const NOISE_SQL = NOISE_EVENTS.map((event) => `'${event}'`).join(", ")
 
 const AUDIT_NO_DELETE = `CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
@@ -7604,6 +7606,7 @@ export class RelayCore {
         const row = this.byId(endpoint)
         if (!row || !this.topicAdmits(after, row)) this.sql.all(`DELETE FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, endpoint)
       }
+      this.dropTopicContacts(after, true)
       this.sql.all(`DELETE FROM topic_retained WHERE topic = ? AND seq <= ?`, topic.id, after.seq - retain)
       this.audit("topic_open", me.id, topic.id, { ...this.actorDetail(actor, me), topic: address, access, publish, retain })
       return this.topicView(after, me)
@@ -7732,7 +7735,9 @@ export class RelayCore {
   }
 
   /** records a publish's final counts under its client_id, once its hub delivered to contacts, so a repeat answers them */
-  settlePublish(from: string, clientId: string, result: Published): void {
+  settlePublish(from: string, raw: string, result: Published): void {
+    const clientId = cleanText(raw, "client_id", 128)
+    if (!clientId) return
     const { deliveries: _, contacts: __, ...counts } = result
     this.sql.all(
       `UPDATE idempotency SET result = ? WHERE from_ep = ? AND client_id = ?`,
@@ -7818,7 +7823,11 @@ export class RelayCore {
       )
       if (seen && seen.created_at >= now - LIMITS.idempotencyS * 1000) {
         if (seen.payload_hash !== payloadHash) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different message`)
-        return { ...(JSON.parse(seen.result) as Published), duplicate: true }
+        const stored = JSON.parse(seen.result) as Published & { pending_at?: number }
+        if (stored.pending_at !== undefined && stored.pending_at > now - PUBLISH_SETTLE_MS)
+          throw new RelayError("rate_limited", `the publish under client_id ${clientId} is still reaching subscribers of other accounts`, 1)
+        const { pending_at: _, ...result } = stored
+        return { ...result, duplicate: true }
       }
     }
     const { thread, hop } = this.chain(sender, senderTty, undefined, requestedThread, now, [address])
@@ -7932,7 +7941,7 @@ export class RelayCore {
           from,
           clientId,
           payloadHash,
-          JSON.stringify({ ...result, deliveries: [], contacts: undefined }),
+          JSON.stringify({ ...result, deliveries: [], contacts: undefined, ...(external.contacts.length ? { pending_at: now } : {}) }),
           now,
         )
       }

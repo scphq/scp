@@ -1975,6 +1975,12 @@ export class RelayHub {
         counts.reached += delivered.reached
         counts.queued += delivered.queued
         counts.refused += delivered.refused
+        if (Array.isArray(delivered.gone))
+          core.dropContactSubscribers(
+            result.topic,
+            account,
+            delivered.gone.filter((id) => endpoints.includes(id)),
+          )
       } catch (error) {
         if (!(error instanceof RelayError) || error.code === "unavailable") refund()
         refuse()
@@ -2025,9 +2031,10 @@ export class RelayHub {
       expires_at: new Date(msg.expires_at).toISOString(),
       via: delivery.topic,
     })
-    const bytes = new TextEncoder().encode(JSON.stringify(envelopeFor(msg.body))).length
-    const admitted = (id: string): { target: XEndpoint; clientId: string } | "duplicate" | null => {
+    const gone: string[] = []
+    const admitted = (id: string, bytes: number): { target: XEndpoint; clientId: string } | "duplicate" | null => {
       const target = core.xsender(id)
+      if (!target && !gone.includes(id)) gone.push(id)
       if (
         !target ||
         !core.topicMember(id) ||
@@ -2046,23 +2053,26 @@ export class RelayHub {
     }
     const counts: XTopicDelivered = { reached: 0, queued: 0, refused: 0 }
     const pending: string[] = []
+    const first = new TextEncoder().encode(JSON.stringify(envelopeFor(msg.body))).length
     for (const id of all) {
-      const ok = admitted(id)
+      const ok = admitted(id, first)
       if (ok === "duplicate") counts.reached++
       else if (ok === null) counts.refused++
       else pending.push(id)
     }
-    if (!pending.length) return counts
+    if (!pending.length) return { ...counts, ...(gone.length ? { gone } : {}) }
     const verdict: GateVerdict = await link.gate.ingress(
       { ...msg, to: "topic/", reply_to: null },
       { side: "ingress", account: link.self.handle, peer: contact.peerHandle, peer_id: fromAccountId, topic: true },
     )
     if (verdict.verdict !== "pass" && verdict.verdict !== "redact") return { ...counts, refused: counts.refused + pending.length }
-    const envelope = envelopeFor(verdict.verdict === "redact" ? verdict.body : msg.body)
+    const body = verdict.verdict === "redact" ? verdict.body : msg.body
+    if (new TextEncoder().encode(body).length > XLIMITS.bodyBytes) return { ...counts, refused: counts.refused + pending.length }
+    const envelope = envelopeFor(body)
     const message = JSON.stringify(envelope)
     const stored = new TextEncoder().encode(message).length
     for (const id of pending) {
-      const ok = admitted(id)
+      const ok = admitted(id, stored)
       if (ok === "duplicate") {
         counts.reached++
         continue
@@ -2100,7 +2110,7 @@ export class RelayHub {
       else counts.queued++
     }
     this.surface()
-    return counts
+    return { ...counts, ...(gone.length ? { gone } : {}) }
   }
 
   /** this account's endpoints the account `fromAccountId` may reach under its contact's allowlist: address, harness and presence only */
