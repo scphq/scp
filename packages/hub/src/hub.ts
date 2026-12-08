@@ -58,6 +58,7 @@ import {
 import { endpointParts, PART_BYTES, renameGroup, PART_VIEWS, SYNC_ENDPOINTS, SYNC_PARTS, SyncTracker, syncPart } from "./parts"
 import { FederatedCore, MACHINE_NAME, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
 import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits } from "./judge-gate"
+import { countLocal, type HubStats, hubStatsSql, migrateStats } from "./stats"
 
 export interface McpRequest {
   method: string
@@ -531,6 +532,7 @@ export class RelayHub {
       const wakeColumns = this.deps.sql.all<{ name: string }>(`PRAGMA table_info(machine_wakes)`).map((c) => c.name)
       if (!wakeColumns.includes("retry_at")) this.deps.sql.all(`ALTER TABLE machine_wakes ADD COLUMN retry_at INTEGER`)
       core.migrate()
+      migrateStats(this.deps.sql, this.now())
     })
     this.core = core
     this.gate = null
@@ -1948,6 +1950,7 @@ export class RelayHub {
       }
     }
     let recorded = 0
+    const counted: number[] = []
     for (const raw of value) {
       if (typeof raw !== "object" || raw === null) continue
       const event = raw as Params
@@ -1969,8 +1972,10 @@ export class RelayHub {
         from: core.addressOf(from),
         to: to.map((ep) => core.addressOf(ep)),
       })
+      if (kind === "message" || kind === "request" || kind === "reply") counted.push(at)
       recorded++
     }
+    countLocal(this.deps.sql, counted)
     return recorded
   }
 
@@ -2672,6 +2677,22 @@ export class RelayHub {
   overview(activity = 20, options: { historic?: boolean } = {}): { machines: MachineRow[]; endpoints: EndpointView[]; activity: ActivityRow[] } {
     const endpoints = this.relay.list({ historic: options.historic === true })
     return { machines: this.machineList(), endpoints, activity: this.relay.activity({ limit: activity, among: endpoints.map((e) => e.id) }) }
+  }
+
+  /**
+   * an operator's aggregate numbers of the account: endpoint, machine, message and delivery counts, and weekly message counts from the
+   * week holding `since`; never a body, address, label or name
+   */
+  stats(since: number): HubStats {
+    const now = this.now()
+    const sql = hubStatsSql(this.deps.sql, since, now)
+    const { online, idle, hibernated, active } = this.relay.endpointCounts([now - DAY_MS, now - 7 * DAY_MS, now - 42 * DAY_MS])
+    return {
+      ...sql,
+      endpoints: { ...sql.endpoints, online, idle, hibernated, offline: Math.max(0, sql.endpoints.total - online - idle - hibernated) },
+      active: { d1: active[0]!, d7: active[1]!, d42: active[2]! },
+      machines: { ...sql.machines, online: this.liveMachines().size },
+    }
   }
 
   /**

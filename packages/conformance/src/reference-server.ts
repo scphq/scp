@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -14,7 +15,21 @@ import {
   type SqlValue,
   type XContact,
 } from "@scp-dev/core";
-import { HUB_LIMITS, type HubGrant, type HubLimits, type HubSocket, type HubWakeOptions, judgeFromEnv, parseHubLimits, RelayHub } from "@scp-dev/hub";
+import {
+  HUB_LIMITS,
+  type HubGrant,
+  type HubLimits,
+  type HubSocket,
+  type HubWakeOptions,
+  isoWeek,
+  judgeFromEnv,
+  parseHubLimits,
+  RelayHub,
+  STATS_WEEKS_MAX,
+  sumHubStats,
+  weekOf,
+  weekStart,
+} from "@scp-dev/hub";
 import type { ServerWebSocket } from "bun";
 import type { ContactOp, ContactOptions, MintOptions } from "./targets";
 
@@ -62,8 +77,10 @@ function open(file: string) {
 }
 const credentials = open("credentials.db");
 credentials.exec(
-  `CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, id TEXT, account TEXT, member TEXT, device INTEGER, name TEXT, role TEXT, revoked INTEGER DEFAULT 0, expires_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, id TEXT, account TEXT, member TEXT, device INTEGER, name TEXT, role TEXT, revoked INTEGER DEFAULT 0, expires_at INTEGER, created_at INTEGER)`,
 );
+if (!(credentials.query("PRAGMA table_info(tokens)").all() as { name: string }[]).some((c) => c.name === "created_at"))
+  credentials.exec("ALTER TABLE tokens ADD COLUMN created_at INTEGER");
 credentials.exec(`CREATE TABLE IF NOT EXISTS contacts (account TEXT, peer TEXT, state TEXT, config TEXT, PRIMARY KEY (account, peer));
 CREATE TABLE IF NOT EXISTS contact_invites (account TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS judge (account TEXT PRIMARY KEY, enabled INTEGER);
@@ -263,7 +280,7 @@ function mint(account: string, member: string, opts: MintOptions) {
   const id = crypto.randomUUID();
   const token = `${opts.device ? "scp_d_" : "scp_t_"}${crypto.randomUUID().replaceAll("-", "")}`;
   credentials
-    .query("INSERT INTO tokens (hash, id, account, member, device, name, role, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .query("INSERT INTO tokens (hash, id, account, member, device, name, role, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run(
       sha256Hex(token),
       id,
@@ -273,6 +290,7 @@ function mint(account: string, member: string, opts: MintOptions) {
       opts.name ?? "cli",
       role,
       opts.expiresIn === undefined ? null : Date.now() + opts.expiresIn * 1000,
+      Date.now(),
     );
   return { token, credentialId: id };
 }
@@ -311,6 +329,95 @@ async function judgeRoute(request: Request, path: string, token: Token, state: A
     const status = error.code === "not_found" ? 404 : error.code === "invalid_params" ? 400 : error.code === "unavailable" ? 503 : 409;
     return json({ error: error.code, message: error.message, data: { code: error.code } }, status);
   }
+}
+/**
+ * `GET /v1/admin/stats?weeks=N` with the admin secret: the hosted relay's operator numbers over this server's accounts, each account an org
+ * and each member a user; counts and account names only
+ */
+function adminStats(request: Request): Response {
+  const header = request.headers.get("authorization") ?? "";
+  if (!header.startsWith("Bearer ")) return Response.json({ error: "unauthorized" }, { status: 401 });
+  const digest = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest();
+  if (!timingSafeEqual(digest(header.slice(7)), digest(process.env.SCP_CONFORMANCE_ADMIN!))) return Response.json({ error: "forbidden" }, { status: 403 });
+  if (request.method !== "GET") return Response.json({ error: "method_not_allowed" }, { status: 405 });
+  const raw = new URL(request.url).searchParams.get("weeks");
+  const weeks = raw === null ? 6 : Number(raw);
+  if ((raw !== null && !/^\d+$/.test(raw)) || weeks < 1 || weeks > STATS_WEEKS_MAX) return Response.json({ error: "invalid_request" }, { status: 400 });
+  const now = Date.now();
+  const since = weekStart(weekOf(now) - weeks + 1);
+  const day = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString().slice(0, 10));
+  const rows = credentials.query("SELECT account, member, device, revoked, expires_at, created_at FROM tokens").all() as {
+    account: string;
+    member: string;
+    device: number;
+    revoked: number;
+    expires_at: number | null;
+    created_at: number | null;
+  }[];
+  const live = (r: (typeof rows)[number]) => !r.revoked && (r.expires_at === null || r.expires_at > now);
+  const first = (keys: string[], key: (r: (typeof rows)[number]) => string) =>
+    new Map(keys.map((k) => [k, Math.min(...rows.filter((r) => key(r) === k).map((r) => r.created_at ?? now))]));
+  const names = [...new Set(rows.map((r) => r.account))].sort();
+  const created = first(names, (r) => r.account);
+  const users = first([...new Set(rows.map((r) => r.member))], (r) => r.member);
+  const memberships = new Set(rows.map((r) => `${r.account}\n${r.member}`));
+  const hubs = names.map((name) => {
+    try {
+      return { judge: judgeOn(name), ...account(name).hub.stats(since) };
+    } catch {
+      return { error: "hub failed" };
+    }
+  });
+  const summed = sumHubStats(hubs, since, now);
+  const weekly = summed.weekly.map((w) => {
+    const week = weekOf(Date.parse(w.start));
+    const added = (at: number | null) => at !== null && weekOf(at) === week;
+    return {
+      week: w.week,
+      start: w.start,
+      orgs: [...created.values()].filter(added).length,
+      users: [...users.values()].filter(added).length,
+      devices: rows.filter((r) => r.device && added(r.created_at)).length,
+      messages: w.messages,
+      local_messages: w.local_messages,
+    };
+  });
+  const devices = rows.filter((r) => r.device);
+  const apiTokens = rows.filter((r) => !r.device);
+  return Response.json(
+    {
+      generated_at: new Date(now).toISOString(),
+      weeks,
+      since: day(since),
+      totals: {
+        orgs: names.length,
+        users: users.size,
+        memberships: memberships.size,
+        devices: {
+          live: devices.filter(live).length,
+          revoked: devices.filter((r) => r.revoked).length,
+          expired: devices.filter((r) => !r.revoked && !live(r)).length,
+        },
+        api_tokens: { live: apiTokens.filter(live).length, revoked: apiTokens.filter((r) => r.revoked).length },
+        hub: summed.hub,
+      },
+      weekly,
+      orgs: names.map((name, i) => {
+        const own = rows.filter((r) => r.account === name);
+        return {
+          handle: name,
+          created: day(created.get(name)!),
+          created_week: isoWeek(weekStart(weekOf(created.get(name)!))),
+          members: new Set(own.map((r) => r.member)).size,
+          devices: own.filter((r) => r.device && live(r)).length,
+          api_tokens: own.filter((r) => !r.device && live(r)).length,
+          last_device_use: null,
+          hub: hubs[i],
+        };
+      }),
+    },
+    { headers: { "cache-control": "no-store" } },
+  );
 }
 const [hostname, port] = values.listen!.split(":");
 const server = Bun.serve<Data>({
@@ -391,6 +498,7 @@ const server = Bun.serve<Data>({
       return new Response(stream, { headers });
     }
     if (path === "/health") return Response.json({ ok: true, service: "scp-relay" });
+    if (path === "/v1/admin/stats") return adminStats(request);
     if (path === "/v1/rollout")
       return Response.json(
         { ...ROLLOUT_DEFAULTS, ...(stopping ? { poll_s: 2 } : {}), id: instance, state: stopping ? "updating" : "done" },

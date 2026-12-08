@@ -648,6 +648,12 @@ export class FederatedCore extends RelayCore {
     return remote && row.connections > 0 && (mirrored === "online" || mirrored === "idle") ? { ...view, presence: mirrored } : view
   }
 
+  protected override shownPresenceOf(row: EndpointRow, now: number): Presence {
+    const { remote, mirrored_presence: mirrored } = row as FederatedRow
+    if (remote && mirrored === "hibernated") return "hibernated"
+    return remote && row.connections > 0 && (mirrored === "online" || mirrored === "idle") ? mirrored : super.shownPresenceOf(row, now)
+  }
+
   /** another machine's rows are active by what it mirrors, and any row by activity seen here in memory */
   protected override activeSql(since: number): { sql: string; params: SqlValue[] } {
     const base = super.activeSql(since)

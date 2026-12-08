@@ -10,19 +10,21 @@ export const TURNSTILE_PASS = "1x0000000000000000000000000000000AA";
 export const TURNSTILE_FAIL = "2x0000000000000000000000000000000AA";
 export const DUMMY_TOKEN = "XXXX.DUMMY.TOKEN.XXXX";
 
-let bundle: string | undefined;
+const bundles = new Map<string, string>();
 
-async function script(): Promise<string> {
-  if (bundle) return bundle;
+async function script(entry = join(ROOT, "src/index.ts")): Promise<string> {
+  const built = bundles.get(entry);
+  if (built) return built;
   const out = await Bun.build({
-    entrypoints: [join(ROOT, "src/index.ts")],
+    entrypoints: [entry],
     target: "browser",
     format: "esm",
     conditions: ["bun"],
     external: ["cloudflare:workers"],
   });
   if (!out.success) throw new Error(out.logs.join("\n"));
-  bundle = await out.outputs[0]!.text();
+  const bundle = await out.outputs[0]!.text();
+  bundles.set(entry, bundle);
   return bundle;
 }
 
@@ -52,6 +54,8 @@ export interface RelayOptions {
   bindings?: Record<string, string>;
   /** answers the Worker's outbound fetches instead of the network */
   outbound?: (request: Request) => Promise<Response>;
+  /** a test Worker module in place of `src/index.ts`, exporting the same handler and `OrgHub` */
+  entry?: string;
 }
 
 export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
@@ -60,7 +64,7 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
   let buffered = "";
   const mf = new Miniflare({
     modules: true,
-    script: await script(),
+    script: await script(opts.entry),
     compatibilityDate: "2026-06-01",
     compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
     kvNamespaces: ["OAUTH_KV"],

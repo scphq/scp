@@ -212,6 +212,12 @@ export class ProcessTarget implements Target {
     );
     await waitFor(async () => (await fetch(`${this.url}/health`)).ok, "relay health");
   }
+  /** `GET /v1/admin/stats` on the serving origin, with the operator secret unless `authorization` overrides it; only ts and hosted serve it */
+  stats(query = "", init: RequestInit = {}) {
+    const headers = new Headers(init.headers);
+    if (!headers.has("authorization")) headers.set("authorization", `Bearer ${this.secret}`);
+    return fetch(`${this.url}/v1/admin/stats${query}`, { ...init, headers });
+  }
   private async tsAdmin(body: object) {
     const response = await fetch(`${this.adminUrl ?? this.url}/_admin`, {
       method: "POST",
