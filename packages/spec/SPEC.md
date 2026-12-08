@@ -320,6 +320,7 @@ A 1.1 peer renders `local/` where a 1 peer rendered `me/`. Version 1 brokers alr
 
 - The reference implementation's runner request and runner lifecycle input (`IMPLEMENTATION.md`, Runners; section 19.4) carry `parent` as `me/<machine>/<handle>`. A runner passes it to `spawn --under` on another machine, whose CLI may be of version 1 and link a spawn only under `me/<machine>/<handle>`. A runner reply's `address` MAY use `me/`, `local/` or `<org>/` as its user part.
 - A bridge mirrors a view's `address` as `local/<handle>` (section 14.2). A hub takes the handle from the segment after the last `/`, so a hub of either version reads either form.
+- Versions mix across machines, not on one: a CLI of version 1 run against a 1.1 broker on its own machine expects its own address as `me/<handle>`, so its `spawn --via` refuses and its linked handback names the worker wrongly. A CLI and the broker it talks to are of the same release.
 
 ### 6.4 Claims
 
