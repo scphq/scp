@@ -671,6 +671,13 @@ pub trait RelayStore: Send + Sync + 'static {
     ) -> Result<Vec<Delivery>>;
     /// Count open, unexpired deliveries for one endpoint.
     async fn open_delivery_count(&self, account_id: &str, endpoint: &str, now: i64) -> Result<i64>;
+    /// Count open, unexpired deliveries for each of these endpoints, as `open_delivery_count` does; missing endpoints have none.
+    async fn open_delivery_counts(
+        &self,
+        account_id: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>>;
     /// First unexpired reply delivery to this request's sender from an addressed
     /// recipient. Include acknowledged replies; requests without deliveries
     /// accept any sender. Missing or foreign requests return None.
@@ -707,6 +714,12 @@ pub trait RelayStore: Send + Sync + 'static {
     // Hub key/value state and event logs.
     /// Read a JSON state value by key.
     async fn state(&self, account_id: &str, key: &str) -> Result<Option<String>>;
+    /// The state values held under any of these keys.
+    async fn states(
+        &self,
+        account_id: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, String>>;
     /// Upsert a JSON state value, or remove it for None (missing is a no-op).
     async fn put_state(&self, account_id: &str, key: &str, value: Option<&str>) -> Result<()>;
     /// Append a local or routed pair event. Duplicate events are allowed.

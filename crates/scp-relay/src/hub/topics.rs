@@ -4,7 +4,7 @@ use scp_core::topic;
 use scp_relay_store::{
     Idempotency, Machine, Message as StoredMessage, NewDelivery, PairEvent, TopicRecord, TopicSub,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use validation::{no_secret, server_fields};
 
 const METHODS: [&str; 9] = [
@@ -121,6 +121,28 @@ impl AccountHub {
             .state(&self.account_id, &machine_key(machine))
             .await?
             .is_some())
+    }
+
+    /// The machines whose subscribers topics reach: this hub's clients and every bridge that declared topics.
+    async fn topic_capable(&self, machines: &[Machine]) -> Result<HashSet<String>> {
+        let keys: Vec<String> = machines
+            .iter()
+            .filter(|m| m.kind != "client")
+            .map(|m| machine_key(&m.name))
+            .collect();
+        let held = self.store.states(&self.account_id, &keys).await?;
+        Ok(machines
+            .iter()
+            .filter(|m| m.kind == "client" || held.contains_key(&machine_key(&m.name)))
+            .map(|m| m.name.clone())
+            .chain(std::iter::once(String::new()))
+            .collect())
+    }
+
+    fn topic_local_in(row: &Endpoint, capable: &HashSet<String>) -> bool {
+        matches!(row.kind.as_str(), "agent" | "human")
+            && !retired(row)
+            && capable.contains(&row.machine)
     }
 
     pub(super) fn topic_machine_change(machine: &str, topics: bool) -> (String, Option<String>) {
@@ -283,14 +305,13 @@ impl AccountHub {
         machines: &[Machine],
         changes: &mut HubWrite,
     ) -> Result<()> {
+        let capable = self.topic_capable(machines).await?;
+        let by_id: HashMap<&str, &Endpoint> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut gone = Vec::new();
         for id in t.subs.keys() {
-            let keep = match rows.iter().find(|r| &r.id == id) {
-                Some(row) => {
-                    Self::topic_admits(t, row, rows, self.topic_local(row, machines).await?)
-                }
-                None => false,
-            };
+            let keep = by_id.get(id.as_str()).is_some_and(|row| {
+                Self::topic_admits(t, row, rows, Self::topic_local_in(row, &capable))
+            });
             if !keep {
                 gone.push(id.clone());
             }
@@ -996,18 +1017,26 @@ impl AccountHub {
             .await?;
         let mut accepted = Vec::new();
         let mut refusals = Vec::new();
+        let by_id: HashMap<&str, &Endpoint> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        let mut reachable = Vec::new();
         for sub in t.subs.values() {
             if sub.muted || sub.endpoint == from {
                 continue;
             }
-            let Some(row) = rows.iter().find(|r| r.id == sub.endpoint) else {
+            let Some(row) = by_id.get(sub.endpoint.as_str()).copied() else {
                 continue;
             };
-            if !topic_scope(&sender, row, &rows, verified, &bridges) {
+            if topic_scope(&sender, row, &rows, verified, &bridges) {
+                reachable.push(row);
+            } else {
                 refusals.push((row.clone(), "not_found".to_owned()));
-                continue;
             }
-            match self.recipient_refusal(&sender, row, &all, now).await? {
+        }
+        let verdicts = self
+            .recipient_refusals(&sender, &reachable, &all, now)
+            .await?;
+        for (row, verdict) in reachable.into_iter().zip(verdicts) {
+            match verdict {
                 Some(code) => refusals.push((row.clone(), code)),
                 None => accepted.push(row.clone()),
             }

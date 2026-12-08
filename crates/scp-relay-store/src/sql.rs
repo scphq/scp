@@ -354,6 +354,52 @@ impl Transaction {
         )
         .await
     }
+    /// Insert one message's deliveries in one statement, returning each one's seq in order.
+    async fn insert_deliveries(
+        &mut self,
+        a: &str,
+        message: &str,
+        ds: &[NewDelivery],
+    ) -> Result<Vec<i64>> {
+        for d in ds {
+            valid(&d.state)?;
+        }
+        let unique = ds
+            .iter()
+            .map(|d| &d.endpoint)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == ds.len();
+        if ds.len() < 2 || !unique {
+            let mut seqs = Vec::with_capacity(ds.len());
+            for d in ds {
+                let rows = self.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5) RETURNING seq",args![a,message,&d.endpoint,d.expires_at,&d.state]).await?;
+                seqs.push(rows.first().ok_or(StoreError::NotFound)?.int("seq")?);
+            }
+            return Ok(seqs);
+        }
+        let list = serde_json::to_string(
+            &ds.iter()
+                .map(|d| serde_json::json!({"e":d.endpoint,"x":d.expires_at,"s":d.state}))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let sql = match self {
+            Self::Sqlite(_) => {
+                "INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) SELECT $1,$2,json_extract(value,'$.e'),json_extract(value,'$.x'),json_extract(value,'$.s') FROM json_each($3) ORDER BY key RETURNING seq,endpoint"
+            }
+            Self::Postgres(_) => {
+                "INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) SELECT $1,$2,x->>'e',(x->>'x')::bigint,x->>'s' FROM jsonb_array_elements(CAST($3 AS jsonb)) WITH ORDINALITY AS t(x,n) ORDER BY n RETURNING seq,endpoint"
+            }
+        };
+        let mut seqs = std::collections::HashMap::new();
+        for row in self.rows(sql, args![a, message, &list]).await? {
+            seqs.insert(row.text("endpoint")?, row.int("seq")?);
+        }
+        ds.iter()
+            .map(|d| seqs.get(&d.endpoint).copied().ok_or(StoreError::NotFound))
+            .collect()
+    }
     async fn hub_write(&mut self, a: &str, changes: HubWrite) -> Result<()> {
         for (name, token) in &changes.require_machines {
             let bound = match token {
@@ -582,13 +628,42 @@ impl Transaction {
                 self.execute("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5)",args![a,&row.text("message_id")?,&endpoint,row.int("expires_at")?,&row.text("state")?]).await?;
             }
         }
-        for (e, local) in changes.pairs {
+        for local in [false, true] {
+            let events: Vec<_> = changes
+                .pairs
+                .iter()
+                .filter(|(_, l)| *l == local)
+                .map(|(e, _)| e)
+                .collect();
             let table = if local { "local_events" } else { "pair_events" };
-            self.execute(
-                &format!("INSERT INTO {table}(account_id,from_ep,to_ep,at) VALUES($1,$2,$3,$4)"),
-                args![a, &e.from_ep, &e.to_ep, e.at],
+            if events.len() < 2 {
+                for e in events {
+                    self.execute(
+                        &format!(
+                            "INSERT INTO {table}(account_id,from_ep,to_ep,at) VALUES($1,$2,$3,$4)"
+                        ),
+                        args![a, &e.from_ep, &e.to_ep, e.at],
+                    )
+                    .await?;
+                }
+                continue;
+            }
+            let list = serde_json::to_string(
+                &events
+                    .iter()
+                    .map(|e| serde_json::json!([e.from_ep, e.to_ep, e.at]))
+                    .collect::<Vec<_>>(),
             )
-            .await?;
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let sql = match self {
+                Self::Sqlite(_) => format!(
+                    "INSERT INTO {table}(account_id,from_ep,to_ep,at) SELECT $1,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each($2)"
+                ),
+                Self::Postgres(_) => format!(
+                    "INSERT INTO {table}(account_id,from_ep,to_ep,at) SELECT $1,x->>0,x->>1,(x->>2)::bigint FROM jsonb_array_elements(CAST($2 AS jsonb)) AS t(x)"
+                ),
+            };
+            self.execute(&sql, args![a, &list]).await?;
         }
         self.topic_write(a, changes.topics, changes.remove_topics)
             .await?;
@@ -1347,11 +1422,9 @@ impl<T: Backend> RelayStore for T {
         changes: HubWrite,
     ) -> Result<Vec<Delivery>> {
         let mut t = self.db().begin(a).await?;
+        let seqs = t.insert_deliveries(a, message, &ds).await?;
         let mut out = Vec::with_capacity(ds.len());
-        for d in ds {
-            valid(&d.state)?;
-            let rows = t.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5) RETURNING seq",args![a,message,&d.endpoint,d.expires_at,&d.state]).await?;
-            let seq = rows.first().ok_or(StoreError::NotFound)?.int("seq")?;
+        for (d, seq) in ds.into_iter().zip(seqs) {
             out.push(Delivery {
                 seq,
                 message_id: message.to_owned(),
@@ -1378,11 +1451,9 @@ impl<T: Backend> RelayStore for T {
         valid(&m.envelope)?;
         let mut t = self.db().begin(a).await?;
         t.execute("INSERT INTO messages(account_id,id,thread,reply_to,kind,from_ep,to_addr,created_at,expires_at,payload,envelope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",args![a,&m.id,&m.thread,&m.reply_to,&m.kind,&m.from_ep,&m.to_addr,m.created_at,m.expires_at,&json(&m)?,&m.envelope]).await?;
+        let seqs = t.insert_deliveries(a, &m.id, &ds).await?;
         let mut out = Vec::with_capacity(ds.len());
-        for d in ds {
-            valid(&d.state)?;
-            let rows=t.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5) RETURNING seq",args![a,&m.id,&d.endpoint,d.expires_at,&d.state]).await?;
-            let seq = rows.first().ok_or(StoreError::NotFound)?.int("seq")?;
+        for (d, seq) in ds.into_iter().zip(seqs) {
             out.push(Delivery {
                 seq,
                 message_id: m.id.clone(),
@@ -1540,6 +1611,29 @@ impl<T: Backend> RelayStore for T {
     ) -> Result<Vec<Delivery>> {
         self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND seq>$3 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$4 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id)) ORDER BY seq LIMIT $5", args![a,e,after,now,limit.clamp(1,200) as i64]).await?.iter().map(delivery).collect()
     }
+    async fn open_delivery_counts(
+        &self,
+        a: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        if endpoints.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let list = match self.db() {
+            Database::Sqlite(_) => "SELECT value FROM json_each($2)",
+            Database::Postgres(_) => "SELECT jsonb_array_elements_text(CAST($2 AS jsonb))",
+        };
+        let sql = format!(
+            "SELECT endpoint,COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint IN ({list}) AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id)) GROUP BY endpoint"
+        );
+        self.db()
+            .rows(&sql, args![a, &json(&endpoints)?, now])
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("endpoint")?, r.int("n")?)))
+            .collect()
+    }
     async fn open_delivery_count(&self, a: &str, e: &str, now: i64) -> Result<i64> {
         self.db().rows("SELECT COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id))", args![a,e,now]).await?[0].int("n")
     }
@@ -1640,6 +1734,29 @@ impl<T: Backend> RelayStore for T {
             .await?
             .iter()
             .map(|r| Ok((r.int("seq")?, r.text("message_id")?)))
+            .collect()
+    }
+    async fn states(
+        &self,
+        a: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let sql = match self.db() {
+            Database::Sqlite(_) => {
+                "SELECT key,payload FROM hub_state WHERE account_id=$1 AND key IN (SELECT value FROM json_each($2))"
+            }
+            Database::Postgres(_) => {
+                "SELECT key,payload FROM hub_state WHERE account_id=$1 AND key IN (SELECT jsonb_array_elements_text(CAST($2 AS jsonb)))"
+            }
+        };
+        self.db()
+            .rows(sql, args![a, &json(&keys)?])
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("key")?, r.text("payload")?)))
             .collect()
     }
     async fn state(&self, a: &str, k: &str) -> Result<Option<String>> {

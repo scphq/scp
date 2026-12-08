@@ -260,6 +260,63 @@ impl AccountHub {
         }
         Ok(None)
     }
+    /// `recipient_refusal` for many recipients of one sender, read in a few queries.
+    pub(super) async fn recipient_refusals(
+        &self,
+        sender: &Endpoint,
+        targets: &[&Endpoint],
+        all: &[scp_relay_store::PairEvent],
+        now: i64,
+    ) -> Result<Vec<Option<String>>> {
+        let keys: Vec<String> = targets
+            .iter()
+            .map(|e| pair_key(&sender.id, &e.id))
+            .collect();
+        let paused = self.store.states(&self.account_id, &keys).await?;
+        let ids: Vec<String> = targets.iter().map(|e| e.id.clone()).collect();
+        let open = self
+            .store
+            .open_delivery_counts(&self.account_id, &ids, now)
+            .await?;
+        let mut windows = Vec::new();
+        for (key, seconds, both) in [
+            ("pairBurst", 10, true),
+            ("pairPerMinute", 60, false),
+            ("pairPerHour", 3600, false),
+        ] {
+            let Some(limit) = self.limits.cap(key) else {
+                continue;
+            };
+            let mut counts: HashMap<&str, u64> = HashMap::new();
+            for p in all.iter().filter(|p| p.at > now - seconds * 1000) {
+                if p.from_ep == sender.id {
+                    *counts.entry(p.to_ep.as_str()).or_default() += 1;
+                } else if both && p.to_ep == sender.id {
+                    *counts.entry(p.from_ep.as_str()).or_default() += 1;
+                }
+            }
+            windows.push((limit, counts));
+        }
+        Ok(targets
+            .iter()
+            .zip(&keys)
+            .map(|(e, key)| {
+                if paused
+                    .get(key)
+                    .and_then(|v| serde_json::from_str::<i64>(v).ok())
+                    .is_some_and(|at| at > now)
+                {
+                    return Some("loop_guard".into());
+                }
+                if windows.iter().any(|(limit, counts)| {
+                    counts.get(e.id.as_str()).copied().unwrap_or(0) >= *limit
+                }) {
+                    return Some("rate_limited".into());
+                }
+                (open.get(&e.id).copied().unwrap_or(0) >= 1000).then(|| "inbox_full".into())
+            })
+            .collect())
+    }
     pub(super) async fn ping_pong(
         &self,
         sender: &Endpoint,
