@@ -189,13 +189,13 @@ describe("machines", () => {
 
   test("revoking a token unbinds its machines but keeps their endpoints for a full login of the same member", async () => {
     const { hub, bridge, connect, ok } = setup()
-    await bridge("laptop", [{ address: "me/review" }], "tok_a")
+    await bridge("laptop", [{ address: "local/review" }], "tok_a")
     const first = connect("tok_a")
     const { endpoint, token } = await ok(first, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "impl" } })
     hub.revoke({ tokenId: "tok_a" })
     const resumed = await ok(connect("tok_b"), "hello", { protocol: PROTOCOL, machine: "ci", resume: token })
     expect(resumed.endpoint.id).toBe(endpoint.id)
-    const laptop = await bridge("laptop", [{ address: "me/review" }], "tok_b")
+    const laptop = await bridge("laptop", [{ address: "local/review" }], "tok_b")
     expect((await ok(laptop, "list", { all: true })).endpoints.filter((e: any) => e.address === "ada/laptop/review").map((e: any) => e.presence)).toEqual([
       "online",
     ])
@@ -230,7 +230,7 @@ describe("machines", () => {
 
   test("a newer bridge for the machine replaces the older one, whose rows stay online", async () => {
     const { bridge, connect, ok } = setup()
-    const old = await bridge("laptop", [{ address: "me/impl" }])
+    const old = await bridge("laptop", [{ address: "local/impl" }])
     const newer = connect()
     const hello = await ok(newer, "hello", { protocol: PROTOCOL, machine: "laptop", bridge: true })
     expect(hello.account).toBe("ada")
@@ -241,8 +241,8 @@ describe("machines", () => {
 
   test("a bridge's hello lists the other machines' endpoints; its mirror pushes endpoints to the others; closing marks them offline", async () => {
     const { bridge, disconnect } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const deskHello = desk.frames.find((f) => f.result?.machine === "desk")!.result
     expect(deskHello.endpoints.map((e: any) => [e.machine, e.address])).toEqual([["laptop", "ada/laptop/impl"]])
     expect(laptop.pushes("endpoints").map((p) => [p.machine, p.full, p.endpoints.map((e: any) => e.address)])).toEqual([["desk", true, ["ada/desk/review"]]])
@@ -253,16 +253,16 @@ describe("machines", () => {
 
   test("a hibernated row an intact full mirror leaves out goes offline; a delta or a broken sync leaves it hibernated", async () => {
     const { bridge, ok } = setup()
-    const sleeper = { address: "me/sleeper", presence: "hibernated", wake: "hook:claude-bg" }
-    const laptop = await bridge("laptop", [{ address: "me/impl" }, sleeper])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const sleeper = { address: "local/sleeper", presence: "hibernated", wake: "hook:claude-bg" }
+    const laptop = await bridge("laptop", [{ address: "local/impl" }, sleeper])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const presence = async () => (await ok(desk, "list", { all: true })).endpoints.find((e: any) => e.address === "ada/laptop/sleeper").presence
-    await ok(laptop, "mirror", { full: false, endpoints: [{ address: "me/impl", kind: "agent", presence: "online" }] })
+    await ok(laptop, "mirror", { full: false, endpoints: [{ address: "local/impl", kind: "agent", presence: "online" }] })
     expect(await presence()).toBe("hibernated")
-    await ok(laptop, "mirror", { full: true, endpoints: [{ address: "me/impl", kind: "agent", presence: "online" }], sync: { id: "s1", part: 2, parts: 2 } })
+    await ok(laptop, "mirror", { full: true, endpoints: [{ address: "local/impl", kind: "agent", presence: "online" }], sync: { id: "s1", part: 2, parts: 2 } })
     expect(await presence()).toBe("hibernated")
     desk.frames = []
-    await ok(laptop, "mirror", { full: true, endpoints: [{ address: "me/impl", kind: "agent", presence: "online" }] })
+    await ok(laptop, "mirror", { full: true, endpoints: [{ address: "local/impl", kind: "agent", presence: "online" }] })
     expect(await presence()).toBe("offline")
     expect(
       desk
@@ -279,18 +279,18 @@ describe("machines", () => {
     const { bridge, ok, clock } = setup()
     const at = new Date(START).toISOString()
     const agents = [
-      { address: "me/gone", presence: "offline", active_at: at },
-      { address: "me/asleep", presence: "hibernated", wake: "hook:claude-bg", active_at: at },
-      { address: "me/woken", presence: "offline", wake: "channels", active_at: at },
-      { address: "me/live", presence: "online", active_at: at },
-      { address: "me/lead", presence: "offline", active_at: at },
-      { address: "me/kid", presence: "online", active_at: at, tree: "lead", parent_ep: "lead", depth: 1 },
+      { address: "local/gone", presence: "offline", active_at: at },
+      { address: "local/asleep", presence: "hibernated", wake: "hook:claude-bg", active_at: at },
+      { address: "local/woken", presence: "offline", wake: "channels", active_at: at },
+      { address: "local/live", presence: "online", active_at: at },
+      { address: "local/lead", presence: "offline", active_at: at },
+      { address: "local/kid", presence: "online", active_at: at, tree: "lead", parent_ep: "lead", depth: 1 },
     ]
     const laptop = await bridge("laptop", agents)
     const early = await bridge("early", [])
     expect(early.frames.find((f) => f.result?.machine === "early")!.result.endpoints.map((e: any) => e.address)).toContain("ada/laptop/gone")
     clock.now += HUB_LIMITS.historicAfterS * 1000
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const hello = desk.frames.find((f) => f.result?.machine === "desk")!.result
     expect(hello.endpoints.map((e: any) => e.address).sort()).toEqual([
       "ada/laptop/asleep",
@@ -313,8 +313,8 @@ describe("machines", () => {
     ).toEqual(["ada/laptop/asleep", "ada/laptop/kid", "ada/laptop/lead", "ada/laptop/live", "ada/laptop/woken"])
     expect((await ok(desk, "list", { all: true })).endpoints.map((e: any) => e.address)).toContain("ada/laptop/gone")
     const old = [
-      { address: "me/root", presence: "offline", active_at: at },
-      { address: "me/leaf", presence: "offline", active_at: at, tree: "root", parent_ep: "root", depth: 1, title: "first" },
+      { address: "local/root", presence: "offline", active_at: at },
+      { address: "local/leaf", presence: "offline", active_at: at, tree: "root", parent_ep: "root", depth: 1, title: "first" },
     ].map((a) => ({ kind: "agent", harness: "claude-code", parent_ep: null, depth: 0, ...a }))
     await ok(laptop, "mirror", { full: false, endpoints: old })
     desk.frames = []
@@ -334,8 +334,8 @@ describe("machines", () => {
 
   test("machines lists bindings; machines_rm drops the rows, closes the bridge and tells the others", async () => {
     const { bridge, connect, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const cli = connect()
     await ok(cli, "hello", { protocol: PROTOCOL, machine: "ci", human: true, tty: true })
     expect((await ok(cli, "machines")).machines.map((m: any) => [m.name, m.kind, m.online, m.bridge])).toEqual([
@@ -353,8 +353,8 @@ describe("machines", () => {
 describe("bridges", () => {
   test("a forward from one machine is pushed to the other's bridge, acked once, and not replayed", async () => {
     const { bridge, connect, ok, disconnect } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const sent = await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "please review" }, hop_floor: 0 })
     const [push] = desk.pushes("deliver")
     expect(push.seq).toBe(sent.deliveries[0].seq)
@@ -374,8 +374,8 @@ describe("bridges", () => {
 
   test("an unacked delivery replays after the bridge reconnects", async () => {
     const { bridge, connect, ok, disconnect } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     disconnect(desk)
     const sent = await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "while you were away" } })
     const again = connect()
@@ -386,8 +386,8 @@ describe("bridges", () => {
 
   test("a duplicate client_id forwards once", async () => {
     const { bridge, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const params = { from: "impl", params: { to: "desk/review", body: "once", client_id: "c-1" } }
     const first = await ok(laptop, "forward", params)
     const second = await ok(laptop, "forward", params)
@@ -397,16 +397,16 @@ describe("bridges", () => {
 
   test("hop_floor raises the hop, and a floor past a configured hopMax is a loop_guard", async () => {
     const { bridge, ok, fails } = setup({ limits: { hopMax: 64 } })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    await bridge("desk", [{ address: "local/review" }])
     expect((await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "a" }, hop_floor: 5 })).hop).toBe(5)
     expect(await fails(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "b" }, hop_floor: 65 })).toBe("loop_guard")
   })
 
   test("hop_floor is clamped to one past a configured hop limit", async () => {
     const { bridge, rpc } = setup({ limits: { hopMax: 64 } })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    await bridge("desk", [{ address: "local/review" }])
     const refused = await rpc(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "b" }, hop_floor: 1000 })
     expect(refused.error?.data?.code).toBe("loop_guard")
     expect(refused.error?.message).toContain("would be hop 65 ")
@@ -414,8 +414,8 @@ describe("bridges", () => {
 
   test("loop guards are off by default: a forward at the hop_floor maximum is delivered at that hop", async () => {
     const { bridge, connect, ok, fails } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    await bridge("desk", [{ address: "local/review" }])
     expect((await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "deep" }, hop_floor: 1000 })).hop).toBe(1000)
     expect(await fails(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "past" }, hop_floor: 1001 })).toBe("invalid_params")
     const info = await ok(connect(), "hello", { protocol: PROTOCOL, observe: true })
@@ -424,8 +424,8 @@ describe("bridges", () => {
 
   test("the scrubber and server-set fields apply to forwards", async () => {
     const { bridge, fails } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     expect(await fails(laptop, "forward", { from: "impl", params: { to: "desk/review", body: `use scp_${"z".repeat(24)}` } })).toBe("secret_refused")
     expect(await fails(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "x", hop: 0 } })).toBe("invalid_params")
     expect(desk.pushes("deliver")).toEqual([])
@@ -433,8 +433,8 @@ describe("bridges", () => {
 
   test("a bridge can only act as its own machine's endpoints", async () => {
     const { bridge, fails, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    await bridge("desk", [{ address: "local/review" }])
     expect(await fails(laptop, "forward", { from: "review", params: { to: "desk/review", body: "x" } })).toBe("not_found")
     expect(await fails(laptop, "forward", { from: "desk/review", params: { to: "laptop/impl", body: "x" } })).toBe("invalid_params")
     expect(await fails(laptop, "forward", { from: "", params: { to: "desk/review", body: "x" } })).toBe("not_found")
@@ -447,9 +447,9 @@ describe("bridges", () => {
 
   test("a bridge's scope fields reach the other bridges, and the hub refuses a forward its recipient's mirrored rules do not admit", async () => {
     const { bridge, ok, fails } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
     const review = (rules: unknown) => ({
-      address: "me/review",
+      address: "local/review",
       kind: "agent",
       harness: "codex",
       presence: "online",
@@ -485,8 +485,8 @@ describe("bridges", () => {
 
   test("a forward from a machine's human at a terminal carries the human flag; without a terminal, or from an agent, it does not", async () => {
     const { bridge, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/", kind: "human" }, { address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/", kind: "human" }, { address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     await ok(laptop, "forward", { from: "", tty: true, params: { to: "desk/review", body: "from my laptop" } })
     await ok(laptop, "forward", { from: "", tty: false, params: { to: "desk/review", body: "a script" } })
     await ok(laptop, "forward", { from: "impl", tty: true, params: { to: "desk/review", body: "an agent" } })
@@ -502,8 +502,8 @@ describe("bridges", () => {
 
   test("a reject acks the delivery and sends the sender a relay notice", async () => {
     const { bridge, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const sent = await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "x" } })
     expect(await ok(desk, "reject", { seq: sent.deliveries[0].seq, code: "policy_refused" })).toEqual({ rejected: true })
     const [notice] = laptop.pushes("deliver")
@@ -516,7 +516,7 @@ describe("bridges", () => {
 describe("direct clients", () => {
   test("a client claims on its machine, asks a bridged endpoint and gets the reply", async () => {
     const { bridge, connect, ok } = setup()
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const ci = connect("tok_c")
     const hello = await ok(ci, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "impl", harness: "codex" } })
     expect(hello.endpoint.address).toBe("ada/ci/impl")
@@ -549,9 +549,9 @@ describe("direct clients", () => {
   test("a full mirror in three frames flaps no presence and writes no row when nothing changed; an endpoint gone from it goes offline once", async () => {
     const { bridge, connect, ok, clock, writes } = setup()
     const seen = new Date(START).toISOString()
-    const views = Array.from({ length: 6 }, (_, i) => ({ address: `me/w${i}`, kind: "agent", harness: "claude-code", presence: "online", last_seen: seen }))
+    const views = Array.from({ length: 6 }, (_, i) => ({ address: `local/w${i}`, kind: "agent", harness: "claude-code", presence: "online", last_seen: seen }))
     const laptop = await bridge("laptop", views)
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const watcher = connect()
     await ok(watcher, "hello", { protocol: PROTOCOL, machine: "ci", human: true, tty: false })
     await ok(watcher, "watch")
@@ -584,15 +584,15 @@ describe("direct clients", () => {
 
   test("watchers get fleet events with the machine", async () => {
     const { bridge, connect, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const watcher = connect()
     await ok(watcher, "hello", { protocol: PROTOCOL, machine: "ci", human: true, tty: false })
     await ok(watcher, "watch")
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "x" } })
     await ok(desk, "event", { from: "review", kind: "tool", tool: "Bash", summary: "bun test" })
     await ok(desk, "mirror", {
-      endpoints: [{ address: "me/review", kind: "agent", harness: "claude-code", presence: "online", status: { state: "working", note: "reviewing" } }],
+      endpoints: [{ address: "local/review", kind: "agent", harness: "claude-code", presence: "online", status: { state: "working", note: "reviewing" } }],
     })
     const events = watcher.pushes("fleet").map((e) => [e.type, e.machine])
     expect(events).toEqual([
@@ -607,7 +607,7 @@ describe("direct clients", () => {
 describe("auth and lifecycle", () => {
   test("revoke closes matching sockets with 1008 after a revoked notice", async () => {
     const { hub, bridge, connect, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
     const other = connect("tok_b")
     await ok(other, "hello", { protocol: PROTOCOL, machine: "ci", human: true, tty: true })
     expect(hub.revoke({ tokenId: "tok_a" })).toBe(1)
@@ -699,7 +699,7 @@ describe("auth and lifecycle", () => {
 
   test("a batch runs hello then calls on a transient connection", async () => {
     const { hub, bridge } = setup()
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const responses = (await hub.batch(grant("tok_c"), [
       { jsonrpc: "2.0", id: 1, method: "hello", params: { protocol: PROTOCOL, machine: "ci", human: true, tty: false } },
       { jsonrpc: "2.0", id: 2, method: "send", params: { to: "desk/review", body: "from curl" } },
@@ -744,7 +744,7 @@ describe("auth and lifecycle", () => {
 
   test("a bridge has its own, larger bucket, so a busy client on its token does not starve it", async () => {
     const { bridge, connect, ok, fails } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_a")
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_a")
     const busy = connect("tok_a")
     await ok(busy, "hello", { protocol: PROTOCOL, machine: "ci", human: true, tty: true })
     for (let i = 1; i < HUB_LIMITS.callsPerMinute; i++) await ok(busy, "whoami")
@@ -798,12 +798,12 @@ describe("auth and lifecycle", () => {
       team: "x",
       lane: "a",
     })
-    const laptop = await bridge("laptop", [{ address: "me/review", labels: { token: "spoof" } }], "tok_b", null, { labels })
+    const laptop = await bridge("laptop", [{ address: "local/review", labels: { token: "spoof" } }], "tok_b", null, { labels })
     const mirrored = async () => (await ok(laptop, "list", { all: true })).endpoints.find((e: any) => e.address === "ada/laptop/review").labels
     expect(await mirrored()).toEqual({ token: "ci-bot" })
-    await ok(laptop, "mirror", { endpoints: [{ address: "me/review", kind: "agent", presence: "online", labels: { role: "rev", token: "spoof" } }] })
+    await ok(laptop, "mirror", { endpoints: [{ address: "local/review", kind: "agent", presence: "online", labels: { role: "rev", token: "spoof" } }] })
     expect(await mirrored()).toEqual({ role: "rev", token: "ci-bot" })
-    await ok(laptop, "mirror", { endpoints: [{ address: "me/review", kind: "agent", presence: "online" }] })
+    await ok(laptop, "mirror", { endpoints: [{ address: "local/review", kind: "agent", presence: "online" }] })
     expect(await mirrored()).toEqual({ token: "ci-bot" })
     const full = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`k${i}`, "v"]))
     expect(await fails(connect("tok_d", null, { labels }), "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "many", labels: full } })).toBe(
@@ -818,8 +818,8 @@ const observe = { protocol: PROTOCOL, observe: true }
 describe("machine ownership", () => {
   test("only the bound token, a full login of its member or an org owner or admin releases a machine", async () => {
     const { bridge, connect, ok, rpc, fails } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_m", "usr_m", { role: "member" })
-    await bridge("desk", [{ address: "me/review" }], "tok_m", "usr_m", { role: "member" })
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_m", "usr_m", { role: "member" })
+    await bridge("desk", [{ address: "local/review" }], "tok_m", "usr_m", { role: "member" })
     const scoped = connect("tok_s", "usr_m", { scoped: true, role: "member" })
     await ok(scoped, "hello", observe)
     const refused = await rpc(scoped, "machines_rm", { name: "laptop" })
@@ -848,7 +848,7 @@ describe("machine ownership", () => {
 
   test("a member's rotated token releases the offline machine its old token bound, and only once no connection holds it", async () => {
     const { bridge, connect, ok, fails, disconnect } = setup()
-    const runner = await bridge("runner", [{ address: "me/bot" }], "tok_old", "usr_m", { scoped: true, role: "member" })
+    const runner = await bridge("runner", [{ address: "local/bot" }], "tok_old", "usr_m", { scoped: true, role: "member" })
     const rotated = connect("tok_new", "usr_m", { scoped: true, role: "member" })
     await ok(rotated, "hello", observe)
     expect(await fails(rotated, "machines_rm", { name: "runner" })).toBe("unauthorized")
@@ -861,8 +861,8 @@ describe("machine ownership", () => {
 
   test("after a revoke a scoped token or another member can't rebind or release the name, and gets nothing replayed", async () => {
     const { hub, bridge, connect, ok, rpc, fails, disconnect } = setup()
-    const desk = await bridge("desk", [{ address: "me/review" }], "tok_m", "usr_m", { role: "member" })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_o", "usr_o", { role: "owner" })
+    const desk = await bridge("desk", [{ address: "local/review" }], "tok_m", "usr_m", { role: "member" })
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_o", "usr_o", { role: "owner" })
     disconnect(desk)
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "queued" } })
     hub.revoke({ tokenId: "tok_m" })
@@ -878,31 +878,31 @@ describe("machine ownership", () => {
       await ok(intruder, "hello", observe)
       expect(await fails(intruder, "machines_rm", { name: "desk" })).toBe("unauthorized")
     }
-    const back = await bridge("desk", [{ address: "me/review" }], "tok_m2", "usr_m", { role: "member" })
+    const back = await bridge("desk", [{ address: "local/review" }], "tok_m2", "usr_m", { role: "member" })
     expect(back.pushes("deliver").map((p) => p.message.body.text)).toEqual(["queued"])
   })
 
   test("an org admin may take a revoked member's machine back, or release it and its queue", async () => {
     const { hub, db, bridge, connect, ok, disconnect } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_o", "usr_o", { role: "owner" })
-    disconnect(await bridge("desk", [{ address: "me/review" }], "tok_m", "usr_m", { role: "member" }))
-    disconnect(await bridge("ci", [{ address: "me/build" }], "tok_m", "usr_m", { role: "member" }))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_o", "usr_o", { role: "owner" })
+    disconnect(await bridge("desk", [{ address: "local/review" }], "tok_m", "usr_m", { role: "member" }))
+    disconnect(await bridge("ci", [{ address: "local/build" }], "tok_m", "usr_m", { role: "member" }))
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "for desk" } })
     await ok(laptop, "forward", { from: "impl", params: { to: "ci/build", body: "for ci" } })
     hub.revoke({ tokenId: "tok_m" })
-    const admin = await bridge("desk", [{ address: "me/review" }], "tok_ad", "usr_ad", { role: "admin" })
+    const admin = await bridge("desk", [{ address: "local/review" }], "tok_ad", "usr_ad", { role: "admin" })
     expect(admin.pushes("deliver").map((p) => p.message.body.text)).toEqual(["for desk"])
     const observer = connect("tok_ad", "usr_ad", { role: "admin" })
     await ok(observer, "hello", observe)
     expect(await ok(observer, "machines_rm", { name: "ci" })).toEqual({ removed: "ci", endpoints: 1 })
     expect(db.query("SELECT body FROM messages ORDER BY body").all()).toEqual([{ body: "for desk" }])
-    const fresh = await bridge("ci", [{ address: "me/build" }], "tok_v", "usr_v", { role: "member" })
+    const fresh = await bridge("ci", [{ address: "local/build" }], "tok_v", "usr_v", { role: "member" })
     expect(fresh.pushes("deliver")).toEqual([])
   })
 
   test("releasing a machine keeps the requests others asked it, so an answered ask still finds its reply", async () => {
     const { bridge, connect, ok } = setup()
-    const ci = await bridge("ci", [{ address: "me/build" }])
+    const ci = await bridge("ci", [{ address: "local/build" }])
     const client = connect()
     await ok(client, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "impl" } })
     const asked = await ok(client, "ask", { to: "ci/build", body: "green?" })
@@ -913,10 +913,10 @@ describe("machine ownership", () => {
 
   test("a revoked machine's tombstone outlives its age while mail queued after the revoke is undelivered", async () => {
     const { hub, clock, bridge, connect, ok, fails, disconnect } = setup()
-    disconnect(await bridge("desk", [{ address: "me/review" }], "tok_m", "usr_m", { role: "member", expiresAt: FAR }))
+    disconnect(await bridge("desk", [{ address: "local/review" }], "tok_m", "usr_m", { role: "member", expiresAt: FAR }))
     hub.revoke({ tokenId: "tok_m" })
     clock.now += (LIMITS.ttlMaxS + LIMITS.purgeAfterS - 86_400) * 1000
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_o", "usr_o", { role: "owner", expiresAt: FAR })
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_o", "usr_o", { role: "owner", expiresAt: FAR })
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "late", ttl_s: LIMITS.ttlMaxS } })
     clock.now += 2 * 86_400_000
     await hub.alarm(async () => true)
@@ -925,14 +925,14 @@ describe("machine ownership", () => {
     )
     clock.now += LIMITS.ttlMaxS * 1000
     await hub.alarm(async () => true)
-    const fresh = await bridge("desk", [{ address: "me/review" }], "tok_v", "usr_v", { role: "member", expiresAt: FAR })
+    const fresh = await bridge("desk", [{ address: "local/review" }], "tok_v", "usr_v", { role: "member", expiresAt: FAR })
     expect(fresh.pushes("deliver")).toEqual([])
   })
 
   test("sweeping a revoked machine's tombstone retires its rows, so its addresses resolve to nothing and a new binding of the name inherits none", async () => {
     const { hub, clock, bridge, ok, fails, disconnect } = setup()
-    const owner = await bridge("laptop", [{ address: "me/impl" }], "tok_o", "usr_o", { role: "owner", expiresAt: FAR })
-    disconnect(await bridge("desk", [{ address: "me/review" }, { address: "me/", kind: "human" } as any], "tok_m", "usr_m", { role: "member", expiresAt: FAR }))
+    const owner = await bridge("laptop", [{ address: "local/impl" }], "tok_o", "usr_o", { role: "owner", expiresAt: FAR })
+    disconnect(await bridge("desk", [{ address: "local/review" }, { address: "local/", kind: "human" } as any], "tok_m", "usr_m", { role: "member", expiresAt: FAR }))
     hub.revoke({ tokenId: "tok_m" })
     for (let day = 0; day < 40; day++) {
       clock.now += 86_400_000
@@ -943,7 +943,7 @@ describe("machine ownership", () => {
       expect(await fails(owner, "forward", { from: "impl", params: { to, body: "after the sweep" } })).toBe("not_found")
     const scoped = await bridge("desk", [], "tok_vs", "usr_v", { role: "member", scoped: true, expiresAt: FAR })
     expect(await fails(scoped, "forward", { from: "", params: { to: "laptop/impl", body: "as the old desk human" } })).toBe("not_found")
-    await ok(scoped, "mirror", { full: true, endpoints: [{ address: "me/", kind: "human", presence: "online" }] })
+    await ok(scoped, "mirror", { full: true, endpoints: [{ address: "local/", kind: "human", presence: "online" }] })
     await ok(owner, "forward", { from: "impl", params: { to: "desk/", body: "to the new desk" } })
     expect(scoped.pushes("deliver").map((p) => p.message.body.text)).toEqual(["to the new desk"])
   })
@@ -961,10 +961,10 @@ describe("machine ownership", () => {
 describe("direct clients on bridged machines", () => {
   test("a direct client's row on a bridged machine gets its messages directly; the bridge is never pushed, replayed or let ack them", async () => {
     const { bridge, connect, ok, fails, disconnect } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
     const client = connect()
     await ok(client, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "direct" } })
-    const ci = await bridge("ci", [{ address: "me/review" }])
+    const ci = await bridge("ci", [{ address: "local/review" }])
     const sent = await ok(laptop, "forward", { from: "impl", params: { to: "ci/direct", body: "for the direct client" } })
     const seq = sent.deliveries[0].seq
     expect(ci.pushes("deliver")).toEqual([])
@@ -993,12 +993,12 @@ describe("direct clients on bridged machines", () => {
 
   test("a bridge linking a name a direct client claimed first takes over its disconnected rows and their queued mail", async () => {
     const { bridge, connect, ok, disconnect } = setup()
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const first = connect()
     await ok(first, "hello", { protocol: PROTOCOL, machine: "laptop", claim: { handle: "claude", harness: "claude-code" } })
     disconnect(first)
     await ok(desk, "forward", { from: "review", params: { to: "laptop/claude", body: "queued before the bridge" } })
-    const laptop = await bridge("laptop", [{ address: "me/claude" }])
+    const laptop = await bridge("laptop", [{ address: "local/claude" }])
     await ok(desk, "forward", { from: "review", params: { to: "laptop/claude", body: "after the bridge" } })
     expect(laptop.pushes("deliver").map((p) => [p.endpoint, p.message.body.text])).toEqual([
       ["laptop/claude", "queued before the bridge"],
@@ -1009,10 +1009,10 @@ describe("direct clients on bridged machines", () => {
 
   test("a direct client still connected when a bridge links its machine hands its row and unread mail to the bridge when it leaves", async () => {
     const { bridge, connect, ok, disconnect } = setup()
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     const client = connect()
     await ok(client, "hello", { protocol: PROTOCOL, machine: "laptop", claim: { handle: "claude", harness: "claude-code" } })
-    const laptop = await bridge("laptop", [{ address: "me/claude" }])
+    const laptop = await bridge("laptop", [{ address: "local/claude" }])
     const unread = await ok(desk, "forward", { from: "review", params: { to: "laptop/claude", body: "unread when it left" } })
     expect(laptop.pushes("deliver")).toEqual([])
     disconnect(client)
@@ -1030,7 +1030,7 @@ describe("retention", () => {
     const { hub, clock, db } = setup()
     const responses = (await hub.batch(grant("tok_c"), [
       { jsonrpc: "2.0", id: 1, method: "hello", params: { protocol: PROTOCOL, machine: "ci", claim: { handle: "impl" } } },
-      { jsonrpc: "2.0", id: 2, method: "send", params: { to: "me/", body: "kept a while" } },
+      { jsonrpc: "2.0", id: 2, method: "send", params: { to: "local/", body: "kept a while" } },
     ])) as Frame[]
     expect(responses.map((r) => r.error)).toEqual([undefined, undefined])
     expect(hub.nextAlarm()).toBe(START + 86_400_000)
@@ -1041,8 +1041,8 @@ describe("retention", () => {
 
   test("the alarm comes at the earliest unacked delivery's expiry, but not sooner than a minute", async () => {
     const { hub, clock, bridge, ok, disconnect } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    disconnect(await bridge("desk", [{ address: "me/review" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    disconnect(await bridge("desk", [{ address: "local/review" }]))
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "soon", ttl_s: 3600 } })
     disconnect(laptop)
     expect(hub.nextAlarm()).toBe(START + 3_600_000)
@@ -1115,7 +1115,7 @@ describe("retention", () => {
 describe("quotas", () => {
   test("the day's cap counts every sender, humans included", async () => {
     const { db, bridge, connect, ok, rpc } = setup()
-    await bridge("laptop", [{ address: "me/impl" }])
+    await bridge("laptop", [{ address: "local/impl" }])
     const human = connect()
     await ok(human, "hello", { protocol: PROTOCOL, machine: "ci", human: true, tty: true })
     const me = (db.query("SELECT id FROM endpoints WHERE handle = '_human'").get() as { id: string }).id
@@ -1129,7 +1129,7 @@ describe("quotas", () => {
 
   test("a human's terminal claim resets no hop on the hub", async () => {
     const { bridge, connect, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
     const sent = await ok(laptop, "forward", { from: "impl", hop_floor: 5, params: { to: "ada/", body: "a long chain" } })
     expect(sent.hop).toBe(5)
     const human = connect()
@@ -1163,7 +1163,7 @@ describe("quotas", () => {
     for (let i = 0; i < quarter - 1; i++) await ok(socket, "whoami")
     expect(await fails(socket, "whoami")).toBe("rate_limited")
     expect(await ok(socket, "ack", { seqs: [] })).toEqual({ acked: 0 })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_b")
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_b")
     for (let i = 3; i < HUB_LIMITS.bridgeCallsPerMinute; i++) await ok(laptop, "list")
     expect(await fails(laptop, "list")).toBe("rate_limited")
     expect(await ok(laptop, "ack", { seqs: [] })).toEqual({ acked: 0 })
@@ -1186,7 +1186,7 @@ describe("quotas", () => {
     for (let i = 0; i < HUB_LIMITS.acksPerMinute; i++) await fails(socket, "ack", { seqs: [] })
     expect(socket.closedWith).toBeNull()
     await ok(socket, "whoami")
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_b")
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_b")
     expect(await fails(laptop, "ack", { seqs: [...page, 0] })).toBe("invalid_params")
     for (let i = LIMITS.inboxPage; i < HUB_LIMITS.acksPerMinute; i++) await ok(laptop, "ack", { seqs: [] })
     expect(await fails(laptop, "reject", { seq: 1, code: "policy_refused" })).toBe("rate_limited")
@@ -1219,8 +1219,8 @@ describe("quotas", () => {
 
   test("an account holds at most its stored bytes of message bodies, counted from what it already holds", async () => {
     const { hub, db, clock, bridge, connect, ok, rpc } = setup({ limits: { storedBytes: 100 } })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }], "tok_a", null, { expiresAt: FAR })
-    await bridge("desk", [{ address: "me/review" }], "tok_a", null, { expiresAt: FAR })
+    const laptop = await bridge("laptop", [{ address: "local/impl" }], "tok_a", null, { expiresAt: FAR })
+    await bridge("desk", [{ address: "local/review" }], "tok_a", null, { expiresAt: FAR })
     const me = (db.query("SELECT id FROM endpoints WHERE handle = '_human'").get() as { id: string }).id
     db.query(
       `INSERT INTO messages (id, thread, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at) VALUES ('msg_seed0000', 't', 'message', ?, 'x', ?, 'text/plain', 'public', '[]', 0, ?, ?)`,
@@ -1249,7 +1249,7 @@ describe("quotas", () => {
     ])
     const cli = connect()
     await ok(cli, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "impl" } })
-    const laptop = await bridge("laptop", [{ address: "me/app-main" }])
+    const laptop = await bridge("laptop", [{ address: "local/app-main" }])
     for (const socket of [cli, laptop]) {
       for (const method of ["inject", "injected"]) expect(await fails(socket, method, { seqs: [1], hold: "hld_x", id: "msg_x" })).toBe("method_not_found")
     }
@@ -1316,8 +1316,8 @@ describe("machine slots", () => {
   test("the sweep releases a client binding idle for 14 days with nothing queued; a queued one and bridge bindings stay", async () => {
     const { hub, clock, bridge, connect, ok, disconnect } = setup()
     const far = { expiresAt: FAR }
-    const desk = await bridge("desk", [{ address: "me/review" }], "tok_a", null, far)
-    disconnect(await bridge("laptop", [{ address: "me/impl" }], "tok_a", null, far))
+    const desk = await bridge("desk", [{ address: "local/review" }], "tok_a", null, far)
+    disconnect(await bridge("laptop", [{ address: "local/impl" }], "tok_a", null, far))
     for (const machine of ["ci", "queued"]) {
       const client = connect("tok_c", null, far)
       await ok(client, "hello", { protocol: PROTOCOL, machine, claim: { handle: "impl" } })
@@ -1334,7 +1334,7 @@ describe("machine slots", () => {
   })
   test("the sweep keeps a client binding whose endpoint waits on an unexpired ask", async () => {
     const { hub, clock, bridge, connect, ok, disconnect } = setup()
-    const desk = await bridge("desk", [{ address: "me/review" }], "tok_a", null, { expiresAt: FAR })
+    const desk = await bridge("desk", [{ address: "local/review" }], "tok_a", null, { expiresAt: FAR })
     const client = connect("tok_c", null, { expiresAt: FAR })
     await ok(client, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "impl" } })
     const asked = await ok(client, "ask", { to: "desk/review", body: "still open?", ttl_s: LIMITS.ttlMaxS })
@@ -1366,8 +1366,8 @@ describe("in-flight calls and forwards", () => {
 
   test("a forward drops attachment paths, which are local to the sending machine", async () => {
     const { bridge, ok } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
     await ok(laptop, "forward", {
       from: "impl",
       params: { to: "desk/review", body: "see the file", attachments: [{ kind: "path", path: "/home/ada/notes.md" }] },
@@ -1379,13 +1379,13 @@ describe("in-flight calls and forwards", () => {
 describe("the default reach and historic agents on the hub", () => {
   test("a bridge's agent reaches its own tree and every root of the account, another tree's child only through a list", async () => {
     const { bridge, ok, fails } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/lead" }, { address: "me/kid", tree: "lead", parent_ep: "lead", depth: 1 }])
-    const desk = await bridge("desk", [{ address: "me/review" }, { address: "me/helper", tree: "review", parent_ep: "review", depth: 1 }], "tok_b")
+    const laptop = await bridge("laptop", [{ address: "local/lead" }, { address: "local/kid", tree: "lead", parent_ep: "lead", depth: 1 }])
+    const desk = await bridge("desk", [{ address: "local/review" }, { address: "local/helper", tree: "review", parent_ep: "review", depth: 1 }], "tok_b")
     expect((await ok(laptop, "forward", { from: "kid", params: { to: "desk/review", body: "to a root" } })).deliveries).toHaveLength(1)
     expect(desk.pushes("deliver").map((p) => p.endpoint)).toEqual(["desk/review"])
     expect(await fails(laptop, "forward", { from: "kid", params: { to: "desk/helper", body: "x" } })).toBe("not_found")
     expect(await fails(laptop, "forward", { from: "lead", params: { to: "desk/helper", body: "x" } })).toBe("not_found")
-    const kid = { address: "me/kid", kind: "agent", presence: "online", tree: "lead", parent_ep: "lead", depth: 1 }
+    const kid = { address: "local/kid", kind: "agent", presence: "online", tree: "lead", parent_ep: "lead", depth: 1 }
     await ok(laptop, "mirror", { endpoints: [{ ...kid, rules: { out: ["*"] } }] })
     expect(await fails(laptop, "forward", { from: "kid", params: { to: "desk/helper", body: "its own rules" } })).toBe("not_found")
     const caps = { caps: [{ id: "cap_h", dir: "out", by: "human", sels: [{ sel: "*" }] }], allow: {} }
@@ -1396,8 +1396,8 @@ describe("the default reach and historic agents on the hub", () => {
   test("a mirrored agent idle past historicAfterS leaves list, overview and graph unless asked for; a routed message or a local event brings it back", async () => {
     const { hub, clock, bridge, ok } = setup()
     const idle = new Date(START - 2 * 3_600_000).toISOString()
-    const laptop = await bridge("laptop", [{ address: "me/fresh" }, { address: "me/old", presence: "offline", last_seen: idle, active_at: idle }])
-    const desk = await bridge("desk", [{ address: "me/review" }], "tok_b")
+    const laptop = await bridge("laptop", [{ address: "local/fresh" }, { address: "local/old", presence: "offline", last_seen: idle, active_at: idle }])
+    const desk = await bridge("desk", [{ address: "local/review" }], "tok_b")
     const addresses = (rows: { address: string }[]) => rows.map((row) => row.address)
     expect(addresses((await ok(laptop, "list")).endpoints)).not.toContain("ada/laptop/old")
     expect((await ok(laptop, "list", { historic: true })).endpoints.find((e: any) => e.address === "ada/laptop/old")).toMatchObject({
@@ -1422,7 +1422,7 @@ describe("the default reach and historic agents on the hub", () => {
   test("historicAfterS Infinity makes no agent historic", async () => {
     const { hub, bridge } = setup({ limits: { historicAfterS: Number.POSITIVE_INFINITY } })
     await bridge("laptop", [
-      { address: "me/old", presence: "offline", last_seen: new Date(START - 86_400_000).toISOString(), active_at: new Date(START - 86_400_000).toISOString() },
+      { address: "local/old", presence: "offline", last_seen: new Date(START - 86_400_000).toISOString(), active_at: new Date(START - 86_400_000).toISOString() },
     ])
     expect(hub.graph().nodes.find((n) => n.address === "ada/laptop/old")?.historic).toBeUndefined()
   })
@@ -1432,11 +1432,11 @@ describe("graph", () => {
   test("listed endpoints, spawn edges and message counts per sender and recipient in the window, never a body", async () => {
     const { hub, clock, bridge, ok } = setup()
     const laptop = await bridge("laptop", [
-      { address: "me/lead", parent_ep: null, depth: 0, wake: "channels" },
-      { address: "me/kid", tree: "lead", parent_ep: "lead", depth: 1 },
-      { address: "me/", kind: "human" },
+      { address: "local/lead", parent_ep: null, depth: 0, wake: "channels" },
+      { address: "local/kid", tree: "lead", parent_ep: "lead", depth: 1 },
+      { address: "local/", kind: "human" },
     ])
-    await bridge("desk", [{ address: "me/review" }], "tok_b", "usr_v")
+    await bridge("desk", [{ address: "local/review" }], "tok_b", "usr_v")
     await ok(laptop, "forward", { from: "lead", params: { to: "desk/review", body: "secret plan one" } })
     clock.now += 1000
     await ok(laptop, "forward", { from: "lead", params: { to: "desk/review", body: "secret plan two" } })
@@ -1470,8 +1470,8 @@ describe("graph", () => {
 
   test("a child linked under another machine's agent has a spawn edge from it", async () => {
     const { hub, bridge } = setup()
-    await bridge("laptop", [{ address: "me/lead", parent_ep: null, depth: 0 }])
-    await bridge("desk", [{ address: "me/app", parent_ep: null, depth: 0, parent_addr: "laptop/lead" }], "tok_b", "usr_v")
+    await bridge("laptop", [{ address: "local/lead", parent_ep: null, depth: 0 }])
+    await bridge("desk", [{ address: "local/app", parent_ep: null, depth: 0, parent_addr: "laptop/lead" }], "tok_b", "usr_v")
     const graph = hub.graph()
     expect(graph.nodes.find((n) => n.address === "ada/desk/app")?.parent).toBe("ada/laptop/lead")
     expect(graph.edges).toEqual([{ kind: "spawn", from: "ada/laptop/lead", to: "ada/desk/app" }])
@@ -1482,8 +1482,8 @@ describe("local events", () => {
   test("a bridge's same-machine deliveries count in the graph and stream as local messages; stray fields, kinds and endpoints are dropped", async () => {
     const events: DashboardEvent[] = []
     const { hub, ok, bridge, clock } = setup({ dashboard: (e) => events.push(e) })
-    const laptop = await bridge("laptop", [{ address: "me/lead" }, { address: "me/kid" }])
-    await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/lead" }, { address: "local/kid" }])
+    await bridge("desk", [{ address: "local/review" }])
     const id = "a".repeat(32)
     const result = await ok(laptop, "local_events", {
       events: [
@@ -1514,12 +1514,12 @@ describe("dashboard events", () => {
   test("presence, endpoint changes and messages reach the dashboard as addresses and kinds only, never a body, note or label", async () => {
     const events: DashboardEvent[] = []
     const { ok, bridge, clock } = setup({ dashboard: (e) => events.push(e) })
-    const laptop = await bridge("laptop", [{ address: "me/lead", labels: { secret: "label-value" } }])
-    await bridge("desk", [{ address: "me/review" }])
+    const laptop = await bridge("laptop", [{ address: "local/lead", labels: { secret: "label-value" } }])
+    await bridge("desk", [{ address: "local/review" }])
     clock.now += 1000
     await ok(laptop, "forward", { from: "lead", params: { to: "desk/review", body: "secret plan" } })
     await ok(laptop, "mirror", {
-      endpoints: [{ address: "me/lead", kind: "agent", harness: "claude-code", presence: "online", status: { state: "working", note: "secret note" } }],
+      endpoints: [{ address: "local/lead", kind: "agent", harness: "claude-code", presence: "online", status: { state: "working", note: "secret note" } }],
     })
     await ok(laptop, "mirror", { full: true, endpoints: [] })
 
@@ -1579,8 +1579,8 @@ describe("machine waker", () => {
         return { status }
       },
     })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm-sleep" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm-sleep" }])
     await ok(desk, "machine_wake", { url: "https://wake.example/hook?k=q", secret: SECRET })
     const before = await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "while the bridge is up" } })
     expect(before.deliveries[0]).toMatchObject({ queued: true, hibernated: true })
@@ -1636,8 +1636,8 @@ describe("machine waker", () => {
         return answer
       },
     })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }, { address: "me/lead" }])
-    const desk = await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }, { address: "local/lead" }])
+    const desk = await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }])
     disconnect(desk)
     const first = await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "UNIQUE-EMBED-1" } })
     await calls(events as Call[], 1)
@@ -1662,8 +1662,8 @@ describe("machine waker", () => {
         return { status: 403, text: async () => JSON.stringify({ declined: "policy" }) }
       },
     })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }])
     await ok(desk, "machine_wake", { url: "https://wake.example/hook", secret: SECRET })
     disconnect(desk)
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "one" } })
@@ -1686,8 +1686,8 @@ describe("machine waker", () => {
       dashboard: (event) => dash.push(event),
       wake: { wakingTimeoutS: 300 },
     })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    disconnect(await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    disconnect(await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
     const shown = async () => (await ok(laptop, "list", {})).endpoints.find((e: any) => e.address === "ada/desk/review")
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "one" } })
     await calls(events, 1)
@@ -1706,7 +1706,7 @@ describe("machine waker", () => {
     await calls(events, 2)
     expect(events.length).toBe(2)
     expect(await shown()).toMatchObject({ waking: true })
-    await bridge("desk", [{ address: "me/review" }])
+    await bridge("desk", [{ address: "local/review" }])
     const live = await shown()
     expect(live.presence).toBe("online")
     expect(live.waking).toBeUndefined()
@@ -1715,10 +1715,10 @@ describe("machine waker", () => {
   test("a wake accepted after the claim already mirrored in never shows the live row waking", async () => {
     let accept: (answer: { ok: boolean }) => void = () => {}
     const { bridge, ok, disconnect } = setup({ machineWake: () => new Promise((resolve) => (accept = resolve)) })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    disconnect(await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    disconnect(await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "one" } })
-    await bridge("desk", [{ address: "me/review" }])
+    await bridge("desk", [{ address: "local/review" }])
     accept({ ok: true })
     await new Promise((resolve) => setTimeout(resolve, 10))
     const row = (await ok(laptop, "list", {})).endpoints.find((e: any) => e.address === "ada/desk/review")
@@ -1735,8 +1735,8 @@ describe("machine waker", () => {
       },
       wake: { debounceS: 5, backoffMaxS: 20 },
     })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    disconnect(await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    disconnect(await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
     const send = async (body: string, after: number) => {
       clock.now += after * 1000
       await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body } })
@@ -1747,10 +1747,10 @@ describe("machine waker", () => {
     expect(await send("inside 10 s", 5)).toBe(1)
     expect(await send("after 10 s", 5)).toBe(2)
     expect(await send("inside 20 s", 10)).toBe(2)
-    const back = await bridge("desk", [{ address: "me/review" }])
+    const back = await bridge("desk", [{ address: "local/review" }])
     await ok(back, "mirror", {
       full: false,
-      endpoints: [{ address: "me/review", kind: "agent", harness: "claude-code", presence: "hibernated", wake: "hook:vm" }],
+      endpoints: [{ address: "local/review", kind: "agent", harness: "claude-code", presence: "hibernated", wake: "hook:vm" }],
     })
     disconnect(back)
     expect(await send("after a new hibernation", 0)).toBe(3)
@@ -1763,8 +1763,8 @@ describe("machine waker", () => {
       return { ok: false, declined: "budget" }
     }
     const { bridge, ok, disconnect, clock, restart } = setup({ machineWake, wake: { declineHoldS: 600 } })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    disconnect(await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    disconnect(await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
     const send = async (body: string) => {
       await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body } })
       await calls(events, events.length + 1)
@@ -1791,8 +1791,8 @@ describe("machine waker", () => {
       return { ok: true }
     }
     const { bridge, ok, disconnect, restart } = setup({ machineWake, dashboard: (event) => dash.push(event), wake: { wakingTimeoutS: 600 } })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    disconnect(await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    disconnect(await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
     const send = async (body: string) => {
       await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body } })
       await calls(events, events.length + 1)
@@ -1818,13 +1818,13 @@ describe("machine waker", () => {
         })
       },
     })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }])
-    const desk = await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }])
     await ok(desk, "machine_wake", { url: "https://wake.example/hook", secret: SECRET })
     disconnect(desk)
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "one" } })
     await calls(sent, 1)
-    const again = await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }])
+    const again = await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }])
     await ok(again, "machine_wake", { url: "https://wake.example/other", secret: SECRET })
     disconnect(again)
     answer(200)
@@ -1838,8 +1838,8 @@ describe("machine waker", () => {
   test("a call answered after its hold was cleared and a new call started in the same millisecond changes nothing", async () => {
     const answers: ((answer: { ok: boolean; declined?: string }) => void)[] = []
     const { bridge, ok, disconnect, hub } = setup({ machineWake: () => new Promise((resolve) => answers.push(resolve)) })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }, { address: "me/lead" }])
-    disconnect(await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }, { address: "local/lead" }])
+    disconnect(await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "one" } })
     hub.clearWakeHold("desk")
     expect(answers.length).toBe(2)
@@ -1863,8 +1863,8 @@ describe("machine waker", () => {
         return answers.shift() ?? { ok: false }
       },
     })
-    const laptop = await bridge("laptop", [{ address: "me/impl" }, { address: "me/lead" }])
-    disconnect(await bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+    const laptop = await bridge("laptop", [{ address: "local/impl" }, { address: "local/lead" }])
+    disconnect(await bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
     await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "one" } })
     await calls(events, 1)
     await ok(laptop, "forward", { from: "lead", params: { to: "desk/review", body: "two" } })
@@ -1891,8 +1891,8 @@ describe("machine waker", () => {
     }
 
     async function declined(env: ReturnType<typeof held>) {
-      const laptop = await env.bridge("laptop", [{ address: "me/impl" }, { address: "me/lead" }])
-      env.disconnect(await env.bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }]))
+      const laptop = await env.bridge("laptop", [{ address: "local/impl" }, { address: "local/lead" }])
+      env.disconnect(await env.bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }]))
       const first = await env.ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "one" } })
       await calls(env.events, 1)
       expect(env.events.length).toBe(1)
@@ -1947,7 +1947,7 @@ describe("machine waker", () => {
     test("with nothing queued, an ended hold calls nothing", async () => {
       const env = held()
       await declined(env)
-      const desk = await env.bridge("desk", [{ address: "me/review", presence: "hibernated", wake: "hook:vm" }])
+      const desk = await env.bridge("desk", [{ address: "local/review", presence: "hibernated", wake: "hook:vm" }])
       const seqs = desk.frames.filter((f: any) => f.method === "deliver").map((f: any) => f.params.seq)
       expect(seqs.length).toBe(1)
       await env.ok(desk, "ack", { seqs })
@@ -1988,7 +1988,7 @@ describe("machine waker", () => {
 describe("stats", () => {
   test("an operator's numbers count endpoints, machines, stored and local messages and pending deliveries, by week, without a body or name", async () => {
     const { hub, db, clock, writes, bridge, connect, ok, disconnect } = setup()
-    const laptop = await bridge("laptop", [{ address: "me/impl" }, { address: "me/review", presence: "hibernated", wake: "hook:claude-bg" }])
+    const laptop = await bridge("laptop", [{ address: "local/impl" }, { address: "local/review", presence: "hibernated", wake: "hook:claude-bg" }])
     const lead = connect("tok_b")
     await ok(lead, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "lead" } })
     await ok(lead, "send", { to: "laptop/impl", body: "the quarterly secret plan" })

@@ -588,7 +588,7 @@ describe.skipIf(!swarmBinary || !node)("swarm muse: the native swarm runs it as 
       const waited = supervise(m, "muse", ["--name", "lead"], /$^/, { FAKE_APP: "busy" })
       const client = await claimed
       await until(() => waited.stderr().includes("waiting for messages"))
-      await send(m, "me/lead", "ping")
+      await send(m, "local/lead", "ping")
       await until(() => existsSync(join(m.root, "wire.log")) && (readFileSync(join(m.root, "wire.log"), "utf8").match(/turn\/start/g)?.length ?? 0) >= 2)
       waited.stop()
       const done = await waited
@@ -706,7 +706,7 @@ describe.skipIf(!swarmBinary || !node)("swarm t3code: the native swarm runs it a
       const env = { SCP_T3_TOKEN: "tok-1", SCP_T3_URL: url }
       const waited = supervise(m, "t3code", ["--name", "lead", ...T3], /$^/, env)
       await until(() => waited.stderr().includes("waking T3 Code thread"))
-      await send(m, "me/lead", "ping")
+      await send(m, "local/lead", "ping")
       await until(() => existsSync(join(m.root, "wire.log")) && readFileSync(join(m.root, "wire.log"), "utf8").includes("message.dispatch"))
       waited.stop()
       return [await waited]
@@ -754,7 +754,7 @@ describe.skipIf(!swarmBinary || !node)("swarm agy and swarm grok: the native swa
     const out = await same(async (m) => {
       const waited = supervise(m, "agy", ["--name", "w", "--", "--model", "m", "-p", "hi", "--", "tail"], /$^/)
       await until(() => turns(m) === 1)
-      await send(m, "me/w", "ping")
+      await send(m, "local/w", "ping")
       await until(() => turns(m) === 2)
       waited.stop()
       return [await waited]
@@ -766,7 +766,7 @@ describe.skipIf(!swarmBinary || !node)("swarm agy and swarm grok: the native swa
     await same(async (m) => {
       const waited = supervise(m, "agy", ["--name", "w"], /$^/, { FAKE_NO_CONVERSATION: "1" })
       await until(() => waited.stderr().includes("waiting for messages"))
-      await send(m, "me/w", "ping")
+      await send(m, "local/w", "ping")
       return [await waited]
     }, agyMachine)
   })
@@ -776,11 +776,11 @@ describe.skipIf(!swarmBinary || !node)("swarm agy and swarm grok: the native swa
       const steps: unknown[] = []
       const waited = supervise(m, "grok", ["--name", "g", "-s", "s1"], /$^/)
       await until(() => waited.stderr().includes("waiting for messages"))
-      await send(m, "me/g", "ping")
+      await send(m, "local/g", "ping")
       await until(() => turns(m) === 1)
-      await send(m, "me/g", "pong")
+      await send(m, "local/g", "pong")
       await until(() => turns(m) === 2)
-      await send(m, "me/g", "please-fail")
+      await send(m, "local/g", "please-fail")
       steps.push(await waited)
       steps.push(await run(m, "grok", ["--resume=r1", "-p", "hi", "--allow", "x"], { SCP_GROK_BIN: "/nonexistent/grok" }))
       steps.push(await run(m, "grok", ["-p", "hi"], { FAKE_CODE: "6" }))
@@ -812,7 +812,7 @@ describe.skipIf(!swarmBinary || !node)("swarm opencode and swarm pi: the native 
   test("opencode: arguments, environment and exit code", async () => {
     const out = await same(
       each("opencode", [
-        [["--name", "lead", "run", "--as=me/other", "--", "--name", "x"], { FAKE_CODE: "7" }],
+        [["--name", "lead", "run", "--as=local/other", "--", "--name", "x"], { FAKE_CODE: "7" }],
         [["-c", "--root"]],
         [["--under=lead", "--session=s"]],
         [[], { SCP_OPENCODE_BIN: "/nonexistent/opencode" }],
@@ -838,7 +838,7 @@ describe.skipIf(!swarmBinary || !node)("swarm opencode and swarm pi: the native 
         [["--as", "me"]],
         [["--root", "--under=x"]],
         [["--name=lead", "--model", "m", "--name", "session"], { FAKE_CODE: "7" }],
-        [["--as", "me/lead", "--", "-c"]],
+        [["--as", "local/lead", "--", "-c"]],
         [["-c"], { SCP_PI_EXTENSION: "/x/ext.ts" }],
         [["--under=lead", "--resume"]],
         [[], { SCP_PI_BIN: "/nonexistent/pi" }],

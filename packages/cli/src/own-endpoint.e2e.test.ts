@@ -125,13 +125,13 @@ const list = async (client: RelayClient) => (await client.request<{ endpoints: {
 describe("a command in a background session's shell", () => {
   test("acts as the session's named endpoint, and no default row ever appears", async () => {
     const { session, lead, connectShim } = await resumed("lane-a", "s-1", "s-2")
-    expect((await list(lead)).filter((view) => view.address.startsWith("me/claude-"))).toEqual([])
+    expect((await list(lead)).filter((view) => view.address.startsWith("local/claude-"))).toEqual([])
     const { row } = await connectShim()
     await hook(session, "PostToolUse", "s-2")
     const { out, code } = await session.shell(`${quoted(SELF)} whoami --json`)
     expect(code).toBe(0)
     expect(JSON.parse(out)).toMatchObject({ address: row.address })
-    expect((await list(lead)).filter((view) => view.address.startsWith("me/claude-"))).toEqual([])
+    expect((await list(lead)).filter((view) => view.address.startsWith("local/claude-"))).toEqual([])
   })
 
   test("spawns a worker under the session's named endpoint, and the worker's result reaches it", async () => {
@@ -140,7 +140,7 @@ describe("a command in a background session's shell", () => {
     const worker = `${quoted(SELF)} send ${row.address} finished`
     const { code, err } = await session.shell(`${quoted(SELF)} spawn --fg --name lane-b-sol -- sh -c ${quoted([worker])}`)
     expect({ code, err }).toMatchObject({ code: 0 })
-    expect((await list(back)).find((view) => view.address === "me/lane-b-sol")?.parent).toBe(row.address)
+    expect((await list(back)).find((view) => view.address === "local/lane-b-sol")?.parent).toBe(row.address)
     const { messages } = await back.request<{ messages: { body: { text: string } }[] }>("inbox")
     expect(messages.map((message) => message.body.text)).toContain("finished")
   })
@@ -150,7 +150,7 @@ describe("a command in a background session's shell", () => {
     const { code, err } = await session.shell(`${quoted(SELF)} spawn --fg --name early-sol -- sh -c true`)
     expect(code).not.toBe(0)
     expect(err).toContain("swarm")
-    expect((await list(lead)).some((view) => view.address === "me/early-sol")).toBe(false)
+    expect((await list(lead)).some((view) => view.address === "local/early-sol")).toBe(false)
   })
 
   test("before the session's shim connects, a join is refused; after, it joins the session's own endpoint", async () => {
@@ -158,7 +158,7 @@ describe("a command in a background session's shell", () => {
     const early = await session.shell(`${quoted(SELF)} join`)
     expect(early.code).not.toBe(0)
     expect(early.err).toContain("no endpoint yet")
-    expect((await list(lead)).filter((view) => view.address.startsWith("me/claude-"))).toEqual([])
+    expect((await list(lead)).filter((view) => view.address.startsWith("local/claude-"))).toEqual([])
     const { row } = await connectShim()
     const joined = await session.shell(`${quoted(SELF)} join`)
     expect(joined.code).toBe(0)
@@ -191,7 +191,7 @@ describe("a subagent's shell", () => {
     await hook(session, "PostToolUse", "s-11")
     const intro = await hook(session, "PostToolUse", "s-11", "a266ffff0000")
     const context = JSON.parse(intro.out).hookSpecificOutput.additionalContext as string
-    expect(context).toContain("you are a subagent with your own relay address me/orch-gp-a266;")
+    expect(context).toContain("you are a subagent with your own relay address local/orch-gp-a266;")
     expect(context).toContain(
       "Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait for one, keep running with swarm --as orch-gp-a266 inbox --wait <seconds>.",
     )
@@ -202,7 +202,7 @@ describe("a subagent's shell", () => {
     )
     const read = await session.shell(`${quoted(SELF)} --as orch-gp-a266 inbox --json --wait 20`)
     expect(JSON.parse(read.out).messages).toMatchObject([
-      { to: "me/orch-gp-a266", body: { text: "worker sub-sol finished (exit 0), not a relay agent\n\nthe-result" } },
+      { to: "local/orch-gp-a266", body: { text: "worker sub-sol finished (exit 0), not a relay agent\n\nthe-result" } },
     ])
     expect((await shim.request<{ messages: unknown[] }>("inbox")).messages).toEqual([])
   })

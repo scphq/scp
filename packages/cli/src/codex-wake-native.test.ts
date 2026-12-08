@@ -92,7 +92,7 @@ async function setup() {
     writeFileSync(log, "")
     const child = Bun.spawn([resolve(swarmBinary!), "codex-wake"], {
       env: { ...env, ...extra, ...(ticket ? { SCP_WAKE_TICKET: job!.ticket! } : {}) },
-      stdin: new TextEncoder().encode(JSON.stringify({ endpoint: "me/lane", ref })),
+      stdin: new TextEncoder().encode(JSON.stringify({ endpoint: "local/lane", ref })),
       stdout: "pipe",
       stderr: "pipe",
     })
@@ -121,7 +121,7 @@ describe.skipIf(!swarmBinary)("codex-wake: the native swarm", () => {
     expect(queue.args).toHaveLength(3)
     expect(queue.args[2]).toStartWith("--message=")
     expect(queue.args[2]).toContain(body)
-    expect(queue.args[2]).toContain('<relay-message from="me/peer"')
+    expect(queue.args[2]).toContain('<relay-message from="local/peer"')
     expect(run.calls.at(-1)).toMatchObject({ bin: "open", args: ["-g", `codex://threads/wake/${THREAD}`] })
     expect(run.calls.every((call) => call.wake.length === 0)).toBe(true)
     expect(broker.core.hasUnread(lane.id)).toBe(false)

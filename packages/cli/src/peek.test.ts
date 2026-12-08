@@ -55,9 +55,9 @@ describe("swarm peek", () => {
   })
 
   test("set-peek opts an agent in; a peer then sees it peekable in list and peers and peeks its turns behind the preamble, wrapped; --who and log --peek show the peek", async () => {
-    expect((await swarm(["set-peek", "on", "--as", "pk-a"], env)).stdout).toBe("me/pk-a: peek local\n")
-    broker.core.peekTurn(id("me/pk-a"), { role: "user", text: "PROMPT-MARKER fix the parser" })
-    broker.core.peekTurn(id("me/pk-a"), { role: "assistant", text: `REPLY-MARKER ${"word ".repeat(300)}` })
+    expect((await swarm(["set-peek", "on", "--as", "pk-a"], env)).stdout).toBe("local/pk-a: peek local\n")
+    broker.core.peekTurn(id("local/pk-a"), { role: "user", text: "PROMPT-MARKER fix the parser" })
+    broker.core.peekTurn(id("local/pk-a"), { role: "assistant", text: `REPLY-MARKER ${"word ".repeat(300)}` })
     await swarm(["whoami", "--as", "pk-b"], env)
 
     const list = await swarm(["list", "--all", "--as", "pk-b"], env)
@@ -67,26 +67,26 @@ describe("swarm peek", () => {
     expect(peers.stdout).toMatch(/^ADDRESS .* PEEK *$/m)
     expect(peers.stdout).toMatch(/me\/pk-a .* local *$/m)
     const listed = JSON.parse((await swarm(["list", "--all", "--json", "--as", "pk-b"], env)).stdout) as { endpoints: { address: string; peekable?: string }[] }
-    expect(listed.endpoints.find((e) => e.address === "me/pk-a")!.peekable).toBe("local")
+    expect(listed.endpoints.find((e) => e.address === "local/pk-a")!.peekable).toBe("local")
 
     const peeked = await swarm(["peek", "pk-a", "--as", "pk-b"], env)
     expect([peeked.code, peeked.stderr]).toEqual([0, ""])
-    expect(peeked.stdout.startsWith(`${PREAMBLE}\n\n<relay-peek of="me/pk-a"`)).toBe(true)
+    expect(peeked.stdout.startsWith(`${PREAMBLE}\n\n<relay-peek of="local/pk-a"`)).toBe(true)
     expect(peeked.stdout).toContain("PROMPT-MARKER")
     expect(peeked.stdout.trimEnd().endsWith("</relay-peek>")).toBe(true)
 
     type Peeked = { preamble: string; endpoint: string; turns: { role: string; text: string }[] }
     const short = JSON.parse((await swarm(["peek", "pk-a", "--turns", "1", "--json", "--as", "pk-b"], env)).stdout) as Peeked
-    expect(short).toMatchObject({ preamble: PREAMBLE, endpoint: "me/pk-a" })
+    expect(short).toMatchObject({ preamble: PREAMBLE, endpoint: "local/pk-a" })
     expect(short.turns.map((t) => t.role)).toEqual(["assistant"])
     const full = JSON.parse((await swarm(["peek", "pk-a", "--turns", "1", "--full", "--json", "--as", "pk-b"], env)).stdout) as Peeked
     expect(full.turns[0]!.text.length).toBeGreaterThan(short.turns[0]!.text.length)
 
     const who = await swarm(["peek", "--who", "--as", "pk-a"], env)
     expect(who.code).toBe(0)
-    expect(who.stdout).toContain("me/pk-b")
+    expect(who.stdout).toContain("local/pk-b")
     const whoJson = JSON.parse((await swarm(["peek", "--who", "--json", "--as", "pk-a"], env)).stdout) as { peeked_by: { by: string }[] }
-    expect(whoJson.peeked_by.map((p) => p.by)).toContain("me/pk-b")
+    expect(whoJson.peeked_by.map((p) => p.by)).toContain("local/pk-b")
 
     const log = await swarm(["log", "--peek", "--human"], env)
     const rows = log.stdout.trim().split("\n")
@@ -94,7 +94,7 @@ describe("swarm peek", () => {
     expect(rows.every((row) => / peek(_set)? /.test(row))).toBe(true)
     expect(log.stdout).not.toContain("PROMPT-MARKER")
 
-    expect((await swarm(["set-peek", "off", "--as", "pk-a"], env)).stdout).toBe("me/pk-a: peek off\n")
+    expect((await swarm(["set-peek", "off", "--as", "pk-a"], env)).stdout).toBe("local/pk-a: peek off\n")
     const refused = await swarm(["peek", "pk-a", "--as", "pk-b"], env)
     expect(refused.code).not.toBe(0)
     expect(refused.stderr).toBe((await swarm(["peek", "pk-zz", "--as", "pk-b"], env)).stderr.replace("pk-zz", "pk-a"))
@@ -129,12 +129,12 @@ describe("swarm peek", () => {
     const spawned = await swarm(["spawn-env", "--name", "pk-kid", "--peek", "local"], env)
     expect([spawned.code, spawned.stderr]).toEqual([0, ""])
     const grant = envLines(spawned.stdout)
-    expect((await swarm(["whoami"], { ...env, ...grant })).stdout.split("\n")[0]).toBe("me/pk-kid (agent, cli)")
-    expect(broker.core.peekState(id("me/pk-kid")).peek).toBe("local")
+    expect((await swarm(["whoami"], { ...env, ...grant })).stdout.split("\n")[0]).toBe("local/pk-kid (agent, cli)")
+    expect(broker.core.peekState(id("local/pk-kid")).peek).toBe("local")
     expect((await swarm(["spawn-env", "--peek", "account"], env)).stderr).toContain("--peek")
 
     const plain = await swarm(["spawn-env", "--name", "pk-plain"], env)
     await swarm(["whoami"], { ...env, ...envLines(plain.stdout) })
-    expect(broker.core.peekState(id("me/pk-plain")).peek).toBeNull()
+    expect(broker.core.peekState(id("local/pk-plain")).peek).toBeNull()
   })
 })

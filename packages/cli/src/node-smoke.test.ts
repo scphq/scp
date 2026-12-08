@@ -27,7 +27,7 @@ test.skipIf(!supported)(
       expect(result.status, result.stderr).toBe(0)
       return result
     }
-    expect(swarm("whoami", "--as", "peer").stdout).toStartWith("me/peer (agent, cli)")
+    expect(swarm("whoami", "--as", "peer").stdout).toStartWith("local/peer (agent, cli)")
     swarm("send", "--as", "smoke", "peer", "ping")
     const inbox = JSON.parse(swarm("inbox", "--as", "peer", "--json").stdout) as { messages: { body: { text: string } }[] }
     expect(inbox.messages.map((m) => m.body.text)).toEqual(["ping"])

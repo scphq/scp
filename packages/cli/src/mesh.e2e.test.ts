@@ -282,7 +282,7 @@ describe("mesh across real brokers", () => {
       const row = await a.listed("me/vm/w1")
       return row?.status?.state === "done" ? row : undefined
     }, "vm/w1 done on laptop")
-    expect(shown.parent).toBe("me/lead")
+    expect(shown.parent).toBe("local/lead")
   })
 
   test("spawn --via starts the worker on the other machine through a runner and the handback crosses back", async () => {
@@ -297,7 +297,7 @@ describe("mesh across real brokers", () => {
       "w2's handback on laptop",
     )
     expect(handback.body.text).toBe("worker me/vm/w2 finished (exit 0)\n\nresult from w2 under me/laptop/lead")
-    expect((await a.listed("me/vm/w2"))?.parent).toBe("me/lead")
+    expect((await a.listed("me/vm/w2"))?.parent).toBe("local/lead")
   })
 
   test("a restarted peer relinks and messages flow again, while its endpoints show offline in between", async () => {

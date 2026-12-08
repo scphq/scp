@@ -100,16 +100,16 @@ process.exit(await s.exited);`;
         out += new TextDecoder().decode(chunk.value);
       }
       reader.releaseLock();
-      expect(out).toContain("address: me/worker");
+      expect(out).toContain("address: local/worker");
       expect(out).toContain("not linked under me/laptop/lead (not_found");
       const local = async () => (await vm.list()).filter((e) => e.kind === "agent" && e.address.split("/").length === 2);
-      expect((await local()).map((e) => [e.address, e.parent])).toEqual([["me/worker", null]]);
+      expect((await local()).map((e) => [e.address, e.parent])).toEqual([["local/worker", null]]);
       gate.open();
       await vm.linked();
-      await waitFor(async () => (await local()).find((e) => e.address === "me/worker" && e.parent === "me/laptop/lead"), "vm worker linked", 30000);
-      expect((await local()).map((e) => e.address)).toEqual(["me/worker"]);
+      await waitFor(async () => (await local()).find((e) => e.address === "local/worker" && e.parent === "me/laptop/lead"), "vm worker linked", 30000);
+      expect((await local()).map((e) => e.address)).toEqual(["local/worker"]);
       expect((await local()).map((e) => [e.parent, e.depth])).toEqual([["me/laptop/lead", 0]]);
-      await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/vm/worker" && e.parent === "me/lead"), "laptop sees the child", 30000);
+      await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/vm/worker" && e.parent === "local/lead"), "laptop sees the child", 30000);
     } finally {
       if (session?.stdin && typeof session.stdin !== "number") session.stdin.end();
       await session?.exited;
@@ -210,9 +210,9 @@ process.exit(await s.exited);`;
     );
     try {
       await waitFor(() => existsSync(ready), "worker start");
-      const remote = await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/desk/worker" && e.parent === "me/ada"), "parent on laptop");
-      expect(remote.parent).toBe("me/ada");
-      const local = (await desk.list()).find((e) => e.address === "me/worker");
+      const remote = await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/desk/worker" && e.parent === "local/ada"), "parent on laptop");
+      expect(remote.parent).toBe("local/ada");
+      const local = (await desk.list()).find((e) => e.address === "local/worker");
       expect(local?.parent).toBe("me/laptop/ada");
       const observer = await Wire.connect(target.url, (await target.mint("acme", "ada")).token);
       sockets.push(observer);

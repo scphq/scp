@@ -95,7 +95,7 @@ brokerSuite("broker framing and hello", (start) => {
       wakeEtaMaxS: 3600,
     });
     expect(hello.preamble.length).toBeGreaterThan(0);
-    expect(hello.endpoint).toMatchObject({ address: "me/a", kind: "agent", harness: "claude-code", presence: "online" });
+    expect(hello.endpoint).toMatchObject({ address: "local/a", kind: "agent", harness: "claude-code", presence: "online" });
   });
 
   test("a bound connection gets method_not_found for an unknown method", async () => {
@@ -198,7 +198,7 @@ brokerSuite("broker framing and hello", (start) => {
     const b = await broker.agent("b");
     const waiting = b.request<{ messages: unknown[] }>("inbox", { wait_s: 5 });
     const whoami = await b.request<{ address: string }>("whoami");
-    expect(whoami.address).toBe("me/b");
+    expect(whoami.address).toBe("local/b");
     await a.request("send", { to: "b", body: "ping" });
     expect((await waiting).messages).toHaveLength(1);
   });

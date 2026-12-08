@@ -6,7 +6,7 @@ type Row = { id: string; address: string; kind: string; harness: string | null; 
 type Announcement = { machine: string; endpoints: Row[]; full: boolean };
 const HOUR = 3_600_000;
 const view = (handle: string, extra: object = {}) => ({
-  address: `me/${handle}`,
+  address: `local/${handle}`,
   kind: "agent",
   harness: "cli",
   presence: "online",
@@ -126,7 +126,7 @@ describe.each(targetNames)("%s hub rows", (name) => {
 
   test("machines_rm retires the machine's rows and keeps the messages they sent and read", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
-      const alpha = await bridge("alpha", [view("x"), view("y"), { address: "me/", kind: "human", presence: "online" }]);
+      const alpha = await bridge("alpha", [view("x"), view("y"), { address: "local/", kind: "human", presence: "online" }]);
       const client = await connect();
       await client.hello({ machine: "desk", claim: { handle: "agent" } });
       const x = (await rows(client)).find((row) => row.address === `${account}/alpha/x`)!;

@@ -156,8 +156,8 @@ test("swarm t3code (fake T3 Code server) refuses without a server or the thread,
   expect(refused.stderr).toContain("the token was refused")
 
   const run = s.launch(["--name", "t3w", "--thread", "th-1", "--base-dir", base])
-  await until(() => run.stderr().includes("me/t3w waking T3 Code thread th-1"), 30_000, "the waking line")
-  const endpoint = s.listed().find((e) => e.address === "me/t3w")
+  await until(() => run.stderr().includes("local/t3w waking T3 Code thread th-1"), 30_000, "the waking line")
+  const endpoint = s.listed().find((e) => e.address === "local/t3w")
   expect([endpoint?.harness, endpoint?.wake]).toEqual(["t3code", "t3code"])
 
   expect(s.swarm("send", "--as", "tester", "t3w", "first message").status).toBe(0)
@@ -198,8 +198,8 @@ test("swarm t3code (fake T3 Code server) under spawn-env joins under the spawner
   )
   const run = s.launch(["--thread", "th-1", "--base-dir", base], grant)
   await until(() => run.stderr().includes("waking T3 Code thread th-1"), 30_000, "the waking line")
-  const kid = s.listed().find((e) => e.address === "me/kid")
-  expect([kid?.wake, kid?.parent]).toEqual(["t3code", "me/lead"])
+  const kid = s.listed().find((e) => e.address === "local/kid")
+  expect([kid?.wake, kid?.parent]).toEqual(["t3code", "local/lead"])
   expect(s.swarm("send", "--as", "lead", "kid", "hello worker").status).toBe(0)
   await until(() => t3.dispatched.length >= 1, 30_000, "the dispatch")
   expect(t3.dispatched[0]!.text).toContain("hello worker")
@@ -259,8 +259,8 @@ test.skipIf(!t3Bin)(
     })
 
     const run = s.launch(["--name", "real", "--thread", threadId, "--base-dir", base], { SCP_T3_BIN: bin, PATH: "/usr/bin:/bin" })
-    await until(() => run.stderr().includes(`me/real waking T3 Code thread ${threadId}`), 60_000, `the waking line (${run.stderr()})`)
-    expect(s.listed().find((e) => e.address === "me/real")?.wake).toBe("t3code")
+    await until(() => run.stderr().includes(`local/real waking T3 Code thread ${threadId}`), 60_000, `the waking line (${run.stderr()})`)
+    expect(s.listed().find((e) => e.address === "local/real")?.wake).toBe("t3code")
     expect(s.swarm("send", "--as", "tester", "real", "hello real t3").status).toBe(0)
     const userTexts = async () => {
       const projection = await socket.request("orchestration.getThreadProjection", { threadId })

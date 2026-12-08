@@ -44,11 +44,11 @@ brokerSuite("broker hook rpc", (start) => {
     await hookRpc(broker, ["claude"], event(broker, "SessionStart"), bg);
     await hookRpc(broker, ["claude"], event(broker, "PostToolUse", { tool_name: "Bash" }), bg);
     await hookRpc(broker, ["claude", "--wake", "1"], event(broker, "SessionStart"), bg);
-    expect((await listed()).filter((address) => address.startsWith("me/claude"))).toEqual([]);
+    expect((await listed()).filter((address) => address.startsWith("local/claude"))).toEqual([]);
     const agent = await subject(broker);
     await hookRpc(broker, ["claude"], event(broker, "PostToolUse", { tool_name: "Bash" }), bg);
-    expect((await listed()).filter((address) => address.startsWith("me/claude"))).toEqual([]);
-    expect(await agent.request("whoami")).toMatchObject({ address: "me/subject" });
+    expect((await listed()).filter((address) => address.startsWith("local/claude"))).toEqual([]);
+    expect(await agent.request("whoami")).toMatchObject({ address: "local/subject" });
   });
 
   test("a prompt hook's mail is read only once its print is committed", async () => {
@@ -110,7 +110,7 @@ brokerSuite("broker hook rpc", (start) => {
     const payload = event(broker, "PostToolUse", { tool_name: "Read", agent_id: "aceb553c19f223c70", agent_type: "Explore" });
     const first = await hookRpc(broker, ["claude", "--subagent"], payload, claude(broker));
     const intro = JSON.parse(first.stdout).hookSpecificOutput.additionalContext;
-    expect(intro).toContain("you are a subagent with your own relay address me/subject-explore-aceb;");
+    expect(intro).toContain("you are a subagent with your own relay address local/subject-explore-aceb;");
     expect(intro).toContain(
       "Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken:",
     );

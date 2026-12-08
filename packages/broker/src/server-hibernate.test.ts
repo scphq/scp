@@ -56,11 +56,11 @@ describe("broker, wake hooks", () => {
     expect(event).toMatchObject({
       scp: 1,
       event: "wake",
-      endpoint: "me/lane",
+      endpoint: "local/lane",
       handle: "lane",
       provider: "local-sleep",
       ref: "box-1",
-      message: { id: sent.id, from: "me/peer", kind: "message", thread: sent.thread },
+      message: { id: sent.id, from: "local/peer", kind: "message", thread: sent.thread },
       unread: 1,
     })
     expect(read).toEqual({ read: [sent.id] })
@@ -94,7 +94,7 @@ describe("broker, wake hooks", () => {
     expect(log.split("\n").filter((line) => line.startsWith("{")).length).toBe(1)
     expect(log).toContain("SCP_WAKE_HANDLE=lane")
     expect(log).toContain("SCP_WAKE_PROVIDER=flaky")
-    expect(log).toContain("SCP_WAKE_FROM=me/peer")
+    expect(log).toContain("SCP_WAKE_FROM=local/peer")
     expect(log).not.toContain("UNIQUE-BODY")
     expect(broker.core.log({ limit: 50 }).find((row) => row.event === "wake")?.detail).toMatchObject({ ok: false, code: 1, provider: "flaky" })
   })

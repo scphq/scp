@@ -22,7 +22,7 @@ function scratch(): { root: string; config: string; project: string; env: Record
 
 test("swarm opencode names the session, marks it opencode with wake on and passes every other argument through", () => {
   const launch = opencodeLaunch(
-    ["--name", "me/demo", "-m", "prov/model", "--agent", "plan", "--", "--name", "x"],
+    ["--name", "local/demo", "-m", "prov/model", "--agent", "plan", "--", "--name", "x"],
     { PATH: "/bin", SCP_WAKE: "0" },
     "/bin/opencode",
   )

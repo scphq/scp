@@ -60,6 +60,11 @@ for (const name of targetNames) {
         const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason);
         if (errors.length) throw new AggregateError(errors, "fixture cleanup failed");
       });
+      const old = (m: Machine) => (m === laptop ? variant !== "old desk" : variant !== "old laptop");
+      /** how `m` renders an endpoint of this account's other machine `key`: a pinned CLI under `me/`, this one under the account */
+      const remoteOn = (m: Machine, key: string) => `${old(m) ? "me" : "acme"}/${key}`;
+      /** how `m` renders its own endpoint `handle` */
+      const localOn = (m: Machine, handle: string) => `${old(m) ? "me" : "local"}/${handle}`;
       const hubList = async () =>
         (await observer.result<{ endpoints: { address: string; presence: string; wake?: string | null }[] }>("list", { all: true })).endpoints;
       test("version pin matches the fixture manifest", () => {
@@ -81,28 +86,32 @@ for (const name of targetNames) {
         }, "both agents online on the hub");
       });
       test("mirror reaches the peer and hub", async () => {
-        await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/ada"), "old mirror on peer");
-        await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob"), "peer mirror on old");
+        await waitFor(async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada")), "old mirror on peer");
+        await waitFor(async () => (await laptop.list()).some((e) => e.address === remoteOn(laptop, "desk/bob")), "peer mirror on old");
         expect(await hubList()).toContainEqual(expect.objectContaining({ address: "acme/laptop/ada", presence: "online" }));
       });
       test("two bridged machines exchange a message and reply on the same thread", async () => {
         const sent = await laptop.send("ada", "desk/bob", "hello desk");
         expect(sent.deliveries).toHaveLength(1);
         const incoming = await waitFor(async () => (await desk.inbox("bob", true)).find((m) => m.id === sent.id), "desk inbox");
-        expect(incoming.from.address).toBe("me/laptop/ada");
+        expect(incoming.from.address).toBe(remoteOn(desk, "laptop/ada"));
         expect(incoming.body.text).toBe("hello desk");
         const reply = await desk.json<SendResult>(["reply", sent.id, "hello laptop", "--as", "bob"]);
         expect(reply.thread).toBe(sent.thread);
         const received = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.id === reply.id), "laptop reply");
         expect(received.thread).toBe(sent.thread);
-        expect(received.from.address).toBe("me/desk/bob");
+        expect(received.from.address).toBe(remoteOn(laptop, "desk/bob"));
         expect(received.body.text).toBe("hello laptop");
         expect(received.reply_to).toBe(sent.id);
+        for (const to of [received.from.address, "me/desk/bob", "acme/desk/bob"]) {
+          const again = await laptop.send("ada", to, `to ${to}`);
+          await waitFor(async () => (await desk.inbox("bob", true)).some((m) => m.id === again.id), `desk inbox by ${to}`);
+        }
         await Promise.all([laptop.inbox("ada"), desk.inbox("bob")]);
       }, 60000);
       test("hibernate mirrors, queues, invokes the waker and clears on claim", async () => {
         await laptop.json(["hibernate", "--wake", "vm", "--ref", "box-42", "--as", "ada"]);
-        await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/ada" && e.presence === "hibernated"), "hibernated peer mirror");
+        await waitFor(async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "hibernated"), "hibernated peer mirror");
         await waitFor(async () => (await hubList()).some((e) => e.address === "acme/laptop/ada" && e.presence === "hibernated"), "hibernated hub mirror");
         const sent = await desk.send("bob", "laptop/ada", "PRIVATE-QUEUED-BODY");
         expect(sent.deliveries[0]).toMatchObject({ queued: true, hibernated: true });
@@ -115,11 +124,11 @@ for (const name of targetNames) {
             return false;
           }
         }, "fake waker");
-        expect(record.input).toMatchObject({ provider: "vm", ref: "box-42", endpoint: "me/ada", message: { id: sent.id } });
+        expect(record.input).toMatchObject({ provider: "vm", ref: "box-42", endpoint: localOn(laptop, "ada"), message: { id: sent.id } });
         expect(record.env).toMatchObject({ SCP_WAKE_PROVIDER: "vm", SCP_WAKE_REF: "box-42", SCP_WAKE_HANDLE: "ada", SCP_WAKE_MESSAGE_ID: sent.id });
         expect(JSON.stringify(record)).not.toContain("PRIVATE-QUEUED-BODY");
         await laptop.claim("ada");
-        await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/ada" && e.presence === "online"), "resumed peer mirror");
+        await waitFor(async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "online"), "resumed peer mirror");
         await waitFor(async () => (await hubList()).some((e) => e.address === "acme/laptop/ada" && e.presence === "online" && !e.wake), "resumed hub mirror");
         expect((await laptop.inbox("ada")).filter((m) => m.id === sent.id)).toHaveLength(1);
       }, 60000);
@@ -152,12 +161,12 @@ for (const name of targetNames) {
         try {
           await waitFor(() => existsSync(ready), "worker start");
           const remote = await waitFor(
-            async () => (await laptop.list()).find((e) => e.address === "me/desk/worker" && e.parent === "me/ada"),
+            async () => (await laptop.list()).find((e) => e.address === remoteOn(laptop, "desk/worker") && e.parent === localOn(laptop, "ada")),
             "parent on laptop",
           );
-          expect(remote.parent).toBe("me/ada");
-          const local = (await desk.list()).find((e) => e.address === "me/worker");
-          expect(local?.parent).toBe("me/laptop/ada");
+          expect(remote.parent).toBe(localOn(laptop, "ada"));
+          const local = (await desk.list()).find((e) => e.address === localOn(desk, "worker"));
+          expect(local?.parent).toBe(remoteOn(desk, "laptop/ada"));
           const observer = await Wire.connect(target.url, (await target.mint("acme", "ada")).token);
           sockets.push(observer);
           const hello = await observer.hello({ bridge: true, machine: "parent-view" });
@@ -169,8 +178,11 @@ for (const name of targetNames) {
         }
         const result = await outcome;
         if ("error" in result) throw result.error;
-        expect(result.value).toMatchObject({ machine: "desk", address: "me/desk/worker", parent: "me/laptop/ada" });
-        const handback = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.from.address === "me/desk/worker"), "handback");
+        expect(result.value).toMatchObject({ machine: "desk", address: remoteOn(laptop, "desk/worker"), parent: remoteOn(laptop, "laptop/ada") });
+        const handback = await waitFor(
+          async () => (await laptop.inbox("ada", true)).find((m) => m.from.address === remoteOn(laptop, "desk/worker")),
+          "handback",
+        );
         expect(handback.kind).toBe("message");
         expect(handback.body.text).toContain("worker done");
         await laptop.inbox("ada");

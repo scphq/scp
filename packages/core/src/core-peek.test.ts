@@ -64,8 +64,8 @@ describe("peek helpers", () => {
       thread: "thr_1",
       reply_to: null,
       kind: "message",
-      from: { address: "me/x", endpoint: "ep_x", user: "me", auth: "local-uid", claims: { harness: "codex", model: null } },
-      to: "me/y",
+      from: { address: "local/x", endpoint: "ep_x", user: "me", auth: "local-uid", claims: { harness: "codex", model: null } },
+      to: "local/y",
       body: { text: "third party secret plan", mime: "text/plain" },
       data_class: "public",
       attachments: [],
@@ -81,9 +81,9 @@ describe("peek helpers", () => {
   })
 
   test("a relay channel wrapper and its sender metadata are cut, at store and at read; another channel stays", () => {
-    const channel = `<channel source="scp" from="me/z" id="msg_1" seq="4" thread="thr_9">\n${PREAMBLE}\n\n<relay-message from="me/z">body</relay-message>\n</channel>`
+    const channel = `<channel source="scp" from="local/z" id="msg_1" seq="4" thread="thr_9">\n${PREAMBLE}\n\n<relay-message from="local/z">body</relay-message>\n</channel>`
     expect(stripRelaySpans(`before ${channel} after`)).toBe(`before ${OMITTED} after`)
-    expect(stripRelaySpans(`keep <channel from="me/z" thread="thr_9">cut to the end`)).toBe(`keep ${OMITTED}`)
+    expect(stripRelaySpans(`keep <channel from="local/z" thread="thr_9">cut to the end`)).toBe(`keep ${OMITTED}`)
     expect(stripRelaySpans(`a <CHANNEL source='scp'>x</channel > b`)).toBe(`a ${OMITTED} b`)
     expect(stripRelaySpans(`<channel source="slack">hi</channel>`)).toBe(`<channel source="slack">hi</channel>`)
     expect(digestText(`ok ${channel}`)).toBe(`ok ${OMITTED}`)
@@ -138,25 +138,25 @@ describe("peek", () => {
     claim("a", 1)
     claim("b", 2)
     expect(core.peekTurn(ids.b!, { role: "user", text: "ignored while off" })).toEqual({ stored: false })
-    expect(core.peekSet(as("b"), { level: "on" })).toEqual({ endpoint: "me/b", peek: "local" })
+    expect(core.peekSet(as("b"), { level: "on" })).toEqual({ endpoint: "local/b", peek: "local" })
     tick()
-    core.peekTurn(ids.b!, { role: "user", text: `fix the build ${PREAMBLE} <relay-message from="me/z">third party</relay-message> please` })
+    core.peekTurn(ids.b!, { role: "user", text: `fix the build ${PREAMBLE} <relay-message from="local/z">third party</relay-message> please` })
     tick()
     core.event(ids.b!, { kind: "tool", tool: "Edit" }, { transient: true })
     core.event(ids.b!, { kind: "tool", tool: "Edit" }, { transient: true })
     core.event(ids.b!, { kind: "tool", tool: "Bash" }, { transient: true })
     tick()
-    core.peekTurn(ids.b!, { role: "assistant", text: `done, token ${GH} rotated <relay-message from="me/z">unterminated` })
+    core.peekTurn(ids.b!, { role: "assistant", text: `done, token ${GH} rotated <relay-message from="local/z">unterminated` })
     tick()
     core.event(ids.b!, { kind: "tool", tool: "Read" }, { transient: true })
     const result = core.peek(as("a"), { endpoint: "b" })
-    expect(result).toMatchObject({ endpoint: "me/b", level: "local", source: "digest", recent_tools: ["Read"], truncated: false })
+    expect(result).toMatchObject({ endpoint: "local/b", level: "local", source: "digest", recent_tools: ["Read"], truncated: false })
     expect(result.turns.map((t) => [t.role, t.text, t.tools])).toEqual([
       ["user", `fix the build ${OMITTED} ${OMITTED} please`, []],
       ["assistant", `done, token [redacted github token] rotated ${OMITTED}`, ["Edit", "Edit", "Bash"]],
     ])
     const wrapped = wrapPeek(result)
-    expect(wrapped).toStartWith(`<relay-peek of="me/b" source="digest" turns="2"`)
+    expect(wrapped).toStartWith(`<relay-peek of="local/b" source="digest" turns="2"`)
     expect(wrapped).toContain("[tools: Edit x2, Bash]")
     expect(wrapped).not.toContain("third party")
   })
@@ -185,7 +185,7 @@ describe("peek", () => {
     const refused = failure(() => core.peek(as("w"), { endpoint: "y" }))
     expect(refused.code).toBe("not_found")
     expect(refused.message.replace("y", "X")).toBe(failure(() => core.peek(as("w"), { endpoint: "zz" })).message.replace("zz", "X"))
-    expect(core.peek(as("y"), { endpoint: "y" }).endpoint).toBe("me/y")
+    expect(core.peek(as("y"), { endpoint: "y" }).endpoint).toBe("local/y")
   })
 
   test("an admin with authority peeks an opted-in endpoint it may not message", () => {
@@ -198,8 +198,8 @@ describe("peek", () => {
     core.admin(TTY, { action: "grant", subject: "x", tree: "main" })
     expect(failure(() => core.peek(as("x"), { endpoint: "w" })).code).toBe("not_found")
     core.peekSet(as("w"), { level: "on" })
-    expect(core.why(TTY, "me/x", "me/w").allowed).toBe(false)
-    expect(core.peek(as("x"), { endpoint: "w" }).endpoint).toBe("me/w")
+    expect(core.why(TTY, "local/x", "local/w").allowed).toBe(false)
+    expect(core.peek(as("x"), { endpoint: "w" }).endpoint).toBe("local/w")
   })
 
   test("off deletes the digest and a re-on shows none of it", () => {
@@ -209,7 +209,7 @@ describe("peek", () => {
     core.peekSet(as("b"), { level: "on" })
     core.peekTurn(ids.b!, { role: "user", text: "before" })
     expect(count("peek_turns")).toBe(1)
-    expect(core.peekSet(as("b"), { level: "off" })).toEqual({ endpoint: "me/b", peek: null })
+    expect(core.peekSet(as("b"), { level: "off" })).toEqual({ endpoint: "local/b", peek: null })
     expect(count("peek_turns")).toBe(0)
     core.peekSet(as("b"), { level: "on" })
     expect(core.peek(as("a"), { endpoint: "b" })).toMatchObject({ source: "status", turns: [] })
@@ -221,7 +221,7 @@ describe("peek", () => {
     claim("b", 2)
     core.peekSet(as("b"), { level: "on" })
     const body = "QUOTE-MARKER the staging database password moves to the vault next week"
-    core.send(ids.a!, { to: "me/b", body })
+    core.send(ids.a!, { to: "local/b", body })
     core.peekTurn(ids.b!, { role: "assistant", text: `noted: ${body.slice(0, 50)}, will do` })
     const text = core.peek(as("a"), { endpoint: "b" }).turns[0]!.text
     expect(text).not.toContain("QUOTE-MARKER")
@@ -237,7 +237,7 @@ describe("peek", () => {
     clock.now += (LIMITS.restartGraceS + LIMITS.hookIdleS + 1) * 1000
     const hook = core.claim({ handle: "b", harness: "claude", process: key(7), lineage: [key(7)], session: "s-new" }, { transient: true }).endpoint
     expect(hook.id).toBe(ids.b!)
-    expect(core.log({ scope: true }).some((row) => row.event === "scope_reset" && row.detail.target === "me/b")).toBe(true)
+    expect(core.log({ scope: true }).some((row) => row.event === "scope_reset" && row.detail.target === "local/b")).toBe(true)
     expect(core.peekState(ids.b!).peek).toBeNull()
     expect(count("peek_turns")).toBe(0)
   })
@@ -283,9 +283,9 @@ describe("peek", () => {
     const rows = core.log({ peek: true })
     expect(rows.map((r) => r.event)).toEqual(["peek_set", "peek"])
     const peek = rows.at(-1)!
-    expect(peek).toMatchObject({ endpoint: "me/b", ref: ids.a, detail: { by: "me/a", auth: "session", turns: 1, source: "digest", level: "local" } })
+    expect(peek).toMatchObject({ endpoint: "local/b", ref: ids.a, detail: { by: "local/a", auth: "session", turns: 1, source: "digest", level: "local" } })
     expect(JSON.stringify(rows)).not.toContain("private words")
-    expect(core.peekState(ids.b!)).toMatchObject({ peek: "local", peeked_by: [{ by: "me/a", auth: "session", turns: 1 }] })
+    expect(core.peekState(ids.b!)).toMatchObject({ peek: "local", peeked_by: [{ by: "local/a", auth: "session", turns: 1 }] })
     expect(core.peekWho(as("b"), {}).peeked_by).toHaveLength(1)
     expect(failure(() => core.peekWho(as("a"), { endpoint: "b" })).code).toBe("not_found")
     expect(core.whoami(ids.b!)).not.toHaveProperty("peek")
@@ -334,11 +334,11 @@ describe("peek levels", () => {
     expect(core.peekState(hook.id).peek).toBeNull()
     const set = core.log({ peek: true }).filter((row) => row.event === "peek_set")
     expect(set.map((row) => row.detail.auth)).toEqual(["grant"])
-    expect(core.peekSet(as("orch"), { endpoint: "w", level: "off" })).toEqual({ endpoint: "me/w", peek: null })
+    expect(core.peekSet(as("orch"), { endpoint: "w", level: "off" })).toEqual({ endpoint: "local/w", peek: null })
     const raise = failure(() => core.peekSet(as("orch"), { endpoint: "w", level: "on" }))
     expect(raise.code).toBe("scope_refused")
     expect(failure(() => core.peekSet(as("main"), { endpoint: "w", level: "on" })).code).toBe("scope_refused")
-    expect(core.log().some((row) => row.event === "scope_refused" && row.detail.target === "me/w")).toBe(true)
+    expect(core.log().some((row) => row.event === "scope_refused" && row.detail.target === "local/w")).toBe(true)
     expect(db.query(`SELECT peek FROM endpoints WHERE id = ?`).get(ids.w!)).toEqual({ peek: null })
   })
 
@@ -372,13 +372,13 @@ describe("peek levels", () => {
     const { core, claim, as, ids } = setup()
     claim("b", 2)
     core.rulesSet(as("b"), { scope: "none" })
-    expect(core.peek(TTY, { endpoint: "b" })).toMatchObject({ endpoint: "me/b", level: null, source: "status" })
+    expect(core.peek(TTY, { endpoint: "b" })).toMatchObject({ endpoint: "local/b", level: null, source: "status" })
     expect(core.log({ peek: true }).at(-1)).toMatchObject({ event: "peek", detail: { auth: "tty", level: null } })
     expect(failure(() => core.peek(NO_TTY, { endpoint: "b" })).code).toBe("not_found")
     core.rulesSet(as("b"), { scope: "open" })
     expect(failure(() => core.peek(NO_TTY, { endpoint: "b" })).code).toBe("not_found")
     core.peekSet(as("b"), { level: "on" })
-    expect(core.peek(NO_TTY, { endpoint: "b" }).endpoint).toBe("me/b")
+    expect(core.peek(NO_TTY, { endpoint: "b" }).endpoint).toBe("local/b")
     expect(core.peekState(ids.b!).peeked_by.map((seen) => seen.auth)).toEqual(["no-tty", "tty"])
   })
 
@@ -396,11 +396,11 @@ describe("peek levels", () => {
         .filter((row) => row.peekable)
         .map((row) => row.address)
         .sort()
-    expect(peekable(core.list({ viewer: ids.main }))).toEqual(["me/orch", "me/y"])
-    expect(peekable(core.list({ viewer: ids.w }))).toEqual(["me/orch"])
-    expect(peekable(core.peers(ids.w!))).toEqual(["me/orch"])
-    expect(peekable(core.peers(core.humanId()))).toEqual(["me/orch", "me/y"])
-    expect(peekable(core.list({ peekable: true }))).toEqual(["me/orch", "me/y"])
+    expect(peekable(core.list({ viewer: ids.main }))).toEqual(["local/orch", "local/y"])
+    expect(peekable(core.list({ viewer: ids.w }))).toEqual(["local/orch"])
+    expect(peekable(core.peers(ids.w!))).toEqual(["local/orch"])
+    expect(peekable(core.peers(core.humanId()))).toEqual(["local/orch", "local/y"])
+    expect(peekable(core.list({ peekable: true }))).toEqual(["local/orch", "local/y"])
   })
 
   test("sweep drops the digest of endpoints that are off or gone, and a new incarnation starts clean", () => {

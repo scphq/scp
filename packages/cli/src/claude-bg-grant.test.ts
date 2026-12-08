@@ -64,8 +64,8 @@ test("a background session's shim places the endpoint its hooks claimed first, w
     env: env({}),
   })
   expect(await hook.exited).toBe(0)
-  const hooked = broker.core.list({ all: true }).find((e) => e.address === "me/claude-bg-app")
+  const hooked = broker.core.list({ all: true }).find((e) => e.address === "local/claude-bg-app")
   expect(hooked?.parent).toBeNull()
-  expect(await shim({ SCP_NAME: "worker", SCP_GRANT: token })).toContain("me/worker")
-  expect(broker.core.list({ all: true }).find((e) => e.id === hooked!.id)).toMatchObject({ address: "me/worker", parent: "me/spawner" })
+  expect(await shim({ SCP_NAME: "worker", SCP_GRANT: token })).toContain("local/worker")
+  expect(broker.core.list({ all: true }).find((e) => e.id === hooked!.id)).toMatchObject({ address: "local/worker", parent: "local/spawner" })
 })

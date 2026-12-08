@@ -19,7 +19,7 @@ function scratch(): string {
 }
 
 test("swarm pi names the session, marks the harness pi and passes the rest to pi with the extension", () => {
-  const launch = piLaunch(["--name", "me/demo", "--", "--name", "x", "-c"], { PATH: "/bin" }, "/ext/index.ts")
+  const launch = piLaunch(["--name", "local/demo", "--", "--name", "x", "-c"], { PATH: "/bin" }, "/ext/index.ts")
   expect(launch.argv).toEqual(["pi", "--extension", "/ext/index.ts", "--name", "x", "-c"])
   expect(launch.env).toEqual({ PATH: "/bin", SCP_HARNESS: "pi", SCP_NAME: "demo" })
   expect(piLaunch(["--as=demo", "--continue"], { SCP_PI_BIN: "/opt/pi" }, "/e").argv).toEqual(["/opt/pi", "--extension", "/e", "--continue"])

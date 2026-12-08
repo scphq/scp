@@ -70,7 +70,7 @@ function setup() {
     await ok(socket, "hello", { protocol: PROTOCOL, machine, bridge: true })
     await ok(socket, "mirror", {
       full: true,
-      endpoints: [{ address: `me/${handle}`, kind: "agent", harness: "test-harness", presence: "online", parent_ep: null, depth: 0 }],
+      endpoints: [{ address: `local/${handle}`, kind: "agent", harness: "test-harness", presence: "online", parent_ep: null, depth: 0 }],
     })
     await ok(socket, "subscribe", { after: 0 })
     return socket

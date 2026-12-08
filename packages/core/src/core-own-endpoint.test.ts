@@ -200,13 +200,13 @@ describe("a daemon-hosted session's hooks", () => {
     dead.add(11)
     clock.now += (LIMITS.restartGraceS + 1) * 1000
     expect(() => hook(12, session(2))).toThrow("no endpoint yet")
-    expect(core.whoami(own.id).address).toBe("me/claude-app")
+    expect(core.whoami(own.id).address).toBe("local/claude-app")
   })
 
   test("only a hook's claim is join-only, and it is a boolean", () => {
     const { core } = setup()
     const claim = { handle: "claude-app", harness: "claude-code", process: key(10), session: key(10) }
-    expect(core.claim({ ...claim, join_only: true }).endpoint.address).toBe("me/claude-app")
+    expect(core.claim({ ...claim, join_only: true }).endpoint.address).toBe("local/claude-app")
     expect(() => core.claim({ ...claim, join_only: "yes" as unknown as boolean })).toThrow("join_only is true or false")
   })
 

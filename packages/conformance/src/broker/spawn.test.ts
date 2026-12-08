@@ -27,8 +27,8 @@ brokerSuite("broker spawn", (start) => {
       expect(grant.env.SCP_GRANT).toBe(grant.token);
       if (grant.env.SCP_NAME !== undefined) expect(grant.env.SCP_NAME).toBe("w");
     }
-    expect(worker.hello.endpoint).toMatchObject({ address: "me/w", parent: lead.address, title: "docs pass", labels: { role: "worker" }, scope: "parent" });
-    expect(grant.steer).toMatchObject({ key: expect.stringMatching(/^[0-9a-z]{6}$/), parent: "me/lead" });
+    expect(worker.hello.endpoint).toMatchObject({ address: "local/w", parent: lead.address, title: "docs pass", labels: { role: "worker" }, scope: "parent" });
+    expect(grant.steer).toMatchObject({ key: expect.stringMatching(/^[0-9a-z]{6}$/), parent: "local/lead" });
     const rows = await lead.request("log", { scope: true });
     expect(JSON.stringify(rows)).not.toContain(grant.token);
   });
@@ -46,11 +46,11 @@ brokerSuite("broker spawn", (start) => {
     const broker = await start();
     const lead = await broker.agent("lead", "codex", {}, claim(1));
     await lead.request("grant", { name: "bound", bind_process: key(5) });
-    expect((await broker.agent("plain", "codex", {}, claim(7, [1]))).address).toBe("me/plain");
+    expect((await broker.agent("plain", "codex", {}, claim(7, [1]))).address).toBe("local/plain");
     const own = await lead.request<Grant>("grant", { name: "own" });
-    expect((await broker.agent("own", "codex", {}, { ...claim(8, [5, 1]), grant: own.token })).address).toBe("me/own");
-    expect((await broker.agent("exact", "cli", {}, { exact: true, lineage: [9, 5, 1].map(key) })).address).toBe("me/exact");
-    expect((await broker.agent("app", "codex", {}, claim(6, [5, 1]))).address).toBe("me/bound");
+    expect((await broker.agent("own", "codex", {}, { ...claim(8, [5, 1]), grant: own.token })).address).toBe("local/own");
+    expect((await broker.agent("exact", "cli", {}, { exact: true, lineage: [9, 5, 1].map(key) })).address).toBe("local/exact");
+    expect((await broker.agent("app", "codex", {}, claim(6, [5, 1]))).address).toBe("local/bound");
   });
 
   test("nearest bound key wins and a key outside the issuer's tree places nothing", async () => {
@@ -59,9 +59,9 @@ brokerSuite("broker spawn", (start) => {
     await lead.request("grant", { name: "outer", bind_process: key(5) });
     await lead.request("grant", { name: "inner", bind_process: key(20) });
     const inner = await broker.agent("app", "codex", {}, claim(21, [20, 5, 1]));
-    expect(inner.address).toBe("me/inner");
+    expect(inner.address).toBe("local/inner");
     await inner.request("grant", { name: "victim", bind_process: key(40) });
-    expect((await broker.agent("fresh", "codex", {}, claim(41, [40]))).hello.endpoint).toMatchObject({ address: "me/fresh", parent: null });
+    expect((await broker.agent("fresh", "codex", {}, claim(41, [40]))).hello.endpoint).toMatchObject({ address: "local/fresh", parent: null });
   });
 
   test("named grants refuse wrong or occupied names without spending the grant", async () => {
@@ -71,14 +71,14 @@ brokerSuite("broker spawn", (start) => {
     expect(await refusal(broker.agent("wrong", "codex", {}, { grant: grant.token }))).toBe("unauthorized");
     const occupied = await broker.agent("named", "codex");
     expect(await refusal(broker.agent("named", "codex", {}, { grant: grant.token }))).toBe("unauthorized");
-    expect((await lead.request<{ endpoints: View[] }>("list")).endpoints.map((e) => e.address)).not.toContain("me/named-2");
+    expect((await lead.request<{ endpoints: View[] }>("list")).endpoints.map((e) => e.address)).not.toContain("local/named-2");
     await occupied.close();
     await waitFor(
       async () => (await lead.request<{ endpoints: View[] }>("list", { all: true })).endpoints.find((e) => e.id === occupied.id)?.presence === "offline",
       "occupied endpoint offline",
     );
     await (await broker.human()).request("rename", { endpoint: "named", handle: "occupied" });
-    expect((await broker.agent("named", "codex", {}, { grant: grant.token })).address).toBe("me/named");
+    expect((await broker.agent("named", "codex", {}, { grant: grant.token })).address).toBe("local/named");
   });
 
   test("grants place at or below lineage and detached claims use the grant parent", async () => {
@@ -93,7 +93,7 @@ brokerSuite("broker spawn", (start) => {
     const above = await lead.request<Grant>("grant");
     expect(await refusal(broker.agent("bad", "codex", {}, { ...claim(4, [2, 1]), grant: above.token }))).toBe("unauthorized");
     const detached = await lane.request<Grant>("grant", { name: "bg" });
-    expect((await broker.agent("bg", "codex", {}, { grant: detached.token })).hello.endpoint?.parent).toBe("me/lane");
+    expect((await broker.agent("bg", "codex", {}, { grant: detached.token })).hello.endpoint?.parent).toBe("local/lane");
     expect(await refusal(lane.request("grant", { under: "lead" }))).toBe("not_found");
   });
 
@@ -105,7 +105,7 @@ brokerSuite("broker spawn", (start) => {
     expect(hook.hello.endpoint?.parent).toBeNull();
     const { token } = await lead.request<Grant>("grant", { name: "w", scope: "parent", title: "docs pass" });
     const shim = await broker.agent("w", "claude-code", {}, { ...session, grant: token });
-    expect(shim.hello.endpoint).toMatchObject({ id: hook.hello.endpoint?.id, address: "me/w", parent: "me/lead", title: "docs pass" });
+    expect(shim.hello.endpoint).toMatchObject({ id: hook.hello.endpoint?.id, address: "local/w", parent: "local/lead", title: "docs pass" });
     expect((await broker.hook({ handle: "app", ...session })).hello.endpoint?.id).toBe(shim.id);
     expect(await refusal(broker.agent("late", "codex", {}, { grant: token }))).toBe("unauthorized");
   });
@@ -115,9 +115,9 @@ brokerSuite("broker spawn", (start) => {
     const lead = await broker.agent("lead", "codex", {}, claim(1));
     await lead.request("grant", { name: "w", bind_process: key(5) });
     const root = await broker.hook({ handle: "app", ...claim(9, [5, 1]) });
-    expect(root.hello.endpoint?.address).toBe("me/w");
+    expect(root.hello.endpoint?.address).toBe("local/w");
     const sub = await broker.hook({ handle: "app", ...claim(9, [5, 1]), subagent: { id: "aceb553c19f223c70" } });
-    expect(sub.hello.endpoint).toMatchObject({ address: "me/w-agent-aceb", parent: "me/w", depth: 2 });
+    expect(sub.hello.endpoint).toMatchObject({ address: "local/w-agent-aceb", parent: "local/w", depth: 2 });
   });
 
   test("spawn_exit marks a disconnected worker done and hands its cleaned output back exactly once", async () => {
@@ -129,7 +129,7 @@ brokerSuite("broker spawn", (start) => {
     expect(await refusal(other.request("spawn_exit", { grant: grant.token, code: 3 }))).toBe("unauthorized");
     const result = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 3, output: "\u001b[32mshipped\u001b[0m" });
     expect(result).toMatchObject({ joined: true, name: "w", endpoint: { presence: "offline", status: { state: "done", note: "exited 3; on it" } } });
-    expect(await inbox(lead)).toMatchObject([{ id: result.handback, from: { address: "me/w" }, body: { text: "worker me/w finished (exit 3)\n\nshipped" } }]);
+    expect(await inbox(lead)).toMatchObject([{ id: result.handback, from: { address: "local/w" }, body: { text: "worker local/w finished (exit 3)\n\nshipped" } }]);
     expect((await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 3 })).handback).toBeNull();
     expect(await inbox(lead)).toHaveLength(1);
     expect(await refusal(lead.request("spawn_exit", { grant: `krt_${"0".repeat(64)}`, code: 0 }))).toBe("not_found");
@@ -143,9 +143,9 @@ brokerSuite("broker spawn", (start) => {
     const result = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 5, output: "boom" });
     expect(result).toMatchObject({ joined: false, name: "never", endpoint: null });
     expect(await inbox(lead)).toMatchObject([
-      { id: result.handback, from: { address: "me/relay" }, body: { text: "worker never finished (exit 5), not a relay agent\n\nboom" } },
+      { id: result.handback, from: { address: "local/relay" }, body: { text: "worker never finished (exit 5), not a relay agent\n\nboom" } },
     ]);
-    expect((await broker.agent("app", "codex", {}, claim(6, [5, 1]))).address).toBe("me/app");
+    expect((await broker.agent("app", "codex", {}, claim(6, [5, 1]))).address).toBe("local/app");
   });
 
   test("a harness that never started sends no handback and its grant cannot be redeemed", async () => {
@@ -237,7 +237,7 @@ brokerSuite("broker spawn", (start) => {
     const first = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "first" });
     expect(first.endpoint).toMatchObject({ wake: "spawn-resume", status: { state: "done" } });
     expect((await inbox(lead))[0]!.body.text).toEndWith(
-      "me/w stays resumable until its spawn's idle time runs out: message it before then to resume its session",
+      "local/w stays resumable until its spawn's idle time runs out: message it before then to resume its session",
     );
     const steer = await lead.request<{ id: string; thread: string }>("send", { to: "w", body: "more", thread: "thr_work" });
     const second = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "second", run: 2, reply_to: steer.id });
@@ -248,7 +248,7 @@ brokerSuite("broker spawn", (start) => {
     expect((await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, run: 2 })).handback).toBeNull();
     const quiet = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, stderr: "denied", run: 4 });
     expect((await inbox(lead)).find((m) => m.id === quiet.handback)!.body.text).toStartWith(
-      "worker me/w exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied\n\n",
+      "worker local/w exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied\n\n",
     );
   });
 
@@ -261,7 +261,7 @@ brokerSuite("broker spawn", (start) => {
     expect(await refusal(lead.request("spawn_end", { endpoint: "missing" }))).toBe("not_found");
     expect(await lead.request("spawn_end", { endpoint: "w" })).toMatchObject({ held: true, endpoint: { wake: null } });
     await waitFor(() => worker.closed, "holding socket closed");
-    expect(await lead.request("rules", { endpoint: "w" })).toMatchObject({ address: "me/w" });
+    expect(await lead.request("rules", { endpoint: "w" })).toMatchObject({ address: "local/w" });
     expect(await lead.request("spawn_exit", { grant: grant.token, code: 0 })).toMatchObject({ joined: true });
   });
 });
@@ -336,7 +336,7 @@ brokerSuite("broker spawn supervision", (start) => {
       "worker offline",
     );
     expect((await broker.agent("app", "codex", {}, claim(6, [5, 1]))).id).toBe(worker.id);
-    expect((await broker.agent("app", "codex", {}, claim(11, [5, 1]))).address).toBe("me/app");
+    expect((await broker.agent("app", "codex", {}, claim(11, [5, 1]))).address).toBe("local/app");
   });
 
   test("an ancestor reports exit but the handback still goes to the grant issuer", async () => {
@@ -346,7 +346,7 @@ brokerSuite("broker spawn supervision", (start) => {
     const { token } = await lead.request<Grant>("grant", { name: "w", bind_process: key(45), scope: "parent" });
     await broker.agent("app", "codex", {}, claim(46, [45, 40, 1]));
     const result = await main.request<Exit>("spawn_exit", { grant: token, code: 2 });
-    expect(await inbox(lead)).toMatchObject([{ id: result.handback, body: { text: "worker me/w exited without replying (exit 2)" } }]);
+    expect(await inbox(lead)).toMatchObject([{ id: result.handback, body: { text: "worker local/w exited without replying (exit 2)" } }]);
     expect(await inbox(main)).toEqual([]);
   });
 
@@ -357,7 +357,7 @@ brokerSuite("broker spawn supervision", (start) => {
     const result = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0 });
     expect((await inbox(lead)).find((m) => m.id === result.handback)).toMatchObject({
       thread: progress.thread,
-      body: { text: "worker me/w exited (exit 0) with no final output" },
+      body: { text: "worker local/w exited (exit 0) with no final output" },
     });
   });
 
@@ -366,13 +366,13 @@ brokerSuite("broker spawn supervision", (start) => {
     const { lead, grant, worker } = await setup(broker);
     const silent = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, stderr: "auto-denied: needs the command permission" });
     expect((await inbox(lead)).find((m) => m.id === silent.handback)!.body.text).toBe(
-      "worker me/w exited without replying (exit 0)\n\nstderr (last 1 KB):\nauto-denied: needs the command permission",
+      "worker local/w exited without replying (exit 0)\n\nstderr (last 1 KB):\nauto-denied: needs the command permission",
     );
     await worker.close();
     const next = await lead.request<Grant>("grant", { name: "w2", scope: "parent", spawn: true, bind_process: key(15) });
     await broker.agent("app", "codex", {}, claim(16, [15, 1]));
     const spoke = await lead.request<Exit>("spawn_exit", { grant: next.token, code: 0, output: "done", stderr: "warn" });
-    expect((await inbox(lead)).find((m) => m.id === spoke.handback)!.body.text).toBe("worker me/w2 finished (exit 0)\n\ndone");
+    expect((await inbox(lead)).find((m) => m.id === spoke.handback)!.body.text).toBe("worker local/w2 finished (exit 0)\n\ndone");
   });
 
   test("unapplied steers appear only as unapplied and other senders are excluded", async () => {

@@ -15,7 +15,7 @@ afterEach(() => {
 
 test("codex launch parses names, headless and passthrough without inheriting the session", () => {
   const env = { PATH: "/bin", SCP_SESSION: "s", SCP_GRANT: "g", SCP_PARENT: "p", SCP_NAME: "old", SCP_CODEX_BIN: "/opt/codex" }
-  expect(codexLaunch(["--name", "me/cx", "--headless", "--", "--name", "other", "--headless"], env, ["swarm"])).toEqual({
+  expect(codexLaunch(["--name", "local/cx", "--headless", "--", "--name", "other", "--headless"], env, ["swarm"])).toEqual({
     name: "cx",
     headless: true,
     codexArgs: ["--name", "other", "--headless"],
@@ -28,7 +28,7 @@ test("codex launch parses names, headless and passthrough without inheriting the
       SCP_SHIM_BINDING: expect.stringMatching(/^[0-9a-f]{32}$/),
     },
   })
-  for (const args of [["--as", "cx"], ["--as=me/cx"], ["--name=cx"]]) expect(codexLaunch(args, {}, []).name).toBe("cx")
+  for (const args of [["--as", "cx"], ["--as=local/cx"], ["--name=cx"]]) expect(codexLaunch(args, {}, []).name).toBe("cx")
   expect(codexLaunch(["-m", "mock", "--resume", "thread"], {}, [])).toEqual({
     headless: false,
     resume: "thread",
@@ -81,9 +81,9 @@ test("codex channel waits for the shim to spend its grant and binds to that endp
       () => attempts >= 3,
     )
     expect(attempts).toBe(2)
-    expect(await channel.hello({})).toMatchObject({ grant_bound: true, endpoint: { address: "me/worker", parent: "me/lead", title: "work title" } })
+    expect(await channel.hello({})).toMatchObject({ grant_bound: true, endpoint: { address: "local/worker", parent: "local/lead", title: "work title" } })
     await channel.request("wake", { via: "codex-app-server" })
-    expect(broker.core.list({ all: true }).filter((endpoint) => endpoint.address.startsWith("me/worker"))).toHaveLength(1)
+    expect(broker.core.list({ all: true }).filter((endpoint) => endpoint.address.startsWith("local/worker"))).toHaveLength(1)
   } finally {
     channel?.close()
     shim.close()

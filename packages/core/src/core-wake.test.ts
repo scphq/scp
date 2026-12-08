@@ -78,8 +78,8 @@ describe("wake", () => {
     core.touch(peer.id)
     const sent = core.send(peer.id, { to: ["woken", "later"], body: "idle" })
     expect(sent.deliveries).toMatchObject([
-      { address: "me/woken", state: "running", wake: "pi", idle: true },
-      { address: "me/later", state: "running", idle: true },
+      { address: "local/woken", state: "running", wake: "pi", idle: true },
+      { address: "local/later", state: "running", idle: true },
     ])
     expect(sent.deliveries[1]).not.toHaveProperty("wake")
   })

@@ -32,7 +32,7 @@ brokerSuite("broker push", (start) => {
     const waiting = hook.request<Offer>("stop_wait", { wait_s: 3 });
     await worker.request("send", { to: "main", body: "done-42" });
     const result = await waiting;
-    expect(result).toMatchObject({ workers: ["me/w1"], pushes_left: 20, messages: [{ body: { text: "done-42" }, relation: "child" }] });
+    expect(result).toMatchObject({ workers: ["local/w1"], pushes_left: 20, messages: [{ body: { text: "done-42" }, relation: "child" }] });
     expect(result.hold).toBeString();
     expect(await hook.request("inject")).toMatchObject({ messages: [] });
     expect(await hook.request("injected", { seqs: result.offered, hold: result.hold, read: result.offered, push: true })).toMatchObject({
@@ -46,11 +46,11 @@ brokerSuite("broker push", (start) => {
   test("stop_wait returns on deadline, last worker exit and immediately with no workers", async () => {
     const { hook, main, grant } = await setup(start);
     const began = Date.now();
-    expect(await hook.request("stop_wait", { wait_s: 0.2 })).toMatchObject({ workers: ["me/w1"], messages: [] });
+    expect(await hook.request("stop_wait", { wait_s: 0.2 })).toMatchObject({ workers: ["local/w1"], messages: [] });
     expect(Date.now() - began).toBeGreaterThanOrEqual(150);
     const waiting = hook.request<Offer>("stop_wait", { wait_s: 3 });
     await main.request("spawn_exit", { grant: grant.token, code: 0, output: "done" });
-    expect(await waiting).toMatchObject({ workers: [], starting: 0, messages: [{ body: { text: "worker me/w1 finished (exit 0)\n\ndone" } }] });
+    expect(await waiting).toMatchObject({ workers: [], starting: 0, messages: [{ body: { text: "worker local/w1 finished (exit 0)\n\ndone" } }] });
     expect(await hook.request("stop_wait", { wait_s: 3 })).toMatchObject({ workers: [], messages: [] });
   });
 
@@ -66,7 +66,7 @@ brokerSuite("broker push", (start) => {
     const { hook, main, worker } = await setup(start);
     const waiting = hook.request("stop_wait", { wait_s: 3 });
     await main.request("wake", { via: "channels" });
-    expect(await waiting).toMatchObject({ wakeable: true, workers: ["me/w1"] });
+    expect(await waiting).toMatchObject({ wakeable: true, workers: ["local/w1"] });
     await worker.request("send", { to: "main", body: "result" });
     expect(await hook.request("stop_wait", { wait_s: 3 })).toMatchObject({ wakeable: true, messages: [{ body: { text: "result" } }] });
     await main.request("wake", { via: "none" });
@@ -85,13 +85,13 @@ brokerSuite("broker push", (start) => {
     const foreign = await broker.hook({ handle: "main", process: key(999992), session: "main-session" });
     expect(await foreign.request("stop_wait", { wait_s: 0 })).toMatchObject({ workers: [], messages: [] });
     expect(await foreign.request("prompted")).toEqual({ prompted: false });
-    expect(await hook.request("stop_wait", { wait_s: 0 })).toMatchObject({ workers: ["me/w1"] });
+    expect(await hook.request("stop_wait", { wait_s: 0 })).toMatchObject({ workers: ["local/w1"] });
   });
 
   test("worker intro, steer key, preamble and late directives are confirmed once", async () => {
     const { broker, main, grant } = await setup(start);
     const hook = await broker.hook({ handle: "w1", harness: "codex", process: key(999991), session: "worker-session" });
-    expect(await hook.request("inject")).toMatchObject({ intro: "me/main", intro_key: grant.steer.key });
+    expect(await hook.request("inject")).toMatchObject({ intro: "local/main", intro_key: grant.steer.key });
     expect(await hook.request("injected", { seqs: [], hold: null, intro: true, preamble: true })).toEqual({ injected: 0, briefed: true, introduced: true });
     expect(await hook.request("inject")).not.toHaveProperty("intro");
     await main.request("send", { to: "w1", body: "echo PINEAPPLE" });
@@ -107,7 +107,7 @@ brokerSuite("broker push", (start) => {
     });
     expect(await hook.request("inject", { stop: true, directives: true })).toMatchObject({ block: false });
     await hook.request("event", { kind: "session_start" });
-    expect(await hook.request("inject")).toMatchObject({ intro: "me/main" });
+    expect(await hook.request("inject")).toMatchObject({ intro: "local/main" });
     expect(await hook.request("inject")).not.toHaveProperty("brief");
   });
 

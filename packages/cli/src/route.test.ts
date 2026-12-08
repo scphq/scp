@@ -335,7 +335,7 @@ describe.skipIf(!swarmBinary)("the native swarm", () => {
     const spawned = await cli(["--as", "lane", "set-title", "routed"], { ...env(), SCP_ROUTE_EXEC: "spawn" })
     const ts = await cli(["--as", "lane", "set-title", "routed"], { ...env(), SCP_NATIVE_TS: "*" })
     for (const run of [execve, spawned]) expect(run).toMatchObject({ out: ts.out, err: ts.err, code: 0 })
-    expect(ts.out).toBe("me/lane: title routed\n")
+    expect(ts.out).toBe("local/lane: title routed\n")
     expect(logLines(log)).toEqual(["set-title native execve", "set-title native run", "set-title native spawn", "set-title native run", "set-title ts forced"])
   })
 

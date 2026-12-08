@@ -175,10 +175,10 @@ test("a background session's tool shell keeps its identity when ps prints over 1
     const result = JSON.parse(line) as Record<string, { code?: number; out?: string } | string>
     expect(result.hook).toMatchObject({ code: 0 })
     expect(result.whoami).toMatchObject({ code: 0 })
-    expect((result.whoami as { out: string }).out).toContain("me/worker")
+    expect((result.whoami as { out: string }).out).toContain("local/worker")
     expect(result.spawned).toMatchObject({ code: 0 })
     expect(result.relaySpawn).not.toContain('"isError":true')
-    const worker = broker.core.list({ all: true }).find((e) => e.address === "me/worker")!
+    const worker = broker.core.list({ all: true }).find((e) => e.address === "local/worker")!
     let mail = ""
     for (const deadline = Date.now() + 20_000; !(mail.includes("alpha") && mail.includes("beta")) && Date.now() < deadline; await Bun.sleep(100))
       mail = JSON.stringify(broker.core.inbox(worker.id))

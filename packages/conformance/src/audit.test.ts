@@ -3,7 +3,7 @@ import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 import { rpc, Wire } from "./wire";
 
 type Audit = { id: number; event: string; endpoint: string | null; ref: string | null; detail: Record<string, unknown> };
-const view = (handle: string) => ({ address: `me/${handle}`, kind: "agent", harness: "cli", presence: "online", tree: handle, parent_ep: null, depth: 0 });
+const view = (handle: string) => ({ address: `local/${handle}`, kind: "agent", harness: "cli", presence: "online", tree: handle, parent_ep: null, depth: 0 });
 
 describe.each(targetNames)("%s hub audit log", (name) => {
   if (!enabled(name)) {

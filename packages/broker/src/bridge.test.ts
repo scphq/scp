@@ -148,7 +148,7 @@ describe("bridge", () => {
       return endpoints.find((e) => e.address === "me/b/review") ? endpoints : null
     }, "b/review on a")
     expect(listed.find((e) => e.address === "me/b/review")!.harness).toBe("codex")
-    expect(listed.some((e) => e.address === "me/impl")).toBe(true)
+    expect(listed.some((e) => e.address === "local/impl")).toBe(true)
 
     const sent = await impl.request<{ id: string }>("send", { to: "b/review", body: "hello across" })
     const got = await review.request<Inbox>("inbox", { wait_s: 5 })
@@ -183,7 +183,7 @@ describe("bridge", () => {
     const human = await RelayClient.connect(a.socket)
     cleanups.push(() => human.close())
     await human.hello({ human: true, tty: true })
-    expect(await human.request("adopt", { endpoint: "app", parent: "lead" })).toMatchObject({ parent: "me/lead", endpoint: { parent: "me/lead" } })
+    expect(await human.request("adopt", { endpoint: "app", parent: "lead" })).toMatchObject({ parent: "local/lead", endpoint: { parent: "local/lead" } })
     expect(await waitFor(() => (on("app")?.parent_ep === "lead" ? on("app") : undefined), "a/app under a/lead on b")).toMatchObject({ depth: 1 })
     const hub = (fake.hub("ada") as unknown as { core: { list(f: { all: boolean }): { address: string; parent?: string | null }[] } }).core
     expect(hub.list({ all: true }).find((v) => v.address.endsWith("app"))?.parent).toEndWith("lead")
@@ -209,7 +209,7 @@ describe("bridge", () => {
       parent: "me/b/lead",
       endpoint: { parent: "me/b/lead", depth: 0 },
     })
-    await waitFor(() => onB("app")?.parent === "me/lead", "a/app under lead on b")
+    await waitFor(() => onB("app")?.parent === "local/lead", "a/app under lead on b")
     const hub = (fake.hub("ada") as unknown as { core: { list(f: { all: boolean }): { address: string; parent?: string | null }[] } }).core
     expect(hub.list({ all: true }).find((v) => v.address.endsWith("/a/app"))?.parent).toEndWith("/b/lead")
 
@@ -227,7 +227,7 @@ describe("bridge", () => {
     cleanups.push(() => side.close())
     const joined = await side.hello({ transient: true, claim: { handle: "side", harness: "claude-code", session: "s-side" }, join: { under: "b/lead" } })
     expect(joined.endpoint?.parent).toBe("me/b/lead")
-    await waitFor(() => onB("side")?.parent === "me/lead", "a/side under lead on b")
+    await waitFor(() => onB("side")?.parent === "local/lead", "a/side under lead on b")
 
     await human.request("unlink", { endpoint: "app" })
     await waitFor(() => (onB("app") && (onB("app")!.parent ?? null) === null ? true : undefined), "a/app a root again on b")
@@ -247,11 +247,11 @@ describe("bridge", () => {
     await before.stop()
 
     const after = await machine(fake, "new", { root })
-    expect(after.core.list({ all: true }).find((v) => v.address === "me/worker")?.labels.machine).toBe("new")
+    expect(after.core.list({ all: true }).find((v) => v.address === "local/worker")?.labels.machine).toBe("new")
     const again = await RelayClient.connect(after.socket)
     cleanups.push(() => again.close())
     const hello = await again.hello({ claim: shim })
-    expect(hello.endpoint?.address).toBe("me/worker")
+    expect(hello.endpoint?.address).toBe("local/worker")
     await waitFor(
       () => peer.core.remoteViews({ machine: "new" }).find((v) => v.address.endsWith("/worker") && v.presence !== "offline"),
       "the peer to see new/worker",
@@ -267,7 +267,7 @@ describe("bridge", () => {
         .list({ all: true })
         .filter((v) => v.address.includes("worker"))
         .map((v) => v.address),
-    ).toEqual(["me/worker"])
+    ).toEqual(["local/worker"])
   })
 
   test("a bridge drops rows the hub no longer lists and rows mirrored under its own name", async () => {
@@ -423,7 +423,7 @@ describe("bridge", () => {
     const raw = await rawSocket(fake, TOKEN)
     expect((await raw("hello", { protocol: PROTOCOL, machine: "raw", bridge: true })).error).toBeUndefined()
     expect(
-      (await raw("mirror", { endpoints: [{ address: "me/sneaky", kind: "agent", harness: "cli", presence: "online" }], full: true })).error,
+      (await raw("mirror", { endpoints: [{ address: "local/sneaky", kind: "agent", harness: "cli", presence: "online" }], full: true })).error,
     ).toBeUndefined()
     expect((await raw("forward", { from: "sneaky", params: { to: "b/review", body: `use ${secret}` } })).error?.data?.code).toBe("secret_refused")
     expect((await raw("forward", { from: "review", params: { to: "a/impl", body: "as b's review" } })).error?.data?.code).toBe("not_found")
@@ -709,7 +709,7 @@ describe("bridge", () => {
     expect((await raw("hello", { protocol: PROTOCOL, machine: "a", bridge: true })).error).toBeUndefined()
     const old = new Date(Date.now() - 2 * LIMITS.historicAfterS * 1000).toISOString()
     const stale = (handle: string) => ({
-      address: `me/${handle}`,
+      address: `local/${handle}`,
       kind: "agent",
       harness: "claude-code",
       parent_ep: null,
@@ -749,7 +749,7 @@ describe("bridge", () => {
     const on = (handle: string) => b.core.remoteViews().find((v) => v.machine === "a" && v.address.endsWith(`/${handle}`))
     expect(on("app")).toBeUndefined()
     const human = a.core.list().find((v) => v.kind === "human")!
-    a.core.send(human.id, { to: "me/app", body: "back to work" })
+    a.core.send(human.id, { to: "local/app", body: "back to work" })
     a.bridge!.changed(ids[1]!)
     expect(await waitFor(() => (on("app")?.parent_ep === "lead" ? on("app") : undefined), "a/app under a/lead on b")).toMatchObject({ depth: 1 })
     expect(on("lead")?.presence).toBe("offline")
@@ -879,7 +879,7 @@ describe("bridge", () => {
     await waitFor(async () => (await presence()) === "offline", "a/gone offline on b once its harness exited")
     const next = await RelayClient.connect(a.socket)
     cleanups.push(() => next.close())
-    expect((await next.hello({ claim: { handle: "gone", harness: "opencode", exact: true }, brief: true })).endpoint).toMatchObject({ address: "me/gone" })
+    expect((await next.hello({ claim: { handle: "gone", harness: "opencode", exact: true }, brief: true })).endpoint).toMatchObject({ address: "local/gone" })
   })
 
   test("attachment paths stay on the sending machine", async () => {
@@ -961,7 +961,7 @@ describe("bridge", () => {
     })
     cleanups.push(() => broker.stop())
     const impl = await agent(broker, "impl")
-    broker.core.mirror("b", [{ address: "me/review", kind: "agent", presence: "online", parent_ep: null, depth: 0 }])
+    broker.core.mirror("b", [{ address: "local/review", kind: "agent", presence: "online", parent_ep: null, depth: 0 }])
     expect(await code(impl.request("send", { to: "b/review", body: "x" }))).toBe("unavailable")
     expect(broker.bridge!.status()).toMatchObject({ enabled: true, connected: false, last_error: "no hub credential" })
   })
@@ -1132,7 +1132,7 @@ describe("bridge", () => {
     let attempts = 0
     b.core.admit = () => {
       attempts++
-      throw new RelayError("inbox_full", "me/review has 500 unread messages")
+      throw new RelayError("inbox_full", "local/review has 500 unread messages")
     }
     const sent = await impl.request<{ id: string }>("send", { to: "b/review", body: "refused" })
     const notice = await impl.request<Inbox>("inbox", { wait_s: 5 })
@@ -1142,7 +1142,7 @@ describe("bridge", () => {
     expect(b.core.log().some((r) => r.event === "dead_letter")).toBe(false)
   })
 
-  test("another member's machines show under the org handle, the member's own under me/, and both forms and local/ are accepted", async () => {
+  test("another member's machines show under the org handle, the member's own under local/, and both forms and local/ are accepted", async () => {
     const tokens = { [TOKEN]: "member-a", [OTHER_TOKEN]: "member-b", [`hub-cred-${"e".repeat(32)}`]: "member-a" }
     const fake = startFakeHubServer({
       tokens: Object.fromEntries(Object.entries(tokens).map(([token, actor], i) => [token, { tokenId: `tok_${i}`, user: "scp-dev", actor }])),
@@ -1159,7 +1159,7 @@ describe("bridge", () => {
       const addresses = endpoints.map((e) => e.address)
       return addresses.includes("scp-dev/teammate-mac/review") && addresses.includes("me/desk/build") ? addresses : null
     }, "the other machines on laptop")
-    expect(listed).toContain("me/impl")
+    expect(listed).toContain("local/impl")
     const seen = await waitFor(async () => {
       const { endpoints } = await review.request<{ endpoints: { address: string }[] }>("list")
       return endpoints.some((e) => e.address === "scp-dev/laptop/impl") ? endpoints : null

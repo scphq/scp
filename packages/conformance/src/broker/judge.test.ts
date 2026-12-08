@@ -30,7 +30,7 @@ brokerSuite("broker judge and hold review", (start) => {
     expect(await inbox(b)).toEqual([]);
     const human = await broker.human();
     const listed = await human.request<{ holds: { id: string; from: string; state: string }[] }>("holds");
-    expect(listed.holds).toMatchObject([{ id, from: "me/a", state: "held" }]);
+    expect(listed.holds).toMatchObject([{ id, from: "local/a", state: "held" }]);
     expect(JSON.stringify(listed)).not.toContain(suspect);
     expect(await human.request("hold_show", { id })).toMatchObject({ body: suspect, source: "prefilter", state: "held" });
     for (const wire of [a, b, await broker.human(false)]) {
@@ -43,14 +43,14 @@ brokerSuite("broker judge and hold review", (start) => {
         expect(await refusal(wire.request(method, params))).toBe("unauthorized");
     }
     const released = await human.request<Sent>("hold_release", { id });
-    expect(released.deliveries.map((delivery) => delivery.address)).toEqual(["me/b"]);
-    expect((await inbox(b)).map((message) => [message.from.address, message.body.text])).toEqual([["me/a", suspect]]);
+    expect(released.deliveries.map((delivery) => delivery.address)).toEqual(["local/b"]);
+    expect((await inbox(b)).map((message) => [message.from.address, message.body.text])).toEqual([["local/a", suspect]]);
     expect(
       (await inbox(a)).map((message) => [message.from.address, message.kind, message.body.text.includes(id), message.body.text.includes("released")]),
-    ).toEqual([["me/relay", "status", true, true]]);
+    ).toEqual([["local/relay", "status", true, true]]);
     expect(await refusal(human.request("hold_release", { id }))).toBe("not_found");
     const shown = await human.request("hold_show", { id });
-    expect(shown).toMatchObject({ state: "released", by: "me/" });
+    expect(shown).toMatchObject({ state: "released", by: "local/" });
     expect(shown).not.toHaveProperty("body");
     const audit = await rows(human);
     expect(audit.map((row) => row.event)).toEqual(["judge_hold", "judge_override"]);
@@ -130,7 +130,7 @@ brokerSuite("broker judge and hold review", (start) => {
     const c = await broker.agent("c");
     expect((await a.request<Sent>("send", { to: "b", body: suspect })).held?.side).toBe("local");
     expect((await c.request<Sent>("send", { to: "b", body: suspect })).held).toBeUndefined();
-    expect((await inbox(b)).map((message) => message.from.address)).toEqual(["me/c"]);
+    expect((await inbox(b)).map((message) => message.from.address)).toEqual(["local/c"]);
   });
 
   test("a hold takes only a valid ttl_s", async () => {

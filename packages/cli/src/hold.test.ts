@@ -97,7 +97,7 @@ describe("a held worker's resume", () => {
   })
 
   test("a durable ref parses only as spawn wrote it, fits the wake ref cap and holds no credential", () => {
-    const ref = { harness: "codex", session: "019a-s", cwd: "/w", argv: ["/bin/codex", "exec", "resume", "019a-s"], idle_s: 1800, parent: "me/lead" }
+    const ref = { harness: "codex", session: "019a-s", cwd: "/w", argv: ["/bin/codex", "exec", "resume", "019a-s"], idle_s: 1800, parent: "local/lead" }
     expect(parseHoldRef(JSON.stringify(ref))).toEqual(ref as never)
     expect(parseHoldRef(JSON.stringify({ ...ref, idle_s: null }))?.idle_s).toBeNull()
     for (const bad of [
@@ -115,7 +115,7 @@ describe("a held worker's resume", () => {
     expect(refProblem(JSON.stringify({ ...ref, argv: ["codex", "-c", "token=ghp_aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2y"] }))).toContain("credential")
     const grok = firstRun(["grok", "-p", "remember this"], uuid)
     const argv = ["/opt/homebrew/bin/grok", ...resumeBase(["grok", "-p", "remember this"], grok.session!)!.slice(1)]
-    const held = { harness: "grok", session: grok.session, cwd: `/${"d".repeat(120)}`, argv, idle_s: 600, parent: `me/${"p".repeat(60)}` }
+    const held = { harness: "grok", session: grok.session, cwd: `/${"d".repeat(120)}`, argv, idle_s: 600, parent: `local/${"p".repeat(60)}` }
     expect(refProblem(JSON.stringify(held))).toBeUndefined()
     expect(parseHoldRef(JSON.stringify(held))).toEqual(held as never)
   })
@@ -132,8 +132,8 @@ describe("a held worker's resume", () => {
         thread: "thr_x",
         reply_to: null,
         kind: "message",
-        from: { address: relation ? "me/lead" : "me/peer", endpoint: "ep", user: "me", auth: "local-uid", claims: { harness: null, model: null } },
-        to: "me/w",
+        from: { address: relation ? "local/lead" : "local/peer", endpoint: "ep", user: "me", auth: "local-uid", claims: { harness: null, model: null } },
+        to: "local/w",
         body: { text, mime: "text/plain" },
         data_class: "public",
         attachments: [],

@@ -23,7 +23,7 @@ brokerSuite("broker identity", (start) => {
     const broker = await start();
     const a = await broker.agent("app");
     const b = await broker.agent("app");
-    expect(b.address).toBe("me/app-2");
+    expect(b.address).toBe("local/app-2");
     expect(a.hello.token).toMatch(/^kre_[0-9a-f]{64}$/);
     const resumed = await broker.wire();
     expect((await resumed.hello({ resume: a.hello.token })).endpoint?.id).toBe(a.id);
@@ -35,11 +35,11 @@ brokerSuite("broker identity", (start) => {
     const a = await broker.agent("app", "claude-code", {}, session(1));
     const peer = await broker.agent("peer");
     const sent = await peer.request<{ thread: string }>("send", { to: "app", body: "before" });
-    expect(await a.request("rename", { handle: "lead" })).toMatchObject({ id: a.id, address: "me/lead" });
+    expect(await a.request("rename", { handle: "lead" })).toMatchObject({ id: a.id, address: "local/lead" });
     expect(await a.request("inbox")).toMatchObject({ messages: [{ body: { text: "before" }, thread: sent.thread }] });
     expect(await peer.request("send", { to: "lead", body: "after", thread: sent.thread })).toMatchObject({ thread: sent.thread });
     expect(await refusal(peer.request("send", { to: "app", body: "gone" }))).toBe("not_found");
-    expect((await broker.hook({ handle: "app", ...session(1) })).hello.endpoint).toMatchObject({ id: a.id, address: "me/lead" });
+    expect((await broker.hook({ handle: "app", ...session(1) })).hello.endpoint).toMatchObject({ id: a.id, address: "local/lead" });
   });
 
   test("rename rewrites endpoint selectors", async () => {
@@ -59,7 +59,7 @@ brokerSuite("broker identity", (start) => {
     for (const handle of ["peer", "relay", "me", "_human", "Bad Name", ""]) {
       expect(await refusal(a.request("rename", { handle }))).toBe("invalid_params");
     }
-    expect(await a.request("whoami")).toMatchObject({ address: "me/app" });
+    expect(await a.request("whoami")).toMatchObject({ address: "local/app" });
   });
 
   // The claiming socket keeps the endpoint online after leave (SPEC 6.12).
@@ -96,12 +96,12 @@ brokerSuite("broker identity", (start) => {
     const join = await broker.wire();
     const joined = (await join.hello({ transient: true, claim: { handle: "app", harness: "claude-code" }, join: {} })).endpoint!;
     await join.close();
-    expect(joined).toMatchObject({ id: a.id, address: "me/app" });
+    expect(joined).toMatchObject({ id: a.id, address: "local/app" });
     expect(await presence(a.id)).not.toBe("offline");
     const log = await human.request<{ rows: { event: string; endpoint: string | null; detail: Record<string, unknown> }[] }>("log");
     expect(log.rows.filter((row) => row.event === "join").map((row) => row.detail)).toEqual([{ handle: "app" }]);
     const fresh = await broker.agent("app");
-    expect(fresh.address).toBe("me/app-2");
+    expect(fresh.address).toBe("local/app-2");
     expect(await fresh.request("inbox")).toMatchObject({ messages: [] });
   });
 
@@ -114,10 +114,10 @@ brokerSuite("broker identity", (start) => {
     );
     const wire = await broker.wire();
     const hello = await wire.hello({ transient: true, claim: { handle: "app", harness: "claude-code", ...session(1) }, join: { handle: "lead" } });
-    expect(hello.endpoint?.address).toBe("me/lead");
+    expect(hello.endpoint?.address).toBe("local/lead");
     expect((await broker.hook({ handle: "app", ...session(1) })).hello.endpoint?.id).toBe(hello.endpoint?.id);
     const human = await broker.human();
-    expect((await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.map((e) => e.address)).not.toContain("me/app");
+    expect((await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.map((e) => e.address)).not.toContain("local/app");
   });
 
   test("a join, rename and leave leave the session marker that hooks and the MCP shim read before they claim", async () => {
@@ -150,7 +150,7 @@ brokerSuite("broker identity", (start) => {
     expect(await refusal(worker.request("rename", { handle: "w2" }))).toBe("scope_refused");
     expect(await refusal(worker.request("leave"))).toBe("scope_refused");
     expect(await refusal(lead.request("rename", { endpoint: "worker", handle: "w2" }))).toBe("scope_refused");
-    expect(await (await broker.human()).request("rename", { endpoint: "worker", handle: "w2" })).toMatchObject({ id: worker.id, address: "me/w2" });
+    expect(await (await broker.human()).request("rename", { endpoint: "worker", handle: "w2" })).toMatchObject({ id: worker.id, address: "local/w2" });
     expect(await refusal((await broker.human(false)).request("rename", { endpoint: "w2", handle: "w3" }))).toBe("scope_refused");
   });
 
@@ -158,7 +158,7 @@ brokerSuite("broker identity", (start) => {
     const broker = await start({ policy: { rules: [], defaults: { rename: "self" } } });
     await broker.agent("lead", "codex", {}, session(1));
     const w = await broker.agent("w", "codex", {}, { ...session(2), lineage: [key(2), key(1)] });
-    expect(await w.request("rename", { handle: "named" })).toMatchObject({ id: w.id, address: "me/named" });
+    expect(await w.request("rename", { handle: "named" })).toMatchObject({ id: w.id, address: "local/named" });
   });
 
   test("an exact claim refuses another live harness and binds from the session's own shell", async () => {
@@ -221,20 +221,20 @@ brokerSuite("broker identity", (start) => {
     const worker = (pid: number) => ({ process: key(pid), session: key(pid), lineage: [key(pid), key(3)] });
     const w1 = await broker.agent("w1", "claude-code", {}, { ...worker(4), grant: await grant("w1") });
     const w2 = await broker.agent("w2", "claude-code", {}, { ...worker(6), grant: await grant("w2") });
-    expect([w1.hello.endpoint?.parent, w2.hello.endpoint?.parent]).toEqual(["me/lead", "me/lead"]);
+    expect([w1.hello.endpoint?.parent, w2.hello.endpoint?.parent]).toEqual(["local/lead", "local/lead"]);
     const shell = async (handle: string) =>
       (await broker.wire()).hello({ claim: { handle, exact: true, harness: "cli", lineage: [key(50), key(4), key(3)] }, self: [key(50), key(4)], brief: true });
     for (const handle of ["lead", "w2", "peer"]) expect(await refusal(shell(handle))).toBe("unauthorized");
-    expect(await refusal(w1.request("send", { to: "lead", body: "spoofed", from: "me/lead" }, { unchecked: true }))).toBe("invalid_params");
+    expect(await refusal(w1.request("send", { to: "lead", body: "spoofed", from: "local/lead" }, { unchecked: true }))).toBe("invalid_params");
     const fresh = (await shell("lead-placeholder")).endpoint;
-    expect(fresh).toMatchObject({ address: "me/lead-placeholder", parent: "me/w1" });
+    expect(fresh).toMatchObject({ address: "local/lead-placeholder", parent: "local/w1" });
     const human = await broker.human();
     const views = (await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints;
     for (const [id, address] of [
-      [lead.id, "me/lead"],
-      [w2.id, "me/w2"],
-      [peer.id, "me/peer"],
-      [w1.id, "me/w1"],
+      [lead.id, "local/lead"],
+      [w2.id, "local/w2"],
+      [peer.id, "local/peer"],
+      [w1.id, "local/w1"],
     ])
       expect(views.find((e) => e.id === id)?.address).toBe(address);
     expect(await lead.request("inbox")).toMatchObject({ messages: [] });
@@ -253,7 +253,7 @@ brokerSuite("broker identity state", (start) => {
       async () => (await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.find((e) => e.id === a.id)?.presence === "offline",
       "worker offline",
     );
-    expect((await broker.agent("worker", "grok")).address).toBe("me/worker-2");
+    expect((await broker.agent("worker", "grok")).address).toBe("local/worker-2");
     const back = await broker.agent("worker", "codex");
     expect(back.id).toBe(a.id);
     expect(await back.request("inbox")).toMatchObject({ messages: [{ body: { text: "hello" } }] });
@@ -283,8 +283,8 @@ brokerSuite("broker identity state", (start) => {
     const observer = await broker.observer();
     expect(observer.hello.endpoint).toBeNull();
     expect(await refusal(observer.request("whoami"))).toBe("unauthorized");
-    expect(await refusal(observer.request("send", { to: "me/", body: "no" }))).toBe("unauthorized");
-    expect((await broker.human()).hello.endpoint).toMatchObject({ address: "me/", kind: "human" });
+    expect(await refusal(observer.request("send", { to: "local/", body: "no" }))).toBe("unauthorized");
+    expect((await broker.human()).hello.endpoint).toMatchObject({ address: "local/", kind: "human" });
   });
 
   test("status notes collapse whitespace and preserve unspecified state or note", async () => {
@@ -304,8 +304,8 @@ brokerSuite("broker identity state", (start) => {
     await broker.agent("b", "grok");
     const human = await broker.human();
     const listed = await human.request<{ endpoints: View[] }>("list", { harness: "codex", kind: "agent", presence: "online" });
-    expect(listed.endpoints).toMatchObject([{ address: "me/a", harness: "codex", cwd: "/repo", model: "model-a", labels: { machine: "other", lane: "x" } }]);
-    expect((await human.request<{ endpoints: View[] }>("list", { kind: "human" })).endpoints.map((e) => e.address)).toEqual(["me/"]);
+    expect(listed.endpoints).toMatchObject([{ address: "local/a", harness: "codex", cwd: "/repo", model: "model-a", labels: { machine: "other", lane: "x" } }]);
+    expect((await human.request<{ endpoints: View[] }>("list", { kind: "human" })).endpoints.map((e) => e.address)).toEqual(["local/"]);
   });
 
   test("an exact CLI identity joins repeatedly and keeps its original resume token", async () => {
@@ -329,7 +329,7 @@ brokerSuite("broker identity state", (start) => {
     const before = await broker.observer({ lineage: [processKey], harness_session: "thread-b" });
     expect(await refusal(before.request("rules"))).toBe("unauthorized");
     const b = await thread("thread-b");
-    expect(b.hello.endpoint?.address).toBe("me/codex-app-2");
+    expect(b.hello.endpoint?.address).toBe("local/codex-app-2");
     await b.request("event", { kind: "tool", session_id: "thread-b" });
     const shell = await broker.observer({ self: [processKey], lineage: [processKey], harness_session: "thread-b" });
     expect(shell.hello.endpoint?.id).toBe(b.hello.endpoint!.id);
@@ -351,8 +351,8 @@ brokerSuite("broker identity state", (start) => {
     const fresh = await broker.agent("fresh", "codex");
     expect(await refusal(fresh.request("rename", { handle: "old", take_over: true }))).toBe("scope_refused");
     expect(await refusal((await broker.human(false)).request("rename", { endpoint: "fresh", handle: "old", take_over: true }))).toBe("scope_refused");
-    expect(await human.request("rename", { endpoint: "fresh", handle: "old", take_over: true })).toMatchObject({ id: fresh.id, address: "me/old" });
-    expect(await child.request("whoami")).toMatchObject({ parent: "me/old", depth: 1 });
+    expect(await human.request("rename", { endpoint: "fresh", handle: "old", take_over: true })).toMatchObject({ id: fresh.id, address: "local/old" });
+    expect(await child.request("whoami")).toMatchObject({ parent: "local/old", depth: 1 });
     expect(await fresh.request("inbox")).toMatchObject({ messages: [{ body: { text: "kept" } }] });
   });
 
@@ -362,7 +362,7 @@ brokerSuite("broker identity state", (start) => {
     await broker.agent("other", "codex", {}, session(9));
     const { token } = await lead.request<{ token: string }>("grant", { name: "w1", scope: "parent" });
     const worker = await broker.agent("w1", "codex", {}, { ...session(4), grant: token });
-    expect(worker.hello.endpoint).toMatchObject({ parent: "me/lead", depth: 1 });
+    expect(worker.hello.endpoint).toMatchObject({ parent: "local/lead", depth: 1 });
     const human = await broker.human();
     await worker.close();
     await waitFor(
@@ -370,11 +370,11 @@ brokerSuite("broker identity state", (start) => {
       "w1 offline",
     );
     const fresh = await broker.agent("fresh", "codex", {}, session(5));
-    expect(await fresh.request("send", { to: "other", body: "as a root" })).toMatchObject({ deliveries: [{ address: "me/other" }] });
-    expect(await human.request("rename", { endpoint: "fresh", handle: "w1", take_over: true })).toMatchObject({ id: fresh.id, address: "me/w1" });
-    expect(await fresh.request("whoami")).toMatchObject({ parent: "me/lead", depth: 1 });
+    expect(await fresh.request("send", { to: "other", body: "as a root" })).toMatchObject({ deliveries: [{ address: "local/other" }] });
+    expect(await human.request("rename", { endpoint: "fresh", handle: "w1", take_over: true })).toMatchObject({ id: fresh.id, address: "local/w1" });
+    expect(await fresh.request("whoami")).toMatchObject({ parent: "local/lead", depth: 1 });
     expect(await refusal(fresh.request("send", { to: "other", body: "past the grant's scope" }))).toBe("not_found");
-    expect(await fresh.request("send", { to: "lead", body: "to its parent" })).toMatchObject({ deliveries: [{ address: "me/lead" }] });
+    expect(await fresh.request("send", { to: "lead", body: "to its parent" })).toMatchObject({ deliveries: [{ address: "local/lead" }] });
     expect(await refusal(fresh.request("leave"))).toBe("scope_refused");
     expect((await human.request<{ rows: { event: string }[] }>("log", { scope: true })).rows.map((r) => r.event)).not.toContain("adopt");
   });
@@ -401,10 +401,10 @@ brokerSuite("broker resumed sessions", (start) => {
       );
       const extra = { ...session(1), harness_session: "resume-a" };
       const back = first === "hook" ? await broker.hook({ handle: "other", ...extra }) : await broker.agent("other", "claude-code", {}, extra);
-      expect(back.hello.endpoint).toMatchObject({ id: old.id, address: "me/lead", parent: "me/boss" });
+      expect(back.hello.endpoint).toMatchObject({ id: old.id, address: "local/lead", parent: "local/boss" });
       const own = await broker.observer({ self: [key(1)], lineage: [key(1)] });
       expect(await own.request("inbox")).toMatchObject({ messages: [{ body: { text: "while away" } }] });
-      expect(await worker.request("whoami")).toMatchObject({ parent: "me/lead" });
+      expect(await worker.request("whoami")).toMatchObject({ parent: "local/lead" });
       expect((await human.request<{ rows: { event: string }[] }>("log", { scope: true })).rows.some((r) => r.event === "scope_reset")).toBe(false);
     });
   }
@@ -430,7 +430,7 @@ brokerSuite("broker resumed sessions", (start) => {
   test("a hook reporting a session resumed in process rehomes its fresh endpoint onto the named one", async () => {
     const { broker, fresh } = await stranded(start);
     const resumed = await broker.hook({ handle: "other", ...session(1), harness_session: "resume-a" });
-    expect(resumed.hello.endpoint).toMatchObject({ id: fresh.id, address: "me/lead" });
+    expect(resumed.hello.endpoint).toMatchObject({ id: fresh.id, address: "local/lead" });
     expect(await fresh.request("inbox")).toMatchObject({ messages: [{ body: { text: "while away" } }] });
   });
 
@@ -441,7 +441,7 @@ brokerSuite("broker resumed sessions", (start) => {
     const daemon = (pid: number) => ({ process: key(pid), session: key(pid), lineage: [key(pid), key(3)], harness_session: "bg-a" });
     const hook = await broker.hook({ handle: "claude-app", ...daemon(process.pid) });
     const w1 = await broker.agent("w1", "claude-code", {}, { ...daemon(process.pid), grant: token });
-    expect(w1.hello.endpoint).toMatchObject({ address: "me/w1", parent: "me/lead" });
+    expect(w1.hello.endpoint).toMatchObject({ address: "local/w1", parent: "local/lead" });
     await hook.request("event", { kind: "tool", session_id: "bg-a" });
     await lead.request("send", { to: "w1", body: "while away" });
     await w1.close();
@@ -452,9 +452,9 @@ brokerSuite("broker resumed sessions", (start) => {
       "session offline",
     );
     const back = await broker.hook({ handle: "claude-app", ...daemon(1) });
-    expect(back.hello.endpoint).toMatchObject({ id: w1.id, address: "me/w1", parent: "me/lead" });
+    expect(back.hello.endpoint).toMatchObject({ id: w1.id, address: "local/w1", parent: "local/lead" });
     const shim = await broker.agent("claude-app", "claude-code", {}, daemon(1));
-    expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: "me/w1", parent: "me/lead" });
+    expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: "local/w1", parent: "local/lead" });
     expect(await shim.request("inbox")).toMatchObject({ messages: [{ body: { text: "while away" } }] });
   });
 
@@ -466,9 +466,9 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(await refusal((await broker.human(false)).request("relink", {}))).toBe("scope_refused");
     const pair = { endpoint: fresh.id, from: "other", to: "lead", by: "session" };
     expect(await human.request("relink", { dry_run: true })).toEqual({ relinked: [pair] });
-    expect(await fresh.request("whoami")).toMatchObject({ address: "me/other" });
+    expect(await fresh.request("whoami")).toMatchObject({ address: "local/other" });
     expect(await human.request("relink", {})).toMatchObject({ relinked: [pair] });
-    expect(await fresh.request("whoami")).toMatchObject({ address: "me/lead" });
+    expect(await fresh.request("whoami")).toMatchObject({ address: "local/lead" });
   });
 
   /** the ended lane of harness session lane-a on the derived `app`, or on `name` given, titled, with unread mail, under `boss` unless a root */
@@ -503,8 +503,8 @@ brokerSuite("broker resumed sessions", (start) => {
       expect(claimed).toMatchObject({ title: null, parent: null });
     }
     expect(await shim.request("inbox")).toMatchObject({ messages: [] });
-    expect(await listed()).toMatchObject({ address: "me/app", title: "the lane", parent: "me/boss" });
-    expect((await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.filter((e) => e.address === "me/app")).toHaveLength(1);
+    expect(await listed()).toMatchObject({ address: "local/app", title: "the lane", parent: "local/boss" });
+    expect((await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.filter((e) => e.address === "local/app")).toHaveLength(1);
   });
 
   for (const by of ["session", "origin"] as const) {
@@ -514,9 +514,9 @@ brokerSuite("broker resumed sessions", (start) => {
       expect(unrelated.id).not.toBe(old.id);
       const resumed = by === "session" ? { harness_session: "lane-a" } : { harness_session: "fork-a", harness_origin: "lane-a" };
       const back = await broker.agent("app", "claude-code", {}, { ...session(1), ...resumed, derived: true });
-      expect(back.hello.endpoint).toMatchObject({ id: old.id, address: "me/app", title: "the lane" });
+      expect(back.hello.endpoint).toMatchObject({ id: old.id, address: "local/app", title: "the lane" });
       expect(await back.request("inbox")).toMatchObject({ messages: [{ body: { text: "for the lane" } }] });
-      expect(await listed()).toMatchObject({ address: "me/app" });
+      expect(await listed()).toMatchObject({ address: "local/app" });
     });
   }
 
@@ -532,8 +532,8 @@ brokerSuite("broker resumed sessions", (start) => {
     await broker.hook({ handle: "app", ...fork });
     await Bun.sleep(5);
     const again = await broker.hook({ handle: "app", ...fork });
-    expect(again.hello.endpoint?.address).not.toBe("me/lead");
-    expect(await old.request("whoami")).toMatchObject({ id: old.id, address: "me/lead" });
+    expect(again.hello.endpoint?.address).not.toBe("local/lead");
+    expect(await old.request("whoami")).toMatchObject({ id: old.id, address: "local/lead" });
   });
 
   for (const via of ["claim", "join"] as const) {
@@ -550,19 +550,19 @@ brokerSuite("broker resumed sessions", (start) => {
       await human.request("send", { to: "lead", body: "while away" });
       const fork = { ...session(1), harness_session: "fork-a", harness_origin: "origin-a", harness_handoff: true };
       const started = await broker.hook({ handle: "app", ...fork });
-      expect(started.hello.endpoint).toMatchObject({ address: "me/app" });
+      expect(started.hello.endpoint).toMatchObject({ address: "local/app" });
       const parallel = await broker.hook({ handle: "side", ...session(2), harness_session: "fork-b", harness_origin: "origin-a" });
-      expect(parallel.hello.endpoint).toMatchObject({ address: "me/side" });
+      expect(parallel.hello.endpoint).toMatchObject({ address: "local/side" });
       await Bun.sleep(5);
       const moved = await broker.hook({ handle: "app", ...fork }, via === "join" ? { join: {} } : {});
-      expect(moved.hello.endpoint).toMatchObject({ id: started.hello.endpoint?.id, address: "me/lead" });
+      expect(moved.hello.endpoint).toMatchObject({ id: started.hello.endpoint?.id, address: "local/lead" });
       await waitFor(() => old.closed, "origin connection closed");
       expect((await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.find((e) => e.id === parallel.hello.endpoint?.id)).toMatchObject({
-        address: "me/side",
+        address: "local/side",
       });
-      expect(await worker.request("whoami")).toMatchObject({ parent: "me/lead" });
+      expect(await worker.request("whoami")).toMatchObject({ parent: "local/lead" });
       const shim = await broker.agent("app", "claude-code", {}, fork);
-      expect(shim.hello.endpoint).toMatchObject({ id: started.hello.endpoint?.id, address: "me/lead" });
+      expect(shim.hello.endpoint).toMatchObject({ id: started.hello.endpoint?.id, address: "local/lead" });
       expect(await shim.request("inbox")).toMatchObject({ messages: [{ body: { text: "while away" } }] });
     });
   }
@@ -573,11 +573,11 @@ brokerSuite("broker resumed sessions", (start) => {
     const hook = await broker.hook({ handle: "app", ...next, derived: true });
     await hook.request("event", { kind: "tool", session_id: "next-a" });
     const shim = await broker.agent("lane-a", "claude-code", {}, { ...next, harness_origin: "lane-a" });
-    expect(shim.hello.endpoint).toMatchObject({ id: old.id, address: "me/lane-a" });
+    expect(shim.hello.endpoint).toMatchObject({ id: old.id, address: "local/lane-a" });
     const again = await broker.hook({ handle: "app", ...next, derived: true });
-    expect(again.hello.endpoint).toMatchObject({ id: old.id, address: "me/lane-a" });
+    expect(again.hello.endpoint).toMatchObject({ id: old.id, address: "local/lane-a" });
     expect(await shim.request("inbox")).toMatchObject({ messages: [{ body: { text: "for the lane" } }] });
-    expect(await listed()).toMatchObject({ address: "me/lane-a", title: "the lane" });
+    expect(await listed()).toMatchObject({ address: "local/lane-a", title: "the lane" });
   });
 
   test("a resumed session given a name claims that name, never another lane's ended endpoint", async () => {
@@ -587,10 +587,10 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(hook.hello.endpoint?.id).not.toBe(old.id);
     await hook.request("event", { kind: "tool", session_id: "next-a" });
     const named = await broker.agent("renamed", "claude-code", {}, next);
-    expect(named.hello.endpoint).toMatchObject({ address: "me/renamed", title: null });
+    expect(named.hello.endpoint).toMatchObject({ address: "local/renamed", title: null });
     expect(named.id).not.toBe(old.id);
-    expect((await broker.hook({ handle: "app", ...next, derived: true })).hello.endpoint).toMatchObject({ id: named.id, address: "me/renamed" });
-    expect(await listed()).toMatchObject({ address: "me/app", title: "the lane" });
+    expect((await broker.hook({ handle: "app", ...next, derived: true })).hello.endpoint).toMatchObject({ id: named.id, address: "local/renamed" });
+    expect(await listed()).toMatchObject({ address: "local/app", title: "the lane" });
   });
 
   test("a colliding claim never displaces a live holder, connected or reporting from a running process", async () => {
@@ -607,7 +607,7 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(hook.hello.endpoint?.id).not.toBe(holder.id);
     const named = await broker.agent("lane-b", "claude-code", {}, { ...session(4), harness_session: "other-c" });
     expect(named.id).not.toBe(hooked.hello.endpoint?.id);
-    expect(await holder.request("whoami")).toMatchObject({ address: "me/app" });
+    expect(await holder.request("whoami")).toMatchObject({ address: "local/app" });
   });
 
   /** session `lane` of the harness daemon, its hooks' default claim first, its shim then taking back the named worker `lead` launched: the way a stopped worker resumes under a new id */
@@ -638,14 +638,14 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(left.hello.endpoint?.id).not.toBe(lane.id);
     await left.close();
     const back = await broker.agent("lane-a", "claude-code", {}, { ...fork, harness_session: "lane-2", harness_origin: "lane-1" });
-    expect(back.hello.endpoint).toMatchObject({ id: lane.id, address: "me/lane-a", parent: "me/lead" });
+    expect(back.hello.endpoint).toMatchObject({ id: lane.id, address: "local/lane-a", parent: "local/lead" });
     return { broker, lead, lane: back, pid: process.ppid };
   }
 
   test("a shell in a resumed session binds its named endpoint, never the default row its hooks left", async () => {
     const { broker, lane, pid } = await resumedLane(start);
     const shell = await broker.observer(walk(pid));
-    expect(shell.hello.endpoint).toMatchObject({ id: lane.id, address: "me/lane-a" });
+    expect(shell.hello.endpoint).toMatchObject({ id: lane.id, address: "local/lane-a" });
   });
 
   test("a worker spawned from a resumed session's shell sits under its named endpoint and its result reaches that endpoint", async () => {
@@ -653,7 +653,7 @@ brokerSuite("broker resumed sessions", (start) => {
     const shell = await broker.observer(walk(pid));
     const { token } = await shell.request<{ token: string }>("grant", { name: "lane-sol" });
     const worker = await broker.agent("lane-sol", "codex", {}, { ...session(40), lineage: [key(40), `pid:${pid}:conformance`], grant: token });
-    expect(worker.hello.endpoint).toMatchObject({ address: "me/lane-sol", parent: "me/lane-a" });
+    expect(worker.hello.endpoint).toMatchObject({ address: "local/lane-sol", parent: "local/lane-a" });
     await worker.request("send", { to: "lane-a", body: "finished" });
     expect(await lane.request("inbox")).toMatchObject({ messages: [{ body: { text: "finished" } }] });
   });
@@ -664,12 +664,12 @@ brokerSuite("broker resumed sessions", (start) => {
     const { token } = await lead.request<{ token: string }>("grant", { name: "lane-a", scope: "parent" });
     const pid = process.ppid;
     const lane = await broker.agent("lane-a", "claude-code", {}, { ...daemonSession(pid, "lane-1"), session: "shim-a", grant: token });
-    expect(lane.hello.endpoint).toMatchObject({ address: "me/lane-a", parent: "me/lead" });
+    expect(lane.hello.endpoint).toMatchObject({ address: "local/lane-a", parent: "local/lead" });
     const root = await broker.hook({ handle: "claude-app", derived: true, ...daemonSession(pid, "lane-1"), session: "hooks-a", lineage: [] });
     expect(root.hello.endpoint).toMatchObject({ parent: null });
     await root.request("event", { kind: "session_end" });
     await root.close();
-    expect((await broker.observer(walk(pid))).hello.endpoint).toMatchObject({ id: lane.id, address: "me/lane-a" });
+    expect((await broker.observer(walk(pid))).hello.endpoint).toMatchObject({ id: lane.id, address: "local/lane-a" });
   });
 
   test("a session's hook or shim at a default name passes by an ended row that has children", async () => {
@@ -699,7 +699,7 @@ brokerSuite("broker resumed sessions", (start) => {
     await old.close();
     const back = await broker.agent("muse-app", "muse", {}, { ...session(3), derived: true });
     expect(back.id).toBe(old.hello.endpoint!.id);
-    expect(await worker.request("whoami")).toMatchObject({ parent: "me/muse-app" });
+    expect(await worker.request("whoami")).toMatchObject({ parent: "local/muse-app" });
   });
 
   test("a default name's ended empty row of no session stays free, its unread mail does not pass", async () => {
@@ -738,12 +738,12 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(await refusal(broker.hook(claim))).toBe("not_found");
     expect((await broker.observer(walk(process.ppid))).hello.endpoint).toBeNull();
     const lane = await broker.agent("lane-a", "claude-code", {}, { ...daemonSession(process.ppid, "lane-1"), grant: token });
-    expect(lane.hello.endpoint).toMatchObject({ address: "me/lane-a", parent: "me/lead" });
+    expect(lane.hello.endpoint).toMatchObject({ address: "local/lane-a", parent: "local/lead" });
     expect((await broker.hook(claim)).hello.endpoint?.id).toBe(lane.id);
     expect((await broker.observer(walk(process.ppid))).hello.endpoint?.id).toBe(lane.id);
     const human = await broker.human();
     const { endpoints } = await human.request<{ endpoints: View[] }>("list", { all: true });
-    expect(endpoints.filter((view) => view.address.startsWith("me/claude-app"))).toEqual([]);
+    expect(endpoints.filter((view) => view.address.startsWith("local/claude-app"))).toEqual([]);
   });
 
   test("a join-only hook takes nothing by a default handle, and takes back its own session's row", async () => {
@@ -772,10 +772,10 @@ brokerSuite("broker resumed sessions", (start) => {
     const pushed = await first.request<{ messages: { seq: number }[]; hold: string }>("inbox", { offer: true });
     await first.request("injected", { seqs: pushed.messages.map((m) => m.seq), hold: pushed.hold });
     const second = await broker.agent("claude-app", "claude-code", { instance: "surface-2" }, surface("surface-a"));
-    expect(second.hello.endpoint).toMatchObject({ id: first.id, address: "me/lead", title: "the lead" });
+    expect(second.hello.endpoint).toMatchObject({ id: first.id, address: "local/lead", title: "the lead" });
     await waitFor(() => first.closed, "superseded connection closed");
-    expect(first.frames.filter((f) => f.method === "superseded").map((f) => f.params)).toEqual([{ endpoint: "me/lead" }]);
-    expect(await child.request("whoami")).toMatchObject({ parent: "me/lead" });
+    expect(first.frames.filter((f) => f.method === "superseded").map((f) => f.params)).toEqual([{ endpoint: "local/lead" }]);
+    expect(await child.request("whoami")).toMatchObject({ parent: "local/lead" });
     const unread = await second.request<{ messages: { body: { text: string } }[] }>("inbox");
     expect(unread.messages.map((m) => m.body.text)).toEqual(["offered", "pushed"]);
     const resumed = { resume: first.hello.token, instance: "surface-1", harness_session: "surface-a" };
@@ -783,7 +783,7 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(await refusal(broker.agent("claude-app", "claude-code", { instance: "surface-1" }, surface("surface-a")))).toBe("superseded");
     expect(await refusal(broker.agent("claude-app", "claude-code", {}, surface("surface-a")))).toBe("superseded");
     expect(second.closed).toBe(false);
-    expect(await second.request("whoami")).toMatchObject({ id: first.id, address: "me/lead" });
+    expect(await second.request("whoami")).toMatchObject({ id: first.id, address: "local/lead" });
   });
 
   test("a tool surface takes over the endpoint its session's hooks reported from an older surface that names no instance", async () => {
@@ -794,7 +794,7 @@ brokerSuite("broker resumed sessions", (start) => {
     await hook.close();
     await old.request("rename", { handle: "lead" });
     const next = await broker.agent("claude-app", "claude-code", { instance: "surface-2" }, surface("surface-a"));
-    expect(next.hello.endpoint).toMatchObject({ id: old.id, address: "me/lead" });
+    expect(next.hello.endpoint).toMatchObject({ id: old.id, address: "local/lead" });
     const other = await broker.agent("claude-app", "claude-code", { instance: "surface-3" }, surface("surface-b"));
     expect(other.id).not.toBe(old.id);
   });
@@ -818,7 +818,7 @@ brokerSuite("broker resumed sessions", (start) => {
       expect(wire.closed).toBe(false);
       expect(wire.frames.some((f) => f.method === "superseded")).toBe(false);
     }
-    expect(await first.request("whoami")).toMatchObject({ id: first.id, address: "me/lead" });
+    expect(await first.request("whoami")).toMatchObject({ id: first.id, address: "local/lead" });
   });
 
   test("a newer surface of the second harness session of a harness instance takes over that session's endpoint, never the first's", async () => {
@@ -845,7 +845,7 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(other.id).not.toBe(first.id);
     expect(await refusal(broker.agent("claude-app", "claude-code", {}, surface("surface-a")))).toBe("superseded");
     const back = await (await broker.wire()).hello({ resume: first.hello.token, instance: "surface-1", harness_session: "surface-a" });
-    expect(back.endpoint).toMatchObject({ id: first.id, address: "me/lead" });
+    expect(back.endpoint).toMatchObject({ id: first.id, address: "local/lead" });
   });
 
   test("a released endpoint is passed by for another harness session and for an older surface of the one its tool surface stored", async () => {
@@ -875,7 +875,7 @@ brokerSuite("broker resumed sessions", (start) => {
     expect(older.id).not.toBe(first.id);
     await older.close();
     const back = await broker.agent("claude-app", "claude-code", { instance: "surface-2" }, surface("surface-a"));
-    expect(back.hello.endpoint).toMatchObject({ id: first.id, address: "me/lead" });
+    expect(back.hello.endpoint).toMatchObject({ id: first.id, address: "local/lead" });
   });
 
   test("a hook's or an exact claim from the session's harness instance never supersedes its tool surface", async () => {
@@ -889,7 +889,7 @@ brokerSuite("broker resumed sessions", (start) => {
     await Bun.sleep(50);
     expect(first.closed).toBe(false);
     expect(first.frames.some((f) => f.method === "superseded")).toBe(false);
-    expect(await first.request("whoami")).toMatchObject({ id: first.id, address: "me/lead" });
+    expect(await first.request("whoami")).toMatchObject({ id: first.id, address: "local/lead" });
   });
 
   test("instance is an id", async () => {
@@ -927,7 +927,7 @@ brokerSuite(
       const old = daemon(harness.pid, "old-a");
       const oldHook = await broker.hook({ handle: "claude-app", derived: true, ...old });
       const w1 = await broker.agent("w1", "claude-code", {}, { ...old, grant: first.token });
-      expect(w1.hello.endpoint).toMatchObject({ address: "me/w1", parent: "me/lead" });
+      expect(w1.hello.endpoint).toMatchObject({ address: "local/w1", parent: "local/lead" });
       await oldHook.request("event", { kind: "tool", session_id: "old-a" });
       expect(await w1.request("hibernate", { wake: "vm", ref: revive("old-a") })).toMatchObject({ endpoint: { revivable: true } });
       await lead.request("send", { to: "w1", body: "before the respawn" });
@@ -951,24 +951,24 @@ brokerSuite(
         if (joinOnly) expect(await refusal(broker.hook(hookClaim))).toBe("not_found");
         else await broker.hook(hookClaim);
         const shim = await broker.agent("w1", "claude-code", {}, { ...fresh, grant: token });
-        expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: "me/w1", parent: "me/lead", depth: 1 });
+        expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: "local/w1", parent: "local/lead", depth: 1 });
         const me = await shim.request<Record<string, unknown>>("whoami");
         expect(me).toMatchObject({ presence: "online", wake: null });
         expect(me).not.toHaveProperty("revivable");
         expect(await shim.request("inbox")).toMatchObject({ messages: [{ body: { text: "steer for the new run" } }] });
         expect((await broker.hook({ handle: "claude-app", derived: true, ...fresh })).hello.endpoint?.id).toBe(w1.id);
         const views = (await lead.request<{ endpoints: View[] }>("list", { all: true })).endpoints;
-        const defaults = views.filter((view) => view.address.startsWith("me/claude-app"));
+        const defaults = views.filter((view) => view.address.startsWith("local/claude-app"));
         if (joinOnly) expect(defaults).toEqual([]);
         expect(defaults.filter((view) => view.presence !== "offline")).toEqual([]);
-        expect(views.filter((view) => view.address.startsWith("me/w1"))).toHaveLength(1);
+        expect(views.filter((view) => view.address.startsWith("local/w1"))).toHaveLength(1);
       });
 
     test("a respawn from a process key that shares the ended holder's pid is still a new incarnation", async () => {
       const { broker, lead, w1, token, harness } = await sleeping(start);
       const reused = { process: `pid:${harness.pid}`, session: `pid:${harness.pid}`, lineage: [`pid:${harness.pid}`], cwd: "/work", harness_session: "new-a" };
       const shim = await broker.agent("w1", "claude-code", {}, { ...reused, grant: token });
-      expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: "me/w1", parent: "me/lead" });
+      expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: "local/w1", parent: "local/lead" });
       expect(await shim.request("inbox")).toMatchObject({ messages: [] });
       const rows = (await lead.request<{ rows: { event: string; detail: Record<string, unknown> }[] }>("log", { scope: true })).rows;
       expect(rows.some((row) => row.event === "scope_reset")).toBe(true);
@@ -980,8 +980,8 @@ brokerSuite(
       expect(await refusal(broker.hook({ handle: "claude-app", derived: true, join_only: true, ...fresh }))).toBe("not_found");
       expect(await refusal(broker.agent("w1", "claude-code", {}, { ...fresh, grant: token }))).toBe("unauthorized");
       const views = (await lead.request<{ endpoints: View[] }>("list", { all: true })).endpoints;
-      expect(views.filter((view) => view.address.startsWith("me/w1") || view.address.startsWith("me/claude-app")).map((view) => view.id)).toEqual([w1.id]);
-      expect(await w1.request("whoami")).toMatchObject({ address: "me/w1", presence: "hibernated" });
+      expect(views.filter((view) => view.address.startsWith("local/w1") || view.address.startsWith("local/claude-app")).map((view) => view.id)).toEqual([w1.id]);
+      expect(await w1.request("whoami")).toMatchObject({ address: "local/w1", presence: "hibernated" });
       harness.kill();
     });
 
@@ -992,7 +992,7 @@ brokerSuite(
       expect(await refusal(broker.agent("w1", "claude-code", {}, { ...daemon(process.ppid, "new-a"), grant: token }))).toBe("unauthorized");
       const human = await broker.human();
       const views = (await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints;
-      expect(views.find((view) => view.address === "me/w1")).toMatchObject({ parent: "me/lead", revivable: true });
+      expect(views.find((view) => view.address === "local/w1")).toMatchObject({ parent: "local/lead", revivable: true });
     });
 
     test("a grant for a fresh name makes it under its issuer, its hooks first, as before", async () => {
@@ -1002,12 +1002,12 @@ brokerSuite(
       const fresh = daemon(process.ppid, "new-a");
       expect(await refusal(broker.hook({ handle: "claude-app", derived: true, join_only: true, ...fresh }))).toBe("not_found");
       const shim = await broker.agent("w2", "claude-code", {}, { ...fresh, grant: token });
-      expect(shim.hello.endpoint).toMatchObject({ address: "me/w2", parent: "me/lead" });
+      expect(shim.hello.endpoint).toMatchObject({ address: "local/w2", parent: "local/lead" });
       const plain = daemon(1, "new-b");
       const second = await lead.request<{ token: string }>("grant", { name: "w3", scope: "parent" });
       const hook = await broker.hook({ handle: "claude-app", derived: true, ...plain });
       const lane = await broker.agent("w3", "claude-code", {}, { ...plain, grant: second.token });
-      expect(lane.hello.endpoint).toMatchObject({ id: hook.hello.endpoint?.id, address: "me/w3", parent: "me/lead" });
+      expect(lane.hello.endpoint).toMatchObject({ id: hook.hello.endpoint?.id, address: "local/w3", parent: "local/lead" });
     });
   },
   { referenceWakers: true },

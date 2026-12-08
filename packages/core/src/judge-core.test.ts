@@ -95,7 +95,7 @@ describe("judge audit", () => {
       sha256: "ab",
       verdict: "redact",
       reason: "covert words",
-      to: ["me/b"],
+      to: ["local/b"],
       redacted: { n: 1, kinds: ["email"] },
     }
     core.auditJudge("judge_redact", a.id, "msg_1", detail)
@@ -109,7 +109,7 @@ describe("judge audit", () => {
       categories: ["pii"],
       sha256: "ab",
       verdict: "redact",
-      to: ["me/b"],
+      to: ["local/b"],
       redacted: { n: 1 },
     })
   })
@@ -118,6 +118,6 @@ describe("judge audit", () => {
     const { core, claim } = setup()
     const a = claim("a", 10)
     core.judgeNotice(a.id, "your held message was released")
-    expect(core.inbox(a.id).map((m) => [m.from.address, m.kind, m.body.text])).toEqual([["me/relay", "status", "your held message was released"]])
+    expect(core.inbox(a.id).map((m) => [m.from.address, m.kind, m.body.text])).toEqual([["local/relay", "status", "your held message was released"]])
   })
 })

@@ -100,7 +100,7 @@ describe.each(targetNames)("%s endpoint lists past one part", (name) => {
     const ada = await fresh.claim("ada");
     const seen = await waitFor(
       async () => {
-        const list = (await peers(ada)).filter((row) => row.address.startsWith("me/big/"));
+        const list = (await peers(ada)).filter((row) => /^[a-z0-9-]+\/big\//.test(row.address));
         return list.length === 6030 ? list : null;
       },
       "6030 rows of big on the fresh broker",
@@ -156,17 +156,17 @@ describe.each(targetNames)("%s endpoint lists past one part", (name) => {
     expect(frames.length).toBeGreaterThan(1);
     expect(frames.map((frame) => frame.full)).toEqual(frames.map((_, i) => i === 0));
     withinBounds(frames);
-    await waitFor(async () => (await peers(probe)).filter((row) => row.address.startsWith("me/big/")).length === 6030, "6030 rows on the linked broker", 60000);
+    await waitFor(async () => (await peers(probe)).filter((row) => /^[a-z0-9-]+\/big\//.test(row.address)).length === 6030, "6030 rows on the linked broker", 60000);
     await mirror(big, rows(5000, 30), "big-2");
     const shown = await waitFor(
       async () => {
-        const list = (await peers(probe)).filter((row) => row.address.startsWith("me/big/"));
+        const list = (await peers(probe)).filter((row) => /^[a-z0-9-]+\/big\//.test(row.address));
         return list.filter((row) => row.presence === "hibernated").length === 5000 ? list : null;
       },
       "5000 hibernated rows on the linked broker",
       60000,
     );
-    expect(shown.filter((row) => /^me\/big\/h5\d{3}$/.test(row.address)).every((row) => row.presence !== "hibernated")).toBe(true);
+    expect(shown.filter((row) => /^[a-z0-9-]+\/big\/h5\d{3}$/.test(row.address)).every((row) => row.presence !== "hibernated")).toBe(true);
     expect(shown.filter((row) => row.presence === "online")).toHaveLength(30);
   }, 180000);
 

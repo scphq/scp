@@ -70,7 +70,7 @@ function view(machine: string, i: number, now: number): Record<string, unknown> 
   const live = i % 10 === 0;
   const active = live ? now : now - (i % 3 === 0 ? 30 * 60_000 : 6 * HOUR);
   return {
-    address: `me/a${i}`,
+    address: `local/a${i}`,
     kind: "agent",
     harness: "claude-code",
     model: "opus",

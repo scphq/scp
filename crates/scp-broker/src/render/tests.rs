@@ -411,7 +411,7 @@ fn pointers_nudges_and_intros() {
     assert_eq!(
         nudge_text(&nudge, 2).as_deref(),
         Some(
-            "local/lead asked you something (aaaaaa); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.\nme/peer asked you something (bbbbbb); reply with relay_reply if it helps, otherwise stop.\nand 2 more."
+            "local/lead asked you something (aaaaaa); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.\nlocal/peer asked you something (bbbbbb); reply with relay_reply if it helps, otherwise stop.\nand 2 more."
         )
     );
     assert_eq!(nudge_text(&[], 0), None);
@@ -992,7 +992,7 @@ async fn a_stop_holds_with_nudges_and_confirms_them() {
     .await;
     assert_eq!(
         ran.context(),
-        "You have 1 unread relay message; call relay_inbox, or run swarm inbox from a shell, to read it. 1 relay request requires your reply: relay_reply, or from a shell swarm reply <id> <text>.\nme/lead asked you something (0lead1); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox."
+        "You have 1 unread relay message; call relay_inbox, or run swarm inbox from a shell, to read it. 1 relay request requires your reply: relay_reply, or from a shell swarm reply <id> <text>.\nlocal/lead asked you something (0lead1); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox."
     );
     assert_eq!(
         ran.sent("injected"),

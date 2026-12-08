@@ -97,21 +97,21 @@
         "event": "scope_migrate",
         "endpoint": "ep_old",
         "ref": null,
-        "detail": "{\"target\":\"me/worker\",\"lists\":[{\"list\":\"own rules\",\"dir\":\"in\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]},{\"list\":\"own rules\",\"dir\":\"out\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]},{\"list\":\"cap cap1\",\"dir\":\"out\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]}]}"
+        "detail": "{\"target\":\"local/worker\",\"lists\":[{\"list\":\"own rules\",\"dir\":\"in\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]},{\"list\":\"own rules\",\"dir\":\"out\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]},{\"list\":\"cap cap1\",\"dir\":\"out\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]}]}"
       },
       {
         "at": 1700000000000,
         "event": "scope_migrate",
         "endpoint": "ep_mixed",
         "ref": null,
-        "detail": "{\"target\":\"me/mixed\",\"lists\":[{\"list\":\"own rules\",\"dir\":\"out\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]}]}"
+        "detail": "{\"target\":\"local/mixed\",\"lists\":[{\"list\":\"own rules\",\"dir\":\"out\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]}]}"
       },
       {
         "at": 1700000000000,
         "event": "scope_migrate",
         "endpoint": "ep_old",
         "ref": null,
-        "detail": "{\"target\":\"me/worker\",\"grant\":true,\"lists\":[{\"list\":\"grant\",\"dir\":\"in\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]}]}"
+        "detail": "{\"target\":\"local/worker\",\"grant\":true,\"lists\":[{\"list\":\"grant\",\"dir\":\"in\",\"before\":[\"tree:self\"],\"after\":[\"tree:parent\",\"tree:descendants\"]}]}"
       },
       {
         "at": 1700000000000,

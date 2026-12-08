@@ -189,7 +189,7 @@ async function rawPeer(
     authenticated: () => authenticated,
     closeCode: () => closeCode,
     ready: () => waitFor(() => frames.some((frame) => frame.method === "records"), "raw peer authentication"),
-    record(endpoints: unknown[] = [{ address: "me/source", kind: "agent", harness: "test", presence: "online", parent_ep: null, depth: 0 }]) {
+    record(endpoints: unknown[] = [{ address: "local/source", kind: "agent", harness: "test", presence: "online", parent_ep: null, depth: 0 }]) {
       const record = signRecord(key, { v: 1, acct, machine: name, epoch, seq: ++seq, endpoints, cert })
       notify("records", { records: [record] })
       return record
@@ -374,7 +374,7 @@ describe("mesh brokers", () => {
     const wire = Buffer.concat(tapped).toString("latin1")
     expect(wire).toContain("mesh_hello")
     expect(wire).not.toContain("marker-6f1d-plaintext")
-    expect(wire).not.toContain("me/review")
+    expect(wire).not.toContain("local/review")
 
     const replayed = await rawPeer(b, account, "c")
     await replayed.ready()

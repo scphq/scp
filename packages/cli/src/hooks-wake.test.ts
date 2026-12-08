@@ -54,11 +54,11 @@ for (const mode of hookModes)
         const reply = await run(true)
         const output = JSON.parse(reply!).hookSpecificOutput
         expect(output.hookEventName).toBe("UserPromptSubmit")
-        expect(output.additionalContext).toContain('<relay-message from="me/peer"')
+        expect(output.additionalContext).toContain('<relay-message from="local/peer"')
         expect(output.additionalContext).toContain("wake-message")
         expect(printed).toEqual([reply!])
         expect(deadlines).toEqual([3000])
-        const endpoint = broker.core.list().find((e) => e.address === "me/idle")!
+        const endpoint = broker.core.list().find((e) => e.address === "local/idle")!
         expect(broker.core.inbox(endpoint.id)[0]!.shown_at).toEqual(expect.any(String))
         expect(await run(false)).toBeUndefined()
         expect(printed).toHaveLength(1)
@@ -66,7 +66,7 @@ for (const mode of hookModes)
 
       test("the waiter advertises that the OpenCode plugin wakes the session", async () => {
         const { broker, run } = await setup()
-        const wake = () => broker.core.list().find((e) => e.address === "me/idle")!.wake
+        const wake = () => broker.core.list().find((e) => e.address === "local/idle")!.wake
         expect(wake()).toBeNull()
         expect(await run(true)).toBeUndefined()
         expect(wake()).toBe(OPENCODE_WAKE)
@@ -74,7 +74,7 @@ for (const mode of hookModes)
 
       test("the waiter of a session that left advertises no wake", async () => {
         const { broker, env, run } = await setup()
-        const idle = () => broker.core.list().find((e) => e.address === "me/idle")!
+        const idle = () => broker.core.list().find((e) => e.address === "local/idle")!
         await run(true)
         broker.core.leaveSession({ kind: "endpoint", id: idle().id, auth: "session" })
         writeSessionMarker(env.SCP_DIR, `env:${env.SCP_SESSION}`, { joined: false, handle: "idle" })

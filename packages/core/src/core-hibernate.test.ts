@@ -42,10 +42,10 @@ describe("hibernate", () => {
     const { endpoint } = core.hibernate(self(lane.id), { wake: "vm-sleep", ref: "vm-42" })
     expect(endpoint).toMatchObject({ presence: "hibernated", wake: "hook:vm-sleep" })
     expect(core.list().find((e) => e.id === lane.id)).toMatchObject({ presence: "hibernated", wake: "hook:vm-sleep" })
-    expect(audit("hibernate")).toEqual([{ by: "me/lane", target: "me/lane", provider: "vm-sleep" }])
+    expect(audit("hibernate")).toEqual([{ by: "local/lane", target: "local/lane", provider: "vm-sleep" }])
     expect(JSON.stringify(audit("hibernate"))).not.toContain("vm-42")
     expect(core.hibernate(human, { endpoint: "lane", wake: "none" }).endpoint.presence).toBe("online")
-    expect(audit("unhibernate")).toEqual([{ by: "me/", target: "me/lane" }])
+    expect(audit("unhibernate")).toEqual([{ by: "local/", target: "local/lane" }])
     expect(core.whoami(lane.id).wake).toBeNull()
   })
 
@@ -59,7 +59,7 @@ describe("hibernate", () => {
     expect(code(() => core.hibernate({ kind: "endpoint", id: lane.id, auth: "lineage" }, { wake: "vm" }))).toBe("scope_refused")
     expect(code(() => core.hibernate(self(peer.id), { endpoint: "lane", wake: "vm" }))).toBe("scope_refused")
     expect(code(() => core.hibernate(human, { wake: "vm" }))).toBe("invalid_params")
-    expect(code(() => core.hibernate(human, { endpoint: "me/", wake: "vm" }))).toBe("invalid_params")
+    expect(code(() => core.hibernate(human, { endpoint: "local/", wake: "vm" }))).toBe("invalid_params")
     expect(core.hibernate(human, { endpoint: "lane", wake: "vm" }, { known: (p) => p === "vm" }).endpoint.presence).toBe("hibernated")
   })
 
@@ -71,11 +71,11 @@ describe("hibernate", () => {
     core.disconnect(lane.id)
     core.claim({ handle: "lane", harness: "codex", session: key(7), process: key(7) })
     expect(core.whoami(lane.id).presence).toBe("online")
-    expect(audit("wake_done")).toEqual([{ target: "me/lane", how: "claim" }])
+    expect(audit("wake_done")).toEqual([{ target: "local/lane", how: "claim" }])
     core.hibernate(self(lane.id), { wake: "vm" })
     core.event(lane.id, { kind: "session_start", summary: "resume" })
     expect(core.whoami(lane.id).presence).not.toBe("hibernated")
-    expect(audit("wake_done").at(-1)).toEqual({ target: "me/lane", how: "session_start" })
+    expect(audit("wake_done").at(-1)).toEqual({ target: "local/lane", how: "session_start" })
   })
 
   test("a send queues for it, marked hibernated; a live send refuses it", () => {
@@ -94,8 +94,8 @@ describe("hibernate", () => {
     core.send(peer.id, { to: "lane", body: "first secret-free body" })
     const sent = core.send(peer.id, { to: "lane", body: "UNIQUE-BODY-7731", kind: "request" })
     const job = core.wakeDue(lane.id)!
-    expect(job).toMatchObject({ address: "me/lane", handle: "lane", provider: "vm", ref: "vm-42", unread: 2 })
-    expect(job.message).toMatchObject({ id: sent.id, from: "me/peer", kind: "request", thread: sent.thread })
+    expect(job).toMatchObject({ address: "local/lane", handle: "lane", provider: "vm", ref: "vm-42", unread: 2 })
+    expect(job.message).toMatchObject({ id: sent.id, from: "local/peer", kind: "request", thread: sent.thread })
     expect(JSON.stringify(job)).not.toContain("UNIQUE-BODY")
     expect(core.wakeDue(lane.id)).toBeNull()
     clock.now += LIMITS.wakeDebounceS * 1000
@@ -165,7 +165,7 @@ describe("hibernate", () => {
     expect(core.send(peer.id, { to: "lane", body: "two" }).deliveries[0]).toMatchObject({ wake: "declined" })
     expect(core.wakeDue(lane.id)).toBeNull()
     core.send(other.id, { to: "lane", body: "three" })
-    expect(core.wakeDue(lane.id)?.message.from).toBe("me/other")
+    expect(core.wakeDue(lane.id)?.message.from).toBe("local/other")
     core.wakeResult(lane.id, { ok: false, declined: "policy", ms: 1, message: first.id })
     core.hibernate(self(lane.id), { wake: "vm" })
     expect(core.whoami(lane.id)).not.toHaveProperty("wake_declined")
@@ -182,7 +182,7 @@ describe("hibernate", () => {
     core.disconnect(gone.id)
     expect(code(() => core.hibernateAll(self(lane.id), { wake: "vm" }))).toBe("scope_refused")
     const { endpoints } = core.hibernateAll(human, { wake: "vm", ref: "box" })
-    expect(endpoints.map((e) => e.address).sort()).toEqual(["me/lane", "me/peer"])
+    expect(endpoints.map((e) => e.address).sort()).toEqual(["local/lane", "local/peer"])
     expect(endpoints.every((e) => e.presence === "hibernated")).toBe(true)
     expect(core.whoami(gone.id).presence).toBe("offline")
     expect(core.hibernateAll(human, { wake: "none" }).endpoints.map((e) => e.presence)).toEqual(["online", "online"])
@@ -194,9 +194,9 @@ describe("the broker's own tasks", () => {
   test("the broker hibernates a local agent and clears it, audited by broker; spawn, unknown providers and the human are refused", () => {
     const { core, lane, audit } = setup()
     expect(core.brokerHibernate(lane.id, { wake: "claude-bg", ref: "s-1" })).toMatchObject({ presence: "hibernated", wake: "hook:claude-bg" })
-    expect(audit("hibernate")).toEqual([{ by: "broker", target: "me/lane", provider: "claude-bg" }])
+    expect(audit("hibernate")).toEqual([{ by: "broker", target: "local/lane", provider: "claude-bg" }])
     expect(core.brokerHibernate(lane.id, { wake: "none" }).presence).toBe("online")
-    expect(audit("unhibernate")).toEqual([{ by: "broker", target: "me/lane" }])
+    expect(audit("unhibernate")).toEqual([{ by: "broker", target: "local/lane" }])
     expect(code(() => core.brokerHibernate(lane.id, { wake: "spawn", ref: "x" }))).toBe("invalid_params")
     expect(code(() => core.brokerHibernate(lane.id, { wake: "claude-bg" }, { known: () => false }))).toBe("invalid_params")
     expect(code(() => core.brokerHibernate(core.humanId(), { wake: "claude-bg" }))).toBe("invalid_params")
@@ -208,7 +208,7 @@ describe("the broker's own tasks", () => {
     const worker = core.claim({ handle: "w1", harness: "claude-code", grant: token, session: key(9), process: key(9) }).endpoint
     const facts = (id: string) => core.localAgents().find((agent) => agent.id === id)!
     expect(facts(lane.id)).toMatchObject({ parent: null, children: 1, unread: false, handed_back: false })
-    expect(facts(worker.id)).toMatchObject({ address: "me/w1", handle: "w1", parent: "me/lane", children: 0, hibernate: null })
+    expect(facts(worker.id)).toMatchObject({ address: "local/w1", handle: "w1", parent: "local/lane", children: 0, hibernate: null })
     const worked = facts(worker.id).worked_at
     clock.now += 60_000
     core.touch(worker.id)

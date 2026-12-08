@@ -44,23 +44,23 @@ brokerSuite("broker scoped fleet", (start) => {
         columns.map(async (to, i) => {
           const allowed = row[i];
           if (allowed === null) return;
-          const address = to === "human" ? "me/" : `me/${to}`;
+          const address = to === "human" ? "local/" : `local/${to}`;
           const [code, why] = await Promise.all([
             refusal(wires[from]!.request("send", { to: address, body: `${from} to ${to}` })),
-            wires.human!.request("why", { from: from === "human" ? "me/" : from, to: address }),
+            wires.human!.request("why", { from: from === "human" ? "local/" : from, to: address }),
           ]);
           expect([from, to, code]).toEqual([from, to, allowed ? undefined : "not_found"]);
           expect(why).toMatchObject({ allowed });
         }),
       );
     }
-    expect(await wires.human!.request("rules", { endpoint: "orch-a" })).toMatchObject({ parent: "me/main", depth: 1, preset: "custom" });
-    expect(await wires.human!.request("rules", { endpoint: "a3" })).toMatchObject({ parent: "me/orch-a", depth: 2, groups: ["team-a"] });
+    expect(await wires.human!.request("rules", { endpoint: "orch-a" })).toMatchObject({ parent: "local/main", depth: 1, preset: "custom" });
+    expect(await wires.human!.request("rules", { endpoint: "a3" })).toMatchObject({ parent: "local/orch-a", depth: 2, groups: ["team-a"] });
     const seen = (await wires.a1!.request<{ endpoints: View[] }>("list", { all: true })).endpoints.map((e) => e.address);
-    expect(seen).toContain("me/orch-a");
-    expect(seen).toContain("me/a2");
-    expect(seen).not.toContain("me/main");
-    expect(seen).not.toContain("me/b1");
+    expect(seen).toContain("local/orch-a");
+    expect(seen).toContain("local/a2");
+    expect(seen).not.toContain("local/main");
+    expect(seen).not.toContain("local/b1");
   }, 30_000);
 
   test("absolute and relative selectors match their documented endpoint sets in policy checks", async () => {

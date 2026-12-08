@@ -107,7 +107,7 @@ for (const extension of extensions)
           JSON.parse(swarm("inbox", "--as", "tester", "--json", "--keep").stdout || "{}") as {
             messages?: { from: { address: string }; body: { text: string } }[]
           }
-        ).messages?.filter((message) => message.from.address === "me/pidemo" && message.body.text === "pong").length ?? 0
+        ).messages?.filter((message) => message.from.address === "local/pidemo" && message.body.text === "pong").length ?? 0
       const pi = startPi()
       cleanups.push(() => {
         for (const child of running) child.kill()

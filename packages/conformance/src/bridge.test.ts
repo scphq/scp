@@ -74,7 +74,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     sockets.push(alpha);
     await alpha.hello({ machine: "alpha", bridge: true });
     const mirrored = (handle: string, title: string, was?: string) => ({
-      address: `me/${handle}`,
+      address: `local/${handle}`,
       kind: "agent",
       harness: "cli",
       presence: "online",
@@ -273,7 +273,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
         return false;
       }
     }, "waker run");
-    expect(woken.input).toMatchObject({ provider: "vm", ref: "box-42", endpoint: "me/ada", message: { id: sent.id } });
+    expect(woken.input).toMatchObject({ provider: "vm", ref: "box-42", endpoint: "local/ada", message: { id: sent.id } });
     expect(woken.env).toMatchObject({ SCP_WAKE_PROVIDER: "vm", SCP_WAKE_REF: "box-42", SCP_WAKE_HANDLE: "ada", SCP_WAKE_MESSAGE_ID: sent.id });
     expect(JSON.stringify(woken)).not.toContain("PRIVATE-QUEUED-BODY");
     await m.claim("ada");

@@ -37,7 +37,7 @@ brokerSuite("broker grant redemption and incarnation", (start) => {
     const worker = await broker.agent("w", "codex", {}, { ...fields(3), grant: token });
     await offline(worker, lead, worker.id);
     const elsewhere = await broker.agent("w", "codex", {}, { ...fields(10, [9]), grant: token });
-    expect(elsewhere.hello.endpoint).toMatchObject({ address: "me/w-2", parent: other.address });
+    expect(elsewhere.hello.endpoint).toMatchObject({ address: "local/w-2", parent: other.address });
     const back = await broker.agent("w", "codex", {}, { ...fields(11, [1]), grant: token });
     expect(back.id).toBe(worker.id);
   });
@@ -75,7 +75,7 @@ brokerSuite("broker grant redemption and incarnation", (start) => {
     await offline(worker, lead, worker.id);
     const second = await lead.request<Grant>("grant", { name: "w", scope: "parent" });
     const fresh = await broker.agent("w", "codex", {}, { ...fields(14), grant: second.token });
-    expect(await lead.request("group", { action: "show", name: "owned" })).toMatchObject({ owner: "me/lead" });
+    expect(await lead.request("group", { action: "show", name: "owned" })).toMatchObject({ owner: "local/lead" });
     expect(await refusal(fresh.request("group", { action: "drop", name: "owned" }))).toBeDefined();
     await lead.request("group", { action: "drop", name: "owned" });
   });
@@ -102,7 +102,7 @@ brokerSuite("broker grant redemption and incarnation", (start) => {
         .some((e) => e.via !== undefined),
     ).toBe(false);
     expect(view.caps.filter((c) => c.by === "human").map((c) => c.sels)).toEqual([[{ sel: "ep:lead" }]]);
-    expect(await human.request("group", { action: "show", name: "owned" })).toMatchObject({ owner: "me/" });
+    expect(await human.request("group", { action: "show", name: "owned" })).toMatchObject({ owner: "local/" });
   });
 
   test("grant groups bind their original identity and never join a recreated group", async () => {
@@ -113,7 +113,7 @@ brokerSuite("broker grant redemption and incarnation", (start) => {
     await lead.request("group", { action: "drop", name: "crew" });
     await lead.request("group", { action: "create", name: "crew" });
     const worker = await broker.agent("w", "codex", {}, { grant: token });
-    expect(worker.hello.endpoint?.parent).toBe("me/lead");
+    expect(worker.hello.endpoint?.parent).toBe("local/lead");
     expect(await lead.request("rules", { endpoint: "w" })).toMatchObject({ groups: [] });
   });
 

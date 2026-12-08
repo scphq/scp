@@ -9,7 +9,7 @@ import type { Sql, SqlValue } from "./sql"
 const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`
 const HUMAN: ScopeActor = { kind: "human", tty: true }
 const BEYOND = (handle: string) =>
-  `out(me/${handle}) has the default reach: its own tree and the roots; only the human, the policy or a widening reaches further`
+  `out(local/${handle}) has the default reach: its own tree and the roots; only the human, the policy or a widening reaches further`
 
 function setup(options: { historicAfterS?: number } = {}) {
   const clock = { now: 1_800_000_000_000 }
@@ -55,12 +55,12 @@ describe("the default reach", () => {
     const { core, send } = trees()
     expect(send("w", "main")).toBeUndefined()
     expect(send("w", "r")).toBeUndefined()
-    expect(send("w", "me/")).toBeUndefined()
+    expect(send("w", "local/")).toBeUndefined()
     expect(send("w", "v")).toBe("not_found")
     expect(send("main", "v")).toBe("not_found")
     expect(send("v", "main")).toBeUndefined()
     expect(core.why(HUMAN, "w", "v").reasons).toEqual([BEYOND("w")])
-    expect(core.why(HUMAN, "w", "r").reasons).toEqual(["out(me/w) has the default reach", "in(me/r) is open"])
+    expect(core.why(HUMAN, "w", "r").reasons).toEqual(["out(local/w) has the default reach", "in(local/r) is open"])
   })
 
   test("an agent's own rules, its group and an agent's cap narrow within the default reach; the human, the policy or a widening reach further", () => {
@@ -87,12 +87,12 @@ describe("the default reach", () => {
   test("a root does not see another tree's child that may message it, yet reads and answers its message", () => {
     const { core, ids, send } = trees()
     const seen = (viewer: string) => core.list({ all: true, viewer: ids[viewer] }).map((view) => view.address)
-    expect(seen("r")).toEqual(expect.arrayContaining(["me/main", "me/r", "me/v"]))
-    expect(seen("r")).not.toContain("me/w")
-    expect(core.peers(ids.r!).map((peer) => peer.address)).not.toContain("me/w")
-    expect([...core.visibleTo(ids.r!)]).not.toContain("me/w")
-    expect(seen("w")).toEqual(expect.arrayContaining(["me/main", "me/r", "me/w"]))
-    expect(seen("w")).not.toContain("me/v")
+    expect(seen("r")).toEqual(expect.arrayContaining(["local/main", "local/r", "local/v"]))
+    expect(seen("r")).not.toContain("local/w")
+    expect(core.peers(ids.r!).map((peer) => peer.address)).not.toContain("local/w")
+    expect([...core.visibleTo(ids.r!)]).not.toContain("local/w")
+    expect(seen("w")).toEqual(expect.arrayContaining(["local/main", "local/r", "local/w"]))
+    expect(seen("w")).not.toContain("local/v")
     const sent = core.send(ids.w!, { to: "r", body: "from another tree" })
     expect(core.inbox(ids.r!).map((message) => message.id)).toEqual([sent.id])
     expect(send("r", "w")).toBe("not_found")
@@ -101,9 +101,9 @@ describe("the default reach", () => {
 
   test("a child with a list of its own that admits a root is seen by that root", () => {
     const { core, ids, as } = trees()
-    expect([...core.visibleTo(ids.r!)]).not.toContain("me/w")
+    expect([...core.visibleTo(ids.r!)]).not.toContain("local/w")
     core.rulesSet(as("w"), { out: ["tree:self", "ep:r"] })
-    expect([...core.visibleTo(ids.r!)]).toContain("me/w")
+    expect([...core.visibleTo(ids.r!)]).toContain("local/w")
   })
 })
 
@@ -118,23 +118,23 @@ describe("historic agents", () => {
     clock.now += LIMITS.historicAfterS * 1000
     expect(core.whoami(ids.old!)).toMatchObject({ historic: true })
     expect(core.whoami(human).historic).toBeUndefined()
-    expect(core.list().map((view) => view.address)).toEqual(["me/"])
+    expect(core.list().map((view) => view.address)).toEqual(["local/"])
     expect(
       core
         .list({ historic: true })
         .filter((view) => view.historic)
         .map((view) => view.address),
-    ).toEqual(["me/lead", "me/old"])
-    expect(core.list({ all: true }).map((view) => view.address)).toContain("me/old")
-    expect(core.snapshot().endpoints.map((view) => view.address)).toEqual(["me/"])
-    expect(core.snapshot({ all: true }).endpoints.map((view) => view.address)).toContain("me/old")
+    ).toEqual(["local/lead", "local/old"])
+    expect(core.list({ all: true }).map((view) => view.address)).toContain("local/old")
+    expect(core.snapshot().endpoints.map((view) => view.address)).toEqual(["local/"])
+    expect(core.snapshot({ all: true }).endpoints.map((view) => view.address)).toContain("local/old")
     core.touch(ids.lead!)
-    expect(core.peers(ids.lead!).map((peer) => peer.address)).toEqual(["me/"])
-    expect(core.peers(ids.lead!, { historic: true }).find((peer) => peer.address === "me/old")).toMatchObject({ historic: true })
-    expect(core.peers(ids.lead!, { all: true }).map((peer) => peer.address)).toContain("me/old")
+    expect(core.peers(ids.lead!).map((peer) => peer.address)).toEqual(["local/"])
+    expect(core.peers(ids.lead!, { historic: true }).find((peer) => peer.address === "local/old")).toMatchObject({ historic: true })
+    expect(core.peers(ids.lead!, { all: true }).map((peer) => peer.address)).toContain("local/old")
     expect(send("lead", "old")).toBeUndefined()
     expect(core.whoami(ids.old!)).toMatchObject({ active_at: new Date(clock.now).toISOString() })
-    expect(core.list().map((view) => view.address)).toEqual(["me/", "me/lead", "me/old"])
+    expect(core.list().map((view) => view.address)).toEqual(["local/", "local/lead", "local/old"])
     expect(core.inbox(ids.old!).map((message) => message.body.text)).toEqual(["lead to old"])
   })
 
@@ -146,9 +146,9 @@ describe("historic agents", () => {
     core.event(ids.old!, { kind: "tool", tool: "write" })
     clock.now += LIMITS.historicAfterS * 1000
     core.touch(ids.fresh!)
-    expect(core.snapshot({ activity: 1 }).activity.map((event) => event.endpoint)).toEqual(["me/fresh"])
-    expect(core.snapshot({ all: true }).activity.map((event) => event.endpoint)).toEqual(["me/fresh", "me/old"])
-    expect(core.snapshot({ historic: true }).activity.map((event) => event.endpoint)).toEqual(["me/fresh", "me/old"])
+    expect(core.snapshot({ activity: 1 }).activity.map((event) => event.endpoint)).toEqual(["local/fresh"])
+    expect(core.snapshot({ all: true }).activity.map((event) => event.endpoint)).toEqual(["local/fresh", "local/old"])
+    expect(core.snapshot({ historic: true }).activity.map((event) => event.endpoint)).toEqual(["local/fresh", "local/old"])
     clock.now += LIMITS.historicAfterS * 1000
     expect(core.snapshot().activity).toEqual([])
   })
@@ -162,9 +162,9 @@ describe("historic agents", () => {
       clock.now += LIMITS.historicAfterS * 1000
       core.touch(ids.awake!)
       const listed = core.list().map((view) => view.address)
-      expect(listed.includes("me/sleeper")).toBe(historicAfterS === Number.POSITIVE_INFINITY)
-      expect(listed).toContain("me/awake")
-      expect(core.list({ historic: true }).map((view) => view.address)).toContain("me/sleeper")
+      expect(listed.includes("local/sleeper")).toBe(historicAfterS === Number.POSITIVE_INFINITY)
+      expect(listed).toContain("local/awake")
+      expect(core.list({ historic: true }).map((view) => view.address)).toContain("local/sleeper")
     }
   })
 

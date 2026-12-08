@@ -77,7 +77,7 @@ describe("broker tasks", () => {
     cleanups.push(() => lane.close())
     const { endpoint } = await lane.hello({ claim: { handle: "lane", harness: "claude-code" } })
     await until(() => context !== undefined)
-    expect(context!.agents().find((agent) => agent.id === endpoint!.id)).toMatchObject({ address: "me/lane", parent: null, children: 0, unread: false })
+    expect(context!.agents().find((agent) => agent.id === endpoint!.id)).toMatchObject({ address: "local/lane", parent: null, children: 0, unread: false })
     context!.hibernate(endpoint!.id, "claude-bg", "11111111-2222-4333-8444-555555555555")
     expect(broker.core.whoami(endpoint!.id)).toMatchObject({ presence: "hibernated", wake: "hook:claude-bg" })
     expect(() => context!.hibernate(endpoint!.id, "nobody", null)).toThrow("no waker nobody is configured")
@@ -96,7 +96,7 @@ describe("broker tasks", () => {
     cleanups.push(() => human.close())
     await human.hello({ human: true })
     const { agents } = await human.request<{ agents: LocalAgent[] }>("agents")
-    expect(agents.map((agent) => agent.address)).toEqual(["me/lane"])
+    expect(agents.map((agent) => agent.address)).toEqual(["local/lane"])
   })
 
   test("the historic threshold comes from the option, else SCP_HISTORIC_AFTER_S, else the default", async () => {

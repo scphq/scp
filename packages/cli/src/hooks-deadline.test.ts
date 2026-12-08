@@ -92,7 +92,7 @@ for (const mode of hookModes)
         try {
           const payload = { hook_event_name: "PostToolUse", tool_name: "Read", tool_input: {}, session_id: "s1", cwd: root }
           expect(await swarm(["hook", "claude"], payload, { SCP_DIR: dir, CLAUDECODE: "1", SCP_NAME: "revoked" })).toMatchObject({ stdout: "", code: 0 })
-          expect(broker.core.list().find((e) => e.address === "me/revoked")?.cwd).toBe(root)
+          expect(broker.core.list().find((e) => e.address === "local/revoked")?.cwd).toBe(root)
         } finally {
           await broker.stop()
         }

@@ -157,10 +157,10 @@ describe.skipIf(!nativeBin)("native shim identity", () => {
     const env = {
       CLAUDECODE: "1",
       SCP_NAME: "lane-a",
-      SCP_UNDER: "me/boss",
+      SCP_UNDER: "local/boss",
       SCP_GRANT: "krt_grant",
       SCP_SESSION: "sess-9",
-      SCP_PARENT: "me/p",
+      SCP_PARENT: "local/p",
       SCP_LABELS: "team=x, machine=box ,Bad=1",
     }
     expect(await same({ harness: "claude", env }, false)).toMatchObject({ handle: "lane-a", session: "env:sess-9", labels: { team: "x", machine: "box" } })

@@ -84,7 +84,7 @@ describe("bridge, hibernated endpoints", () => {
     const again = await machine(fake, "vm", vmRoot, wakers)
     await until(() => lines(record).length === 2, "the wake hook and the drained queue")
     const [event, read] = lines(record).map((line) => JSON.parse(line))
-    expect(event).toMatchObject({ event: "wake", endpoint: "me/w", provider: "local-sleep", message: { id: sent.id } })
+    expect(event).toMatchObject({ event: "wake", endpoint: "local/w", provider: "local-sleep", message: { id: sent.id } })
     expect(read).toEqual({ read: [sent.id] })
     expect(readFileSync(record, "utf8")).not.toContain("UNIQUE-REPLAY-BODY")
     await until(() => again.core.whoami(w.endpoint.id).presence !== "hibernated", "the reclaim")

@@ -265,7 +265,7 @@ describe("swarm spawn", () => {
     const vars = call!.argv![mount.length + 1]!
     const overrides = [...mount, "-c", vars, "-c", "mcp_servers.scp.enabled=true", "-c", 'mcp_servers.scp.default_tools_approval_mode="approve"']
     const steered = /^send one message\n\n\[swarm spawn: me\/lead, .* key="([0-9a-z]{6})"> blocks: .*\]$/s.exec(call!.argv!.at(-1)!)
-    expect(call!.argv).toEqual([...overrides, "exec", ...overrides, `send one message${steerNote("me/lead", steered![1]!)}`])
+    expect(call!.argv).toEqual([...overrides, "exec", ...overrides, `send one message${steerNote("local/lead", steered![1]!)}`])
     expect(call!.argv!.join(" ")).not.toContain("krt_")
     expect(Object.values(call!.env!).join("\n")).not.toContain(steered![1]!)
     const [key, value] = [vars.slice(0, vars.indexOf("=")), vars.slice(vars.indexOf("=") + 1)]
@@ -276,11 +276,11 @@ describe("swarm spawn", () => {
     expect(call!.env!.SCP_SESSION).toBeUndefined()
     expect(shim!.shim!.result!.isError).toBeFalsy()
     expect((await inbox()).map((m) => [m.from.address, m.body.text])).toEqual([
-      ["me/w1", "hello from the worker"],
-      ["me/w1", "worker me/w1 exited (exit 7) with no final output"],
+      ["local/w1", "hello from the worker"],
+      ["local/w1", "worker local/w1 exited (exit 7) with no final output"],
     ])
     const scope = await lead.rules("w1")
-    expect([scope.parent, scope.depth, scope.preset]).toEqual(["me/lead", 1, "parent"])
+    expect([scope.parent, scope.depth, scope.preset]).toEqual(["local/lead", 1, "parent"])
   })
 
   test("a codex worker given its own -c after exec still registers under the grant's name", async () => {
@@ -309,10 +309,10 @@ describe("swarm spawn", () => {
     const exec = call!.argv!.indexOf("exec")
     expect(call!.argv!.slice(exec - 2, exec + 1)).toEqual(["-m", "m1", "exec"])
     expect(call!.argv!.slice(-4, -1)).toEqual(["--skip-git-repo-check", "-c", "model_reasoning_effort=low"])
-    expect(call!.argv!.at(-1)).toStartWith("go\n\n[swarm spawn: me/lead,")
+    expect(call!.argv!.at(-1)).toStartWith("go\n\n[swarm spawn: local/lead,")
     expect(shim!.shim!.result!.isError).toBeFalsy()
-    expect((await inbox()).map((m) => m.from.address)).toEqual(["me/wc5", "me/wc5"])
-    expect((await lead.rules("wc5")).parent).toBe("me/lead")
+    expect((await inbox()).map((m) => m.from.address)).toEqual(["local/wc5", "local/wc5"])
+    expect((await lead.rules("wc5")).parent).toBe("local/lead")
   })
 
   test("--title names the worker as it starts: its endpoint carries the title", async () => {
@@ -324,7 +324,7 @@ describe("swarm spawn", () => {
     take()
     await inbox()
     expect(
-      (await lead.request<{ endpoints: { address: string; title: string | null }[] }>("list", { all: true })).endpoints.find((e) => e.address === "me/wt1")!
+      (await lead.request<{ endpoints: { address: string; title: string | null }[] }>("list", { all: true })).endpoints.find((e) => e.address === "local/wt1")!
         .title,
     ).toBe("docs pass")
     expect((await swarm(["spawn", "--title", "x".repeat(65), "--", "claude"], env())).stderr).toContain("longer than 64")
@@ -376,8 +376,8 @@ describe("swarm spawn", () => {
           ],
     )
     expect(shim!.shim!.result!.isError).toBeFalsy()
-    expect((await inbox()).map((m) => m.from.address)).toEqual(["me/w2", "me/w2"])
-    expect((await lead.rules("w2")).parent).toBe("me/lead")
+    expect((await inbox()).map((m) => m.from.address)).toEqual(["local/w2", "local/w2"])
+    expect((await lead.rules("w2")).parent).toBe("local/lead")
   })
 
   test("claude -p gets the relay tools allowed and opencode its argv untouched, both the grant in the environment they pass to MCP servers, without the spawner's identity", async () => {
@@ -390,7 +390,7 @@ describe("swarm spawn", () => {
       expect(`${spawned.stdout}${spawned.stderr}`).not.toContain("krt_")
       const argv = readFileSync(`${record}.${harness}.argv`, "utf8")
       const key = /key="([0-9a-z]{6})"/.exec(argv)?.[1]
-      expect(argv).toBe(harness === "claude" ? `-p\na b${steerNote("me/lead", key!)}\n--allowedTools\n${MESSAGING.join("\n")}\n` : "-p\na b\n")
+      expect(argv).toBe(harness === "claude" ? `-p\na b${steerNote("local/lead", key!)}\n--allowedTools\n${MESSAGING.join("\n")}\n` : "-p\na b\n")
       const lines = readFileSync(`${record}.${harness}.env`, "utf8").split("\n")
       expect(lines.find((l) => l.startsWith("SCP_GRANT="))).toMatch(/^SCP_GRANT=krt_[0-9a-f]{64}$/)
       expect(lines).toContain(`SCP_NAME=${harness}-w`)
@@ -405,7 +405,7 @@ describe("swarm spawn", () => {
     expect(spawned.stderr).not.toContain("never joined")
     const whoami = JSON.parse(readFileSync(`${record}.muse`, "utf8")) as { result: { content: { text: string }[]; isError?: boolean } }
     expect(whoami.result.isError).toBeFalsy()
-    expect(whoami.result.content[0]!.text).toContain("me/wm1")
+    expect(whoami.result.content[0]!.text).toContain("local/wm1")
     const listed = await lead.request<{
       endpoints: {
         address: string
@@ -416,9 +416,9 @@ describe("swarm spawn", () => {
         status: { state: string; note: string } | null
       }[]
     }>("list", { all: true })
-    expect(listed.endpoints.find((e) => e.address === "me/wm1")).toMatchObject({
+    expect(listed.endpoints.find((e) => e.address === "local/wm1")).toMatchObject({
       harness: "muse",
-      parent: "me/lead",
+      parent: "local/lead",
       presence: "offline",
       title: "muse worker",
       status: { state: "done", note: "exited 3" },
@@ -442,10 +442,10 @@ describe("swarm spawn", () => {
     expect(spawned.code).toBe(0)
     const [call] = take()
     expect(call!.argv!.at(-2)).toBe("--json")
-    expect(call!.argv!.at(-1)).toStartWith("send it\n\n[swarm spawn: me/lead")
-    expect((await inbox()).map((m) => m.from.address)).toEqual(["me/wd1", "me/wd1"])
+    expect(call!.argv!.at(-1)).toStartWith("send it\n\n[swarm spawn: local/lead")
+    expect((await inbox()).map((m) => m.from.address)).toEqual(["local/wd1", "local/wd1"])
     expect(
-      (await lead.request<{ endpoints: { address: string; title: string | null }[] }>("list", { all: true })).endpoints.find((e) => e.address === "me/wd1")!
+      (await lead.request<{ endpoints: { address: string; title: string | null }[] }>("list", { all: true })).endpoints.find((e) => e.address === "local/wd1")!
         .title,
     ).toBe("no dashes")
     expect((await swarm(["spawn", "--fg", "--name", "wd2", "--", "sh", "-c", "exit 6"], env())).code).toBe(6)
@@ -462,9 +462,9 @@ describe("swarm spawn", () => {
     const [call] = take()
     const name = call!.env!.SCP_NAME!
     expect(name).toMatch(/^codex-[a-z0-9]{5}$/)
-    expect((await inbox()).map((m) => m.from.address)).toEqual([`me/${name}`, `me/${name}`])
+    expect((await inbox()).map((m) => m.from.address)).toEqual([`local/${name}`, `local/${name}`])
     const listed = (await lead.request<{ endpoints: { address: string; title: string | null }[] }>("list", { all: true })).endpoints
-    expect(listed.find((e) => e.address === `me/${name}`)!.title).toBe("Review the parser")
+    expect(listed.find((e) => e.address === `local/${name}`)!.title).toBe("Review the parser")
     expect((await lead.rules(name)).preset).toBe("open")
     await swarm(["spawn", "--fg", "--name", "wa1", "--allow", "ep:lead", "--", "sh", "-c", "exit 0"], env())
     await swarm(["spawn", "--fg", "--name", "wa2", "--scope", "open", "--", "sh", "-c", "exit 0"], env())
@@ -495,15 +495,15 @@ describe("swarm spawn", () => {
           .code,
       ).toBe(0)
       expect(take().find((r) => r.shim)!.shim!.result!.isError).toBeFalsy()
-      expect((await lead.rules("wu1")).parent).toBe("me/mid")
-      expect((await inbox()).map((m) => [m.from.address, m.body.text])).toContainEqual(["me/wu1", "hello from the worker"])
+      expect((await lead.rules("wu1")).parent).toBe("local/mid")
+      expect((await inbox()).map((m) => [m.from.address, m.body.text])).toContainEqual(["local/wu1", "hello from the worker"])
       expect(
         (await swarm(["spawn", "--fg", "--name", "wg1", "--group", "crew", "codex", "exec", "x"], env({ CODEX_HOME: codexHome(true), FAKE_SEND_TO: "buddy" })))
           .code,
       ).toBe(0)
       expect(take().find((r) => r.shim)!.shim!.result!.isError).toBeFalsy()
       const got = (await buddy.request<{ messages: { from: { address: string }; body: { text: string } }[] }>("inbox")).messages
-      expect(got.map((m) => [m.from.address, m.body.text])).toContainEqual(["me/wg1", "hello from the worker"])
+      expect(got.map((m) => [m.from.address, m.body.text])).toContainEqual(["local/wg1", "hello from the worker"])
       expect((await lead.rules("wg1")).preset).toBe("open")
     } finally {
       mid.close()
@@ -543,16 +543,16 @@ describe("swarm spawn", () => {
         env({ FAKE_SWARM: JSON.stringify(SELF), FAKE_SESSION: session, FAKE_TRANSCRIPT: path, CLAUDE_CONFIG_DIR: config }),
       )
       expect([spawned.code, spawned.stdout]).toEqual([0, "Done.\n"])
-      return (await inbox()).find((m) => m.body.text.startsWith(`worker me/${name}`))!.body.text
+      return (await inbox()).find((m) => m.body.text.startsWith(`worker local/${name}`))!.body.text
     }
 
     test("hands back every assistant text since its prompt from the transcript its hook reported, the headline first", async () => {
-      expect(await run("cc1", transcript(`${session}.jsonl`))).toBe(`worker me/cc1 finished (exit 0)\n\n${BULLETS}\n\nDone.`)
+      expect(await run("cc1", transcript(`${session}.jsonl`))).toBe(`worker local/cc1 finished (exit 0)\n\n${BULLETS}\n\nDone.`)
     })
 
     test("--handback-bytes caps it from the front, the final message whole", async () => {
       expect(await run("cc2", transcript(`${session}.jsonl`), ["--handback-bytes", "40"])).toBe(
-        "worker me/cc2 finished (exit 0)\n\n[earlier output cut]\n\nDone.",
+        "worker local/cc2 finished (exit 0)\n\n[earlier output cut]\n\nDone.",
       )
     })
 
@@ -562,12 +562,12 @@ describe("swarm spawn", () => {
         path,
         `${readFileSync(path, "utf8")}\n${JSON.stringify({ type: "assistant", sessionId: session, message: { role: "assistant", content: [{ type: "text", text: REPORT }] } })}`,
       )
-      expect(await run("cc5", path)).toBe(`worker me/cc5 finished (exit 0)\n\n${BULLETS}\n\nDone.\n\n${REPORT}`)
+      expect(await run("cc5", path)).toBe(`worker local/cc5 finished (exit 0)\n\n${BULLETS}\n\nDone.\n\n${REPORT}`)
     })
 
     test("falls back to its stdout when the transcript is not one it may read", async () => {
-      expect(await run("cc3", transcript("other.jsonl"))).toBe("worker me/cc3 finished (exit 0)\n\nDone.")
-      expect(await run("cc4", join(root, "gone", `${session}.jsonl`))).toBe("worker me/cc4 finished (exit 0)\n\nDone.")
+      expect(await run("cc3", transcript("other.jsonl"))).toBe("worker local/cc3 finished (exit 0)\n\nDone.")
+      expect(await run("cc4", join(root, "gone", `${session}.jsonl`))).toBe("worker local/cc4 finished (exit 0)\n\nDone.")
     })
   })
 
@@ -606,7 +606,7 @@ describe("swarm spawn", () => {
     expect(spawned.code).toBe(2)
     expect(spawned.stdout).toBe("step 1\n\u001b[32mall green\u001b[0m\n")
     expect((await inbox()).map((m) => [m.from.address, m.body.text])).toEqual([
-      ["me/relay", "worker out1 finished (exit 2), not a relay agent\n\nstep 1\nall green"],
+      ["local/relay", "worker out1 finished (exit 2), not a relay agent\n\nstep 1\nall green"],
     ])
     const quiet = await swarm(["spawn", "--fg", "--name", "out2", "--", "sh", "-c", "exit 0"], env())
     expect(quiet.stdout).toBe("")
@@ -675,7 +675,7 @@ describe("swarm spawn", () => {
       expect(ok.code).toBe(0)
       expect((await inbox()).map((m) => m.body.text)).toEqual([
         "hello from the worker",
-        "worker me/se3 exited (exit 0) with no final output\n\nstderr (last 1 KB):\nprogress noise",
+        "worker local/se3 exited (exit 0) with no final output\n\nstderr (last 1 KB):\nprogress noise",
       ])
       const failed = await swarm(
         ["spawn", "--fg", "--name", "se4", "--", "codex", "exec", "go"],
@@ -684,7 +684,7 @@ describe("swarm spawn", () => {
       expect(failed.code).toBe(3)
       expect((await inbox()).map((m) => m.body.text)).toEqual([
         "hello from the worker",
-        "worker me/se4 exited (exit 3) with no final output\n\nstderr (last 1 KB):\nquota exceeded",
+        "worker local/se4 exited (exit 3) with no final output\n\nstderr (last 1 KB):\nquota exceeded",
       ])
       take()
     })
@@ -900,7 +900,7 @@ describe("swarm spawn", () => {
     expect(process.kill(runner, 0)).toBe(true)
     let handback: { from: { address: string }; body: { text: string } }[] = []
     for (const deadline = Date.now() + 10_000; !handback.length && Date.now() < deadline; await Bun.sleep(50)) handback = await inbox()
-    expect(handback.map((m) => [m.from.address, m.body.text])).toEqual([["me/relay", "worker bg1 finished (exit 0), not a relay agent\n\ndone"]])
+    expect(handback.map((m) => [m.from.address, m.body.text])).toEqual([["local/relay", "worker bg1 finished (exit 0), not a relay agent\n\ndone"]])
     const forced = await swarm(["spawn", "--bg", "--name", "bg2", "--", "sh", "-c", "exit 6"], env())
     expect([forced.code, forced.stdout]).toEqual([0, expect.stringMatching(/^bg2 started/)])
     const both = await swarm(["spawn", "--bg", "--fg", "--", "sh", "-c", "exit 0"], env())
@@ -940,7 +940,7 @@ describe("swarm spawn", () => {
         shims: records(rec)
           .filter((r) => r.shim)
           .map((r) => r.shim!),
-        handback: messages.find((m) => m.body.text.startsWith(`worker me/${name}`))!.body.text,
+        handback: messages.find((m) => m.body.text.startsWith(`worker local/${name}`))!.body.text,
       }
     }
 
@@ -1415,8 +1415,8 @@ describe("harness argv and environment", () => {
   })
 
   test("the steer note goes onto the prompt's own word: claude -p's last operand, codex exec's first; nothing without a prompt or a valid steer", () => {
-    const steer = { key: "k3y9ab", parent: "me/lead" }
-    const note = steerNote("me/lead", "k3y9ab")
+    const steer = { key: "k3y9ab", parent: "local/lead" }
+    const note = steerNote("local/lead", "k3y9ab")
     expect(steerArgv(["claude", "-p", "fix it", "--model", "haiku"], steer)).toEqual(["claude", "-p", `fix it${note}`, "--model", "haiku"])
     expect(steerArgv(["claude", "-p", "--", "after", "dashes"], steer)).toEqual(["claude", "-p", "--", "after", `dashes${note}`])
     expect(steerArgv(["codex", "-c", "a=1", "exec", "-m", "gpt", "go now", "extra"], steer)).toEqual([
@@ -1439,7 +1439,7 @@ describe("harness argv and environment", () => {
     ])
       expect(steerArgv(command, steer)).toEqual(command)
     expect(steerArgv(["claude", "-p", "fix it"], undefined)).toEqual(["claude", "-p", "fix it"])
-    expect(steerArgv(["claude", "-p", "fix it"], { key: "BAD KEY", parent: "me/lead" })).toEqual(["claude", "-p", "fix it"])
+    expect(steerArgv(["claude", "-p", "fix it"], { key: "BAD KEY", parent: "local/lead" })).toEqual(["claude", "-p", "fix it"])
     expect(spawnPrompt(steerArgv(["claude", "-p", "fix it"], steer))).toBe(`fix it${note}`)
   })
 

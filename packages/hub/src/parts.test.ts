@@ -4,7 +4,7 @@ import type { RelayError, SqlValue } from "@scp-dev/core"
 import { FederatedCore } from "./federation"
 import { endpointParts, PART_VIEWS, referencedFirst, renameGroup, SyncTracker } from "./parts"
 
-const agent = (handle: string, extra: object = {}) => ({ address: `me/${handle}`, kind: "agent", parent_ep: null, ...extra })
+const agent = (handle: string, extra: object = {}) => ({ address: `local/${handle}`, kind: "agent", parent_ep: null, ...extra })
 
 describe("endpoint parts", () => {
   test("a list past one part names, in each part, only rows of that part or an earlier one", () => {
@@ -23,8 +23,8 @@ describe("endpoint parts", () => {
       }
     }
     const order = parts.flat().map((view) => view.address)
-    expect(order.indexOf("me/c3")).toBeLessThan(order.indexOf("me/g"))
-    expect(order.indexOf("me/p6")).toBeLessThan(order.indexOf("me/g"))
+    expect(order.indexOf("local/c3")).toBeLessThan(order.indexOf("local/g"))
+    expect(order.indexOf("local/p6")).toBeLessThan(order.indexOf("local/g"))
     expect(parts.flat()).toHaveLength(views.length)
   })
 
@@ -36,7 +36,7 @@ describe("endpoint parts", () => {
       referencedFirst(cycle)
         .map((view) => view.address)
         .sort(),
-    ).toEqual(["me/a", "me/b", "me/c"])
+    ).toEqual(["local/a", "local/b", "local/c"])
   })
 
   test("a sync tracker sweeps only on the last part in order, and a refused part leaves the sync as it was", () => {
@@ -63,8 +63,8 @@ describe("endpoint parts", () => {
       agent("y", { parent_ep: "b" }),
     ]
     const { together, rest } = renameGroup(views)
-    expect(together.map((view) => view.address)).toEqual(["me/q", "me/p", "me/b", "me/a"])
-    expect(rest.map((view) => view.address)).toEqual(["me/x", "me/y"])
+    expect(together.map((view) => view.address)).toEqual(["local/q", "local/p", "local/b", "local/a"])
+    expect(rest.map((view) => view.address)).toEqual(["local/x", "local/y"])
   })
 
   test("the sync limit holds for a mirror with no open sync, as an out of order part applies", () => {

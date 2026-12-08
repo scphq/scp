@@ -53,13 +53,13 @@ describe("join under a parent", () => {
     expect(before.parent ?? null).toBeNull()
     expect(send(before.id, "peer")).toBe("ok")
     const joined = core.joinSession(claim("app", 20), undefined, "lead")
-    expect(joined).toMatchObject({ id: before.id, parent: "me/lead", depth: 1 })
-    expect(core.list({ all: true }).find((v) => v.id === before.id)?.parent).toBe("me/lead")
+    expect(joined).toMatchObject({ id: before.id, parent: "local/lead", depth: 1 })
+    expect(core.list({ all: true }).find((v) => v.id === before.id)?.parent).toBe("local/lead")
     expect(send(before.id, "lead")).toBe("ok")
     expect(send(before.id, peer.address)).toBe("not_found")
     const audit = core.log({}).find((row) => row.event === "adopt")
-    expect(audit?.detail).toMatchObject({ by: "me/app", target: "me/app", parent: "me/lead" })
-    expect(core.joinSession(claim("app", 20), undefined, "lead").parent).toBe("me/lead")
+    expect(audit?.detail).toMatchObject({ by: "local/app", target: "local/app", parent: "local/lead" })
+    expect(core.joinSession(claim("app", 20), undefined, "lead").parent).toBe("local/lead")
   })
 
   test("under the default inherit scope the linked session reaches only what its parent reaches", () => {
@@ -68,30 +68,30 @@ describe("join under a parent", () => {
     core.rulesSet(HUMAN, { endpoint: "lead", out: ["tree:children"], in: ["*"] })
     expect(send(root.id, "peer")).toBe("ok")
     const app = core.joinSession(claim("app", 20), undefined, "lead")
-    expect(app.parent).toBe("me/lead")
+    expect(app.parent).toBe("local/lead")
     expect(send(app.id, "peer")).toBe("not_found")
   })
 
   test("its later root claims, after it went offline too, take back the linked endpoint", () => {
     const { core, clock, claim, hook } = setup()
     const app = core.joinSession(claim("app", 20), undefined, "lead")
-    expect(hook("app", 20)).toMatchObject({ id: app.id, parent: "me/lead" })
+    expect(hook("app", 20)).toMatchObject({ id: app.id, parent: "local/lead" })
     core.leaveSession(self(app.id))
     clock.now += 3_600_000
-    expect(core.joinSession(claim("app", 21))).toMatchObject({ id: app.id, parent: "me/lead" })
+    expect(core.joinSession(claim("app", 21))).toMatchObject({ id: app.id, parent: "local/lead" })
   })
 
   test("refuses a parent it cannot reach, another parent and its own descendant", () => {
     const { core, claim, lead } = setup()
     core.rulesSet(self(lead.id), { in: [] })
     expect(failure(() => core.joinSession(claim("app", 20), undefined, "lead")).code).toBe("not_found")
-    expect(core.list({ all: true }).find((v) => v.address === "me/app")).toBeUndefined()
+    expect(core.list({ all: true }).find((v) => v.address === "local/app")).toBeUndefined()
     core.joinSession(claim("app", 20))
     core.joinSession(claim("other", 30), undefined, "peer")
     const err = failure(() => core.joinSession(claim("other", 30), undefined, "app"))
-    expect(err.message).toContain("already sits under me/peer")
-    const app = core.list({ all: true }).find((v) => v.address === "me/app")!
-    core.adopt(HUMAN, { endpoint: "peer", parent: "me/app" })
+    expect(err.message).toContain("already sits under local/peer")
+    const app = core.list({ all: true }).find((v) => v.address === "local/app")!
+    core.adopt(HUMAN, { endpoint: "peer", parent: "local/app" })
     expect(failure(() => core.joinSession(claim("app", 20), undefined, "other")).message).toContain("its own descendant")
     expect(failure(() => core.joinSession(claim("app", 20), undefined, "app")).message).toContain("its own descendant")
     expect(core.whoami(app.id).parent ?? null).toBeNull()
@@ -102,9 +102,9 @@ describe("a claim under a parent", () => {
   test("links a root claim under the parent as a join under does, and a later claim under it is a no-op", () => {
     const { core, claim } = setup()
     const app = core.claim({ ...claim("app", 20), under: "lead" }, { transient: true }).endpoint
-    expect(app).toMatchObject({ parent: "me/lead", depth: 1 })
-    expect(core.log({}).find((row) => row.event === "adopt")?.detail).toMatchObject({ by: "me/app", auth: "session", target: "me/app", parent: "me/lead" })
-    expect(core.claim({ ...claim("app", 20), under: "lead" }, { transient: true }).endpoint).toMatchObject({ id: app.id, parent: "me/lead" })
+    expect(app).toMatchObject({ parent: "local/lead", depth: 1 })
+    expect(core.log({}).find((row) => row.event === "adopt")?.detail).toMatchObject({ by: "local/app", auth: "session", target: "local/app", parent: "local/lead" })
+    expect(core.claim({ ...claim("app", 20), under: "lead" }, { transient: true }).endpoint).toMatchObject({ id: app.id, parent: "local/lead" })
     expect(core.log({}).filter((row) => row.event === "adopt")).toHaveLength(1)
   })
 
@@ -112,7 +112,7 @@ describe("a claim under a parent", () => {
     const { core, claim } = setup()
     const lone = core.claim({ ...claim("lone", 30), under: "nobody" }, { transient: true }).endpoint
     expect(lone.parent ?? null).toBeNull()
-    expect(core.log({}).find((row) => row.event === "claim_under_refused")?.detail).toEqual({ target: "me/lone", under: "nobody", code: "not_found" })
+    expect(core.log({}).find((row) => row.event === "claim_under_refused")?.detail).toEqual({ target: "local/lone", under: "nobody", code: "not_found" })
     expect(failure(() => core.claim({ ...claim("long", 40), under: "x".repeat(129) })).code).toBe("too_large")
     expect(failure(() => core.claim({ ...claim("odd", 41), under: 5 as unknown as string })).code).toBe("invalid_params")
   })
@@ -120,9 +120,9 @@ describe("a claim under a parent", () => {
   test("links under an agent outside its reach when it may message the root of that agent's tree", () => {
     const { core, claim, lead } = setup()
     const worker = core.claim({ handle: "worker", harness: "codex", grant: core.grant(self(lead.id), { name: "worker" }).token }).endpoint
-    expect(worker.parent).toBe("me/lead")
+    expect(worker.parent).toBe("local/lead")
     const app = core.claim({ ...claim("app", 20), under: "worker" }).endpoint
-    expect(app).toMatchObject({ parent: "me/worker", depth: 2 })
+    expect(app).toMatchObject({ parent: "local/worker", depth: 2 })
     expect(core.linkPendingOf(app.id)).toEqual({})
   })
 
@@ -163,8 +163,8 @@ describe("a claim under a parent", () => {
     expect(core.retryUnder()).toEqual({ linked: [], refused: [] })
     expect(core.log({}).filter((row) => row.event === "claim_under_refused")).toHaveLength(1)
     hook("later", 30)
-    expect(core.retryUnder()).toEqual({ linked: [{ address: "me/app", parent: "me/later" }], refused: [] })
-    expect(core.whoami(app.id).parent).toBe("me/later")
+    expect(core.retryUnder()).toEqual({ linked: [{ address: "local/app", parent: "local/later" }], refused: [] })
+    expect(core.whoami(app.id).parent).toBe("local/later")
     expect(core.linkPendingOf(app.id)).toEqual({})
     const other = core.claim({ ...claim("other", 40), under: "missing" }).endpoint
     core.claim(claim("other", 40))
@@ -179,14 +179,14 @@ describe("adopt", () => {
     const app = core.joinSession(claim("app", 20))
     core.adopt(HUMAN, { endpoint: "peer", parent: "app" })
     const result = core.adopt(HUMAN, { endpoint: "app", parent: "lead" })
-    expect(result).toMatchObject({ parent: "me/lead", endpoint: { id: app.id, parent: "me/lead", depth: 1 } })
-    const peer = core.list({ all: true }).find((v) => v.address === "me/peer")!
-    expect(peer).toMatchObject({ parent: "me/app", depth: 2 })
+    expect(result).toMatchObject({ parent: "local/lead", endpoint: { id: app.id, parent: "local/lead", depth: 1 } })
+    const peer = core.list({ all: true }).find((v) => v.address === "local/peer")!
+    expect(peer).toMatchObject({ parent: "local/app", depth: 2 })
     expect(core.scopeView(HUMAN, "peer").tree).toBe(lead.address)
-    expect(core.log({}).find((row) => row.event === "adopt" && row.detail?.target === "me/app")?.detail).toMatchObject({
-      by: "me/",
+    expect(core.log({}).find((row) => row.event === "adopt" && row.detail?.target === "local/app")?.detail).toMatchObject({
+      by: "local/",
       auth: "tty",
-      parent: "me/lead",
+      parent: "local/lead",
     })
   })
 
@@ -194,27 +194,27 @@ describe("adopt", () => {
     const { core } = setup()
     expect(failure(() => core.adopt(NO_TTY, { endpoint: "peer", parent: "lead" })).code).toBe("scope_refused")
     expect(failure(() => core.adopt(HUMAN, { endpoint: "peer" })).code).toBe("invalid_params")
-    expect(core.list({ all: true }).find((v) => v.address === "me/peer")?.parent ?? null).toBeNull()
+    expect(core.list({ all: true }).find((v) => v.address === "local/peer")?.parent ?? null).toBeNull()
   })
 
   test("an agent with a terminal attached links under itself by default", () => {
     const { core, lead } = setup()
-    expect(core.adopt(self(lead.id), { endpoint: "peer" }, { tty: true }).endpoint.parent).toBe("me/lead")
+    expect(core.adopt(self(lead.id), { endpoint: "peer" }, { tty: true }).endpoint.parent).toBe("local/lead")
   })
 
   test("an agent adopts a local root under itself directly: the child takes on worker scope, audited adopt with the actor's auth", () => {
     const { core, lead, peer, send } = setup()
     core.setPolicy({ rules: [], defaults: { child_default: "parent" } })
     const result = core.adopt(self(lead.id), { endpoint: "peer" })
-    expect(result).toMatchObject({ parent: "me/lead", endpoint: { id: peer.id, parent: "me/lead", depth: 1 } })
+    expect(result).toMatchObject({ parent: "local/lead", endpoint: { id: peer.id, parent: "local/lead", depth: 1 } })
     expect(result.requested).toBeUndefined()
     expect(core.inbox(peer.id)).toEqual([])
-    expect(core.log({}).find((row) => row.event === "adopt")?.detail).toEqual({ by: "me/lead", auth: "session", target: "me/peer", parent: "me/lead" })
+    expect(core.log({}).find((row) => row.event === "adopt")?.detail).toEqual({ by: "local/lead", auth: "session", target: "local/peer", parent: "local/lead" })
     expect(core.log({}).find((row) => row.event === "adopt_request")).toBeUndefined()
     expect(send(peer.id, "lead")).toBe("ok")
     const other = core.claim({ handle: "other", harness: "cli" }).endpoint
     expect(send(peer.id, other.address)).toBe("not_found")
-    expect(core.adopt(self(lead.id), { endpoint: "peer" })).toMatchObject({ parent: "me/lead", endpoint: { parent: "me/lead" } })
+    expect(core.adopt(self(lead.id), { endpoint: "peer" })).toMatchObject({ parent: "local/lead", endpoint: { parent: "local/lead" } })
     expect(core.log({}).filter((row) => row.event === "adopt")).toHaveLength(1)
   })
 
@@ -222,13 +222,13 @@ describe("adopt", () => {
     const { core, lead } = setup()
     const app = core.claim({ handle: "app", harness: "codex" }).endpoint
     core.adopt(HUMAN, { endpoint: "peer", parent: "app" })
-    expect(core.adopt({ kind: "endpoint", id: lead.id, auth: "lineage" }, { endpoint: "app" }).endpoint).toMatchObject({ id: app.id, parent: "me/lead" })
-    expect(core.list({ all: true }).find((v) => v.address === "me/peer")).toMatchObject({ parent: "me/app", depth: 2 })
-    expect(core.log({}).find((row) => row.event === "adopt" && row.detail?.target === "me/app")?.detail).toMatchObject({ auth: "lineage" })
+    expect(core.adopt({ kind: "endpoint", id: lead.id, auth: "lineage" }, { endpoint: "app" }).endpoint).toMatchObject({ id: app.id, parent: "local/lead" })
+    expect(core.list({ all: true }).find((v) => v.address === "local/peer")).toMatchObject({ parent: "local/app", depth: 2 })
+    expect(core.log({}).find((row) => row.event === "adopt" && row.detail?.target === "local/app")?.detail).toMatchObject({ auth: "lineage" })
     const tty = core.claim({ handle: "tty", harness: "cli" }).endpoint
     expect(core.adopt({ kind: "endpoint", id: lead.id, auth: "lineage" }, { endpoint: "tty" }, { tty: true }).endpoint).toMatchObject({
       id: tty.id,
-      parent: "me/lead",
+      parent: "local/lead",
     })
   })
 
@@ -240,12 +240,12 @@ describe("adopt", () => {
     }
     expect(refused("lead")).toBe("scope_refused: an agent cannot adopt itself")
     expect(failure(() => core.adopt(self(lead.id), { endpoint: "peer", parent: "peer" })).code).toBe("scope_refused")
-    expect(failure(() => core.adopt(self(lead.id), { endpoint: "me/" })).code).toBe("invalid_params")
+    expect(failure(() => core.adopt(self(lead.id), { endpoint: "local/" })).code).toBe("invalid_params")
     core.adopt(self(lead.id), { endpoint: "peer" })
-    expect(refused("lead", self(peer.id))).toBe("scope_refused: me/lead sits above you: an agent cannot adopt its own ancestor")
+    expect(refused("lead", self(peer.id))).toBe("scope_refused: local/lead sits above you: an agent cannot adopt its own ancestor")
     const sub = core.claim({ ...claim10(), subagent: { id: "aceb553c19f223c70", type: "Explore" } }, { transient: true }).endpoint
     core.unlink(HUMAN, { endpoint: sub.address })
-    expect(refused(sub.address.slice(3), self(peer.id))).toBe("scope_refused: me/lead-explore-aceb is a subagent's endpoint: it stays under its root")
+    expect(refused(sub.address.slice(3), self(peer.id))).toBe("scope_refused: local/lead-explore-aceb is a subagent's endpoint: it stays under its root")
     const loose = hook("loose", 30)
     core.rulesSet(HUMAN, { endpoint: "loose", in: [] })
     expect(refused("loose")).toStartWith("not_found")
@@ -254,7 +254,7 @@ describe("adopt", () => {
     expect(refused("loose")).toStartWith("policy_refused")
     core.setPolicy({ rules: [] })
     expect(core.whoami(loose.id).parent ?? null).toBeNull()
-    expect(core.log({}).filter((row) => row.event === "adopt" && row.detail?.target === "me/loose")).toEqual([])
+    expect(core.log({}).filter((row) => row.event === "adopt" && row.detail?.target === "local/loose")).toEqual([])
 
     function claim10() {
       return { handle: "lead", harness: "claude-code", process: key(10), session: key(10), lineage: [key(10), key(1)] }
@@ -267,24 +267,24 @@ describe("adopt", () => {
     const other = core.claim({ handle: "other", harness: "cli" }).endpoint
     core.adopt(HUMAN, { endpoint: "peer", parent: other.address })
     const result = core.adopt(self(lead.id), { endpoint: "peer" })
-    expect(result).toMatchObject({ parent: "me/lead", endpoint: { id: peer.id, parent: "me/other" } })
-    expect(core.inbox(peer.id)[0]).toMatchObject({ id: result.requested, kind: "request", from: { endpoint: lead.id }, link: { parent: "me/lead" } })
-    expect(core.inbox(peer.id)[0]!.body.text).toContain("You sit under me/other now")
+    expect(result).toMatchObject({ parent: "local/lead", endpoint: { id: peer.id, parent: "local/other" } })
+    expect(core.inbox(peer.id)[0]).toMatchObject({ id: result.requested, kind: "request", from: { endpoint: lead.id }, link: { parent: "local/lead" } })
+    expect(core.inbox(peer.id)[0]!.body.text).toContain("You sit under local/other now")
     expect(core.inbox(peer.id)[0]!.body.text).toContain("swarm link accept <id>")
     expect(core.log({}).find((row) => row.event === "adopt_request")).toMatchObject({
       ref: result.requested,
-      detail: { auth: "session", target: "me/peer", parent: "me/lead" },
+      detail: { auth: "session", target: "local/peer", parent: "local/lead" },
     })
-    expect(failure(() => core.linkAccept(self(peer.id), { id: result.requested })).message).toContain("already sits under me/other")
+    expect(failure(() => core.linkAccept(self(peer.id), { id: result.requested })).message).toContain("already sits under local/other")
     expect(failure(() => core.adopt({ kind: "endpoint", id: lead.id, auth: "lineage" }, { endpoint: "peer" })).code).toBe("scope_refused")
     core.unlink(HUMAN, { endpoint: "peer" })
     expect(core.linkAccept({ kind: "endpoint", id: peer.id, auth: "self" }, { id: result.requested!.slice(-6) })).toMatchObject({
-      endpoint: { parent: "me/lead", depth: 1 },
-      parent: "me/lead",
+      endpoint: { parent: "local/lead", depth: 1 },
+      parent: "local/lead",
     })
     expect(core.log({}).find((row) => row.event === "adopt" && row.detail?.request)).toMatchObject({
       ref: result.requested,
-      detail: { request: result.requested, by: "me/peer", auth: "self" },
+      detail: { request: result.requested, by: "local/peer", auth: "self" },
     })
   })
 
@@ -299,7 +299,7 @@ describe("adopt", () => {
     expect(failure(() => core.linkAccept(HUMAN, { id })).code).toBe("scope_refused")
     const ordinary = core.send(lead.id, { to: "peer", body: "link under me", kind: "request" })
     expect(failure(() => core.linkAccept(self(peer.id), { id: ordinary.id })).code).toBe("not_found")
-    expect(failure(() => core.send(lead.id, { to: "peer", body: "x", link: { parent: "me/lead" } } as SendParams)).code).toBe("invalid_params")
+    expect(failure(() => core.send(lead.id, { to: "peer", body: "x", link: { parent: "local/lead" } } as SendParams)).code).toBe("invalid_params")
     expect(core.whoami(peer.id).parent).toBeNull()
   })
 
@@ -349,10 +349,10 @@ describe("unlink", () => {
     core.adopt(HUMAN, { endpoint: "peer", parent: "app" })
     expect(send(app.id, "peer")).toBe("ok")
     const result = core.unlink(HUMAN, { endpoint: "app" })
-    expect(result).toMatchObject({ parent: "me/lead", endpoint: { id: app.id, parent: null, depth: 0 } })
-    expect(core.list({ all: true }).find((v) => v.address === "me/peer")).toMatchObject({ parent: "me/app", depth: 1 })
-    expect(core.scopeView(HUMAN, "app")).toMatchObject({ parent: null, tree: "me/app", caps: [] })
-    expect(core.log({}).find((row) => row.event === "unlink")?.detail).toMatchObject({ target: "me/app", parent: "me/lead" })
+    expect(result).toMatchObject({ parent: "local/lead", endpoint: { id: app.id, parent: null, depth: 0 } })
+    expect(core.list({ all: true }).find((v) => v.address === "local/peer")).toMatchObject({ parent: "local/app", depth: 1 })
+    expect(core.scopeView(HUMAN, "app")).toMatchObject({ parent: null, tree: "local/app", caps: [] })
+    expect(core.log({}).find((row) => row.event === "unlink")?.detail).toMatchObject({ target: "local/app", parent: "local/lead" })
     expect(failure(() => core.unlink(HUMAN, { endpoint: "app" })).code).toBe("invalid_params")
   })
 

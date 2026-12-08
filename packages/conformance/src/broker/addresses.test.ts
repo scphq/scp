@@ -1,0 +1,51 @@
+import { expect } from "bun:test";
+import { brokerSuite, test } from "./suite";
+import { refusal } from "./wire";
+
+type Sent = { deliveries: { address: string }[] };
+type View = { address: string; parent?: string | null };
+
+brokerSuite("broker addresses", (start) => {
+  for (const user of ["local", "me"]) {
+    test(`${user}/ names a local endpoint on every method that takes an address, and views render local/`, async () => {
+      const broker = await start();
+      const at = (handle: string) => `${user}/${handle}`;
+      const lead = await broker.agent("lead");
+      const worker = await broker.agent("worker");
+      const human = await broker.human();
+      expect([lead.address, worker.address]).toEqual(["local/lead", "local/worker"]);
+
+      const sent = await lead.request<Sent>("send", { to: [at("worker"), `${user}/`], body: "hi" });
+      expect(sent.deliveries.map((d) => d.address)).toEqual(["local/worker", "local/"]);
+      const asked = await lead.request<{ id: string }>("ask", { to: at("worker"), body: "q?", wait_s: 0 });
+      expect(asked.id).toBeString();
+      const inbox = await worker.request<{ messages: { from: { address: string; user: string }; to: string }[] }>("inbox");
+      expect(inbox.messages[0]!.from).toMatchObject({ address: "local/lead", user: "local" });
+
+      expect(await human.request("why", { from: at("lead"), to: at("worker") })).toMatchObject({ allowed: true });
+      expect(await human.request("policy_check", { from: at("lead"), to: at("worker") })).toMatchObject({ allowed: true });
+
+      expect(await human.request<View>("rules", { endpoint: at("worker") })).toMatchObject({ address: "local/worker" });
+      expect(await human.request<View>("rules_set", { endpoint: at("worker"), scope: "tree" })).toMatchObject({ address: "local/worker" });
+
+      await human.request("group", { action: "create", name: "crew" });
+      await human.request("group", { action: "add", name: "crew", endpoint: at("worker") });
+      expect(await human.request("group", { action: "show", name: "crew" })).toMatchObject({ members: ["local/worker"] });
+
+      await human.request("peek_set", { endpoint: at("worker"), level: "on" });
+      expect(await human.request("peek", { endpoint: at("worker") })).toMatchObject({ endpoint: "local/worker" });
+
+      const adopted = await human.request<{ endpoint: View; parent: string }>("adopt", { endpoint: at("worker"), parent: at("lead") });
+      expect(adopted.parent).toBe("local/lead");
+      expect(await human.request("unlink", { endpoint: at("worker") })).toMatchObject({ endpoint: { address: "local/worker" }, parent: "local/lead" });
+
+      const kid = await broker.agent("kid", "codex", {}, { under: at("lead") });
+      expect(kid.hello.endpoint).toMatchObject({ address: "local/kid", parent: "local/lead" });
+      await human.request("rename", { endpoint: at("kid"), handle: "kid2" });
+      expect(await human.request<View>("rules", { endpoint: at("kid2") })).toMatchObject({ address: "local/kid2" });
+      await human.request("leave", { endpoint: at("kid2") });
+
+      expect(await refusal(lead.request("send", { to: at("#news"), body: "x" }))).toBe("not_found");
+    });
+  }
+});

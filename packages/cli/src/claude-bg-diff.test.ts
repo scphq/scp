@@ -78,10 +78,10 @@ esac
 
 const agent = (overrides: Json = {}): Json => ({
   id: "worker-id",
-  address: "me/w1",
+  address: "local/w1",
   handle: "w1",
   harness: "claude-code",
-  parent: "me/lead",
+  parent: "local/lead",
   children: 0,
   subagents: 0,
   harness_session: SESSION,
@@ -98,7 +98,7 @@ const agent = (overrides: Json = {}): Json => ({
   ...overrides,
 })
 const lead = (overrides: Json = {}): Json =>
-  agent({ id: "lead-id", address: "me/lead", handle: "lead", parent: null, children: 1, harness_session: "lead-session", state: "working", ...overrides })
+  agent({ id: "lead-id", address: "local/lead", handle: "lead", parent: null, children: 1, harness_session: "lead-session", state: "working", ...overrides })
 const entry = (overrides: Json = {}): Json => ({
   id: ID,
   sessionId: SESSION,
@@ -340,7 +340,7 @@ const ls = (...flags: string[]): Step => ({ argv: ["claude", "ls", ...flags] })
 const task: Step = { argv: ["claude-bg-task"] }
 const wake = (env: Record<string, string> = {}): Step => ({
   argv: ["claude-wake"],
-  env: { SCP_WAKE_REF: SESSION, SCP_WAKE_ENDPOINT: "me/w1", SCP_WAKE_HANDLE: "w1", SCP_WAKE_TICKET: TICKET, ...env },
+  env: { SCP_WAKE_REF: SESSION, SCP_WAKE_ENDPOINT: "local/w1", SCP_WAKE_HANDLE: "w1", SCP_WAKE_TICKET: TICKET, ...env },
 })
 const revive = (extra: string[] = []) =>
   JSON.stringify({ via: "claude-bg", harness: "claude-code", session: SESSION, cwd: "<root>/work", argv: ["claude", "--bg", "--resume", SESSION, ...extra] })
@@ -357,7 +357,7 @@ const SCENARIOS: Scenario[] = [
       entry({ kind: "interactive", id: "cccccccc" }),
       entry({ id: "dddddddd", sessionId: "unknown", cwd: undefined, state: undefined }),
     ],
-    agents: [lead(), agent(), agent({ id: "w2", address: "me/w2", handle: "w2", harness_session: SESSION2, state: "working" })],
+    agents: [lead(), agent(), agent({ id: "w2", address: "local/w2", handle: "w2", harness_session: SESSION2, state: "working" })],
     records: { [ID]: mcpConfig(), [ID2]: mcpConfig({ SCP_NAME: "w2" }) },
     steps: [ls(), ls("--all"), ls("--json"), ls("--all", "--json")],
     check: (seen) => expect(seen.outputs[2]!.stdout).toContain('"role":"orchestrator"'),
@@ -541,7 +541,7 @@ const SCENARIOS: Scenario[] = [
   {
     name: "unhibernate-unrecorded clears only sessions swarm did not start",
     entries: [entry(), stopped({ id: ID2, sessionId: SESSION2 })],
-    agents: [agent({ hibernate: "claude-bg" }), agent({ id: "w2", address: "me/w2", handle: "w2", harness_session: SESSION2, hibernate: "claude-bg" })],
+    agents: [agent({ hibernate: "claude-bg" }), agent({ id: "w2", address: "local/w2", handle: "w2", harness_session: SESSION2, hibernate: "claude-bg" })],
     records: { [ID]: mcpConfig() },
     steps: [prune("--unhibernate-unrecorded", "--dry-run"), prune("--unhibernate-unrecorded")],
   },
@@ -685,7 +685,7 @@ const SCENARIOS: Scenario[] = [
     name: "wake refuses another endpoint's session",
     ...stoppedUnit,
     states: { [ID]: session },
-    steps: [wake({ SCP_WAKE_HANDLE: "other" }), wake({ SCP_WAKE_ENDPOINT: "me/other" })],
+    steps: [wake({ SCP_WAKE_HANDLE: "other" }), wake({ SCP_WAKE_ENDPOINT: "local/other" })],
   },
   {
     name: "wake reads a session its hooks reported",

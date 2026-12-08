@@ -119,26 +119,26 @@ describe("swarm claude --bg from an agent's shell", () => {
     const { token } = broker.core.grant({ kind: "endpoint", id: top.id, auth: "session" }, { name: "mid" })
     const run = await launch(["claude", "--bg", "--name", "leaf"], { SCP_NAME: "mid", SCP_GRANT: token }, "mid", token)
     expect(run.stderr).toBe("")
-    expect(run.stdout).toContain("is me/leaf on SCP under me/mid;")
+    expect(run.stdout).toContain("is local/leaf on SCP under local/mid;")
     expect(run.scp.env.SCP_GRANT).toMatch(/^krt_[0-9a-f]{64}$/)
     expect(run.scp.env.SCP_GRANT).not.toBe(token)
-    expect(endpoint("me/mid")).toMatchObject({ parent: "me/top" })
+    expect(endpoint("local/mid")).toMatchObject({ parent: "local/top" })
   })
 
   test("mints a grant as spawn-env would, says so, and the session links under the agent even when its hook claims first", async () => {
     const run = await launch(["claude", "--bg", "--name", "worker", "--", "do it"], {}, "lead")
     expect(run.code).toBe(0)
     expect(run.stderr).toBe("")
-    expect(run.stdout).toContain("background session 1a2b3c4d is me/worker on SCP under me/lead;")
+    expect(run.stdout).toContain("background session 1a2b3c4d is local/worker on SCP under local/lead;")
     expect(run.scp.env.SCP_NAME).toBe("worker")
     expect(run.scp.env.SCP_GRANT).toMatch(/^krt_[0-9a-f]{64}$/)
-    expect(await session(run.scp, "bg-worker")).toContain("me/worker")
-    expect(endpoint("me/worker")).toMatchObject({ parent: "me/lead" })
+    expect(await session(run.scp, "bg-worker")).toContain("local/worker")
+    expect(endpoint("local/worker")).toMatchObject({ parent: "local/lead" })
   })
 
   test("without --name the grant has none, and the caller's own $SCP_NAME never reaches the session", async () => {
     const run = await launch(["claude", "--bg"], { SCP_NAME: "boss" }, "boss")
-    expect(run.stdout).toContain("under me/boss;")
+    expect(run.stdout).toContain("under local/boss;")
     expect(run.scp.env.SCP_NAME).toBeUndefined()
     expect(run.scp.env.SCP_GRANT).toMatch(/^krt_/)
   })
@@ -199,14 +199,14 @@ describe("attribute", () => {
   test("names the grant by --name only, refuses a $SCP_NAME of another agent, and swaps the caller's identity for the grant", async () => {
     const grants: unknown[] = []
     const warned: string[] = []
-    const deps = { walk, connect: async () => fakeClient("me/lead", grants) }
+    const deps = { walk, connect: async () => fakeClient("local/lead", grants) }
     const named = await attribute("pi", { name: "kid" }, { SCP_NAME: "lead" }, project, () => {}, deps)
-    expect(named).toEqual({ env: { SCP_GRANT: "krt_new", SCP_NAME: "kid" }, parent: "me/lead" })
+    expect(named).toEqual({ env: { SCP_GRANT: "krt_new", SCP_NAME: "kid" }, parent: "local/lead" })
     await attribute("pi", {}, { SCP_NAME: "lead" }, project, () => {}, deps)
     expect(await attribute("pi", {}, { SCP_NAME: "other" }, project, (line) => warned.push(line), deps)).toBeUndefined()
     expect(grants).toEqual([{ name: "kid" }, {}])
-    expect(warned).toEqual([expect.stringContaining("($SCP_NAME names other, but this shell runs under me/lead)")])
-    const caller = { PATH: "/bin", SCP_NAME: "lead", SCP_SESSION: "s", SCP_UNDER: "me/top", SCP_HARNESS: "claude-code" }
+    expect(warned).toEqual([expect.stringContaining("($SCP_NAME names other, but this shell runs under local/lead)")])
+    const caller = { PATH: "/bin", SCP_NAME: "lead", SCP_SESSION: "s", SCP_UNDER: "local/top", SCP_HARNESS: "claude-code" }
     expect(attributed(caller, named)).toEqual({ PATH: "/bin", SCP_GRANT: "krt_new", SCP_NAME: "kid" })
     expect(attributed(caller, undefined)).toBe(caller)
   })
@@ -215,7 +215,7 @@ describe("attribute", () => {
     const warned: string[] = []
     expect(await attribute("codex", {}, {}, project, (line) => warned.push(line), { walk, connect: async () => fakeClient(undefined, []) })).toBeUndefined()
     expect(warned).toEqual([])
-    const refused = { walk, connect: async () => fakeClient("me/lead", [], new RelayError("scope_refused", "refused")) }
+    const refused = { walk, connect: async () => fakeClient("local/lead", [], new RelayError("scope_refused", "refused")) }
     expect(await attribute("codex", {}, {}, project, (line) => warned.push(line), refused)).toEqual({ env: {} })
     expect(warned).toEqual(["swarm codex: not linked under the agent that ran it (refused); it starts as a root, swarm adopt <name> links it later"])
   })
@@ -224,20 +224,20 @@ describe("attribute", () => {
     const hellos: unknown[] = []
     const thread = "01a160cb-247a-7903-b0e3-1bba7cf21078"
     const env = { SCP_HARNESS: "codex-desktop", CODEX_THREAD_ID: thread }
-    await attribute("claude", {}, env, project, () => {}, { walk, connect: async () => fakeClient("me/lead", [], undefined, hellos) })
+    await attribute("claude", {}, env, project, () => {}, { walk, connect: async () => fakeClient("local/lead", [], undefined, hellos) })
     expect(hellos).toEqual([expect.objectContaining({ observe: true, harness_session: thread })])
     hellos.length = 0
     await attribute("claude", {}, { SCP_HARNESS: "codex-desktop", CODEX_THREAD_ID: "not a thread" }, project, () => {}, {
       walk,
-      connect: async () => fakeClient("me/lead", [], undefined, hellos),
+      connect: async () => fakeClient("local/lead", [], undefined, hellos),
     })
     expect(hellos[0]).not.toHaveProperty("harness_session")
   })
 
-  test("a caller bound by hello whose rules fail is still unlinked as a root, and $SCP_NAME may carry me/", async () => {
+  test("a caller bound by hello whose rules fail is still unlinked as a root, and $SCP_NAME may carry local/", async () => {
     const warned: string[] = []
     const bound = {
-      hello: async () => ({ endpoint: { address: "me/lead" } }),
+      hello: async () => ({ endpoint: { address: "local/lead" } }),
       rules: async () => {
         throw new Error("gone")
       },
@@ -246,8 +246,8 @@ describe("attribute", () => {
     expect(await attribute("pi", {}, {}, project, (line) => warned.push(line), { walk, connect: async () => bound })).toEqual({ env: {} })
     expect(warned).toEqual([expect.stringContaining("(gone)")])
     const grants: unknown[] = []
-    const named = await attribute("pi", {}, { SCP_NAME: "me/lead" }, project, () => {}, { walk, connect: async () => fakeClient("me/lead", grants) })
-    expect(named?.parent).toBe("me/lead")
+    const named = await attribute("pi", {}, { SCP_NAME: "local/lead" }, project, () => {}, { walk, connect: async () => fakeClient("local/lead", grants) })
+    expect(named?.parent).toBe("local/lead")
   })
 
   test("a broker that never answers costs at most the timeout, and warns only once a harness runs the shell", async () => {
@@ -255,7 +255,7 @@ describe("attribute", () => {
     const stuck = (harness?: string) => ({
       walk: { keys: ["pid:2"], self: ["pid:2"], ...(harness ? { harness } : {}) },
       timeoutMs: 50,
-      connect: async () => fakeClient("me/lead", [], undefined, [], true),
+      connect: async () => fakeClient("local/lead", [], undefined, [], true),
     })
     expect(await attribute("pi", {}, {}, project, (line) => warned.push(line), stuck())).toBeUndefined()
     expect(warned).toEqual([])
@@ -269,7 +269,7 @@ describe("attribute", () => {
     const deps = (tty: boolean) => ({
       walk: { keys: ["pid:2", "pid:1"], self: ["pid:2"] },
       tty,
-      connect: async () => fakeClient("me/lead", grants, undefined, hellos),
+      connect: async () => fakeClient("local/lead", grants, undefined, hellos),
     })
     await attribute("claude", {}, {}, project, () => {}, deps(false))
     await attribute("claude", {}, {}, project, () => {}, deps(true))
@@ -284,12 +284,12 @@ describe("attribute", () => {
   test("swarm claude still launches when the mint fails, with no grant and the warning", async () => {
     const warned: string[] = []
     const lines: string[] = []
-    const deps = { out: (line: string) => lines.push(line), attribute: { walk, connect: async () => fakeClient("me/lead", [], new Error("broker gone")) } }
+    const deps = { out: (line: string) => lines.push(line), attribute: { walk, connect: async () => fakeClient("local/lead", [], new Error("broker gone")) } }
     expect(await claudeCommand(["--bg", "--name", "w2"], env(), (line) => warned.push(line), project, deps)).toBe(0)
     expect(warned).toEqual([expect.stringContaining("not linked under the agent that ran it (broker gone)")])
     const args = readFileSync(record, "utf8").trimEnd().split("\n")
     expect(JSON.parse(readFileSync(args.at(-1)!, "utf8")).mcpServers.scp.env.SCP_GRANT).toBe("")
-    expect(lines).toEqual([expect.stringContaining("is me/w2 on SCP; messages")])
+    expect(lines).toEqual([expect.stringContaining("is local/w2 on SCP; messages")])
   })
 })
 

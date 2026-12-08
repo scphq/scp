@@ -129,7 +129,7 @@ describe("claude-bg-mcp-config", () => {
   })
 
   test("the mount the writer puts in the config conforms", () => {
-    const env = { ...process.env, SCP_DIR: scratch(), SCP_UNDER: "me/lead", SCP_GRANT: "krt_9f2c4e1a7b3d5f60" }
+    const env = { ...process.env, SCP_DIR: scratch(), SCP_UNDER: "local/lead", SCP_GRANT: "krt_9f2c4e1a7b3d5f60" }
     const config = { mcpServers: { scp: bgMount(env, "reviewer", SID) } }
     expect(conforms("claude-bg-mcp-config", JSON.parse(JSON.stringify(config)))).toEqual([])
     const root = { mcpServers: { scp: bgMount({ ...process.env, SCP_DIR: scratch() }, undefined) } }
@@ -484,7 +484,7 @@ describe("muse-launch", () => {
     const launch = {
       name: "muse-worker",
       grant: "krt_5d6e7f8091a2b3c4",
-      under: "me/lead",
+      under: "local/lead",
       session: "env:spawn-7f3a",
       launcher: "pid:48190:Wed-Nov-4-09:12:40-2026",
     }
@@ -626,7 +626,7 @@ describe("hold-ref", () => {
   test("durableRef writes a conforming ref", () => {
     const thread = "0199f3c2-7a1b-7c3d-9e8f-0123456789ab"
     for (const idle of [600, Number.POSITIVE_INFINITY]) {
-      const text = durableRef("codex", thread, "/Users/dev/src/app", ["/usr/local/bin/codex", "exec", "resume", thread], idle, "me/lead", {})
+      const text = durableRef("codex", thread, "/Users/dev/src/app", ["/usr/local/bin/codex", "exec", "resume", thread], idle, "local/lead", {})
       expect(conforms("hold-ref", JSON.parse(text))).toEqual([])
       expect(parseHoldRef(text)).toEqual(JSON.parse(text))
     }

@@ -78,7 +78,7 @@ describe("relation on delivered envelopes", () => {
     const lead = core.claim({ handle: "lead", harness: "codex", process: key(40), lineage: [key(40), key(1)] }).endpoint
     const token = core.grant(as(main.id), { name: "deep", under: "lead" }).token
     const deep = core.claim({ handle: "deep", harness: "codex", process: key(41), lineage: [key(41)], grant: token }).endpoint
-    expect(deep.parent).toBe("me/lead")
+    expect(deep.parent).toBe("local/lead")
     db.query("UPDATE endpoints SET parent_ep = NULL, tree = NULL, depth = 0 WHERE id = ?").run(deep.id)
     core.send(main.id, { to: "deep", body: "issuer" })
     core.send(lead.id, { to: "deep", body: "was its parent" })
@@ -132,7 +132,7 @@ describe("stop_wait", () => {
         ["env", null],
       ],
     )
-    expect(core.stopWait(main.id)).toMatchObject({ workers: ["me/w1"], starting: 1 })
+    expect(core.stopWait(main.id)).toMatchObject({ workers: ["local/w1"], starting: 1 })
     expect(core.inject(main.id, { stop: true })).toMatchObject({ block: false, workers: 2 })
     core.spawnExit(as(main.id), { grant: w1.grant, code: 0 })
     expect(core.stopWait(main.id)).toMatchObject({ workers: [], starting: 1 })
@@ -149,10 +149,10 @@ describe("stop_wait", () => {
     expect(core.stopWait(main.id)).toMatchObject({ messages: [], others: 1 })
     expect(core.inject(main.id, { stop: true })).not.toHaveProperty("worker_unread")
     const w1 = spawn("w1", 10).endpoint!
-    expect(core.stopWait(main.id).workers).toEqual(["me/w1"])
+    expect(core.stopWait(main.id).workers).toEqual(["local/w1"])
     core.disconnect(w1.id)
     clock.now += LIMITS.onlineWithinS * 1000
-    expect(core.stopWait(main.id).workers).toEqual(["me/w1"])
+    expect(core.stopWait(main.id).workers).toEqual(["local/w1"])
     dead.add(1010)
     expect(core.stopWait(main.id).workers).toEqual([])
   })
@@ -165,17 +165,17 @@ describe("stop_wait", () => {
     core.send(peer.id, { to: "main", body: "unrelated" })
     core.send(w1.id, { to: "main", body: "done-42" })
     const relay = (db.query("SELECT id FROM endpoints WHERE handle = '_relay'").get() as { id: string }).id
-    core.send(relay, { to: "main", body: "worker me/w2 finished (exit 0), not a relay agent" })
+    core.send(relay, { to: "main", body: "worker local/w2 finished (exit 0), not a relay agent" })
     core.send(relay, { to: "main", body: "some other notice" })
     expect(core.inject(main.id, { stop: true })).toMatchObject({ block: false, workers: 1, worker_unread: 2 })
     const result = core.stopWait(main.id)
     expect(result.messages.map((m) => [m.body.text, m.relation ?? null])).toEqual([
       ["done-42", "child"],
-      ["worker me/w2 finished (exit 0), not a relay agent", null],
+      ["worker local/w2 finished (exit 0), not a relay agent", null],
       ["unrelated", null],
       ["some other notice", null],
     ])
-    expect(result).toMatchObject({ workers: ["me/w1"], starting: 0, others: 0, others_shown: 2, more: 0 })
+    expect(result).toMatchObject({ workers: ["local/w1"], starting: 0, others: 0, others_shown: 2, more: 0 })
     expect(result.offered).toEqual(result.messages.map((m) => m.seq!))
     expect(core.stopWait(main.id).messages).toEqual([])
     expect(core.inject(main.id).messages).toEqual([])
@@ -235,7 +235,7 @@ describe("stop_wait", () => {
     const w1 = spawn("w1", 10).endpoint!
     core.send(w1.id, { to: "main", body: "done-42" })
     const peek = core.stopWait(main.id, { peek: true })
-    expect(peek).toMatchObject({ hold: null, workers: ["me/w1"], more: 0 })
+    expect(peek).toMatchObject({ hold: null, workers: ["local/w1"], more: 0 })
     expect(peek.messages.map((m) => m.body.text)).toEqual(["done-42"])
     const result = core.stopWait(main.id)
     expect(result.messages.map((m) => m.body.text)).toEqual(["done-42"])
@@ -247,7 +247,7 @@ describe("stop_wait", () => {
     const { core, main, spawn } = setup()
     spawn("w1", 10)
     expect(core.stopWait(main.id, { transient: true, process: key(99) }).workers).toEqual([])
-    expect(core.stopWait(main.id, { transient: true, process: key(1) }).workers).toEqual(["me/w1"])
+    expect(core.stopWait(main.id, { transient: true, process: key(1) }).workers).toEqual(["local/w1"])
   })
 
   test("an unspent grant whose spawn process is gone is revoked, not counted as starting", () => {
@@ -281,13 +281,13 @@ describe("stop_wait", () => {
     core.disconnect(w1.id)
     db.query("UPDATE endpoints SET hook_seen = ? WHERE id = ?").run(clock.now, w1.id)
     dead.add(1010)
-    expect(core.stopWait(main.id).workers).toEqual(["me/w1"])
+    expect(core.stopWait(main.id).workers).toEqual(["local/w1"])
     starts.set(10, "Sat-Oct-18-10:00:00-2026")
     expect(core.stopWait(main.id).workers).toEqual([])
     starts.delete(10)
     dead.delete(1010)
     dead.add(10)
-    expect(core.stopWait(main.id).workers).toEqual(["me/w1"])
+    expect(core.stopWait(main.id).workers).toEqual(["local/w1"])
     dead.add(1010)
     expect(core.stopWait(main.id).workers).toEqual([])
   })
@@ -301,7 +301,7 @@ describe("stop_wait", () => {
     core.waker(main.id, true)
     expect(core.inject(main.id, { stop: true })).toMatchObject({ workers: 1, wakeable: true })
     core.send(w1.id, { to: "main", body: "done" })
-    expect(core.stopWait(main.id)).toMatchObject({ workers: ["me/w1"], messages: [{ body: { text: "done" } }], wakeable: true })
+    expect(core.stopWait(main.id)).toMatchObject({ workers: ["local/w1"], messages: [{ body: { text: "done" } }], wakeable: true })
     db.query("UPDATE endpoints SET hibernate = 'spawn' WHERE id = ?").run(main.id)
     expect(core.stopWait(main.id)).not.toHaveProperty("wakeable")
     db.query("UPDATE endpoints SET hibernate = NULL WHERE id = ?").run(main.id)
@@ -317,7 +317,7 @@ describe("stop_wait", () => {
     const { core, db, main, as, spawn } = setup()
     const bg = core.grant(as(main.id), { name: "bg", ttl_s: 3600, bind_process: key(1010), spawn: true, no_push: true })
     const idle = core.grant(as(main.id), { name: "idle", ttl_s: 3600, bind_process: key(1030), spawn: true, no_push: true })
-    expect(core.stopWait(main.id)).toMatchObject({ workers: [], starting: 0, background: ["me/bg", "me/idle"] })
+    expect(core.stopWait(main.id)).toMatchObject({ workers: [], starting: 0, background: ["local/bg", "local/idle"] })
     const worker = core.claim({ handle: "w", harness: "codex", process: key(10), session: key(10), lineage: [key(10), key(1010), key(1)] }).endpoint
     spawn("fg", 20)
     expect(
@@ -330,13 +330,13 @@ describe("stop_wait", () => {
     core.send(worker.id, { to: "main", body: "queued note" })
     core.spawnExit(as(main.id), { grant: bg.token, code: 0, output: "bg done" })
     core.spawnExit(as(main.id), { grant: idle.token, code: 1 })
-    expect(core.stopWait(main.id)).toMatchObject({ messages: [], workers: ["me/fg"], starting: 0, others: 3 })
+    expect(core.stopWait(main.id)).toMatchObject({ messages: [], workers: ["local/fg"], starting: 0, others: 3 })
     expect(core.stopWait(main.id)).not.toHaveProperty("background")
     expect(core.inject(main.id, { stop: true })).toMatchObject({ workers: 1 })
     expect(core.inject(main.id, { stop: true })).not.toHaveProperty("worker_unread")
     expect(core.inbox(main.id).map((m) => m.body.text)).toEqual([
       "queued note",
-      "worker me/bg finished (exit 0)\n\nbg done",
+      "worker local/bg finished (exit 0)\n\nbg done",
       "worker idle finished (exit 1), not a relay agent",
     ])
     expect(() => core.grant(as(main.id), { name: "x", spawn: true, no_push: "yes" as unknown as boolean })).toThrow("no_push is true or false")
@@ -356,7 +356,7 @@ describe("push budget and pacing", () => {
       clock.now += LIMITS.pushGapS * 1000
     }
     core.send(w1.id, { to: "main", body: "one too many" })
-    expect(core.stopWait(main.id)).toMatchObject({ pushes_left: 0, messages: [], workers: ["me/w1"] })
+    expect(core.stopWait(main.id)).toMatchObject({ pushes_left: 0, messages: [], workers: ["local/w1"] })
     expect(core.pushed(main.id, [])).toBe(false)
     expect(core.inject(main.id, { stop: true })).toMatchObject({ workers: 1, worker_unread: 1, pushes_left: 0 })
     expect(core.prompted(main.id)).toBe(true)
@@ -372,7 +372,7 @@ describe("push budget and pacing", () => {
     core.injected(first.offered, first.hold, { endpoint: main.id, read: first.offered })
     core.pushed(main.id, first.offered)
     core.send(one.endpoint!.id, { to: "main", body: "chatty" })
-    expect(core.stopWait(main.id)).toMatchObject({ messages: [], more: 0, workers: ["me/w1", "me/w2"] })
+    expect(core.stopWait(main.id)).toMatchObject({ messages: [], more: 0, workers: ["local/w1", "local/w2"] })
     core.send(w2.id, { to: "main", body: "from w2" })
     const other = core.stopWait(main.id)
     expect(other.messages.map((m) => m.body.text)).toEqual(["from w2"])
@@ -388,7 +388,7 @@ describe("push budget and pacing", () => {
     core.pushed(main.id, shown.offered)
     core.send(again.endpoint!.id, { to: "main", body: "w3 b" })
     core.spawnExit(as(main.id), { grant: again.grant, code: 0 })
-    expect(core.stopWait(main.id).messages.map((m) => m.body.text)).toEqual(["w3 b", "worker me/w3 exited (exit 0) with no final output"])
+    expect(core.stopWait(main.id).messages.map((m) => m.body.text)).toEqual(["w3 b", "worker local/w3 exited (exit 0) with no final output"])
   })
 
   test("a prompt after the stop began says so to the waiting stop; a prompt from another process changes nothing", () => {
@@ -411,8 +411,8 @@ describe("parent directives", () => {
     const env = spawn("env", 30, { spawn: false }).endpoint!
     const peer = core.claim({ handle: "peer", harness: "codex", process: key(40), lineage: [key(40)] }).endpoint
     core.rulesSet(HUMAN, { endpoint: "peer", out: ["*"] })
-    expect(core.inject(w1.id)).toMatchObject({ messages: [], intro: "me/main" })
-    expect(core.inject(w1.id, { count: true })).toMatchObject({ intro: "me/main" })
+    expect(core.inject(w1.id)).toMatchObject({ messages: [], intro: "local/main" })
+    expect(core.inject(w1.id, { count: true })).toMatchObject({ intro: "local/main" })
     expect(core.inject(w1.id, { stop: true })).not.toHaveProperty("intro")
     expect(core.inject(env.id)).not.toHaveProperty("intro")
     expect(core.inject(peer.id)).not.toHaveProperty("intro")
@@ -421,7 +421,7 @@ describe("parent directives", () => {
     expect(core.introduced(w1.id)).toBe(true)
     expect(core.inject(w1.id)).not.toHaveProperty("intro")
     core.event(w1.id, { kind: "session_start" }, { transient: true, process: key(10) })
-    expect(core.inject(w1.id)).toMatchObject({ intro: "me/main" })
+    expect(core.inject(w1.id)).toMatchObject({ intro: "local/main" })
   })
 
   test("the full preamble is shown once a session: inject, a stop and stop_wait say brief once a hook confirmed it, until a session start", () => {
@@ -534,7 +534,7 @@ describe("steer keys", () => {
   test("a spawn grant gets a steer key and its issuer's address; a spawn-env grant none; the audit never names the key", () => {
     const { core, main, as } = setup()
     const spawned = core.grant(as(main.id), { name: "w9", spawn: true })
-    expect(spawned.steer).toEqual({ key: expect.stringMatching(/^[0-9a-z]{6}$/), parent: "me/main" })
+    expect(spawned.steer).toEqual({ key: expect.stringMatching(/^[0-9a-z]{6}$/), parent: "local/main" })
     expect(core.grant(as(main.id), { name: "w9", spawn: true }).steer!.key).not.toBe(spawned.steer!.key)
     expect(core.grant(as(main.id), { name: "w8" })).not.toHaveProperty("steer")
     expect(JSON.stringify(core.log())).not.toContain(spawned.steer!.key)
@@ -562,7 +562,7 @@ describe("steer keys", () => {
     ])
     expect(JSON.stringify(core.inbox(main.id))).not.toContain(w1.steer!.key)
     expect(wrapMessage(core.inbox(w1.endpoint!.id)[0]!)).toContain(`relation="parent" key="${w1.steer!.key}"`)
-    expect(core.inject(w1.endpoint!.id)).toMatchObject({ intro: "me/main", intro_key: w1.steer!.key })
+    expect(core.inject(w1.endpoint!.id)).toMatchObject({ intro: "local/main", intro_key: w1.steer!.key })
     db.query("UPDATE grants SET revoked_at = 1 WHERE used_by = ?").run(w1.endpoint!.id)
     expect(keys(w1.endpoint!.id)[0]).toEqual(["steer", "parent", null])
   })
@@ -571,7 +571,7 @@ describe("steer keys", () => {
     const { core, main, as, spawn } = setup()
     const w1 = spawn("w1", 10).endpoint!
     core.peekSet(as(w1.id), { level: "on" })
-    expect(core.peekTurn(w1.id, { role: "user", text: `do the docs${steerNote("me/main", "k3y9ab")}` })).toEqual({ stored: true })
+    expect(core.peekTurn(w1.id, { role: "user", text: `do the docs${steerNote("local/main", "k3y9ab")}` })).toEqual({ stored: true })
     expect(core.peek(as(main.id), { endpoint: "w1" }).turns.map((t) => t.text)).toEqual(["do the docs"])
   })
 })
@@ -581,28 +581,28 @@ describe("a send's reach", () => {
     const { core, clock, main, spawn, as } = setup()
     const reach = (to: string | string[]) => core.send(main.id, { to, body: "steer" }).deliveries.map((d) => [d.address, d.state])
     const w1 = spawn("w1", 10)
-    expect(reach("w1")).toEqual([["me/w1", "running"]])
+    expect(reach("w1")).toEqual([["local/w1", "running"]])
     core.spawnExit(as(main.id), { grant: w1.grant, code: 0 })
     core.disconnect(w1.endpoint!.id)
-    expect(reach("w1")).toEqual([["me/w1", "ended"]])
+    expect(reach("w1")).toEqual([["local/w1", "ended"]])
     const idle = core.claim({ handle: "idle", harness: "codex" }).endpoint
     core.disconnect(idle.id)
     clock.now += 60_000
-    expect(reach(["idle", "me/"])).toEqual([
-      ["me/idle", "offline"],
-      ["me/", undefined],
+    expect(reach(["idle", "local/"])).toEqual([
+      ["local/idle", "offline"],
+      ["local/", undefined],
     ])
 
     const before = core.send(main.id, { to: "w1", body: "for the run that ended" }).id
     clock.now += 1000
     spawn("w1", 11, { join: false })
     const steer = core.send(main.id, { to: "w1", body: "for the next run" })
-    expect(steer.deliveries.map((d) => [d.address, d.state])).toEqual([["me/w1", "starting"]])
+    expect(steer.deliveries.map((d) => [d.address, d.state])).toEqual([["local/w1", "starting"]])
     const rejoined = core.claim({ handle: "w", harness: "codex", process: key(11), session: key(11), lineage: [key(11), key(1011), key(1)] }).endpoint
     expect(rejoined.id).toBe(w1.endpoint!.id)
     expect(core.inbox(rejoined.id).map((m) => m.id)).toEqual([steer.id])
     expect(core.inbox(rejoined.id).map((m) => m.id)).not.toContain(before)
-    expect(reach("w1")).toEqual([["me/w1", "running"]])
+    expect(reach("w1")).toEqual([["local/w1", "running"]])
 
     expect(() => core.send(main.id, { to: "bob/w1", body: "elsewhere" })).toThrow("no endpoint bob/w1")
   })
@@ -613,15 +613,15 @@ describe("a send's reach", () => {
     const w9 = spawn("w9", 90, { join: false })
     const steer = core.send(main.id, { to: ["w9", "peer"], body: "also do X" })
     expect(steer.deliveries.map((d) => [d.address, d.state])).toEqual([
-      ["me/peer", "running"],
-      ["me/w9", "starting"],
+      ["local/peer", "running"],
+      ["local/w9", "starting"],
     ])
-    expect(core.send(main.id, { to: "me/w9", body: "and Y" }).deliveries[0]).toMatchObject({ address: "me/w9", state: "starting" })
+    expect(core.send(main.id, { to: "local/w9", body: "and Y" }).deliveries[0]).toMatchObject({ address: "local/w9", state: "starting" })
     expect(() => core.send(peer.id, { to: "w9", body: "not yours" })).toThrow("no endpoint w9")
     expect(() => core.send(main.id, { to: "bob/w9", body: "elsewhere" })).toThrow("no endpoint bob/w9")
-    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("me/w9")
+    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("local/w9")
     const joined = core.claim({ handle: "w", harness: "codex", process: key(90), session: key(90), lineage: [key(90), key(1090), key(1)] }).endpoint
-    expect(joined.address).toBe("me/w9")
+    expect(joined.address).toBe("local/w9")
     const inbox = core.inbox(joined.id)
     expect(inbox.map((m) => m.body.text)).toEqual(["also do X", "and Y"])
     expect(inbox[0]).toMatchObject({ relation: "parent", parent_key: w9.steer!.key })
@@ -643,7 +643,7 @@ describe("a send's reach", () => {
     expect(core.inbox(guarded.id)).toEqual([])
     expect(core.log({ endpoint: main.id }).find((row) => row.event === "refuse")!.detail).toMatchObject({
       code: "policy_refused",
-      to: ["me/guarded"],
+      to: ["local/guarded"],
       dropped: 1,
     })
   })
@@ -666,7 +666,7 @@ describe("inbox after a background hook", () => {
     expect(showDeferred(core, main.id).messages).toHaveLength(1)
     clock.now += 20_000
     const listed = core.inbox(main.id)
-    expect(listed.map((m) => m.from.address)).toEqual(["me/w1"])
+    expect(listed.map((m) => m.from.address)).toEqual(["local/w1"])
     expect(listed[0]!.shown_at).toBe(new Date(clock.now - 20_000).toISOString())
     expect(
       core.ack(

@@ -54,7 +54,7 @@ describe.each(targetNames)("%s default reach across bridged brokers", (name) => 
     await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/lkid"), "laptop/lkid mirrored to desk");
     const seen = await list();
     expect(seen).toContain("me/laptop/lroot");
-    expect(seen).toContain("me/droot");
+    expect(seen).toContain("local/droot");
     expect(seen).not.toContain("me/laptop/lkid");
     expect((await dkid.request<{ deliveries: object[] }>("send", { to: "laptop/lroot", body: "hello root" })).deliveries).toHaveLength(1);
     await expect(dkid.request("send", { to: "laptop/lkid", body: "hello child" })).rejects.toMatchObject({ code: "not_found" });

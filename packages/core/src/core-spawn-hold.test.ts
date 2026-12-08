@@ -70,8 +70,8 @@ describe("a held spawn", () => {
     const { core, worker, hold, row } = setup()
     const held = hold(REF)
     expect(held.id).toBe(worker.id)
-    expect(held.address).toBe("me/w1")
-    expect(core.whoami(worker.id)).toMatchObject({ wake: "spawn-resume", presence: "online", parent: "me/main" })
+    expect(held.address).toBe("local/w1")
+    expect(core.whoami(worker.id)).toMatchObject({ wake: "spawn-resume", presence: "online", parent: "local/main" })
     expect(row(worker.id)).toMatchObject({ wake: "spawn-resume", hold_ref: REF, hibernate: null })
   })
 
@@ -93,7 +93,7 @@ describe("a held spawn", () => {
     const { core, actor, main, grant, worker, hold, message } = setup()
     hold(REF)
     const first = core.spawnExit(actor, { grant: grant.token, code: 0, output: "first result" })
-    expect(message(first.handback!).body).toBe("worker me/w1 finished (exit 0)\n\nfirst result\n\nme/w1 stays resumable: message it to resume its session")
+    expect(message(first.handback!).body).toBe("worker local/w1 finished (exit 0)\n\nfirst result\n\nlocal/w1 stays resumable: message it to resume its session")
     expect(core.whoami(worker.id)).toMatchObject({ wake: "spawn-resume", status: { state: "done", note: "exited 0" } })
     expect(core.spawnExit(actor, { grant: grant.token, code: 0, output: "again" }).handback).toBeNull()
     const steer = core.send(main.id, { to: "w1", body: "one more", thread: "thr_work" })
@@ -102,20 +102,20 @@ describe("a held spawn", () => {
       thread: "thr_work",
       reply_to: steer.id,
       from_ep: worker.id,
-      body: "worker me/w1 finished (exit 0)\n\nsecond result\n\nme/w1 stays resumable: message it to resume its session",
+      body: "worker local/w1 finished (exit 0)\n\nsecond result\n\nlocal/w1 stays resumable: message it to resume its session",
     })
     expect(core.spawnExit(actor, { grant: grant.token, code: 0, output: "dup", run: 2 }).handback).toBeNull()
     const third = core.spawnExit(actor, { grant: grant.token, code: 3, stderr: "boom", run: 3, reply_to: "msg_unknown" })
     expect(message(third.handback!)).toMatchObject({
       thread: message(first.handback!).thread,
       reply_to: first.handback,
-      body: "worker me/w1 exited without replying (exit 3)\n\nstderr (last 1 KB):\nboom\n\nme/w1 stays resumable: message it to resume its session",
+      body: "worker local/w1 exited without replying (exit 3)\n\nstderr (last 1 KB):\nboom\n\nlocal/w1 stays resumable: message it to resume its session",
     })
     expect(core.spawnExit(actor, { grant: grant.token, code: 0, run: 2 }).handback).toBeNull()
     expect(core.inbox(main.id).map((m) => m.id)).toEqual([first.handback!, second.handback!, third.handback!])
     const quiet = core.spawnExit(actor, { grant: grant.token, code: 0, stderr: "denied", run: 4 })
     expect(message(quiet.handback!).body).toBe(
-      "worker me/w1 exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied\n\nme/w1 stays resumable: message it to resume its session",
+      "worker local/w1 exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied\n\nlocal/w1 stays resumable: message it to resume its session",
     )
     expect(code(() => core.spawnExit(actor, { grant: grant.token, code: 0, run: 0 }))).toBe("invalid_params")
   })
@@ -125,7 +125,7 @@ describe("a held spawn", () => {
     hold()
     const first = core.spawnExit(actor, { grant: grant.token, code: 0, output: "done" })
     expect(message(first.handback!).body).toBe(
-      "worker me/w1 finished (exit 0)\n\ndone\n\nme/w1 stays resumable until its spawn's idle time runs out: message it before then to resume its session",
+      "worker local/w1 finished (exit 0)\n\ndone\n\nlocal/w1 stays resumable until its spawn's idle time runs out: message it before then to resume its session",
     )
   })
 
@@ -144,10 +144,10 @@ describe("a held spawn", () => {
   test("a durable hold whose connection goes without a hibernate or an end is hibernated by the broker with its ref; one woken plainly is not", () => {
     const { core, worker, hold, row, audit } = setup()
     hold(REF)
-    expect(core.hibernateHeld(worker.id).map((view) => [view.address, view.presence, view.wake])).toEqual([["me/w1", "hibernated", "hook:spawn"]])
+    expect(core.hibernateHeld(worker.id).map((view) => [view.address, view.presence, view.wake])).toEqual([["local/w1", "hibernated", "hook:spawn"]])
     core.waker(worker.id, false)
     expect(row(worker.id)).toMatchObject({ hibernate: "spawn", wake_ref: REF, hold_ref: null })
-    expect(audit("hibernate")).toEqual([{ by: "broker", target: "me/w1", provider: "spawn" }])
+    expect(audit("hibernate")).toEqual([{ by: "broker", target: "local/w1", provider: "spawn" }])
     expect(core.hibernateHeld(worker.id)).toEqual([])
     const plain = setup()
     plain.hold()
@@ -158,7 +158,7 @@ describe("a held spawn", () => {
     const { core, worker, hold, row } = setup()
     hold(REF)
     core.resetConnections()
-    expect(core.hibernateHeld().map((view) => view.address)).toEqual(["me/w1"])
+    expect(core.hibernateHeld().map((view) => view.address)).toEqual(["local/w1"])
     expect(row(worker.id)).toMatchObject({ hibernate: "spawn", wake_ref: REF })
   })
 
@@ -186,7 +186,7 @@ describe("a held spawn", () => {
     expect(code(() => core.claim({ handle: "w1", harness: "codex", process: key(21), session: "env:x", ticket: `kwt_${"0".repeat(64)}` }))).toBe("unauthorized")
     expect(code(() => core.claim({ handle: "w1", harness: "grok", process: key(21), session: "env:x", ticket }))).toBe("unauthorized")
     const back = core.claim({ handle: "w1", harness: "codex", exact: true, process: key(22), session: "env:woken", ticket }).endpoint
-    expect([back.id, back.parent, back.presence, back.title]).toEqual([worker.id, "me/main", "online", "durable"])
+    expect([back.id, back.parent, back.presence, back.title]).toEqual([worker.id, "local/main", "online", "durable"])
     expect(back.labels).toMatchObject({ team: "a" })
     expect(db.query("SELECT peek, hibernate, wake_ticket FROM endpoints WHERE id = ?").get(worker.id)).toEqual({
       peek: "local",
@@ -226,7 +226,7 @@ describe("a held spawn", () => {
       const ticket = core.wakeDue(main.id)!.ticket!
       if (hooks) core.claim({ handle: "hook", harness: "claude-code", process: key(70), session: key(70) }, { transient: true })
       const next = core.claim({ handle: "main", harness: "claude-code", process: key(70), session: key(70) }).endpoint
-      expect(next.address).toBe("me/main-2")
+      expect(next.address).toBe("local/main-2")
       expect(core.whoami(main.id)).toHaveProperty("revivable", true)
       expect(core.inbox(main.id)).toHaveLength(1)
       expect(db.query("SELECT wake_ticket FROM endpoints WHERE id = ?").get(main.id)).toEqual({
@@ -243,7 +243,7 @@ describe("a held spawn", () => {
     core.brokerHibernate(main.id, { wake: "claude-bg", ref: REF })
     const back = core.claim({ handle: "other", harness: "claude-code", session: key(1), process: key(73) }).endpoint
     expect(back.id).toBe(main.id)
-    expect(back.address).toBe("me/main")
+    expect(back.address).toBe("local/main")
     expect(db.query("SELECT peek, session FROM endpoints WHERE id = ?").get(main.id)).toEqual({ peek: "local", session: key(1) })
     expect(audit("scope_reset")).toEqual([])
   })
@@ -273,7 +273,7 @@ describe("a held spawn", () => {
     for (const session of ["start", "prompt"]) {
       const hook = core.claim({ handle: "root", harness: "codex", session, process: key(72), harness_session: "019a-s" }, { transient: true })
       expect(hook.endpoint.id).toBe(worker.id)
-      expect(hook.endpoint.parent).toBe("me/main")
+      expect(hook.endpoint.parent).toBe("local/main")
       expect(hook.endpoint).toHaveProperty("revivable", true)
     }
     expect(core.claim({ handle: "w1", harness: "codex", session: "mcp", process: key(72), ticket }).endpoint.id).toBe(worker.id)
@@ -296,7 +296,7 @@ describe("a held spawn", () => {
       if (shim) {
         clock.now += 2_000
         const back = core.claim({ handle: "w1", harness: "codex", session: "mcp", process: key(74), ticket }).endpoint
-        expect([back.id, back.address]).toEqual([worker.id, "me/w1"])
+        expect([back.id, back.address]).toEqual([worker.id, "local/w1"])
         expect(back).not.toHaveProperty("revivable")
         expect(audit("wake_done").at(-1)).toMatchObject({ how: "claim" })
         return
@@ -364,7 +364,7 @@ describe("a held spawn", () => {
     const ticket = core.wakeDue(main.id)!.ticket!
     expect(ticket).toMatch(/^kwt_[0-9a-f]{64}$/)
     const back = core.claim({ handle: "other", harness: "claude-code", process: key(40), session: "env:revived", ticket }).endpoint
-    expect([back.id, back.address, back.presence]).toEqual([main.id, "me/main", "online"])
+    expect([back.id, back.address, back.presence]).toEqual([main.id, "local/main", "online"])
     expect(back).not.toHaveProperty("revivable")
   })
 
@@ -375,7 +375,7 @@ describe("a held spawn", () => {
     core.disconnect(worker.id)
     clock.now += 40 * 86_400_000
     core.sweep()
-    expect(core.claim({ handle: "w1", harness: "codex", process: key(50), session: key(50) }).endpoint.address).toBe("me/w1-2")
+    expect(core.claim({ handle: "w1", harness: "codex", process: key(50), session: key(50) }).endpoint.address).toBe("local/w1-2")
     expect(db.query("SELECT handle, hibernate FROM endpoints WHERE id = ?").get(worker.id)).toEqual({ handle: "w1", hibernate: "claude-bg" })
   })
 
@@ -388,7 +388,7 @@ describe("a held spawn", () => {
     const ended = core.spawnEnd(actor, { endpoint: "w1" })
     expect([ended.held, ended.endpoint.wake]).toEqual([true, null])
     expect(row(worker.id)).toMatchObject({ wake: null, hold_ref: null })
-    expect(audit("spawn_end")).toEqual([{ by: "me/main", target: "me/w1", held: true }])
+    expect(audit("spawn_end")).toEqual([{ by: "local/main", target: "local/w1", held: true }])
     expect((db.query("SELECT ended_at FROM grants WHERE name = 'w1'").get() as { ended_at: number | null }).ended_at).not.toBeNull()
     expect(core.hibernateHeld(worker.id)).toEqual([])
     core.setWake(worker.id, "spawn-resume", { ref: REF })

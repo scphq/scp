@@ -78,7 +78,7 @@ describe("swarm mcp", () => {
     const shim = spawnShim(["--as", "bound-shim", "--harness", "codex"], { ...env, SCP_SHIM_BINDING: key })
     const paths = [join(dir, "bindings", `pid-${process.pid}.json`), join(dir, "bindings", `key-${key}.json`)]
     try {
-      expect(textOf(await shim.call("relay_whoami"))).toContain("address: me/bound-shim")
+      expect(textOf(await shim.call("relay_whoami"))).toContain("address: local/bound-shim")
       for (const path of paths) {
         expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ process: processKey(process.pid), handle: "bound-shim", harness: "codex" })
         expect(statSync(path).mode & 0o777).toBe(0o600)
@@ -100,12 +100,12 @@ describe("swarm mcp", () => {
       expect(tools).toHaveLength(TOOLS.length)
 
       const whoami = textOf(await t1.call("relay_whoami"))
-      expect(whoami).toContain("address: me/t1\n")
+      expect(whoami).toContain("address: local/t1\n")
       expect(whoami).toContain("harness: mcp")
       expect(whoami).toMatch(/labels: machine=/)
 
       await t2.call("relay_whoami")
-      expect(textOf(await t1.call("relay_send", { to: "t2", body: "from t1" }))).toContain("to me/t2")
+      expect(textOf(await t1.call("relay_send", { to: "t2", body: "from t1" }))).toContain("to local/t2")
       const inbox = textOf(await t2.call("relay_inbox", { wait_s: 5 }))
       expect(inbox.startsWith(PREAMBLE)).toBe(true)
       expect(inbox).toMatch(/<relay-message from="me\/t1" (relation="(parent|child)" )?harness="mcp"/)
@@ -121,10 +121,10 @@ describe("swarm mcp", () => {
       await peer.request("send", { to: "t1", body: "ready", kind: "reply", reply_to: request.id })
       const answered = textOf(await asking)
       expect(answered.startsWith(PREAMBLE)).toBe(true)
-      expect(answered).toContain('from="me/oracle"')
+      expect(answered).toContain('from="local/oracle"')
 
       await t1.call("relay_set_status", { state: "waiting", note: "on review" })
-      expect(broker.core.list({ all: true }).find((e) => e.address === "me/t1")!.status).toEqual({ state: "waiting", note: "on review" })
+      expect(broker.core.list({ all: true }).find((e) => e.address === "local/t1")!.status).toEqual({ state: "waiting", note: "on review" })
       expect((await t1.call("relay_send", { to: "nobody", body: "x" })).isError).toBe(true)
       expect((await t1.call("relay_set_status", { state: "asleep" })).isError).toBe(true)
     } finally {
@@ -164,7 +164,7 @@ describe("swarm mcp", () => {
       let handback = ""
       for (const deadline = Date.now() + 15_000; !handback.includes("worker mcpw1") && Date.now() < deadline; )
         handback += textOf(await lead.call("relay_inbox", { wait_s: 2 }))
-      expect(handback).toContain('from="me/relay"')
+      expect(handback).toContain('from="local/relay"')
       expect(handback).toContain("worker mcpw1 finished (exit 0), not a relay agent\n\nhi")
       expect(textOf(await other.call("relay_inbox"))).toBe("no unread messages")
 
@@ -193,7 +193,7 @@ describe("swarm mcp", () => {
     expect(
       spawnWords({
         command: ["codex", "exec", "--json", "x"],
-        as: "me/lead",
+        as: "local/lead",
         harness: "claude-code",
         name: "rev",
         title: "t",
@@ -203,7 +203,7 @@ describe("swarm mcp", () => {
     ).toEqual([
       "--bg",
       "--as",
-      "me/lead",
+      "local/lead",
       "--harness",
       "claude-code",
       "--name",
@@ -219,10 +219,10 @@ describe("swarm mcp", () => {
       "--json",
       "x",
     ])
-    expect(spawnWords({ command: ["claude", "-p", "x"], as: "me/lead" })).toEqual(["--bg", "--as", "me/lead", "--", "claude", "-p", "x"])
+    expect(spawnWords({ command: ["claude", "-p", "x"], as: "local/lead" })).toEqual(["--bg", "--as", "local/lead", "--", "claude", "-p", "x"])
   })
 
-  test("the shim never becomes me/: --human and a reserved --as are refused", async () => {
+  test("the shim never becomes local/: --human and a reserved --as are refused", async () => {
     for (const args of [["--human"], ["--as", "me"], ["--as", "user"]]) {
       const shim = spawnShim(args, env)
       const result = await shim.stop()
@@ -266,7 +266,7 @@ describe("swarm mcp", () => {
       const reader = shim.stdout.getReader()
       let out = ""
       while (!out.includes('"id":1')) out += new TextDecoder().decode((await reader.read()).value)
-      expect(out).toContain("me/shim-sh")
+      expect(out).toContain("local/shim-sh")
       reader.releaseLock()
       const payload = new TextEncoder().encode(
         JSON.stringify({ hook_event_name: "PostToolUse", cwd: project, tool_name: "Grep", tool_input: { pattern: "x" } }),
@@ -276,7 +276,7 @@ describe("swarm mcp", () => {
       expect(
         broker.core
           .activity({ limit: 1000 })
-          .filter((r) => r.endpoint === "me/shim-sh")
+          .filter((r) => r.endpoint === "local/shim-sh")
           .map((r) => r.tool),
       ).toEqual(["Grep"])
     } finally {

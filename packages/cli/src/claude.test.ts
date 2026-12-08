@@ -95,7 +95,7 @@ describe("swarm claude", () => {
   })
 
   test("passes every claude argument through untouched, adding the channel before any -- so its variadic flag never takes a prompt", async () => {
-    expect(claudeArgv(["--as", "me/lead", "--name", "x", "--model", "opus"])).toEqual({ name: "x", args: ["--model", "opus"] })
+    expect(claudeArgv(["--as", "local/lead", "--name", "x", "--model", "opus"])).toEqual({ name: "x", args: ["--model", "opus"] })
     expect(claudeArgv(["--model", "opus", "--name", "session"])).toEqual({ args: ["--model", "opus", "--name", "session"] })
     expect(claudeLaunchArgs(["fix the bug"], [])).toEqual(["fix the bug", ...CHANNEL_FLAGS])
     expect(claudeLaunchArgs(["--resume", "abc", "--", "-p"], [])).toEqual(["--resume", "abc", ...CHANNEL_FLAGS, "--", "-p"])
@@ -125,7 +125,7 @@ describe("swarm claude", () => {
     })
     const link = join(bgDir(env), "1a2b3c4d.json")
     expect(lstatSync(link).isSymbolicLink() && join(bgDir(env), readlinkSync(link))).toBe(file)
-    expect(lines).toEqual([expect.stringContaining("background session 1a2b3c4d is me/bgkid on SCP")])
+    expect(lines).toEqual([expect.stringContaining("background session 1a2b3c4d is local/bgkid on SCP")])
   })
 
   test("--bg keeps the user's prompt last, needs no mount and never passes a daemon's grant on", async () => {
@@ -163,7 +163,7 @@ describe("swarm claude", () => {
       ["lead", "taken"],
     ])
     expect(JSON.parse(readFileSync(link, "utf8")).mcpServers.scp.env.SCP_NAME).toBe("lead")
-    expect(lines).toEqual(["swarm claude: me/lead keeps its name"])
+    expect(lines).toEqual(["swarm claude: local/lead keeps its name"])
     expect(await claudeCommand(["attach", "0f0f0f0f", "--name", "x"], env, (line) => lines.push(line), f.home, { rename })).toBe(7)
     expect(lines.at(-1)).toContain("was not started by swarm claude --bg --name")
     expect(existsSync(join(bgDir(env), "0f0f0f0f.json"))).toBe(false)
@@ -173,14 +173,14 @@ describe("swarm claude", () => {
   test("--bg --resume claims the name, grant and parent request the session's mount had, also when the resume forks a new id", async () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
     const caller = { ...f.env, SCP_NAME: "lead", SCP_GRANT: "krt_lead" }
-    await claudeCommand(["--bg", "--name", "w1"], { ...f.env, SCP_GRANT: "krt_w1", SCP_UNDER: "me/lead" }, () => {}, f.home, { out: () => {} })
+    await claudeCommand(["--bg", "--name", "w1"], { ...f.env, SCP_GRANT: "krt_w1", SCP_UNDER: "local/lead" }, () => {}, f.home, { out: () => {} })
     const mountOf = () => JSON.parse(readFileSync(join(bgDir(caller), "1a2b3c4d.json"), "utf8")).mcpServers.scp.env
     const lines: string[] = []
     const session = "1a2b3c4d-0000-4000-8000-000000000000"
     expect(await claudeCommand(["--bg", "--resume", session], caller, () => {}, f.home, { out: (line) => lines.push(line) })).toBe(0)
     expect(f.args().split("\n").slice(0, 5)).toEqual(["--resume", session, "--bg", "--name", "w1"])
-    expect(mountOf()).toEqual({ SCP_NAME: "w1", SCP_GRANT: "krt_w1", SCP_UNDER: "me/lead", SCP_HARNESS_ORIGIN: session })
-    expect(lines).toEqual([expect.stringContaining("is me/w1 on SCP")])
+    expect(mountOf()).toEqual({ SCP_NAME: "w1", SCP_GRANT: "krt_w1", SCP_UNDER: "local/lead", SCP_HARNESS_ORIGIN: session })
+    expect(lines).toEqual([expect.stringContaining("is local/w1 on SCP")])
     await claudeCommand(["--bg", "--", "-r", `/t/${session}.jsonl`], { ...caller, SCP_HARNESS_ORIGIN: "stale" }, () => {}, f.home, { out: () => {} })
     expect(mountOf().SCP_HARNESS_ORIGIN).toBe(session)
     expect(f.allEnv()).not.toContain("SCP_HARNESS_ORIGIN")

@@ -43,7 +43,7 @@ const server = createServer((socket) => {
       const message = JSON.parse(buffer.slice(0, at))
       buffer = buffer.slice(at + 1)
       if (message.method === "hello") hello = message.params
-      const result = { endpoint: { kind: "agent", address: "me/x" }, broker: { socket: "s", pid: 1, policy: { state: "open", file: "f" } }, grant_bound: true }
+      const result = { endpoint: { kind: "agent", address: "local/x" }, broker: { socket: "s", pid: 1, policy: { state: "open", file: "f" } }, grant_bound: true }
       socket.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n")
     }
   })
@@ -156,9 +156,9 @@ describe.skipIf(!swarmBinary)("native open() against this CLI's", () => {
   })
 
   test("an --as claim, directly and through a shell", async () => {
-    const env = { CLAUDECODE: "1", SCP_PARENT: "me/boss", SCP_UNDER: "me/boss", SCP_LABELS: "team=x" }
-    const direct = await same({ harness: "claude", env, values: { as: "me/lane", harness: "claude" } })
-    expect(direct.claim).toMatchObject({ handle: "lane", exact: true, harness: "claude", parent: "me/boss", under: "me/boss" })
+    const env = { CLAUDECODE: "1", SCP_PARENT: "local/boss", SCP_UNDER: "local/boss", SCP_LABELS: "team=x" }
+    const direct = await same({ harness: "claude", env, values: { as: "local/lane", harness: "claude" } })
+    expect(direct.claim).toMatchObject({ handle: "lane", exact: true, harness: "claude", parent: "local/boss", under: "local/boss" })
     await same({ harness: "claude", env, values: { as: "lane" }, shell: true })
   })
 

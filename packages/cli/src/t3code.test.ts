@@ -24,7 +24,7 @@ function temp(): string {
 
 test("the launch takes a name, the thread and a base dir, refuses anything else, and starts a fresh t3code session", () => {
   const env = { PATH: "/bin", SCP_SESSION: "s", SCP_PARENT: "p", SCP_HARNESS_PID: "9", SCP_GRANT: "g" }
-  const launch = t3Launch(["--name", "me/t3", "--thread=th-1", "--base-dir", "/b"], env)
+  const launch = t3Launch(["--name", "local/t3", "--thread=th-1", "--base-dir", "/b"], env)
   expect(launch).toMatchObject({ name: "t3", thread: "th-1", baseDir: "/b" })
   expect(launch.env).toEqual({ PATH: "/bin", SCP_GRANT: "g", SCP_HARNESS: "t3code", SCP_NAME: "t3", SCP_SESSION: expect.stringMatching(/^[0-9a-f]{32}$/) })
   expect(t3Launch(["--as=w", "--thread", "x"], {}).name).toBe("w")
@@ -283,7 +283,7 @@ test("a hook in a T3 Code session claims t3code and still answers in its provide
               unread: 1,
               block: true,
               forced: false,
-              nudge: [{ seq: 7, from: "me/lead", id: "msg_1", unread: true }],
+              nudge: [{ seq: 7, from: "local/lead", id: "msg_1", unread: true }],
             }
           : {},
       close: () => {},

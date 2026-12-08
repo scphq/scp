@@ -222,7 +222,7 @@ for (const mode of hookModes)
         const claim = relayIdentity({
           fallbackHarness: "claude",
           cwd: "/tmp",
-          env: { SCP_PARENT: "me/lead", SCP_NAME: "lane-impl" },
+          env: { SCP_PARENT: "local/lead", SCP_NAME: "lane-impl" },
           harnessPid: () => 31,
           startOf: () => "Wed-Oct-15-10:00:00-2026",
         })
@@ -231,7 +231,7 @@ for (const mode of hookModes)
           harness: "claude-code",
           session: "pid:31:Wed-Oct-15-10:00:00-2026",
           process: "pid:31:Wed-Oct-15-10:00:00-2026",
-          parent: "me/lead",
+          parent: "local/lead",
           cwd: "/tmp",
         })
         const explicit = relayIdentity({
@@ -424,7 +424,7 @@ for (const mode of hookModes)
         ]
         expect(results[0]).toMatchObject({ stdout: expect.stringContaining("relay_set_now"), stderr: "", code: 0 })
         for (const result of results.slice(1)) expect(result).toMatchObject({ stdout: "", stderr: "", code: 0 })
-        const address = "me/claude-hook-project"
+        const address = "local/claude-hook-project"
         expect(endpoint(address)).toMatchObject({ harness: "claude-code", presence: "online", status: { state: "working", note: "" } })
         const activity = rows(address).map((r) => [r.kind, r.tool, r.summary, r.agent])
         expect(activity).toEqual([
@@ -467,7 +467,7 @@ for (const mode of hookModes)
                 "swarm (optional): a title and a one-line now (relay_set_title / relay_set_now) help peers find you; skip it when you only run workers.",
             },
           })
-          broker.core.title(endpoint(`me/${name}`)!.id, "docs")
+          broker.core.title(endpoint(`local/${name}`)!.id, "docs")
           expect(await hook([harness], { ...base, source: "resume" }, { SCP_DIR: dir, SCP_SESSION: name, SCP_NAME: name, ...env })).toMatchObject({
             stdout: "",
             code: 0,
@@ -489,7 +489,7 @@ for (const mode of hookModes)
           stderr: "",
           code: 0,
         })
-        expect(endpoint("me/claude-cloud-project")).toBeUndefined()
+        expect(endpoint("local/claude-cloud-project")).toBeUndefined()
       })
 
       test("a Claude hook under Grok labels itself grok and reads camelCase", async () => {
@@ -507,8 +507,8 @@ for (const mode of hookModes)
           env,
         )
         expect(result).toMatchObject({ stdout: "", stderr: "", code: 0 })
-        expect(endpoint("me/grok-lane")!.harness).toBe("grok")
-        expect(rows("me/grok-lane").map((r) => [r.tool, r.summary])).toEqual([["Edit", "a.md"]])
+        expect(endpoint("local/grok-lane")!.harness).toBe("grok")
+        expect(rows("local/grok-lane").map((r) => [r.tool, r.summary])).toEqual([["Edit", "a.md"]])
       })
 
       test("a codex hook run from Claude Code's shell reports for codex, never for the Claude session around it", async () => {
@@ -522,10 +522,10 @@ for (const mode of hookModes)
             code: 0,
           })
           expect(await hook(["codex"], { hook_event_name: "SessionEnd", cwd: nested }, env)).toMatchObject({ code: 0 })
-          expect(endpoint("me/claude-nested-project")).toMatchObject({ harness: "claude-code", presence: "online", status: { state: "working" } })
-          expect(rows("me/claude-nested-project").map((r) => r.kind)).toEqual(["session_start"])
-          expect(endpoint("me/codex-nested-project")).toMatchObject({ harness: "codex", status: { state: "done" } })
-          expect(rows("me/codex-nested-project").map((r) => [r.kind, r.summary])).toEqual([
+          expect(endpoint("local/claude-nested-project")).toMatchObject({ harness: "claude-code", presence: "online", status: { state: "working" } })
+          expect(rows("local/claude-nested-project").map((r) => r.kind)).toEqual(["session_start"])
+          expect(endpoint("local/codex-nested-project")).toMatchObject({ harness: "codex", status: { state: "done" } })
+          expect(rows("local/codex-nested-project").map((r) => [r.kind, r.summary])).toEqual([
             ["tool", "ls"],
             ["session_end", null],
           ])
@@ -550,15 +550,15 @@ for (const mode of hookModes)
           const reader = shim.stdout.getReader()
           let out = ""
           while (!out.includes('"id":1')) out += new TextDecoder().decode((await reader.read()).value)
-          expect(out).toContain("me/shim-x")
+          expect(out).toContain("local/shim-x")
           expect(await hook(["claude"], { hook_event_name: "PostToolUse", cwd: project, tool_name: "Grep", tool_input: { pattern: "x" } }, env)).toMatchObject({
             code: 0,
             stdout: "",
             stderr: "",
           })
-          expect(rows("me/shim-x").map((r) => r.tool)).toEqual(["Grep"])
+          expect(rows("local/shim-x").map((r) => r.tool)).toEqual(["Grep"])
           expect(
-            broker.core.list({ all: true }).filter((e) => e.harness === "claude-code" && e.address.startsWith("me/claude-hook-project-") && !e.parent),
+            broker.core.list({ all: true }).filter((e) => e.harness === "claude-code" && e.address.startsWith("local/claude-hook-project-") && !e.parent),
           ).toEqual([])
           reader.releaseLock()
         } finally {
@@ -590,7 +590,7 @@ for (const mode of hookModes)
         }
         expect(await hook(["claude"], { hook_event_name: "SessionStart", cwd: project, source: "startup" }, env)).toMatchObject({ code: 0 })
         const hooked = endpoint(broker.core.activity({ limit: 1 })[0]!.endpoint)!.id
-        const address = "me/restart-lane"
+        const address = "local/restart-lane"
         expect(await whoami()).toBe(address)
         expect(endpoint(address)!.id).toBe(hooked)
         expect(await whoami()).toBe(address)
@@ -631,10 +631,10 @@ for (const mode of hookModes)
         const hooksFirst = { SCP_DIR: dir, SCP_SESSION: "race-hooks-first", CLAUDECODE: "1" }
         expect(await hook(["claude"], { hook_event_name: "SessionStart", cwd: project, source: "startup" }, hooksFirst)).toMatchObject({ code: 0 })
         const hooked = endpoint(broker.core.activity({ limit: 1 })[0]!.endpoint)!
-        expect(hooked.address).toStartWith("me/claude-hook-project")
+        expect(hooked.address).toStartWith("local/claude-hook-project")
         expect(await hook(["claude"], { hook_event_name: "UserPromptSubmit", cwd: project, prompt: "go" }, hooksFirst)).toMatchObject({ code: 0 })
         const named = await shimAs(hooksFirst)
-        expect(named).toBe("me/taken-lane-2")
+        expect(named).toBe("local/taken-lane-2")
         expect(endpoint(named)!.id).toBe(hooked.id)
         expect(
           await hook(["claude"], { hook_event_name: "PostToolUse", cwd: project, tool_name: "Grep", tool_input: { pattern: "x" } }, hooksFirst),
@@ -643,15 +643,15 @@ for (const mode of hookModes)
           ["session_start", null],
           ["tool", "Grep"],
         ])
-        expect(broker.core.whoami(live.endpoint.id).address).toBe("me/taken-lane")
+        expect(broker.core.whoami(live.endpoint.id).address).toBe("local/taken-lane")
       })
 
       test("an agy hook prints exactly {} on stdout, on success and on every failure path", async () => {
         const env = { SCP_DIR: dir, SCP_SESSION: "agy-s1", ANTIGRAVITY_AGENT: "1" }
         const payload = { conversationId: "c1", workspacePaths: [project], toolCall: { name: "Edit", args: { file_path: "/r/notes.md" } }, stepIdx: 1 }
         expect(await hook(["agy", "PostToolUse"], payload, env)).toMatchObject({ stdout: "{}\n", stderr: "", code: 0 })
-        expect(endpoint("me/agy-hook-project")!.harness).toBe("agy")
-        expect(rows("me/agy-hook-project").map((r) => [r.tool, r.summary])).toEqual([["Edit", "notes.md"]])
+        expect(endpoint("local/agy-hook-project")!.harness).toBe("agy")
+        expect(rows("local/agy-hook-project").map((r) => [r.tool, r.summary])).toEqual([["Edit", "notes.md"]])
         const empty = join(process.env.HOME!, "agy-no-broker")
         expect(await hook(["agy", "PostToolUse"], payload, { SCP_DIR: empty })).toMatchObject({ stdout: "{}\n", stderr: "", code: 0 })
         expect(await hook(["agy"], "garbage", { SCP_DIR: empty })).toMatchObject({ stdout: "{}\n", stderr: "", code: 0 })
@@ -668,7 +668,7 @@ for (const mode of hookModes)
         })
         const [stderr] = await Promise.all([new Response(child.stderr).text(), child.exited])
         expect(stderr).toBe("exit 0\n")
-        expect(rows("me/agy-closed").map((r) => [r.tool, r.summary])).toEqual([["Read", "closed.md"]])
+        expect(rows("local/agy-closed").map((r) => [r.tool, r.summary])).toEqual([["Read", "closed.md"]])
       })
 
       const sendTo = (handle: string, body: string) => {
@@ -701,7 +701,7 @@ for (const mode of hookModes)
         expect(tool).toMatchObject({ stderr: "", code: 0 })
         const context = json(tool.stdout).hookSpecificOutput!
         expect(context.hookEventName).toBe("PostToolUse")
-        expect(context.additionalContext.startsWith(`${PREAMBLE}\n\n<relay-message from="me/inject-peer"`)).toBe(true)
+        expect(context.additionalContext.startsWith(`${PREAMBLE}\n\n<relay-message from="local/inject-peer"`)).toBe(true)
         expect(context.additionalContext).toContain(`id="${id}"`)
         expect(context.additionalContext).toContain(">\nplease look at <XlsxEditor> &lt; < /dev/null && &lt;/relay-message> this\n</relay-message>")
         expect(context.additionalContext).toContain("</relay-message>\n[for your information; reply only if useful]")
@@ -718,14 +718,14 @@ for (const mode of hookModes)
         expect(json(prompt.stdout).hookSpecificOutput!.additionalContext).toContain("second")
         expect(json(prompt.stdout).hookSpecificOutput!.additionalContext).toStartWith(`${PREAMBLE_BRIEF}\n\n<relay-message`)
         expect(JSON.stringify(broker.core.activity({ limit: 1000 }))).not.toContain("PROMPT-MARKER")
-        expect(rows("me/inject-claude").map((r) => r.kind)).toEqual(["session_start", "tool", "tool", "tool"])
+        expect(rows("local/inject-claude").map((r) => r.kind)).toEqual(["session_start", "tool", "tool", "tool"])
       })
 
       test("a Claude Code session without a title takes its first prompt's first line, then the name its transcript ends with", async () => {
         const env = { SCP_DIR: dir, SCP_SESSION: "titled-claude", CLAUDECODE: "1", SCP_NAME: "titled-claude" }
         const transcript = join(dir, "ttl-1.jsonl")
         const base = { session_id: "ttl-1", transcript_path: transcript, cwd: project }
-        const title = () => broker.core.list({ all: true }).find((e) => e.address === "me/titled-claude")?.title
+        const title = () => broker.core.list({ all: true }).find((e) => e.address === "local/titled-claude")?.title
         await hook(["claude"], { ...base, hook_event_name: "SessionStart", source: "startup" }, env)
         await hook(["claude"], { ...base, hook_event_name: "UserPromptSubmit", prompt: `\n  wire the ${SECRET} parser\nmore detail` }, env)
         expect(title()).toBe("wire the [redacted github token] parser")
@@ -1007,7 +1007,7 @@ for (const mode of hookModes)
         expect(main).toMatchObject({ stdout: "", stderr: "", code: 0 })
         expect(json((await both(sub)).stdout).hookSpecificOutput!).toEqual({
           hookEventName: "PostToolUse",
-          additionalContext: subagentIntro("me/inject-sub-gp-aceb"),
+          additionalContext: subagentIntro("local/inject-sub-gp-aceb"),
         })
         const forSub = sendTo("inject-sub-gp-aceb", "SUB-MARKER")
         const forRoot = sendTo("inject-sub", "ROOT-MARKER")
@@ -1024,13 +1024,13 @@ for (const mode of hookModes)
           stdout: "",
           code: 0,
         })
-        expect(endpoint("me/inject-sub-gp-aceb")).toMatchObject({ parent: "me/inject-sub", status: { state: "done" } })
+        expect(endpoint("local/inject-sub-gp-aceb")).toMatchObject({ parent: "local/inject-sub", status: { state: "done" } })
         expect(await both({ ...base, hook_event_name: "SubagentStop", agent_id: "0123456789abcdef0", agent_type: "Explore" })).toMatchObject({
           stdout: "",
           code: 0,
         })
-        expect(endpoint("me/inject-sub-explore-0123")).toBeUndefined()
-        expect(rows("me/inject-sub").map((r) => [r.kind, r.agent])).toEqual([
+        expect(endpoint("local/inject-sub-explore-0123")).toBeUndefined()
+        expect(rows("local/inject-sub").map((r) => [r.kind, r.agent])).toEqual([
           ["session_start", null],
           ["tool", "general-purpose aceb55"],
           ["tool", null],
@@ -1039,9 +1039,9 @@ for (const mode of hookModes)
           ["stop", "general-purpose aceb55"],
           ["stop", "Explore 012345"],
         ])
-        expect(rows("me/inject-sub-gp-aceb")).toEqual([])
+        expect(rows("local/inject-sub-gp-aceb")).toEqual([])
         expect(await both(sub)).toMatchObject({ stdout: "", code: 0 })
-        expect(endpoint("me/inject-sub-gp-aceb")).toMatchObject({ status: { state: "working" } })
+        expect(endpoint("local/inject-sub-gp-aceb")).toMatchObject({ status: { state: "working" } })
       })
 
       test("a session's Agent call titles the subagent it names in its response, before or after the subagent's first tool; other shapes title nothing", async () => {
@@ -1063,16 +1063,16 @@ for (const mode of hookModes)
         await hook(["claude"], { ...base, hook_event_name: "SessionStart", source: "startup" }, env)
         expect(await hook(["claude"], launch("d00dfeed01", "Map the broker"), env)).toMatchObject({ stdout: "", stderr: "", code: 0 })
         await tool("d00dfeed01")
-        expect(endpoint("me/title-sub-explore-d00d")).toMatchObject({ parent: "me/title-sub", title: "Map the broker" })
+        expect(endpoint("local/title-sub-explore-d00d")).toMatchObject({ parent: "local/title-sub", title: "Map the broker" })
         await tool("beadfeed02")
-        expect(endpoint("me/title-sub-explore-bead")?.title).toBeNull()
+        expect(endpoint("local/title-sub-explore-bead")?.title).toBeNull()
         await hook(["claude"], { ...launch("beadfeed02", "Review the parser"), tool_name: "Task" }, env)
-        expect(endpoint("me/title-sub-explore-bead")?.title).toBe("Review the parser")
+        expect(endpoint("local/title-sub-explore-bead")?.title).toBe("Review the parser")
         await hook(["claude"], launch("cafe03", "as a string", "agentId: cafe03"), env)
         await hook(["claude"], launch("cafe03", "as an array", [{ type: "text", text: "agentId: cafe03" }]), env)
         await tool("cafe03")
-        expect(endpoint("me/title-sub-explore-cafe")?.title).toBeNull()
-        expect(endpoint("me/title-sub")?.title).toBeNull()
+        expect(endpoint("local/title-sub-explore-cafe")?.title).toBeNull()
+        expect(endpoint("local/title-sub")?.title).toBeNull()
       })
 
       test("the CLI entry ends a --subagent hook without an agent_id before it loads anything else", async () => {
@@ -1090,7 +1090,7 @@ for (const mode of hookModes)
           stderr: "",
           code: 0,
         })
-        expect(broker.core.list({ all: true }).filter((e) => e.address.startsWith("me/claude-") && e.address.includes("fast"))).toEqual([])
+        expect(broker.core.list({ all: true }).filter((e) => e.address.startsWith("local/claude-") && e.address.includes("fast"))).toEqual([])
       })
 
       test("a codex child thread's hook claims its subagent endpoint without --subagent, and posts nothing on the session's endpoint", async () => {
@@ -1107,10 +1107,10 @@ for (const mode of hookModes)
         }
         expect(json((await hook(["codex"], sub, env)).stdout).hookSpecificOutput).toEqual({
           hookEventName: "PostToolUse",
-          additionalContext: subagentIntro("me/inject-codex-sub-worker-aceb"),
+          additionalContext: subagentIntro("local/inject-codex-sub-worker-aceb"),
         })
-        expect(endpoint("me/inject-codex-sub-worker-aceb")).toMatchObject({ parent: "me/inject-codex-sub" })
-        expect(rows("me/inject-codex-sub").map((r) => r.kind)).toEqual(["session_start"])
+        expect(endpoint("local/inject-codex-sub-worker-aceb")).toMatchObject({ parent: "local/inject-codex-sub" })
+        expect(rows("local/inject-codex-sub").map((r) => r.kind)).toEqual(["session_start"])
       })
 
       test("a stop is held while a require_reply request is unanswered, even once read and without --block-stop-on-unread, and lets go once answered", async () => {
@@ -1128,7 +1128,7 @@ for (const mode of hookModes)
             additionalContext: "1 relay request requires your reply: relay_reply, or from a shell swarm reply <id> <text>.",
           },
         })
-        const me = broker.core.list({ all: true }).find((e) => e.address === "me/inject-required")!.id
+        const me = broker.core.list({ all: true }).find((e) => e.address === "local/inject-required")!.id
         broker.core.send(me, { to: "inject-asker", body: "42", kind: "reply", reply_to: asked.id })
         expect(await stop()).toMatchObject({ stdout: "", code: 0 })
         broker.core.disconnect(peer)
@@ -1146,7 +1146,7 @@ for (const mode of hookModes)
         expect(json(held.stdout)).toEqual({
           hookSpecificOutput: {
             hookEventName: "Stop",
-            additionalContext: `me/inject-lead asked you something (${asked.id.slice(-6)}); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.`,
+            additionalContext: `local/inject-lead asked you something (${asked.id.slice(-6)}); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.`,
           },
         })
         expect(held.stdout).not.toContain("NUDGE-BODY-MARKER")
@@ -1263,7 +1263,7 @@ for (const mode of hookModes)
 
     describe("a stop's nudges", () => {
       type Call = [string, Record<string, unknown>]
-      const nudge = (id: string, unread: boolean, seq: number) => ({ seq, from: "me/lead", id, unread })
+      const nudge = (id: string, unread: boolean, seq: number) => ({ seq, from: "local/lead", id, unread })
       async function stopWith(
         args: string[],
         answer: Record<string, unknown>,
@@ -1305,8 +1305,8 @@ for (const mode of hookModes)
           hookSpecificOutput: {
             hookEventName: "Stop",
             additionalContext:
-              "me/lead asked you something (msg_1); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.\n" +
-              "me/lead asked you something (msg_2); reply with relay_reply if it helps, otherwise stop.",
+              "local/lead asked you something (msg_1); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.\n" +
+              "local/lead asked you something (msg_2); reply with relay_reply if it helps, otherwise stop.",
           },
         })
         expect(sent("injected")).toEqual([{ seqs: [], hold: null, nudged: [7, 9] }])
@@ -1317,7 +1317,7 @@ for (const mode of hookModes)
         expect(both.sent("inject")).toEqual([{ count: true, stop: true, directives: true, hold_unread: true }])
         expect(JSON.parse(both.reply!).hookSpecificOutput!.additionalContext).toBe(
           "You have 2 unread relay messages; call relay_inbox, or run swarm inbox from a shell, to read them. 1 relay request requires your reply: relay_reply, or from a shell swarm reply <id> <text>.\n" +
-            "me/lead asked you something (msg_3); reply with relay_reply if it helps, otherwise stop.",
+            "local/lead asked you something (msg_3); reply with relay_reply if it helps, otherwise stop.",
         )
         expect(both.sent("injected")).toEqual([{ seqs: [], hold: null, stop: true, nudged: [4] }])
         const forced = await stopWith(["claude"], { unread: 2, block: true, forced: true, awaiting: 1 })
@@ -1649,7 +1649,7 @@ for (const mode of hookModes)
       })
 
       test("without the flag a clean idle still asks the hook and starts a turn once per nudge, read or not; a failed idle takes nothing", async () => {
-        const reason = "me/lead asked you something (msg_1); reply with relay_reply if it helps, otherwise stop."
+        const reason = "local/lead asked you something (msg_1); reply with relay_reply if it helps, otherwise stop."
         const oc = await load({ decision: "block", reason, unread: 0 }, {}, [], false)
         try {
           await oc.plugin.event({ event: { type: "session.created", properties: { sessionID: "ses_root", info: { id: "ses_root" } } } })

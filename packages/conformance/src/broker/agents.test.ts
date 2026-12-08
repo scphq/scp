@@ -25,7 +25,7 @@ brokerSuite("broker local agents", (start) => {
     const [first, second] = agents;
     expect(first).toEqual({
       id: lead.id,
-      address: "me/lead",
+      address: "local/lead",
       handle: "lead",
       harness: "claude-code",
       cwd: null,
@@ -48,9 +48,9 @@ brokerSuite("broker local agents", (start) => {
     });
     expect(second).toMatchObject({
       id: worker.id,
-      address: "me/worker",
+      address: "local/worker",
       harness: "codex",
-      parent: "me/lead",
+      parent: "local/lead",
       children: 0,
       subagents: 0,
       harness_session: null,

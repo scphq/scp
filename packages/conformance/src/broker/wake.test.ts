@@ -21,9 +21,9 @@ brokerSuite("broker wake and hibernation", (start) => {
     expect(await hook.request("wake", { via: "none" })).toEqual({ changed: true });
     const launcher = await broker.observer({ self: [key] });
     expect(await launcher.request("wake", { via: "codex-app-server" })).toEqual({ changed: true });
-    expect(await peer.request("send", { to: "lane", body: "hi" })).toMatchObject({ deliveries: [{ address: "me/lane", wake: "codex-app-server" }] });
+    expect(await peer.request("send", { to: "lane", body: "hi" })).toMatchObject({ deliveries: [{ address: "local/lane", wake: "codex-app-server" }] });
     expect(await peer.request("list")).toMatchObject({
-      endpoints: expect.arrayContaining([expect.objectContaining({ address: "me/lane", wake: "codex-app-server" })]),
+      endpoints: expect.arrayContaining([expect.objectContaining({ address: "local/lane", wake: "codex-app-server" })]),
     });
     const observer = await broker.observer();
     expect(await refusal(observer.request("wake", { via: "channels" }))).toBe("unauthorized");
@@ -129,7 +129,7 @@ brokerSuite(
       expect(await refusal(peer.request("hibernate", { all: true, wake: "vm" }))).toBe("scope_refused");
       const human = await broker.human(false);
       const result = await human.request<{ endpoints: { address: string; presence: string }[] }>("hibernate", { all: true, wake: "vm" });
-      expect(result.endpoints.map((e) => e.address).sort()).toEqual(["me/lane", "me/peer"]);
+      expect(result.endpoints.map((e) => e.address).sort()).toEqual(["local/lane", "local/peer"]);
       expect(result.endpoints.every((e) => e.presence === "hibernated")).toBe(true);
       expect(await human.request("hibernate", { all: true, wake: "none" })).toMatchObject({
         endpoints: [expect.objectContaining({ presence: "online" }), expect.objectContaining({ presence: "online" })],
@@ -149,7 +149,7 @@ brokerSuite(
       const first = await peer.request<{ id: string }>("send", { to: "lane", body: "UNIQUE-BODY" });
       const human = await broker.human();
       const view = async () =>
-        (await human.request<{ endpoints: Record<string, unknown>[] }>("list", { all: true })).endpoints.find((e) => e.address === "me/lane")!;
+        (await human.request<{ endpoints: Record<string, unknown>[] }>("list", { all: true })).endpoints.find((e) => e.address === "local/lane")!;
       await waitFor(async () => (await view()).wake_failed, "wake failure", 3000);
       expect(await view()).toMatchObject({ presence: "hibernated", wake: "hook:vm", wake_failed: expect.any(String) });
       await peer.request("send", { to: "lane", body: "second" });
@@ -162,10 +162,10 @@ brokerSuite(
         event: "wake",
         provider: "vm",
         ref: "box",
-        endpoint: "me/lane",
-        message: { id: first.id, from: "me/peer" },
+        endpoint: "local/lane",
+        message: { id: first.id, from: "local/peer" },
       });
-      expect(text).toContain("lane\nvm\nme/peer");
+      expect(text).toContain("lane\nvm\nlocal/peer");
       const resumed = await broker.agent("lane");
       expect(await resumed.request("inbox")).toMatchObject({ messages: [{ body: { text: "UNIQUE-BODY" } }, { body: { text: "second" } }] });
     });
@@ -210,7 +210,7 @@ brokerSuite(
         3000,
       );
       const payload = readFileSync(join(broker.target.home, "wake.json"), "utf8");
-      expect(JSON.parse(payload)).toMatchObject({ endpoint: "me/lane", provider: "vm", ref: "box-1", message: { id: sent.id }, unread: 1 });
+      expect(JSON.parse(payload)).toMatchObject({ endpoint: "local/lane", provider: "vm", ref: "box-1", message: { id: sent.id }, unread: 1 });
       expect(payload).not.toContain("UNIQUE-BODY");
       const resumed = await broker.agent("lane");
       expect(resumed.id).toBe(lane.id);
@@ -231,7 +231,7 @@ brokerSuite(
       expect(await lane.request("hibernate", { wake: "vm", ref: record })).toMatchObject({ endpoint: { presence: "hibernated", revivable: true } });
       await lane.close();
       expect(await peer.request("list")).toMatchObject({
-        endpoints: expect.arrayContaining([expect.objectContaining({ address: "me/lane", revivable: true })]),
+        endpoints: expect.arrayContaining([expect.objectContaining({ address: "local/lane", revivable: true })]),
       });
       const sent = await peer.request<{ id: string }>("send", { to: "lane", body: "back?" });
       const path = join(broker.target.home, "tickets");
@@ -240,7 +240,7 @@ brokerSuite(
       expect(ticket).toMatch(/^kwt_[0-9a-f]{64}$/);
       const revived = await broker.agent("other", "claude-code", {}, { process: "pid:999993:conformance", session: "after", ticket });
       expect(revived.id).toBe(lane.id);
-      expect(await revived.request("whoami")).toMatchObject({ address: "me/lane", title: "revive me", presence: "online", wake: null });
+      expect(await revived.request("whoami")).toMatchObject({ address: "local/lane", title: "revive me", presence: "online", wake: null });
       expect(await revived.request("inbox")).toMatchObject({ messages: [{ id: sent.id }] });
       await revived.close();
       expect(await refusal(broker.agent("later", "claude-code", {}, { process: "pid:999994:conformance", session: "later", ticket }))).toBe("unauthorized");
@@ -264,7 +264,7 @@ brokerSuite(
         });
         const hook = await broker.hook({ handle: "claude-app", ...daemon(process.ppid, "bg-a") });
         const w1 = await broker.agent(name, "claude-code", {}, { ...daemon(process.ppid, "bg-a"), grant: token });
-        expect(w1.hello.endpoint).toMatchObject({ address: `me/${name}`, parent: "me/lead" });
+        expect(w1.hello.endpoint).toMatchObject({ address: `local/${name}`, parent: "local/lead" });
         await hook.request("event", { kind: "tool", session_id: "bg-a" });
         const record = JSON.stringify({ via: "vm", harness: "claude-code", session: "bg-a", cwd: "/work", argv: ["claude", "--bg", "--resume", "bg-a"] });
         expect(await w1.request("hibernate", { wake: "vm", ref: record })).toMatchObject({ endpoint: { revivable: true } });
@@ -282,10 +282,10 @@ brokerSuite(
         const fresh = await broker.hook({ handle: "claude-app", ...fork });
         expect(fresh.hello.endpoint?.id).not.toBe(w1.id);
         const shim = await broker.agent(name, "claude-code", {}, { ...fork, grant: token, ...resumed });
-        expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: `me/${name}`, parent: "me/lead" });
+        expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: `local/${name}`, parent: "local/lead" });
         expect(await shim.request("whoami")).toMatchObject({ presence: "online", wake: null });
         expect(await shim.request("inbox")).toMatchObject({ messages: [{ body: { text: "while stopped" } }] });
-        expect((await broker.hook({ handle: "claude-app", ...fork })).hello.endpoint).toMatchObject({ id: w1.id, address: `me/${name}` });
+        expect((await broker.hook({ handle: "claude-app", ...fork })).hello.endpoint).toMatchObject({ id: w1.id, address: `local/${name}` });
         expect((await broker.observer({ self: [fork.process], lineage: [fork.process] })).hello.endpoint?.id).toBe(w1.id);
         const views = (await lead.request<{ endpoints: { id: string; presence: string }[] }>("list", { all: true })).endpoints;
         expect(views.find((view) => view.id === fresh.hello.endpoint?.id)?.presence ?? "offline").toBe("offline");
@@ -333,7 +333,7 @@ await wire.close();
         const sent = await peer.request<{ id: string }>("send", { to: "lane", body: `UNIQUE-BODY-${i}` });
         await waitFor(() => existsSync(log) && readFileSync(log, "utf8").trim().split("\n").length === i + 1, "broker wake", 4500);
         const record = JSON.parse(readFileSync(log, "utf8").trim().split("\n")[i]!);
-        expect(record).toMatchObject({ event: { endpoint: "me/lane", provider: "codex-queue", ref: "thread-1" }, read: [sent.id] });
+        expect(record).toMatchObject({ event: { endpoint: "local/lane", provider: "codex-queue", ref: "thread-1" }, read: [sent.id] });
         expect(await peer.request("receipts", { id: sent.id })).toMatchObject({ recipients: [{ read_at: expect.any(String), shown_at: expect.any(String) }] });
       }
       expect(readFileSync(log, "utf8")).not.toContain("UNIQUE-BODY");

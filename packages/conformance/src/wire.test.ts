@@ -6,7 +6,7 @@ import { scenario } from "./scenarios";
 type Delivery = { seq: number; endpoint: string; message: { id: string; from: { address: string }; body: { text: string } } };
 const hello = (params: object) => ({ jsonrpc: "2.0", id: 1, method: "hello", params: { protocol: "scp/1", ...params } });
 const view = (handle: string) => ({
-  address: `me/${handle}`,
+  address: `local/${handle}`,
   kind: "agent",
   harness: "cli",
   labels: {},
