@@ -82,6 +82,7 @@ const mf = new Miniflare({
     MAILER: "log",
     MAIL_FROM: "login@scp.test",
     SESSION_SECRET: "conformance-session-secret",
+    ROLLOUT_SECRET: secret,
     TURNSTILE_SITE_KEY: "1x00000000000000000000AA",
     TURNSTILE_SECRET: "1x0000000000000000000000000000000AA",
     ...(Object.keys(limits).length ? { SCP_LIMITS: JSON.stringify(limits) } : {}),
