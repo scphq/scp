@@ -115,7 +115,9 @@ impl Core {
             .get("machine")
             .and_then(Value::as_str)
             .filter(|_| has_address)
-            .map_or(SqlValue::Null, |machine| SqlValue::Text(via_key(&format!("{machine}/{name}"))));
+            .map_or(SqlValue::Null, |machine| {
+                SqlValue::Text(via_key(&format!("{machine}/{name}")))
+            });
         self.store.all("INSERT OR REPLACE INTO spawn_via (spawner, name, runner, address, machine, ref, attach, created_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)", &[
             SqlValue::Text(id.into()), SqlValue::Text(name.into()), SqlValue::Text(runner.into()),
             address, field("machine", has_address), field("ref", true), field("attach", true),

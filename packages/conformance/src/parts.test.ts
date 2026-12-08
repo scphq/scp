@@ -156,7 +156,11 @@ describe.each(targetNames)("%s endpoint lists past one part", (name) => {
     expect(frames.length).toBeGreaterThan(1);
     expect(frames.map((frame) => frame.full)).toEqual(frames.map((_, i) => i === 0));
     withinBounds(frames);
-    await waitFor(async () => (await peers(probe)).filter((row) => /^[a-z0-9-]+\/big\//.test(row.address)).length === 6030, "6030 rows on the linked broker", 60000);
+    await waitFor(
+      async () => (await peers(probe)).filter((row) => /^[a-z0-9-]+\/big\//.test(row.address)).length === 6030,
+      "6030 rows on the linked broker",
+      60000,
+    );
     await mirror(big, rows(5000, 30), "big-2");
     const shown = await waitFor(
       async () => {

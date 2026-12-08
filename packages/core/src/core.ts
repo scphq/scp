@@ -5938,10 +5938,7 @@ export class RelayCore {
       if (record.address || target) return resolved ? [resolved] : []
       return this.sql
         .all<EndpointRow>(`SELECT * FROM endpoints WHERE kind = 'agent'`)
-        .filter(
-          (row) =>
-            this.viaOwned(row, record) && this.discovers(me, row) && this.ownMemberRow(row) && this.address(row).split("/").at(-1) === record.name,
-        )
+        .filter((row) => this.viaOwned(row, record) && this.discovers(me, row) && this.ownMemberRow(row) && this.address(row).split("/").at(-1) === record.name)
     }
     const tied = allowed.filter((record) => workers(record).some((worker) => this.viaOwned(worker, record)))
     const remaining = tied.length ? tied : allowed

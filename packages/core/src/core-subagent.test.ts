@@ -276,7 +276,11 @@ describe("--as from inside the tree", () => {
     const lead = shim("lead", 20, { grant: core.grant(self(root.id), { name: "lead" }).token }).endpoint
     const sib = shim("sib", 30, { grant: core.grant(self(root.id), { name: "sib" }).token }).endpoint
     const kid = shim("kid", 40, { grant: core.grant(self(lead.id), { name: "kid" }).token }).endpoint
-    expect([core.whoami(lead.id).parent, core.whoami(sib.id).parent, core.whoami(kid.id).parent]).toEqual(["local/claude-app", "local/claude-app", "local/lead"])
+    expect([core.whoami(lead.id).parent, core.whoami(sib.id).parent, core.whoami(kid.id).parent]).toEqual([
+      "local/claude-app",
+      "local/claude-app",
+      "local/lead",
+    ])
     const tries = () =>
       [
         ["claude-app", [41, 40, 39]],

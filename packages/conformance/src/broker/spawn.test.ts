@@ -129,7 +129,9 @@ brokerSuite("broker spawn", (start) => {
     expect(await refusal(other.request("spawn_exit", { grant: grant.token, code: 3 }))).toBe("unauthorized");
     const result = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 3, output: "\u001b[32mshipped\u001b[0m" });
     expect(result).toMatchObject({ joined: true, name: "w", endpoint: { presence: "offline", status: { state: "done", note: "exited 3; on it" } } });
-    expect(await inbox(lead)).toMatchObject([{ id: result.handback, from: { address: "local/w" }, body: { text: "worker local/w finished (exit 3)\n\nshipped" } }]);
+    expect(await inbox(lead)).toMatchObject([
+      { id: result.handback, from: { address: "local/w" }, body: { text: "worker local/w finished (exit 3)\n\nshipped" } },
+    ]);
     expect((await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 3 })).handback).toBeNull();
     expect(await inbox(lead)).toHaveLength(1);
     expect(await refusal(lead.request("spawn_exit", { grant: `krt_${"0".repeat(64)}`, code: 0 }))).toBe("not_found");

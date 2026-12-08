@@ -932,7 +932,9 @@ describe("machine ownership", () => {
   test("sweeping a revoked machine's tombstone retires its rows, so its addresses resolve to nothing and a new binding of the name inherits none", async () => {
     const { hub, clock, bridge, ok, fails, disconnect } = setup()
     const owner = await bridge("laptop", [{ address: "local/impl" }], "tok_o", "usr_o", { role: "owner", expiresAt: FAR })
-    disconnect(await bridge("desk", [{ address: "local/review" }, { address: "local/", kind: "human" } as any], "tok_m", "usr_m", { role: "member", expiresAt: FAR }))
+    disconnect(
+      await bridge("desk", [{ address: "local/review" }, { address: "local/", kind: "human" } as any], "tok_m", "usr_m", { role: "member", expiresAt: FAR }),
+    )
     hub.revoke({ tokenId: "tok_m" })
     for (let day = 0; day < 40; day++) {
       clock.now += 86_400_000
@@ -1422,7 +1424,12 @@ describe("the default reach and historic agents on the hub", () => {
   test("historicAfterS Infinity makes no agent historic", async () => {
     const { hub, bridge } = setup({ limits: { historicAfterS: Number.POSITIVE_INFINITY } })
     await bridge("laptop", [
-      { address: "local/old", presence: "offline", last_seen: new Date(START - 86_400_000).toISOString(), active_at: new Date(START - 86_400_000).toISOString() },
+      {
+        address: "local/old",
+        presence: "offline",
+        last_seen: new Date(START - 86_400_000).toISOString(),
+        active_at: new Date(START - 86_400_000).toISOString(),
+      },
     ])
     expect(hub.graph().nodes.find((n) => n.address === "ada/laptop/old")?.historic).toBeUndefined()
   })

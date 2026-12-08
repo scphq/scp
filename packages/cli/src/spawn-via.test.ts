@@ -151,7 +151,13 @@ describe("runner config", () => {
       `attach: ${attach}`,
     ])
     expect(JSON.parse(viaStarted({ ...base, json: true })[0]!)).toEqual({ ...base.reply, name: "w1", runner: "vm", parent: "me/laptop/lead" })
-    expect(JSON.parse(viaStarted({ ...base, json: true, account: "ada" })[0]!)).toEqual({ ...base.reply, address: "ada/vm/w1", name: "w1", runner: "vm", parent: "ada/laptop/lead" })
+    expect(JSON.parse(viaStarted({ ...base, json: true, account: "ada" })[0]!)).toEqual({
+      ...base.reply,
+      address: "ada/vm/w1",
+      name: "w1",
+      runner: "vm",
+      parent: "ada/laptop/lead",
+    })
     expect(viaStarted({ ...base, reply: undefined, json: false, account: "ada" })[0]).toContain("shows under you as ada/<machine>/w1;")
     expect(viaStarted({ ...base, reply: undefined, json: false })).toHaveLength(1)
   })

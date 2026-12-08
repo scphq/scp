@@ -242,7 +242,11 @@ function fleetGoldens(): string {
       };
     });
     const summaries = [
-      { snapshot: { endpoints: FLEET, activity: [], unread: { "local/w-2": 2, "local/kid": 0, "local/Zed": 1, "local/a_b": 3, "10": 1 } }, me: null, all: false },
+      {
+        snapshot: { endpoints: FLEET, activity: [], unread: { "local/w-2": 2, "local/kid": 0, "local/Zed": 1, "local/a_b": 3, "10": 1 } },
+        me: null,
+        all: false,
+      },
       { snapshot: { endpoints: FLEET, activity: [] }, me: ME, all: true },
       { snapshot: { endpoints: [human], activity: [] }, me: human, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: { ...ME, title: 'say "hi"', harness: null }, all: false },
@@ -383,7 +387,14 @@ function scopeGoldens(): string {
     { name: "g", endpoint: "local/a", member: true },
     { name: "g", endpoint: "local/a", member: false },
     { name: "g", owner: "local/a", tree: null, pinned: false, members: [], rules: {} },
-    { name: "g", owner: "local/a", tree: "local/r", pinned: true, members: ["local/a", "local/b"], rules: { in: [{ sel: "ep:a", via: "local/r" }, { sel: "*" }], out: [] } },
+    {
+      name: "g",
+      owner: "local/a",
+      tree: "local/r",
+      pinned: true,
+      members: ["local/a", "local/b"],
+      rules: { in: [{ sel: "ep:a", via: "local/r" }, { sel: "*" }], out: [] },
+    },
     { z: 1, "2": [true], a: { y: null, b: "é" } },
     null,
   ].map((result) => ({ result, text: groupText(result) }));

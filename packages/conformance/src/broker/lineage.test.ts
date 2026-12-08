@@ -176,7 +176,11 @@ brokerSuite("broker lineage", (start) => {
     expect(await (await broker.human()).request("rules", { endpoint: "lane-job" })).toMatchObject({ rules: narrowed.rules });
     const linked = await job(broker, "lane-cron", "codex", [902]);
     await linked.close();
-    expect((await job(broker, "lane-cron", "codex-desktop", [903], "local/lane")).hello.endpoint).toMatchObject({ id: linked.id, parent: "local/lane", depth: 2 });
+    expect((await job(broker, "lane-cron", "codex-desktop", [903], "local/lane")).hello.endpoint).toMatchObject({
+      id: linked.id,
+      parent: "local/lane",
+      depth: 2,
+    });
     const human = await broker.human();
     const log = await human.request<{ rows: { event: string; detail: Record<string, unknown> }[] }>("log");
     expect(log.rows.filter((row) => row.event === "claim_rehome").map((row) => row.detail)).toEqual([

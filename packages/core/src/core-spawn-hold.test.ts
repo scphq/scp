@@ -93,7 +93,9 @@ describe("a held spawn", () => {
     const { core, actor, main, grant, worker, hold, message } = setup()
     hold(REF)
     const first = core.spawnExit(actor, { grant: grant.token, code: 0, output: "first result" })
-    expect(message(first.handback!).body).toBe("worker local/w1 finished (exit 0)\n\nfirst result\n\nlocal/w1 stays resumable: message it to resume its session")
+    expect(message(first.handback!).body).toBe(
+      "worker local/w1 finished (exit 0)\n\nfirst result\n\nlocal/w1 stays resumable: message it to resume its session",
+    )
     expect(core.whoami(worker.id)).toMatchObject({ wake: "spawn-resume", status: { state: "done", note: "exited 0" } })
     expect(core.spawnExit(actor, { grant: grant.token, code: 0, output: "again" }).handback).toBeNull()
     const steer = core.send(main.id, { to: "w1", body: "one more", thread: "thr_work" })

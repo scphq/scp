@@ -2,15 +2,24 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SendResult } from "@scp-dev/core";
-import { COMPAT_FIXTURE, compatProgram, COMPAT_VERSION } from "./compat";
+import { COMPAT_FIXTURE, compatProgram, COMPAT_VERSION, PARTS_COMPAT_FIXTURE, PARTS_COMPAT_VERSION } from "./compat";
 import { compatConformance } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
 
+/**
+ * each pinned release against this one; the release before local/ addresses also as the desk a runner starts a worker on, since a runner's
+ * request keeps `parent` as `me/<machine>/<handle>` for it
+ */
+const PINS = [
+  { fixture: COMPAT_FIXTURE, version: COMPAT_VERSION, variants: ["old pair", "old laptop", "old desk"] as const },
+  { fixture: PARTS_COMPAT_FIXTURE, version: PARTS_COMPAT_VERSION, variants: ["old desk"] as const },
+];
+
 for (const name of targetNames) {
-  for (const variant of ["old pair", "old laptop", "old desk"] as const) {
-    describe(`${name} CLI ${COMPAT_VERSION} ${variant} compatibility`, () => {
+  for (const { fixture, version, variant } of PINS.flatMap((pin) => pin.variants.map((variant) => ({ ...pin, variant })))) {
+    describe(`${name} CLI ${version} ${variant} compatibility`, () => {
       if (name === "docker") {
         test.skip("pinned broker compatibility does not support docker");
         return;
@@ -28,7 +37,7 @@ for (const name of targetNames) {
       let hello: Record<string, unknown>;
       let cleanupInstall: (() => void) | undefined;
       beforeAll(async () => {
-        const install = await compatProgram();
+        const install = await compatProgram(fixture, version);
         cleanupInstall = install.cleanup;
         const program = install.program;
         ensureBuilt();
@@ -68,8 +77,8 @@ for (const name of targetNames) {
       const hubList = async () =>
         (await observer.result<{ endpoints: { address: string; presence: string; wake?: string | null }[] }>("list", { all: true })).endpoints;
       test("version pin matches the fixture manifest", () => {
-        const manifest = JSON.parse(readFileSync(join(COMPAT_FIXTURE, "package.json"), "utf8"));
-        expect(manifest.dependencies["@scp-dev/cli"]).toBe(COMPAT_VERSION);
+        const manifest = JSON.parse(readFileSync(join(fixture, "package.json"), "utf8"));
+        expect(manifest.dependencies["@scp-dev/cli"]).toBe(version);
       });
       test("hello metadata and bridge link", async () => {
         await Promise.all(machines.map((m) => m.linked()));
@@ -111,7 +120,10 @@ for (const name of targetNames) {
       }, 60000);
       test("hibernate mirrors, queues, invokes the waker and clears on claim", async () => {
         await laptop.json(["hibernate", "--wake", "vm", "--ref", "box-42", "--as", "ada"]);
-        await waitFor(async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "hibernated"), "hibernated peer mirror");
+        await waitFor(
+          async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "hibernated"),
+          "hibernated peer mirror",
+        );
         await waitFor(async () => (await hubList()).some((e) => e.address === "acme/laptop/ada" && e.presence === "hibernated"), "hibernated hub mirror");
         const sent = await desk.send("bob", "laptop/ada", "PRIVATE-QUEUED-BODY");
         expect(sent.deliveries[0]).toMatchObject({ queued: true, hibernated: true });
@@ -128,7 +140,10 @@ for (const name of targetNames) {
         expect(record.env).toMatchObject({ SCP_WAKE_PROVIDER: "vm", SCP_WAKE_REF: "box-42", SCP_WAKE_HANDLE: "ada", SCP_WAKE_MESSAGE_ID: sent.id });
         expect(JSON.stringify(record)).not.toContain("PRIVATE-QUEUED-BODY");
         await laptop.claim("ada");
-        await waitFor(async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "online"), "resumed peer mirror");
+        await waitFor(
+          async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "online"),
+          "resumed peer mirror",
+        );
         await waitFor(async () => (await hubList()).some((e) => e.address === "acme/laptop/ada" && e.presence === "online" && !e.wake), "resumed hub mirror");
         expect((await laptop.inbox("ada")).filter((m) => m.id === sent.id)).toHaveLength(1);
       }, 60000);

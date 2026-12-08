@@ -172,7 +172,10 @@ test("the widening steps apply in order, each with its audit row", () => {
   expect(send("b1", "app-main")).toBe("not_found")
 
   expect(core.rulesWiden(as("orch-a"), { endpoint: "a1", out: ["fleet:app-main"] })).toEqual({ added: ["fleet:app-main"], clipped: [] })
-  expect(lastScopeRow()).toMatchObject({ event: "scope_widen", detail: { by: "local/orch-a", via: "local/orch-a", target: "local/a1", added: ["fleet:app-main"] } })
+  expect(lastScopeRow()).toMatchObject({
+    event: "scope_widen",
+    detail: { by: "local/orch-a", via: "local/orch-a", target: "local/a1", added: ["fleet:app-main"] },
+  })
   expect(send("a1", "app-main")).toBeUndefined()
   expect(send("a2", "app-main")).toBe("not_found")
 

@@ -184,7 +184,10 @@ describe("broker", () => {
     const hello = await parent.hello({ claim: { handle: "parent", harness: "claude-code", session: "live-parent" } })
     await agent(broker, "child")
     await human.hello({ human: true, tty: true })
-    expect(await human.request("adopt", { endpoint: "child", parent: "parent" })).toMatchObject({ endpoint: { parent: "local/parent" }, parent: "local/parent" })
+    expect(await human.request("adopt", { endpoint: "child", parent: "parent" })).toMatchObject({
+      endpoint: { parent: "local/parent" },
+      parent: "local/parent",
+    })
     expect(await parent.request("whoami")).toMatchObject({ id: hello.endpoint!.id, presence: "online" })
   })
 
@@ -769,8 +772,9 @@ describe("broker, hooks", () => {
     await hook(broker, { handle: "worker", harness: "codex", session: "s2" })
     clock.now += (LIMITS.hookIdleS + 1) * 1000
     const presence = async () =>
-      (await watcher.request<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints.find((e) => e.address === "local/worker")!
-        .presence
+      (await watcher.request<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints.find(
+        (e) => e.address === "local/worker",
+      )!.presence
     expect(await presence()).toBe("offline")
     await first.client.request("event", { kind: "tool", tool: "Read" })
     expect(await presence()).toBe("online")
@@ -1149,7 +1153,11 @@ describe("broker, scopes", () => {
     const orchShell = await observer(broker, [201, 200])
     expect(await code(orchShell.rulesWiden({ endpoint: "w", out: ["handle:main"] }))).toBe("scope_refused")
     const bare = await observer(broker)
-    expect(addresses((await bare.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["local/", "local/main", "local/orch"])
+    expect(addresses((await bare.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual([
+      "local/",
+      "local/main",
+      "local/orch",
+    ])
     expect(await code(bare.why("w", "main"))).toBe("not_found")
     expect(await bare.why("orch", "main")).toMatchObject({ allowed: true })
     for (const method of ["rules", "rules_set", "grant", "group", "peers"])
@@ -1652,7 +1660,10 @@ describe("broker, spawn bindings and ended asks", () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(9000)
     expect(Date.now() - started).toBeLessThan(15000)
     expect(result).toMatchObject({ pending: true, ended: [{ address: "local/b", state: "blocked" }] })
-    expect(await a.client.request("ask_wait", { id: result.id, wait_s: 20 })).toMatchObject({ pending: true, ended: [{ address: "local/b", state: "blocked" }] })
+    expect(await a.client.request("ask_wait", { id: result.id, wait_s: 20 })).toMatchObject({
+      pending: true,
+      ended: [{ address: "local/b", state: "blocked" }],
+    })
     const offline = await a.client.request<{ pending?: boolean; ended?: unknown }>("ask", { to: "b", body: "later?", wait_s: 1.5 })
     expect(offline.pending).toBe(true)
     expect(offline.ended).toBeUndefined()

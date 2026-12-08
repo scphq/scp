@@ -397,7 +397,9 @@ describe.skipIf(!swarmBinary)("swarm claude: the native swarm runs it as the Typ
       "swarm claude: background session 1a2b3c4d is not on SCP yet: it claims local/lead once its scp server connects, and its hooks show it as local/claude-work. swarm claude attach 1a2b3c4d opens it\n",
     )
     const none = await same(once({ SCP_CLAUDE_BG_CONFIRM_S: "1" }), brokered(undefined), CHANNELS)
-    expect((none[0] as { stdout: string }).stdout).toContain("background session 1a2b3c4d is not on SCP yet: it claims local/lead once its scp server connects.")
+    expect((none[0] as { stdout: string }).stdout).toContain(
+      "background session 1a2b3c4d is not on SCP yet: it claims local/lead once its scp server connects.",
+    )
     for (const client of clients) client.close()
   })
 

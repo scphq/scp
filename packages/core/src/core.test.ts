@@ -569,7 +569,10 @@ describe("safety", () => {
     for (let i = 0; i < TEST_RATES.pairBurst; i++) core.send(i % 4 ? a : b, { to: i % 4 ? "b" : "a", body: String(i) })
     expect(core.why(human, "b", "a")).toEqual({
       allowed: false,
-      reasons: [...reversed, `burst: ${TEST_RATES.pairBurst} messages between local/b and local/a in ${LIMITS.pairBurstWindowS} s (limit ${TEST_RATES.pairBurst})`],
+      reasons: [
+        ...reversed,
+        `burst: ${TEST_RATES.pairBurst} messages between local/b and local/a in ${LIMITS.pairBurstWindowS} s (limit ${TEST_RATES.pairBurst})`,
+      ],
       pair: { burst: { n: TEST_RATES.pairBurst, limit: TEST_RATES.pairBurst, window_s: LIMITS.pairBurstWindowS } },
     })
     let refused: RelayError | undefined
@@ -812,7 +815,10 @@ describe("edge cases", () => {
     const a = core.claim({ handle: "a" })
     const b = core.claim({ handle: "b" })
     const first = core.send(a.endpoint.id, { to: "b", body: "same", client_id: "k" })
-    expect(core.send(a.endpoint.id, { to: ["local/b"], body: "same", ttl_s: LIMITS.ttlDefaultS, client_id: "k" })).toMatchObject({ id: first.id, duplicate: true })
+    expect(core.send(a.endpoint.id, { to: ["local/b"], body: "same", ttl_s: LIMITS.ttlDefaultS, client_id: "k" })).toMatchObject({
+      id: first.id,
+      duplicate: true,
+    })
     expect(core.inbox(b.endpoint.id)).toHaveLength(1)
   })
 
@@ -2301,7 +2307,9 @@ describe("spawn bindings", () => {
     core.ack(endpoint.id, [core.inbox(endpoint.id).find((m) => m.id === read.id)!.seq, seqs[1]])
     const readAt = clock.now
     const iso = (ms: number) => new Date(ms).toISOString()
-    expect(core.receipts(main.id, handed.id).recipients).toEqual([{ address: "local/wm1", read_at: null, delivered_at: iso(handedAt), shown_at: iso(handedAt) }])
+    expect(core.receipts(main.id, handed.id).recipients).toEqual([
+      { address: "local/wm1", read_at: null, delivered_at: iso(handedAt), shown_at: iso(handedAt) },
+    ])
     expect(core.receipts(main.id, read.id).recipients).toEqual([{ address: "local/wm1", read_at: iso(readAt), shown_at: null }])
     expect(core.receipts(main.id, upgraded.id).recipients).toEqual([{ address: "local/wm1", read_at: iso(readAt), shown_at: iso(handedAt) }])
     const text = core.delivered(main.id, core.spawnExit(actor, { grant: grant.token, code: 1, output: "done" }).handback)!.body.text

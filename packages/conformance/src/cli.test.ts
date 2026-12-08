@@ -210,7 +210,10 @@ process.exit(await s.exited);`;
     );
     try {
       await waitFor(() => existsSync(ready), "worker start");
-      const remote = await waitFor(async () => (await laptop.list()).find((e) => e.address === "acme/desk/worker" && e.parent === "local/ada"), "parent on laptop");
+      const remote = await waitFor(
+        async () => (await laptop.list()).find((e) => e.address === "acme/desk/worker" && e.parent === "local/ada"),
+        "parent on laptop",
+      );
       expect(remote.parent).toBe("local/ada");
       const local = (await desk.list()).find((e) => e.address === "local/worker");
       expect(local?.parent).toBe("acme/laptop/ada");

@@ -464,7 +464,15 @@ describe("the check", () => {
     const rows = core.log({ scope: true })
     expect(rows.every((row) => row.event.startsWith("scope_"))).toBe(true)
     expect(rows.map((row) => row.event)).toEqual(["scope_place", "scope_narrow", "scope_widen"])
-    expect(rows[2]!.detail).toMatchObject({ by: "local/r", auth: "session", via: "local/r", target: "local/c", dir: "in", added: ["tree:siblings"], clipped: [] })
+    expect(rows[2]!.detail).toMatchObject({
+      by: "local/r",
+      auth: "session",
+      via: "local/r",
+      target: "local/c",
+      dir: "in",
+      added: ["tree:siblings"],
+      clipped: [],
+    })
     expect(core.log().some((row) => row.event === "claim")).toBe(true)
   })
 
@@ -595,7 +603,9 @@ describe("downward, replies, the own shell and ep:", () => {
     const { core, db, ids, send } = leads()
     db.run("UPDATE endpoints SET connections = 0, hook_seen = NULL WHERE id = ?", [ids.wb3!])
     expect(core.list({ all: true }).find((view) => view.address === "local/wb3")!.presence).toBe("offline")
-    expect(core.send(ids.main!, { to: "wb3", body: "while you were out" }).deliveries).toEqual([expect.objectContaining({ address: "local/wb3", queued: true })])
+    expect(core.send(ids.main!, { to: "wb3", body: "while you were out" }).deliveries).toEqual([
+      expect.objectContaining({ address: "local/wb3", queued: true }),
+    ])
     expect(send("main", "nobody")).toBe("not_found")
     expect(core.inbox(ids.wb3!).map((m) => m.body.text)).toEqual(["while you were out"])
   })
@@ -1651,7 +1661,11 @@ describe("single-use grants", () => {
     expect(placed.map((row) => row.detail)).toEqual([{ by: "local/orch", target: "local/w", parent: "local/orch", grant: true }])
     core.disconnect(hook.id)
     expect(core.claim({ handle: "w", ...session, grant }).endpoint).toMatchObject({ id: hook.id, parent: "local/orch" })
-    expect(core.claim({ handle: "claude-app", ...session }, { transient: true }).endpoint).toMatchObject({ id: hook.id, address: "local/w", parent: "local/orch" })
+    expect(core.claim({ handle: "claude-app", ...session }, { transient: true }).endpoint).toMatchObject({
+      id: hook.id,
+      address: "local/w",
+      parent: "local/orch",
+    })
     expect(core.log({}).filter((row) => row.event === "scope_place" && row.detail.target === "local/w")).toHaveLength(1)
   })
 

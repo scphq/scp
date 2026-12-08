@@ -148,7 +148,12 @@ brokerSuite("broker scopes", (start) => {
     await placed(broker, "w", 300, [200, 100]);
     const r2 = await placed(broker, "r2", 400);
     await placed(broker, "c2", 500, [400]);
-    expect(addresses((await orch.request<{ peers: View[] }>("peers", { all: true, historic: true })).peers)).toEqual(["local/", "local/main", "local/r2", "local/w"]);
+    expect(addresses((await orch.request<{ peers: View[] }>("peers", { all: true, historic: true })).peers)).toEqual([
+      "local/",
+      "local/main",
+      "local/r2",
+      "local/w",
+    ]);
     expect(addresses((await r2.request<{ peers: View[] }>("peers", { historic: true })).peers)).toEqual(["local/", "local/c2", "local/main"]);
     expect(await refusal(send(orch, "c2"))).toBe("not_found");
     expect(await refusal(send(r2, "w"))).toBe("not_found");

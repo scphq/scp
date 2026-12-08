@@ -980,7 +980,9 @@ brokerSuite(
       expect(await refusal(broker.hook({ handle: "claude-app", derived: true, join_only: true, ...fresh }))).toBe("not_found");
       expect(await refusal(broker.agent("w1", "claude-code", {}, { ...fresh, grant: token }))).toBe("unauthorized");
       const views = (await lead.request<{ endpoints: View[] }>("list", { all: true })).endpoints;
-      expect(views.filter((view) => view.address.startsWith("local/w1") || view.address.startsWith("local/claude-app")).map((view) => view.id)).toEqual([w1.id]);
+      expect(views.filter((view) => view.address.startsWith("local/w1") || view.address.startsWith("local/claude-app")).map((view) => view.id)).toEqual([
+        w1.id,
+      ]);
       expect(await w1.request("whoami")).toMatchObject({ address: "local/w1", presence: "hibernated" });
       harness.kill();
     });

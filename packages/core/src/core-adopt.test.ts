@@ -103,7 +103,12 @@ describe("a claim under a parent", () => {
     const { core, claim } = setup()
     const app = core.claim({ ...claim("app", 20), under: "lead" }, { transient: true }).endpoint
     expect(app).toMatchObject({ parent: "local/lead", depth: 1 })
-    expect(core.log({}).find((row) => row.event === "adopt")?.detail).toMatchObject({ by: "local/app", auth: "session", target: "local/app", parent: "local/lead" })
+    expect(core.log({}).find((row) => row.event === "adopt")?.detail).toMatchObject({
+      by: "local/app",
+      auth: "session",
+      target: "local/app",
+      parent: "local/lead",
+    })
     expect(core.claim({ ...claim("app", 20), under: "lead" }, { transient: true }).endpoint).toMatchObject({ id: app.id, parent: "local/lead" })
     expect(core.log({}).filter((row) => row.event === "adopt")).toHaveLength(1)
   })
@@ -245,7 +250,9 @@ describe("adopt", () => {
     expect(refused("lead", self(peer.id))).toBe("scope_refused: local/lead sits above you: an agent cannot adopt its own ancestor")
     const sub = core.claim({ ...claim10(), subagent: { id: "aceb553c19f223c70", type: "Explore" } }, { transient: true }).endpoint
     core.unlink(HUMAN, { endpoint: sub.address })
-    expect(refused(sub.address.replace(/^[a-z]+\//, ""), self(peer.id))).toBe("scope_refused: local/lead-explore-aceb is a subagent's endpoint: it stays under its root")
+    expect(refused(sub.address.replace(/^[a-z]+\//, ""), self(peer.id))).toBe(
+      "scope_refused: local/lead-explore-aceb is a subagent's endpoint: it stays under its root",
+    )
     const loose = hook("loose", 30)
     core.rulesSet(HUMAN, { endpoint: "loose", in: [] })
     expect(refused("loose")).toStartWith("not_found")
