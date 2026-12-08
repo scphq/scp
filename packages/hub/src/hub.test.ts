@@ -1984,3 +1984,99 @@ describe("machine waker", () => {
     ).not.toThrow()
   })
 })
+
+describe("stats", () => {
+  test("an operator's numbers count endpoints, machines, stored and local messages and pending deliveries, by week, without a body or name", async () => {
+    const { hub, db, clock, bridge, connect, ok, disconnect } = setup()
+    const laptop = await bridge("laptop", [
+      { address: "me/impl" },
+      { address: "me/review", presence: "hibernated", wake: "hook:claude-bg" },
+    ])
+    const lead = connect("tok_b")
+    await ok(lead, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "lead" } })
+    await ok(lead, "send", { to: "laptop/impl", body: "the quarterly secret plan" })
+    await ok(lead, "send", { to: "laptop/review", body: "the quarterly secret plan" })
+    await ok(laptop, "local_events", {
+      events: [
+        { kind: "message", at: clock.now, from: "impl", to: ["review"] },
+        { kind: "status", at: clock.now, from: "impl", to: ["review"] },
+      ],
+    })
+    const desk = connect("tok_c")
+    await ok(desk, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "gone" } })
+    disconnect(desk)
+    hub.revoke({ tokenId: "tok_c" })
+    clock.now += 8 * 86_400_000
+    await ok(lead, "send", { to: "laptop/impl", body: "the quarterly secret plan" })
+
+    const stats = hub.stats(clock.now - 14 * 86_400_000)
+    expect(stats.endpoints).toMatchObject({ total: 4, agent: 4, human: 0, system: 0, hibernated: 1 })
+    expect(stats.endpoints.online + stats.endpoints.idle + stats.endpoints.hibernated + stats.endpoints.offline).toBe(4)
+    expect(stats.active).toEqual({ d1: 1, d7: 1, d42: 4 })
+    expect(stats.machines).toEqual({ total: 2, bridges: 1, online: 2, revoked: 1 })
+    expect(stats.messages).toMatchObject({ total: 3, local: 1 })
+    expect(stats.messages.weekly).toHaveLength(3)
+    expect(stats.messages.weekly.reduce((n, w) => n + w.messages, 0)).toBe(3)
+    expect(stats.messages.weekly.reduce((n, w) => n + w.local, 0)).toBe(1)
+    expect(stats.messages.weekly.at(-1)).toMatchObject({ messages: 1, local: 0 })
+    const pending = (db.query("SELECT COUNT(*) AS n FROM deliveries WHERE acked_at IS NULL AND expires_at > ?").get(clock.now) as { n: number }).n
+    expect(pending).toBeGreaterThan(0)
+    expect(stats.deliveries.pending).toBe(pending)
+    expect(stats.cross_account).toBeUndefined()
+    const text = JSON.stringify(stats)
+    for (const leak of ["secret", "impl", "review", "laptop", "lead", "ada", "tok_"]) expect(text).not.toContain(leak)
+  })
+
+  test("weekly counts run Monday to Sunday UTC, with ISO week numbers, oldest first and zero-filled", async () => {
+    const { isoWeek, weekOf, weekStart, statsWeeks } = await import("./stats")
+    const monday = Date.UTC(2026, 11, 7)
+    expect(weekStart(weekOf(monday))).toBe(monday)
+    expect(weekStart(weekOf(monday + 7 * 86_400_000 - 1))).toBe(monday)
+    expect(weekStart(weekOf(monday - 1))).toBe(monday - 7 * 86_400_000)
+    expect(isoWeek(monday)).toBe("2026-W50")
+    expect(isoWeek(Date.UTC(2020, 11, 28))).toBe("2020-W53")
+    expect(isoWeek(Date.UTC(2021, 0, 4))).toBe("2021-W01")
+    expect(isoWeek(Date.UTC(2025, 11, 29))).toBe("2026-W01")
+    expect(statsWeeks(monday - 14 * 86_400_000, monday + 3600_000)).toEqual([
+      { week: "2026-W48", start: "2026-11-23", messages: 0, local: 0 },
+      { week: "2026-W49", start: "2026-11-30", messages: 0, local: 0 },
+      { week: "2026-W50", start: "2026-12-07", messages: 0, local: 0 },
+    ])
+  })
+
+  test("a hub from before the counters takes its stored messages once, notices left out, and counts on from there", async () => {
+    const { db, clock, connect, ok, restart } = setup()
+    const lead = connect("tok_a")
+    await ok(lead, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "lead" } })
+    const peer = connect("tok_a")
+    await ok(peer, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "peer" } })
+    await ok(lead, "send", { to: "ci/peer", body: "one" })
+    await ok(lead, "send", { to: "ci/peer", body: "two" })
+    db.run("DROP TRIGGER hub_stats_message")
+    db.run("DROP TABLE hub_stats")
+    db.run("DELETE FROM relay_migrations WHERE name = 'hub_stats'")
+    const notices = (db.query("SELECT COUNT(*) AS n FROM messages WHERE kind = 'status'").get() as { n: number }).n
+    const stored = (db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n
+    expect(stored - notices).toBe(2)
+    let hub = restart()
+    expect(hub.stats(clock.now).messages.total).toBe(2)
+    hub = restart()
+    expect(hub.stats(clock.now).messages.total).toBe(2)
+    await ok(lead, "send", { to: "ci/peer", body: "three" })
+    expect(hub.stats(clock.now).messages).toMatchObject({ total: 3, since: "2027-01-11", weekly: [{ week: "2027-W02", messages: 3 }] })
+  })
+
+  test("the judge's held messages are counted by state, and only on a hub whose judge ran", async () => {
+    const { hub, db } = setup()
+    expect(hub.stats(START).holds).toBeUndefined()
+    hub.configureJudge({ mode: "enforce" } as never, { env: {} })
+    hub.holds()
+    const hold = db.query(
+      "INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state) VALUES (?, 'ep', '{}', '{}', '{}', ?, ?, ?)",
+    )
+    hold.run("h1", START, START + 1, "held")
+    hold.run("h2", START, START + 1, "held")
+    hold.run("h3", START, START + 1, "refused")
+    expect(hub.stats(START).holds).toEqual({ held: 2, refused: 1 })
+  })
+})

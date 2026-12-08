@@ -1,5 +1,5 @@
 import { LIMITS, RelayError, sha256Hex, type Sql, type SqlValue, stripControl } from "@scp-dev/core";
-import { GRAPH_MINUTES, type HubConn, type HubLimits, type HubSocket, parseHubLimits, RelayHub } from "@scp-dev/hub";
+import { emptyHubStats, GRAPH_MINUTES, type HubConn, type HubLimits, type HubSocket, parseHubLimits, RelayHub, STATS_WEEKS_MAX, WEEK_MS } from "@scp-dev/hub";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
 import { DASH_HEADER, GRANT_HEADER, grantChecker, ORG_HEADER, parseGrant } from "./grant";
@@ -156,6 +156,14 @@ export class OrgHub extends DurableObject<Env> {
     if (request.method === "GET" && url.pathname === "/overview") {
       if (!(await this.ready())) return Response.json({ machines: [], endpoints: [], activity: [] });
       return Response.json(this.hub.overview());
+    }
+    if (request.method === "GET" && url.pathname === "/stats") {
+      const now = Date.now();
+      const since = Number(url.searchParams.get("since"));
+      if (!Number.isSafeInteger(since) || since > now || since < now - (STATS_WEEKS_MAX + 1) * WEEK_MS)
+        return error(400, "invalid_request", "since is a time in the last 27 weeks, in Unix milliseconds.");
+      if (!(await this.ready())) return Response.json({ judge: false, ...emptyHubStats(since, now) });
+      return Response.json({ judge: this.judgeOn === true, ...this.hub.stats(since) });
     }
     if (request.method === "GET" && url.pathname === "/dash") {
       const user = request.headers.get(DASH_HEADER);

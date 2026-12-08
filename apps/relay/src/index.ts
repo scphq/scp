@@ -5,6 +5,7 @@ import { deviceCode, devicePage, devicePost, deviceToken } from "./device";
 import type { Env } from "./env";
 import { hubRoute } from "./hub/routes";
 import { rolloutAdmin, rolloutStatus } from "./rollout";
+import { adminStats } from "./stats";
 import { CSS, html, layout } from "./html";
 import { activityPage, overviewPage, sessionsPage } from "./dashboard";
 import { acceptPost, invitePage, newOrgPage, orgPage, orgsPage, orgsPost } from "./orgs";
@@ -100,6 +101,7 @@ const handler = {
         return json({ ok: true, service: "scp-relay", ...(env.CF_VERSION_METADATA ? { version: env.CF_VERSION_METADATA.id } : {}) });
       if (url.pathname === "/v1/rollout") return await rolloutStatus(req, env, ctx);
       if (url.pathname === "/v1/admin/rollout") return await rolloutAdmin(req, env);
+      if (url.pathname === "/v1/admin/stats") return await adminStats(req, env, url);
       if (url.pathname === "/app.css")
         return new Response(CSS, { headers: { "content-type": "text/css; charset=utf-8", "cache-control": "public, max-age=3600" } });
       if (url.pathname === "/app.js")
