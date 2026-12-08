@@ -162,8 +162,7 @@ export function hubStatsSql(
     messages: { total: sums.messages ?? 0, local: sums.local ?? 0, since: firsts.length ? day(Math.min(...firsts)) : null, weekly },
     deliveries: { pending },
   }
-  if (table(sql, "xinbox"))
-    out.cross_account = { endpoints: e.foreign ?? 0, inbox: one<{ n: number }>(sql, `SELECT COUNT(*) AS n FROM xinbox`)!.n }
+  if (table(sql, "xinbox")) out.cross_account = { endpoints: e.foreign ?? 0, inbox: one<{ n: number }>(sql, `SELECT COUNT(*) AS n FROM xinbox`)!.n }
   if (table(sql, "judge_holds"))
     out.holds = Object.fromEntries(
       sql.all<{ state: string; n: number }>(`SELECT state, COUNT(*) AS n FROM judge_holds GROUP BY state ORDER BY state`).map((r) => [r.state, r.n]),

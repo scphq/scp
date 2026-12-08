@@ -1988,10 +1988,7 @@ describe("machine waker", () => {
 describe("stats", () => {
   test("an operator's numbers count endpoints, machines, stored and local messages and pending deliveries, by week, without a body or name", async () => {
     const { hub, db, clock, bridge, connect, ok, disconnect } = setup()
-    const laptop = await bridge("laptop", [
-      { address: "me/impl" },
-      { address: "me/review", presence: "hibernated", wake: "hook:claude-bg" },
-    ])
+    const laptop = await bridge("laptop", [{ address: "me/impl" }, { address: "me/review", presence: "hibernated", wake: "hook:claude-bg" }])
     const lead = connect("tok_b")
     await ok(lead, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "lead" } })
     await ok(lead, "send", { to: "laptop/impl", body: "the quarterly secret plan" })

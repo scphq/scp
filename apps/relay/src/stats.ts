@@ -118,7 +118,15 @@ export async function adminStats(req: Request, env: Env, url: URL): Promise<Resp
   const hubs = await pooled(asked, CONCURRENCY, (org) => orgHub(env, org.id, since));
 
   const summed = sumHubStats(hubs, since, now);
-  const weekly = summed.weekly.map((w) => ({ week: w.week, start: w.start, orgs: 0, users: 0, devices: 0, messages: w.messages, local_messages: w.local_messages }));
+  const weekly = summed.weekly.map((w) => ({
+    week: w.week,
+    start: w.start,
+    orgs: 0,
+    users: 0,
+    devices: 0,
+    messages: w.messages,
+    local_messages: w.local_messages,
+  }));
   const added = { orgs: counts(newOrgs!.results as never), users: counts(newUsers!.results as never), devices: counts(newDevices!.results as never) };
   for (const w of weekly) {
     const week = weekOf(Date.parse(w.start));

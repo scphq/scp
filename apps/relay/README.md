@@ -43,3 +43,19 @@ Only SHA-256 hashes are stored. Both die on revocation, expiry or when the user 
 
 The demo relay sets every hub cap (machines, endpoints, sockets, frame size, call rates, stored bytes) to `Infinity`. Addresses reach only within the org. The code under `src/hub/` is the Cloudflare glue and holds no hub logic.
 
+
+## Operator stats
+
+`GET /v1/admin/stats?weeks=N` (default 6, at most 26) answers counts across every org for the deployment's operator: bearer `ROLLOUT_SECRET`, the secret the rollout script uses. Without the secret configured the path is not found; no bearer is 401, a wrong one 403. It is never cached.
+
+```sh
+curl -s -H "Authorization: Bearer $ROLLOUT_SECRET" "https://<relay>/v1/admin/stats?weeks=8" | jq '.totals, .weekly'
+```
+
+- `totals`: orgs, users, memberships, device credentials (live, revoked, expired), API tokens (live, revoked) from D1, and `hub`, the sums of every org hub that answered (`errors` counts those that did not).
+- `weekly`: one row per ISO week (Monday 00:00 UTC), oldest first, the current week last and partial: orgs, users and device credentials created, and the messages the org hubs stored (`messages`) and their bridges reported delivering on one machine (`local_messages`).
+- `orgs`: per org its handle, creation day, members, live devices and API tokens, last device use, and `hub`: endpoints by kind and presence, endpoints seen in the last 1, 7 and 42 days, machines and bridges, messages in total and per week, pending deliveries, held messages by state while the judge has any, and cross-account counts on a hub that takes that mail. An org whose hub fails or takes longer than 5 s has `hub: {"error": "..."}` and the rest still answer.
+
+The Worker asks each org's `OrgHub` once (`GET /stats?since=<ms>`), four at a time, at most 500 per request (`truncated` says when there are more). Each hub answers from a single pass over its endpoints and machines tables, indexed lookups for pending deliveries, and its `hub_stats` table, one row per week: a trigger counts each stored message there, and on first run the table takes the messages the hub still holds, so message counts reach back about two weeks before the deploy and run from there. A hub deleted after idling loses its counts, and an agent removed after 30 days unseen leaves the endpoint counts.
+
+The answer carries counts and org handles only: no message body, subject, address, member, email, name or secret.

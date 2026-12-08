@@ -2686,9 +2686,7 @@ export class RelayHub {
   stats(since: number): HubStats {
     const now = this.now()
     const sql = hubStatsSql(this.deps.sql, since, now)
-    const reserved = new Set(
-      this.deps.sql.all<{ id: string }>(`SELECT id FROM endpoints WHERE handle IN (?, ?)`, HUMAN_HANDLE, SYSTEM_HANDLE).map((r) => r.id),
-    )
+    const reserved = new Set(this.deps.sql.all<{ id: string }>(`SELECT id FROM endpoints WHERE handle IN (?, ?)`, HUMAN_HANDLE, SYSTEM_HANDLE).map((r) => r.id))
     const presence = { online: 0, idle: 0, hibernated: 0 }
     for (const e of this.relay.list({ historic: true })) if (e.presence !== "offline" && !reserved.has(e.id)) presence[e.presence]++
     const shown = presence.online + presence.idle + presence.hibernated

@@ -28,7 +28,15 @@ type Stats = {
   since: string;
   totals: Record<string, unknown> & { hub: Record<string, number> };
   weekly: Week[];
-  orgs: { handle: string; created: string; members: number; devices: number; api_tokens: number; last_device_use: string | null; hub: HubNumbers | { error: string } }[];
+  orgs: {
+    handle: string;
+    created: string;
+    members: number;
+    devices: number;
+    api_tokens: number;
+    last_device_use: string | null;
+    hub: HubNumbers | { error: string };
+  }[];
 };
 
 const stats = (query = "", init: RequestInit = { headers: { authorization: `Bearer ${SECRET}` } }) => relay.fetch(`/v1/admin/stats${query}`, init);
@@ -49,7 +57,11 @@ beforeAll(async () => {
   relay = await startRelay({ bindings: { ROLLOUT_SECRET: SECRET }, entry: join(import.meta.dir, "worker/stats-entry.ts") });
   const db = await relay.mf.getD1Database("DB");
   const now = Date.now();
-  const run = (sql: string, ...values: unknown[]) => db.prepare(sql).bind(...values).run();
+  const run = (sql: string, ...values: unknown[]) =>
+    db
+      .prepare(sql)
+      .bind(...values)
+      .run();
   await run("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)", "u1", "first.owner@stats.test", now);
   await run("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)", "u2", "second.member@stats.test", now - 7 * DAY);
   await run("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)", "u3", "early.user@stats.test", now - 60 * DAY);
