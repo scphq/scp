@@ -581,7 +581,7 @@ impl Bridge {
             Value::Null,
             |u| json!({"id": u.notice.id, "since": u.since}),
         );
-        json!({"enabled": true, "machine": self.config.machine, "url": self.config.url, "connected": link.connected, "state": state, "rollout": rollout, "last_error": link.last_error, "since": link.since})
+        json!({"enabled": true, "machine": self.config.machine, "account": super::account(), "url": self.config.url, "connected": link.connected, "state": state, "rollout": rollout, "last_error": link.last_error, "since": link.since})
     }
 
     /// whether the hub is updating, so a forward goes to the outbox

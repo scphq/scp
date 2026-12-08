@@ -27,7 +27,7 @@ type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => vo
 export interface Hello {
   claim?: Claim
   resume?: string
-  /** the human inbox me/; `tty` says whether a terminal is attached, and is recorded on what it sends */
+  /** the human inbox local/; `tty` says whether a terminal is attached, and is recorded on what it sends */
   human?: boolean
   tty?: boolean
   /** a hook's connection: it claims like an agent but never counts as connected, and posts only event and status */

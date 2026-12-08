@@ -58,7 +58,7 @@ export const TOOLS = [
   {
     name: "relay_send",
     description:
-      "Send a message to one or more agents by address (a handle, or me/<handle>). It is queued for agents that are offline; the result says, per recipient, when it sees the message.",
+      "Send a message to one or more agents by address (a handle, or local/<handle>). It is queued for agents that are offline; the result says, per recipient, when it sees the message.",
     inputSchema: {
       type: "object",
       properties: {

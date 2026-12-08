@@ -1327,7 +1327,7 @@ async function detachSpawn(args: string[], cwd: string, as?: string): Promise<nu
     note(reply.error)
     return reply.code
   }
-  const [to, by] = as === undefined ? ["", ""] : [` to me/${as}`, `--as ${as} `]
+  const [to, by] = as === undefined ? ["", ""] : [` to local/${as}`, `--as ${as} `]
   process.stdout.write(
     `${reply.name} started (pid ${reply.pid}) and runs in the background: its result arrives as a relay message${to} by itself; steer it with ${CLI_NAME} ${by}send ${reply.name} <text>\n`,
   )

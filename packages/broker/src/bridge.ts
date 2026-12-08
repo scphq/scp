@@ -87,6 +87,8 @@ export type BridgeState = "linked" | "connecting" | "updating" | "parked"
 export interface BridgeStatus {
   enabled: true
   machine: string
+  /** the account handle the hub reported, which every machine of the account renders under; null before the first hello */
+  account: string | null
   url: string
   connected: boolean
   state: BridgeState
@@ -1158,7 +1160,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   function status(): BridgeStatus {
     const state: BridgeState = connected ? "linked" : updating ? "updating" : parked ? "parked" : "connecting"
     const rollout = updating ? { id: updating.notice.id, since: updating.since } : null
-    return { enabled: true, machine, url: options.url, connected, state, rollout, last_error: lastError, since }
+    return { enabled: true, machine, account: account || null, url: options.url, connected, state, rollout, last_error: lastError, since }
   }
 
   function relink() {

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
-import { CLI_NAME, handbackOutput, LIMITS, runnerReply, type RunnerReply, validHandle } from "@scp-dev/core"
+import { CLI_NAME, handbackOutput, LIMITS, runnerReply, type RunnerReply, stripLocal, validHandle, withoutLocal } from "@scp-dev/core"
 import { connectBroker, policyPath, relayDir, parseRunnerConfig, runRunner as executeRunner, type Runner } from "@scp-dev/broker"
 import { type Identity, localClient, type Option, open, RelayUsage, startDaemon, type Values } from "./common"
 import { labelsFor, normalizeHarness, parseLabels } from "./identity"
@@ -43,8 +43,8 @@ export interface SpawnRequest {
 
 const TITLE_CHARS = 64
 const MACHINE = "[a-z0-9][a-z0-9-]{0,31}"
-/** an agent on a named machine of this account */
-const MACHINE_ADDRESS = new RegExp(`^me/(${MACHINE})/([^/]+)$`)
+/** an agent on a named machine of this account: `<org>/<machine>/<handle>`, or `local/` or `me/` in place of `<org>/` */
+const MACHINE_ADDRESS = new RegExp(`^[a-z0-9][a-z0-9-]{0,63}/(${MACHINE})/([^/]+)$`)
 const STDERR_LABEL = `stderr (last ${LIMITS.stderrBytes / 1024} KB):`
 
 /** the flags `spawn --via` takes */
@@ -119,11 +119,21 @@ export function spawnRequest(o: {
 }
 
 /** what `spawn --via` prints once the runner started the worker */
-export function viaStarted(o: { name: string; runner: string; parent: string; reply: RunnerReply | undefined; json: boolean }): string[] {
-  if (o.json) return [JSON.stringify({ name: o.name, runner: o.runner, parent: o.parent, ...o.reply })]
-  const where = o.reply
-    ? `on machine ${o.reply.machine} and shows under you as ${o.reply.address}`
-    : `on another machine and shows under you as me/<machine>/${o.name}`
+export function viaStarted(o: {
+  name: string
+  runner: string
+  parent: string
+  reply: RunnerReply | undefined
+  json: boolean
+  account?: string | null
+}): string[] {
+  const org = o.account || "me"
+  const reply = o.reply && { ...o.reply, address: `${org}/${o.reply.machine}/${o.name}` }
+  const parent = `${org}/${withoutLocal(o.parent)}`
+  if (o.json) return [JSON.stringify({ name: o.name, runner: o.runner, parent, ...reply })]
+  const where = reply
+    ? `on machine ${reply.machine} and shows under you as ${reply.address}`
+    : `on another machine and shows under you as ${org}/<machine>/${o.name}`
   return [
     `${o.name} handed to runner ${o.runner}: it starts ${where}; its result arrives as a relay message by itself`,
     ...(o.reply?.attach ? [`attach: ${o.reply.attach}`] : []),
@@ -132,17 +142,17 @@ export function viaStarted(o: { name: string; runner: string; parent: string; re
 
 /** `--name`, else the default worker name, as a valid handle */
 function spawnName(values: Values, command: string[]): string {
-  const name = typeof values.name === "string" ? values.name.replace(/^me\//, "") : workerName(command)
+  const name = typeof values.name === "string" ? withoutLocal(values.name) : workerName(command)
   if (!validHandle(name)) throw new RelayUsage(`--name ${JSON.stringify(name)} is not a valid agent handle: lowercase letters, digits, . _ -`)
   return name
 }
 
-/** this broker's machine on the hub, refusing when the broker is not linked to one */
-async function hubMachine(client: { request<T>(method: string, params?: object): Promise<T> }, why: string): Promise<string> {
-  const bridge = await client.request<{ enabled: boolean; machine?: string }>("cloud_status")
+/** this broker's machine on the hub and the account handle it reported, refusing when the broker is not linked to one */
+async function hubLink(client: { request<T>(method: string, params?: object): Promise<T> }, why: string): Promise<{ machine: string; account: string | null }> {
+  const bridge = await client.request<{ enabled: boolean; machine?: string; account?: string | null }>("cloud_status")
   if (!bridge.enabled || !bridge.machine)
     throw new RelayUsage(`${why}, but this relay broker is not linked to a hub (${CLI_NAME} login, then ${CLI_NAME} cloud enable)`)
-  return bridge.machine
+  return { machine: bridge.machine, account: bridge.account ?? null }
 }
 
 /** `swarm spawn --via <runner>`: hand the spawn to a runner that starts the worker on another machine, linked under the caller */
@@ -167,9 +177,10 @@ export async function viaSpawn(
   const client = localClient(opened.client, opened.broker, "spawn")
   try {
     const me = opened.me
-    if (me?.kind !== "agent" || !me.address.startsWith("me/"))
-      throw new RelayUsage(`${CLI_NAME} spawn --via starts a worker under you: run it from an agent's session, or name the agent with --as`)
-    const parent = `me/${await hubMachine(client, `${CLI_NAME} spawn --via shows the worker under you through the hub`)}/${me.address.slice(3)}`
+    const handle = me?.kind === "agent" ? stripLocal(me.address) : null
+    if (!handle) throw new RelayUsage(`${CLI_NAME} spawn --via starts a worker under you: run it from an agent's session, or name the agent with --as`)
+    const link = await hubLink(client, `${CLI_NAME} spawn --via shows the worker under you through the hub`)
+    const parent = `me/${link.machine}/${handle}`
     const request = spawnRequest({ name, title, command, cwd, parent, labels: parseLabels(values.labels as string | undefined) })
     const result = await runRunner(runner, request, spawnEnvironment(process.env, {}))
     if (result.code === 0) {
@@ -180,7 +191,7 @@ export async function viaSpawn(
         const reason = error instanceof Error ? error.message : String(error)
         process.stderr.write(`${name} started, but the broker did not record it: swarm end cannot stop it through the runner (${reason})\n`)
       }
-      for (const line of viaStarted({ name, runner: via, parent, reply, json: values.json === true })) out(line)
+      for (const line of viaStarted({ name, runner: via, parent, reply, json: values.json === true, account: link.account })) out(line)
       return 0
     }
     const failed = result.timedOut ? `did not finish within ${runner.timeout_s} s` : `failed (exit ${result.code})`
@@ -194,32 +205,35 @@ export async function viaSpawn(
 export interface LinkedPlan {
   parent: string
   machine: string
+  /** the account handle the hub reported, null before the first hello */
+  account: string | null
   name: string
   title?: string
   labels?: string
 }
 
-/** `--under me/<machine>/<handle>` naming an agent on another machine: the linked spawn's plan; null for an agent of this machine */
+/** `--under <org>/<machine>/<handle>` naming an agent on another machine: the linked spawn's plan; null for an agent of this machine */
 export async function linkedPlan(values: Values, command: string[]): Promise<LinkedPlan | null> {
   const under = typeof values.under === "string" ? values.under : undefined
   const remote = under === undefined ? null : MACHINE_ADDRESS.exec(under)
   if (!under || !remote) return null
   const dir = relayDir()
   const client = await connectBroker(dir, () => startDaemon(dir))
-  let machine: string
+  let link: { machine: string; account: string | null }
   try {
     await client.hello({ observe: true })
-    machine = await hubMachine(client, `--under ${under} names an agent on machine ${remote[1]}`)
+    link = await hubLink(client, `--under ${under} names an agent on machine ${remote[1]}`)
   } finally {
     client.close()
   }
-  if (machine === remote[1]) return null
+  if (link.machine === remote[1]) return null
   if (values.via !== undefined) throw new RelayUsage("--via and --under an agent on another machine: the runner already starts this spawn there")
   const granted = (Object.keys(values) as Option[]).find((key) => GRANT_FLAGS.includes(key))
   if (granted) throw new RelayUsage(`a worker under an agent on another machine runs without a grant: --${granted} does not apply`)
   return {
     parent: under,
-    machine,
+    machine: link.machine,
+    account: link.account,
     name: spawnName(values, command),
     ...(typeof values.title === "string" ? { title: values.title } : {}),
     ...(typeof values.labels === "string" ? { labels: values.labels } : {}),
@@ -262,7 +276,7 @@ async function linkedHandback(plan: LinkedPlan, command: string[], cwd: string, 
     try {
       const hello = await client.hello({ claim: { handle: plan.name, exact: true, harness, cwd, under: plan.parent, labels: labelsFor(env) } })
       const me = hello.endpoint!
-      const address = `me/${plan.machine}/${me.address.slice(3)}`
+      const address = `${plan.account || "me"}/${plan.machine}/${withoutLocal(me.address)}`
       if (plan.title && !me.title) await client.request("title", { text: plan.title })
       const code = Math.min(run.code, 255)
       await client.request("send", { to: plan.parent, kind: "message", body: linkedHandbackBody(address, code, harnessOutput(run, bytes), stderrOutput(run)) })

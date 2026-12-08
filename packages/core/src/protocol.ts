@@ -248,6 +248,35 @@ export function validHandle(handle: string): boolean {
   return HANDLE.test(handle) && !RESERVED.has(handle)
 }
 
+/** the user parts that always name this host's own user: `local`, and `me`, its deprecated input alias */
+export const LOCAL_USERS: readonly string[] = ["local", "me"]
+/** the user part every local address renders under when none is configured */
+export const DEFAULT_USER = "local"
+/** account handles no hub creates: they read as the local user part */
+export const RESERVED_ACCOUNTS: readonly string[] = ["local", "me"]
+/** the first character of an address segment naming a topic (`local/#name`, `<org>/#name`), never an endpoint */
+export const TOPIC_MARKER = "#"
+
+export function isLocalUser(part: string): boolean {
+  return LOCAL_USERS.includes(part)
+}
+
+/** whether an address has a topic segment */
+export function hasTopic(address: string): boolean {
+  return address.split("/").some((segment) => segment.startsWith(TOPIC_MARKER))
+}
+
+/** the rest of an address after its `local/` or `me/` user part, or null for any other address */
+export function stripLocal(address: string): string | null {
+  const slash = address.indexOf("/")
+  return slash !== -1 && isLocalUser(address.slice(0, slash)) ? address.slice(slash + 1) : null
+}
+
+/** an address without a leading `local/` or `me/` */
+export function withoutLocal(address: string): string {
+  return stripLocal(address) ?? address
+}
+
 /**
  * a hibernation ref that makes the endpoint revivable: the harness, its own session id, the directory it runs in, the resumed run's words
  * before its prompt, and how the session was started (`via`, a provider name; the hibernation's provider when absent). Other members are the

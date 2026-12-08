@@ -336,16 +336,16 @@ async function backgroundCommand(
   const shown = started.endpoint
   const held = shown !== undefined && shown.connections > 0
   if (held && handle !== undefined && shown.handle !== handle) {
-    err(`${CLI_NAME} claude: background session ${id} is ${shown.address} on SCP, not me/${handle}: its claim of me/${handle} was refused`)
+    err(`${CLI_NAME} claude: background session ${id} is ${shown.address} on SCP, not local/${handle}: its claim of local/${handle} was refused`)
     return 1
   }
   if (!held && started.asked) {
     out(
-      `${CLI_NAME} claude: background session ${id} is not on SCP yet: it claims me/${claimed}${underText(attribution)} once its scp server connects${shown ? `, and its hooks show it as ${shown.address}` : ""}. ${CLI_NAME} claude attach ${id} opens it`,
+      `${CLI_NAME} claude: background session ${id} is not on SCP yet: it claims local/${claimed}${underText(attribution)} once its scp server connects${shown ? `, and its hooks show it as ${shown.address}` : ""}. ${CLI_NAME} claude attach ${id} opens it`,
     )
     return code
   }
-  const address = held ? shown.address : `me/${claimed}`
+  const address = held ? shown.address : `local/${claimed}`
   const under = held ? (shown.parent ? ` under ${shown.parent}` : "") : underText(attribution)
   out(`${CLI_NAME} claude: background session ${id} is ${address} on SCP${under}; messages wake it through its inbox. ${CLI_NAME} claude attach ${id} opens it`)
   return code
@@ -390,7 +390,7 @@ async function renameBackground(target: string, to: string, env: Env, err: (line
   if (from === to) return
   const code = await (deps.rename ?? renameEndpoint)(from, to)
   if (code !== 0) {
-    err(`${CLI_NAME} claude: me/${from} keeps its name`)
+    err(`${CLI_NAME} claude: local/${from} keeps its name`)
     return
   }
   config.mcpServers.scp.env.SCP_NAME = to
@@ -398,7 +398,7 @@ async function renameBackground(target: string, to: string, env: Env, err: (line
 }
 
 async function renameEndpoint(from: string, to: string): Promise<number> {
-  return (await import("./main")).relayMain(["name", "--endpoint", `me/${from}`, to])
+  return (await import("./main")).relayMain(["name", "--endpoint", `local/${from}`, to])
 }
 
 /** runs claude with the scp channel loaded and the terminal passed through, or in the background, or attached; resolves with its exit code */

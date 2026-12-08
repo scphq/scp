@@ -31,8 +31,11 @@ fn printable(value: &str, max: usize, allow_space: bool) -> bool {
 pub fn runner_reply(value: &Value, name: &str) -> Option<Map<String, Value>> {
     let machine = value.get("machine")?.as_str()?;
     let address = value.get("address")?.as_str()?;
-    let rest = address.strip_prefix("me/")?;
+    let (user, rest) = address.split_once('/')?;
     let (at, worker) = rest.split_once('/')?;
+    if !scp_core::address::valid_account(user) {
+        return None;
+    }
     if at != machine || !runner_name(at) || worker != name || worker.is_empty() {
         return None;
     }
@@ -183,7 +186,7 @@ impl Core {
             let address = crate::views::address(&row);
             if self.via_owned(&row, record).await?
                 && world.discovers(me, text(&row, "id").unwrap_or(""))
-                && address.starts_with("me/")
+                && crate::bridge::own_member_row(&row)
                 && address.rsplit('/').next() == text(record, "name")
             {
                 workers.push(row);
@@ -209,7 +212,7 @@ impl Core {
         if target.as_ref().is_some_and(|t| self.local_row(t)) {
             return Ok(None);
         }
-        let target_address = target.as_ref().map(crate::views::address);
+        let target_remote = target.as_ref().and_then(|t| text(t, "remote"));
         let matches: Vec<Row> = self
             .store
             .all("SELECT * FROM spawn_via ORDER BY created_at DESC", &[])
@@ -219,9 +222,11 @@ impl Core {
                 let address = text(r, "address");
                 let name = text(r, "name").unwrap_or("");
                 address == Some(endpoint)
-                    || (address.is_some() && address == target_address.as_deref())
+                    || (target_remote.is_some()
+                        && address.and_then(|a| a.split_once('/')).map(|(_, key)| key)
+                            == target_remote)
                     || name == endpoint
-                    || format!("me/{name}") == endpoint
+                    || scp_core::address::strip_local(endpoint) == Some(name)
             })
             .collect();
         if matches.is_empty() {
@@ -287,7 +292,7 @@ impl Core {
             {
                 let address = crate::views::address(&row);
                 if !self.local_row(&row)
-                    && address.starts_with("me/")
+                    && crate::bridge::own_member_row(&row)
                     && address.rsplit('/').next() == Some(name)
                     && !self.via_owned(&row, record).await?
                 {
@@ -403,6 +408,12 @@ mod tests {
         assert_eq!(reply["ref"], "r-1");
         assert_eq!(reply["attach"], "tmux attach -t w");
         assert!(runner_reply(&json!({"address": "me/box/w", "machine": "other"}), "w").is_none());
+        assert_eq!(
+            runner_reply(&json!({"address": "acme/box/w", "machine": "box"}), "w").unwrap()["address"],
+            "acme/box/w"
+        );
+        assert!(runner_reply(&json!({"address": "box/w", "machine": "box"}), "w").is_none());
+        assert!(runner_reply(&json!({"address": "-a/box/w", "machine": "box"}), "w").is_none());
         assert!(runner_reply(&json!({"address": "me/box/x", "machine": "box"}), "w").is_none());
         assert!(
             runner_reply(

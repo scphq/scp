@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { closeSync, openSync, statSync, truncateSync } from "node:fs"
 import { join } from "node:path"
-import { CLI_NAME, type EndpointView, RelayError, type ScopePreset } from "@scp-dev/core"
+import { CLI_NAME, type EndpointView, RelayError, type ScopePreset, withoutLocal } from "@scp-dev/core"
 import { type BrokerInfo, BrokerUnavailable, type HelloResult, connectBroker, privateDir, type RelayClient, relayDir } from "@scp-dev/broker"
 import {
   CODEX_THREAD,
@@ -235,10 +235,10 @@ export type Opened = {
   harnessPid?: number | undefined
 }
 
-/** an --as handle: a local handle, with a leading `me/` dropped */
+/** an --as handle: a local handle, with a leading `local/` or `me/` dropped */
 export function localHandle(raw: string): string {
-  const handle = raw.startsWith("me/") ? raw.slice(3) : raw
-  if (!handle) throw new RelayUsage("--as me/ names your own human inbox: use --human")
+  const handle = withoutLocal(raw)
+  if (!handle) throw new RelayUsage(`--as ${raw} names your own human inbox: use --human`)
   if (handle.includes("/")) throw new RelayUsage(`--as names a local handle, not ${JSON.stringify(raw)}`)
   return handle
 }
@@ -307,13 +307,13 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
         `$SCP_GRANT is not one spawn-env grant: pass spawn-env's lines as separate words: env $(${CLI_NAME} spawn-env ...) cmd; in zsh env \${=G} cmd`,
       )
     }
-    if (values.human) throw new RelayUsage("--human and $SCP_GRANT name two identities: unset the grant to act as me/")
+    if (values.human) throw new RelayUsage("--human and $SCP_GRANT name two identities: unset the grant to act as local/")
     if (cloud) throw new RelayUsage("a spawn-env grant is for this machine's relay broker, not the cloud transport")
   }
   if (cloud) {
     if (!named && !values.human && !tty && !OBSERVE.has(verb)) {
       throw new RelayUsage(
-        `${CLI_NAME} ${verb} needs an identity: --as HANDLE (or $SCP_NAME) for an agent, or --human for your own inbox me/ (no terminal is attached, so me/ is not assumed)`,
+        `${CLI_NAME} ${verb} needs an identity: --as HANDLE (or $SCP_NAME) for an agent, or --human for your own inbox local/ (no terminal is attached, so local/ is not assumed)`,
       )
     }
     const { machineName, openCloud } = await import("./remote")

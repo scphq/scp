@@ -54,6 +54,10 @@ import {
   wakeDeclineOf,
   WAKES,
   type WhyResult,
+  DEFAULT_USER,
+  isLocalUser,
+  LOCAL_USERS,
+  stripLocal,
 } from "./protocol"
 import { digestText, PEEK, peekLevel, readText } from "./peek"
 import { clock, shortId, stripControl, wrapMessage } from "./render"
@@ -720,7 +724,7 @@ export class RelayCore {
         return sql.all(query, ...params)
       },
     }
-    this.user = options.user ?? "me"
+    this.user = options.user ?? DEFAULT_USER
     this.now = options.now ?? Date.now
     this.hash = options.hash
     const tx = options.transaction ?? ((fn) => fn())
@@ -1955,7 +1959,7 @@ export class RelayCore {
     if ((held.session !== null || held.process !== null) && presenceOf(held, now) !== "offline") {
       return new RelayError(
         "unauthorized",
-        `me/${handle} is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER=${handle} ${CLI_NAME} send --as ${handle}-wake ...`,
+        `${this.user}/${handle} is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER=${handle} ${CLI_NAME} send --as ${handle}-wake ...`,
       )
     }
     if (!harnessFits(held.harness, harness)) return new RelayError("unauthorized", `${handle} is a ${held.harness} endpoint: pass --harness ${held.harness}`)
@@ -3845,7 +3849,7 @@ export class RelayCore {
     const text = address.trim()
     const slash = text.indexOf("/")
     const handle = text.slice(slash + 1)
-    if ((slash !== -1 && !["me", this.user].includes(text.slice(0, slash))) || !validHandle(handle) || this.byHandle(handle)) return undefined
+    if ((slash !== -1 && ![...LOCAL_USERS, this.user].includes(text.slice(0, slash))) || !validHandle(handle) || this.byHandle(handle)) return undefined
     return this.unjoinedSpawn(sender, handle, now)
   }
 
@@ -4163,7 +4167,7 @@ export class RelayCore {
     if (!this.holds(me, options)) return { messages: [], offered: [], hold: null, more: 0, workers: [], starting: 0, others: 0, pushes_left: 0 }
     const { workers, starting, paced } = this.liveWorkers(me, now)
     const live = this.liveWorkers(me, now, true)
-    const background = [...live.workers.map((row) => this.address(row)), ...live.unjoined.filter(Boolean).map((name) => `me/${name}`)]
+    const background = [...live.workers.map((row) => this.address(row)), ...live.unjoined.filter(Boolean).map((name) => `${this.user}/${name}`)]
     const left = this.pushesLeft(me)
     const { where, params } = this.workerMessages(me, now, true, paced)
     const rows = left ? this.sql.all<MessageRow & { seq: number }>(`SELECT m.*, d.seq AS seq ${where} ORDER BY d.seq LIMIT ?`, ...params, LIMITS.inboxPage) : []
@@ -5908,7 +5912,10 @@ export class RelayCore {
     if (target && this.localRow(target)) return undefined
     const matches = this.viaRecords().filter(
       (r) =>
-        r.address === params.endpoint || r.address === (target && this.address(target)) || r.name === params.endpoint || `me/${r.name}` === params.endpoint,
+        r.address === params.endpoint ||
+        (!!target && !!r.address && this.lookup(r.address)?.id === target.id) ||
+        r.name === params.endpoint ||
+        stripLocal(params.endpoint as string) === r.name,
     )
     if (!matches.length) return undefined
     const allowed = matches.filter((r) => this.viaAuthority(actor, me, r))
@@ -5927,7 +5934,7 @@ export class RelayCore {
         .all<EndpointRow>(`SELECT * FROM endpoints WHERE kind = 'agent'`)
         .filter(
           (row) =>
-            this.viaOwned(row, record) && this.discovers(me, row) && this.address(row).startsWith("me/") && this.address(row).split("/").at(-1) === record.name,
+            this.viaOwned(row, record) && this.discovers(me, row) && this.ownMemberRow(row) && this.address(row).split("/").at(-1) === record.name,
         )
     }
     const tied = allowed.filter((record) => workers(record).some((worker) => this.viaOwned(worker, record)))
@@ -5936,7 +5943,7 @@ export class RelayCore {
     const record = remaining[0]!
     const candidates = workers(record)
     if (candidates.length > 1) throw new RelayError("invalid_params", "ambiguous via worker: record its full address")
-    const named = (row: EndpointRow) => !this.localRow(row) && this.address(row).startsWith("me/") && this.address(row).split("/").at(-1) === record.name
+    const named = (row: EndpointRow) => !this.localRow(row) && this.ownMemberRow(row) && this.address(row).split("/").at(-1) === record.name
     const elsewhere =
       record.address || target || candidates.length
         ? undefined
@@ -7395,7 +7402,12 @@ export class RelayCore {
 
   /** the user parts an address of this core may carry */
   protected addressUsers(): string[] {
-    return [this.user, "me", "local"]
+    return [this.user, ...LOCAL_USERS]
+  }
+
+  /** whether a row is this host's own or of one of the member's own other machines, not another member's or account's */
+  protected ownMemberRow(_row: EndpointRow): boolean {
+    return true
   }
 
   /** whether the row is this host's own, the only rows with a tree, groups, rules and caps here */
@@ -7409,7 +7421,7 @@ export class RelayCore {
     const slash = text.indexOf("/")
     const user = slash === -1 ? null : text.slice(0, slash)
     const handle = slash === -1 ? text : text.slice(slash + 1)
-    if (user !== null && user !== "me" && user !== "local" && user !== this.user) throw unreachable(text)
+    if (user !== null && !isLocalUser(user) && user !== this.user) throw unreachable(text)
     const row = handle === "" ? this.byHandle(HUMAN_HANDLE) : validHandle(handle) ? this.byHandle(handle) : undefined
     if (!row) throw unreachable(text)
     return row

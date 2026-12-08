@@ -1,5 +1,5 @@
 import { matches, type PolicySubject } from "./policy"
-import { CLI_NAME, RelayError, type ScopeCap, type ScopeDirection, type ScopeEntry, type ScopePreset, validHandle } from "./protocol"
+import { CLI_NAME, RelayError, type ScopeCap, type ScopeDirection, type ScopeEntry, type ScopePreset, validHandle, withoutLocal } from "./protocol"
 
 /** an endpoint's own lists, its noise preferences; a direction absent has no own rule */
 export interface ScopeRules {
@@ -250,9 +250,9 @@ export function admits(world: ScopeWorld, e: ScopeNode, dir: ScopeDirection, x: 
   return { ok: true, why: `${side} admits ${x.address} ${hits.join(", ")}`, by }
 }
 
-/** an endpoint's address without the local `me/` */
+/** an endpoint's address without the local `local/` */
 function short(e: ScopeNode): string {
-  return e.address.startsWith("me/") ? e.address.slice(3) : e.address
+  return withoutLocal(e.address)
 }
 
 /** how a reason names endpoint `id` to the viewer: `you`, the label that hides it, or its address with what it is to `e` */
