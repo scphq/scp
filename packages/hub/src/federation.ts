@@ -921,7 +921,7 @@ export class FederatedCore extends RelayCore {
     options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
   ): MirrorChange[] {
     const changes = this.applyMirror(machine, views, options)
-    if (this.topicMachines && changes.some((c) => !c.presence && !c.status)) this.pruneTopics()
+    if (this.topicMachines && changes.length) this.pruneTopics()
     return changes
   }
 
@@ -1389,8 +1389,9 @@ export class FederatedCore extends RelayCore {
       const parent =
         message.kind === "reply" && message.reply_to ? one<MessageRow>(this.sql, `SELECT * FROM messages WHERE id = ?`, message.reply_to) : undefined
       const remote = (sender as FederatedRow).remote
+      const unverified = sender.kind === "human" && message.from.claims.tty === false
       if (remote && isForeign(remote)) this.checkForeignIn(sender, recipient, parent)
-      else this.checkScope(sender, recipient, this.address(recipient), parent)
+      else if (!(remote && this.answersUnknown(message, parent))) this.checkScope(sender, recipient, this.address(recipient), parent, unverified)
     }
     return this.checkPolicy(this.addressOf(sender.id), this.addressOf(endpoint))
   }
@@ -1476,7 +1477,7 @@ export class FederatedCore extends RelayCore {
 
   /** a publish the hub accepted for a local endpoint, kept with no deliveries so a subscriber's reply to it is known here */
   recordPublish(from: string, params: Record<string, unknown>, result: PublishResult): void {
-    if (result.held || result.duplicate || typeof result.id !== "string") return
+    if (result.held || typeof result.id !== "string") return
     const sender = this.mustEndpoint(from)
     const now = this.now()
     const ttl = Number.isInteger(params.ttl_s) ? (params.ttl_s as number) : LIMITS.ttlDefaultS
@@ -1496,6 +1497,14 @@ export class FederatedCore extends RelayCore {
       now + ttl * 1000,
       result.topic,
     )
+  }
+
+  /**
+   * a reply from another machine of the account to a message this broker does not hold: one its endpoint published to a global topic and
+   * whose publish was held and released at the hub. The hub admitted it only from an endpoint that got that message, under the mirrored rules
+   */
+  private answersUnknown(message: Envelope, parent: MessageRow | undefined): boolean {
+    return !this.topicMachines && message.kind === "reply" && typeof message.reply_to === "string" && parent === undefined
   }
 
   /** on a broker, a reply to this endpoint's publish from another machine's endpoint the hub delivered it to: the hub checked it got it */

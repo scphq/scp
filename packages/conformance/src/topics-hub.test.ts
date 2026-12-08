@@ -255,6 +255,17 @@ describe.each(targetNames)("%s hub topics", (name) => {
     });
   });
 
+  test("a mirror that moves a subscriber out of the owner's tree drops its subscription at once, presence changing with it", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("a", [view("boss"), view("w", { tree: "boss", parent_ep: "boss", depth: 1 })]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#tree`, open: "tree" });
+      await topic(a, "w", "subscribe", { topic: `${account}/#tree` });
+      expect((await topic(a, "boss", "topics", { topic: `${account}/#tree` })).topics).toMatchObject([{ subscribers: 2 }]);
+      await a.result("mirror", { endpoints: [view("w", { presence: "idle", incarnation: "w.2" })], full: false });
+      expect((await topic(a, "boss", "topics", { topic: `${account}/#tree` })).topics).toMatchObject([{ subscribers: 1 }]);
+    });
+  });
+
   test("a narrow-only shell forwarded by a bridge does not open a topic", async () => {
     await fixture(target, async ({ account, bridge }) => {
       const a = await bridge("a", [view("boss")]);

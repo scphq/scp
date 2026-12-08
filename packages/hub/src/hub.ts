@@ -1980,7 +1980,13 @@ export class RelayHub {
       : this.deliverOn(machine ?? null, from, send, origin)
 
   /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
-  private publishOn(machine: string | null, from: string, send: SendParams, origin: { tty?: boolean }, admit?: (to: string) => boolean): Published {
+  private publishOn(
+    machine: string | null,
+    from: string,
+    send: SendParams,
+    origin: { tty?: boolean; unverified?: boolean },
+    admit?: (to: string) => boolean,
+  ): Published {
     const core = this.relay
     const bytes = this.room(from, send.body)
     const result = core.within(machine, () => core.publish(from, send, origin, admit))
@@ -2034,12 +2040,13 @@ export class RelayHub {
         if (params.attachments !== undefined) throw new RelayError("invalid_params", "a global topic takes no attachments")
         const { topic, ...rest } = params
         const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic) } as SendParams
+        const at = { ...origin, ...(row.kind === "human" && origin.tty !== true ? { unverified: true } : {}) }
         const gate = this.judgeGate()
-        if (!gate) return publishWire(this.publishOn(machine, me, send, origin), String(topic))
-        const audience = core.within(machine, () => core.topicAudience(me, topic))
+        if (!gate) return publishWire(this.publishOn(machine, me, send, at), String(topic))
+        const audience = core.within(machine, () => core.topicAudience(me, topic, at.unverified === true))
         const judged: Deliver = async (from, sent, at) =>
           this.publishOn(at.machine ?? null, from, sent, at, (to) => audience.has(to) || !gate.crosses(from, to)) as unknown as SendResult
-        return publishWire(await gate.send(me, send, { ...origin, machine }, judged), String(topic))
+        return publishWire(await gate.send(me, send, { ...at, machine }, judged), String(topic))
       }
     }
     throw new RelayError("method_not_found", `no method ${method}`)
