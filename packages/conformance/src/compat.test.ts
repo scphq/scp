@@ -70,10 +70,12 @@ for (const name of targetNames) {
         if (errors.length) throw new AggregateError(errors, "fixture cleanup failed");
       });
       const old = (m: Machine) => (m === laptop ? variant !== "old desk" : variant !== "old laptop");
-      /** how `m` renders an endpoint of this account's other machine `key`: a pinned CLI under `me/`, this one under the account */
-      const remoteOn = (m: Machine, key: string) => `${old(m) ? "me" : "acme"}/${key}`;
-      /** how `m` renders its own endpoint `handle` */
-      const localOn = (m: Machine, handle: string) => `${old(m) ? "me" : "local"}/${handle}`;
+      /** whether `m`'s broker is the pinned release's: a pinned CLI may still run this engine's native broker (SCP_MACHINE_BROKERS) */
+      const oldBroker = (m: Machine) => old(m) && !m.native;
+      /** how `m`'s broker renders an endpoint of this account's other machine `key`: a pinned one under `me/`, this one under the account */
+      const remoteOn = (m: Machine, key: string) => `${oldBroker(m) ? "me" : "acme"}/${key}`;
+      /** how `m`'s broker renders its own endpoint `handle` */
+      const localOn = (m: Machine, handle: string) => `${oldBroker(m) ? "me" : "local"}/${handle}`;
       const hubList = async () =>
         (await observer.result<{ endpoints: { address: string; presence: string; wake?: string | null }[] }>("list", { all: true })).endpoints;
       test("version pin matches the fixture manifest", () => {
@@ -193,7 +195,8 @@ for (const name of targetNames) {
         }
         const result = await outcome;
         if ("error" in result) throw result.error;
-        expect(result.value).toMatchObject({ machine: "desk", address: remoteOn(laptop, "desk/worker"), parent: remoteOn(laptop, "laptop/ada") });
+        const shownBy = old(laptop) ? "me" : "acme";
+        expect(result.value).toMatchObject({ machine: "desk", address: `${shownBy}/desk/worker`, parent: `${shownBy}/laptop/ada` });
         const handback = await waitFor(
           async () => (await laptop.inbox("ada", true)).find((m) => m.from.address === remoteOn(laptop, "desk/worker")),
           "handback",
