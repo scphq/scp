@@ -206,7 +206,7 @@ Validation of a received line, in order:
 Every connection MUST begin with `hello`. Any other method on a connection that has not completed `hello` is refused `unauthorized` ("call hello first"), including unknown methods. A second `hello` is `invalid_params`.
 
 - `params.protocol` MUST equal `scp/1`. A broker MUST refuse any other value with `invalid_params`. There is no version negotiation: a peer that speaks another version is refused.
-- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends.
+- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
 
 Result of every `hello`:
 
@@ -320,7 +320,7 @@ A 1.1 peer renders `local/` where a 1 peer rendered `me/`. Version 1 brokers alr
 
 - The reference implementation's runner request and runner lifecycle input (`IMPLEMENTATION.md`, Runners; section 19.4) carry `parent` as `me/<machine>/<handle>`. A runner passes it to `spawn --under` on another machine, whose CLI may be of version 1 and link a spawn only under `me/<machine>/<handle>`. A runner reply's `address` MAY use `me/`, `local/` or `<org>/` as its user part.
 - A bridge mirrors a view's `address` as `local/<handle>` (section 14.2). A hub takes the handle from the segment after the last `/`, so a hub of either version reads either form.
-- Versions mix across machines, not on one: a CLI of version 1 run against a 1.1 broker on its own machine expects its own address as `me/<handle>`, so its `spawn --via` refuses and its linked handback names the worker wrongly. A CLI and the broker it talks to are of the same release.
+- Versions also mix on one machine: after an upgrade, the hooks and MCP servers of sessions opened before it keep running and talk to the new broker. A version 1 client finds itself by the `me/` prefix of its own address. A client that reads `local/` therefore lists the capability `local_addresses` in its `hello` `capabilities` (section 5.3). On a connection whose `hello` does not list it, a broker MUST render every local address as `me/` (`me/<handle>`, `me/`, `me/relay`), in results and notifications alike. Free text (message bodies, notes, titles, summaries, hook context) is sent as written. Addresses of other machines and accounts are not affected.
 
 ### 6.4 Claims
 

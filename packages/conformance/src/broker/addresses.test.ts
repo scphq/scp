@@ -6,6 +6,27 @@ type Sent = { deliveries: { address: string }[] };
 type View = { address: string; parent?: string | null };
 
 brokerSuite("broker addresses", (start) => {
+  test("a connection whose hello does not announce local_addresses reads every local address as me/, free text as written", async () => {
+    const broker = await start();
+    const lead = await broker.agent("lead");
+    const legacy = await broker.wire();
+    const hello = await legacy.request<{ endpoint: View }>("hello", { protocol: "scp/1", capabilities: [], claim: { handle: "old", harness: "codex" } });
+    expect(hello.endpoint.address).toBe("me/old");
+    expect(await legacy.request("whoami")).toMatchObject({ address: "me/old" });
+    const listed = await legacy.request<{ endpoints: View[] }>("list", { all: true });
+    expect(listed.endpoints.map((e) => e.address).sort()).toEqual(["me/", "me/lead", "me/old"]);
+    const sent = await legacy.request<Sent>("send", { to: "local/lead", body: "local/lead" });
+    expect(sent.deliveries.map((d) => d.address)).toEqual(["me/lead"]);
+    const inbox = await lead.request<{ messages: { from: { address: string }; body: { text: string } }[] }>("inbox");
+    expect(inbox.messages[0]).toMatchObject({ from: { address: "local/old" }, body: { text: "local/lead" } });
+    await lead.request("send", { to: "me/old", body: "back to local/old" });
+    const back = await legacy.request<{ messages: { from: { address: string }; body: { text: string } }[] }>("inbox");
+    expect(back.messages[0]).toMatchObject({ from: { address: "me/lead" }, body: { text: "back to local/old" } });
+    const observer = await broker.wire();
+    await observer.request("hello", { protocol: "scp/1", observe: true });
+    expect((await observer.request<{ endpoints: View[] }>("list", { all: true })).endpoints.map((e) => e.address)).toContain("me/lead");
+  });
+
   for (const user of ["local", "me"]) {
     test(`${user}/ names a local endpoint on every method that takes an address, and views render local/`, async () => {
       const broker = await start();

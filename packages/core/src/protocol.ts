@@ -277,6 +277,23 @@ export function withoutLocal(address: string): string {
   return stripLocal(address) ?? address
 }
 
+/** the client capability of a connection that reads `local/` addresses; a connection without it gets them as `me/` */
+export const LOCAL_ADDRESSES = "local_addresses"
+
+const RENDERED_LOCAL = /^local\/([a-z0-9_][a-z0-9._-]{0,127})?$/
+/** members whose string value is free text, never an address a client parses */
+const FREE_TEXT = new Set(["text", "body", "note", "title", "now", "summary", "prompt", "detail", "reason", "message", "context", "output", "stderr", "attach"])
+
+/** `value` as a connection without {@link LOCAL_ADDRESSES} reads it: every local address `local/<handle>` and `local/` as `me/`, free text untouched */
+export function legacyAddresses(value: unknown): unknown {
+  if (typeof value === "string") return RENDERED_LOCAL.test(value) ? `me/${value.slice(6)}` : value
+  if (Array.isArray(value)) return value.map(legacyAddresses)
+  if (typeof value !== "object" || value === null) return value
+  return Object.fromEntries(
+    Object.entries(value).map(([key, member]) => [key, typeof member === "string" && FREE_TEXT.has(key) ? member : legacyAddresses(member)]),
+  )
+}
+
 /**
  * a hibernation ref that makes the endpoint revivable: the harness, its own session id, the directory it runs in, the resumed run's words
  * before its prompt, and how the session was started (`via`, a provider name; the hibernation's provider when absent). Other members are the

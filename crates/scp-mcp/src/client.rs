@@ -323,7 +323,10 @@ impl Client {
 fn hello_params(fields: Map<String, Value>) -> Value {
     let mut params = Map::new();
     params.insert("protocol".into(), PROTOCOL.into());
-    params.insert("capabilities".into(), json!([]));
+    params.insert(
+        "capabilities".into(),
+        json!([scp_core::address::LOCAL_ADDRESSES]),
+    );
     params.extend(fields);
     Value::Object(params)
 }

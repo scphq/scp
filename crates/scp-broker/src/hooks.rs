@@ -524,6 +524,10 @@ impl HookClient {
 
     pub async fn hello(&self, mut params: Map<String, Value>) -> Result<Value, RpcError> {
         params.insert("protocol".into(), json!(PROTOCOL));
+        params.insert(
+            "capabilities".into(),
+            json!([scp_core::address::LOCAL_ADDRESSES]),
+        );
         self.request("hello", params).await
     }
 

@@ -5,6 +5,7 @@ import {
   CLI_NAME,
   type ErrorCode,
   type PeerView,
+  LOCAL_ADDRESSES,
   PROTOCOL,
   RelayError,
   type ScopeChange,
@@ -160,7 +161,7 @@ export class RelayClient {
   }
 
   hello(hello: Hello): Promise<HelloResult> {
-    return this.request<HelloResult>("hello", { protocol: PROTOCOL, capabilities: [], ...hello })
+    return this.request<HelloResult>("hello", { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES], ...hello })
   }
 
   rules(endpoint?: string): Promise<ScopeView> {

@@ -161,7 +161,7 @@ pub fn join(call: &Call) -> Done {
     }
     let hello = json!({
         "protocol": PROTOCOL,
-        "capabilities": [],
+        "capabilities": [scp_core::address::LOCAL_ADDRESSES],
         "transient": true,
         "claim": Value::Object(claim),
         "join": Value::Object(joining),

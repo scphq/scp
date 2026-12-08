@@ -425,11 +425,16 @@ struct Output {
     failed: Arc<Notify>,
     /// the last frame went: whatever a request still in flight answers is dropped; held while a frame is queued
     sealed: Arc<std::sync::Mutex<bool>>,
+    /// the hello did not announce `local_addresses`: a client before SPEC 1.1, which reads local addresses as `me/`
+    legacy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Output {
     /// a fleet event for a watcher; one that would overrun the output cap gets a single `lagged` notice instead, and false
-    fn send_event(&self, frame: Value) -> bool {
+    fn send_event(&self, mut frame: Value) -> bool {
+        if self.legacy.load(Ordering::Relaxed) {
+            scp_core::address::legacy_addresses(&mut frame);
+        }
         let Ok(mut bytes) = serde_json::to_vec(&frame) else {
             return true;
         };
@@ -467,7 +472,10 @@ impl Output {
         }
     }
 
-    fn enqueue(&self, frame: Value) {
+    fn enqueue(&self, mut frame: Value) {
+        if self.legacy.load(Ordering::Relaxed) {
+            scp_core::address::legacy_addresses(&mut frame);
+        }
         let Ok(mut bytes) = serde_json::to_vec(&frame) else {
             return;
         };
@@ -517,6 +525,7 @@ pub(crate) async fn serve_connection(
         queued: queued.clone(),
         failed: failed.clone(),
         sealed: Arc::new(std::sync::Mutex::new(false)),
+        legacy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let writer_failed = failed.clone();
     let writer_task = tokio::spawn(async move {
@@ -584,7 +593,11 @@ pub(crate) async fn serve_connection(
                         Ok(request) => request,
                         Err(frame) => { output.send(frame); continue; }
                     };
-                    if request.method == "hello" { not_plain |= crate::hooks::not_plain(&request.params); }
+                    if request.method == "hello" {
+                        not_plain |= crate::hooks::not_plain(&request.params);
+                        let announced = request.params.get("capabilities").and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(scp_core::address::LOCAL_ADDRESSES)));
+                        output.legacy.store(!announced, Ordering::Relaxed);
+                    }
                     if let (Some(handler), Some(calls)) = (&hook, &hooks)
                         && matches!(request.method.as_str(), "hook" | "hook_commit")
                     {

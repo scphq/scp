@@ -1,4 +1,4 @@
-import { RATE_LIMITS, parseLimits, wireLimits, type RateLimits } from "@scp-dev/core"
+import { LOCAL_ADDRESSES, legacyAddresses, RATE_LIMITS, parseLimits, wireLimits, type RateLimits } from "@scp-dev/core"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -124,6 +124,8 @@ export interface Broker {
 
 interface Connection {
   closeWaiters?: Set<() => void>
+  /** the hello did not announce `local_addresses`: a client before SPEC 1.1, which reads local addresses as `me/` */
+  legacy?: boolean
   hookCalls?: HookCalls
   plainObserver?: boolean
 
@@ -596,7 +598,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   /** a response; a connection whose unread bytes, this response included, would pass the cap is ended (one response alone always goes) */
   function write(s: Conn<Connection>, value: unknown) {
     if (s.data.closed) return
-    const line = encodeLine(value)
+    const line = encodeLine(s.data.legacy ? legacyAddresses(value) : value)
     const queued = unread(s)
     if (queued > 0 && queued + line.length > outboundCap) {
       log(`relay broker: ended a connection with ${queued} bytes it did not read and a ${line.length} byte response`)
@@ -742,7 +744,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (!s.data.watching || s.data.closed) continue
       const viewer = viewerOf(s)
       let bytes: Uint8Array
-      if (viewer === undefined) bytes = line ??= encodeLine({ jsonrpc: "2.0", method: "fleet", params: { at, ...event } })
+      if (viewer === undefined)
+        bytes = s.data.legacy
+          ? encodeLine(legacyAddresses({ jsonrpc: "2.0", method: "fleet", params: { at, ...event } }))
+          : (line ??= encodeLine({ jsonrpc: "2.0", method: "fleet", params: { at, ...event } }))
       else {
         let seen = views.get(viewer)
         if (!seen) {
@@ -751,7 +756,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         }
         const shown = filterEvent(event, seen)
         if (!shown) continue
-        bytes = encodeLine({ jsonrpc: "2.0", method: "fleet", params: { at, ...shown } })
+        const frame = { jsonrpc: "2.0", method: "fleet", params: { at, ...shown } }
+        bytes = encodeLine(s.data.legacy ? legacyAddresses(frame) : frame)
       }
       const queued = unread(s)
       if (queued + bytes.length > outboundCap) {
@@ -1076,7 +1082,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     return {
       request,
-      hello: (hello: object) => request("hello", { protocol: PROTOCOL, ...hello }),
+      hello: (hello: object) => request("hello", { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES], ...hello }),
       close: () => conn.end(),
       get closed() {
         return state.closed
@@ -1087,6 +1093,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   async function dispatch(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === "hello") {
       if (s.data.endpoint || s.data.observer) throw new RelayError("invalid_params", "hello was already called on this connection")
+      s.data.legacy = !(Array.isArray(params.capabilities) && params.capabilities.includes(LOCAL_ADDRESSES))
       if (params.protocol !== PROTOCOL) throw new RelayError("invalid_params", `this broker speaks ${PROTOCOL}`)
       if (params.transient === true) {
         if (params.human === true || params.observe === true || params.resume !== undefined) {

@@ -12,7 +12,8 @@ import { command, type Target, terminate, waitFor } from "./targets";
 export const cli = join(import.meta.dir, "../../cli/dist/cli.js");
 /** the CLI routes its native verbs to SCP_SWARM_BIN, under Node so the hand-off is an execve */
 const routed = machineProgram === "native" && swarmBinary !== undefined;
-const defaultProgram: readonly string[] = routed ? ["node", cli] : [process.execPath, "--no-env-file", cli];
+/** this release's CLI */
+export const currentProgram: readonly string[] = routed ? ["node", cli] : [process.execPath, "--no-env-file", cli];
 export { ensureBuilt };
 let machinesMade = 0;
 /** whether the next machine fixture runs the native broker, per SCP_MACHINE_BROKERS */
@@ -33,7 +34,9 @@ export class Machine {
     readonly name: string,
     readonly target: Target,
     token: string,
-    readonly program: readonly string[] = defaultProgram,
+    readonly program: readonly string[] = currentProgram,
+    /** the CLI whose `daemon` runs this machine's broker, unless it runs the native one */
+    readonly brokerProgram: readonly string[] = program,
   ) {
     this.env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("SCP_")));
     Object.assign(this.env, {
@@ -84,7 +87,7 @@ export class Machine {
   async start(options: { linked?: boolean; cloud?: boolean } = {}) {
     if (options.cloud !== false) await this.run(["cloud", "enable", "--machine", this.name]);
     const policy = join(this.env.XDG_CONFIG_HOME!, "scp/policy.json");
-    const daemon = this.native ? [...this.nativeDaemon, "--idle", "600"] : [...this.program, "daemon", "--idle", "10m"];
+    const daemon = this.native ? [...this.nativeDaemon, "--idle", "600"] : [...this.brokerProgram, "daemon", "--idle", "10m"];
     const child = Bun.spawn([...daemon, "--policy", policy], {
       env: this.env,
       stdin: "ignore",

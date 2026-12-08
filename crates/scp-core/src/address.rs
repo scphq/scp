@@ -54,6 +54,45 @@ pub fn strip_local(address: &str) -> Option<&str> {
 pub fn without_local(address: &str) -> &str {
     strip_local(address).unwrap_or(address)
 }
+/// The client capability of a connection that reads `local/` addresses; a connection without it gets them as `me/`.
+pub const LOCAL_ADDRESSES: &str = "local_addresses";
+
+/// Members whose string value is free text, never an address a client parses.
+const FREE_TEXT: [&str; 14] = [
+    "text", "body", "note", "title", "now", "summary", "prompt", "detail", "reason", "message",
+    "context", "output", "stderr", "attach",
+];
+
+fn rendered_local(text: &str) -> bool {
+    text.strip_prefix("local/").is_some_and(|rest| {
+        rest.is_empty()
+            || (rest.len() <= 128
+                && rest.bytes().enumerate().all(|(i, c)| {
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || c == b'_'
+                        || (i > 0 && matches!(c, b'.' | b'-'))
+                }))
+    })
+}
+
+/// `value` as a connection without [`LOCAL_ADDRESSES`] reads it: every local address `local/<handle>` and `local/` as `me/`, free text untouched.
+pub fn legacy_addresses(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) if rendered_local(text) => *text = format!("me/{}", &text[6..]),
+        Value::Array(items) => items.iter_mut().for_each(legacy_addresses),
+        Value::Object(members) => {
+            for (key, member) in members.iter_mut() {
+                if !(member.is_string() && FREE_TEXT.contains(&key.as_str())) {
+                    legacy_addresses(member);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A label name, `^[a-z0-9][a-z0-9._-]{0,31}$`.
 pub fn valid_label(label: &str) -> bool {
     name(label, 32, b"._-")
@@ -270,6 +309,30 @@ mod tests {
         assert_eq!(render(DEFAULT_USER, HUMAN_HANDLE), "local/");
         assert_eq!(render(DEFAULT_USER, SYSTEM_HANDLE), "local/relay");
         assert_eq!(render("alice", SYSTEM_HANDLE), "alice/relay");
+    }
+
+    #[test]
+    fn legacy_connections_read_me() {
+        let mut value = serde_json::json!({
+            "endpoint": {"address": "local/lead", "parent": "local/", "remote": "acme/box/a"},
+            "members": ["local/a", "local/_gone_x", "box/a"],
+            "body": {"text": "local/lead"},
+            "note": "local/x",
+            "peek": "local",
+            "relay": "local/relay",
+        });
+        legacy_addresses(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "endpoint": {"address": "me/lead", "parent": "me/", "remote": "acme/box/a"},
+                "members": ["me/a", "me/_gone_x", "box/a"],
+                "body": {"text": "local/lead"},
+                "note": "local/x",
+                "peek": "local",
+                "relay": "me/relay",
+            })
+        );
     }
 
     #[test]
