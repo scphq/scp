@@ -55,7 +55,10 @@ describe("rate configuration", () => {
         inbox.map((m) => m.seq!),
       )
     }
-    expect(wireLimits(core.rates)).toEqual(Object.fromEntries(keys.map((key) => [key, (RATE_DURATIONS as readonly string[]).includes(key) ? 600 : null])))
+    const caps: Record<string, number> = { topicSubscribers: 1000, topicsMax: 256, topicRetainMax: 100 }
+    expect(wireLimits(core.rates)).toEqual(
+      Object.fromEntries(keys.map((key) => [key, (RATE_DURATIONS as readonly string[]).includes(key) ? 600 : (caps[key] ?? null)])),
+    )
     db.close()
   }, 120_000)
 })

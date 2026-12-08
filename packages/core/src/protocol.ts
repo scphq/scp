@@ -5,7 +5,7 @@ export const CLI_NAME = "swarm"
 
 export const CAPABILITIES = ["inbox.wait", "ask", "scopes", "groups"] as const
 /** the local broker serves the peek, judge and hold review methods the hosted hub does not */
-export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds"] as const
+export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds", "topics"] as const
 
 export const LIMITS = {
   bodyBytes: 64 * 1024,
@@ -88,6 +88,12 @@ export const RATE_LIMITS = {
   treePerHour: Infinity,
   treePauseS: 600,
   groupPerMinute: Infinity,
+  /** publishes to one topic per minute */
+  topicPerMinute: Infinity,
+  /** subscribers of one topic, topics of one broker or account, and the most messages a topic retains for late joiners */
+  topicSubscribers: 1000,
+  topicsMax: 256,
+  topicRetainMax: 100,
   peekPairPerMinute: Infinity,
   peekTargetPerHour: Infinity,
   /** loop guards: the longest causal hop chain, the most messages in one thread, the back-and-forth alternations that pause a pair */
@@ -621,6 +627,8 @@ export interface Envelope {
   parent_key?: string
   /** on a delivery to an idle in-process subagent that its root's waker is offered: the subagent's address and the id its root continues it by */
   for?: { address: string; subagent: string }
+  /** the topic a published message came through, `local/#<name>` or `<org>/#<name>`; `from` is the publisher */
+  via?: string
 }
 
 /** a message in a thread the caller sent or got a message in, as `message` with `member` finds it: enough to reply to it, never its body */
@@ -700,6 +708,53 @@ export interface JudgeRedacted {
  * comes back, `starting` once it joins (the sender's own `swarm spawn` of it has not joined yet)
  */
 export type Reach = "running" | "ended" | "offline" | "starting"
+
+/** who a topic admits besides its owner, the owner's descendants and its members */
+export type TopicAccess = "private" | "tree" | "org" | "all" | `group:${string}`
+/** who may publish: whoever the topic admits, or only its stewards and the members added with publish */
+export type TopicPublish = "subscribers" | "restricted"
+
+export interface TopicView {
+  topic: string
+  owner: string
+  access: TopicAccess
+  publish: TopicPublish
+  retain: number
+  seq: number
+  subscribers: number
+  created_at: string
+  last_at: string | null
+  /** publishes in the last minute */
+  rate_1m: number
+  subscribed: boolean
+  muted?: boolean
+  cursor?: number
+  /** published messages past the caller's cursor */
+  behind?: number
+  may_publish: boolean
+  /** the explicit members, for a steward */
+  members?: { address: string; publish: boolean }[]
+}
+
+/** a publish: `reached` live subscribers, `queued` ones that sleep or are offline, `refused` ones a per-subscriber check refused */
+export interface PublishResult {
+  id: string
+  thread: string
+  hop: number
+  topic: string
+  seq: number
+  reached: number
+  queued: number
+  refused: number
+  /** the refused subscribers the publisher may see, with the refusal's code */
+  refusals?: { address: string; code: ErrorCode }[]
+  duplicate?: boolean
+  held?: JudgeHeld
+  redacted?: JudgeRedacted
+}
+
+/** a publish as the core returns it: the wire result plus each delivery, for waking subscribers */
+export type Published = PublishResult & { deliveries: SendResult["deliveries"] }
 
 export interface SendResult {
   id: string

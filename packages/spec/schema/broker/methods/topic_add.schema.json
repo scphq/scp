@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "topic_add",
+  "title": "topic_add",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "publish": {
+          "type": "boolean"
+        },
+        "subscribe": {
+          "type": "boolean"
+        },
+        "remove": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "topic",
+        "endpoint"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/TopicView"
+    }
+  }
+}

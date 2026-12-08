@@ -1,0 +1,235 @@
+import { expect } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { waitFor } from "../targets";
+import { type BrokerFixture, brokerSuite, test } from "./suite";
+import { type BrokerWire, refusal } from "./wire";
+
+const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`;
+const placed = (broker: BrokerFixture, handle: string, pid: number, parents: number[] = []) =>
+  broker.agent(handle, "codex", {}, { process: key(pid), lineage: [pid, ...parents].map(key) });
+
+type Message = { seq: number; id: string; via?: string; from: { address: string }; body: { text: string }; relation?: string };
+type Page = { messages: Message[]; next: number };
+type Published = { id: string; topic: string; seq: number; reached: number; queued: number; refused: number; refusals?: { address: string; code: string }[] };
+type Topic = { topic: string; subscribers: number; subscribed: boolean; may_publish: boolean; behind?: number; access: string; publish: string };
+
+const inbox = async (wire: BrokerWire) => (await wire.request<Page>("inbox")).messages;
+const texts = async (wire: BrokerWire) => (await inbox(wire)).map((m) => m.body.text);
+const publish = (wire: BrokerWire, topic: string, body: string, extra: Record<string, unknown> = {}) =>
+  wire.request<Published>("publish", { topic, body, ...extra });
+
+/** main is a root with lead la under it and worker wa under la; other is an unrelated root */
+async function fleet(broker: BrokerFixture) {
+  const main = await placed(broker, "main", 100);
+  const la = await placed(broker, "la", 200, [100]);
+  const wa = await placed(broker, "wa", 300, [200, 100]);
+  const other = await placed(broker, "other", 900);
+  return { main, la, wa, other };
+}
+
+brokerSuite("broker topics", (start) => {
+  test("hello advertises topics and a send to a topic address is refused", async () => {
+    const broker = await start();
+    const a = await broker.agent("a");
+    expect(a.hello.capabilities).toContain("topics");
+    await a.request("topic_create", { topic: "local/#news" });
+    expect(await refusal(a.request("send", { to: "local/#news", body: "x" }))).toBe("invalid_params");
+    expect(await refusal(a.request("topic_create", { topic: "local/#news" }))).toBe("invalid_params");
+    expect(await refusal(a.request("topic_create", { topic: "local/#Bad" }))).toBe("invalid_params");
+    expect(await refusal(a.request("subscribe", { topic: "acme/#news" }))).toBe("not_found");
+  });
+
+  test("one publish reaches every subscriber but the publisher, with from the publisher and via the topic, and a reply goes to the publisher", async () => {
+    const broker = await start();
+    const { main, la, wa } = await fleet(broker);
+    expect(await main.request("topic_create", { topic: "#news" })).toMatchObject({ topic: "local/#news", access: "private", subscribers: 1, subscribed: true });
+    for (const wire of [la, wa]) expect(await wire.request("subscribe", { topic: "me/#news" })).toEqual({ topic: "local/#news", cursor: 0, replayed: 0 });
+    const sent = await publish(la, "local/#news", "hello all");
+    expect(sent).toMatchObject({ topic: "local/#news", seq: 1, reached: 2, queued: 0, refused: 0 });
+    expect(sent).not.toHaveProperty("deliveries");
+    expect(await texts(la)).toEqual([]);
+    for (const wire of [main, wa]) {
+      const [message] = await inbox(wire);
+      expect(message).toMatchObject({ id: sent.id, via: "local/#news", from: { address: "me/la" }, to: "local/#news", body: { text: "hello all" } });
+      expect(message).not.toHaveProperty("relation");
+    }
+    const [got] = await inbox(wa);
+    await wa.request("send", { to: "la", kind: "reply", reply_to: got!.id, body: "thanks" });
+    expect(await texts(la)).toEqual(["thanks"]);
+    expect(await texts(main)).toEqual(["hello all"]);
+    const watcher = await broker.observer();
+    expect((await watcher.request<{ topics: Topic[] }>("topics")).topics).toMatchObject([{ topic: "local/#news", subscribers: 3 }]);
+  });
+
+  test("a new topic admits only its creator and the creator's descendants", async () => {
+    const broker = await start();
+    const { main, la, wa, other } = await fleet(broker);
+    await la.request("topic_create", { topic: "local/#lane" });
+    expect(await refusal(other.request("subscribe", { topic: "local/#lane" }))).toBe("not_found");
+    expect(await refusal(publish(other, "local/#lane", "x"))).toBe("not_found");
+    expect(await other.request("topics")).toEqual({ topics: [] });
+    await wa.request("subscribe", { topic: "local/#lane" });
+    expect((await main.request<{ topics: Topic[] }>("topics")).topics).toMatchObject([{ topic: "local/#lane", subscribed: false }]);
+    expect(await refusal(main.request("subscribe", { topic: "local/#lane" }))).toBe("not_found");
+    expect((await publish(wa, "local/#lane", "up")).reached).toBe(1);
+  });
+
+  test("an orchestrator adds and subscribes an agent below it, never one beside it", async () => {
+    const broker = await start();
+    const { main, la, wa, other } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#ops", subscribe: false });
+    expect(await la.request("topic_add", { topic: "local/#ops", endpoint: "wa" })).toMatchObject({ subscribers: 1 });
+    expect(await refusal(wa.request("topic_add", { topic: "local/#ops", endpoint: "la" }))).toBe("scope_refused");
+    expect(await refusal(main.request("topic_add", { topic: "local/#ops", endpoint: "other" }))).toBe("scope_refused");
+    expect((await publish(main, "local/#ops", "go")).reached).toBe(1);
+    expect(await texts(wa)).toEqual(["go"]);
+    const human = await broker.human();
+    await human.request("topic_add", { topic: "local/#ops", endpoint: "other", subscribe: false });
+    expect(await other.request("subscribe", { topic: "local/#ops" })).toMatchObject({ topic: "local/#ops" });
+    expect(await la.request("topic_add", { topic: "local/#ops", endpoint: "wa", remove: true })).toMatchObject({ subscribers: 2 });
+  });
+
+  test("opening widens to the tree and every agent, create --open opens at once, and only a steward opens", async () => {
+    const broker = await start();
+    const { main, la, wa, other } = await fleet(broker);
+    await la.request("topic_create", { topic: "local/#lane" });
+    expect(await refusal(wa.request("topic_open", { topic: "local/#lane", to: "org" }))).toBe("scope_refused");
+    expect(await la.request("topic_open", { topic: "local/#lane", to: "tree" })).toMatchObject({ access: "tree" });
+    await main.request("subscribe", { topic: "local/#lane" });
+    expect(await refusal(other.request("subscribe", { topic: "local/#lane" }))).toBe("not_found");
+    expect(await main.request("topic_open", { topic: "local/#lane", to: "org" })).toMatchObject({ access: "org" });
+    await other.request("subscribe", { topic: "local/#lane" });
+    expect(await main.request("topic_open", { topic: "local/#lane", to: "private" })).toMatchObject({ access: "private", subscribers: 1 });
+    expect(await refusal(publish(other, "local/#lane", "x"))).toBe("not_found");
+    expect(await other.request("topic_create", { topic: "local/#all", open: true })).toMatchObject({ access: "all" });
+    expect(await wa.request("subscribe", { topic: "local/#all" })).toMatchObject({ topic: "local/#all" });
+    expect(await refusal(la.request("topic_rm", { topic: "local/#all" }))).toBe("scope_refused");
+    expect(await other.request("topic_rm", { topic: "local/#all" })).toEqual({ removed: "local/#all" });
+    expect(await refusal(wa.request("subscribe", { topic: "local/#all" }))).toBe("not_found");
+  });
+
+  test("a publish-restricted topic takes posts only from stewards and members added with publish", async () => {
+    const broker = await start();
+    const { main, la, wa } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#orders", publish: "restricted" });
+    await la.request("subscribe", { topic: "local/#orders" });
+    await wa.request("subscribe", { topic: "local/#orders" });
+    expect((await wa.request<{ topics: Topic[] }>("topics")).topics[0]).toMatchObject({ publish: "restricted", may_publish: false });
+    expect(await refusal(publish(wa, "local/#orders", "x"))).toBe("scope_refused");
+    expect(await refusal(publish(la, "local/#orders", "x"))).toBe("scope_refused");
+    expect((await publish(main, "local/#orders", "from the owner")).reached).toBe(2);
+    expect(await refusal(la.request("topic_add", { topic: "local/#orders", endpoint: "wa", publish: true }))).toBe("scope_refused");
+    await main.request("topic_add", { topic: "local/#orders", endpoint: "wa", publish: true });
+    expect((await publish(wa, "local/#orders", "now allowed")).reached).toBe(2);
+    await main.request("topic_open", { topic: "local/#orders", publish: "subscribers" });
+    expect((await main.request<{ topics: Topic[] }>("topics", { topic: "local/#orders" })).topics[0]).toMatchObject({ publish: "subscribers" });
+  });
+
+  test("each subscription keeps its cursor, retention replays to late joiners and a muted subscriber catches up", async () => {
+    const broker = await start();
+    const { main, la, wa } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#log", retain: 2 });
+    for (const n of [1, 2, 3]) await publish(main, "local/#log", `m${n}`);
+    expect(await la.request("subscribe", { topic: "local/#log", replay: true })).toEqual({ topic: "local/#log", cursor: 3, replayed: 2 });
+    expect(await texts(la)).toEqual(["m2", "m3"]);
+    expect(await wa.request("subscribe", { topic: "local/#log", replay: 1 })).toEqual({ topic: "local/#log", cursor: 3, replayed: 1 });
+    expect(await texts(wa)).toEqual(["m3"]);
+    expect(await la.request("mute", { topic: "local/#log", muted: true })).toEqual({ topic: "local/#log", muted: true });
+    expect((await publish(main, "local/#log", "m4")).reached).toBe(1);
+    expect((await la.request<{ topics: Topic[] }>("topics")).topics[0]).toMatchObject({ behind: 1 });
+    await la.request("mute", { topic: "local/#log", muted: false });
+    expect(await la.request("subscribe", { topic: "local/#log", replay: true })).toEqual({ topic: "local/#log", cursor: 4, replayed: 1 });
+    expect(await texts(la)).toEqual(["m2", "m3", "m4"]);
+    expect(await la.request("unsubscribe", { topic: "local/#log" })).toEqual({ unsubscribed: true });
+    expect((await publish(main, "local/#log", "m5")).reached).toBe(1);
+    expect(await refusal(main.request("topic_open", { topic: "local/#log", retain: 101 }))).toBe("too_large");
+  });
+
+  test("subscriptions survive a broker restart and a rename", async () => {
+    const broker = await start();
+    const { main, other } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#keep", open: "org" });
+    await other.request("subscribe", { topic: "local/#keep" });
+    expect(await other.request("rename", { handle: "renamed" })).toMatchObject({ address: "me/renamed" });
+    await broker.restart();
+    const renamed = await placed(broker, "renamed", 900);
+    expect(renamed.id).toBe(other.id);
+    const root = await placed(broker, "main", 100);
+    expect((await publish(root, "local/#keep", "still here")).reached).toBe(1);
+    expect(await texts(renamed)).toEqual(["still here"]);
+  });
+
+  test("a scope refusal counts for that subscriber alone and is named only to a publisher that sees it", async () => {
+    const broker = await start();
+    const { main, la, wa } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#q" });
+    await la.request("subscribe", { topic: "local/#q" });
+    await wa.request("subscribe", { topic: "local/#q" });
+    expect(await publish(wa, "local/#q", "x")).toMatchObject({ reached: 2, refused: 0 });
+    await la.request("rules_set", { in: ["ep:main"] });
+    const refused = await publish(wa, "local/#q", "y");
+    expect(refused).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "me/la", code: "not_found" }] });
+    expect(await texts(main)).toEqual(["x", "y"]);
+    expect(await texts(la)).toEqual(["x"]);
+  });
+
+  test("a limited subscriber is refused alone while the others get the message, and idempotency repeats the result", async () => {
+    const broker = await start({ limits: { pairPerMinute: 1 } });
+    const { main, la, wa } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#s" });
+    await la.request("subscribe", { topic: "local/#s" });
+    await wa.request("subscribe", { topic: "local/#s" });
+    await main.request("send", { to: "la", body: "direct" });
+    const sent = await publish(main, "local/#s", "fan", { client_id: "c1" });
+    expect(sent).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "me/la", code: "rate_limited" }] });
+    expect(await texts(wa)).toEqual(["fan"]);
+    expect(await publish(main, "local/#s", "fan", { client_id: "c1" })).toMatchObject({ id: sent.id, duplicate: true });
+    expect(await refusal(publish(main, "local/#s", "other", { client_id: "c1" }))).toBe("invalid_params");
+    expect(await texts(wa)).toEqual(["fan"]);
+  });
+
+  test("caps on subscribers, topics and retention refuse loudly", async () => {
+    const broker = await start({ limits: { topicSubscribers: 2, topicsMax: 1, topicRetainMax: 3 } });
+    const { main, la, wa } = await fleet(broker);
+    expect(await refusal(main.request("topic_create", { topic: "local/#c", retain: 4 }))).toBe("too_large");
+    await main.request("topic_create", { topic: "local/#c", retain: 3 });
+    expect(await refusal(main.request("topic_create", { topic: "local/#d" }))).toBe("too_large");
+    await la.request("subscribe", { topic: "local/#c" });
+    expect(await refusal(wa.request("subscribe", { topic: "local/#c" }))).toBe("too_large");
+    expect(await refusal(main.request("topic_add", { topic: "local/#c", endpoint: "wa" }))).toBe("too_large");
+    expect(main.hello.limits).toMatchObject({ topicSubscribers: 2, topicsMax: 1, topicRetainMax: 3 });
+  });
+
+  test("a publish refuses reply, require_reply and live, and a topic rate per minute applies", async () => {
+    const broker = await start({ limits: { topicPerMinute: 1 } });
+    const { main } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#r" });
+    for (const extra of [{ kind: "reply" }, { kind: "request", require_reply: true }, { live: true }, { to: "la" }])
+      expect(await refusal(main.request("publish", { topic: "local/#r", body: "x", ...extra }, { unchecked: true }))).toBe("invalid_params");
+    await publish(main, "local/#r", "one");
+    expect(await refusal(publish(main, "local/#r", "two"))).toBe("rate_limited");
+  });
+});
+
+brokerSuite(
+  "broker topic wakes",
+  (start) => {
+    test("a hibernated subscriber is queued and woken like any recipient", async () => {
+      const broker = await start({
+        files: { "config/scp/wakers.json": JSON.stringify({ vm: { command: ["sh", "-c", 'cat > "$HOME/wake.json"'], timeout_s: 2 } }) },
+      });
+      const { main, la } = await fleet(broker);
+      await main.request("topic_create", { topic: "local/#wake" });
+      await la.request("subscribe", { topic: "local/#wake" });
+      await la.request("hibernate", { wake: "vm", ref: "box" });
+      await la.close();
+      const sent = await publish(main, "local/#wake", "wake up");
+      expect(sent).toMatchObject({ reached: 0, queued: 1, refused: 0 });
+      const path = join(broker.target.home, "wake.json");
+      await waitFor(() => existsSync(path) && readFileSync(path, "utf8").length > 0, "subscriber woken", 3000);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ endpoint: "me/la", message: { id: sent.id } });
+    });
+  },
+  { referenceWakers: true },
+);
