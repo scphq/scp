@@ -1320,9 +1320,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         for (const field of SERVER_FIELDS) if (field in params) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
         if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
         if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is local/#<name> or <org>/#<name>")
-        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
+        if (globalTopic(params.topic)) {
+          const limited = core.sendToLimits(me)
+          if (limited) throw new RelayError("policy_refused", limited)
+          return forwardTopic(s, method, params).then((result) => {
+            core.recordPublish(me, params, result as PublishResult)
+            return result
+          })
+        }
         const attachments = checkAttachments(params.attachments, s)
         const { topic, ...rest } = params
         const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic), ...(attachments ? { attachments } : {}) } as SendParams

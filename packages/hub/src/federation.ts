@@ -20,6 +20,7 @@ import {
   HOP_FLOOR_MAX,
   LIMITS,
   parseTopic,
+  type PublishResult,
   MESSAGE_KINDS,
   type MessageRow,
   newId,
@@ -85,8 +86,11 @@ export interface FederatedOptions extends CoreOptions {
   refusalsPerMinute?: number
   /** the hosted relay's cross-account tables: messages from other accounts in xinbox, in one seq space with deliveries */
   xinbox?: boolean
-  /** a hub's global topics `<account>/#<name>`: whether a machine's endpoints may take part, by machine (null for the hub's own rows) */
-  topics?: (machine: string | null) => boolean
+  /**
+   * a hub's global topics `<account>/#<name>`: whether a machine's endpoints may take part (null for the hub's own rows), and whether a
+   * machine is a broker's, whose broker checks scope between its own endpoints
+   */
+  topics?: { admits: (machine: string | null) => boolean; bridged: (machine: string) => boolean }
 }
 
 interface FederatedRow extends EndpointRow {
@@ -301,7 +305,7 @@ export class FederatedCore extends RelayCore {
   private readonly refusalsPerMinute: number | null
   private readonly refusals = new Map<string, { minute: number; written: number; suppressed: number }>()
   private readonly xinbox: boolean
-  private readonly topicMachines: ((machine: string | null) => boolean) | null
+  private readonly topicMachines: FederatedOptions["topics"] | null
   private xfrom: Set<string> | null = null
   /** per row, the latest activity this relay saw of another machine's endpoint; lost on restart, a full mirror refills it */
   private readonly observed = new Map<string, number>()
@@ -340,7 +344,7 @@ export class FederatedCore extends RelayCore {
       (row.kind === "agent" || row.kind === "human") &&
       !row.handle.startsWith(GONE_PREFIX) &&
       !(remote && isForeign(remote)) &&
-      this.topicMachines(remote ? machinePart(remote) : null)
+      this.topicMachines.admits(remote ? machinePart(remote) : null)
     )
   }
 
@@ -361,8 +365,21 @@ export class FederatedCore extends RelayCore {
    */
   protected override topicScopeRefusal(sender: EndpointRow, row: EndpointRow, unverified: boolean): string | null {
     const [a, b] = [(sender as FederatedRow).remote, (row as FederatedRow).remote]
-    if (this.topicMachines && a && b && !isForeign(a) && !isForeign(b) && machinePart(a) === machinePart(b)) return null
+    if (this.topicMachines && a && b && !isForeign(a) && !isForeign(b) && machinePart(a) === machinePart(b) && this.topicMachines.bridged(machinePart(a)))
+      return null
     return super.topicScopeRefusal(sender, row, unverified)
+  }
+
+  /** a machine whose broker stopped serving topics: its endpoints' unread topic mail goes, and so do their subscriptions */
+  dropTopicMail(machine: string): void {
+    const [from, to] = prefixRange(`${machine}/`)
+    this.sql.all(
+      `DELETE FROM deliveries WHERE acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE via IS NOT NULL)
+       AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)`,
+      from,
+      to,
+    )
+    this.pruneTopics()
   }
 
   /** the topmost row above `row`, following parents on its machine and a link across machines */
@@ -897,7 +914,18 @@ export class FederatedCore extends RelayCore {
    * (a new `incarnation`). A row is written only when something in it changed. `seen` gathers the remotes of a full mirror sent in several
    * frames: each frame adds its own, and the closing `full` one counts every remote in it as listed.
    */
+  /** {@link applyMirror}, then on a hub with topics the subscriptions a change of placement, rules or caps ended are dropped */
   mirror(
+    machine: string,
+    views: unknown,
+    options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
+  ): MirrorChange[] {
+    const changes = this.applyMirror(machine, views, options)
+    if (this.topicMachines && changes.some((c) => !c.presence && !c.status)) this.pruneTopics()
+    return changes
+  }
+
+  private applyMirror(
     machine: string,
     views: unknown,
     options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
@@ -1355,7 +1383,7 @@ export class FederatedCore extends RelayCore {
   inboundRefusal(endpoint: string, message: Envelope): string | null {
     const recipient = this.mustEndpoint(endpoint)
     this.checkEnvelope(message)
-    const sender = this.byId(this.tx(() => this.proxyFor(message.from)))!
+    const sender = this.byId(this.tx(() => this.proxyFor(message.from, message.via !== undefined)))!
     if (sender.kind === "system") return null
     if (!one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, endpoint)) {
       const parent =
@@ -1376,7 +1404,7 @@ export class FederatedCore extends RelayCore {
     this.mustEndpoint(endpoint)
     const checked = this.checkEnvelope(message)
     const stored = this.tx((): { seq: number; duplicate: boolean } | { sender: string; unacked: number } => {
-      const sender = this.proxyFor(message.from)
+      const sender = this.proxyFor(message.from, message.via !== undefined)
       const had = one<{ seq: number }>(this.sql, `SELECT seq FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, endpoint)
       if (had) return { seq: had.seq, duplicate: true }
       const unacked = this.inboxFull(endpoint, sender, message)
@@ -1444,6 +1472,37 @@ export class FederatedCore extends RelayCore {
       this.now(),
     )!.n
     return unacked >= LIMITS.inboxMax ? unacked : null
+  }
+
+  /** a publish the hub accepted for a local endpoint, kept with no deliveries so a subscriber's reply to it is known here */
+  recordPublish(from: string, params: Record<string, unknown>, result: PublishResult): void {
+    if (result.held || result.duplicate || typeof result.id !== "string") return
+    const sender = this.mustEndpoint(from)
+    const now = this.now()
+    const ttl = Number.isInteger(params.ttl_s) ? (params.ttl_s as number) : LIMITS.ttlDefaultS
+    this.sql.all(
+      `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, via)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, NULL, ?)`,
+      result.id,
+      result.thread,
+      typeof params.kind === "string" ? params.kind : "message",
+      sender.id,
+      result.topic,
+      typeof params.body === "string" ? params.body : "",
+      typeof params.mime === "string" ? params.mime : "text/markdown",
+      params.data_class === "private" ? "private" : "public",
+      result.hop,
+      now,
+      now + ttl * 1000,
+      result.topic,
+    )
+  }
+
+  /** on a broker, a reply to this endpoint's publish from another machine's endpoint the hub delivered it to: the hub checked it got it */
+  protected override got(message: MessageRow, row: EndpointRow): boolean {
+    const remote = (row as FederatedRow).remote
+    if (!this.topicMachines && message.via && remote && !isForeign(remote)) return true
+    return super.got(message, row)
   }
 
   /** a send the hub accepted for a local endpoint, stored under the hub's id with no deliveries, so replyTo() and a retried client_id work */
@@ -1979,7 +2038,8 @@ export class FederatedCore extends RelayCore {
     return id
   }
 
-  private proxyFor(from: Envelope["from"]): string {
+  /** the row a hub delivery's sender is kept as: a proxy of another machine's, or with `topic`, this machine's own endpoint it names */
+  private proxyFor(from: Envelope["from"], topic = false): string {
     if (from.auth === "contact") return this.foreignProxy(from)
     const prefix = `${from.user}/`
     if (!from.address.startsWith(prefix)) throw new RelayError("invalid_params", "the sender's address is not of its user")
@@ -1987,6 +2047,10 @@ export class FederatedCore extends RelayCore {
     const remote = rest.includes("/") ? rest : `${from.user}/${rest}`
     if (!REMOTE.test(remote)) throw new RelayError("invalid_params", `the sender's address ${from.address} is not valid`)
     const handle = handlePart(remote)
+    if (topic && this.machine !== null && machinePart(remote) === this.machine) {
+      const local = handle === "" ? this.byHandle(HUMAN_HANDLE) : validHandle(handle) ? this.byHandle(handle) : undefined
+      if (local && !(local as FederatedRow).remote) return local.id
+    }
     const kind: EndpointKind = handle === "" ? "human" : rest.includes("/") ? "agent" : "system"
     const harness = from.claims.harness && validHarness(from.claims.harness) ? from.claims.harness : null
     const model = cleanText(from.claims.model, "model", 128)

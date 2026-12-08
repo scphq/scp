@@ -190,7 +190,15 @@ describe(`the hosted hub in workerd fanning one publish out to ${TOPIC_SUBSCRIBE
     const token = await deviceLogin(owner, "fleet");
     const origin = await relay.listening();
     const now = Date.now();
-    const root = (handle: string) => ({ ...view("x", 0, now), address: `me/${handle}`, tree: handle, parent_ep: null, depth: 0, presence: "online", wake: null })
+    const root = (handle: string) => ({
+      ...view("x", 0, now),
+      address: `me/${handle}`,
+      tree: handle,
+      parent_ep: null,
+      depth: 0,
+      presence: "online",
+      wake: null,
+    });
     const publisher = await Rpc.open(origin, token);
     await publisher.call("hello", { protocol: PROTOCOL, machine: "pub", bridge: true, topics: true });
     await publisher.call("mirror", { endpoints: [root("p")], full: true });

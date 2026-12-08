@@ -4871,7 +4871,7 @@ export class RelayCore {
         detail: JSON.parse(row.detail) as Record<string, unknown>,
       }))
       .filter((row) => !seen || (row.endpoint !== null && seen.has(row.endpoint) && !hidden(row.ref) && !hidden(row.detail)))
-      .filter((row) => options.viewer === undefined || this.topicsShown(options.viewer, JSON.stringify([row.ref, row.detail])))
+      .filter((row) => options.viewer === undefined || this.topicNamesShown(options.viewer, JSON.stringify([row.ref, row.detail])))
       .map((row) => (seen && row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row))
   }
 
@@ -6603,7 +6603,7 @@ export class RelayCore {
   }
 
   /** whether `row` got `message` since its last takeover: a delivery here, or for another machine's row, an address the message was sent to */
-  private got(message: MessageRow, row: EndpointRow): boolean {
+  protected got(message: MessageRow, row: EndpointRow): boolean {
     if (row.reset_at !== null && message.created_at <= row.reset_at) return false
     if (one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, row.id)) return true
     return !this.localRow(row) && message.to_addr.split(",").some((address) => this.lookup(address)?.id === row.id)
@@ -7362,6 +7362,15 @@ export class RelayCore {
     return this.scopeRefusal(sender, row, { unverified })
   }
 
+  /** the actor's row; a human actor acts as its own human endpoint `self` when it names one (another machine's human, on a hub) */
+  private topicActor(actor: ScopeActor, self?: string): EndpointRow {
+    if (actor.kind === "human" && self !== undefined) {
+      const row = this.mustEndpoint(self)
+      if (row.kind === "human") return row
+    }
+    return this.actorRow(actor)
+  }
+
   /** whether `row` is a descendant of `ancestor` */
   protected topicBelow(row: EndpointRow, ancestor: EndpointRow): boolean {
     return this.descendantOf(row.id, ancestor.id)
@@ -7381,8 +7390,15 @@ export class RelayCore {
     return this.topicBelow(owner, me) || this.adminRows(me.id).some((row) => row.scope_kind === "tree" && row.scope === tree)
   }
 
+  /** why the policy keeps `from` from publishing to a topic of the org's hub, or null: a `send_to` rule naming it, which only this broker can apply */
+  sendToLimits(from: string): string | null {
+    const sender = this.subject(this.mustEndpoint(from))
+    const rule = this.policy?.rules.find((r) => r.send_to && matches(r.match, sender, undefined, this.policyBound))
+    return rule ? `the relay policy (${rule.match}, send_to) limits whom this endpoint messages, which a global topic cannot check` : null
+  }
+
   /** whether `viewer` may see every topic `text` names */
-  private topicsShown(viewer: string, text: string): boolean {
+  topicNamesShown(viewer: string, text: string): boolean {
     return [...text.matchAll(TOPIC_IN_TEXT)].every((match) => this.topicVisible(viewer, match[0]))
   }
 
@@ -7452,8 +7468,12 @@ export class RelayCore {
     }
   }
 
-  topicCreate(actor: ScopeActor, params: { topic?: unknown; open?: unknown; publish?: unknown; retain?: unknown; subscribe?: unknown }): TopicView {
-    const me = this.actorRow(actor)
+  topicCreate(
+    actor: ScopeActor,
+    params: { topic?: unknown; open?: unknown; publish?: unknown; retain?: unknown; subscribe?: unknown },
+    self?: string,
+  ): TopicView {
+    const me = this.topicActor(actor, self)
     this.needTerminal(actor, me, params.topic)
     const name = this.topicName(params.topic)
     const access = params.open === undefined || params.open === false ? "private" : params.open === true ? "all" : topicAccess(params.open)
@@ -7496,8 +7516,12 @@ export class RelayCore {
     return value as number
   }
 
-  topicAdd(actor: ScopeActor, params: { topic?: unknown; endpoint?: unknown; publish?: unknown; subscribe?: unknown; remove?: unknown }): TopicView {
-    const me = this.actorRow(actor)
+  topicAdd(
+    actor: ScopeActor,
+    params: { topic?: unknown; endpoint?: unknown; publish?: unknown; subscribe?: unknown; remove?: unknown },
+    self?: string,
+  ): TopicView {
+    const me = this.topicActor(actor, self)
     this.needTerminal(actor, me, params.topic)
     const topic = this.seenTopic(me, params.topic)
     const target = this.topicTarget(me, params.endpoint)
@@ -7541,8 +7565,8 @@ export class RelayCore {
     })
   }
 
-  topicOpen(actor: ScopeActor, params: { topic?: unknown; to?: unknown; publish?: unknown; retain?: unknown }): TopicView {
-    const me = this.actorRow(actor)
+  topicOpen(actor: ScopeActor, params: { topic?: unknown; to?: unknown; publish?: unknown; retain?: unknown }, self?: string): TopicView {
+    const me = this.topicActor(actor, self)
     this.needTerminal(actor, me, params.topic)
     const topic = this.seenTopic(me, params.topic)
     const address = this.topicAddress(topic.name)
@@ -7570,8 +7594,8 @@ export class RelayCore {
     })
   }
 
-  topicRm(actor: ScopeActor, params: { topic?: unknown }): { removed: string } {
-    const me = this.actorRow(actor)
+  topicRm(actor: ScopeActor, params: { topic?: unknown }, self?: string): { removed: string } {
+    const me = this.topicActor(actor, self)
     this.needTerminal(actor, me, params.topic)
     const topic = this.seenTopic(me, params.topic)
     const address = this.topicAddress(topic.name)

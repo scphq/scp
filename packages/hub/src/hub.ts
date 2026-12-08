@@ -409,6 +409,12 @@ function rpcError(error: unknown): { code: number; message: string; data?: { cod
   return { code, message: error.message, data: { ...detail, code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) } }
 }
 
+/** a topic is published to, never sent to */
+function noTopic(to: unknown): void {
+  const topic = [to].flat().find(isTopicAddress)
+  if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
+}
+
 const TOPIC_METHODS = new Set(["topic_create", "topic_add", "topic_open", "topic_rm", "topics", "subscribe", "unsubscribe", "mute", "publish"])
 
 /** a publish's wire result: no per-subscriber deliveries; a held one reaches nobody yet */
@@ -535,7 +541,14 @@ export class RelayHub {
       refusalsPerMinute: this.limits.refusalsPerMinute,
       capEverySender: true,
       xinbox: this.deps.crossAccount !== undefined,
-      ...(this.deps.topics === false ? {} : { topics: (machine: string | null) => machine === null || this.topicMachine(machine) }),
+      ...(this.deps.topics === false
+        ? {}
+        : {
+            topics: {
+              admits: (machine: string | null) => machine === null || this.topicMachine(machine),
+              bridged: (machine: string) => one<{ kind: string }>(this.deps.sql, `SELECT kind FROM machines WHERE name = ?`, machine)?.kind === "bridge",
+            },
+          }),
       endpointRetireS: Number.POSITIVE_INFINITY,
       historicAfterS: this.limits.historicAfterS,
     })
@@ -1280,6 +1293,7 @@ export class RelayHub {
       }
       core.record("bridge", null, machine, { machine })
       this.deps.sql.all(`UPDATE machines SET topics = ? WHERE name = ?`, params.topics === true ? 1 : 0, machine)
+      if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
       this.save(socket)
       const views = core.remoteViews({ except: machine, reachable: true })
@@ -1390,6 +1404,7 @@ export class RelayHub {
         return {
           rows: core
             .log({ since: params.since as number | undefined, limit: params.limit as number | undefined })
+            .filter((row) => !me || core.topicNamesShown(me, JSON.stringify([row.ref, row.detail])))
             .map((row) => (row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row)),
         }
       case "topics":
@@ -1426,6 +1441,7 @@ export class RelayHub {
       case "send":
       case "ask": {
         serverFields(params)
+        noTopic(params.to)
         const send = { ...(params as unknown as SendParams) }
         delete (send as Params).wait_s
         if (method === "ask") send.kind = "request"
@@ -1514,6 +1530,7 @@ export class RelayHub {
       case "forward": {
         const sender = core.remoteEndpoint(machine, params.from)
         const send = { ...object(params.params, "params") }
+        noTopic(send.to)
         serverFields(send)
         const asked = params.hop_floor ?? 0
         if (!Number.isInteger(asked) || (asked as number) < 0 || (asked as number) > HOP_FLOOR_MAX)
@@ -1530,6 +1547,8 @@ export class RelayHub {
       case "topic_forward": {
         if (this.deps.topics === false) break
         const sender = core.remoteEndpoint(machine, params.from)
+        if (core.whoami(sender).kind === "human" && !fullLogin(conn.grant))
+          throw new RelayError("unauthorized", "a scoped token acts as an agent: its machine's human reaches no topics")
         if (typeof params.method !== "string" || !TOPIC_METHODS.has(params.method)) throw new RelayError("invalid_params", "method is a topic method")
         const asked = params.hop_floor ?? 0
         if (!Number.isInteger(asked) || (asked as number) < 0 || (asked as number) > HOP_FLOOR_MAX)
@@ -1967,7 +1986,7 @@ export class RelayHub {
     const result = core.within(machine, () => core.publish(from, send, origin, admit))
     if (!result.duplicate) {
       this.stash(bytes)
-      this.delivered(from, result as unknown as SendResult, send.kind ?? "message", result.topic)
+      this.delivered(from, result as unknown as SendResult, send.kind ?? "message")
     }
     return result
   }
@@ -1987,13 +2006,13 @@ export class RelayHub {
     if (!core.topicMember(me)) throw new RelayError("invalid_params", `${row.address} is on a machine whose broker does not serve topics`)
     switch (method) {
       case "topic_create":
-        return core.within(machine, () => core.topicCreate(actor, params))
+        return core.within(machine, () => core.topicCreate(actor, params, me))
       case "topic_add":
-        return core.within(machine, () => core.topicAdd(actor, params))
+        return core.within(machine, () => core.topicAdd(actor, params, me))
       case "topic_open":
-        return core.within(machine, () => core.topicOpen(actor, params))
+        return core.within(machine, () => core.topicOpen(actor, params, me))
       case "topic_rm":
-        return core.within(machine, () => core.topicRm(actor, params))
+        return core.within(machine, () => core.topicRm(actor, params, me))
       case "topics":
         return core.within(machine, () => core.topics(me, { topic: params.topic }))
       case "subscribe": {
@@ -2012,7 +2031,8 @@ export class RelayHub {
         serverFields(params)
         if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
         if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is <org>/#<name>")
-        const { topic, attachments: _, ...rest } = params
+        if (params.attachments !== undefined) throw new RelayError("invalid_params", "a global topic takes no attachments")
+        const { topic, ...rest } = params
         const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic) } as SendParams
         const gate = this.judgeGate()
         if (!gate) return publishWire(this.publishOn(machine, me, send, origin), String(topic))
@@ -2027,7 +2047,7 @@ export class RelayHub {
 
   // push and wait
 
-  private delivered(from: string, result: SendResult, kind: string, via?: string): void {
+  private delivered(from: string, result: SendResult, kind: string): void {
     const core = this.relay
     core.observe(from)
     for (const delivery of result.deliveries) core.observe(delivery.endpoint)
@@ -2042,7 +2062,6 @@ export class RelayHub {
       from: core.addressOf(from),
       to: result.deliveries.map((d) => d.address),
       hop: result.hop,
-      ...(via ? { via } : {}),
     })
   }
 

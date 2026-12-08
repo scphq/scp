@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { machineBrokers } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
@@ -159,6 +161,100 @@ describe.each(targetNames)("%s hub topics", (name) => {
     });
   });
 
+  test("two direct clients of one machine pass the hub's scope decision, which only a broker's machine skips", async () => {
+    await fixture(target, async ({ account, token, bridge }) => {
+      await bridge("a", [view("boss")]);
+      const one = await Wire.connect(target.url, token);
+      const two = await Wire.connect(target.url, token);
+      try {
+        await one.hello({ machine: "laptop", claim: { handle: "c1", harness: "cli" } });
+        await two.hello({ machine: "laptop", claim: { handle: "c2", harness: "cli", in: ["ep:nobody"] } });
+        await one.result("topic_create", { topic: `${account}/#d`, open: "org" });
+        await two.result("subscribe", { topic: `${account}/#d` });
+        expect(await one.result<Published>("publish", { topic: `${account}/#d`, body: "x" })).toMatchObject({ reached: 0, refused: 1 });
+      } finally {
+        await Promise.all([one.close(), two.close()]);
+      }
+    });
+  });
+
+  test("a scoped token's bridge cannot act as its machine's human on topics", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const human = {
+        ...view("x"),
+        address: "me/",
+        kind: "human",
+        harness: null,
+        tree: null,
+        parent_ep: null,
+        depth: null,
+        incarnation: null,
+        wake: undefined,
+      };
+      const full = await bridge("a", [view("boss"), human]);
+      await topic(full, "boss", "topic_create", { topic: `${account}/#h` });
+      const { token: scoped } = await target.mint(account, "member-a");
+      const wire = await Wire.connect(target.url, scoped);
+      try {
+        await wire.hello({ machine: "b", bridge: true, topics: true });
+        await wire.result("mirror", { endpoints: [human], full: true });
+        for (const [method, params] of [
+          ["topics", {}],
+          ["topic_rm", { topic: `${account}/#h` }],
+        ] as const)
+          expect((await wire.call("topic_forward", { from: "", tty: true, method, params })).error?.data?.code).toBe("unauthorized");
+        expect(await topic(full, "", "topic_open", { topic: `${account}/#h`, to: "org" }, { tty: true })).toMatchObject({ access: "org" });
+      } finally {
+        await wire.close();
+      }
+    });
+  });
+
+  test("a topic created by a machine's human is owned by and subscribes that human, and a send or a forward to a topic is refused", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const human = {
+        ...view("x"),
+        address: "me/",
+        kind: "human",
+        harness: null,
+        tree: null,
+        parent_ep: null,
+        depth: null,
+        incarnation: null,
+        wake: undefined,
+      };
+      const a = await bridge("a", [view("boss"), human]);
+      expect(await topic(a, "", "topic_create", { topic: `${account}/#mine`, open: "org" }, { tty: true })).toMatchObject({
+        owner: `${account}/a/`,
+        subscribed: true,
+      });
+      const sent = (await topic(a, "boss", "publish", { topic: `${account}/#mine`, body: "to the human" })) as Published;
+      expect(sent).toMatchObject({ reached: 1 });
+      await waitFor(() => deliveries(a, sent.id).find((d) => d.endpoint === "a/"), "human delivery");
+      expect((await a.call("forward", { from: "boss", params: { to: `${account}/#mine`, body: "x" } })).error?.data?.code).toBe("invalid_params");
+      expect(
+        (await a.call("topic_forward", { from: "boss", method: "publish", params: { topic: `${account}/#mine`, body: "x", attachments: [] } })).error?.data
+          ?.code,
+      ).toBe("invalid_params");
+    });
+  });
+
+  test("a bridge that stops saying topics loses its endpoints' queued topic mail and subscriptions", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("a", [view("boss")]);
+      const b = await bridge("b", [view("peer")]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#q`, open: "org" });
+      await topic(b, "peer", "subscribe", { topic: `${account}/#q` });
+      await b.close();
+      const sent = (await topic(a, "boss", "publish", { topic: `${account}/#q`, body: "queued" })) as Published;
+      expect(sent.reached + sent.queued).toBe(1);
+      const old = await bridge("b", [view("peer")], false);
+      await Bun.sleep(300);
+      expect(deliveries(old, sent.id)).toEqual([]);
+      expect((await topic(a, "boss", "topics", { topic: `${account}/#q` })).topics).toMatchObject([{ subscribers: 1 }]);
+    });
+  });
+
   test("a narrow-only shell forwarded by a bridge does not open a topic", async () => {
     await fixture(target, async ({ account, bridge }) => {
       const a = await bridge("a", [view("boss")]);
@@ -218,6 +314,39 @@ describe.each(targetNames.filter((name) => name === "ts"))("%s topics between li
     const here = await waitFor(async () => (await desk.inbox("helper", true)).find((m) => m.body.text === "across"), "helper inbox");
     expect(here).toMatchObject({ via: news });
     expect((await boss.request<{ topics: { topic: string }[] }>("topics")).topics.map((t) => t.topic)).toContain(news);
+    const kid = await desk.child(boss, "kid");
+    await kid.request("rules_set", { in: ["ep:nobody"] });
+    await eventually(() => kid.request("subscribe", { topic: news }), "kid subscribes");
+    const toKid = await boss.request<Published>("publish", { topic: news, body: "to my child" });
+    const got = await waitFor(
+      async () => (await kid.request<{ messages: { id: string; via?: string }[] }>("inbox")).messages.find((m) => m.id === toKid.id),
+      "kid inbox",
+    );
+    expect(got).toMatchObject({ via: news });
+    await boss.request("rules_set", { in: ["ep:helper"] });
+    await lab.json(["reply", there.id, "answer from lab", "--as", "remote"]);
+    const answer = await waitFor(async () => (await desk.inbox("boss", true)).find((m) => m.body.text === "answer from lab"), "reply to the publisher");
+    expect(answer.reply_to).toBe(there.id);
+    mkdirSync(join(desk.env.XDG_CONFIG_HOME!, "scp"), { recursive: true });
+    writeFileSync(join(desk.env.XDG_CONFIG_HOME!, "scp", "policy.json"), JSON.stringify({ rules: [{ match: "ep:boss", send_to: ["ep:helper"] }] }));
+    await waitFor(
+      async () =>
+        (await boss.request("publish", { topic: news, body: "limited" }).then(
+          () => "ok",
+          (e: { code?: string }) => e.code,
+        )) === "policy_refused",
+      "send_to refuses a global publish",
+    );
+    writeFileSync(join(desk.env.XDG_CONFIG_HOME!, "scp", "policy.json"), "{ broken");
+    await waitFor(
+      async () =>
+        (await helper.request("publish", { topic: news, body: "broken" }).then(
+          () => "ok",
+          (e: { code?: string }) => e.code,
+        )) === "policy_refused",
+      "a broken policy refuses a global publish",
+    );
+    writeFileSync(join(desk.env.XDG_CONFIG_HOME!, "scp", "policy.json"), JSON.stringify({ rules: [] }));
     expect(await boss.request("topic_create", { topic: "local/#mine" })).toMatchObject({ topic: "local/#mine" });
     expect((await boss.request<{ topics: { topic: string }[] }>("topics")).topics.map((t) => t.topic).sort()).toEqual([news, "local/#mine"].sort());
   });
