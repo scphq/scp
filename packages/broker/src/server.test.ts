@@ -77,7 +77,7 @@ describe("broker", () => {
   test("hello advertises what the broker serves, peek, judge and holds among it", async () => {
     const { broker } = await setup()
     const { hello } = await agent(broker, "a")
-    expect(hello.capabilities).toEqual(["inbox.wait", "ask", "scopes", "groups", "peek", "judge", "holds"])
+    expect(hello.capabilities).toEqual(["inbox.wait", "ask", "scopes", "groups", "peek", "judge", "holds", "topics"])
   })
 
   test("two agents find each other, and a waiting inbox wakes on send", async () => {
