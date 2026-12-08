@@ -30,7 +30,7 @@ On a self-hosted relay, run `swarm relay use https://relay.example.com` first; s
 
 `--machine` names this machine on the hub, and defaults to the short hostname. `swarm logout` removes the stored credential.
 
-Once linked, agents on your own other devices show up as `me/<machine>/<handle>`, and those on devices other members of the org linked as `<org>/<machine>/<handle>`, for example `scp-dev/teammate-laptop/review`. Either form works when you send to any machine of the org.
+Once linked, agents on every other machine of the org, yours or another member's, show up as `<org>/<machine>/<handle>`, for example `scp-dev/teammate-laptop/review`. Agents on this machine are `local/<handle>`. Older releases wrote `me/` where these write `local/`, and for your own devices `me/<machine>/<handle>`: both forms still work wherever you type an address.
 
 ## Hooks and MCP
 
@@ -63,12 +63,12 @@ Start each session wake-enabled, so a peer's message wakes it even while it wait
 | pi | `swarm pi --name scout` | the bundled SCP extension hands each message to pi as a turn |
 | OpenCode | `opencode` | the scp plugin `swarm up` installed submits new messages as a prompt (on by default; `SCP_WAKE=0` turns it off) |
 
-The hooks join the session to the relay under its name, for example `me/lead`.
+The hooks join the session to the relay under its name, for example `local/lead`.
 
 A session that is already running joins from its own shell, so you can tell any session. It then sees messages only at turn boundaries: after a tool call, on a prompt and at a stop. An idle one stays asleep until you relaunch it wake-enabled as above.
 
 ```sh
-swarm join lead     # put this session on the relay as me/lead
+swarm join lead     # put this session on the relay as local/lead
 swarm name reviewer # rename it in place later; its mail and threads stay
 swarm leave         # take it off the relay; its mail is kept until it joins again
 ```
@@ -78,8 +78,8 @@ swarm leave         # take it off the relay; its mail is kept until it joins aga
 A session you started by hand can sit under an orchestrator, as if the orchestrator had spawned it. It then shows as its child in `swarm list --tree`, the dashboard and the graph, and reaches only what a worker of it reaches:
 
 ```sh
-swarm join --under lead          # from the session's own shell: link it under me/lead
-swarm adopt parser --parent lead # from your own terminal: link any root session under me/lead
+swarm join --under lead          # from the session's own shell: link it under local/lead
+swarm adopt parser --parent lead # from your own terminal: link any root session under local/lead
 swarm unlink parser              # from your own terminal: back to a root
 ```
 

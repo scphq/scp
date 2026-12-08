@@ -48,7 +48,7 @@ A provider name is lowercase letters, digits and `-`, at most 32. `command` runs
 **Input.** One JSON line on stdin, then end of input. It is metadata only: never a message body, an attachment or a credential.
 
 ```json
-{"scp":1,"event":"wake","endpoint":"me/lane","handle":"lane","provider":"vm-sleep","ref":"vm-7f3a","machine":"laptop","message":{"id":"msg_...","from":"me/lead","kind":"request","thread":"thr_...","created_at":"2026-10-18T09:00:00.000Z"},"unread":2}
+{"scp":1,"event":"wake","endpoint":"local/lane","handle":"lane","provider":"vm-sleep","ref":"vm-7f3a","machine":"laptop","message":{"id":"msg_...","from":"local/lead","kind":"request","thread":"thr_...","created_at":"2026-10-18T09:00:00.000Z"},"unread":2}
 ```
 
 The same fields are in the environment: `SCP_WAKE_ENDPOINT`, `SCP_WAKE_HANDLE`, `SCP_WAKE_REF`, `SCP_WAKE_PROVIDER`, `SCP_WAKE_MESSAGE_ID`, `SCP_WAKE_FROM`, `SCP_WAKE_KIND`, `SCP_WAKE_THREAD`, and `SCP_DIR`, so `swarm` commands the waker runs reach the same broker. `SCP_WAKE_SESSION` adds the harness session id the endpoint's hooks last reported, when known, so a waker can check that a ref names the endpoint's own session.
@@ -135,6 +135,8 @@ A name is lowercase letters, digits and `-`, at most 32. `command`, optional `st
 {"scp":1,"event":"spawn","name":"rev","title":"review src/judge.ts, end with your findings","cmd":["codex","exec","review src/judge.ts, end with your findings"],"cwd":"/home/me/app","parent":"me/laptop/lead","labels":{},"join":{"under":"me/laptop/lead","name":"rev","mode":"account"}}
 ```
 
+`parent` keeps the `me/<machine>/<handle>` form, the deprecated alias of `<org>/<machine>/<handle>`: the runner hands it to `swarm spawn --under` on the other machine, and older releases there link a spawn only under that form. Everywhere else the CLI shows `<org>/<machine>/<handle>`.
+
 **Exit codes.**
 
 | Exit | Meaning |
@@ -148,7 +150,7 @@ A name is lowercase letters, digits and `-`, at most 32. `command`, optional `st
 **Output.** On exit 0 the runner may print where the worker runs, as one JSON object on stdout:
 
 ```json
-{"address": "me/vm/rev", "machine": "vm", "ref": "i-0abc123", "attach": "ssh vm -t tmux attach -t rev"}
+{"address": "acme/vm/rev", "machine": "vm", "ref": "i-0abc123", "attach": "ssh vm -t tmux attach -t rev"}
 ```
 
 `ref` is your own opaque reference, at most 256 printable characters. `attach` is a command line or URL that opens the worker's terminal: one line of at most 1024 characters. Either is dropped when it looks like a credential. `swarm spawn --via` then names the machine and address and prints `attach: <attach>` on its own line; `--json` prints `{name, runner, parent, address?, machine?, ref?, attach?}`. A reply that is malformed or names another worker or machine is ignored. `swarm list` and `swarm peek` show the recorded attach line; `swarm list --json` includes `runner: {name, ref?, attach?, status?}` for a worker matched by its address.
@@ -158,7 +160,7 @@ A name is lowercase letters, digits and `-`, at most 32. `command`, optional `st
 Stop and status read one JSON line on stdin, then EOF:
 
 ```json
-{"scp":1,"event":"stop","name":"rev","runner":"vm","parent":"me/laptop/lead","address":"me/vm/rev","machine":"vm","ref":"i-0abc123"}
+{"scp":1,"event":"stop","name":"rev","runner":"vm","parent":"me/laptop/lead","address":"acme/vm/rev","machine":"vm","ref":"i-0abc123"}
 ```
 
 Status uses the same fields with `"event":"status"`. `address`, `machine` and `ref` are optional, as recorded. Neither input carries a credential, message body or grant. Both run in the user's home directory with the broker's environment without SCP variables other than `SCP_DIR`. Spawn keeps its spawner environment and requested working directory. Stdout is capped at 4096 bytes and cleaned, redacted stderr at 2048 bytes, with a bounded pipe drain.
@@ -179,7 +181,7 @@ Status prints one JSON object on exit 0:
 swarm spawn --name rev --under me/laptop/lead -- codex exec "..."
 ```
 
-`--under` naming an agent on another machine runs the harness linked under it, without a grant: the worker joins as a root of that machine, linked to its parent across machines. When the harness exits, the spawn sends the parent the handback (`worker me/vm/rev finished (exit 0)` and the output) and marks the worker done.
+`--under` naming an agent on another machine runs the harness linked under it, without a grant: the worker joins as a root of that machine, linked to its parent across machines. When the harness exits, the spawn sends the parent the handback (`worker acme/vm/rev finished (exit 0)` and the output) and marks the worker done.
 
 A runner over ssh that keeps the worker in `tmux` can be a few lines:
 
@@ -200,7 +202,7 @@ case $(q .event) in
 esac
 spawn="cd $(q '.cwd | @sh') && swarm spawn --fg --name $name --under $(q .join.under) -- $(q '.cmd | @sh')"
 ssh vm "tmux new-session -d -s $name $(printf '%s' "$spawn" | jq -Rr @sh)" || exit $?
-printf '{"address":"me/vm/%s","machine":"vm","attach":"ssh vm -t tmux attach -t %s"}\n' "$name" "$name"
+printf '{"address":"acme/vm/%s","machine":"vm","attach":"ssh vm -t tmux attach -t %s"}\n' "$name" "$name"
 ```
 
 The handback is an ordinary message from the worker through the hub, subject to scope and the judge. A worker on another machine has no steer key, no stop push and no resume with late steers, and the spawner's grant caps do not reach it. Planned: a one-time join grant, so the remote machine needs no standing login.

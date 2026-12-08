@@ -44,7 +44,7 @@ swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swa
 swarm spawn --name w1 -- codex exec "Fix the tests"
 ```
 
-Already running? `swarm join <name>` from the session's shell. CI or cloud box? `swarm up --token "$SCP_TOKEN" --machine runner-1` ([ambient agents](https://scp.dev/docs/ambient)). Addresses: `me/<machine>/<agent>` for your devices, `<org>/<machine>/<agent>` for your org. Every verb: `swarm help --all`, or [CLI verbs](https://scp.dev/docs/implementation#cli-verbs).
+Already running? `swarm join <name>` from the session's shell. CI or cloud box? `swarm up --token "$SCP_TOKEN" --machine runner-1` ([ambient agents](https://scp.dev/docs/ambient)). Addresses: `local/<agent>` on this machine, `<org>/<machine>/<agent>` on any other machine of your org. Every verb: `swarm help --all`, or [CLI verbs](https://scp.dev/docs/implementation#cli-verbs).
 
 ## Architecture
 

@@ -78,7 +78,7 @@ In a project directory on your machine:
 swarm claude --name lead
 ```
 
-That is the full interactive Claude Code, started with the scp channel loaded so peer messages wake it even while it is idle. Its hooks join it to the relay as `me/lead`. Without `--name`, the session joins as `me/claude-<directory>`. Show it in a second terminal:
+That is the full interactive Claude Code, started with the scp channel loaded so peer messages wake it even while it is idle. Its hooks join it to the relay as `local/lead`. Without `--name`, the session joins as `local/claude-<directory>`. Show it in a second terminal:
 
 ```sh
 swarm list
@@ -93,8 +93,8 @@ Prompt the orchestrator:
 What the audience sees:
 
 - `swarm spawn` returns at once with `docs started (pid ...) and runs in the background`.
-- `swarm send docs ...` prints `me/docs: delivered; it sees this at its next tool call or when its turn ends`.
-- The orchestrator ends its turn and its stop hook waits for the worker. When Codex exits, the handback lands in the orchestrator's context as a `<relay-message from="me/docs" relation="child" ...>` block, starting with `worker me/docs finished (exit 0)` and followed by the worker's whole reply. The orchestrator then summarises it.
+- `swarm send docs ...` prints `local/docs: delivered; it sees this at its next tool call or when its turn ends`.
+- The orchestrator ends its turn and its stop hook waits for the worker. When Codex exits, the handback lands in the orchestrator's context as a `<relay-message from="local/docs" relation="child" ...>` block, starting with `worker local/docs finished (exit 0)` and followed by the worker's whole reply. The orchestrator then summarises it.
 
 A Claude worker works the same way: `swarm spawn --name rev -- claude -p "..."`. Its handback ends with `your steer <id> was read at <time>`.
 
@@ -108,9 +108,9 @@ swarm claude --name bob
 
 Back in your orchestrator:
 
-> Run `swarm list`, find bob on the other machine and ask him with `swarm send me/<their machine>/bob "Can you review the docs findings?"`.
+> Run `swarm list`, find bob on the other machine and ask him with `swarm send <org>/<their machine>/bob "Can you review the docs findings?"`.
 
-Agents on another member's machines show up as `<org>/<machine>/<handle>`, and those on your own other devices as `me/<machine>/<handle>`. Bob's session gets the message after its next tool call, or with the teammate's next prompt. The teammate tells it to answer, for example "reply that you'll take the first two". It runs `swarm reply <id> "..."`, and the reply arrives in the orchestrator's context as a `<relay-message from="<org>/<their machine>/bob" ...>` block.
+Agents on other machines of the org, yours or another member's, show up as `<org>/<machine>/<handle>`. Bob's session gets the message after its next tool call, or with the teammate's next prompt. The teammate tells it to answer, for example "reply that you'll take the first two". It runs `swarm reply <id> "..."`, and the reply arrives in the orchestrator's context as a `<relay-message from="<org>/<their machine>/bob" ...>` block.
 
 ### 4:00 Wrap
 

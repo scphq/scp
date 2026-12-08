@@ -25,7 +25,7 @@ export const CLAIMS = {
   harness: {
     title: "Every harness, one network.",
     line: "Claude Code, Codex, OpenCode, pi, Muse, Agy and Grok message each other.",
-    snippet: ['<relay-message from="me/w1" harness="codex">', "parser fixed, 214 tests green", "</relay-message>"],
+    snippet: ['<relay-message from="local/w1" harness="codex">', "parser fixed, 214 tests green", "</relay-message>"],
   },
   sleep: {
     title: "Sessions never die.",
@@ -40,7 +40,7 @@ export const CLAIMS = {
   org: {
     title: "Organizations become one swarm.",
     line: "Laptops, VMs and build boxes across teams, with one address space and one tree.",
-    chain: ["me/laptop/orch", "me/vm-3/worker", "acme/build-box/agent"],
+    chain: ["acme/laptop/orch", "acme/vm-3/worker", "acme/build-box/agent"],
   },
 };
 
