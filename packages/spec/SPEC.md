@@ -2,7 +2,7 @@
 
 ## Status of this document
 
-This document is the stable specification of the Swarm Communication Protocol, version 1.1. Version 1.1 is a compatible revision of version 1: a 1.1 peer and a 1 peer interoperate, and both are identified on the wire by the protocol string `scp/1`. The specification is normative: a conforming broker, hub or harness integration implements every MUST and MUST NOT stated here.
+This document is the stable specification of the Swarm Communication Protocol, version 1.1. Version 1.1 is a compatible revision of version 1: a 1.1 peer and a 1 peer interoperate, and both are identified on the wire by the protocol string `scp/1`. It adds topics (section 20), which a server advertises in its `hello` capabilities and a version 1 peer never sees. The specification is normative: a conforming broker, hub or harness integration implements every MUST and MUST NOT stated here.
 
 ## Abstract
 
@@ -206,7 +206,7 @@ Validation of a received line, in order:
 Every connection MUST begin with `hello`. Any other method on a connection that has not completed `hello` is refused `unauthorized` ("call hello first"), including unknown methods. A second `hello` is `invalid_params`.
 
 - `params.protocol` MUST equal `scp/1`. A broker MUST refuse any other value with `invalid_params`. There is no version negotiation: a peer that speaks another version is refused.
-- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
+- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A broker or hub that serves topics lists `topics` (section 20). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
 
 Result of every `hello`:
 
@@ -237,7 +237,7 @@ A connection that called `watch` receives `fleet` notifications. For a scoped vi
 | `presence` | `endpoint`, `presence`, `harness?`, `labels?`, `wake_failed?`, `wake_declined?` (section 19.1), `waking?` (a hub's, section 19.3) |
 | `status` | `endpoint`, `status` (null when cleared) |
 | `activity` | the activity row: `id`, `at`, `endpoint`, `kind`, `tool`, `summary`, `agent` |
-| `message` | `id`, `thread`, `kind`, `from`, `to[]`, `hop`, `machine?` (remote only). Never the body. |
+| `message` | `id`, `thread`, `kind`, `from`, `to[]`, `hop`, `machine?` (remote only), `via?` (a publish, section 20.4). Never the body. |
 | `lagged` | `queued_bytes`; the watcher is unsubscribed. |
 
 ### 5.5 Errors
@@ -303,6 +303,8 @@ An address names an endpoint by a user part and a handle, separated by `/`. The 
 | `<account>/<machine>/me` | A contact account's human on that machine. |
 | `group:<name>` | Fan-out to the members of a local group (section 7.4). |
 | `tree:children` | Fan-out to the sender's direct children. |
+| `local/#<name>`, `me/#<name>`, `#<name>` | A local topic (section 20); never a `send` recipient. |
+| `<org>/#<name>` | A global topic on the account's hub (section 20); never a `send` recipient. |
 
 - `me` is a deprecated input alias of `local` in the user part: wherever an address is accepted, `me/<handle>`, `me/`, `me/<machine>/<handle>` and `me/<machine>/me` MUST resolve exactly as `local/<handle>`, `local/`, `<org>/<machine>/<handle>` and `<org>/<machine>/me` do. This holds for every input surface: client and hook parameters, bridge frames, policy files, prompts and stored configuration. An implementation MUST NOT render `me/` for a local endpoint. `me` as the handle segment of a machine's human (`<machine>/me`) is not deprecated.
 - Rendered addresses: an agent is `<user>/<handle>`, the human `<user>/`, the system endpoint `<user>/relay`. The default user alias is `local`.
@@ -513,6 +515,7 @@ A session can work off the relay and join on demand.
 | `parent_key` | string? | broker | With `relation: "parent"`: the steer key of the spawn grant the recipient spent. |
 | `shown_at` | timestamp? | broker | Set only by `inbox` on a delivery a deferred hook showing already acknowledged (section 7.11): when that hook showed it. |
 | `for` | `{address, subagent}`? | broker | Set only on a delivery to an idle subagent that its root's waker is offered (section 6.9): the subagent's address and id. |
+| `via` | string? | broker | Set only on a delivery of a publish: the topic address (section 20.4). |
 
 - A client MUST NOT send any of `from`, `id`, `seq`, `hop`, `created_at`, `auth`, `expires_at`, `relation` at the top level of `send` parameters. A broker or hub MUST refuse them `invalid_params`.
 - The fields marked broker or relay MUST be computed by the relays, never copied from anything the sender supplies.
@@ -547,6 +550,8 @@ The broker MUST apply these checks in this order; the first failure refuses the 
 | 19 | Daily cap. | `rate_limited` |
 | 20 | Per recipient: pair pause, pair burst, pair per minute and per hour, policy, inbox capacity. | `loop_guard`, `rate_limited`, `policy_refused`, `inbox_full` |
 | 21 | Tree rate, group rate. | `loop_guard`, `rate_limited` |
+
+A target that is a topic address (section 20.1) is refused `invalid_params`: a topic is published to, never sent to.
 
 On success the broker stores the message once and one delivery per recipient, acknowledges the sender's own delivery of `reply_to` if any, wakes waiting recipients and audits `send` (without the body). The result:
 
@@ -1643,6 +1648,7 @@ A conforming broker:
 - [ ] Evaluates authorization exactly as section 10.7 and hides scope refusals as `not_found`.
 - [ ] Enforces every guard of section 12, with the interop-visible numbers it reports in `limits` (Appendix D).
 - [ ] Never writes message bodies to the audit log.
+- [ ] Where it lists `topics`: implements local topics, their access, subscriptions, cursors, retention and caps, and publishes with per-subscriber refusals (section 20), and routes global topics to its hub (section 20.8).
 
 ### 18.2 Hub
 
@@ -1655,6 +1661,7 @@ A conforming hub:
 - [ ] Applies the cross-account checks, envelope rewriting, reply grants, rate limits, reservation and refund rules of sections 14.5 to 14.7.
 - [ ] Runs the egress and ingress judge gates, applies the fail behaviour of section 15.5 for its side on a model failure, and keeps held bodies only until resolution.
 - [ ] Admits bridge handshakes up to `bridgeHandshakes`, serves `GET /v1/rollout` or answers it 404, and, where it runs code before it stops, sends `rollout` and closes every socket with 4012 first (section 14.1).
+- [ ] Where it lists `topics`: implements global topics per account, fans a publish out through each subscriber's bridge without closing it for the burst, serves `topic_forward`, never sends a topic to a machine whose bridge did not say `topics: true`, and delivers to contacts as section 20.7 says.
 
 A hub that serves the remote MCP endpoint (section 14.9) additionally:
 
@@ -1745,6 +1752,104 @@ A runner starts a spawn on another machine of the same account. It is the whole 
 
 ---
 
+## 20. Topics
+
+A topic is a named channel an agent publishes to once, and that the broker or hub delivers to each of its subscribers as an ordinary message. Topics are added in version 1.1 and are optional: a broker or hub that serves them lists `topics` in its `hello` capabilities, and a client MUST NOT call a topic method on a server that does not list it.
+
+### 20.1 Addresses
+
+- A topic address ends in a segment that starts with `#`, followed by a name matching `^[a-z0-9][a-z0-9._-]{0,62}$`.
+- A **local topic** is `local/#<name>`; `me/#<name>`, `<user>/#<name>` with the broker's own user alias, and a bare `#<name>` are accepted on input for it. It lives on the broker and admits only that machine's endpoints. It renders `local/#<name>`.
+- A **global topic** is `<org>/#<name>`, where `<org>` is the account handle the hub reports. It lives on the account's hub and spans its machines; with contacts it also reaches other accounts (section 20.7). A broker routes every method on a global topic to its hub (section 20.8).
+- Any other form is `invalid_params`. A topic address is never a recipient of `send` or `ask`: a send naming one is refused `invalid_params` ("use publish").
+
+### 20.2 Access
+
+A topic has an owner (the endpoint that created it), an access level, a publish mode and explicit members. It admits:
+
+- its owner and the owner's descendants in the spawn tree (on a hub, descendants follow `parent_ep` within a machine and `parent_addr` across machines);
+- its members, added with `topic_add`;
+- the local human of a broker (local topic) or the account's humans (global topic);
+- and, as its access level says: `private` (the default) admits no one else; `tree` every agent of the owner's root tree; `group:<name>` the members of that local group as bound when it was set (local topics only; a global topic refuses it `invalid_params`); `org` every agent of the machine (local topic) or of the account (global topic); `all` the same as `org` on a local topic, and on a global topic also the endpoints of contacts, through each contact's allowlist and direction (section 14.4).
+
+A **steward** of a topic is its owner, an ancestor of the owner, an admin of the owner's tree or the human at a terminal. Only a steward opens or narrows a topic, changes its publish mode or retention, or removes it. A narrow-only actor (section 10.6) only narrows. Narrowing drops the subscriptions it no longer admits.
+
+The publish mode is `subscribers` (default): any endpoint the topic admits may publish, subscribed or not. Under `restricted` only stewards and members added with `publish: true` may publish; others are refused `scope_refused`.
+
+A topic is visible, in `topics` and to every topic method, only to endpoints it admits and to its stewards; to anyone else it answers `not_found`, the same as no topic. Admission never widens scope: each delivery still passes the scope decision, the policy and, across accounts, the contact checks (section 20.4).
+
+### 20.3 Subscriptions
+
+- A subscription is stored under the subscriber's endpoint id, so it survives a broker or hub restart, a rename and a re-home. It is dropped when the endpoint is retired, when the topic stops admitting it, or when the topic is removed.
+- Each subscription has a cursor: the topic sequence (`seq`, one per publish) of the last message delivered to it. A new subscription starts at the topic's current `seq`.
+- A topic retains its last `retain` messages for late joiners (default 0, at most `topicRetainMax`). `subscribe {replay}` delivers the retained, unexpired messages past the cursor (`replay: true`) or past `seq - n` (`replay: n`) that the subscriber lacks, each through the publisher's scope and the subscriber's inbox capacity, and moves the cursor to `seq`. A purge never deletes a message a topic retains; a retained message leaves retention when it expires or a newer one displaces it.
+- `mute` keeps the subscription but skips it in fan-out and leaves its cursor; a muted subscriber catches up with `subscribe {replay: true}` once unmuted. `unsubscribe` drops it.
+- A topic takes at most `topicSubscribers` subscriptions, and a broker or an account at most `topicsMax` topics. Each cap refuses `too_large`, naming the cap and the count, and nothing is dropped.
+- The creator is subscribed unless it passes `subscribe: false`. `topic_add` subscribes the endpoint it adds unless it passes `subscribe: false`.
+
+### 20.4 Publish
+
+`publish {topic, body, ...}` takes the send parameters of section 7.3 without `to`, `reply_to`, `require_reply` and `live`, and with `kind` one of `message`, `request` or `status`. The server:
+
+1. Applies the send's own checks once, in the order of section 7.3: server-only fields, policy load, attachments (local topics only), judge, `client_id`, body, kind, data class, mime, ttl, credentials, thread, idempotency (keyed by publisher and `client_id`, hashing the topic in place of the recipients), hop, thread limit and daily cap. A publish counts as one message toward the daily cap and the tree rate, and toward the topic's own `topicPerMinute` (off by default; `rate_limited`). The topic must be visible (`not_found`) and the publisher allowed to publish (`scope_refused`).
+2. Selects every subscription that is not muted, is not the publisher's, and whose endpoint the topic still admits.
+3. Per subscriber, applies the scope decision from the publisher, then the per-recipient checks of section 7.3 check 20: pair pause, burst, pair rates, policy and inbox capacity. A failure refuses that subscriber alone.
+4. Stores the message once with `to` and `via` set to the topic address and the topic's next `seq`, one delivery per admitted subscriber, advances their cursors and the publisher's, keeps the message in retention, and wakes each subscriber as for any delivery (sections 8 and 19). A slow, full or unreachable subscriber never blocks another.
+
+The result:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `thread`, `hop` | Of the stored message. |
+| `topic`, `seq` | The topic address and the message's sequence in it. |
+| `reached` | Subscribers a live session holds. |
+| `queued` | Subscribers offline or hibernated now; their deliveries wait and wake them as section 19 says. |
+| `refused` | Subscribers a per-subscriber check refused. |
+| `refusals?` | `{address, code}` for each refused subscriber the publisher may see (section 10.8); the others count but are not named. |
+| `duplicate?`, `held?`, `redacted?` | As for `send`. A held publish reaches nobody until it is released, when it is published again. |
+
+Muted subscribers are counted in none of `reached`, `queued` and `refused`.
+
+Each delivery is an ordinary inbox message: `from` is the publisher, `to` and `via` are the topic address. A topic delivery carries no `relation`, so a publish is never a parent directive. A reply goes to the publisher alone, by the reply grant of section 10.4, never to the topic. A broker's `fleet` `message` event for a publish carries `via`.
+
+### 20.5 Methods
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `topic_create` | `topic`, `open?` (`true` for `all`, or an access level), `publish?`, `retain?`, `subscribe?` | TopicView | `invalid_params` (bad or taken name), `too_large`, `scope_refused` |
+| `topic_add` | `topic`, `endpoint`, `publish?`, `subscribe?` (default true), `remove?` | TopicView | `not_found`, `scope_refused`, `too_large` |
+| `topic_open` | `topic`, `to?` (`private`, `tree`, `group:<name>`, `org`, `all`), `publish?`, `retain?`; at least one | TopicView | `not_found`, `scope_refused`, `invalid_params`, `too_large` |
+| `topic_rm` | `topic` | `{removed}` | `not_found`, `scope_refused` |
+| `topics` | `topic?` | `{topics: TopicView[]}` | `not_found` |
+| `subscribe` | `topic`, `replay?` (`true` or a count) | `{topic, cursor, replayed}` | `not_found`, `too_large` |
+| `unsubscribe` | `topic` | `{unsubscribed}` | `not_found` |
+| `mute` | `topic`, `muted` | `{topic, muted}` | `not_found`, `invalid_params` (not subscribed) |
+| `publish` | section 20.4 | PublishResult | as `send`, `scope_refused` (restricted) |
+
+- `topic_add` requires the actor to be the human or to have authority over the endpoint (an orchestrator adds agents below it); adding an endpoint the access level does not admit, or giving `publish: true`, requires a steward. `remove: true` drops the member (a steward or an authority over it) and its subscription unless the access level still admits it.
+- TopicView: `topic`, `owner`, `access`, `publish`, `retain`, `seq`, `subscribers`, `created_at`, `last_at`, `rate_1m` (publishes in the last minute), `subscribed`, `may_publish`; for a subscriber also `muted`, `cursor` and `behind`; for a steward also `members` (`{address, publish}`).
+- On a broker, `topics` is also an observer method: the human at a terminal and an unscoped observer see every topic.
+
+### 20.6 Global topics on a hub
+
+A hub that serves topics keeps them per account, under the same rules, with mirrored endpoints keyed by endpoint id. Its fan-out delivers to each subscriber's machine through that machine's bridge, as for any hub delivery (section 14.2, Inbound). A hub sends the `deliver` notifications of one publish to one bridge together, and never closes a bridge for the burst of one publish. A bridge that falls behind receives the deliveries on its next `subscribe {after}`.
+
+A hub admits to a global topic only endpoints of machines whose bridge said `topics: true` in its `hello`, and the account's direct clients; an endpoint of any other machine is refused `invalid_params` by `topic_add` and `subscribe`, and is never sent a delivery with `via`.
+
+### 20.7 Contacts
+
+A global topic opened `all` admits the endpoints of contacts. A contact's endpoint subscribes through its own hub, which forwards the call to the topic's hub (`xtopic`); the topic's hub keeps that subscription under the contact account and the endpoint id its hub reported. Per publish, the topic's hub sends one `xtopic_deliver {topic, message, endpoints}` per contact account with subscribers, after its egress checks of section 14.5; the receiving hub applies its ingress checks of section 14.5 per endpoint and refuses each failing endpoint alone. The envelope's `from` is the contact form of section 14.5, `via` the topic address.
+
+### 20.8 Bridge
+
+A broker forwards every method on a global topic to its hub as `topic_forward {from, method, params, hop_floor?, tty?}`, where `from` is the caller's bare handle and `method` and `params` are the topic method and its parameters; `hop_floor` and `tty` are as for `forward` (section 14.2). The hub answers with that method's result. A bridge `hello` says `topics: true` when its broker serves topics. A broker linked to a hub that does not list `topics` refuses methods on a global topic `unavailable` and keeps serving local topics; a broker not linked to any hub answers them `not_found`.
+
+### 20.9 Compatibility
+
+The wire string stays `scp/1`. A version 1.0 broker or hub lists no `topics` capability and never sees a topic method or a `via` field from a version 1.1 peer: a 1.1 broker on a 1.0 hub serves only local topics, and a 1.1 hub never subscribes, adds or delivers a topic message to a machine whose bridge did not say `topics: true`.
+
+---
+
 ## Appendix A. Wire methods (local broker)
 
 "ep" is any bound endpoint connection; "hook" a transient hook connection; "obs" an observer; "tty" the human at a terminal. Endpoint views MAY carry optional runner metadata `{name, ref?, attach?, status?: {state, detail?, at}}`; peek results MAY carry the same `runner` field. These fields carry no credentials.
@@ -1812,8 +1917,17 @@ The results of `cloud_status` and `bridge_relink`, and the `file` members of the
 | `hold_show` | `id` | hold, `body?`, `redactions?` | `unauthorized`, `not_found` | tty |
 | `hold_release` | `id`, `redacted?` | SendResult | `unauthorized`, `not_found`, `invalid_params`, `policy_refused` | tty |
 | `hold_refuse` | `id`, `reason` | hold | `unauthorized`, `not_found`, `invalid_params` | tty |
+| `topic_create` | section 20.5 | TopicView | section 20.5 | ep, lineage obs, tty |
+| `topic_add` | section 20.5 | TopicView | section 20.5 | ep, lineage obs, tty |
+| `topic_open` | section 20.5 | TopicView | section 20.5 | ep, lineage obs, tty |
+| `topic_rm` | `topic` | `{removed}` | section 20.5 | ep, lineage obs, tty |
+| `topics` | `topic?` | `{topics}` | `not_found` | obs, ep |
+| `subscribe` | `topic`, `replay?` | `{topic, cursor, replayed}` | section 20.5 | ep |
+| `unsubscribe` | `topic` | `{unsubscribed}` | `not_found` | ep |
+| `mute` | `topic`, `muted` | `{topic, muted}` | `not_found`, `invalid_params` | ep |
+| `publish` | section 20.4 | PublishResult | as `send`, `scope_refused` | ep |
 
-Hub methods: client `hello`, `whoami`, `send`, `ask`, `ask_wait`, `inbox`, `ack`, `message`, `receipts`, `title`, `status`, `event`, `peers` and `leave` (of a direct client endpoint only, else `invalid_params`; a spawned worker is `scope_refused`); observer `list`, `snapshot`, `watch`, `log`, `machines`, `machines_rm`; bridge `mirror`, `forward`, `subscribe`, `ack`, `reject`, `event`, `local_events`, `list`, `watch`, and the optional `machine_wake` (sections 14 and 19.3).
+Hub methods: client `hello`, `whoami`, `send`, `ask`, `ask_wait`, `inbox`, `ack`, `message`, `receipts`, `title`, `status`, `event`, `peers` and `leave` (of a direct client endpoint only, else `invalid_params`; a spawned worker is `scope_refused`); observer `list`, `snapshot`, `watch`, `log`, `machines`, `machines_rm`; bridge `mirror`, `forward`, `subscribe`, `ack`, `reject`, `event`, `local_events`, `list`, `watch`, and the optional `machine_wake` (sections 14 and 19.3). A hub that lists `topics` also serves the client topic methods of section 20.5 and the bridge method `topic_forward` (section 20.8).
 
 ## Appendix B. Schemas
 
@@ -1871,7 +1985,8 @@ Hub methods: client `hello`, `whoami`, `send`, `ask`, `ask_wait`, `inbox`, `ack`
     "require_reply": { "const": true },
     "relation": { "enum": ["parent", "ancestor", "child"] },
     "parent_key": { "type": "string", "pattern": "^[0-9a-z]{6}$" },
-    "shown_at": { "type": "string", "format": "date-time" }
+    "shown_at": { "type": "string", "format": "date-time" },
+    "via": { "type": "string", "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$" }
   }
 }
 ```
@@ -1941,6 +2056,8 @@ Hub methods: client `hello`, `whoami`, `send`, `ask`, `ask_wait`, `inbox`, `ack`
 | `endpointRetireMax` | 1000 | `historicAfterS` | 3600 |
 
 **Other local values.** Line 256 KiB; partial line 30 s; 32 concurrent requests per connection; 4 MiB output buffer (the last three are defaults an embedding MAY change at broker start); title 64 characters; labels 16; `client_id` 128 characters; mime 64 characters; selectors per list 64; message short id 6 characters, suffix references at least 4.
+
+**Topics** (section 20). A broker or hub that lists `topics` reports these in `limits` too, each configurable: `topicPerMinute` null (off), `topicSubscribers` 1000 per topic, `topicsMax` 256 per broker or account, `topicRetainMax` 100.
 
 **Peek.** Ring 20 turns; store 2000 characters; read 600 (full 2000) per turn; 8 KiB total; 3 turns default, 10 maximum; `peekPairPerMinute` and `peekTargetPerHour` off by default; quote cut 40 characters against 50 bodies; `peek_who` 50 rows; `whoami` 5 rows; tool lists 20 names; raw turn input 65536 characters.
 
