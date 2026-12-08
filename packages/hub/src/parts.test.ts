@@ -17,7 +17,7 @@ describe("endpoint parts", () => {
     expect(parts.length).toBe(2)
     const seen = new Set<string>()
     for (const part of parts) {
-      for (const view of part) seen.add(view.address.slice(3))
+      for (const view of part) seen.add(view.address.replace(/^[a-z]+\//, ""))
       for (const view of part) {
         if (typeof view.parent_ep === "string") expect(seen.has(view.parent_ep)).toBe(true)
       }

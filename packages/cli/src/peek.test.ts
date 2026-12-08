@@ -62,10 +62,10 @@ describe("swarm peek", () => {
 
     const list = await swarm(["list", "--all", "--as", "pk-b"], env)
     expect(list.stdout).toMatch(/^ADDRESS .* PEEK *$/m)
-    expect(list.stdout).toMatch(/me\/pk-a .* local *$/m)
+    expect(list.stdout).toMatch(/local\/pk-a .* local *$/m)
     const peers = await swarm(["peers", "--all", "--as", "pk-b"], env)
     expect(peers.stdout).toMatch(/^ADDRESS .* PEEK *$/m)
-    expect(peers.stdout).toMatch(/me\/pk-a .* local *$/m)
+    expect(peers.stdout).toMatch(/local\/pk-a .* local *$/m)
     const listed = JSON.parse((await swarm(["list", "--all", "--json", "--as", "pk-b"], env)).stdout) as { endpoints: { address: string; peekable?: string }[] }
     expect(listed.endpoints.find((e) => e.address === "local/pk-a")!.peekable).toBe("local")
 

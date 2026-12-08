@@ -275,7 +275,7 @@ describe("swarm", () => {
     const sent = await swarm(["send", "b", "ping from a"], { SCP_NAME: "a", SCP_LABELS: "role=impl,lane=relay" })
     expect(sent.stdout).toEqual(
       expect.stringMatching(
-        /^sent msg_\S+ to me\/b\n {2}me\/b: delivered; it sees this at its next tool call or when its turn ends\n {2}swarm status [0-9a-z]{6} shows when it is read\n$/,
+        /^sent msg_\S+ to local\/b\n {2}local\/b: delivered; it sees this at its next tool call or when its turn ends\n {2}swarm status [0-9a-z]{6} shows when it is read\n$/,
       ),
     )
     const inbox = await swarm(["inbox", "--as", "b", "--harness", "codex", "--ack"])
@@ -570,14 +570,14 @@ describe("swarm", () => {
       const box = lines.indexOf("box-1")
       expect(lines.filter((line) => line === shortHostname() || line === "this machine")).toEqual([shortHostname()])
       expect(human).toBeGreaterThan(-1)
-      expect(lines[human]).toMatch(/^me\/ +(online|idle|offline) +-$/)
+      expect(lines[human]).toMatch(/^local\/ +(online|idle|offline) +-$/)
       expect(here).toBeGreaterThan(human)
       expect(box).toBeGreaterThan(here)
-      expect(lines.slice(here + 1, box)).toContainEqual(expect.stringMatching(/^ {4}me\/near +relay review +online +channels +- +\/elsewhere$/))
-      expect(lines.slice(here + 1, box)).toContainEqual(expect.stringMatching(/^ {4}me\/labelled +online +turn +- +\/elsewhere$/))
+      expect(lines.slice(here + 1, box)).toContainEqual(expect.stringMatching(/^ {4}local\/near +relay review +online +channels +- +\/elsewhere$/))
+      expect(lines.slice(here + 1, box)).toContainEqual(expect.stringMatching(/^ {4}local\/labelled +online +turn +- +\/elsewhere$/))
       expect(lines.slice(here + 1, box)).toContain("  claude-code")
       expect(lines[box + 1]).toBe("  codex")
-      expect(lines[box + 2]).toMatch(/^ {4}me\/far +online +turn +working: "say \\"hi\\"" +role=impl +~\/proj$/)
+      expect(lines[box + 2]).toMatch(/^ {4}local\/far +online +turn +working: "say \\"hi\\"" +role=impl +~\/proj$/)
       expect(list.stdout).not.toContain("machine=")
       const at = (JSON.parse((await swarm(["status", "--json"])).stdout).activity as { at: string; summary: string }[])
         .filter((row) => row.summary === "bun test")
@@ -603,7 +603,7 @@ describe("swarm", () => {
       await hook.request("event", { kind: "session_end" })
       await waker.hello({ observe: true, self: [harness] })
       await waker.request("wake", { via: "codex-app-server" })
-      expect((await swarm(["list", "--roots"])).stdout).toMatch(/^ +me\/woken-lane +idle +codex-app-server +-$/m)
+      expect((await swarm(["list", "--roots"])).stdout).toMatch(/^ +local\/woken-lane +idle +codex-app-server +-$/m)
       waker.close()
       await Bun.sleep(50)
       expect((await swarm(["list", "--roots"])).stdout).not.toContain("woken-lane")
@@ -650,13 +650,13 @@ describe("swarm", () => {
     const list = await swarm(["list"])
     expect(list.stdout).not.toContain("local/gone-agent")
     expect(list.stderr).toMatch(/\d+ offline hidden \(--all lists them\)/)
-    expect((await swarm(["list", "--all"])).stdout).toMatch(/\n {4}me\/gone-agent +offline/)
+    expect((await swarm(["list", "--all"])).stdout).toMatch(/\n {4}local\/gone-agent +offline/)
     expect((await swarm(["list", "--all"])).stderr).not.toContain("offline hidden")
     expect((await swarm(["list", "--tree"])).stdout).not.toContain("local/gone-agent")
     const set = await swarm(["set-title", "relay", "ux", "lane", "--as", "titled"])
     expect([set.code, set.stdout.trim()]).toEqual([0, "local/titled: title relay ux lane"])
     const mine = (await swarm(["list", "--as", "titled"])).stdout
-    expect(mine).toMatch(/\n {4}me\/titled \(you\) +relay ux lane +online /)
+    expect(mine).toMatch(/\n {4}local\/titled \(you\) +relay ux lane +online /)
     expect(mine.match(/\(you\)/g)).toHaveLength(1)
     expect((await swarm(["list", "--tree", "--as", "titled"])).stdout).toMatch(/\nme\/titled \(you\) +open +relay ux lane +online/)
     const peers = await swarm(["peers", "--as", "titled"])
@@ -745,7 +745,7 @@ describe("swarm", () => {
     await swarm(["set-status", "blocked", "ci", "--as", "nowed"])
     const set = await swarm(["set-now", "pass\n", "two", "--as", "nowed"])
     expect([set.code, set.stdout.trim()]).toEqual([0, 'local/nowed: blocked: "pass two"'])
-    expect((await swarm(["list", "--all", "--as", "watcher-now"])).stdout).toMatch(/\n {4}me\/nowed +docs +offline +turn +blocked: "pass two"/)
+    expect((await swarm(["list", "--all", "--as", "watcher-now"])).stdout).toMatch(/\n {4}local\/nowed +docs +offline +turn +blocked: "pass two"/)
     const peers = (await swarm(["peers", "--all", "--as", "watcher-now"])).stdout
     expect(peers).toMatch(/^ADDRESS +KIND +PRESENCE +TITLE +STATUS +ADMITTED BY$/m)
     expect(peers).toMatch(/\nme\/nowed +agent +offline +docs +blocked: "pass two" +\S/)
@@ -783,7 +783,7 @@ describe("swarm", () => {
     const sent = await swarm(["send", "reach-done", "one more"], { SCP_NAME: "reach-sender" })
     expect(sent.stdout.split("\n").slice(1)).toEqual(["  local/reach-done: its run ended; it will not see this unless it is started again", ""])
     const asked = await swarm(["ask", "reach-done", "still there?", "--wait", "0"], { SCP_NAME: "reach-sender" })
-    expect(asked.stderr).toMatch(/me\/reach-done(: its run ended; it will not see this unless it is started again| ended \(done\) without replying)/)
+    expect(asked.stderr).toMatch(/local\/reach-done(: its run ended; it will not see this unless it is started again| ended \(done\) without replying)/)
     expect(asked.stderr).not.toContain("sees the request on its next tool turn")
   })
 
@@ -1119,7 +1119,7 @@ describe("swarm, scopes", () => {
     expect((await swarm(["whoami"], { ...env, ...grant })).stdout.split("\n")[0]).toBe("local/kid (agent, cli)")
     const tree = await swarm(["list", "--tree", "--all", "--human"], env)
     expect(tree.stdout).toMatch(/\nme\/lead \(you\) +tree /)
-    expect(tree.stdout).toMatch(/\n {2}me\/kid /)
+    expect(tree.stdout).toMatch(/\n {2}local\/kid /)
     expect((await swarm(["peers"], env)).stderr).toContain("1 offline hidden (--all lists them)")
     expect((await swarm(["peers", "--all"], env)).stdout).toContain("local/kid")
     const why = await swarm(["why", "lead", "kid"], env)
@@ -1266,7 +1266,7 @@ describe("swarm, scopes", () => {
       expect(who.stdout.split("\n")[0]).toBe("local/kid2 (agent, cli)")
       expect(who.stdout).toMatch(/^bound +--as$/m)
     }
-    expect((await addresses()).filter((a) => /^me\/(kid2|lead)(-\d+)?$/.test(a)).sort()).toEqual(["local/kid2", "local/lead"])
+    expect((await addresses()).filter((a) => /^local\/(kid2|lead)(-\d+)?$/.test(a)).sort()).toEqual(["local/kid2", "local/lead"])
   })
 
   test("scope verbs check their arguments", async () => {
@@ -1345,7 +1345,7 @@ describe("swarm, leads and workers", () => {
     ])
     expect(await refused(wb3.request("send", { to: "main", body: "unasked" }))).toBe("not_found")
     const mine = await swarm(["list"], env)
-    expect(mine.stdout).toMatch(/me\/la3 \(you\)/)
+    expect(mine.stdout).toMatch(/local\/la3 \(you\)/)
     expect(mine.stdout).toContain("local/wa3")
     expect(mine.stdout).not.toContain("local/wb3")
   })
@@ -1637,7 +1637,7 @@ describe("swarm, from a hooks-only session's shell", () => {
     expect(who.stdout).toMatch(new RegExp(`^harness pid +${key.split(":")[1]}$`, "m"))
     expect(who.stdout).toMatch(/^bound +this shell's harness process$/m)
     expect(JSON.parse((await swarm(["whoami", "--json"], env)).stdout)).toMatchObject({ address: "local/claude-lane", bound: "lineage" })
-    expect((await swarm(["list"], env)).stdout).toMatch(/me\/claude-lane \(you\)/)
+    expect((await swarm(["list"], env)).stdout).toMatch(/local\/claude-lane \(you\)/)
     await peer.request("send", { to: "claude-lane", body: "first" })
     expect((await swarm(["inbox", "--keep"], env)).stdout).toContain("first")
     const acked = await swarm(["inbox", "--ack"], env)
@@ -1653,7 +1653,7 @@ describe("swarm, from a hooks-only session's shell", () => {
     expect((await swarm(["send", "peer", "from the session's shell", "--as", "local/claude-lane"], env)).code).toBe(0)
     const inbox = await peer.request<{ messages: { from: { address: string } }[] }>("inbox")
     expect(inbox.messages.map((m) => m.from.address)).toEqual(["local/claude-lane"])
-    expect(addresses().filter((a) => /^me\/claude-lane-\d+$/.test(a))).toEqual([])
+    expect(addresses().filter((a) => /^local\/claude-lane-\d+$/.test(a))).toEqual([])
   })
 
   test("ack --all goes past a full page of messages a background hook already showed", async () => {

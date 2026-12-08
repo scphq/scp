@@ -211,14 +211,14 @@ describe("mesh across real brokers", () => {
   test("send, receive and reply threads cross machines, with presence mirrored both ways", async () => {
     lead = await a.agent("lead")
     const review = await b.agent("review")
-    await until(async () => present(await a.listed("me/vm/review")), "vm/review online on laptop")
-    await until(async () => present(await b.listed("me/laptop/lead")), "laptop/lead online on vm")
+    await until(async () => present(await a.listed("team/vm/review")), "vm/review online on laptop")
+    await until(async () => present(await b.listed("team/laptop/lead")), "laptop/lead online on vm")
 
     const sent = await a.json<{ id: string; deliveries: { address: string }[] }>(["send", "--as", "lead", "vm/review", "please look at the parser"])
-    expect(sent.deliveries.map((delivery) => delivery.address)).toEqual(["me/vm/review"])
+    expect(sent.deliveries.map((delivery) => delivery.address)).toEqual(["team/vm/review"])
     const inbox = await review.request<Inbox>("inbox", { wait_s: 5 })
     const first = inbox.messages.find((message) => message.body.text === "please look at the parser")!
-    expect(first.from).toMatchObject({ address: "me/laptop/lead", machine: "laptop", auth: "account+bridge" })
+    expect(first.from).toMatchObject({ address: "team/laptop/lead", machine: "laptop", auth: "account+bridge" })
     await review.request("ack", { seqs: inbox.messages.map((message) => message.seq) })
 
     await b.ok(["reply", "--as", "review", first.id, "parser looks fine"])
@@ -226,17 +226,17 @@ describe("mesh across real brokers", () => {
       async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.body.text === "parser looks fine"),
       "the reply on laptop",
     )
-    expect(replied).toMatchObject({ kind: "reply", reply_to: sent.id, from: { address: "me/vm/review" } })
+    expect(replied).toMatchObject({ kind: "reply", reply_to: sent.id, from: { address: "team/vm/review" } })
     expect(replied.thread).toBe(first.thread)
     await lead.request("ack", { seqs: [replied.seq] })
 
     review.close()
-    await until(async () => (await a.listed("me/vm/review"))?.presence === "offline", "vm/review offline on laptop")
+    await until(async () => (await a.listed("team/vm/review"))?.presence === "offline", "vm/review offline on laptop")
   })
 
   test("ask waits for the answer from the other machine, and ask_wait picks it up later", async () => {
     const answerer = await b.agent("answerer")
-    await until(async () => present(await a.listed("me/vm/answerer")), "vm/answerer on laptop")
+    await until(async () => present(await a.listed("team/vm/answerer")), "vm/answerer on laptop")
     const asking = a.json<{ reply?: { body: { text: string } } }>(["ask", "--as", "lead", "vm/answerer", "what is 6 times 7", "--wait", "20"])
     const question = await until(
       async () => (await answerer.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.kind === "request"),
@@ -257,7 +257,7 @@ describe("mesh across real brokers", () => {
 
   test("an agent's rules on one machine gate senders on the other", async () => {
     const closed = await b.agent("closed")
-    await until(async () => present(await a.listed("me/vm/closed")), "vm/closed on laptop")
+    await until(async () => present(await a.listed("team/vm/closed")), "vm/closed on laptop")
     await closed.request("rules_set", { in: ["tree:descendants"] })
     const refused = await until(async () => {
       const sent = await a.swarm(["send", "--as", "lead", "vm/closed", "may I"])
@@ -270,16 +270,16 @@ describe("mesh across real brokers", () => {
   })
 
   test("a worker linked under an agent on the other machine shows under it and hands its result back", async () => {
-    const run = await b.swarm(["spawn", "--fg", "--under", "me/laptop/lead", "--name", "w1", "--", process.execPath, "--no-env-file", harness])
+    const run = await b.swarm(["spawn", "--fg", "--under", "team/laptop/lead", "--name", "w1", "--", process.execPath, "--no-env-file", harness])
     expect(run.stderr).toBe("")
     expect(run.code).toBe(0)
     const handback = await until(
-      async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.from.address === "me/vm/w1"),
+      async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.from.address === "team/vm/w1"),
       "w1's handback on laptop",
     )
-    expect(handback.body.text).toBe("worker me/vm/w1 finished (exit 0)\n\nresult from w1 under me/laptop/lead")
+    expect(handback.body.text).toBe("worker team/vm/w1 finished (exit 0)\n\nresult from w1 under team/laptop/lead")
     const shown = await until(async () => {
-      const row = await a.listed("me/vm/w1")
+      const row = await a.listed("team/vm/w1")
       return row?.status?.state === "done" ? row : undefined
     }, "vm/w1 done on laptop")
     expect(shown.parent).toBe("local/lead")
@@ -291,22 +291,22 @@ describe("mesh across real brokers", () => {
     })
     expect(spawned.stderr).toBe("")
     expect(spawned.code).toBe(0)
-    expect(spawned.stdout).toStartWith("w2 handed to runner vm: it starts on machine vm and shows under you as me/vm/w2;")
+    expect(spawned.stdout).toStartWith("w2 handed to runner vm: it starts on machine vm and shows under you as team/vm/w2;")
     const handback = await until(
-      async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.from.address === "me/vm/w2"),
+      async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.from.address === "team/vm/w2"),
       "w2's handback on laptop",
     )
-    expect(handback.body.text).toBe("worker me/vm/w2 finished (exit 0)\n\nresult from w2 under me/laptop/lead")
-    expect((await a.listed("me/vm/w2"))?.parent).toBe("local/lead")
+    expect(handback.body.text).toBe("worker team/vm/w2 finished (exit 0)\n\nresult from w2 under team/laptop/lead")
+    expect((await a.listed("team/vm/w2"))?.parent).toBe("local/lead")
   })
 
   test("a restarted peer relinks and messages flow again, while its endpoints show offline in between", async () => {
     const before = await b.agent("steady")
-    await until(async () => present(await a.listed("me/vm/steady")), "vm/steady on laptop")
+    await until(async () => present(await a.listed("team/vm/steady")), "vm/steady on laptop")
     await b.ok(["daemon", "stop"])
     before.close()
     await until(async () => !(await a.linkedTo("vm")), "laptop sees vm gone")
-    expect((await a.listed("me/vm/steady"))?.presence).toBe("offline")
+    expect((await a.listed("team/vm/steady"))?.presence).toBe("offline")
     const refused = await a.swarm(["send", "--as", "lead", "vm/steady", "anyone there"])
     expect(refused.code).not.toBe(0)
     expect(refused.stderr).toContain("not linked")
@@ -314,13 +314,13 @@ describe("mesh across real brokers", () => {
     await b.start()
     await until(() => a.linkedTo("vm"), "laptop relinked to vm")
     const back = await b.agent("back")
-    await until(async () => present(await a.listed("me/vm/back")), "vm/back on laptop")
+    await until(async () => present(await a.listed("team/vm/back")), "vm/back on laptop")
     await a.ok(["send", "--as", "lead", "vm/back", "welcome back"])
     const got = await until(
       async () => (await back.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.body.text === "welcome back"),
       "the message after the restart",
     )
-    expect(got.from.address).toBe("me/laptop/lead")
+    expect(got.from.address).toBe("team/laptop/lead")
   })
 
   test("a machine of another account with the same handle is refused and reaches nothing", async () => {
@@ -330,7 +330,7 @@ describe("mesh across real brokers", () => {
     const refused = await until(async () => (await c.live())?.mesh?.peers.find((peer) => peer.addr === a.addr && peer.last_error), "c refused by laptop")
     expect(refused.connected).toBe(false)
     expect(await a.linkedTo("other")).toBe(false)
-    expect(await a.listed("me/other/intruder")).toBeUndefined()
+    expect(await a.listed("team/other/intruder")).toBeUndefined()
     await c.agent("intruder")
     const sent = await c.swarm(["send", "--as", "intruder", "laptop/lead", "let me in"])
     expect(sent.code).not.toBe(0)

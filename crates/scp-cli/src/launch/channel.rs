@@ -584,8 +584,8 @@ mod tests {
     #[test]
     fn an_address_is_the_line_that_names_one() {
         assert_eq!(
-            address_in("handle: x\naddress: local/vm/x\nmore"),
-            Some("local/vm/x")
+            address_in("handle: x\naddress: me/vm/x\nmore"),
+            Some("me/vm/x")
         );
         assert_eq!(address_in("address: two words"), None);
         assert_eq!(address_in("no"), None);

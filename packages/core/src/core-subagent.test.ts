@@ -52,7 +52,7 @@ describe("subagent endpoints", () => {
     expect(again.created).toBeUndefined()
     expect(hook(9).endpoint.id).toBe(root.id)
     expect(core.placeLineage([key(30), key(9)])).toBe(root.id)
-    expect(core.placeLineage([key(30), key(9)], sub.endpoint.address.slice(3))).toBe(sub.endpoint.id)
+    expect(core.placeLineage([key(30), key(9)], sub.endpoint.address.replace(/^[a-z]+\//, ""))).toBe(sub.endpoint.id)
     const audit = core.log({}).find((row) => row.event === "claim" && row.detail.handle === "claude-app-gp-aceb")
     expect(audit?.detail).toMatchObject({ subagent: "general-purpose", parent: root.address, transient: true })
   })

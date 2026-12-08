@@ -120,7 +120,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
       const laptop = machine("roller");
       await laptop.start();
       await laptop.claim("ada");
-      await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob"), "desk/bob on the laptop");
+      await waitFor(async () => (await laptop.list()).some((e) => e.address === "acme/desk/bob"), "desk/bob on the laptop");
       const before = (await (await fetch(`${target.url}/v1/rollout`)).json()) as { id: string };
 
       await target.halt();
@@ -238,7 +238,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect(await m.brokerPid()).toBe(pid);
     await m.linked();
     await m.claim("kim");
-    await waitFor(async () => (await m.list()).some((e) => e.address === "me/desk/bob"), "desk/bob on kept");
+    await waitFor(async () => (await m.list()).some((e) => e.address === "acme/desk/bob"), "desk/bob on kept");
     const sent = await m.send("kim", "desk/bob", "still linked");
     await waitFor(async () => (await desk.inbox("bob", true)).some((e) => e.id === sent.id), "desk inbox");
     await desk.inbox("bob");
@@ -262,7 +262,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     await m.start();
     await m.claim("ada");
     await m.json(["hibernate", "--wake", "vm", "--ref", "box-42", "--as", "ada"]);
-    await waitFor(async () => (await desk.list()).some((e) => e.address === "me/sleeper/ada" && e.presence === "hibernated"), "hibernated mirror");
+    await waitFor(async () => (await desk.list()).some((e) => e.address === "acme/sleeper/ada" && e.presence === "hibernated"), "hibernated mirror");
     const sent = await desk.send("bob", "sleeper/ada", "PRIVATE-QUEUED-BODY");
     expect(sent.deliveries[0]).toMatchObject({ queued: true, hibernated: true });
     const woken = await waitFor(() => {
@@ -277,7 +277,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect(woken.env).toMatchObject({ SCP_WAKE_PROVIDER: "vm", SCP_WAKE_REF: "box-42", SCP_WAKE_HANDLE: "ada", SCP_WAKE_MESSAGE_ID: sent.id });
     expect(JSON.stringify(woken)).not.toContain("PRIVATE-QUEUED-BODY");
     await m.claim("ada");
-    await waitFor(async () => (await desk.list()).some((e) => e.address === "me/sleeper/ada" && e.presence === "online"), "resumed mirror");
+    await waitFor(async () => (await desk.list()).some((e) => e.address === "acme/sleeper/ada" && e.presence === "online"), "resumed mirror");
     expect((await m.inbox("ada")).filter((e) => e.id === sent.id)).toHaveLength(1);
   }, 60000);
 });

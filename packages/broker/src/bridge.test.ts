@@ -145,25 +145,25 @@ describe("bridge", () => {
     const review = await agent(b, "review", "codex")
     const listed = await waitFor(async () => {
       const { endpoints } = await impl.request<{ endpoints: { address: string; harness: string }[] }>("list")
-      return endpoints.find((e) => e.address === "me/b/review") ? endpoints : null
+      return endpoints.find((e) => e.address === "ada/b/review") ? endpoints : null
     }, "b/review on a")
-    expect(listed.find((e) => e.address === "me/b/review")!.harness).toBe("codex")
+    expect(listed.find((e) => e.address === "ada/b/review")!.harness).toBe("codex")
     expect(listed.some((e) => e.address === "local/impl")).toBe(true)
 
     const sent = await impl.request<{ id: string }>("send", { to: "b/review", body: "hello across" })
     const got = await review.request<Inbox>("inbox", { wait_s: 5 })
     expect(got.messages.map((m) => [m.id, m.body.text, m.from.address, m.from.auth, m.from.machine])).toEqual([
-      [sent.id, "hello across", "me/a/impl", "account+bridge", "a"],
+      [sent.id, "hello across", "ada/a/impl", "account+bridge", "a"],
     ])
     await review.request("ack", { seqs: [got.messages[0]!.seq] })
 
-    const asking = impl.request<{ id: string; reply?: Envelope }>("ask", { to: "me/b/review", body: "2+2?", wait_s: 10 })
+    const asking = impl.request<{ id: string; reply?: Envelope }>("ask", { to: "ada/b/review", body: "2+2?", wait_s: 10 })
     const request = (await review.request<Inbox>("inbox", { wait_s: 5 })).messages[0]!
     expect(request.kind).toBe("request")
     await review.request("send", { to: request.from.address, kind: "reply", reply_to: request.id, body: "4" })
     const answered = await asking
     expect(answered.reply?.body.text).toBe("4")
-    expect(answered.reply?.from.address).toBe("me/b/review")
+    expect(answered.reply?.from.address).toBe("ada/b/review")
 
     const observer = await RelayClient.connect(a.socket)
     cleanups.push(() => observer.close())
@@ -199,15 +199,15 @@ describe("bridge", () => {
     const app = await agent(a, "app")
     const lead = await agent(b, "lead")
     await app.request("rules_set", { in: [], out: [] })
-    const onB = (handle: string) => b.core.list({ all: true }).find((v) => v.address === `me/a/${handle}`)
+    const onB = (handle: string) => b.core.list({ all: true }).find((v) => v.address === `ada/a/${handle}`)
     await waitFor(() => onB("app"), "a/app on b")
-    await waitFor(() => a.core.list({ all: true }).find((v) => v.address === "me/b/lead"), "b/lead on a")
+    await waitFor(() => a.core.list({ all: true }).find((v) => v.address === "ada/b/lead"), "b/lead on a")
     const human = await RelayClient.connect(a.socket)
     cleanups.push(() => human.close())
     await human.hello({ human: true, tty: true })
     expect(await human.request("adopt", { endpoint: "app", parent: "b/lead" })).toMatchObject({
-      parent: "me/b/lead",
-      endpoint: { parent: "me/b/lead", depth: 0 },
+      parent: "ada/b/lead",
+      endpoint: { parent: "ada/b/lead", depth: 0 },
     })
     await waitFor(() => onB("app")?.parent === "local/lead", "a/app under lead on b")
     const hub = (fake.hub("ada") as unknown as { core: { list(f: { all: boolean }): { address: string; parent?: string | null }[] } }).core
@@ -226,7 +226,7 @@ describe("bridge", () => {
     const side = await RelayClient.connect(a.socket)
     cleanups.push(() => side.close())
     const joined = await side.hello({ transient: true, claim: { handle: "side", harness: "claude-code", session: "s-side" }, join: { under: "b/lead" } })
-    expect(joined.endpoint?.parent).toBe("me/b/lead")
+    expect(joined.endpoint?.parent).toBe("ada/b/lead")
     await waitFor(() => onB("side")?.parent === "local/lead", "a/side under lead on b")
 
     await human.request("unlink", { endpoint: "app" })
@@ -305,7 +305,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
 
@@ -336,7 +336,7 @@ describe("bridge", () => {
     cleanups.push(() => shim.close())
     await shim.hello({ claim })
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     type Injected = { messages: Envelope[]; offered: number[]; hold: string | null; unread: number }
@@ -358,7 +358,7 @@ describe("bridge", () => {
       const page = await hook<Injected>("inject", {})
       return page.messages.length ? page : null
     }, "the hook's offer")
-    expect(offered.messages.map((m) => [m.id, m.from.address, m.from.machine])).toEqual([[sent.id, "me/a/impl", "a"]])
+    expect(offered.messages.map((m) => [m.id, m.from.address, m.from.machine])).toEqual([[sent.id, "ada/a/impl", "a"]])
     expect(wrapMessage(offered.messages[0]!)).toContain("\nfrom a & &lt;/relay-message>\n</relay-message>")
     expect((await hook<Injected>("inject", {})).messages).toEqual([])
     expect(await hook<{ injected: number }>("injected", { seqs: offered.offered, hold: offered.hold })).toEqual({ injected: 1 })
@@ -368,7 +368,7 @@ describe("bridge", () => {
     expect((await shim.request<Inbox>("inbox", { offer: true })).messages).toEqual([])
     expect((await shim.request<Inbox>("inbox")).messages.map((m) => m.id)).toEqual([sent.id])
 
-    await shim.request("send", { to: "me/a/impl", kind: "reply", reply_to: sent.id, body: "read it" })
+    await shim.request("send", { to: "ada/a/impl", kind: "reply", reply_to: sent.id, body: "read it" })
     expect(await hook<Injected>("inject", { count: true })).toMatchObject({ unread: 0 })
   })
 
@@ -379,7 +379,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const first = await impl.request<{ id: string; duplicate?: boolean }>("send", { to: "b/review", body: "idempotent", client_id: "c-1" })
@@ -397,12 +397,12 @@ describe("bridge", () => {
     const coder = await agent(a, "coder", "codex")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await coder.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await coder.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const sent = await coder.request<{ id: string }>("send", { to: "b/review", body: "from codex" })
     const notice = await coder.request<Inbox>("inbox", { wait_s: 5 })
-    expect(notice.messages.map((m) => [m.kind, m.from.address])).toEqual([["status", "me/ada/relay"]])
+    expect(notice.messages.map((m) => [m.kind, m.from.address])).toEqual([["status", "ada/ada/relay"]])
     expect(notice.messages[0]!.body.text).toContain(`refused message ${sent.id} (policy_refused)`)
     expect((await review.request<Inbox>("inbox")).messages).toEqual([])
   })
@@ -414,7 +414,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const secret = `scp_${"s".repeat(24)}`
@@ -446,9 +446,9 @@ describe("bridge", () => {
     await watcher.request("watch")
     await review.request("event", { kind: "tool", tool: "Bash", summary: "bun test" })
     const seen = await waitFor(() => events.find((e) => e.type === "activity"), "b's activity on a")
-    expect(seen).toMatchObject({ type: "activity", machine: "b", endpoint: "me/b/review", kind: "tool", tool: "Bash", summary: "bun test" })
+    expect(seen).toMatchObject({ type: "activity", machine: "b", endpoint: "ada/b/review", kind: "tool", tool: "Bash", summary: "bun test" })
     const { activity } = await watcher.request<{ activity: { endpoint: string; tool: string }[] }>("snapshot")
-    expect(activity.map((row) => [row.endpoint, row.tool])).toContainEqual(["me/b/review", "Bash"])
+    expect(activity.map((row) => [row.endpoint, row.tool])).toContainEqual(["ada/b/review", "Bash"])
   })
 
   test("a second token naming a bound machine is refused and the bridge parks", async () => {
@@ -609,7 +609,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const hub = fake.hub("ada") as unknown as { bridgeMethod: (socket: unknown, method: string, params: unknown) => Promise<unknown> }
@@ -727,7 +727,7 @@ describe("bridge", () => {
     for (const handle of ["quiet", "hooked"]) {
       expect((await raw("forward", { from: handle, params: { to: "b/review", body: `from ${handle}` } })).error).toBeUndefined()
       const got = (await review.request<Inbox>("inbox", { wait_s: 5 })).messages
-      expect(got.map((m) => m.from.address)).toEqual([`me/a/${handle}`])
+      expect(got.map((m) => m.from.address)).toEqual([`ada/a/${handle}`])
       await review.request("ack", { seqs: [got[0]!.seq] })
       expect(await code(review.request("send", { to: `a/${handle}`, body: "a new thread" }))).toBeUndefined()
       expect(await code(review.request("send", { to: got[0]!.from.address, body: "to the sender's address" }))).toBeUndefined()
@@ -781,7 +781,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const raw = await rawSocket(fake, OTHER_TOKEN)
@@ -819,13 +819,13 @@ describe("bridge", () => {
       }
     }
     await hook("ended", "session_start")
-    await waitFor(async () => (await presence("me/a/ended")) === "online", "a/ended online on b")
+    await waitFor(async () => (await presence("ada/a/ended")) === "online", "a/ended online on b")
     await hook("ended", "session_end")
-    await waitFor(async () => (await presence("me/a/ended")) === "offline", "a/ended offline on b")
+    await waitFor(async () => (await presence("ada/a/ended")) === "offline", "a/ended offline on b")
     await hook("silent", "tool")
-    await waitFor(async () => (await presence("me/a/silent")) === "online", "a/silent online on b")
+    await waitFor(async () => (await presence("ada/a/silent")) === "online", "a/silent online on b")
     clock.now += (LIMITS.hookIdleS + 1) * 1000
-    await waitFor(async () => (await presence("me/a/silent")) === "offline", "a/silent offline on b once its hooks stopped")
+    await waitFor(async () => (await presence("ada/a/silent")) === "offline", "a/silent offline on b once its hooks stopped")
   })
 
   test("a wakeable endpoint whose waker lives stays idle on the hub and the other machines, and goes offline without a wake when the waker closes", async () => {
@@ -845,7 +845,7 @@ describe("bridge", () => {
     const hub = (fake.hub("ada") as unknown as { core: { list(f: { all: boolean }): EndpointView[] } }).core
     const hubView = () => hub.list({ all: true }).find((v) => v.address.endsWith("/lane"))
     const onHub = () => hubView()?.presence
-    const bView = async () => (await review.request<{ endpoints: EndpointView[] }>("list", { all: true })).endpoints.find((e) => e.address === "me/a/lane")
+    const bView = async () => (await review.request<{ endpoints: EndpointView[] }>("list", { all: true })).endpoints.find((e) => e.address === "ada/a/lane")
     const onB = async () => (await bView())?.presence
     await waitFor(async () => (await onB()) === "online", "a/lane online on b")
     clock.now += (LIMITS.hookIdleS + 1) * 1000
@@ -866,7 +866,7 @@ describe("bridge", () => {
     const b = await machine(fake, "b")
     const review = await agent(b, "review")
     const presence = async () =>
-      (await review.request<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints.find((e) => e.address === "me/a/gone")
+      (await review.request<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints.find((e) => e.address === "ada/a/gone")
         ?.presence
     const harness = Bun.spawn(["sleep", "30"])
     const client = await RelayClient.connect(a.socket)
@@ -894,7 +894,7 @@ describe("bridge", () => {
     await impl.hello({ claim: { handle: "impl", harness: "claude-code", cwd } })
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     await impl.request("send", { to: "b/review", body: "see the report", attachments: [{ kind: "path", path: join(cwd, "report.md") }] })
@@ -917,7 +917,7 @@ describe("bridge", () => {
     await watcher.request("watch")
     await review.request("event", { kind: "tool", tool: "Bash", summary: "cat ~/notes/plan.md" })
     const seen = await waitFor(() => events.find((e) => e.type === "activity"), "b's activity on a")
-    expect(seen).toMatchObject({ type: "activity", machine: "b", endpoint: "me/b/review", kind: "tool", tool: "Bash" })
+    expect(seen).toMatchObject({ type: "activity", machine: "b", endpoint: "ada/b/review", kind: "tool", tool: "Bash" })
     expect(seen.summary ?? null).toBeNull()
   })
 
@@ -928,7 +928,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const refused = await impl.request("send", { to: "b/review", body: "private notes", data_class: "private" }).catch((error: unknown) => error)
@@ -942,7 +942,7 @@ describe("bridge", () => {
     const c = await machine(fake, "c", { privateOk: true })
     const coder = await agent(c, "coder")
     await waitFor(
-      async () => (await coder.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/reply"),
+      async () => (await coder.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/reply"),
       "b/reply on c",
     )
     await coder.request("send", { to: "b/reply", body: "private notes", data_class: "private" })
@@ -974,7 +974,7 @@ describe("bridge", () => {
     await lead.request("title", { text: "the lead" })
     const review = await agent(b, "review")
     type Listed = { address: string; title: string | null; depth?: number | null; scope?: string }
-    const leadOnB = async () => (await review.request<{ endpoints: Listed[] }>("list")).endpoints.find((e) => e.address === "me/a/lead")
+    const leadOnB = async () => (await review.request<{ endpoints: Listed[] }>("list")).endpoints.find((e) => e.address === "ada/a/lead")
     const seen = await waitFor(async () => {
       const view = await leadOnB()
       return view?.title === "the lead" ? view : null
@@ -998,7 +998,7 @@ describe("bridge", () => {
     await lead.request("wake", { via: "channels" })
     const review = await agent(b, "review")
     const seen = await waitFor(async () => {
-      const view = (await review.request<{ endpoints: EndpointView[] }>("list")).endpoints.find((e) => e.address === "me/a/lead")
+      const view = (await review.request<{ endpoints: EndpointView[] }>("list")).endpoints.find((e) => e.address === "ada/a/lead")
       return view?.wake === "channels" ? view : null
     }, "a/lead's wake on b")
     expect(seen.wake).toBe("channels")
@@ -1011,7 +1011,7 @@ describe("bridge", () => {
     const b = await machine(fake, "b")
     const lead = await agent(a, "lead")
     const review = await agent(b, "review")
-    const leadOnB = async () => (await review.request<{ endpoints: { address: string }[] }>("list")).endpoints.find((e) => e.address === "me/a/lead")
+    const leadOnB = async () => (await review.request<{ endpoints: { address: string }[] }>("list")).endpoints.find((e) => e.address === "ada/a/lead")
     await waitFor(() => code(Promise.resolve().then(() => b.core.remoteEndpoint("a", "lead"))).then((refused) => refused === undefined), "a/lead mirrored to b")
     await waitFor(async () => !(await leadOnB()), "a/lead hidden from b by the policy")
     expect(await code(review.request("send", { to: "a/lead", body: "refused on b" }))).toBe("not_found")
@@ -1033,7 +1033,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     await human.request("send", { to: "b/review", body: "from my terminal" })
@@ -1045,14 +1045,14 @@ describe("bridge", () => {
       }, "both messages on b")
     ).messages
     expect(got.map((m) => [m.body.text, m.from.address, m.from.human])).toEqual([
-      ["from my terminal", "me/a/", true],
-      ["from an agent", "me/a/impl", undefined],
+      ["from my terminal", "ada/a/", true],
+      ["from an agent", "ada/a/impl", undefined],
     ])
-    expect(wrapMessage(got[0]!)).toContain(`from="me/a/me" human="true" harness="human" auth="account+bridge"`)
+    expect(wrapMessage(got[0]!)).toContain(`from="ada/a/me" human="true" harness="human" auth="account+bridge"`)
     expect(wrapMessage(got[1]!)).not.toContain("human=")
-    await review.request("send", { to: "me/a/me", body: "answer" })
+    await review.request("send", { to: "ada/a/me", body: "answer" })
     const answered = await human.request<Inbox>("inbox", { wait_s: 5 })
-    expect(answered.messages.map((m) => [m.body.text, m.from.address])).toEqual([["answer", "me/b/review"]])
+    expect(answered.messages.map((m) => [m.body.text, m.from.address])).toEqual([["answer", "ada/b/review"]])
   })
 
   test("an inject that keeps throwing is retried, then dead-lettered once: the sender gets a notice, one audit row, and later mail to the endpoint lands", async () => {
@@ -1062,7 +1062,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const admit = b.core.admit.bind(b.core)
@@ -1074,7 +1074,7 @@ describe("bridge", () => {
     }
     const sent = await impl.request<{ id: string }>("send", { to: "b/review", body: "poison" })
     const notice = await impl.request<Inbox>("inbox", { wait_s: 5 })
-    expect(notice.messages.map((m) => [m.kind, m.from.address])).toEqual([["status", "me/ada/relay"]])
+    expect(notice.messages.map((m) => [m.kind, m.from.address])).toEqual([["status", "ada/ada/relay"]])
     expect(notice.messages[0]!.body.text).toContain(`refused message ${sent.id} (dead_letter)`)
     expect(poisoned).toBe(3)
     const dead = b.core.log().filter((r) => r.event === "dead_letter")
@@ -1100,7 +1100,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     const review = await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     const admit = b.core.admit.bind(b.core)
@@ -1126,7 +1126,7 @@ describe("bridge", () => {
     const impl = await agent(a, "impl")
     await agent(b, "review")
     await waitFor(
-      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "me/b/review"),
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
       "b/review on a",
     )
     let attempts = 0
@@ -1142,7 +1142,7 @@ describe("bridge", () => {
     expect(b.core.log().some((r) => r.event === "dead_letter")).toBe(false)
   })
 
-  test("another member's machines show under the org handle, the member's own under local/, and both forms and local/ are accepted", async () => {
+  test("another member's machines show under the org handle, the member's own under it too, local/ is this machine, and me/ stays accepted", async () => {
     const tokens = { [TOKEN]: "member-a", [OTHER_TOKEN]: "member-b", [`hub-cred-${"e".repeat(32)}`]: "member-a" }
     const fake = startFakeHubServer({
       tokens: Object.fromEntries(Object.entries(tokens).map(([token, actor], i) => [token, { tokenId: `tok_${i}`, user: "scp-dev", actor }])),
@@ -1157,28 +1157,31 @@ describe("bridge", () => {
     const listed = await waitFor(async () => {
       const { endpoints } = await impl.request<{ endpoints: { address: string }[] }>("list")
       const addresses = endpoints.map((e) => e.address)
-      return addresses.includes("scp-dev/teammate-mac/review") && addresses.includes("me/desk/build") ? addresses : null
+      return addresses.includes("scp-dev/teammate-mac/review") && addresses.includes("scp-dev/desk/build") ? addresses : null
     }, "the other machines on laptop")
     expect(listed).toContain("local/impl")
+    expect(listed.filter((a) => a.startsWith("me/"))).toEqual([])
     const seen = await waitFor(async () => {
       const { endpoints } = await review.request<{ endpoints: { address: string }[] }>("list")
       return endpoints.some((e) => e.address === "scp-dev/laptop/impl") ? endpoints : null
     }, "laptop on teammate-mac")
     expect(seen.some((e) => e.address === "me/laptop/impl")).toBe(false)
 
-    for (const to of ["scp-dev/teammate-mac/review", "me/teammate-mac/review"]) await impl.request("send", { to, body: `via ${to}` })
+    for (const to of ["scp-dev/teammate-mac/review", "me/teammate-mac/review", "teammate-mac/review"]) await impl.request("send", { to, body: `via ${to}` })
     const got = await waitFor(async () => {
       const { messages } = await review.request<Inbox>("inbox", {})
-      return messages.length === 2 ? messages : null
+      return messages.length === 3 ? messages : null
     }, "both sends")
     expect(got.map((m) => [m.body.text, m.from.address])).toEqual([
       ["via scp-dev/teammate-mac/review", "scp-dev/laptop/impl"],
       ["via me/teammate-mac/review", "scp-dev/laptop/impl"],
+      ["via teammate-mac/review", "scp-dev/laptop/impl"],
     ])
+    expect(await code(impl.request("send", { to: "me/desk/build", body: "own device, old form" }))).toBeUndefined()
     await review.request("send", { to: "scp-dev/laptop/impl", body: "back" })
     const back = (await impl.request<Inbox>("inbox", { wait_s: 5 })).messages[0]!
     expect([back.body.text, back.from.address]).toEqual(["back", "scp-dev/teammate-mac/review"])
-    expect(await code(impl.request("send", { to: "local/impl", body: "self" }))).toBeUndefined()
+    for (const to of ["local/impl", "me/impl"]) expect(await code(impl.request("send", { to, body: "self" }))).toBeUndefined()
   })
 
   test("without a bridge, a remote address is not found", async () => {
@@ -1237,9 +1240,9 @@ describe("same-machine traffic", () => {
     const local = seen.filter((e) => e.type === "message" && e.local === true)
     for (const e of local) expect(Object.keys(e).sort()).toEqual(["at", "from", "id", "kind", "local", "machine", "thread", "to", "type"])
     expect(local.map((e) => [e.kind, e.from, e.to, e.machine])).toEqual([
-      ["message", "me/a/impl", ["me/a/review"], "a"],
-      ["request", "me/a/impl", ["me/a/review"], "a"],
-      ["reply", "me/a/review", ["me/a/impl"], "a"],
+      ["message", "ada/a/impl", ["ada/a/review"], "a"],
+      ["request", "ada/a/impl", ["ada/a/review"], "a"],
+      ["reply", "ada/a/review", ["ada/a/impl"], "a"],
     ])
     expect(local[0]!.id).toMatch(/^[0-9a-f]{32}$/)
     expect(local[0]!.id).not.toBe(sent.id)

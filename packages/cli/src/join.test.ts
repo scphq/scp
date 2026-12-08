@@ -268,7 +268,7 @@ describe("swarm join --under, adopt and unlink", () => {
     await ward.hello({ claim: { handle: "ward", harness: "codex" } })
     await human.request("adopt", { endpoint: "ward", parent: "orch" })
     const asked = await swarm("adopt", "ward")
-    expect(asked.stdout).toMatch(/^asked me\/ward to link under me\/app; it accepts with swarm link accept [a-z0-9]+\n$/)
+    expect(asked.stdout).toMatch(/^asked local\/ward to link under local\/app; it accepts with swarm link accept [a-z0-9]+\n$/)
     const { messages } = await ward.request<{ messages: { id: string; link?: { parent: string } }[] }>("inbox")
     expect(messages[0]?.link).toEqual({ parent: "local/app" })
     const cycle = await human.request("adopt", { endpoint: "orch", parent: "solo" }).catch((error: Error) => error.message)

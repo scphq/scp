@@ -273,7 +273,7 @@ describe("a row left behind by an older broker", () => {
     const { a, core, clock, dead, shim } = legacy()
     dead.add(a.pid)
     clock.now += (LIMITS.restartGraceS + 1) * 1000
-    const handle = core.whoami(a.hooks.id).address.slice(3)
+    const handle = core.whoami(a.hooks.id).address.replace(/^[a-z]+\//, "")
     expect(shim(70, { handle, harness_session: session(10) }).id).toBe(a.hooks.id)
   })
 })

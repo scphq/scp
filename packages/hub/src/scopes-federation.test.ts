@@ -32,7 +32,7 @@ function world() {
   hub.mirror("desk", views)
   broker.mirror(
     "desk",
-    views.map((v) => ({ ...v, address: `ada/desk/${v.address.slice(3)}` })),
+    views.map((v) => ({ ...v, address: `ada/desk/${v.address.replace(/^[a-z]+\//, "")}` })),
   )
   const fromHub = (from: string, to: string, extra: Record<string, unknown> = {}, tty?: boolean): Envelope => {
     const sent = hub.send(from, { to, body: "x", ...extra }, tty === undefined ? {} : { tty })

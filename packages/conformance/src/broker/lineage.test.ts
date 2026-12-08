@@ -384,7 +384,7 @@ brokerSuite("broker subagent handle bounds", (start) => {
     const root = "a".repeat(63);
     await broker.agent(root, "claude-code", {}, claim(1));
     const child = await broker.hook({ handle: root, ...claim(1), subagent: { id: "aceb553c19f223c70", type: "Some Plugin:Very-Long-Agent-Type-Name" } });
-    const handle = child.hello.endpoint!.address.slice(3);
+    const handle = child.hello.endpoint!.address.replace(/^[a-z]+\//, "");
     expect(handle.length).toBeLessThanOrEqual(58);
     expect(handle).toEndWith("a-some-aceb");
     const mixed = await broker.hook({ handle: root, ...claim(1), subagent: { id: "ABC_def12" } });

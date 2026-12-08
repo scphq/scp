@@ -108,7 +108,7 @@ describe("swarm mcp", () => {
       expect(textOf(await t1.call("relay_send", { to: "t2", body: "from t1" }))).toContain("to local/t2")
       const inbox = textOf(await t2.call("relay_inbox", { wait_s: 5 }))
       expect(inbox.startsWith(PREAMBLE)).toBe(true)
-      expect(inbox).toMatch(/<relay-message from="me\/t1" (relation="(parent|child)" )?harness="mcp"/)
+      expect(inbox).toMatch(/<relay-message from="local\/t1" (relation="(parent|child)" )?harness="mcp"/)
       const id = /id="(msg_[^"]+)"/.exec(inbox)![1]!
       await t2.call("relay_reply", { id, body: "back to t1" })
       const back = textOf(await t1.call("relay_inbox", { wait_s: 5 }))
@@ -231,7 +231,7 @@ describe("swarm mcp", () => {
     }
     const anonymous = spawnShim([], env)
     try {
-      expect(textOf(await anonymous.call("relay_whoami"))).not.toMatch(/address: me\/\n/)
+      expect(textOf(await anonymous.call("relay_whoami"))).not.toMatch(/address: local\/\n/)
     } finally {
       await anonymous.stop()
     }

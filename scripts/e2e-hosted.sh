@@ -182,11 +182,11 @@ done
 swarm b inbox --as bob --json >/dev/null 2>&1
 seen=""
 for _ in $(seq 1 "$WAIT_S"); do
-  swarm a list --as orch --all --json 2>/dev/null | grep -q "\"me/$MACHINE_B/bob\"" && seen=1 && break
+  swarm a list --as orch --all --json 2>/dev/null | grep -qE "\"[a-z0-9-]+/$MACHINE_B/bob\"" && seen=1 && break
   sleep 1
 done
-if [ -n "$seen" ]; then record "b visible to a" PASS "me/$MACHINE_B/bob"; else
-  record "b visible to a" FAIL "me/$MACHINE_B/bob not in a's list after ${WAIT_S}s"
+if [ -n "$seen" ]; then record "b visible to a" PASS "$MACHINE_B/bob"; else
+  record "b visible to a" FAIL "$MACHINE_B/bob not in a's list after ${WAIT_S}s"
   finish
 fi
 

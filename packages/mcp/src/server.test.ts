@@ -543,7 +543,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       const ended = await a.call("relay_send", { to: ["reach-peer-mcp", "local/"], body: "one more" })
       expect(textOf(ended).split("\n").slice(1)).toEqual([
         "local/reach-peer-mcp: its run ended; it will not see this unless it is started again",
-        expect.stringMatching(/^me\/( |$)/),
+        expect.stringMatching(/^local\/( |$)/),
       ])
       const unread = await a.call("relay_status", { id: sent.id.slice(-6) })
       expect(textOf(unread)).toBe(`${sent.id}:\nlocal/reach-peer-mcp: unread`)
@@ -1154,7 +1154,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       expect(textOf(await a.call("relay_set_now", { now: "  pass\n two " }))).toBe('local/now-mcp: blocked: "pass two"')
       expect(broker.core.list({ all: true }).find((e) => e.address === "local/now-mcp")!.status).toEqual({ state: "blocked", note: "pass two" })
       expect(textOf(await b.call("relay_list"))).toContain('local/now-mcp  claude-code  online  title "docs"  blocked: "pass two"')
-      expect(textOf(await b.call("relay_peers"))).toMatch(/me\/now-mcp {2}agent {2}online {2}title "docs" {2}blocked: "pass two" {2}\S/)
+      expect(textOf(await b.call("relay_peers"))).toMatch(/local\/now-mcp {2}agent {2}online {2}title "docs" {2}blocked: "pass two" {2}\S/)
       expect(textOf(await a.call("relay_set_now", { now: "x".repeat(LIMITS.noteChars + 1) }))).toStartWith("too_large: ")
       expect((await a.call("relay_set_now", {})).isError).toBe(true)
     } finally {
@@ -1190,7 +1190,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         expect(shown).not.toContain("local/gone-mcp")
         expect(shown).toMatch(/\d+ offline hidden \(all: true lists them\)/)
         const all = textOf(await a.call(tool, { all: true }))
-        expect(all).toMatch(/me\/gone-mcp +(codex|agent) +offline/)
+        expect(all).toMatch(/local\/gone-mcp +(codex|agent) +offline/)
         expect(all).not.toContain("offline hidden")
       }
     } finally {

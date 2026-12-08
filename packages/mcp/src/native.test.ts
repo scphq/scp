@@ -270,7 +270,7 @@ for (const broker of brokers) {
           const rules = textOf(await a.call("relay_rules", { action: "show" }))
           expect(rules).toStartWith("local/w-rules-a: scope ")
           expect(rules).toContain("\nrules in: ")
-          expect(textOf(await a.call("relay_peers"))).toMatch(/^me\/w-rules-b {2}agent {2}online/m)
+          expect(textOf(await a.call("relay_peers"))).toMatch(/^local\/w-rules-b {2}agent {2}online/m)
           expect(textOf(await a.call("relay_rules", { action: "why", to: "w-rules-b" }))).toStartWith("local/w-rules-a may message w-rules-b")
         } finally {
           await Promise.all([a.close(), b.close()])

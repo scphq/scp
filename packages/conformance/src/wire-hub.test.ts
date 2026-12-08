@@ -169,7 +169,7 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
       expect(full[0]).toMatchObject({ machine: "alpha", full: true, own: true });
       expect(full[0]!.endpoints).toHaveLength(2);
       for (const input of [root, child]) {
-        const address = `${account}/alpha/${input.address.slice(3)}`;
+        const address = `${account}/alpha/${input.address.replace(/^[a-z]+\//, "")}`;
         expect(full[0]!.endpoints.find((row) => row.address === address)).toMatchObject({ ...input, address, machine: "alpha" });
       }
       const updated = { ...root, title: "Updated worker" };

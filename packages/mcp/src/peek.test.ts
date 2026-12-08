@@ -123,7 +123,7 @@ describe.each(serverModes)("relay MCP peek tools (%s)", (mode) => {
       expect(text).toContain("REPLY-MARKER")
       expect(text.trimEnd().endsWith("</relay-peek>")).toBe(true)
 
-      expect(textOf(await a.call("relay_whoami"))).toMatch(/peeked by: me\/peek-b/)
+      expect(textOf(await a.call("relay_whoami"))).toMatch(/peeked by: local\/peek-b/)
       expect(textOf(await a.call("relay_peek", { who: true }))).toContain("local/peek-b")
 
       expect(textOf(await a.call("relay_set_peek", { on: false }))).toBe("local/peek-a: peek off")

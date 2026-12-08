@@ -54,7 +54,7 @@ test.skipIf(!supported)(
     `
     const result = spawnSync(node!, ["-e", parent], { env, encoding: "utf8", timeout: 60_000 })
     const { code, out } = JSON.parse(result.stdout) as { code: number; out: string }
-    expect([code, out]).toEqual([0, expect.stringMatching(/^me\/peer \(agent, cli\)[\s\S]*\nafter\n$/)])
+    expect([code, out]).toEqual([0, expect.stringMatching(/^local\/peer \(agent, cli\)[\s\S]*\nafter\n$/)])
   },
   180_000,
 )

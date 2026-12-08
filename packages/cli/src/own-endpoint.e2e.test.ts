@@ -198,7 +198,7 @@ describe("a subagent's shell", () => {
     const { out, code } = await session.shell(`${quoted(SELF)} --as orch-gp-a266 spawn --name sub-sol -- sh -c 'echo the-result'`)
     expect(code).toBe(0)
     expect(out).toMatch(
-      /^sub-sol started \(pid \d+\) and runs in the background: its result arrives as a relay message to me\/orch-gp-a266 by itself; steer it with swarm --as orch-gp-a266 send sub-sol <text>\n$/,
+      /^sub-sol started \(pid \d+\) and runs in the background: its result arrives as a relay message to local\/orch-gp-a266 by itself; steer it with swarm --as orch-gp-a266 send sub-sol <text>\n$/,
     )
     const read = await session.shell(`${quoted(SELF)} --as orch-gp-a266 inbox --json --wait 20`)
     expect(JSON.parse(read.out).messages).toMatchObject([

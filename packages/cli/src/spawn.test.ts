@@ -264,7 +264,7 @@ describe("swarm spawn", () => {
     const mount = nativeMount()
     const vars = call!.argv![mount.length + 1]!
     const overrides = [...mount, "-c", vars, "-c", "mcp_servers.scp.enabled=true", "-c", 'mcp_servers.scp.default_tools_approval_mode="approve"']
-    const steered = /^send one message\n\n\[swarm spawn: me\/lead, .* key="([0-9a-z]{6})"> blocks: .*\]$/s.exec(call!.argv!.at(-1)!)
+    const steered = /^send one message\n\n\[swarm spawn: local\/lead, .* key="([0-9a-z]{6})"> blocks: .*\]$/s.exec(call!.argv!.at(-1)!)
     expect(call!.argv).toEqual([...overrides, "exec", ...overrides, `send one message${steerNote("local/lead", steered![1]!)}`])
     expect(call!.argv!.join(" ")).not.toContain("krt_")
     expect(Object.values(call!.env!).join("\n")).not.toContain(steered![1]!)
@@ -423,9 +423,9 @@ describe("swarm spawn", () => {
       title: "muse worker",
       status: { state: "done", note: "exited 3" },
     })
-    expect(listed.endpoints.map((e) => e.address)).not.toContain(expect.stringMatching(/^me\/muse-/))
+    expect(listed.endpoints.map((e) => e.address)).not.toContain(expect.stringMatching(/^local\/muse-/))
     const shown = await swarm(["list", "--all"], env({ SCP_SESSION: "lead-session" }))
-    expect(shown.stdout).toMatch(/me\/wm1.*offline.*done.*exited 3/)
+    expect(shown.stdout).toMatch(/local\/wm1.*offline.*done.*exited 3/)
     expect(JSON.parse(readFileSync(`${record}.muse.argv`, "utf8"))).toEqual(["exec", "--contributor-mode", "off", "go"])
     await swarm(["spawn", "--fg", "--name", "wm2", "--", "muse", "exec", "--contributor-mode=on", "go"], env())
     expect(JSON.parse(readFileSync(`${record}.muse.argv`, "utf8"))).toEqual(["exec", "--contributor-mode=on", "go"])
@@ -962,9 +962,9 @@ describe("swarm spawn", () => {
       expect(argv.slice(exec + 1, resume).filter((word, i, all) => word !== "-c" && all[i - 1] !== "-c")).toEqual([])
       expect(argv).not.toContain("shot.png")
       expect(argv).not.toContain("do it")
-      expect(argv.at(-1)).toMatch(/<relay-message from="me\/lead" relation="parent" key="[0-9a-z]{6}"[^>]*>\nalso update the changelog\n<\/relay-message>/)
+      expect(argv.at(-1)).toMatch(/<relay-message from="local\/lead" relation="parent" key="[0-9a-z]{6}"[^>]*>\nalso update the changelog\n<\/relay-message>/)
       expect(argv.at(-1)).toEndWith("Your parent sent this after your last step: apply it now, then finish. If you already applied it, just finish.")
-      expect(handback).toMatch(/^worker me\/ws1 finished \(exit 0\)\n\nresumed 2\n\nyour steer [0-9a-z]{6} was read at \d\d:\d\d:\d\d$/)
+      expect(handback).toMatch(/^worker local\/ws1 finished \(exit 0\)\n\nresumed 2\n\nyour steer [0-9a-z]{6} was read at \d\d:\d\d:\d\d$/)
     })
 
     test("is resumed at most twice; a steer past that is reported not applied, with its text", async () => {
@@ -975,7 +975,7 @@ describe("swarm spawn", () => {
       expect(calls[2]!.at(-1)).toContain("steer two")
       expect(calls[2]!.at(-1)).not.toContain("steer one")
       expect(handback).toMatch(
-        /^worker me\/ws2 finished \(exit 0\)\n\nresumed 3\n\n(your steer [0-9a-z]{6} was read at \d\d:\d\d:\d\d\n){2}steer not applied: "steer three" \([0-9a-z]{6}, arrived (under 1|\d+) s before it exited, after its last step\)$/,
+        /^worker local\/ws2 finished \(exit 0\)\n\nresumed 3\n\n(your steer [0-9a-z]{6} was read at \d\d:\d\d:\d\d\n){2}steer not applied: "steer three" \([0-9a-z]{6}, arrived (under 1|\d+) s before it exited, after its last step\)$/,
       )
     })
 
@@ -984,18 +984,18 @@ describe("swarm spawn", () => {
       const none = await steered(["keep it short"])
       expect(none.calls).toHaveLength(1)
       expect(none.handback).toMatch(
-        /^worker me\/ws3 finished \(exit 0\)\n\nran 1\n\nsteer not applied: "keep it short" \([0-9a-z]{6}, arrived (under 1|\d+) s before it exited\)$/,
+        /^worker local\/ws3 finished \(exit 0\)\n\nran 1\n\nsteer not applied: "keep it short" \([0-9a-z]{6}, arrived (under 1|\d+) s before it exited\)$/,
       )
       const failed = await steered(["rename it"], { FAKE_SESSION: "019a-sess-4", FAKE_RESUME_EXIT: "3" })
       expect([failed.result.code, failed.calls.length]).toEqual([0, 2])
-      expect(failed.handback).toMatch(/^worker me\/ws4 finished \(exit 0\)\n\nran 1\n\nsteer not applied: "rename it" \(/)
+      expect(failed.handback).toMatch(/^worker local\/ws4 finished \(exit 0\)\n\nran 1\n\nsteer not applied: "rename it" \(/)
     })
 
     test("keeps its relay tools when resumed: its shim re-claims the worker's endpoint with the spent grant and sends as it", async () => {
       await inbox()
       const { shims, messages, handback } = await steered(["one more thing"], { FAKE_SESSION: "019a-sess-r", FAKE_RESUME_SEND: "1" })
       expect(shims.map((shim) => shim.result?.isError ?? false)).toEqual([false, false])
-      const name = /^worker (me\/ws\d+) /.exec(handback)![1]!
+      const name = /^worker (local\/ws\d+) /.exec(handback)![1]!
       expect(messages.filter((m) => m.body.text.startsWith("hello")).map((m) => [m.from.address, m.body.text])).toEqual([
         [name, "hello from the worker"],
         [name, "hello from the resumed worker"],

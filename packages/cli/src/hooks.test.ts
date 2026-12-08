@@ -586,7 +586,7 @@ for (const mode of hookModes)
           reader.releaseLock()
           shim.stdin.end()
           await shim.exited
-          return /address: (me\/[a-z0-9._-]+)/.exec(out)?.[1] ?? out
+          return /address: (local\/[a-z0-9._-]+)/.exec(out)?.[1] ?? out
         }
         expect(await hook(["claude"], { hook_event_name: "SessionStart", cwd: project, source: "startup" }, env)).toMatchObject({ code: 0 })
         const hooked = endpoint(broker.core.activity({ limit: 1 })[0]!.endpoint)!.id
@@ -626,7 +626,7 @@ for (const mode of hookModes)
           reader.releaseLock()
           shim.stdin.end()
           await shim.exited
-          return /address: (me\/[a-z0-9._-]+)/.exec(out)?.[1] ?? out
+          return /address: (local\/[a-z0-9._-]+)/.exec(out)?.[1] ?? out
         }
         const hooksFirst = { SCP_DIR: dir, SCP_SESSION: "race-hooks-first", CLAUDECODE: "1" }
         expect(await hook(["claude"], { hook_event_name: "SessionStart", cwd: project, source: "startup" }, hooksFirst)).toMatchObject({ code: 0 })

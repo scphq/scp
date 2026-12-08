@@ -458,24 +458,24 @@ mod tests {
     #[test]
     fn a_linked_handback_keeps_the_stderr_tail_of_a_failed_or_silent_run() {
         assert_eq!(
-            linked_handback_body("local/m/w", 0, "done", "warn"),
-            "worker local/m/w finished (exit 0)\n\ndone"
+            linked_handback_body("me/m/w", 0, "done", "warn"),
+            "worker me/m/w finished (exit 0)\n\ndone"
         );
         assert_eq!(
-            linked_handback_body("local/m/w", 0, "", "denied"),
-            "worker local/m/w exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied"
+            linked_handback_body("me/m/w", 0, "", "denied"),
+            "worker me/m/w exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied"
         );
         assert_eq!(
-            linked_handback_body("local/m/w", 0, "", ""),
-            "worker local/m/w exited without replying (exit 0)"
+            linked_handback_body("me/m/w", 0, "", ""),
+            "worker me/m/w exited without replying (exit 0)"
         );
         assert_eq!(
-            linked_handback_body("local/m/w", 2, "", "boom"),
-            "worker local/m/w exited without replying (exit 2)\n\nstderr (last 1 KB):\nboom"
+            linked_handback_body("me/m/w", 2, "", "boom"),
+            "worker me/m/w exited without replying (exit 2)\n\nstderr (last 1 KB):\nboom"
         );
         assert_eq!(
-            linked_handback_body("local/m/w", 1, "", ""),
-            "worker local/m/w exited without replying (exit 1)"
+            linked_handback_body("me/m/w", 1, "", ""),
+            "worker me/m/w exited without replying (exit 1)"
         );
         let long = "x".repeat(20_000);
         let body = linked_handback_body("local/w", 1, &long, "err");

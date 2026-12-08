@@ -233,7 +233,7 @@ function lane(options: { taken?: boolean; handle?: string; root?: boolean } = {}
   const old = shim(9, { harness_session: H, ...extra }).endpoint
   hook(9, { harness_session: H, ...extra })
   tool(old.id, 9, H)
-  const handle = old.address.slice(3)
+  const handle = old.address.replace(/^[a-z]+\//, "")
   core.title(old.id, "the lane")
   if (!options.root) core.adopt(HUMAN, { endpoint: handle, parent: "boss" })
   const grant = core.grant(self(old.id), { name: "w1" }).token

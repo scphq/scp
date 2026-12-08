@@ -28,8 +28,8 @@ describe.each(targetNames)("%s CLI conformance", (name) => {
     for (const machine of machines) machine.assertIsolated();
     await Promise.all([laptop.start(), desk.start()]);
     await Promise.all([laptop.claim("ada"), desk.claim("bob")]);
-    await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob"), "desk/bob discovery");
-    await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/ada"), "laptop/ada discovery");
+    await waitFor(async () => (await laptop.list()).some((e) => e.address === "acme/desk/bob"), "desk/bob discovery");
+    await waitFor(async () => (await desk.list()).some((e) => e.address === "acme/laptop/ada"), "laptop/ada discovery");
   }, 60000);
   afterAll(async () => {
     const results = await Promise.allSettled([...sockets.map((socket) => socket.close()), ...machines.map((machine) => machine.stop())]);
@@ -57,11 +57,11 @@ describe.each(targetNames)("%s CLI conformance", (name) => {
           mode: 0o755,
         },
       );
-      await vm.run(["claude", "--bg", "--name", "worker", "--under", "me/laptop/lead", "--", "work"], { PATH: `${bin}:${process.env.PATH}` });
+      await vm.run(["claude", "--bg", "--name", "worker", "--under", "acme/laptop/lead", "--", "work"], { PATH: `${bin}:${process.env.PATH}` });
       const args = readFileSync(join(vm.root, "claude-args"), "utf8").split("\n");
       const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"));
       const mount = config.mcpServers.scp as { command: string; args: string[]; env: Record<string, string> };
-      expect(mount.env).toMatchObject({ SCP_NAME: "worker", SCP_UNDER: "me/laptop/lead" });
+      expect(mount.env).toMatchObject({ SCP_NAME: "worker", SCP_UNDER: "acme/laptop/lead" });
       const id = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
       const daemon = {
         ...Object.fromEntries(Object.entries(vm.env).filter(([key]) => !key.startsWith("CLAUDE"))),
@@ -101,15 +101,15 @@ process.exit(await s.exited);`;
       }
       reader.releaseLock();
       expect(out).toContain("address: local/worker");
-      expect(out).toContain("not linked under me/laptop/lead (not_found");
+      expect(out).toContain("not linked under acme/laptop/lead (not_found");
       const local = async () => (await vm.list()).filter((e) => e.kind === "agent" && e.address.split("/").length === 2);
       expect((await local()).map((e) => [e.address, e.parent])).toEqual([["local/worker", null]]);
       gate.open();
       await vm.linked();
-      await waitFor(async () => (await local()).find((e) => e.address === "local/worker" && e.parent === "me/laptop/lead"), "vm worker linked", 30000);
+      await waitFor(async () => (await local()).find((e) => e.address === "local/worker" && e.parent === "acme/laptop/lead"), "vm worker linked", 30000);
       expect((await local()).map((e) => e.address)).toEqual(["local/worker"]);
-      expect((await local()).map((e) => [e.parent, e.depth])).toEqual([["me/laptop/lead", 0]]);
-      await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/vm/worker" && e.parent === "local/lead"), "laptop sees the child", 30000);
+      expect((await local()).map((e) => [e.parent, e.depth])).toEqual([["acme/laptop/lead", 0]]);
+      await waitFor(async () => (await laptop.list()).find((e) => e.address === "acme/vm/worker" && e.parent === "local/lead"), "laptop sees the child", 30000);
     } finally {
       if (session?.stdin && typeof session.stdin !== "number") session.stdin.end();
       await session?.exited;
@@ -120,28 +120,28 @@ process.exit(await s.exited);`;
     const sent = await laptop.send("ada", "desk/bob", "hello desk");
     expect(sent.deliveries).toHaveLength(1);
     const incoming = await waitFor(async () => (await desk.inbox("bob", true)).find((m) => m.id === sent.id), "desk inbox");
-    expect(incoming.from.address).toBe("me/laptop/ada");
+    expect(incoming.from.address).toBe("acme/laptop/ada");
     expect(incoming.body.text).toBe("hello desk");
     const reply = await desk.json<SendResult>(["reply", sent.id, "hello laptop", "--as", "bob"]);
     expect(reply.thread).toBe(sent.thread);
     const received = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.id === reply.id), "laptop reply");
     expect(received.thread).toBe(sent.thread);
-    expect(received.from.address).toBe("me/desk/bob");
+    expect(received.from.address).toBe("acme/desk/bob");
     expect(received.body.text).toBe("hello laptop");
     expect(received.reply_to).toBe(sent.id);
     await Promise.all([laptop.inbox("ada"), desk.inbox("bob")]);
   }, 60000);
   test("presence converges online, offline and online across a broker restart", async () => {
-    await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/desk/bob" && e.presence === "online"), "desk online");
+    await waitFor(async () => (await laptop.list()).find((e) => e.address === "acme/desk/bob" && e.presence === "online"), "desk online");
     await desk.stopBroker();
-    await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/desk/bob" && e.presence === "offline"), "desk offline");
+    await waitFor(async () => (await laptop.list()).find((e) => e.address === "acme/desk/bob" && e.presence === "offline"), "desk offline");
     await desk.start();
     await desk.claim("bob");
-    await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/desk/bob" && e.presence === "online"), "desk online again");
+    await waitFor(async () => (await laptop.list()).find((e) => e.address === "acme/desk/bob" && e.presence === "online"), "desk online again");
   }, 60000);
   test("queues once during broker outage and persists a queued delivery across relay restart", async () => {
     await desk.stopBroker();
-    await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob" && e.presence === "offline"), "desk disconnected");
+    await waitFor(async () => (await laptop.list()).some((e) => e.address === "acme/desk/bob" && e.presence === "offline"), "desk disconnected");
     const queued = await laptop.send("ada", "desk/bob", "queued once");
     await desk.start();
     await desk.claim("bob");
@@ -157,7 +157,7 @@ process.exit(await s.exited);`;
     await waitFor(async () => (await laptop.inbox("ada", true)).some((m) => m.id === relinked.id), "both bridges after restart");
     await laptop.inbox("ada");
     await desk.stopBroker();
-    await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob" && e.presence === "offline"), "desk disconnected again");
+    await waitFor(async () => (await laptop.list()).some((e) => e.address === "acme/desk/bob" && e.presence === "offline"), "desk disconnected again");
     const persisted = await laptop.send("ada", "desk/bob", "survives relay restart");
     await target.restart();
     await laptop.linked();
@@ -210,10 +210,10 @@ process.exit(await s.exited);`;
     );
     try {
       await waitFor(() => existsSync(ready), "worker start");
-      const remote = await waitFor(async () => (await laptop.list()).find((e) => e.address === "me/desk/worker" && e.parent === "local/ada"), "parent on laptop");
+      const remote = await waitFor(async () => (await laptop.list()).find((e) => e.address === "acme/desk/worker" && e.parent === "local/ada"), "parent on laptop");
       expect(remote.parent).toBe("local/ada");
       const local = (await desk.list()).find((e) => e.address === "local/worker");
-      expect(local?.parent).toBe("me/laptop/ada");
+      expect(local?.parent).toBe("acme/laptop/ada");
       const observer = await Wire.connect(target.url, (await target.mint("acme", "ada")).token);
       sockets.push(observer);
       const hello = await observer.hello({ bridge: true, machine: "parent-view" });
@@ -225,24 +225,24 @@ process.exit(await s.exited);`;
     }
     const result = await outcome;
     if ("error" in result) throw result.error;
-    expect(result.value).toMatchObject({ machine: "desk", address: "me/desk/worker", parent: "me/laptop/ada" });
-    const handback = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.from.address === "me/desk/worker"), "handback");
+    expect(result.value).toMatchObject({ machine: "desk", address: "acme/desk/worker", parent: "acme/laptop/ada" });
+    const handback = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.from.address === "acme/desk/worker"), "handback");
     expect(handback.kind).toBe("message");
     expect(handback.body.text).toContain("worker done");
     const listed = await laptop.json<{ endpoints: EndpointView[] }>(["list", "--all", "--as", "ada"]);
-    expect(listed.endpoints.find((e) => e.address === "me/desk/worker")?.runner).toMatchObject({
+    expect(listed.endpoints.find((e) => e.address === "acme/desk/worker")?.runner).toMatchObject({
       name: "desk",
       attach: "ssh desk -t tmux attach -t worker",
       status: { state: "stopped" },
     });
-    expect(await laptop.json(["end", "me/desk/worker", "--as", "ada"])).toMatchObject({ held: false, runner: { name: "desk", stop: "stopped" } });
+    expect(await laptop.json(["end", "acme/desk/worker", "--as", "ada"])).toMatchObject({ held: false, runner: { name: "desk", stop: "stopped" } });
     expect(await Bun.file(join(laptop.root, "runner-stop.json")).json()).toMatchObject({
       scp: 1,
       event: "stop",
       name: "worker",
       runner: "desk",
-      parent: "me/laptop/ada",
-      address: "me/desk/worker",
+      parent: "acme/laptop/ada",
+      address: "acme/desk/worker",
     });
     await laptop.inbox("ada");
   }, 60000);
@@ -251,8 +251,8 @@ process.exit(await s.exited);`;
     await direct.json(["whoami", "--as", "tester"], cloud);
     const sent = await direct.json<SendResult>(["send", "laptop/ada", "from cloud", "--as", "tester"], cloud);
     const incoming = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.id === sent.id), "cloud message");
-    expect(incoming.from.address).toBe("me/ci/tester");
-    await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/ci/tester"), "cloud endpoint");
+    expect(incoming.from.address).toBe("acme/ci/tester");
+    await waitFor(async () => (await laptop.list()).some((e) => e.address === "acme/ci/tester"), "cloud endpoint");
     const reply = await laptop.send("ada", "ci/tester", "back to cloud");
     const inbox = await direct.json<{ messages: Envelope[] }>(["inbox", "--as", "tester"], cloud);
     expect(inbox.messages.find((m) => m.id === reply.id)?.from.address).toBe("acme/laptop/ada");

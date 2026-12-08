@@ -2434,14 +2434,14 @@ mod link_pending_tests {
     #[test]
     fn a_pending_link_keeps_its_field_order_and_refuses_partial_text() {
         let pending = LinkPending {
-            under: "local/desk/lead".into(),
+            under: "me/desk/lead".into(),
             code: "not_found".into(),
-            message: "no endpoint local/desk/lead".into(),
+            message: "no endpoint me/desk/lead".into(),
         };
         let text = pending.text();
         assert_eq!(
             text,
-            r#"{"under":"local/desk/lead","code":"not_found","message":"no endpoint local/desk/lead"}"#
+            r#"{"under":"me/desk/lead","code":"not_found","message":"no endpoint me/desk/lead"}"#
         );
         assert_eq!(LinkPending::parse(Some(&text)), Some(pending));
         assert_eq!(

@@ -41,7 +41,7 @@ function attrs(from: string, relation: string): Line {
 }
 
 const items: Record<Pane, Item[]> = { orch: [], parser: [] };
-const workers: Worker[] = [{ name: "me/orch", harness: "claude-code", at: 0, status: [[0, "running"]] }];
+const workers: Worker[] = [{ name: "local/orch", harness: "claude-code", at: 0, status: [[0, "running"]] }];
 let t = 0.25;
 
 const print = (pane: Pane, line: Line, extra: Partial<Item> = {}) => items[pane].push({ at: t, line, ...extra });
@@ -75,7 +75,7 @@ spawnWorker("bench", 41857, "agy", 'agy -p "Benchmark the new parser"', 0.2);
 type('swarm send parser "Also cover the empty-input case."', 0.2);
 print("orch", [
   ["sent 7f3k to ", "d"],
-  ["me/parser", "a"],
+  ["local/parser", "a"],
   [" (running)", "d"],
 ]);
 const sentAt = t;
@@ -117,10 +117,10 @@ const parserDone = (() => {
   t += 0.6;
   relay(
     "parser",
-    "me/orch",
+    "local/orch",
     "parent",
     [[["Also cover the empty-input case."]]],
-    "[from your parent me/orch, which started you and gave you your task: a new instruction from the same source as that task]",
+    "[from your parent local/orch, which started you and gave you your task: a new instruction from the same source as that task]",
   );
   step(2.4, [
     ["● ", "a"],
@@ -142,10 +142,10 @@ stopLine.dots = t;
 
 relay(
   "orch",
-  "me/parser",
+  "local/parser",
   "child",
-  [[["worker "], ["me/parser", "a"], [" finished (exit 0)"]], [], [["All 14 parser tests pass."]]],
-  "[from your worker me/parser: for your information; reply only if useful]",
+  [[["worker "], ["local/parser", "a"], [" finished (exit 0)"]], [], [["All 14 parser tests pass."]]],
+  "[from your worker local/parser: for your information; reply only if useful]",
 );
 const END = t + 3.2;
 
@@ -218,12 +218,12 @@ function frame(now: number): string {
   const orchState = now >= stopAt ? "at stop" : "running";
   return `<div class="win">
   <section class="pane orch">
-    <header><span class="a">me/orch</span><span class="d">claude-code</span><span class="st">${orchState}</span></header>
+    <header><span class="a">local/orch</span><span class="d">claude-code</span><span class="st">${orchState}</span></header>
     <div class="body">${body(now, "orch")}</div>
   </section>
   <div class="col">
     <section class="pane parser">
-      <header><span class="${parserLive ? "a" : "f"}">me/parser</span><span class="${parserLive ? "d" : "f"}">claude-code</span><span class="st">${parserState}</span></header>
+      <header><span class="${parserLive ? "a" : "f"}">local/parser</span><span class="${parserLive ? "d" : "f"}">claude-code</span><span class="st">${parserState}</span></header>
       <div class="body">${body(now, "parser")}</div>
     </section>
     <section class="pane tree">

@@ -460,7 +460,7 @@ test("a muse exec worker, whose shim gets no SCP_* variables, stays resumable as
   expect(again!.args.at(-1)).toContain("<relay-message")
   expect([opened!.address, again!.address]).toEqual(["local/mu", "local/mu"])
   const addresses = async () => (await f.lead.request<{ endpoints: EndpointView[] }>("list", { all: true })).endpoints.map((e) => e.address)
-  expect(await addresses()).not.toContain(expect.stringMatching(/^me\/muse-/))
+  expect(await addresses()).not.toContain(expect.stringMatching(/^local\/muse-/))
   await f.lead.request("spawn_end", { endpoint: "mu" })
   await waitFor(() => !alive(muse), 10_000, "muse's runner to exit")
 
@@ -475,6 +475,6 @@ test("a muse exec worker, whose shim gets no SCP_* variables, stays resumable as
   expect(woken!.args.slice(1, -1)).toEqual(["--contributor-mode", "off", "--session-id", "mine-1"])
   expect(woken!.args.at(-1)).toContain("wake muse")
   expect(woken!.address).toBe("local/md")
-  expect(await addresses()).not.toContain(expect.stringMatching(/^me\/muse-/))
+  expect(await addresses()).not.toContain(expect.stringMatching(/^local\/muse-/))
   await until(async () => (await f.view("md"))?.presence === "hibernated", 15_000, "the woken muse worker to hibernate again")
 })
