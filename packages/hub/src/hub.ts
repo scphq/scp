@@ -1906,7 +1906,7 @@ export class RelayHub {
     const counts = { reached: result.reached, queued: result.queued, refused: result.refused }
     const sender = core.xsender(from)
     const now = this.now()
-    for (const { account, endpoints } of result.contacts) {
+    for (const { account, endpoints, muted } of result.contacts) {
       const refuse = () => (counts.refused += endpoints.length)
       const contact = link?.deliverTopic ? await link.contactByHandle(account) : null
       if (!link?.deliverTopic || !contact || contact.dir === "in" || !sender || !this.xcounters || !this.xkey) {
@@ -1971,7 +1971,7 @@ export class RelayHub {
       }
       const refund = this.xcounters.sent(contact, sender.remote, bucket, result.thread)
       try {
-        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints, message })
+        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints, ...(muted?.length ? { probe: muted } : {}), message })
         counts.reached += delivered.reached
         counts.queued += delivered.queued
         counts.refused += delivered.refused
@@ -1979,7 +1979,7 @@ export class RelayHub {
           core.dropContactSubscribers(
             result.topic,
             account,
-            delivered.gone.filter((id) => endpoints.includes(id)),
+            delivered.gone.filter((id) => endpoints.includes(id) || muted?.includes(id)),
           )
       } catch (error) {
         if (!(error instanceof RelayError) || error.code === "unavailable") refund()
@@ -2053,6 +2053,7 @@ export class RelayHub {
     }
     const counts: XTopicDelivered = { reached: 0, queued: 0, refused: 0 }
     const pending: string[] = []
+    for (const id of new Set(delivery.probe ?? [])) if (!core.xsender(id) && !gone.includes(id)) gone.push(id)
     const first = new TextEncoder().encode(JSON.stringify(envelopeFor(msg.body))).length
     for (const id of all) {
       const ok = admitted(id, first)
@@ -2065,9 +2066,11 @@ export class RelayHub {
       { ...msg, to: "topic/", reply_to: null },
       { side: "ingress", account: link.self.handle, peer: contact.peerHandle, peer_id: fromAccountId, topic: true },
     )
-    if (verdict.verdict !== "pass" && verdict.verdict !== "redact") return { ...counts, refused: counts.refused + pending.length }
+    if (verdict.verdict !== "pass" && verdict.verdict !== "redact")
+      return { ...counts, refused: counts.refused + pending.length, ...(gone.length ? { gone } : {}) }
     const body = verdict.verdict === "redact" ? verdict.body : msg.body
-    if (new TextEncoder().encode(body).length > XLIMITS.bodyBytes) return { ...counts, refused: counts.refused + pending.length }
+    if (new TextEncoder().encode(body).length > XLIMITS.bodyBytes)
+      return { ...counts, refused: counts.refused + pending.length, ...(gone.length ? { gone } : {}) }
     const envelope = envelopeFor(body)
     const message = JSON.stringify(envelope)
     const stored = new TextEncoder().encode(message).length

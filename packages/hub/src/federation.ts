@@ -395,11 +395,16 @@ export class FederatedCore extends RelayCore {
   protected override topicContacts(topic: TopicRow, sender: EndpointRow): { contacts: NonNullable<Published["contacts"]>; refused: number } {
     if (!this.topicMachines || topic.access !== "all") return { contacts: [], refused: 0 }
     const byAccount = new Map<string, string[]>()
+    const muted = new Map<string, string[]>()
     let refused = 0
-    for (const row of this.sql.all<{ account: string; peer: string; address: string }>(
-      `SELECT account, peer, address FROM topic_xsubs WHERE topic = ? AND muted = 0 ORDER BY at, peer`,
+    for (const row of this.sql.all<{ account: string; peer: string; address: string; muted: number }>(
+      `SELECT account, peer, address, muted FROM topic_xsubs WHERE topic = ? ORDER BY at, peer`,
       topic.id,
     )) {
+      if (row.muted === 1) {
+        muted.set(row.account, [...(muted.get(row.account) ?? []), row.peer])
+        continue
+      }
       const target = this.foreignAccount(row.address)
       if (!target || !this.crossAdmission(sender.id, "out", target).ok) {
         refused++
@@ -408,7 +413,15 @@ export class FederatedCore extends RelayCore {
       byAccount.set(row.account, [...(byAccount.get(row.account) ?? []), row.peer])
     }
     this.sql.all(`UPDATE topic_xsubs SET cursor = ? WHERE topic = ? AND muted = 0`, topic.seq + 1, topic.id)
-    return { contacts: [...byAccount].map(([account, endpoints]) => ({ account, endpoints })), refused }
+    const accounts = [...new Set([...byAccount.keys(), ...muted.keys()])]
+    return {
+      contacts: accounts.map((account) => ({
+        account,
+        endpoints: byAccount.get(account) ?? [],
+        ...(muted.has(account) ? { muted: muted.get(account)! } : {}),
+      })),
+      refused,
+    }
   }
 
   /** drops contact subscriptions their own hub reported gone: endpoints it no longer has */

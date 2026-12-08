@@ -757,7 +757,7 @@ export interface PublishResult {
 export type Published = PublishResult & {
   deliveries: SendResult["deliveries"]
   /** subscribers of contact accounts, by account, for the hub to deliver through its link: their ids on that account's hub */
-  contacts?: { account: string; endpoints: string[] }[]
+  contacts?: { account: string; endpoints: string[]; muted?: string[] }[]
 }
 
 export interface SendResult {

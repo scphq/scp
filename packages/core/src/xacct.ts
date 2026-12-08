@@ -157,6 +157,8 @@ export interface XTopicCall {
 export interface XTopicDelivery {
   topic: string
   endpoints: string[]
+  /** muted subscribers, sent nothing: the receiving hub reports those it no longer has in `gone` */
+  probe?: string[]
   /** the message, its `to` naming no endpoint: each recipient's own address goes in its envelope */
   message: Omit<XMessage, "to" | "reply_to" | "reply_grant" | "reply_grant_expires_at">
 }
@@ -173,13 +175,13 @@ export interface XTopicDelivered {
 export function parseXTopicDelivery(value: unknown): XTopicDelivery & { message: { kind: MessageKind } } {
   const bad = (what: string) => new RelayError("invalid_params", `the topic delivery's ${what} is not valid`)
   if (!value || typeof value !== "object" || Array.isArray(value)) throw bad("shape")
-  const { topic, endpoints, message } = value as Record<string, unknown>
+  const { topic, endpoints, message, probe } = value as Record<string, unknown>
   if (typeof topic !== "string" || topic.length > 160 || !/^[a-z0-9][a-z0-9-]{0,63}\/#[a-z0-9][a-z0-9._-]{0,62}$/.test(topic)) throw bad("topic")
-  if (!Array.isArray(endpoints) || endpoints.length < 1 || endpoints.length > 1000 || !endpoints.every((e) => typeof e === "string" && e.length <= 128))
-    throw bad("endpoints")
+  if (!Array.isArray(endpoints) || endpoints.length > 1000 || !endpoints.every((e) => typeof e === "string" && e.length <= 128)) throw bad("endpoints")
+  if (probe !== undefined && (!Array.isArray(probe) || probe.length > 1000 || !probe.every((e) => typeof e === "string" && e.length <= 128))) throw bad("probe")
   if (!message || typeof message !== "object") throw bad("message")
   const { to: _, ...parsed } = parseXMessage({ ...(message as Record<string, unknown>), to: "topic/", reply_to: null })
-  return { topic, endpoints: endpoints as string[], message: parsed }
+  return { topic, endpoints: endpoints as string[], ...(probe ? { probe: probe as string[] } : {}), message: parsed }
 }
 
 /** the cross-account caps; a deployment overrides any of them, and `Infinity` lifts a count cap */

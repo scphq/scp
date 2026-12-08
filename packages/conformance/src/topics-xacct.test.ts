@@ -188,4 +188,30 @@ describe.each(targetNames)("%s topics across accounts", (name) => {
       expect((await ok<{ topics: { subscribers: number }[] }>(a, "source", "topics", { topic: "a/#n" })).topics).toMatchObject([{ subscribers: 1 }]);
     });
   });
+
+  test("a muted contact subscriber its hub no longer has is dropped by the next publish", async () => {
+    await scenario(name, async ({ target, connect }) => {
+      const bridge = async (account: string, machine: string, endpoints: object[]) => {
+        const wire = await connect(account);
+        await wire.hello({ machine, bridge: true, topics: true });
+        await wire.result("mirror", { endpoints, full: true });
+        await wire.result("subscribe", { after: 0 });
+        return wire;
+      };
+      const a = await bridge("a", "alpha", [view("source")]);
+      const b = await bridge("b", "beta", [view("target")]);
+      const den = await bridge("b", "den", [view("quiet")]);
+      await target.contact("invite", "a", "b");
+      await target.contact("accept", "b", "a");
+      await ok(a, "source", "topic_create", { topic: "a/#m", open: "all", subscribe: false });
+      await ok(b, "target", "subscribe", { topic: "a/#m" });
+      await ok(den, "quiet", "subscribe", { topic: "a/#m" });
+      await ok(den, "quiet", "mute", { topic: "a/#m", muted: true });
+      const owner = await connect("b");
+      await owner.hello({ machine: "console", observe: true });
+      await owner.result("machines_rm", { name: "den" });
+      expect(await ok<Published>(a, "source", "publish", { topic: "a/#m", body: "x" })).toMatchObject({ reached: 1, refused: 0 });
+      expect((await ok<{ topics: { subscribers: number }[] }>(a, "source", "topics", { topic: "a/#m" })).topics).toMatchObject([{ subscribers: 1 }]);
+    });
+  });
 });
