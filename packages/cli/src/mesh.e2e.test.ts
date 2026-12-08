@@ -296,7 +296,7 @@ describe("mesh across real brokers", () => {
       async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((message) => message.from.address === "team/vm/w2"),
       "w2's handback on laptop",
     )
-    expect(handback.body.text).toBe("worker team/vm/w2 finished (exit 0)\n\nresult from w2 under team/laptop/lead")
+    expect(handback.body.text).toBe("worker team/vm/w2 finished (exit 0)\n\nresult from w2 under me/laptop/lead")
     expect((await a.listed("team/vm/w2"))?.parent).toBe("local/lead")
   })
 

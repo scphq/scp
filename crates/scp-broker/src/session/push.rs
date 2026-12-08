@@ -1593,7 +1593,10 @@ mod tests {
         assert!(exit["handback"].is_string());
         let result = stop(&mut core, main, false).await;
         assert_eq!(result["workers"], json!([]));
-        assert_eq!(texts(&result), ["worker local/w1 finished (exit 0)\n\ndone"]);
+        assert_eq!(
+            texts(&result),
+            ["worker local/w1 finished (exit 0)\n\ndone"]
+        );
         let again = core
             .dispatch(main, "spawn_exit", &map(json!({"grant":token,"code":0})))
             .await

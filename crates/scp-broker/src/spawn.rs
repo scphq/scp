@@ -27,6 +27,11 @@ fn printable(value: &str, max: usize, allow_space: bool) -> bool {
         })
 }
 
+/// how a via record stores its worker's address, whatever user part the runner wrote: the form every version reads
+fn via_key(remote: &str) -> String {
+    format!("me/{remote}")
+}
+
 /// a runner's `{address, machine, ref?, attach?}` for worker `name`; a field that looks like a credential is dropped
 pub fn runner_reply(value: &Value, name: &str) -> Option<Map<String, Value>> {
     let machine = value.get("machine")?.as_str()?;
@@ -106,9 +111,14 @@ impl Core {
                 .filter(|_| keep)
                 .map_or(SqlValue::Null, |v| SqlValue::Text(v.into()))
         };
+        let address = reply
+            .get("machine")
+            .and_then(Value::as_str)
+            .filter(|_| has_address)
+            .map_or(SqlValue::Null, |machine| SqlValue::Text(via_key(&format!("{machine}/{name}"))));
         self.store.all("INSERT OR REPLACE INTO spawn_via (spawner, name, runner, address, machine, ref, attach, created_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)", &[
             SqlValue::Text(id.into()), SqlValue::Text(name.into()), SqlValue::Text(runner.into()),
-            field("address", has_address), field("machine", has_address), field("ref", true), field("attach", true),
+            address, field("machine", has_address), field("ref", true), field("attach", true),
             SqlValue::Int(now_ms().max(previous + 1)),
         ]).await?;
         Ok(json!({"recorded": true}))
@@ -131,14 +141,14 @@ impl Core {
 
     /// the via record of a worker its runner started on another machine, under the record's spawner; a worker of this machine has none
     pub(crate) async fn via_for(&self, row: &Row) -> Result<Option<Row>, RpcError> {
-        if self.local_row(row) {
+        let Some(remote) = text(row, "remote").filter(|r| !crate::bridge::is_foreign(r)) else {
             return Ok(None);
-        }
+        };
         for record in self
             .store
             .all(
                 "SELECT * FROM spawn_via WHERE address = ? ORDER BY created_at DESC",
-                &[SqlValue::Text(crate::views::address(row))],
+                &[SqlValue::Text(via_key(remote))],
             )
             .await?
         {

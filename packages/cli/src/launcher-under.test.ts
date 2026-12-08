@@ -97,7 +97,7 @@ test("background mount retains explicit placement and its claim links across bro
     const observer = await connect(b)
     await observer.hello({ observe: true })
     type Listed = { endpoints: { address: string; parent: string | null }[] }
-    await until(async () => (await observer.request<Listed>("list", { all: true })).endpoints.find((e) => e.address === "me/laptop/lead"))
+    await until(async () => (await observer.request<Listed>("list", { all: true })).endpoints.find((e) => e.address === "account/laptop/lead"))
     const deps = { connect: async () => RelayClient.connect(b.socket) }
     expect(await attribute("pi", { under: "me/vm/lead" }, {}, root, () => {}, deps)).toEqual({ env: { SCP_UNDER: "local/lead" }, parent: "local/lead" })
     await expect(attribute("pi", { under: "me/laptop/lead" }, {}, root, () => {}, { connect: async () => RelayClient.connect(solo.socket) })).rejects.toThrow(
@@ -139,9 +139,9 @@ test("background mount retains explicit placement and its claim links across bro
     expect(bgMount({ ...env, SCP_UNDER: "me/laptop/lead" }, "worker").env).toMatchObject({ SCP_UNDER: "me/laptop/lead" })
     const child = await connect(b)
     await child.hello({ claim: { handle: mountEnv.SCP_NAME, harness: "claude-code", under: mountEnv.SCP_UNDER } })
-    expect(b.core.list({ all: true }).find((e) => e.address === "local/worker")?.parent).toBe("me/laptop/lead")
+    expect(b.core.list({ all: true }).find((e) => e.address === "local/worker")?.parent).toBe("account/laptop/lead")
     const remote = await until(async () =>
-      (await lead.request<Listed>("list", { all: true })).endpoints.find((e) => e.address === "me/vm/worker" && e.parent === "local/lead"),
+      (await lead.request<Listed>("list", { all: true })).endpoints.find((e) => e.address === "account/vm/worker" && e.parent === "local/lead"),
     )
     expect(remote.parent).toBe("local/lead")
   } finally {

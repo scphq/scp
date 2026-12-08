@@ -5860,7 +5860,7 @@ export class RelayCore {
       me.id,
       params.name,
       params.runner,
-      hasAddress ? reply.address : null,
+      hasAddress ? viaKey(`${reply.machine}/${params.name}`) : null,
       hasAddress ? reply.machine : null,
       reply.ref ?? null,
       reply.attach ?? null,
@@ -5879,7 +5879,13 @@ export class RelayCore {
   }
 
   private viaFor(row: EndpointRow): ViaRecord | undefined {
-    return this.viaAt(this.address(row)).find((r) => this.viaOwned(row, r))
+    const remote = this.remoteKey(row)
+    return remote === null ? undefined : this.viaAt(viaKey(remote)).find((r) => this.viaOwned(row, r))
+  }
+
+  /** `<machine>/<handle>` of a row of another machine of this account, null for any other row */
+  protected remoteKey(_row: EndpointRow): string | null {
+    return null
   }
 
   /** the spawn_via records of `address`, newest first; a read pass reads the table once */
@@ -7717,6 +7723,9 @@ function groupNames(value: unknown, where: string): string[] {
 
 /** a recipient briefly offline (a script between `inbox --wait` polls, a reconnecting shim) is not taken as ended before this long, unless its session ended */
 const ASK_ENDED_GRACE_MS = 10_000
+
+/** how a via record stores its worker's address, whatever user part the runner wrote: the form every version reads */
+const viaKey = (remote: string): string => `me/${remote}`
 
 /** preset and relation words a bare selector must not silently turn into `ep:<word>` */
 const RESERVED_WORDS = new Set(["open", "none", "tree", "parent", "self", "root", "children", "descendants", "ancestors", "siblings", "human", "me"])

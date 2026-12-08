@@ -380,7 +380,9 @@ mod tests {
             "local/a admin of group g since t (stale: granted on an earlier group of that name)"
         );
         assert_eq!(
-            seen_line(&parse(r#"{"at":"t","by":"local/a","auth":"tree","turns":1}"#)),
+            seen_line(&parse(
+                r#"{"at":"t","by":"local/a","auth":"tree","turns":1}"#
+            )),
             "t local/a (tree) 1 turn"
         );
     }

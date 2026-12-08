@@ -446,7 +446,9 @@ mod tests {
     #[test]
     fn relay_spans_quotes_and_clip() {
         assert_eq!(
-            strip_relay_spans("before <relay-message from=\"local/z\">private</relay-message> after"),
+            strip_relay_spans(
+                "before <relay-message from=\"local/z\">private</relay-message> after"
+            ),
             format!("before {OMITTED} after")
         );
         assert_eq!(

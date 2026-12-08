@@ -418,7 +418,9 @@ fn pointers_nudges_and_intros() {
     assert!(
         intro_text("local/orch", Some("ab12cd")).contains("(relation=\"parent\", key=\"ab12cd\")")
     );
-    assert!(intro_text("local/\u{1b}orch", Some("BAD")).starts_with("swarm: local/orch started you"));
+    assert!(
+        intro_text("local/\u{1b}orch", Some("BAD")).starts_with("swarm: local/orch started you")
+    );
     assert!(intro_text("local/orch", None).contains("(relation=\"parent\")"));
     assert_eq!(
         subagent_intro("local/x-1"),
@@ -1158,8 +1160,9 @@ async fn a_subagent_hears_its_address_once_and_takes_its_own_mail() {
     let ran = case.run().await;
     let context = ran.context();
     assert!(
-        context
-            .starts_with("swarm: you are a subagent with your own relay address local/orch-explore;")
+        context.starts_with(
+            "swarm: you are a subagent with your own relay address local/orch-explore;"
+        )
     );
     assert!(context.contains("done-42"));
     let hello = ran.sent("hello");

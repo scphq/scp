@@ -108,7 +108,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     const view = await status(m);
     expect(view.file).toBe(join(m.env.XDG_CONFIG_HOME!, "scp", "cloud.json"));
     expect(view.config).toEqual({ bridge: true, machine: "laptop", url: origin });
-    expect(Object.keys(view.broker).sort()).toEqual(["connected", "enabled", "last_error", "machine", "rollout", "since", "state", "url"]);
+    expect(Object.keys(view.broker).sort()).toEqual(["account", "connected", "enabled", "last_error", "machine", "rollout", "since", "state", "url"]);
     expect(view.broker).toMatchObject({ enabled: true, machine: "laptop", url: origin, connected: true, state: "linked", rollout: null, last_error: null });
     expect(view.broker.since).toMatch(ISO);
     expect(Date.parse(view.broker.since!)).toBeLessThanOrEqual(Date.now());

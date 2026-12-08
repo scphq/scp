@@ -357,7 +357,10 @@ fn default_reach_and_unlisted_direction() {
     let root = node("other", &[]);
     let child = node("x", &["other"]);
     let world = World::default();
-    assert_eq!(admits(&world, &e, In, &child, None).why, "in(local/e) is open");
+    assert_eq!(
+        admits(&world, &e, In, &child, None).why,
+        "in(local/e) is open"
+    );
     assert_eq!(
         admits(&world, &e, Out, &root, None).why,
         "out(local/e) has the default reach"

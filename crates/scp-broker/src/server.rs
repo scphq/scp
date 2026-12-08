@@ -1040,7 +1040,10 @@ mod tests {
         for (id, method) in methods.iter().enumerate() {
             let answer = call(&mut human, 10 + id as u64, method, json!({})).await;
             let result = answer.get("result").expect("a listing");
-            assert!(result.to_string().contains("local/late"), "{method}: {answer}");
+            assert!(
+                result.to_string().contains("local/late"),
+                "{method}: {answer}"
+            );
             let fresh = {
                 let mut core = core.lock().await;
                 core.read_listing(conn, method, &none).await.expect(method)

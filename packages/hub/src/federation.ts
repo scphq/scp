@@ -457,6 +457,11 @@ export class FederatedCore extends RelayCore {
     return `${this.account || (isLocalUser(this.user) ? "me" : this.user)}/${remote}`
   }
 
+  protected override remoteKey(row: EndpointRow): string | null {
+    const remote = (row as FederatedRow).remote
+    return remote && !isForeign(remote) ? remote : null
+  }
+
   protected override ownMemberRow(row: EndpointRow): boolean {
     const remote = (row as FederatedRow).remote
     return !remote || (!isForeign(remote) && !this.others.has(machinePart(remote)))

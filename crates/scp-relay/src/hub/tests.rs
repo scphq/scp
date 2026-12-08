@@ -206,8 +206,7 @@ async fn mirror_sync_rename_placement_and_scope_caps() {
         )
         .await;
     assert!(renamed.get("error").is_none());
-    let root =
-        json!({"address":"local/root","kind":"agent","presence":"online","parent_ep":null,"depth":0});
+    let root = json!({"address":"local/root","kind":"agent","presence":"online","parent_ep":null,"depth":0});
     let child = json!({"address":"local/child","kind":"agent","presence":"online","parent_ep":"root","depth":15,"tree":"fake"});
     hub.call(
         &account,

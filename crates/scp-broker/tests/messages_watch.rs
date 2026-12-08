@@ -164,6 +164,9 @@ async fn watch_snapshot_scopes_endpoints_activity_and_unread_before_limiting() {
     let snapshot = test.core.watch(terminal).await.expect("terminal snapshot");
     assert!(snapshot["endpoints"].as_array().expect("endpoints").len() >= 3);
     assert_eq!(snapshot["activity"].as_array().expect("activity").len(), 2);
-    assert_eq!(snapshot["unread"], json!({"local/renamed":1,"local/recipient":1}));
+    assert_eq!(
+        snapshot["unread"],
+        json!({"local/renamed":1,"local/recipient":1})
+    );
     test.close().await;
 }

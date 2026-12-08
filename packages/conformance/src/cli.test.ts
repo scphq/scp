@@ -241,8 +241,8 @@ process.exit(await s.exited);`;
       event: "stop",
       name: "worker",
       runner: "desk",
-      parent: "acme/laptop/ada",
-      address: "acme/desk/worker",
+      parent: "me/laptop/ada",
+      address: "me/desk/worker",
     });
     await laptop.inbox("ada");
   }, 60000);

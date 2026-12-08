@@ -1017,8 +1017,15 @@ mod tests {
             claude_argv(&w(&["--name", "me"])),
             Err(usage("--name \"me\" is not a valid agent handle"))
         );
-        let parsed =
-            claude_argv(&w(&["--as", "local/lead", "--name", "x", "--model", "opus"])).unwrap();
+        let parsed = claude_argv(&w(&[
+            "--as",
+            "local/lead",
+            "--name",
+            "x",
+            "--model",
+            "opus",
+        ]))
+        .unwrap();
         assert_eq!(
             (parsed.name.as_deref(), parsed.args),
             (Some("x"), w(&["--model", "opus"]))
