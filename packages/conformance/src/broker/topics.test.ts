@@ -174,6 +174,99 @@ brokerSuite("broker topics", (start) => {
     expect(await texts(la)).toEqual(["x"]);
   });
 
+  test("a subscriber the publisher cannot see is counted but not named, and a policy refusal counts for its subscriber alone", async () => {
+    const broker = await start({ policy: { rules: [{ match: "ep:main", send_to: ["ep:wa", "ep:other"] }] } });
+    const { main, la, wa, other } = await fleet(broker);
+    await la.request("topic_create", { topic: "local/#h", open: "org" });
+    await other.request("subscribe", { topic: "local/#h" });
+    await other.request("rules_set", { in: ["ep:main"] });
+    const hidden = await publish(wa, "local/#h", "x");
+    expect(hidden).toMatchObject({ reached: 1, refused: 1 });
+    expect(hidden).not.toHaveProperty("refusals");
+    await wa.request("subscribe", { topic: "local/#h" });
+    const policed = await publish(main, "local/#h", "y");
+    expect(policed).toMatchObject({ reached: 2, refused: 1, refusals: [{ address: "me/la", code: "policy_refused" }] });
+    expect(await texts(wa)).toEqual(["y"]);
+    expect(await texts(other)).toEqual(["y"]);
+  });
+
+  test("a subscriber the topic stops admitting loses its subscription", async () => {
+    const broker = await start();
+    const { main, other } = await fleet(broker);
+    const human = await broker.human();
+    await human.request("group", { action: "create", name: "qa" });
+    await human.request("group", { action: "add", name: "qa", endpoint: "other" });
+    await main.request("topic_create", { topic: "local/#g", open: "group:qa" });
+    await other.request("subscribe", { topic: "local/#g" });
+    await human.request("group", { action: "remove", name: "qa", endpoint: "other" });
+    expect(await publish(main, "local/#g", "x")).toMatchObject({ reached: 0, refused: 0 });
+    expect((await main.request<{ topics: Topic[] }>("topics")).topics[0]).toMatchObject({ subscribers: 1 });
+    expect(await refusal(other.request("subscribe", { topic: "local/#g" }))).toBe("not_found");
+  });
+
+  test("a watcher that sees the endpoints but not the topic gets the message event without via", async () => {
+    const broker = await start();
+    const { la, wa } = await fleet(broker);
+    const lb = await placed(broker, "lb", 400, [100]);
+    await la.request("topic_create", { topic: "local/#private" });
+    for (const wire of [lb, la]) await wire.request("watch");
+    await publish(wa, "local/#private", "x");
+    await waitFor(() => lb.fleet("message").length === 1 && la.fleet("message").length === 1, "message events");
+    expect(lb.fleet("message")[0]).not.toHaveProperty("via");
+    expect(la.fleet("message")[0]).toMatchObject({ via: "local/#private" });
+    const rows = await lb.request<{ rows: { event: string }[] }>("log", { limit: 50 });
+    expect(rows.rows.some((r) => r.event === "publish" || r.event === "topic_create")).toBe(false);
+  });
+
+  test("a published message is never a parent directive", async () => {
+    const broker = await start();
+    const claim = { process: key(process.pid), session: "main-session", lineage: [key(process.pid)] };
+    const main = await broker.agent("main", "claude-code", {}, claim);
+    const grant = await main.request<{ token: string }>("grant", { name: "w1", spawn: true });
+    const worker = await broker.agent("w1", "codex", {}, { grant: grant.token, process: key(999991), session: "worker-session" });
+    const hook = await broker.hook({ handle: "w1", harness: "codex", process: key(999991), session: "worker-session" });
+    await main.request("topic_create", { topic: "local/#d" });
+    await worker.request("subscribe", { topic: "local/#d" });
+    await publish(main, "local/#d", "broadcast");
+    expect(await hook.request("inject", { stop: true, directives: true })).not.toHaveProperty("directives");
+    await main.request("send", { to: "w1", body: "steer" });
+    expect(await hook.request("inject", { stop: true, directives: true })).toMatchObject({ directives: [{ body: { text: "steer" } }] });
+  });
+
+  test("replay skips policy-refused messages, recovers a retained hole by count and wakes a waiting reader", async () => {
+    const broker = await start({ policy: { rules: [{ match: "ep:la", send_to: ["ep:main"] }] } });
+    const { main, la, wa } = await fleet(broker);
+    const lb = await placed(broker, "lb", 400, [100]);
+    await main.request("topic_create", { topic: "local/#rr", retain: 5 });
+    await publish(la, "local/#rr", "from la");
+    await publish(main, "local/#rr", "from main");
+    expect(await wa.request("subscribe", { topic: "local/#rr", replay: true })).toMatchObject({ replayed: 1 });
+    expect(await texts(wa)).toEqual(["from main"]);
+    await wa.request("rules_set", { in: ["ep:main"] });
+    expect(await publish(lb, "local/#rr", "missed")).toMatchObject({ refused: 1 });
+    expect(await publish(main, "local/#rr", "after")).toMatchObject({ reached: 1 });
+    await wa.request("rules_set", { scope: "open" });
+    const waiting = wa.request<Page>("inbox", { after: (await wa.request<Page>("inbox")).next, wait_s: 10 });
+    const began = Date.now();
+    expect(await wa.request("subscribe", { topic: "local/#rr", replay: 2 })).toMatchObject({ replayed: 1 });
+    expect((await waiting).messages.map((m) => m.body.text)).toEqual(["missed"]);
+    expect(Date.now() - began).toBeLessThan(5000);
+  });
+
+  test("a group admin is no steward of a member's topics, and a tree admin is", async () => {
+    const broker = await start();
+    const { main, la, other } = await fleet(broker);
+    const human = await broker.human();
+    await human.request("group", { action: "create", name: "ops" });
+    await human.request("group", { action: "add", name: "ops", endpoint: "la" });
+    await human.request("admin", { action: "grant", subject: "other", group: "ops" });
+    await la.request("topic_create", { topic: "local/#mine" });
+    expect(await refusal(other.request("topic_rm", { topic: "local/#mine" }))).toBe("not_found");
+    await human.request("admin", { action: "grant", subject: "other", tree: "main" });
+    expect(await other.request("topic_open", { topic: "local/#mine", to: "tree" })).toMatchObject({ access: "tree" });
+    expect((await main.request<{ topics: Topic[] }>("topics")).topics[0]).toMatchObject({ topic: "local/#mine" });
+  });
+
   test("a limited subscriber is refused alone while the others get the message, and idempotency repeats the result", async () => {
     const broker = await start({ limits: { pairPerMinute: 1 } });
     const { main, la, wa } = await fleet(broker);

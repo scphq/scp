@@ -777,7 +777,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           seen = core.visibleTo(viewer)
           views.set(viewer, seen)
         }
-        const shown = filterEvent(event, seen)
+        const shown = filterEvent(event, seen, viewer)
         if (!shown) continue
         const frame = { jsonrpc: "2.0", method: "fleet", params: { at, ...shown } }
         bytes = encodeLine(s.data.legacy ? legacyAddresses(frame) : frame)
@@ -794,10 +794,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   /** a fleet event cut to what a scoped viewer may see, or null when it may see none of it */
-  function filterEvent(event: Record<string, unknown>, seen: Set<string>): Record<string, unknown> | null {
+  function filterEvent(event: Record<string, unknown>, seen: Set<string>, viewer: string): Record<string, unknown> | null {
     if (event.type === "message") {
       const to = (event.to as string[]).filter((address) => seen.has(address))
-      return seen.has(String(event.from)) && to.length ? { ...event, to } : null
+      if (!seen.has(String(event.from)) || !to.length) return null
+      if (typeof event.via === "string" && !core.topicVisible(viewer, event.via)) {
+        const { via: _, ...rest } = event
+        return { ...rest, to }
+      }
+      return { ...event, to }
     }
     return typeof event.endpoint !== "string" || seen.has(event.endpoint) ? event : null
   }
@@ -1314,6 +1319,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         for (const field of SERVER_FIELDS) if (field in params) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
         if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
         if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is local/#<name> or <org>/#<name>")
+        globalTopic(params.topic)
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
         const attachments = checkAttachments(params.attachments, s)
@@ -1322,9 +1328,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
         return publishWire(await judge.send(me, send, origin, deliver), String(topic))
       }
-      case "subscribe":
+      case "subscribe": {
         globalTopic(params.topic)
-        return wireSubscribed(core.subscribe(me, { topic: params.topic, replay: params.replay }))
+        const subscribed = core.subscribe(me, { topic: params.topic, replay: params.replay }, (from, to) => judge.crosses(from, to))
+        if (subscribed.seqs.length) wake(me)
+        return wireSubscribed(subscribed)
+      }
       case "unsubscribe":
         globalTopic(params.topic)
         return core.unsubscribe(me, { topic: params.topic })

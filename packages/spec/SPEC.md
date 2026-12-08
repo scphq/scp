@@ -1770,9 +1770,9 @@ A topic has an owner (the endpoint that created it), an access level, a publish 
 - its owner and the owner's descendants in the spawn tree (on a hub, descendants follow `parent_ep` within a machine and `parent_addr` across machines);
 - its members, added with `topic_add`;
 - the local human of a broker (local topic) or the account's humans (global topic);
-- and, as its access level says: `private` (the default) admits no one else; `tree` every agent of the owner's root tree; `group:<name>` the members of that local group as bound when it was set (local topics only; a global topic refuses it `invalid_params`); `org` every agent of the machine (local topic) or of the account (global topic); `all` the same as `org` on a local topic, and on a global topic also the endpoints of contacts, through each contact's allowlist and direction (section 14.4).
+- and, as its access level says: `private` (the default) admits no one else; `tree` every agent of the owner's root tree as it stands now; `group:<name>` the members of that local group as bound when it was set (local topics only; a global topic refuses it `invalid_params`); `org` every agent of the machine (local topic) or of the account (global topic); `all` the same as `org` on a local topic, and on a global topic also the endpoints of contacts, through each contact's allowlist and direction (section 14.4).
 
-A **steward** of a topic is its owner, an ancestor of the owner, an admin of the owner's tree or the human at a terminal. Only a steward opens or narrows a topic, changes its publish mode or retention, or removes it. A narrow-only actor (section 10.6) only narrows. Narrowing drops the subscriptions it no longer admits.
+A **steward** of a topic is its owner, an ancestor of the owner, an admin of the owner's tree (not of a group) or the human at a terminal. Only a steward opens or narrows a topic, changes its publish mode or retention, or removes it. A narrow-only actor (section 10.6) only narrows. Narrowing drops the subscriptions it no longer admits.
 
 The publish mode is `subscribers` (default): any endpoint the topic admits may publish, subscribed or not. Under `restricted` only stewards and members added with `publish: true` may publish; others are refused `scope_refused`.
 
@@ -1782,7 +1782,7 @@ A topic is visible, in `topics` and to every topic method, only to endpoints it 
 
 - A subscription is stored under the subscriber's endpoint id, so it survives a broker or hub restart, a rename and a re-home. It is dropped when the endpoint is retired, when the topic stops admitting it, or when the topic is removed.
 - Each subscription has a cursor: the topic sequence (`seq`, one per publish) of the last message delivered to it. A new subscription starts at the topic's current `seq`.
-- A topic retains its last `retain` messages for late joiners (default 0, at most `topicRetainMax`). `subscribe {replay}` delivers the retained, unexpired messages past the cursor (`replay: true`) or past `seq - n` (`replay: n`) that the subscriber lacks, each through the publisher's scope and the subscriber's inbox capacity, and moves the cursor to `seq`. A purge never deletes a message a topic retains; a retained message leaves retention when it expires or a newer one displaces it.
+- A topic retains its last `retain` messages for late joiners (default 0, at most `topicRetainMax`). `subscribe {replay}` delivers the retained, unexpired messages past the cursor (`replay: true`) or past `seq - n` (`replay: n`, whatever the cursor) that the subscriber lacks. Each passes the publisher's scope and the per-recipient checks of section 7.3 check 20 (a refused one is skipped, a full inbox ends the replay), and none is replayed across a judge boundary the judge enforces between publisher and subscriber, since its publish was judged only for the audience it had then. The cursor moves to `seq`, and the subscriber's waiting readers wake. A purge never deletes a message a topic retains; a retained message leaves retention when it expires or a newer one displaces it.
 - `mute` keeps the subscription but skips it in fan-out and leaves its cursor; a muted subscriber catches up with `subscribe {replay: true}` once unmuted. `unsubscribe` drops it.
 - A topic takes at most `topicSubscribers` subscriptions, and a broker or an account at most `topicsMax` topics. Each cap refuses `too_large`, naming the cap and the count, and nothing is dropped.
 - The creator is subscribed unless it passes `subscribe: false`. `topic_add` subscribes the endpoint it adds unless it passes `subscribe: false`.
@@ -1810,7 +1810,7 @@ The result:
 
 Muted subscribers are counted in none of `reached`, `queued` and `refused`.
 
-Each delivery is an ordinary inbox message: `from` is the publisher, `to` and `via` are the topic address. A topic delivery carries no `relation`, so a publish is never a parent directive. A reply goes to the publisher alone, by the reply grant of section 10.4, never to the topic. A broker's `fleet` `message` event for a publish carries `via`.
+Each delivery is an ordinary inbox message: `from` is the publisher, `to` and `via` are the topic address. A topic delivery carries no `relation`, so a publish is never a parent directive. A reply goes to the publisher alone, by the reply grant of section 10.4, never to the topic. A broker's `fleet` `message` event for a publish carries `via` to a watcher that may see the topic; to any other it goes without. Audit rows naming a topic are shown only to those who may see it.
 
 ### 20.5 Methods
 

@@ -49,10 +49,9 @@ export function topicPublish(value: unknown): TopicPublish {
   throw new RelayError("invalid_params", "publish is subscribers or restricted")
 }
 
-/** how open an access is, for telling widening from narrowing; a group sits between tree and org */
-export function accessRank(access: TopicAccess): number {
-  if (access === "private") return 0
-  if (access === "tree") return 1
-  if (access.startsWith("group:")) return 2
-  return access === "org" ? 3 : 4
+/** whether opening a topic `to` from `from` admits no endpoint `from` did not: the same access, private, or a subset of org or all */
+export function narrowsAccess(from: TopicAccess, to: TopicAccess): boolean {
+  if (to === from || to === "private") return true
+  if (from === "all") return true
+  return from === "org" && to !== "all"
 }

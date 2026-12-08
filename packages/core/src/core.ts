@@ -92,7 +92,7 @@ import { handbackOutput } from "./handback"
 import { findSecret, redactSecrets } from "./scrub"
 import { one, type Sql, type SqlValue } from "./sql"
 import { utf8Bytes } from "./utf8"
-import { accessRank, isTopicAddress, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
+import { isTopicAddress, narrowsAccess, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
 
 const GENERIC_SQL = `harness IN (${[...GENERIC_HARNESSES].map((h) => `'${h}'`).join(", ")})`
 
@@ -4174,7 +4174,7 @@ export class RelayCore {
     const rows = this.sql.all<MessageRow & { seq: number }>(
       `SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.endpoint = ? AND d.expires_at > ? AND d.restated_at IS NULL AND (d.acked_at IS NULL OR d.injected_at >= ?)
-       AND m.from_ep IN (SELECT value FROM json_each(?)) ORDER BY d.seq LIMIT ?`,
+       AND m.from_ep IN (SELECT value FROM json_each(?)) AND m.via IS NULL ORDER BY d.seq LIMIT ?`,
       me.id,
       now,
       tool,
@@ -4865,6 +4865,7 @@ export class RelayCore {
         detail: JSON.parse(row.detail) as Record<string, unknown>,
       }))
       .filter((row) => !seen || (row.endpoint !== null && seen.has(row.endpoint) && !hidden(row.ref) && !hidden(row.detail)))
+      .filter((row) => options.viewer === undefined || typeof row.detail.topic !== "string" || this.topicVisible(options.viewer, row.detail.topic))
       .map((row) => (seen && row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row))
   }
 
@@ -7325,7 +7326,10 @@ export class RelayCore {
     if (this.descendantOf(row.id, topic.owner)) return true
     const access = topic.access as TopicAccess
     if (access === "private") return false
-    if (access === "tree") return topic.tree !== null && (row.tree ?? row.id) === topic.tree
+    if (access === "tree") {
+      const owner = this.byId(topic.owner)
+      return owner !== undefined && owner.kind === "agent" && this.topicSameTree(row, owner)
+    }
     if (access.startsWith("group:")) {
       const group = this.groupByName(access.slice("group:".length))
       return group !== undefined && this.groupId(group) === topic.grp && this.scopeSubject(row).groups.includes(group.name)
@@ -7333,11 +7337,31 @@ export class RelayCore {
     return true
   }
 
+  /** whether `row` sits in `owner`'s tree as it stands now */
+  protected topicSameTree(row: EndpointRow, owner: EndpointRow): boolean {
+    return (row.tree ?? row.id) === (owner.tree ?? owner.id)
+  }
+
   /** the owner, an ancestor or tree admin of the owner, or the human */
   protected topicSteward(me: EndpointRow, topic: TopicRow): boolean {
     if (me.kind === "human" || me.id === topic.owner) return true
     const owner = this.byId(topic.owner)
-    return owner !== undefined && owner.kind === "agent" && (this.ancestorsOf(owner).includes(me.id) || this.administers(me.id, this.scopeSubject(owner)))
+    if (owner === undefined || owner.kind !== "agent") return false
+    const tree = owner.tree ?? owner.id
+    return this.ancestorsOf(owner).includes(me.id) || this.adminRows(me.id).some((row) => row.scope_kind === "tree" && row.scope === tree)
+  }
+
+  /** whether `viewer` may see the topic `address` names: admitted or a steward */
+  topicVisible(viewer: string, address: string): boolean {
+    const me = this.byId(viewer)
+    if (!me) return false
+    try {
+      const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE name = ?`, this.topicName(address))
+      return topic !== undefined && (this.topicAdmits(topic, me) || this.topicSteward(me, topic))
+    } catch (error) {
+      if (error instanceof RelayError) return false
+      throw error
+    }
   }
 
   private topicPublisher(topic: TopicRow, row: EndpointRow): boolean {
@@ -7463,7 +7487,8 @@ export class RelayCore {
     const admitted = this.topicAdmits(topic, target)
     if (!admitted && (!steward || this.narrowOnly(actor)))
       throw refused("outside access", `${this.address(target)} is outside ${address}'s access: only its owner or the owner's ancestors admit it`)
-    if (params.publish === true && !steward) throw refused("not a steward", `only ${address}'s owner or the owner's ancestors let a member publish`)
+    if (params.publish === true && (!steward || this.narrowOnly(actor)))
+      throw refused("not a steward", `only ${address}'s owner or the owner's ancestors let a member publish`)
     return this.tx(() => {
       const was = one<{ publish: number }>(this.sql, `SELECT publish FROM topic_members WHERE topic = ? AND endpoint = ?`, topic.id, target.id)
       const publish = params.publish === undefined ? (was?.publish ?? 0) : params.publish === true ? 1 : 0
@@ -7494,10 +7519,7 @@ export class RelayCore {
     const publish = params.publish === undefined ? (topic.publish as TopicPublish) : topicPublish(params.publish)
     const retain = params.retain === undefined ? topic.retain : this.topicRetain(params.retain)
     const grp = access === topic.access ? topic.grp : this.topicGroup(me, access)
-    const widens =
-      accessRank(access) > accessRank(topic.access as TopicAccess) ||
-      (access !== topic.access && access.startsWith("group:")) ||
-      (publish === "subscribers" && topic.publish === "restricted")
+    const widens = !narrowsAccess(topic.access as TopicAccess, access) || (publish === "subscribers" && topic.publish === "restricted")
     if (widens && this.narrowOnly(actor))
       throw this.scopeRefused(actor, me, { target: address, reason: "narrow-only" }, "a narrow-only actor only narrows a topic")
     return this.tx(() => {
@@ -7561,7 +7583,15 @@ export class RelayCore {
     return { cursor: topic.seq, added: true }
   }
 
-  subscribe(endpoint: string, params: { topic?: unknown; replay?: unknown }): { topic: string; cursor: number; replayed: number; seqs: number[] } {
+  /**
+   * subscribes the endpoint; `replay` delivers retained messages. `judged` says whether a judge would have to see a message from one endpoint
+   * to another: a retained message is never replayed across such a boundary, since its publish was judged only for the audience it had then
+   */
+  subscribe(
+    endpoint: string,
+    params: { topic?: unknown; replay?: unknown },
+    judged: (from: string, to: string) => boolean = () => false,
+  ): { topic: string; cursor: number; replayed: number; seqs: number[] } {
     const me = this.mustEndpoint(endpoint)
     const topic = this.seenTopic(me, params.topic)
     if (!this.topicAdmits(topic, me)) throw new RelayError("not_found", `no topic ${String(params.topic).trim()}`)
@@ -7572,8 +7602,8 @@ export class RelayCore {
     return this.tx(() => {
       const { cursor, added } = this.subscribeRow(topic, me, now)
       const from = added ? 0 : cursor
-      const after = replay === undefined || replay === false ? null : replay === true ? from : Math.max(from, topic.seq - (replay as number))
-      const seqs = after === null ? [] : this.replay(topic, me, after, now)
+      const after = replay === undefined || replay === false ? null : replay === true ? from : Math.max(0, topic.seq - (replay as number))
+      const seqs = after === null ? [] : this.replay(topic, me, after, now, judged)
       if (after !== null) this.sql.all(`UPDATE topic_subs SET cursor = ? WHERE topic = ? AND endpoint = ?`, topic.seq, topic.id, me.id)
       this.audit("topic_sub", me.id, topic.id, { topic: this.topicAddress(topic.name), replayed: seqs.length })
       return { topic: this.topicAddress(topic.name), cursor: after === null ? cursor : topic.seq, replayed: seqs.length, seqs }
@@ -7581,7 +7611,7 @@ export class RelayCore {
   }
 
   /** delivers the retained messages past `after` that `row` lacks and their publisher may still reach, as long as its inbox takes them */
-  private replay(topic: TopicRow, row: EndpointRow, after: number, now: number): number[] {
+  private replay(topic: TopicRow, row: EndpointRow, after: number, now: number, judged: (from: string, to: string) => boolean): number[] {
     const seqs: number[] = []
     for (const message of this.sql.all<MessageRow>(
       `SELECT m.* FROM topic_retained r JOIN messages m ON m.id = r.message_id WHERE r.topic = ? AND r.seq > ? AND m.expires_at > ? ORDER BY r.seq`,
@@ -7590,9 +7620,13 @@ export class RelayCore {
       now,
     )) {
       const sender = this.byId(message.from_ep)
-      if (!sender || sender.id === row.id || this.scopeRefusal(sender, row) !== null) continue
+      if (!sender || sender.id === row.id) continue
+      const unverified = sender.kind === "human" && message.sender_tty === 0
+      if (this.scopeRefusal(sender, row, { unverified }) !== null || judged(sender.id, row.id)) continue
       if (one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, row.id)) continue
-      if (this.recipientRefusal(sender, row, message.kind, undefined, now)?.code === "inbox_full") break
+      const refusal = this.recipientRefusal(sender, row, message.kind, undefined, now)
+      if (refusal?.code === "inbox_full") break
+      if (refusal) continue
       seqs.push(this.insertDelivery(message.id, row.id, message.expires_at))
     }
     return seqs
@@ -7618,18 +7652,25 @@ export class RelayCore {
   }
 
   /** the subscribers a publish from `sender` would reach, as judgeSubjects counts them: admitted, unmuted, in scope */
-  protected topicReach(sender: EndpointRow, address: unknown): EndpointRow[] {
+  protected topicReach(sender: EndpointRow, address: unknown, unverified = false): EndpointRow[] {
     const topic = this.seenTopic(sender, address)
-    return this.subscribersOf(topic, sender).filter((row) => this.scopeRefusal(sender, row) === null)
+    return this.subscribersOf(topic, sender).filter((row) => this.scopeRefusal(sender, row, { unverified }) === null)
   }
 
+  /** the unmuted subscribers but `sender`; a subscription the topic no longer admits is dropped */
   private subscribersOf(topic: TopicRow, sender: EndpointRow): EndpointRow[] {
-    return this.sql
+    const dropped: string[] = []
+    const rows = this.sql
       .all<{ endpoint: string }>(`SELECT endpoint FROM topic_subs WHERE topic = ? AND muted = 0 AND endpoint != ? ORDER BY at, endpoint`, topic.id, sender.id)
       .flatMap(({ endpoint }) => {
         const row = this.byId(endpoint)
-        return row && this.topicAdmits(topic, row) ? [row] : []
+        if (row && this.topicAdmits(topic, row)) return [row]
+        dropped.push(endpoint)
+        return []
       })
+    if (dropped.length)
+      this.sql.all(`DELETE FROM topic_subs WHERE topic = ? AND endpoint IN (SELECT value FROM json_each(?))`, topic.id, JSON.stringify(dropped))
+    return rows
   }
 
   /**
@@ -7639,7 +7680,7 @@ export class RelayCore {
   publish(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean } = {}): Published {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     if (Array.isArray(params.to)) throw new RelayError("invalid_params", "a publish goes to one topic")
-    const { sender, senderTty, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
+    const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
     if (params.require_reply !== undefined) throw new RelayError("invalid_params", "a publish requires no reply: ask the agent whose answer you need")
     if (params.live !== undefined) throw new RelayError("invalid_params", "live goes only on a send")
     if (kind === "reply" || params.reply_to !== undefined)
@@ -7692,7 +7733,7 @@ export class RelayCore {
     const accepted: EndpointRow[] = []
     const refusals: { row: EndpointRow; code: RelayError["code"] }[] = []
     for (const row of this.subscribersOf(topic, sender)) {
-      if (this.scopeRefusal(sender, row) !== null) {
+      if (this.scopeRefusal(sender, row, { unverified }) !== null) {
         refusals.push({ row, code: sender.kind === "agent" && this.authority(sender, row) ? "scope_refused" : "not_found" })
         continue
       }
@@ -7754,7 +7795,9 @@ export class RelayCore {
         this.sql.all(`INSERT INTO topic_retained (topic, seq, message_id) VALUES (?, ?, ?)`, topic.id, seq, id)
         this.sql.all(`DELETE FROM topic_retained WHERE topic = ? AND seq <= ?`, topic.id, seq - topic.retain)
       }
-      const named = refusals.filter(({ row }) => sender.kind === "human" || this.sees(sender, row) || this.authority(sender, row))
+      const named = refusals.filter(
+        ({ row }) => (sender.kind === "human" && !unverified) || (sender.kind === "agent" && (this.sees(sender, row) || this.authority(sender, row))),
+      )
       const result = {
         id,
         thread,
@@ -7789,6 +7832,7 @@ export class RelayCore {
         refused: refusals.length,
         ...(refusals.length ? { codes: [...new Set(refusals.map((r) => r.code))] } : {}),
       })
+      for (const recipient of accepted) this.detectPingPong(sender, recipient)
       return result
     })
   }
@@ -8204,6 +8248,12 @@ export class RelayCore {
 
   // judging
 
+  /** the sender and one recipient as a judge boundary reads them */
+  judgePair(from: string, to: string): { sender: PolicySubject & { address: string }; recipient: PolicySubject & { address: string } } {
+    const named = (row: EndpointRow) => ({ ...this.subject(row), address: this.address(row) })
+    return { sender: named(this.mustEndpoint(from)), recipient: named(this.mustEndpoint(to)) }
+  }
+
   /** the sender, its lineage tree root and the recipients of a send, resolved and scope-checked exactly as send does, so a judge never sees or holds for an endpoint the sender cannot reach */
   judgeSubjects(
     from: string,
@@ -8213,7 +8263,8 @@ export class RelayCore {
     const sender = this.mustEndpoint(from)
     const unverified = sender.kind === "human" && origin.unverified === true
     const named = (row: EndpointRow) => ({ ...this.subject(row), address: this.address(row) })
-    if (isTopicAddress(params.to)) return { sender: named(sender), recipients: this.topicReach(sender, params.to).map(named), tree: sender.tree ?? sender.id }
+    if (isTopicAddress(params.to))
+      return { sender: named(sender), recipients: this.topicReach(sender, params.to, unverified).map(named), tree: sender.tree ?? sender.id }
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.length < 1 || targets.length > LIMITS.recipients) throw new RelayError("invalid_params", `to takes 1 to ${LIMITS.recipients} addresses`)
     const parent = params.reply_to === undefined ? undefined : this.replyParent(from, params.reply_to)

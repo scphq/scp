@@ -305,6 +305,14 @@ export class JudgeGate {
     return this.spent.size
   }
 
+  /** whether the judge enforces a boundary between `from` and `to`: a message between them is judged before it is delivered */
+  crosses(from: string, to: string): boolean {
+    const policy = this.policy
+    if (policy?.mode !== "enforce") return false
+    const { sender, recipient } = this.o.core.judgePair(from, to)
+    return judgeBoundary(policy, sender, recipient) !== null
+  }
+
   /** the held messages, newest first, without bodies */
   holds(state?: string): HoldView[] {
     const rows = state
