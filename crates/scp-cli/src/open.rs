@@ -135,7 +135,9 @@ pub fn terminal_attached(body_from_stdin: bool) -> bool {
 pub fn local_handle(raw: &str) -> Result<String, Fail> {
     let handle = scp_core::address::without_local(raw);
     if handle.is_empty() {
-        return Err(usage(format!("--as {raw} names your own human inbox: use --human")));
+        return Err(usage(format!(
+            "--as {raw} names your own human inbox: use --human"
+        )));
     }
     if handle.contains('/') {
         return Err(usage(format!(

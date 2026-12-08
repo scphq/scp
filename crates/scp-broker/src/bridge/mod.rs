@@ -126,7 +126,8 @@ pub fn other_member(remote: &str) -> bool {
 
 /// whether a row is this host's own or on one of this member's own other machines
 pub fn own_member_row(row: &crate::store::Row) -> bool {
-    crate::core::text(row, "remote").is_none_or(|remote| !is_foreign(remote) && !other_member(remote))
+    crate::core::text(row, "remote")
+        .is_none_or(|remote| !is_foreign(remote) && !other_member(remote))
 }
 
 /// how this host renders `<machine>/<handle>` of its own account (`me/<machine>/<handle>` until the hub names the account), or the address of another account's stand-in

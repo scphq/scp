@@ -16,9 +16,7 @@ use crate::open::{self, start_broker, terminal_attached};
 use crate::{Call, Done, Fail, route, term, usage};
 use scp_broker::runners::{Runner, parse_entries, run};
 use scp_broker::spawn::runner_reply;
-use scp_core::address::{
-    strip_local, valid_account, valid_handle, valid_machine, without_local,
-};
+use scp_core::address::{strip_local, valid_account, valid_handle, valid_machine, without_local};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::{CallError, Client, Start, connect_or_start, relay_dir};
 use scp_mcp::identity::{labels_for, normalize_harness, safe_cwd, short_hostname};
@@ -571,7 +569,10 @@ async fn try_handback(
         let own = get(&me, "address").and_then(Value::as_str).unwrap_or("");
         let address = format!(
             "{}/{}/{}",
-            plan.account.as_deref().filter(|a| !a.is_empty()).unwrap_or("me"),
+            plan.account
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .unwrap_or("me"),
             plan.machine,
             without_local(own)
         );

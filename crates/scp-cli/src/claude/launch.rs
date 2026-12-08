@@ -845,7 +845,11 @@ impl Launch<'_> {
         if from == to {
             return Ok(());
         }
-        let words = ["--endpoint".to_owned(), format!("local/{from}"), to.to_owned()];
+        let words = [
+            "--endpoint".to_owned(),
+            format!("local/{from}"),
+            to.to_owned(),
+        ];
         let code = crate::run_verb("name", &words, self.call.env, self.call.host)?;
         if code != 0 {
             term::err(&format!("{CLI_NAME} claude: local/{from} keeps its name"));

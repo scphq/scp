@@ -302,8 +302,18 @@ mod tests {
             known_account: &|_| false,
         };
         assert!(is_topic("#news") && !is_topic("news"));
-        for address in ["local/#news", "me/#news", "acme/#news", "#news", "local/box/#news"] {
-            assert_eq!(locate(address, &host), Err(LocateError::Unreachable), "{address}");
+        for address in [
+            "local/#news",
+            "me/#news",
+            "acme/#news",
+            "#news",
+            "local/box/#news",
+        ] {
+            assert_eq!(
+                locate(address, &host),
+                Err(LocateError::Unreachable),
+                "{address}"
+            );
         }
     }
 
