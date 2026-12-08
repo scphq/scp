@@ -366,6 +366,44 @@ jobs:
           SCP_CONFORMANCE_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
         run: bun test packages/conformance/src/*.test.ts
 
+  conformance-machines:
+    name: Multi-machine conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "24"
+
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/scp-compat
+          key: scp-compat-${{ runner.os }}-${{ hashFiles('packages/conformance/compat/package-lock.json', 'packages/conformance/compat-1.9/package-lock.json') }}
+
+      - uses: dtolnay/rust-toolchain@5059963b1731bf1580991b5f3b1eecfb5da406c0 # 1.98.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build packages
+        run: bun run build:packages
+
+      - name: Build the relay and the native broker
+        working-directory: crates
+        run: cargo build --locked --bin scp-relay --bin scp-broker --bin swarm
+
       # the machine fixtures again, with native brokers on every machine and then on every other one;
       # the all-native run goes through the swarm binary, which brokers the CLI starts then run too
       - name: Multi-machine conformance with native brokers
