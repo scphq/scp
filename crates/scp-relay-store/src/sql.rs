@@ -632,6 +632,15 @@ impl Transaction {
             )
             .await?;
         }
+        for (from, client, result) in changes.idempotency_results {
+            valid(&result)?;
+            let held = self.rows("SELECT payload FROM idempotency WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client]).await?;
+            if let Some(row) = held.first() {
+                let mut stored: Idempotency = row.payload()?;
+                stored.result = result.clone();
+                self.execute("UPDATE idempotency SET result=$4,payload=$5 WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client, &result, &json(&stored)?]).await?;
+            }
+        }
         for endpoint in changes.drop_topic_unread {
             self.execute("DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE account_id=$1 AND envelope LIKE '%\"via\":%')",args![a,&endpoint]).await?;
         }

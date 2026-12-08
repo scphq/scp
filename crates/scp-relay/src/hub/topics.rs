@@ -29,6 +29,8 @@ pub(super) struct Topic {
     pub row: TopicRecord,
     pub members: BTreeMap<String, bool>,
     pub subs: BTreeMap<String, TopicSub>,
+    /// how many contact subscriptions the topic holds
+    pub contacts: usize,
 }
 
 impl Topic {
@@ -85,7 +87,17 @@ impl AccountHub {
             .into_iter()
             .map(|s| (s.endpoint.clone(), s))
             .collect();
-        Ok(Some(Topic { row, members, subs }))
+        let contacts = self
+            .store
+            .topic_xsubs(&self.account_id, &row.id)
+            .await?
+            .len();
+        Ok(Some(Topic {
+            row,
+            members,
+            subs,
+            contacts,
+        }))
     }
 
     async fn topic_write(&self, changes: HubWrite) -> Result<()> {
@@ -234,7 +246,7 @@ impl AccountHub {
             "publish": t.row.publish,
             "retain": t.row.retain,
             "seq": t.row.seq,
-            "subscribers": t.subs.len(),
+            "subscribers": t.subs.len() + t.contacts,
             "created_at": iso(t.row.created_at),
             "last_at": t.row.last_at.map(iso),
             "rate_1m": t.recent().iter().filter(|at| **at > now - 60_000).count(),
@@ -307,7 +319,7 @@ impl AccountHub {
 
     fn topic_cap(&self, t: &Topic) -> Result<()> {
         if let Some(cap) = self.limits.cap("topicSubscribers")
-            && t.subs.len() as u64 >= cap
+            && (t.subs.len() + t.contacts) as u64 >= cap
         {
             return Err(Error::new(
                 "too_large",
@@ -683,6 +695,7 @@ impl AccountHub {
             row: row.clone(),
             members: BTreeMap::new(),
             subs: BTreeMap::new(),
+            contacts: 0,
         };
         let mut changes = audit_change(
             "topic_create",
@@ -1124,7 +1137,43 @@ impl AccountHub {
         self.surface().await?;
         self.push(&deliveries).await?;
         self.fleet(json!({"type":"message","id":id,"thread":thread,"kind":kind,"from":self.address(&sender),"to":accepted.iter().map(|e|self.address(e)).collect::<Vec<_>>(),"hop":hop}));
+        self.topic_fanout = self.topic_contacts(&sender, &t.row, &envelope, p).await?;
         Ok(result)
+    }
+
+    /// A call on a contact account's topic: the sender this connection acts as, checked here, then the step that reaches that account.
+    pub(super) async fn topic_step(
+        &mut self,
+        conn: &Connection,
+        method: &str,
+        p: &Value,
+    ) -> Result<Option<xacct::Dispatch>> {
+        let rows = self.endpoints().await?;
+        let (sender, method, params) = if conn.role == "bridge" && method == "topic_forward" {
+            let from = string(p, "from");
+            let Some(sender) = rows
+                .iter()
+                .find(|e| e.machine == conn.machine && e.handle == from && e.token_hash.is_none())
+            else {
+                return Ok(None);
+            };
+            (
+                sender.clone(),
+                string(p, "method").to_owned(),
+                p["params"].clone(),
+            )
+        } else if conn.role != "bridge" && !conn.endpoint.is_empty() && topic_method(method) {
+            let Some(sender) = rows.iter().find(|e| e.id == conn.endpoint) else {
+                return Ok(None);
+            };
+            (sender.clone(), method.to_owned(), p.clone())
+        } else {
+            return Ok(None);
+        };
+        if method == "publish" || method == "topics" {
+            return Ok(None);
+        }
+        self.xtopic_step(&sender, &method, &params).await
     }
 
     /// `topics` for the hub's observers: every topic, as the human sees them.

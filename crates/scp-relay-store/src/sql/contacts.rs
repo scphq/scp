@@ -160,7 +160,7 @@ impl Database {
             t.commit().await?;
             return Ok((out, true));
         }
-        t.execute("INSERT INTO messages(account_id,id,thread,reply_to,kind,from_ep,to_addr,created_at,expires_at,payload,envelope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",args![a,&m.id,&m.thread,&m.reply_to,&m.kind,&m.from_ep,&m.to_addr,m.created_at,m.expires_at,&json(&m)?,&m.envelope]).await?;
+        t.execute("INSERT INTO messages(account_id,id,thread,reply_to,kind,from_ep,to_addr,created_at,expires_at,payload,envelope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(account_id,id) DO NOTHING",args![a,&m.id,&m.thread,&m.reply_to,&m.kind,&m.from_ep,&m.to_addr,m.created_at,m.expires_at,&json(&m)?,&m.envelope]).await?;
         if t.rows("SELECT id FROM endpoints WHERE account_id=$1 AND id=$2 AND token_hash IS NULL AND kind!='system'",args![a,&x.endpoint]).await?.is_empty() {
             return Err(StoreError::NotFound);
         }

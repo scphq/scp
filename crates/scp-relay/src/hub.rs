@@ -183,6 +183,8 @@ pub struct AccountHub {
     sockets: Arc<AtomicUsize>,
     revalidation_errors: HashMap<String, i64>,
     topics: bool,
+    /// a publish's contact deliveries, run once the call that made it returns and the account is released
+    topic_fanout: Option<xacct::Fanout>,
     wake_options: WakeOptions,
     dashboard: tokio::sync::broadcast::Sender<Value>,
     owner: std::sync::Weak<Mutex<AccountHub>>,
@@ -288,12 +290,25 @@ impl AccountHub {
         if conn.role == "bridge" && method == "forward" && self.has_foreign(&p["params"]["to"]) {
             return self.xforward(conn, p).await;
         }
+        if self.topics
+            && let Some(step) = self.topic_step(conn, method, p).await?
+        {
+            return Ok(step);
+        }
+        self.topic_fanout = None;
         let result = if conn.role == "bridge" {
             self.bridge_method(id, conn, method, p).await
         } else {
             self.client_method(id, conn, method, p).await
         };
-        result.map(xacct::Dispatch::Done)
+        let result = result?;
+        Ok(match self.topic_fanout.take() {
+            Some(mut f) => {
+                f.result = result;
+                xacct::Dispatch::Fanout(Box::new(f))
+            }
+            None => xacct::Dispatch::Done(result),
+        })
     }
     /// Applies a write that requires machine bindings: one another relay process released since is
     /// `unauthorized`, and nothing is written.
@@ -579,6 +594,7 @@ impl Hub {
                         revalidation_errors: HashMap::new(),
                         wake_options: self.wake_options.clone(),
                         topics: self.topics,
+                        topic_fanout: None,
                         owner: owner.clone(),
                         dashboard: tokio::sync::broadcast::channel(256).0,
                         judge: judge::gate(&self.limits, self.judge.as_deref()),

@@ -351,6 +351,8 @@ pub struct HubWrite {
     pub topic_retain_floor: Vec<(String, i64)>,
     /// Delete the unacknowledged deliveries of topic messages to these endpoints.
     pub drop_topic_unread: Vec<String>,
+    /// Replace the stored result of a send keyed by sender and client id, as a publish settles its contact deliveries.
+    pub idempotency_results: Vec<(String, String, String)>,
 }
 
 /// Backend contract for host authentication and per-account hub state.

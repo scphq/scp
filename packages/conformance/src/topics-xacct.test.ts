@@ -4,7 +4,7 @@ import { enabled, hostedOmits, targetNames } from "./targets";
 import type { Wire } from "./wire";
 
 /** the hubs that serve topics to contacts so far; the others list the scenarios as todo */
-const topicHubs = new Set(["ts"]);
+const topicHubs = new Set(["ts", "rust-sqlite", "rust-pg"]);
 
 type Published = { id: string; reached: number; queued: number; refused: number };
 const topic = (wire: Wire, from: string, method: string, params: object) => wire.call("topic_forward", { from, method, params });
@@ -115,7 +115,7 @@ describe.each(targetNames)("%s topics across accounts", (name) => {
       await b.result("mirror", { endpoints: [view("renamed", { was: "target" })], full: false });
       await ok(b, "renamed", "mute", { topic: "a/#r", muted: true });
       expect(await ok<Published>(a, "source", "publish", { topic: "a/#r", body: "muted" })).toMatchObject({ reached: 0, refused: 0 });
-      await b.result("mirror", { endpoints: [view("target")], full: false });
+      await b.result("mirror", { endpoints: [view("target", { incarnation: "fresh.1" })], full: false });
       await ok(b, "target", "subscribe", { topic: "a/#r" });
       const sent = await ok<Published>(a, "source", "publish", { topic: "a/#r", body: "one", client_id: "c1" });
       expect(sent).toMatchObject({ reached: 1, refused: 0 });
