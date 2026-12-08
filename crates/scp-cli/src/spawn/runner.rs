@@ -127,7 +127,7 @@ pub async fn detach_spawn(
     match read_reply(&line)? {
         Ok((name, pid)) => {
             let (to, flag) = by.map_or((String::new(), String::new()), |by| {
-                (format!(" to me/{by}"), format!("--as {by} "))
+                (format!(" to local/{by}"), format!("--as {by} "))
             });
             term::out(&format!(
                 "{name} started (pid {pid}) and runs in the background: its result arrives as a relay message{to} by itself; steer it with {CLI_NAME} {flag}send {name} <text>"

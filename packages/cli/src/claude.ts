@@ -48,7 +48,7 @@ export function claudeArgv(argv: string[]): { name?: string; bg?: true; root?: t
   }
   if (argv[i] === "--") i++
   validateUnder(under, root)
-  name = name?.replace(/^me\//, "")
+  name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`--name ${JSON.stringify(name)} is not a valid agent handle`)
   const args = argv.slice(i)
   if (!bg) bg = optionsOf(args).some((arg) => arg === "--bg" || arg === "--background")
@@ -365,7 +365,7 @@ async function attachCommand(argv: string[], env: Env, err: (line: string) => vo
     else throw new RelayUsage(`${CLI_NAME} claude attach takes one session: <id|name> [--name N]`)
   }
   if (target === undefined) throw new RelayUsage(`${CLI_NAME} claude attach takes a background session: <id|name> [--name N]`)
-  rename = rename?.replace(/^me\//, "")
+  rename = rename?.replace(/^(?:local|me)\//, "")
   if (rename !== undefined) {
     if (!validHandle(rename)) throw new RelayUsage(`--name ${JSON.stringify(rename)} is not a valid agent handle`)
     await renameBackground(target, rename, env, err, bin, deps)

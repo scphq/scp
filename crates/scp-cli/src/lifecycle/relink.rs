@@ -24,7 +24,7 @@ pub fn relink_report(pairs: &[Json], dry_run: bool, live: bool) -> Vec<String> {
                 ""
             };
             format!(
-                "me/{} -> me/{} (by {}{held})",
+                "local/{} -> local/{} (by {}{held})",
                 text(pair.get("from")),
                 text(pair.get("to")),
                 text(pair.get("by"))
@@ -138,7 +138,7 @@ pub fn mismatch_report(
         let was = if agent.get("handle").and_then(Json::as_str) == Some(name) {
             String::new()
         } else {
-            format!(" (was me/{name})")
+            format!(" (was local/{name})")
         };
         let by = js_slice(by.and_then(Json::as_str).unwrap_or_default(), 8);
         let line = format!(
@@ -263,7 +263,7 @@ pub fn relink<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Don
             if json {
                 let mismatched = lines
                     .iter()
-                    .filter(|line| line.starts_with("me/"))
+                    .filter(|line| scp_core::address::strip_local(line).is_some())
                     .map(|line| Json::str(line.as_str()))
                     .collect();
                 out(&Json::object(vec![("mismatched", Json::Arr(mismatched))]).pretty());

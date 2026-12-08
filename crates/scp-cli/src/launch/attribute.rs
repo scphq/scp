@@ -3,7 +3,7 @@
 use crate::open::{Walk, terminal_attached, walk};
 use crate::spawn::grant::spawn_environment;
 use crate::{Fail, route, usage};
-use scp_core::address::{valid_handle, valid_machine};
+use scp_core::address::{valid_account, valid_handle, valid_machine};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::{CallError, connect_within, relay_dir};
 use scp_mcp::identity::{codex_shell, codex_thread};
@@ -37,10 +37,11 @@ pub struct Placement<'a> {
 /// how long a launcher waits on the broker for attribution before it starts the session unlinked
 pub const ATTRIBUTE_TIMEOUT_MS: u64 = 5000;
 
-/// `me/<machine>/<handle>`: the machine and the handle
+/// `<org>/<machine>/<handle>` (`local/` or `me/` in place of `<org>/`): the machine and the handle
 fn machine_address(address: &str) -> Option<(&str, &str)> {
-    let (machine, handle) = address.strip_prefix("me/")?.split_once('/')?;
-    (valid_machine(machine) && !handle.is_empty() && !handle.contains('/'))
+    let (org, rest) = address.split_once('/')?;
+    let (machine, handle) = rest.split_once('/')?;
+    (valid_account(org) && valid_machine(machine) && !handle.is_empty() && !handle.contains('/'))
         .then_some((machine, handle))
 }
 
@@ -54,7 +55,7 @@ pub fn validate_under(under: Option<&str>, root: bool) -> Result<(), Fail> {
     }
     let handle = match machine_address(under) {
         Some((_, handle)) => handle,
-        None => under.strip_prefix("me/").unwrap_or(under),
+        None => scp_core::address::without_local(under),
     };
     if !valid_handle(handle) {
         return Err(usage(format!(
@@ -141,7 +142,7 @@ async fn place_under(
                 )));
             }
             if linked.and_then(Value::as_str) == Some(machine) {
-                return Ok(Some(format!("me/{handle}")));
+                return Ok(Some(format!("local/{handle}")));
             }
             if get(&bridge, "connected") == Some(&Value::Bool(false)) {
                 let why = get(&bridge, "last_error")
@@ -289,7 +290,7 @@ async fn caller_grant(
             };
             let handle = address.rsplit('/').next().unwrap_or(&address);
             if let Some(named) = env.get("SCP_NAME").filter(|n| !n.is_empty())
-                && named.strip_prefix("me/").unwrap_or(named) != handle
+                && scp_core::address::without_local(named) != handle
             {
                 unlinked(&format!(
                     "$SCP_NAME names {named}, but this shell runs under {address}"

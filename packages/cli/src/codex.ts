@@ -64,7 +64,7 @@ export function codexLaunch(
     else codexArgs.push(arg)
   }
   validateUnder(under, root)
-  name = name?.replace(/^me\//, "")
+  name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`${JSON.stringify(name)} is not a valid agent handle`)
   const { SCP_SESSION: _session, SCP_PARENT: _parent, SCP_CODEX_THREAD: _thread, ...clean } = env
   const thread = codexThread(resume)

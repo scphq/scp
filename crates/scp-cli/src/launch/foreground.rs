@@ -39,9 +39,9 @@ fn under_of(args: &[String], i: usize) -> Result<(String, usize), Fail> {
     Ok((arg["--under=".len()..].to_owned(), 1))
 }
 
-/// the name without its `me/`, checked
+/// the name without its `local/` or `me/`, checked
 fn named(name: Option<String>) -> Result<Option<String>, Fail> {
-    let name = name.map(|name| name.strip_prefix("me/").unwrap_or(&name).to_owned());
+    let name = name.map(|name| scp_core::address::without_local(&name).to_owned());
     if let Some(name) = &name
         && !valid_handle(name)
     {

@@ -2956,7 +2956,7 @@ export class RelayCore {
    * is taken over when it held the same harness session, or with `takeOver` by the human at a terminal: the id of the row retired
    */
   private renameRow(row: EndpointRow, value: unknown, byHuman: boolean, takeOver = false): string | undefined {
-    const handle = typeof value === "string" ? value.trim().replace(/^me\//, "") : ""
+    const handle = typeof value === "string" ? value.trim().replace(/^(?:local|me)\//, "") : ""
     if (!validHandle(handle)) throw new RelayError("invalid_params", `handle ${JSON.stringify(handle)} is not valid: lowercase letters, digits, . _ -`)
     if (findSecret(handle)) throw new RelayError("secret_refused", "the handle looks like it carries a credential")
     if (handle === row.handle) {

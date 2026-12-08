@@ -90,7 +90,7 @@ impl Core {
                 self.state
                     .addresses
                     .iter()
-                    .find(|(_, address)| address.as_str() == "me/")
+                    .find(|(_, address)| address.as_str() == "local/")
                     .map_or_else(String::new, |(id, _)| id.clone()),
             ),
             _ => c.endpoint.clone(),

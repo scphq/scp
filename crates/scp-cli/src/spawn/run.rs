@@ -114,7 +114,7 @@ pub fn durable_check(
             "--durable resumes a headless session: codex exec (not --ephemeral), agy -p or grok -p with its prompt in the command, or muse exec with a session log",
         ));
     };
-    let parent = format!("me/{}", "x".repeat(63));
+    let parent = format!("local/{}", "x".repeat(63));
     let reference = durable_ref(
         harness,
         &session,

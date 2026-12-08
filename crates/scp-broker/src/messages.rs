@@ -358,7 +358,7 @@ impl Core {
             Some((user, handle)) => (Some(user), handle),
             None => (None, value),
         };
-        if user.is_some_and(|u| u != "me")
+        if user.is_some_and(|u| !scp_core::address::LOCAL_USERS.contains(&u))
             || !crate::claims::valid_handle(handle)
             || self.by_handle(handle).await?.is_some()
         {
@@ -628,7 +628,7 @@ impl Core {
             if let Some(grant) = self.unjoined_target(&sender, value, now).await? {
                 let key = format!("spawn:{}", text(&grant, "token_hash").unwrap_or(""));
                 if !pending.iter().any(|(k, _)| *k == key) {
-                    pending.push((key, format!("me/{}", text(&grant, "name").unwrap_or(""))));
+                    pending.push((key, format!("local/{}", text(&grant, "name").unwrap_or(""))));
                 }
                 continue;
             }
@@ -978,7 +978,7 @@ impl Core {
         let sender_id = text(row, "from_ep").ok_or_else(RpcError::internal)?;
         let sender = self.by_id(sender_id).await?;
         let recipient = self.by_id(endpoint).await?;
-        let mut from = json!({"address":sender.as_ref().map(address).unwrap_or_else(||sender_id.into()),"endpoint":sender_id,"user":"me","auth":"local-uid","claims":{"harness":sender.as_ref().and_then(|row|text(row,"harness")),"model":sender.as_ref().and_then(|row|text(row,"model"))}});
+        let mut from = json!({"address":sender.as_ref().map(address).unwrap_or_else(||sender_id.into()),"endpoint":sender_id,"user":"local","auth":"local-uid","claims":{"harness":sender.as_ref().and_then(|row|text(row,"harness")),"model":sender.as_ref().and_then(|row|text(row,"model"))}});
         if let Some(tty) = integer(row, "sender_tty") {
             from["claims"]["tty"] = json!(tty == 1);
         }

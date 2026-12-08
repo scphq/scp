@@ -681,7 +681,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   function localAddress(address: unknown): unknown {
     if (typeof address !== "string" || !account || !address.startsWith(`${account}/`)) return address
     const rest = address.slice(account.length + 1)
-    return rest.includes("/") ? core.remoteAddress(rest) : `${core.user}/${account}/${rest}`
+    return core.remoteAddress(rest.includes("/") ? rest : `${account}/${rest}`)
   }
 
   /** the lowest seq a fresh subscribe must replay from: every delivery at or below it was acked */

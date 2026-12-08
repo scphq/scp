@@ -495,7 +495,7 @@ impl Core {
                 .unjoined
                 .iter()
                 .filter(|name| !name.is_empty())
-                .map(|name| format!("me/{name}")),
+                .map(|name| format!("local/{name}")),
         );
         let left = self.pushes_left(&me);
         let (clause, args) = self.worker_messages(&me, now, true, &live.paced).await?;

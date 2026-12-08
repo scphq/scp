@@ -549,7 +549,7 @@ pub fn placed_root(row: &Row) -> bool {
 
 impl Core {
     pub fn is_local_user(&self, part: &str) -> bool {
-        matches!(part, "me" | "local") || self.federation.aliases.contains(part)
+        scp_core::address::LOCAL_USERS.contains(&part) || self.federation.aliases.contains(part)
     }
 
     /// `<account>/<machine>/<handle>` of another account, or None for any other address
@@ -590,6 +590,9 @@ impl Core {
             return Err(RpcError::invalid_params(
                 "an address is machine/handle, user/handle, or a handle",
             ));
+        }
+        if text.split('/').any(scp_core::address::is_topic) {
+            return Err(unreachable(text));
         }
         let parts: Vec<&str> = text.split('/').collect();
         let (mut machine, mut handle) = match parts.as_slice() {
@@ -1617,7 +1620,7 @@ impl Core {
 
     /// the row of [`Core::local_rows`] whose view has `address`, with that view
     pub async fn local_row_at(&self, address: &str) -> Result<Option<(Row, Value)>, RpcError> {
-        let handle = match address.strip_prefix("me/") {
+        let handle = match scp_core::address::strip_local(address) {
             Some("") => crate::world::HUMAN_HANDLE,
             Some(crate::world::HUMAN_HANDLE) | None => return Ok(None),
             Some(handle) => handle,

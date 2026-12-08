@@ -148,7 +148,7 @@ export async function attribute(
       return undefined
     }
     const own = caller.slice(caller.lastIndexOf("/") + 1)
-    if (env.SCP_NAME && env.SCP_NAME.replace(/^me\//, "") !== own) {
+    if (env.SCP_NAME && env.SCP_NAME.replace(/^(?:local|me)\//, "") !== own) {
       unlinked(`$SCP_NAME names ${env.SCP_NAME}, but this shell runs under ${caller}`)
       caller = undefined
       return undefined

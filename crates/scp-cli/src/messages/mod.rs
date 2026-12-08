@@ -274,7 +274,7 @@ fn send<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
         let words = &parsed.positionals;
         let Some(to) = words.first().filter(|t| !t.is_empty()) else {
             return Err(usage(format!(
-                "{CLI_NAME} {} needs an address: a handle, me/<handle>, or me/ for your own inbox",
+                "{CLI_NAME} {} needs an address: a handle, local/<handle>, or local/ for your own inbox",
                 call.verb
             )));
         };

@@ -704,7 +704,7 @@ impl Core {
                         && (text(me, "kind") != Some("agent")
                             || world.discovers(row_id(me), row_id(p)))
                 }) else {
-                    let address = format!("me/{handle}");
+                    let address = format!("local/{handle}");
                     change.refused.push(json!({"endpoint": address, "dir": other, "fix": fix(&address), "unseen": true}));
                     continue;
                 };

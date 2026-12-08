@@ -67,7 +67,7 @@ export function t3Launch(args: string[], env: Env): T3Launch {
   }
   if (thread === undefined) throw new RelayUsage(`${CLI_NAME} t3code needs --thread THREAD: the T3 Code thread its messages wake`)
   validateUnder(under, root)
-  name = name?.replace(/^me\//, "")
+  name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`${JSON.stringify(name)} is not a valid agent handle`)
   const { SCP_SESSION: _session, SCP_PARENT: _parent, SCP_HARNESS_PID: _pid, ...clean } = env
   return {

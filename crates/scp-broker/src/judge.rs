@@ -95,7 +95,7 @@ impl Core {
     ) -> Result<bool, RpcError> {
         let foreign = |a: &&str| {
             a.split_once('/')
-                .is_some_and(|(u, _)| !matches!(u, "me" | "local"))
+                .is_some_and(|(u, _)| !scp_core::address::LOCAL_USERS.contains(&u))
         };
         if !addresses.iter().any(foreign) {
             return Ok(false);

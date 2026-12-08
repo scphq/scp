@@ -2027,7 +2027,7 @@ fn exact_refusal(held: &Row, handle: &str, harness: &str) -> RpcError {
         || integer(held, "hook_seen").is_some_and(|seen| seen >= now_ms() - 1_800_000);
     let message = if (text(held, "session").is_some() || text(held, "process").is_some()) && seen {
         format!(
-            "me/{handle} is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER={handle} {} send --as {handle}-wake ...",
+            "local/{handle} is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER={handle} {} send --as {handle}-wake ...",
             scp_core::protocol::CLI_NAME
         )
     } else if !harness_fits(text(held, "harness"), harness) {

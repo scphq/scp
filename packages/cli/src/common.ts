@@ -386,7 +386,7 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
         if (table && hiddenHarness(process.ppid, table))
           throw new RelayUsage(`${CLI_NAME} ${verb}: sandbox pid namespace: this shell cannot see its harness; use the scp MCP tools`)
         throw new RelayUsage(
-          `${CLI_NAME} ${verb}: no relay agent runs this shell's harness process (${harnessPid ? `pid ${harnessPid}` : "none found"}); ${CLI_NAME} join <name> puts this session on the relay, or pass --as HANDLE or --human (no terminal is attached, so me/ is not assumed)`,
+          `${CLI_NAME} ${verb}: no relay agent runs this shell's harness process (${harnessPid ? `pid ${harnessPid}` : "none found"}); ${CLI_NAME} join <name> puts this session on the relay, or pass --as HANDLE or --human (no terminal is attached, so local/ is not assumed)`,
         )
       }
     }
