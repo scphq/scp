@@ -39,6 +39,7 @@ import {
   type SendResult,
   SERVER_FIELDS,
   isTopicAddress,
+  parseTopic,
   type Published,
   type PublishResult,
   type ScopeActor,
@@ -50,6 +51,10 @@ import {
   type WakeDecline,
   wakeDeclineOf,
   type XContact,
+  parseXTopicDelivery,
+  type XTopicCall,
+  type XTopicDelivered,
+  type XTopicDelivery,
   XCounters,
   type XDelivered,
   type XEnvelopeFrom,
@@ -421,7 +426,7 @@ const TOPIC_METHODS = new Set(["topic_create", "topic_add", "topic_open", "topic
 function publishWire(result: SendResult | Published, topic: string): PublishResult {
   if (result.held)
     return { id: result.id, thread: result.thread, hop: result.hop, topic: topic.trim(), seq: 0, reached: 0, queued: 0, refused: 0, held: result.held }
-  const { deliveries: _, ...rest } = result as Published
+  const { deliveries: _, contacts: __, ...rest } = result as Published
   return rest as PublishResult
 }
 
@@ -1847,6 +1852,232 @@ export class RelayHub {
     return { id: msg.id, state: pushed ? "delivered" : "queued" }
   }
 
+  /** a subscription call on a topic of a contact account: checked here, then run by that account's hub as this endpoint */
+  private async xtopicCall(me: string, account: string, method: string, params: Params): Promise<unknown> {
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const topic = String(params.topic).trim()
+    const missing = () => new RelayError("not_found", `no topic ${topic}`)
+    if (method !== "subscribe" && method !== "unsubscribe" && method !== "mute") throw missing()
+    if (params.replay !== undefined && params.replay !== false) throw new RelayError("invalid_params", "a topic of another account replays nothing")
+    if (method === "mute" && typeof params.muted !== "boolean") throw new RelayError("invalid_params", "muted is true or false")
+    if (!link?.topic) throw missing()
+    const contact = await link.contactByHandle(account)
+    if (!contact || contact.dir === "out" || contact.peerHandle !== account) throw missing()
+    const sender = core.xsender(me)
+    if (!sender || sender.handle === "" || !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth)) throw missing()
+    if (!core.crossAdmission(me, "in", { account, machine: "*", handle: "*" }).ok) throw missing()
+    return link.topic(contact, {
+      method,
+      topic,
+      address: `${link.self.handle}/${sender.machine}/${sender.handle}`,
+      endpoint: me,
+      ...(method === "mute" ? { muted: params.muted as boolean } : {}),
+    })
+  }
+
+  /** a contact's endpoint calling on one of this account's topics (the host's internal route from that account's hub, never a client) */
+  async xtopic(fromAccountId: string, raw: unknown): Promise<unknown> {
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const call = raw as XTopicCall
+    const topic = typeof call?.topic === "string" ? call.topic : ""
+    const missing = () => new RelayError("not_found", `no topic ${topic}`)
+    if (!link || this.deps.topics === false) throw missing()
+    const contact = await link.contactById(fromAccountId)
+    if (!contact || contact.dir === "in" || contact.peerId !== fromAccountId) throw missing()
+    if (typeof call.address !== "string" || typeof call.endpoint !== "string" || call.endpoint.length > 128)
+      throw new RelayError("invalid_params", "the caller is not valid")
+    const proxy = core.xtopicProxy(call.address, contact.peerHandle)
+    if (!proxy) throw missing()
+    switch (call.method) {
+      case "subscribe": {
+        const done = core.subscribe(proxy, { topic })
+        core.topicPeer(topic, proxy, call.endpoint)
+        return { topic: done.topic, cursor: done.cursor, replayed: 0 }
+      }
+      case "unsubscribe":
+        return core.unsubscribe(proxy, { topic })
+      case "mute":
+        return core.mute(proxy, { topic, muted: call.muted })
+    }
+    throw new RelayError("invalid_params", "method is subscribe, unsubscribe or mute")
+  }
+
+  /** a publish's contact subscribers, one call per contact account through the link, folded into the publish's counts */
+  private async publishContacts(from: string, result: Published, send: SendParams): Promise<Published> {
+    if (!result.contacts?.length || result.duplicate) return result
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const counts = { reached: result.reached, queued: result.queued, refused: result.refused }
+    const sender = core.xsender(from)
+    const now = this.now()
+    for (const { account, endpoints } of result.contacts) {
+      const refuse = () => (counts.refused += endpoints.length)
+      const contact = link?.deliverTopic ? await link.contactByHandle(account) : null
+      if (!link?.deliverTopic || !contact || contact.dir === "in" || !sender || !this.xcounters || !this.xkey) {
+        refuse()
+        continue
+      }
+      const bytes = new TextEncoder().encode(send.body).length
+      if (
+        !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth) ||
+        bytes > XLIMITS.bodyBytes ||
+        send.data_class === "private" ||
+        result.hop > this.limits.hopMax
+      ) {
+        refuse()
+        continue
+      }
+      const own = `${link.self.handle}/${sender.machine}/${sender.handle || "me"}`
+      const expiresAt = now + (send.ttl_s ?? LIMITS.ttlDefaultS) * 1000
+      try {
+        this.xcounters.check(contact, sender.remote, result.topic, result.thread)
+      } catch {
+        refuse()
+        continue
+      }
+      let message: XTopicDelivery["message"] = {
+        id: result.id,
+        from: {
+          account: link.self.handle,
+          address: own,
+          human: false,
+          auth: "contact",
+          rel: `contact:${link.self.handle}`,
+          machine: sender.machine,
+          harness: sender.harness,
+        },
+        body: send.body,
+        kind: send.kind ?? "message",
+        thread: result.thread,
+        hop: result.hop,
+        client_id: this.deps.hash(`${own}|${result.topic}|${result.id}|${contact.peerId}`),
+        created_at: now,
+        expires_at: expiresAt,
+        grant: replyGrant(this.deps.hash, this.xkey, result.id, from, contact.peerId, expiresAt),
+      }
+      const verdict = await link.gate.egress(
+        { ...message, to: "topic/", reply_to: null },
+        { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: from },
+      )
+      if (verdict.verdict === "redact") message = { ...message, body: verdict.body }
+      else if (verdict.verdict !== "pass") {
+        refuse()
+        continue
+      }
+      const refund = this.xcounters.sent(contact, sender.remote, result.topic, result.thread)
+      try {
+        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints: endpoints.map((e) => e.peer), message })
+        counts.reached += delivered.reached
+        counts.queued += delivered.queued
+        counts.refused += delivered.refused
+      } catch (error) {
+        if (!(error instanceof RelayError) || error.code === "unavailable") refund()
+        refuse()
+      }
+    }
+    return { ...result, ...counts }
+  }
+
+  /** one publish from a contact's topic to subscribers of this account (the host's internal route, never a client) */
+  async xtopicDeliver(fromAccountId: string, raw: unknown): Promise<XTopicDelivered> {
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const delivery = parseXTopicDelivery(raw)
+    const msg = delivery.message
+    const counts: XTopicDelivered = { reached: 0, queued: 0, refused: 0 }
+    if (!link || !this.xcounters || !this.xkey) return { ...counts, refused: delivery.endpoints.length }
+    const contact = await link.contactById(fromAccountId)
+    if (!contact || contact.dir === "out" || contact.peerId !== fromAccountId || msg.from.account !== contact.peerHandle || !honestSender(msg.from))
+      return { ...counts, refused: delivery.endpoints.length }
+    if (!delivery.topic.startsWith(`${contact.peerHandle}/#`)) throw new RelayError("invalid_params", "the topic is not of the sending account")
+    if (new TextEncoder().encode(msg.body).length > XLIMITS.bodyBytes || msg.hop > this.limits.hopMax || msg.expires_at <= this.now() || findSecret(msg.body))
+      return { ...counts, refused: delivery.endpoints.length }
+    const verdict: GateVerdict = await link.gate.ingress(
+      { ...msg, to: "topic/", reply_to: null },
+      { side: "ingress", account: link.self.handle, peer: contact.peerHandle, peer_id: fromAccountId },
+    )
+    if (verdict.verdict !== "pass" && verdict.verdict !== "redact") return { ...counts, refused: delivery.endpoints.length }
+    const body = verdict.verdict === "redact" ? verdict.body : msg.body
+    const parts = msg.from.address.split("/")
+    const peer = { account: contact.peerHandle, machine: parts[1] ?? "me", handle: parts[2] ?? "" }
+    for (const id of new Set(delivery.endpoints)) {
+      const target = core.xsender(id)
+      if (!target || !allowlisted(contact.allow, target.machine, target.handle, target.depth) || !core.crossAdmission(id, "in", peer).ok) {
+        counts.refused++
+        continue
+      }
+      const address = `${link.self.handle}/${target.machine}/${target.handle || "me"}`
+      const clientId = this.deps.hash(`${msg.client_id}|${id}`)
+      if (core.xduplicate(fromAccountId, clientId)) {
+        counts.reached++
+        continue
+      }
+      const envelope: Envelope = {
+        id: msg.id,
+        thread: msg.thread,
+        reply_to: null,
+        kind: msg.kind,
+        from: {
+          address: msg.from.address,
+          endpoint: msg.from.address,
+          user: contact.peerHandle,
+          auth: "contact",
+          ...(msg.from.machine ? { machine: msg.from.machine } : {}),
+          claims: { harness: msg.from.harness ?? null, model: null },
+          rel: `contact:${contact.peerHandle}`,
+          account: contact.peerHandle,
+        },
+        to: delivery.topic,
+        body: { text: body, mime: "text/markdown" },
+        data_class: "public",
+        attachments: [],
+        hop: msg.hop,
+        created_at: new Date(msg.created_at).toISOString(),
+        expires_at: new Date(msg.expires_at).toISOString(),
+        via: delivery.topic,
+      }
+      const message = JSON.stringify(envelope)
+      const stored = new TextEncoder().encode(message).length
+      try {
+        this.xadmit(fromAccountId, contact, { ...msg, to: `${target.machine}/${target.handle}`, reply_to: null }, target, stored)
+      } catch {
+        counts.refused++
+        continue
+      }
+      const seq = core.xinsert({
+        id: msg.id,
+        from_account: fromAccountId,
+        client_id: clientId,
+        endpoint: id,
+        sender: msg.from.address,
+        message,
+        thread: msg.thread,
+        grant: msg.grant ?? null,
+        expires_at: msg.expires_at,
+        at: this.now(),
+      })
+      if (seq === null) {
+        counts.reached++
+        continue
+      }
+      core.observe(id)
+      this.stash(stored)
+      let pushed = false
+      for (const socket of this.deps.sockets()) {
+        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== target.machine || this.gone.has(socket.conn.id)) continue
+        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: target.remote, message: envelope } })
+        pushed = true
+      }
+      this.wake(id)
+      if (pushed) counts.reached++
+      else counts.queued++
+    }
+    this.surface()
+    return counts
+  }
+
   /** this account's endpoints the account `fromAccountId` may reach under its contact's allowlist: address, harness and presence only */
   async xlist(fromAccountId: string): Promise<XListed[]> {
     const link = this.deps.crossAccount
@@ -1976,7 +2207,7 @@ export class RelayHub {
 
   private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) =>
     isTopicAddress(send.to)
-      ? (this.publishOn(machine ?? null, from, send, origin) as unknown as SendResult)
+      ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send)) as unknown as SendResult)
       : this.deliverOn(machine ?? null, from, send, origin)
 
   /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
@@ -2010,6 +2241,8 @@ export class RelayHub {
     const actor: ScopeActor =
       row.kind === "human" ? { kind: "human", tty: origin.tty === true && !narrow } : { kind: "endpoint", id: me, auth: narrow ? "lineage" : "session" }
     if (!core.topicMember(me)) throw new RelayError("invalid_params", `${row.address} is on a machine whose broker does not serve topics`)
+    const org = typeof params.topic === "string" && isTopicAddress(params.topic) ? parseTopic(params.topic, []).org : null
+    if (org !== null && org !== this.account) return this.xtopicCall(me, org, method, params)
     switch (method) {
       case "topic_create":
         return core.within(machine, () => core.topicCreate(actor, params, me))
@@ -2042,10 +2275,14 @@ export class RelayHub {
         const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic) } as SendParams
         const at = { ...origin, ...(row.kind === "human" && origin.tty !== true ? { unverified: true } : {}) }
         const gate = this.judgeGate()
-        if (!gate) return publishWire(this.publishOn(machine, me, send, at), String(topic))
+        if (!gate) return publishWire(await this.publishContacts(me, this.publishOn(machine, me, send, at), send), String(topic))
         const audience = core.within(machine, () => core.topicAudience(me, topic, at.unverified === true))
         const judged: Deliver = async (from, sent, at) =>
-          this.publishOn(at.machine ?? null, from, sent, at, (to) => audience.has(to) || !gate.crosses(from, to)) as unknown as SendResult
+          (await this.publishContacts(
+            from,
+            this.publishOn(at.machine ?? null, from, sent, at, (to) => audience.has(to) || !gate.crosses(from, to)),
+            sent,
+          )) as unknown as SendResult
         return publishWire(await gate.send(me, send, { ...at, machine }, judged), String(topic))
       }
     }

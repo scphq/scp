@@ -241,7 +241,7 @@ const MIGRATION = [
   `CREATE INDEX IF NOT EXISTS peek_turns_endpoint ON peek_turns (endpoint, id)`,
   `CREATE TABLE IF NOT EXISTS topics (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, tree TEXT, access TEXT NOT NULL, grp TEXT, publish TEXT NOT NULL, retain INTEGER NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, last_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS topic_members (topic TEXT NOT NULL, endpoint TEXT NOT NULL, publish INTEGER NOT NULL, added_by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint)) WITHOUT ROWID`,
-  `CREATE TABLE IF NOT EXISTS topic_subs (topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint)) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS topic_subs (topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, peer TEXT, PRIMARY KEY (topic, endpoint)) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS topic_subs_endpoint ON topic_subs (endpoint)`,
   `CREATE TABLE IF NOT EXISTS topic_retained (topic TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (topic, seq)) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS topic_retained_message ON topic_retained (message_id)`,
@@ -824,6 +824,8 @@ export class RelayCore {
     if (!messageColumns.includes("link_parent")) this.sql.all(`ALTER TABLE messages ADD COLUMN link_parent TEXT`)
     if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
     if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
+    if (!this.sql.all<{ name: string }>(`PRAGMA table_info(topic_subs)`).some((c) => c.name === "peer"))
+      this.sql.all(`ALTER TABLE topic_subs ADD COLUMN peer TEXT`)
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -7371,6 +7373,11 @@ export class RelayCore {
     return this.actorRow(actor)
   }
 
+  /** the contact account a subscriber row stands for, which the hub delivers to through its link; null for an endpoint of this account */
+  protected topicContact(_row: EndpointRow): string | null {
+    return null
+  }
+
   /** whether `row` is a descendant of `ancestor` */
   protected topicBelow(row: EndpointRow, ancestor: EndpointRow): boolean {
     return this.descendantOf(row.id, ancestor.id)
@@ -7811,8 +7818,16 @@ export class RelayCore {
         )
     }
     const accepted: EndpointRow[] = []
+    const contacts = new Map<string, { id: string; peer: string }[]>()
     const refusals: { row: EndpointRow; code: RelayError["code"] }[] = []
     for (const row of this.subscribersOf(topic, sender)) {
+      const contact = this.topicContact(row)
+      if (contact !== null) {
+        const peer = one<{ peer: string | null }>(this.sql, `SELECT peer FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, row.id)?.peer
+        if (!peer || this.topicScopeRefusal(sender, row, unverified) !== null) refusals.push({ row, code: "not_found" })
+        else contacts.set(contact, [...(contacts.get(contact) ?? []), { id: row.id, peer }])
+        continue
+      }
       if (this.topicScopeRefusal(sender, row, unverified) !== null) {
         refusals.push({ row, code: sender.kind === "agent" && this.authority(sender, row) ? "scope_refused" : "not_found" })
         continue
@@ -7871,7 +7886,7 @@ export class RelayCore {
         `UPDATE topic_subs SET cursor = ? WHERE topic = ? AND endpoint IN (SELECT value FROM json_each(?))`,
         seq,
         topic.id,
-        JSON.stringify([from, ...accepted.map((r) => r.id)]),
+        JSON.stringify([from, ...accepted.map((r) => r.id), ...[...contacts.values()].flat().map((c) => c.id)]),
       )
       if (sender.kind === "agent") this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, tree, now)
       this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, `topic:${topic.id}`, now)
@@ -7893,6 +7908,7 @@ export class RelayCore {
         refused: refusals.length,
         ...(named.length ? { refusals: named.map(({ row, code }) => ({ address: this.address(row), code })) } : {}),
         deliveries,
+        ...(contacts.size ? { contacts: [...contacts].map(([account, endpoints]) => ({ account, endpoints })) } : {}),
       }
       if (clientId) {
         this.sql.all(
@@ -7900,7 +7916,7 @@ export class RelayCore {
           from,
           clientId,
           payloadHash,
-          JSON.stringify({ ...result, deliveries: [] }),
+          JSON.stringify({ ...result, deliveries: [], contacts: undefined }),
           now,
         )
       }

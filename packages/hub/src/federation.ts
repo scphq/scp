@@ -348,6 +348,30 @@ export class FederatedCore extends RelayCore {
     )
   }
 
+  /** a contact's endpoint subscribed through its own hub: admitted to a topic opened to `all` only */
+  protected override topicAdmits(topic: Parameters<RelayCore["topicAdmits"]>[0], row: EndpointRow): boolean {
+    if (this.topicMachines && this.topicContact(row) !== null) return topic.access === "all"
+    return super.topicAdmits(topic, row)
+  }
+
+  protected override topicContact(row: EndpointRow): string | null {
+    const remote = (row as FederatedRow).remote
+    return this.topicMachines && remote && isForeign(remote) ? remote.slice(1, remote.indexOf("/")) : null
+  }
+
+  /** the contact endpoint `<account>/<machine>/<handle>` as a row here, for its subscriptions; null for any other address */
+  xtopicProxy(address: string, account: string): string | null {
+    const parsed = this.foreignAccount(address)
+    if (!parsed || parsed.account !== account || parsed.handle === "") return null
+    const remote = `@${account}/${parsed.machine}/${parsed.handle}`
+    return this.byRemote(remote)?.id ?? this.insertProxy(remote, "agent", null, "contact")
+  }
+
+  /** records the id a contact's subscriber has on its own hub, which deliveries to it name */
+  topicPeer(topic: string, endpoint: string, peer: string): void {
+    this.sql.all(`UPDATE topic_subs SET peer = ? WHERE topic = (SELECT id FROM topics WHERE name = ?) AND endpoint = ?`, peer, this.topicName(topic), endpoint)
+  }
+
   /** on a hub, descent follows parents on one machine and links across machines */
   protected override topicBelow(row: EndpointRow, ancestor: EndpointRow): boolean {
     if (!this.topicMachines) return super.topicBelow(row, ancestor)
@@ -365,6 +389,11 @@ export class FederatedCore extends RelayCore {
    */
   protected override topicScopeRefusal(sender: EndpointRow, row: EndpointRow, unverified: boolean): string | null {
     const [a, b] = [(sender as FederatedRow).remote, (row as FederatedRow).remote]
+    if (this.topicMachines && b && isForeign(b)) {
+      const [account, machine, handle] = b.slice(1).split("/") as [string, string, string]
+      const admission = this.crossAdmission(sender.id, "out", { account, machine, handle })
+      return admission.ok ? null : admission.why
+    }
     if (this.topicMachines && a && b && !isForeign(a) && !isForeign(b) && machinePart(a) === machinePart(b) && this.topicMachines.bridged(machinePart(a)))
       return null
     return super.topicScopeRefusal(sender, row, unverified)

@@ -172,6 +172,8 @@ function linkOf(name: string): CrossAccountLink {
       ),
     deliver: async (peer, message) => account(peer.peerHandle).hub.xreceive(name, JSON.parse(JSON.stringify(message))),
     list: async (peer) => account(peer.peerHandle).hub.xlist(name),
+    topic: async (peer, call) => account(peer.peerHandle).hub.xtopic(name, JSON.parse(JSON.stringify(call))),
+    deliverTopic: async (peer, delivery) => account(peer.peerHandle).hub.xtopicDeliver(name, JSON.parse(JSON.stringify(delivery))),
     gate: PASS_GATE,
   };
 }

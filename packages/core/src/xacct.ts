@@ -133,7 +133,49 @@ export interface CrossAccountLink {
   deliver(contact: XContact, msg: XMessage): Promise<XDelivered>
   /** the peer hub's `xlist` */
   list(contact: XContact): Promise<XListed[]>
+  /** the peer hub's `xtopic`: a subscription call on one of its topics for an endpoint of this account */
+  topic?(contact: XContact, call: XTopicCall): Promise<unknown>
+  /** the peer hub's `xtopic_deliver`: one publish to this account's subscribers on the peer */
+  deliverTopic?(contact: XContact, delivery: XTopicDelivery): Promise<XTopicDelivered>
   gate: CrossAccountGate
+}
+
+/** a contact's endpoint subscribing to, unsubscribing from or muting a topic of the receiving hub's account */
+export interface XTopicCall {
+  method: "subscribe" | "unsubscribe" | "mute"
+  /** `<org>/#<name>`, a topic of the receiving account */
+  topic: string
+  /** the calling endpoint, `<account>/<machine>/<handle>`, and its id on its own hub, which deliveries name it by */
+  address: string
+  endpoint: string
+  muted?: boolean
+}
+
+/** one publish to a contact's subscribers, named by their endpoint ids on that contact's hub */
+export interface XTopicDelivery {
+  topic: string
+  endpoints: string[]
+  /** the message, its `to` naming no endpoint: each recipient's own address goes in its envelope */
+  message: Omit<XMessage, "to" | "reply_to" | "reply_grant" | "reply_grant_expires_at">
+}
+
+export interface XTopicDelivered {
+  reached: number
+  queued: number
+  refused: number
+}
+
+/** a topic delivery from another account's hub, checked as its message would be */
+export function parseXTopicDelivery(value: unknown): XTopicDelivery & { message: { kind: MessageKind } } {
+  const bad = (what: string) => new RelayError("invalid_params", `the topic delivery's ${what} is not valid`)
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw bad("shape")
+  const { topic, endpoints, message } = value as Record<string, unknown>
+  if (typeof topic !== "string" || topic.length > 160 || !/^[a-z0-9][a-z0-9-]{0,63}\/#[a-z0-9][a-z0-9._-]{0,62}$/.test(topic)) throw bad("topic")
+  if (!Array.isArray(endpoints) || endpoints.length < 1 || endpoints.length > 1000 || !endpoints.every((e) => typeof e === "string" && e.length <= 128))
+    throw bad("endpoints")
+  if (!message || typeof message !== "object") throw bad("message")
+  const { to: _, ...parsed } = parseXMessage({ ...(message as Record<string, unknown>), to: "topic/", reply_to: null })
+  return { topic, endpoints: endpoints as string[], message: parsed }
 }
 
 /** the cross-account caps; a deployment overrides any of them, and `Infinity` lifts a count cap */
