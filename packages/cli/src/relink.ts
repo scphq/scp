@@ -4,7 +4,7 @@ export type RelinkPair = { from: string; to: string; by: string; live?: boolean;
 
 /** the lines `swarm relink` prints: each pair, the count, and how to confirm the pairs that take a name a live session still holds */
 export function relinkReport(pairs: RelinkPair[], dryRun: boolean, live: boolean): string[] {
-  const lines = pairs.map((pair) => `me/${pair.from} -> me/${pair.to} (by ${pair.by}${pair.live ? ", held by its idle origin" : ""})`)
+  const lines = pairs.map((pair) => `local/${pair.from} -> local/${pair.to} (by ${pair.by}${pair.live ? ", held by its idle origin" : ""})`)
   const done = dryRun ? pairs : pairs.filter((pair) => pair.retired !== undefined)
   const held = pairs.filter((pair) => pair.live && (dryRun ? !live : pair.retired === undefined)).length
   if (!pairs.length) return ["nothing to relink"]
@@ -37,7 +37,7 @@ export function mismatchReport(
   const check = (agent: (typeof agents)[number], name: string) => {
     const by = agent.harness_session
     if (by === null || lines.has(agent.id) || given(name, by) || given(name, agent.harness_origin)) return
-    const was = agent.handle === name ? "" : ` (was me/${name})`
+    const was = agent.handle === name ? "" : ` (was local/${name})`
     lines.set(agent.id, `${agent.address} ${agent.id}${was}: bg ${named.get(name)!.join(", ")} but held by session ${by.slice(0, 8)}`)
   }
   for (const name of named.keys()) {

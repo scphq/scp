@@ -3,7 +3,7 @@
 use crate::open::{Walk, terminal_attached, walk};
 use crate::spawn::grant::spawn_environment;
 use crate::{Fail, route, usage};
-use scp_core::address::{valid_handle, valid_machine};
+use scp_core::address::{valid_account, valid_handle, valid_machine};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::{CallError, connect_within, relay_dir};
 use scp_mcp::identity::{codex_shell, codex_thread};
@@ -37,11 +37,12 @@ pub struct Placement<'a> {
 /// how long a launcher waits on the broker for attribution before it starts the session unlinked
 pub const ATTRIBUTE_TIMEOUT_MS: u64 = 5000;
 
-/// `me/<machine>/<handle>`: the machine and the handle
-fn machine_address(address: &str) -> Option<(&str, &str)> {
-    let (machine, handle) = address.strip_prefix("me/")?.split_once('/')?;
-    (valid_machine(machine) && !handle.is_empty() && !handle.contains('/'))
-        .then_some((machine, handle))
+/// `<org>/<machine>/<handle>` (`local/` or `me/` in place of `<org>/`): the machine and the handle
+fn machine_address(address: &str) -> Option<(&str, &str, &str)> {
+    let (org, rest) = address.split_once('/')?;
+    let (machine, handle) = rest.split_once('/')?;
+    (valid_account(org) && valid_machine(machine) && !handle.is_empty() && !handle.contains('/'))
+        .then_some((org, machine, handle))
 }
 
 /// an explicit parent address, checked before a harness starts
@@ -53,8 +54,8 @@ pub fn validate_under(under: Option<&str>, root: bool) -> Result<(), Fail> {
         return Err(usage("--under and --root cannot be used together"));
     }
     let handle = match machine_address(under) {
-        Some((_, handle)) => handle,
-        None => under.strip_prefix("me/").unwrap_or(under),
+        Some((_, _, handle)) => handle,
+        None => scp_core::address::without_local(under),
     };
     if !valid_handle(handle) {
         return Err(usage(format!(
@@ -114,7 +115,7 @@ async fn place_under(
     warn: &dyn Fn(&str),
 ) -> Result<Attribution, Fail> {
     let mut parent = under.to_owned();
-    if let Some((machine, handle)) = machine_address(under) {
+    if let Some((org, machine, handle)) = machine_address(under) {
         let dir = broker_dir(broker, env);
         let shown = dir.to_string_lossy().into_owned();
         let ms = ATTRIBUTE_TIMEOUT_MS;
@@ -141,7 +142,9 @@ async fn place_under(
                 )));
             }
             if linked.and_then(Value::as_str) == Some(machine) {
-                return Ok(Some(format!("me/{handle}")));
+                let own = scp_core::address::LOCAL_USERS.contains(&org)
+                    || get(&bridge, "account").and_then(Value::as_str) == Some(org);
+                return Ok(own.then(|| format!("local/{handle}")));
             }
             if get(&bridge, "connected") == Some(&Value::Bool(false)) {
                 let why = get(&bridge, "last_error")
@@ -289,7 +292,7 @@ async fn caller_grant(
             };
             let handle = address.rsplit('/').next().unwrap_or(&address);
             if let Some(named) = env.get("SCP_NAME").filter(|n| !n.is_empty())
-                && named.strip_prefix("me/").unwrap_or(named) != handle
+                && scp_core::address::without_local(named) != handle
             {
                 unlinked(&format!(
                     "$SCP_NAME names {named}, but this shell runs under {address}"
@@ -373,7 +376,7 @@ mod tests {
 
     #[test]
     fn an_explicit_parent_is_checked_before_anything_runs() {
-        for address in ["lead", "me/lead", "me/vm/lead"] {
+        for address in ["lead", "local/lead", "local/vm/lead"] {
             assert!(validate_under(Some(address), false).is_ok());
         }
         assert_eq!(
@@ -382,11 +385,11 @@ mod tests {
         );
         for bad in [
             "",
-            "me/VM/lead",
-            "me/-vm/lead",
-            "me/vm/Bad",
-            "me/vm/lead/extra",
-            "me/",
+            "local/VM/lead",
+            "local/-vm/lead",
+            "local/vm/Bad",
+            "local/vm/lead/extra",
+            "local/",
         ] {
             assert_eq!(
                 validate_under(Some(bad), false),
@@ -413,7 +416,7 @@ mod tests {
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         let placement = Placement {
-            under: Some("me/lead"),
+            under: Some("local/lead"),
             resume: true,
             ..Placement::default()
         };
@@ -422,12 +425,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut vars = Map::new();
-        vars.insert("SCP_UNDER".into(), Value::from("me/lead"));
+        vars.insert("SCP_UNDER".into(), Value::from("local/lead"));
         assert_eq!(
             got,
             Attribution {
                 env: vars,
-                parent: Some("me/lead".into())
+                parent: Some("local/lead".into())
             }
         );
         let launched = attributed(&env, Some(&got));
@@ -437,7 +440,7 @@ mod tests {
             keys,
             [
                 (&"SCP_DIR".to_owned(), &"/tmp/unused".to_owned()),
-                (&"SCP_UNDER".to_owned(), &"me/lead".to_owned())
+                (&"SCP_UNDER".to_owned(), &"local/lead".to_owned())
             ]
         );
     }
@@ -451,8 +454,8 @@ mod tests {
         assert_eq!(under_text(None), "");
         let linked = Attribution {
             env: Map::new(),
-            parent: Some("me/lead".into()),
+            parent: Some("local/lead".into()),
         };
-        assert_eq!(under_text(Some(&linked)), " under me/lead");
+        assert_eq!(under_text(Some(&linked)), " under local/lead");
     }
 }

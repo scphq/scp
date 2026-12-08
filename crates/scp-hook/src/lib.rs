@@ -939,7 +939,7 @@ fn run_rpc(
         reader: BufReader::new(stream),
         deadline: deadline.clone(),
     };
-    rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","observe":true}}))?;
+    rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"observe":true}}))?;
     let hello = rpc.response(1)?;
     if !hello["capabilities"]
         .as_array()

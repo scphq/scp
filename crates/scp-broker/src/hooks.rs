@@ -524,6 +524,10 @@ impl HookClient {
 
     pub async fn hello(&self, mut params: Map<String, Value>) -> Result<Value, RpcError> {
         params.insert("protocol".into(), json!(PROTOCOL));
+        params.insert(
+            "capabilities".into(),
+            json!([scp_core::address::LOCAL_ADDRESSES]),
+        );
         self.request("hello", params).await
     }
 
@@ -1097,7 +1101,7 @@ mod tests {
         client.observe(json!({})).await;
         let result = client.call(2, "hook", params(now_ms() + 5000)).await;
         assert_eq!(result["result"], json!({"exit": 0}));
-        assert_eq!(outcome.recv().await, Some(json!("me/rendered")));
+        assert_eq!(outcome.recv().await, Some(json!("local/rendered")));
         assert_eq!(outcome.recv().await, Some(json!(true)));
         broker.cleanup().await;
     }

@@ -52,7 +52,7 @@ function setup() {
 const local = (core: RelayCore) =>
   core
     .list({ all: true })
-    .filter((view) => view.kind === "agent" && view.presence !== "offline" && view.address.startsWith("me/") && view.address !== "me/peer")
+    .filter((view) => view.kind === "agent" && view.presence !== "offline" && view.address.startsWith("local/") && view.address !== "local/peer")
     .map((view) => view.address)
     .sort()
 
@@ -73,9 +73,9 @@ describe("a background session the harness daemon runs", () => {
   for (const order of ["hook", "shim"] as const) {
     test(`comes up as its name under its launcher (${order} first)`, () => {
       const { core, lead, w1 } = launched(order)
-      expect(w1.address).toBe("me/w1")
+      expect(w1.address).toBe("local/w1")
       expect(core.whoami(w1.id).parent).toBe(lead.address)
-      expect(local(core)).toEqual(["me/lead", "me/w1"])
+      expect(local(core)).toEqual(["local/lead", "local/w1"])
     })
   }
 
@@ -85,7 +85,7 @@ describe("a background session the harness daemon runs", () => {
     const first = hook(10, { harness_session: S }).endpoint
     sql.all(`UPDATE endpoints SET connections = 1 WHERE id = ?`, first.id)
     const w1 = shim(10, { handle: "w1", grant, harness_session: S }).endpoint
-    expect(w1.address).toBe("me/w1")
+    expect(w1.address).toBe("local/w1")
     expect(core.whoami(w1.id).parent).toBe(lead.address)
   })
 
@@ -106,10 +106,10 @@ describe("a background session the harness daemon runs", () => {
       expect(back.endpoint.id).toBe(w1.id)
       const again = how === "the hook" ? shim(11, { ...named, harness_session: S }) : hook(11, { harness_session: S })
       expect(again.endpoint.id).toBe(w1.id)
-      expect(core.whoami(w1.id).address).toBe("me/w1")
+      expect(core.whoami(w1.id).address).toBe("local/w1")
       expect(core.whoami(w1.id).parent).toBe(lead.address)
       expect(core.inbox(w1.id).map((m) => m.body.text)).toEqual(["while away"])
-      expect(local(core)).toEqual(["me/lead", "me/w1"])
+      expect(local(core)).toEqual(["local/lead", "local/w1"])
     })
   }
 
@@ -122,7 +122,7 @@ describe("a background session the harness daemon runs", () => {
     expect(hook(12, { harness_session: S }).endpoint.id).toBe(w1.id)
     expect(shim(12, { ...named, harness_session: S }).endpoint.id).toBe(w1.id)
     expect(core.whoami(w1.id).parent).toBe(lead.address)
-    expect(local(core)).toEqual(["me/lead", "me/w1"])
+    expect(local(core)).toEqual(["local/lead", "local/w1"])
   })
 
   test("forked on resume, a new harness session: the shim's name takes the endpoint back from the hook's", () => {
@@ -134,9 +134,9 @@ describe("a background session the harness daemon runs", () => {
     expect(fresh.id).not.toBe(w1.id)
     expect(shim(13, { ...named, harness_session: S2 }).endpoint.id).toBe(w1.id)
     expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(w1.id)
-    expect(core.whoami(w1.id).address).toBe("me/w1")
+    expect(core.whoami(w1.id).address).toBe("local/w1")
     expect(core.whoami(w1.id).parent).toBe(lead.address)
-    expect(local(core)).toEqual(["me/lead", "me/w1"])
+    expect(local(core)).toEqual(["local/lead", "local/w1"])
   })
 
   test("after a broker restart and a reboot that recycled its pid, its sessions resume under their names", () => {
@@ -150,7 +150,7 @@ describe("a background session the harness daemon runs", () => {
     expect(hook(10, { ...after, harness_session: S }).endpoint.id).toBe(w1.id)
     expect(shim(10, { ...after, ...named, harness_session: S }).endpoint.id).toBe(w1.id)
     expect(core.whoami(w1.id).parent).toBe(lead.address)
-    expect(local(core)).toEqual(["me/w1"])
+    expect(local(core)).toEqual(["local/w1"])
   })
 
   /** `w1` stopped by the claude-bg policy: hibernated with its revive record, then its process gone, with mail since */
@@ -173,10 +173,10 @@ describe("a background session the harness daemon runs", () => {
       if (order === "hook") expect(hook(13, { harness_session: S2 }).endpoint.id).not.toBe(w1.id)
       expect(shim(13, { ...named, ...fork }).endpoint.id).toBe(w1.id)
       expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(w1.id)
-      expect(core.whoami(w1.id)).toMatchObject({ address: "me/w1", parent: lead.address })
+      expect(core.whoami(w1.id)).toMatchObject({ address: "local/w1", parent: lead.address })
       expect(core.list({ all: true }).find((view) => view.id === w1.id)?.presence).not.toBe("hibernated")
       expect(core.inbox(w1.id).map((m) => m.body.text)).toEqual(["while stopped"])
-      expect(local(core)).toEqual(["me/lead", "me/w1"])
+      expect(local(core)).toEqual(["local/lead", "local/w1"])
     })
   }
 
@@ -190,7 +190,7 @@ describe("a background session the harness daemon runs", () => {
       expect(shim(13, { ...named, harness_session: S2, ...(origin ? { harness_origin: S } : {}), ticket }).endpoint.id).toBe(w1.id)
       expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(w1.id)
       tool(w1.id, 13, S2)
-      expect(core.whoami(w1.id)).toMatchObject({ address: "me/w1", parent: lead.address })
+      expect(core.whoami(w1.id)).toMatchObject({ address: "local/w1", parent: lead.address })
       expect(core.list({ all: true }).find((view) => view.id === w1.id)?.presence).not.toBe("hibernated")
       expect(core.inbox(w1.id).map((m) => m.body.text)).toEqual(["while stopped"])
       expect(
@@ -199,7 +199,7 @@ describe("a background session the harness daemon runs", () => {
           .filter((agent) => agent.harness_session === S2)
           .map((agent) => agent.id),
       ).toEqual([w1.id])
-      expect(local(core)).toEqual(["me/lead", "me/w1"])
+      expect(local(core)).toEqual(["local/lead", "local/w1"])
     })
 
   test("stopped under its default handle, a resume whose hooks walked to a suffix takes the handle back by its origin", () => {
@@ -215,9 +215,9 @@ describe("a background session the harness daemon runs", () => {
     dead.add(10)
     core.send(peer.id, { to: "claude-app", body: "while stopped" })
     clock.now += 1000
-    expect(hook(13, { harness_session: S2, derived: true }).endpoint.address).toBe("me/claude-app-2")
+    expect(hook(13, { harness_session: S2, derived: true }).endpoint.address).toBe("local/claude-app-2")
     expect(shim(13, { ...named, harness_session: S2, harness_origin: S }).endpoint.id).toBe(w1.id)
-    expect(core.whoami(w1.id)).toMatchObject({ address: "me/claude-app", parent: lead.address })
+    expect(core.whoami(w1.id)).toMatchObject({ address: "local/claude-app", parent: lead.address })
     expect(core.inbox(w1.id).map((m) => m.body.text)).toEqual(["while stopped"])
   })
 
@@ -225,7 +225,7 @@ describe("a background session the harness daemon runs", () => {
     const { core, hook, shim, named, w1 } = stopped()
     hook(13, { harness_session: S2 })
     expect(() => shim(13, { ...named, harness_session: S2 })).toThrow("grant refused")
-    expect(core.whoami(w1.id).address).toBe("me/w1")
+    expect(core.whoami(w1.id).address).toBe("local/w1")
     expect(core.list({ all: true }).find((view) => view.id === w1.id)?.presence).toBe("hibernated")
   })
 
@@ -233,7 +233,7 @@ describe("a background session the harness daemon runs", () => {
     const { core, hook, w1 } = launched()
     const other = hook(14, { harness_session: S }).endpoint
     expect(other.id).not.toBe(w1.id)
-    expect(core.whoami(w1.id).address).toBe("me/w1")
+    expect(core.whoami(w1.id).address).toBe("local/w1")
   })
 })
 
@@ -260,10 +260,10 @@ describe("relink of a background session stranded on an auto-named root", () => 
     const { core, lead, shim, grant, w1, fresh, dead, clock } = stranded()
     expect(core.whoami(fresh.id).parent).toBeNull()
     expect(core.relink(HUMAN)).toEqual({ relinked: [{ endpoint: fresh.id, from: "claude-app", to: "w1", by: "session", retired: w1.id }] })
-    expect(core.whoami(fresh.id)).toMatchObject({ address: "me/w1", parent: lead.address })
+    expect(core.whoami(fresh.id)).toMatchObject({ address: "local/w1", parent: lead.address })
     expect(() => core.send(fresh.id, { to: "peer", body: "out of scope" })).toThrow()
     expect(core.send(fresh.id, { to: "lead", body: "back" })).toBeTruthy()
-    expect(local(core)).toEqual(["me/lead", "me/w1"])
+    expect(local(core)).toEqual(["local/lead", "local/w1"])
     core.event(fresh.id, { kind: "session_end" }, { transient: true, process: key(11) })
     dead.add(11)
     clock.now += (LIMITS.restartGraceS + 1) * 1000
@@ -281,7 +281,7 @@ describe("relink of a background session stranded on an auto-named root", () => 
   test("the hook's next claim rehomes it the same way", () => {
     const { core, lead, hook, w1, fresh } = stranded(false)
     expect(hook(11, { harness_session: S }).endpoint.id).toBe(fresh.id)
-    expect(core.whoami(fresh.id)).toMatchObject({ address: "me/w1", parent: lead.address })
-    expect(core.whoami(w1.id).address).not.toBe("me/w1")
+    expect(core.whoami(fresh.id)).toMatchObject({ address: "local/w1", parent: lead.address })
+    expect(core.whoami(w1.id).address).not.toBe("local/w1")
   })
 })

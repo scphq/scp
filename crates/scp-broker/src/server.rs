@@ -425,11 +425,18 @@ struct Output {
     failed: Arc<Notify>,
     /// the last frame went: whatever a request still in flight answers is dropped; held while a frame is queued
     sealed: Arc<std::sync::Mutex<bool>>,
+    /// the hello did not announce `local_addresses`: a client before SPEC 1.1, which reads local addresses as `me/`
+    legacy: Arc<std::sync::atomic::AtomicBool>,
+    /// a hello succeeded: a later one never changes `legacy`
+    greeted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Output {
     /// a fleet event for a watcher; one that would overrun the output cap gets a single `lagged` notice instead, and false
-    fn send_event(&self, frame: Value) -> bool {
+    fn send_event(&self, mut frame: Value) -> bool {
+        if self.legacy.load(Ordering::SeqCst) {
+            scp_core::address::legacy_addresses(&mut frame);
+        }
         let Ok(mut bytes) = serde_json::to_vec(&frame) else {
             return true;
         };
@@ -467,7 +474,10 @@ impl Output {
         }
     }
 
-    fn enqueue(&self, frame: Value) {
+    fn enqueue(&self, mut frame: Value) {
+        if self.legacy.load(Ordering::SeqCst) {
+            scp_core::address::legacy_addresses(&mut frame);
+        }
         let Ok(mut bytes) = serde_json::to_vec(&frame) else {
             return;
         };
@@ -517,6 +527,8 @@ pub(crate) async fn serve_connection(
         queued: queued.clone(),
         failed: failed.clone(),
         sealed: Arc::new(std::sync::Mutex::new(false)),
+        legacy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        greeted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let writer_failed = failed.clone();
     let writer_task = tokio::spawn(async move {
@@ -609,9 +621,15 @@ pub(crate) async fn serve_connection(
                     let core = core.clone();
                     let output = output.clone();
                     let advertise = hook.is_some() && request.method == "hello";
+                    let hello = request.method == "hello";
+                    if hello && !output.greeted.load(Ordering::SeqCst) {
+                        let announced = request.params.get("capabilities").and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(scp_core::address::LOCAL_ADDRESSES)));
+                        output.legacy.store(!announced, Ordering::SeqCst);
+                    }
                     requests.spawn(async move {
                         let mut result = Core::execute(core, guard, conn, request.method, request.params).await;
                         if advertise && let Ok(result) = &mut result { crate::hooks::advertise(result); }
+                        if hello && result.is_ok() { output.greeted.store(true, Ordering::SeqCst); }
                         if let Some(id) = request.id {
                             output.send(match result {
                                 Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),
@@ -742,11 +760,11 @@ mod tests {
             &mut agent,
             1,
             "hello",
-            json!({"protocol":"scp/1","claim":{"handle":"worker"}}),
+            json!({"protocol":"scp/1","capabilities":["local_addresses"],"claim":{"handle":"worker"}}),
         )
         .await;
         assert_eq!(
-            hello["result"]["endpoint"]["address"], "me/worker",
+            hello["result"]["endpoint"]["address"], "local/worker",
             "{hello}"
         );
         let mut by = Vec::new();
@@ -756,7 +774,7 @@ mod tests {
                 &mut human,
                 id,
                 "hello",
-                json!({"protocol":"scp/1","human":true}),
+                json!({"protocol":"scp/1","capabilities":["local_addresses"],"human":true}),
             )
             .await;
             assert!(hello.get("result").is_some(), "{hello}");
@@ -765,7 +783,7 @@ mod tests {
                     &mut human,
                     id + step,
                     "hibernate",
-                    json!({"endpoint":"me/worker","wake":wake}),
+                    json!({"endpoint":"local/worker","wake":wake}),
                 )
                 .await;
                 assert!(done.get("result").is_some(), "{done}");
@@ -791,8 +809,8 @@ mod tests {
         assert_eq!(
             by,
             [
-                "hibernate me/",
-                "unhibernate me/",
+                "hibernate local/",
+                "unhibernate local/",
                 "hibernate broker",
                 "unhibernate broker"
             ]
@@ -830,7 +848,7 @@ mod tests {
             let _ = fired.await;
         }));
         let mut client = UnixStream::connect(&socket).await.expect("connect");
-        client.write_all(b"{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"claim\":{\"handle\":\"held\"}}}\n").await.expect("hello");
+        client.write_all(b"{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"capabilities\":[\"local_addresses\"],\"claim\":{\"handle\":\"held\"}}}\n").await.expect("hello");
         tokio::time::timeout(Duration::from_secs(2), paused.written.notified())
             .await
             .expect("hello holds the core");
@@ -876,7 +894,7 @@ mod tests {
             None,
             false,
         ));
-        client.write_all(b"{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"claim\":{\"handle\":\"first\"}}}\n").await.expect("hello");
+        client.write_all(b"{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"capabilities\":[\"local_addresses\"],\"claim\":{\"handle\":\"first\"}}}\n").await.expect("hello");
         tokio::time::timeout(Duration::from_secs(2), paused.written.notified())
             .await
             .expect("hello wrote inside transaction");
@@ -900,7 +918,7 @@ mod tests {
             None,
             false,
         ));
-        client.write_all(b"{\"id\":2,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"claim\":{\"handle\":\"second\"}}}\n").await.expect("next hello");
+        client.write_all(b"{\"id\":2,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"capabilities\":[\"local_addresses\"],\"claim\":{\"handle\":\"second\"}}}\n").await.expect("next hello");
         let mut response = String::new();
         use tokio::io::AsyncBufReadExt;
         tokio::time::timeout(
@@ -911,7 +929,7 @@ mod tests {
         .expect("next response")
         .expect("read response");
         let response: Value = serde_json::from_str(&response).expect("response JSON");
-        assert_eq!(response["result"]["endpoint"]["address"], "me/second");
+        assert_eq!(response["result"]["endpoint"]["address"], "local/second");
         drop(client);
         tokio::time::timeout(Duration::from_secs(2), connection)
             .await
@@ -972,7 +990,7 @@ mod tests {
                 &mut agent,
                 1,
                 "hello",
-                json!({"protocol":"scp/1","claim":{"handle":format!("worker-{i}")}}),
+                json!({"protocol":"scp/1","capabilities":["local_addresses"],"claim":{"handle":format!("worker-{i}")}}),
             )
             .await;
             assert!(hello.get("result").is_some(), "{hello}");
@@ -985,7 +1003,7 @@ mod tests {
             &mut human,
             1,
             "hello",
-            json!({"protocol":"scp/1","human":true}),
+            json!({"protocol":"scp/1","capabilities":["local_addresses"],"human":true}),
         )
         .await;
         assert!(hello.get("result").is_some(), "{hello}");
@@ -1016,7 +1034,7 @@ mod tests {
             &mut late,
             1,
             "hello",
-            json!({"protocol":"scp/1","claim":{"handle":"late"}}),
+            json!({"protocol":"scp/1","capabilities":["local_addresses"],"claim":{"handle":"late"}}),
         )
         .await;
         assert!(hello.get("result").is_some(), "{hello}");
@@ -1034,13 +1052,16 @@ mod tests {
                 .await
                 .expect(method);
             assert_eq!(&read, locked, "{method}");
-            assert!(!read.to_string().contains("me/late"), "{method}");
+            assert!(!read.to_string().contains("local/late"), "{method}");
         }
         drop(replica);
         for (id, method) in methods.iter().enumerate() {
             let answer = call(&mut human, 10 + id as u64, method, json!({})).await;
             let result = answer.get("result").expect("a listing");
-            assert!(result.to_string().contains("me/late"), "{method}: {answer}");
+            assert!(
+                result.to_string().contains("local/late"),
+                "{method}: {answer}"
+            );
             let fresh = {
                 let mut core = core.lock().await;
                 core.read_listing(conn, method, &none).await.expect(method)
@@ -1120,7 +1141,7 @@ mod tests {
                 .dispatch(
                     conn,
                     "hello",
-                    &json!({"protocol":"scp/1","human":true})
+                    &json!({"protocol":"scp/1","capabilities":["local_addresses"],"human":true})
                         .as_object()
                         .cloned()
                         .unwrap_or_default(),

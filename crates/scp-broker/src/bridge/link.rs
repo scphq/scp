@@ -581,7 +581,7 @@ impl Bridge {
             Value::Null,
             |u| json!({"id": u.notice.id, "since": u.since}),
         );
-        json!({"enabled": true, "machine": self.config.machine, "url": self.config.url, "connected": link.connected, "state": state, "rollout": rollout, "last_error": link.last_error, "since": link.since})
+        json!({"enabled": true, "machine": self.config.machine, "account": super::account(), "url": self.config.url, "connected": link.connected, "state": state, "rollout": rollout, "last_error": link.last_error, "since": link.since})
     }
 
     /// whether the hub is updating, so a forward goes to the outbox
@@ -2151,7 +2151,7 @@ mod tests {
     fn a_full_mirror_splits_into_sync_parts_within_the_frame() {
         let big = "x".repeat(100_000);
         let views: Vec<Value> = (0..5)
-            .map(|i| json!({"address": format!("me/a{i}"), "cwd": big}))
+            .map(|i| json!({"address": format!("local/a{i}"), "cwd": big}))
             .collect();
         let frames = mirror_frames(views, "sync_1").unwrap();
         assert_eq!(frames.len(), 3);
@@ -2162,12 +2162,12 @@ mod tests {
             json!({"id": "sync_1", "part": 3, "parts": 3})
         );
         assert_eq!(
-            mirror_frames(vec![json!({"address": "me/a"})], "s").unwrap(),
-            vec![json!({"endpoints": [{"address": "me/a"}], "full": true})]
+            mirror_frames(vec![json!({"address": "local/a"})], "s").unwrap(),
+            vec![json!({"endpoints": [{"address": "local/a"}], "full": true})]
         );
         assert!(
             mirror_frames(
-                vec![json!({"address": "me/a", "cwd": "x".repeat(MIRROR_FRAME_BYTES)})],
+                vec![json!({"address": "local/a", "cwd": "x".repeat(MIRROR_FRAME_BYTES)})],
                 "s"
             )
             .is_err()
@@ -2177,7 +2177,7 @@ mod tests {
     #[test]
     fn a_full_mirror_splits_at_the_part_view_bound_too() {
         let views: Vec<Value> = (0..9000)
-            .map(|i| json!({"address": format!("me/a{i}")}))
+            .map(|i| json!({"address": format!("local/a{i}")}))
             .collect();
         let frames = mirror_frames(views, "sync_1").unwrap();
         let sizes: Vec<usize> = frames
@@ -2190,11 +2190,11 @@ mod tests {
     #[test]
     fn a_full_mirror_past_one_part_sends_a_parent_before_its_children() {
         let mut views: Vec<Value> = (0..5000)
-            .map(|i| json!({"address": format!("me/c{i}"), "parent_ep": "root"}))
+            .map(|i| json!({"address": format!("local/c{i}"), "parent_ep": "root"}))
             .collect();
-        views.push(json!({"address": "me/root", "parent_ep": null}));
+        views.push(json!({"address": "local/root", "parent_ep": null}));
         let frames = mirror_frames(views, "s").unwrap();
-        assert_eq!(frames[0]["endpoints"][0]["address"], "me/root");
+        assert_eq!(frames[0]["endpoints"][0]["address"], "local/root");
         assert_eq!(frames[0]["full"], true);
         assert_eq!(frames[1]["sync"]["part"], 2);
     }
@@ -2217,7 +2217,7 @@ mod tests {
 
     fn agents(range: std::ops::Range<usize>) -> Vec<Value> {
         range
-            .map(|i| json!({"address": format!("me/a{i}"), "kind": "agent", "harness": "cli", "presence": "online", "tree": format!("a{i}"), "parent_ep": null, "depth": 0}))
+            .map(|i| json!({"address": format!("local/a{i}"), "kind": "agent", "harness": "cli", "presence": "online", "tree": format!("a{i}"), "parent_ep": null, "depth": 0}))
             .collect()
     }
 

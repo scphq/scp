@@ -36,6 +36,12 @@
           },
           "additionalProperties": false
         },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "brief": {
           "type": "boolean"
         },

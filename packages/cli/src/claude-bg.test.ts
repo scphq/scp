@@ -90,11 +90,11 @@ function mail(facts: LocalAgent): void {
 function agent(overrides: Partial<LocalAgent> = {}): LocalAgent {
   return {
     id: "worker-id",
-    address: "me/w1",
+    address: "local/w1",
     handle: "w1",
     harness: null,
     cwd: null,
-    parent: "me/lead",
+    parent: "local/lead",
     children: 0,
     subagents: 0,
     harness_session: sessionId,
@@ -288,7 +288,7 @@ describe("planning", () => {
     expect(plan(input({ agents: [agent({ unread: true, state: "working" })] }))).toMatchObject([{ kind: "stop", id }])
   })
   const child = (overrides: Partial<LocalAgent> = {}) =>
-    agent({ id: "child-id", address: "me/c1", handle: "c1", parent: "me/w1", harness_session: "child-session", state: "working", ...overrides })
+    agent({ id: "child-id", address: "local/c1", handle: "c1", parent: "local/w1", harness_session: "child-session", state: "working", ...overrides })
   const guards: [string, Partial<PlanInput>][] = [
     ["no SCP endpoint, so nothing could wake it", { records: new Map(), agents: [] }],
     ["no SCP endpoint, so nothing could wake it", { records: new Map(), agents: [agent({ harness_session: null })] }],
@@ -347,7 +347,7 @@ describe("planning", () => {
     ])
   })
   test("stops a worker whose children are historic or offline and not working", () => {
-    const children = [child({ historic: true }), child({ id: "c2", address: "me/c2", presence: "offline", state: "done" })]
+    const children = [child({ historic: true }), child({ id: "c2", address: "local/c2", presence: "offline", state: "done" })]
     expect(plan(input({ agents: [agent({ children: 2 }), ...children] }))).toMatchObject([{ kind: "stop", id }])
     const historic = plan(input({ agents: [agent({ children: 2, historic: true }), ...children] }))
     expect(historic).toMatchObject([{ kind: "remove", id, live: true }])
@@ -702,7 +702,7 @@ describe("background task", () => {
     await f.run()
     expect(f.calls().map((call) => call.argv[0])).toEqual(["agents", "agents"])
     expect(f.events).toContainEqual(["unhibernate", "worker-id"])
-    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (me/w1): claude shows it busy`])
+    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (local/w1): claude shows it busy`])
     expect(readState(f.env, id)).toBeUndefined()
   })
   test("relists claude after the broker rechecks, so a session busy by then is kept", async () => {
@@ -713,7 +713,7 @@ describe("background task", () => {
     }
     await f.run()
     expect(f.calls().map((call) => call.argv[0])).toEqual(["agents", "agents"])
-    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (me/w1): claude shows it busy`])
+    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (local/w1): claude shows it busy`])
   })
   test("skips the run when its own process ancestry cannot be read", async () => {
     const f = fixture()
@@ -776,7 +776,7 @@ describe("background task", () => {
     await f.run()
     expect(f.calls().at(-1)?.argv).toEqual(["stop", id])
     expect(f.events.filter((event) => event[0] === "hibernate").at(-1)?.[4]).toBe(true)
-    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (me/w1): mail raced the stop, so its waker brings it back`])
+    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (local/w1): mail raced the stop, so its waker brings it back`])
   })
   test("a worker stopped with unread mail it already had stays stopped across sweeps, its waker never kicked", async () => {
     const f = fixture()
@@ -829,7 +829,7 @@ describe("background task", () => {
     await f.run()
     const reason = `cannot remove ${id}: unpushed commits; pass --discard-unpushed abc123@wt-1 to discard them`
     expect(readState(f.env, id)?.rmRefused).toEqual({ at: now, reason })
-    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (me/w1): claude rm refused: ${reason}`])
+    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (local/w1): claude rm refused: ${reason}`])
     await f.run()
     expect(f.calls().filter((call) => call.argv[0] === "rm")).toHaveLength(1)
     expect(f.calls().flatMap((call) => call.argv)).not.toContain("--discard-unpushed")
@@ -865,7 +865,7 @@ describe("removing on stop in the background task", () => {
     expect(readState(f.env, id)).toEqual({ sessionId, cwd: f.home, name: "lane", handle: "w1", stoppedAt: now, removedAt: now })
     expect(f.facts.hibernate).toBe("claude-bg")
     expect(f.events.filter((event) => event[0] === "hibernate")).toHaveLength(1)
-    expect(f.events).toContainEqual(["log", `swarm claude: removed ${id} (me/w1)`])
+    expect(f.events).toContainEqual(["log", `swarm claude: removed ${id} (local/w1)`])
     f.facts = { ...f.facts, presence: "hibernated", connections: 0 }
     for (let n = 0; n < 3; n++) await task.run(f.context)
     expect(f.calls()).toHaveLength(5)
@@ -880,7 +880,7 @@ describe("removing on stop in the background task", () => {
     expect(f.calls().map((call) => call.argv)).toEqual([listing, listing, ["rm", id]])
     expect(readState(f.env, id)).toMatchObject({ sessionId, cwd: f.home, name: "lane", handle: "w1", removedAt: now })
     expect(f.events.some((event) => event[0] === "hibernate" || event[0] === "unhibernate" || event[0] === "kick")).toBe(false)
-    const wake = { ...f.env, SCP_WAKE_REF: reviveRef(sessionId, f.home, "lane"), SCP_WAKE_HANDLE: "w1", SCP_WAKE_ENDPOINT: "me/w1", SCP_WAKE_TICKET: ticket }
+    const wake = { ...f.env, SCP_WAKE_REF: reviveRef(sessionId, f.home, "lane"), SCP_WAKE_HANDLE: "w1", SCP_WAKE_ENDPOINT: "local/w1", SCP_WAKE_TICKET: ticket }
     expect(await claudeWakeCommand(wake, { stdout: () => {} })).toBe(0)
     expect(f.calls().at(-1)).toEqual({
       argv: ["--bg", "--resume", sessionId, "--name", "lane", "You were woken by an SCP message: read it with relay_inbox.", "--mcp-config", record],
@@ -899,7 +899,7 @@ describe("removing on stop in the background task", () => {
       const f = onStop()
       f.record(id, "w1", grant)
       f.save([stoppedEntry({ cwd: f.home })])
-      f.facts = agent({ id: "other-id", address: "me/other", handle: "other", harness_session: "other-session", parent: null })
+      f.facts = agent({ id: "other-id", address: "local/other", handle: "other", harness_session: "other-session", parent: null })
       const task = claudeBgTask(f.env, f.deps)
       for (let n = 0; n < 3; n++) await task.run(f.context)
       if (!grant) {
@@ -922,7 +922,7 @@ describe("removing on stop in the background task", () => {
     await task.run(f.context)
     await task.run(f.context)
     expect(f.calls().map((call) => call.argv)).toEqual([listing])
-    f.facts = agent({ id: "other-id", address: "me/other", handle: "other", harness_session: "other-session", parent: null })
+    f.facts = agent({ id: "other-id", address: "local/other", handle: "other", harness_session: "other-session", parent: null })
     writeFileSync(join(f.home, "rm-refuse"), "")
     await task.run(f.context)
     await task.run(f.context)
@@ -936,7 +936,7 @@ describe("removing on stop in the background task", () => {
     const f = onStop()
     f.record(id, "w1", "kgr_grant")
     f.save([stoppedEntry({ cwd: f.home })])
-    f.facts = agent({ id: "other-id", address: "me/other", handle: "other", harness_session: "other-session", parent: null })
+    f.facts = agent({ id: "other-id", address: "local/other", handle: "other", harness_session: "other-session", parent: null })
     let reads = 0
     f.onAgents = () => {
       if (++reads === 4) f.facts = agent({ hibernate: "claude-bg", presence: "hibernated", connections: 0 })
@@ -1012,7 +1012,7 @@ describe("removing on stop in the background task", () => {
       const f = onStop()
       f.record(id, "w1", "kgr_grant")
       f.save([stoppedEntry({ cwd: f.home })])
-      f.facts = agent({ id: "other-id", address: "me/other", handle: "other", harness_session: "other-session", parent: null })
+      f.facts = agent({ id: "other-id", address: "local/other", handle: "other", harness_session: "other-session", parent: null })
       let reads = 0
       f.deps.ps = async () => (race === "attach" && reads++ ? `/usr/bin/claude attach ${id}` : "")
       if (race === "running") f.onAgents = () => f.calls().length && f.save([entry({ cwd: f.home })])
@@ -1060,7 +1060,7 @@ describe("acting on a changed worker", () => {
       expect(f.calls().map((call) => call.argv[0])).toEqual(["agents"])
       expect(f.facts.hibernate).toBeNull()
       expect(readState(f.env, id)).toBeUndefined()
-      if (seen) expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (me/w1): running a background command`])
+      if (seen) expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (local/w1): running a background command`])
     }
   })
   test("stops a busy worker that only polls its inbox, unless its loop ends or mail arrives right before the stop", async () => {
@@ -1121,7 +1121,7 @@ describe("acting on a changed worker", () => {
     await f.run()
     expect(f.calls().map((call) => call.argv[0])).toEqual(["agents", "agents"])
     expect(f.events.filter((event) => event[0] === "hibernate")).toHaveLength(1)
-    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (me/w1): claude shows it running again (idle)`])
+    expect(f.events).toContainEqual(["log", `swarm claude: kept ${id} (local/w1): claude shows it running again (idle)`])
   })
 })
 
@@ -1263,7 +1263,7 @@ describe("wake command", () => {
           {
             ...f.env,
             SCP_WAKE_REF: JSON.stringify(ref),
-            ...(mismatch === "endpoint" ? { SCP_WAKE_ENDPOINT: "me/other" } : { SCP_WAKE_HANDLE: mismatch === "handle" ? "other" : "w1" }),
+            ...(mismatch === "endpoint" ? { SCP_WAKE_ENDPOINT: "local/other" } : { SCP_WAKE_HANDLE: mismatch === "handle" ? "other" : "w1" }),
             ...(mismatch === "harness session" ? { SCP_WAKE_SESSION: `${id}-0000-4000-8000-000000000002` } : {}),
           },
           { stdout: (text) => output.push(text) },
@@ -1283,7 +1283,7 @@ describe("wake command", () => {
         ...f.env,
         SCP_WAKE_REF: reviveRef(sessionId, f.home, "lane"),
         SCP_WAKE_HANDLE: "w1",
-        SCP_WAKE_ENDPOINT: "me/w1",
+        SCP_WAKE_ENDPOINT: "local/w1",
         SCP_WAKE_TICKET: ticket,
         ...(proof === "harness session" ? { SCP_WAKE_SESSION: sessionId } : {}),
       }
@@ -1444,7 +1444,7 @@ describe("broker commands", () => {
   test("prints a dry run without stopping the worker", async () => {
     const f = await brokerFixture()
     expect(await f.prune(["--dry-run"])).toBe(0)
-    expect(f.lines).toContain(`would stop ${id} me/w1`)
+    expect(f.lines).toContain(`would stop ${id} local/w1`)
     expect(f.calls().map((call) => call.argv)).toEqual([["agents", "--json", "--all"]])
     expect(f.broker.core.whoami(f.worker.endpoint.id).presence).not.toBe("hibernated")
   })
@@ -1459,7 +1459,7 @@ describe("broker commands", () => {
     }
     expect(f.calls().at(-1)?.argv).toEqual(["stop", id])
     expect(f.broker.core.whoami(f.worker.endpoint.id)).toMatchObject({ presence: "hibernated", wake: "hook:claude-bg", revivable: true })
-    expect(errors).toContain(`swarm claude: stopped ${id} (me/w1)`)
+    expect(errors).toContain(`swarm claude: stopped ${id} (local/w1)`)
     const saved = JSON.parse(readFileSync(join(f.env.SCP_DIR, "claude-bg-task.json"), "utf8"))
     expect(saved).toMatchObject({ listed: true, seen: [id], sessions: [[sessionId, id]] })
   })
@@ -1467,10 +1467,10 @@ describe("broker commands", () => {
     const f = await brokerFixture()
     const { port, close } = await socketPort(f.env)
     cleanups.push(close)
-    const planned = (await port.agents()).find((agent) => agent.address === "me/w1")!
+    const planned = (await port.agents()).find((agent) => agent.address === "local/w1")!
     await f.human.client.request("rename", { endpoint: "w1", handle: "w9" })
     const taker = await f.connect({ claim: { handle: "w1" } })
-    await expect(port.hibernate(planned, "ref")).rejects.toThrow(`me/w1 is not endpoint ${planned.id}`)
+    await expect(port.hibernate(planned, "ref")).rejects.toThrow(`local/w1 is not endpoint ${planned.id}`)
     expect(f.broker.core.whoami(taker.endpoint.id).presence).not.toBe("hibernated")
     expect(f.broker.core.whoami(f.worker.endpoint.id).presence).not.toBe("hibernated")
   })
@@ -1491,7 +1491,7 @@ describe("broker commands", () => {
     const f = await brokerFixture()
     f.deps.ps = async () => running
     expect(await f.prune(["--older-than", "30m"])).toBe(0)
-    expect(f.lines).toContain(`keep ${id} me/w1: running a background command`)
+    expect(f.lines).toContain(`keep ${id} local/w1: running a background command`)
     expect(f.calls().map((call) => call.argv[0])).toEqual(["agents"])
     const rows: string[] = []
     expect(await claudeBgCommand("ls", ["--json"], f.env, (line) => rows.push(line), f.deps)).toBe(0)
@@ -1516,10 +1516,10 @@ describe("broker commands", () => {
     for (const endpoint of ["w1", "w2"]) await f.human.client.request("hibernate", { endpoint, wake: "claude-bg" })
     const presence = (id: string) => f.broker.core.whoami(id).presence
     expect(await f.prune(["--unhibernate-unrecorded", "--dry-run"])).toBe(0)
-    expect(f.lines).toEqual([`would unhibernate ${strayId} me/w2`])
+    expect(f.lines).toEqual([`would unhibernate ${strayId} local/w2`])
     expect(presence(stray.endpoint.id)).toBe("hibernated")
     expect(await f.prune(["--unhibernate-unrecorded"])).toBe(0)
-    expect(f.lines.at(-1)).toBe(`unhibernated ${strayId} me/w2`)
+    expect(f.lines.at(-1)).toBe(`unhibernated ${strayId} local/w2`)
     expect(presence(stray.endpoint.id)).not.toBe("hibernated")
     expect(presence(f.worker.endpoint.id)).toBe("hibernated")
     expect(f.calls().map((call) => call.argv)).toEqual([
@@ -1536,7 +1536,7 @@ describe("broker commands", () => {
     f.record(orphanId, "w9", "kgr_grant")
     f.save([entry({ cwd: f.home }), stoppedEntry({ id: orphanId, sessionId: `${orphanId}-0000-4000-8000-000000000001`, name: "gone", cwd: f.home })])
     expect(await f.prune(["--dry-run"])).toBe(0)
-    expect(f.lines).toEqual([`would remove ${id} me/w1`, `would remove ${orphanId} no endpoint`])
+    expect(f.lines).toEqual([`would remove ${id} local/w1`, `would remove ${orphanId} no endpoint`])
     const rows: string[] = []
     expect(await claudeBgCommand("ls", ["--all", "--json"], f.env, (line) => rows.push(line), f.deps)).toBe(0)
     expect(JSON.parse(rows[0]!)).toMatchObject([
@@ -1545,7 +1545,7 @@ describe("broker commands", () => {
     ])
     f.lines.length = 0
     expect(await f.prune([])).toBe(0)
-    expect(f.lines).toEqual([`removed ${id} me/w1`, `removed ${orphanId} no endpoint`])
+    expect(f.lines).toEqual([`removed ${id} local/w1`, `removed ${orphanId} no endpoint`])
     expect(
       f
         .calls()
@@ -1576,8 +1576,8 @@ describe("broker commands", () => {
     const rows: string[] = []
     expect(await claudeBgCommand("ls", ["--json"], f.env, (line) => rows.push(line), f.deps)).toBe(0)
     expect(JSON.parse(rows[0]!)).toMatchObject([
-      { id: leadId, name: "lead", state: "working", role: "orchestrator", endpoint: "me/lead", cwd: f.home },
-      { id, name: "lane", state: "working", role: "worker", endpoint: "me/w1", cwd: f.home },
+      { id: leadId, name: "lead", state: "working", role: "orchestrator", endpoint: "local/lead", cwd: f.home },
+      { id, name: "lane", state: "working", role: "worker", endpoint: "local/w1", cwd: f.home },
       { id: unknownId, name: "stray", state: "working", role: "unknown", endpoint: null, cwd: f.home },
     ])
     const printed: string[] = []

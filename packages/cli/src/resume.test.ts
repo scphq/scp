@@ -9,8 +9,8 @@ const ALLOW = ["--allow", "mcp__scp__relay_send"]
 
 test("swarm agy: the name, the pass-through arguments, the first turn as given and resumes on the reported conversation", async () => {
   const { resumeLaunch, turnArgv } = await import("./resume")
-  const env = { SCP_SESSION: "outer", SCP_PARENT: "me/p", SCP_HARNESS_PID: "7", SCP_GRANT: "krt_x", KEEP: "1" }
-  const launch = resumeLaunch("agy", ["--name", "me/w", "--", "--model", "m", "-p", "hi", "--yolo"], env)
+  const env = { SCP_SESSION: "outer", SCP_PARENT: "local/p", SCP_HARNESS_PID: "7", SCP_GRANT: "krt_x", KEEP: "1" }
+  const launch = resumeLaunch("agy", ["--name", "local/w", "--", "--model", "m", "-p", "hi", "--yolo"], env)
   expect(launch.name).toBe("w")
   expect(launch.first).toEqual(["--model", "m", "-p", "hi", "--yolo"])
   expect(launch.base).toEqual(["--model", "m", "--yolo"])

@@ -62,11 +62,26 @@ describe("wake", () => {
 })
 
 describe("addresses", () => {
+  test("another machine renders under the account once a hub names it, me/ before; every user part resolves it; local/ is this machine", () => {
+    const { broker } = pair()
+    broker.claim({ handle: "own", harness: "claude-code" })
+    broker.mirror("desk", [view("local/lead")], { full: true })
+    const shown = () => broker.list().map((e) => e.address)
+    expect(shown()).toEqual(expect.arrayContaining(["local/own", "me/desk/lead"]))
+    broker.setOthers("ada", [])
+    expect(shown()).toEqual(expect.arrayContaining(["local/own", "ada/desk/lead"]))
+    broker.setOthers("ada", ["desk"])
+    expect(shown()).toContain("ada/desk/lead")
+    for (const address of ["desk/lead", "me/desk/lead", "local/desk/lead", "ada/desk/lead"]) expect(broker.route(address)).toBe("desk/lead")
+    for (const address of ["own", "local/own", "me/own", "ada/own"]) expect(broker.route(address)).toBeNull()
+    for (const address of ["#news", "local/#news", "ada/#news", "desk/#news"]) expect(code(() => broker.route(address))).toBe("not_found")
+  })
+
   test("me, the user, aliases and this machine stay local; other machines and accounts are remote; another account never resolves locally", () => {
     const { broker } = pair()
     const local = broker.claim({ handle: "app-main", harness: "claude-code" })
     broker.mirror("desk", [view("ada/desk/app-main"), { address: "ada/desk/", kind: "human", presence: "online" }], { full: true })
-    for (const address of ["app-main", "me/app-main", "ada/app-main", "laptop/app-main", "me/laptop/app-main"]) expect(broker.route(address)).toBeNull()
+    for (const address of ["app-main", "local/app-main", "ada/app-main", "laptop/app-main", "me/laptop/app-main"]) expect(broker.route(address)).toBeNull()
     expect(broker.route("desk/app-main")).toBe("desk/app-main")
     expect(broker.route("ada/desk/app-main")).toBe("desk/app-main")
     expect(broker.route("desk/")).toBe("desk/")
@@ -81,12 +96,12 @@ describe("addresses", () => {
     expect(broker.send(local.endpoint.id, { to: "laptop/app-main", body: "self" }).deliveries[0]!.endpoint).toBe(local.endpoint.id)
   })
 
-  test("within a machine, unqualified handles resolve in its namespace and me/ stays the account inbox", () => {
+  test("within a machine, unqualified handles resolve in its namespace and local/ stays the account inbox", () => {
     const { hub } = pair()
     const impl = hub.claimOn("ci", { handle: "impl", harness: "codex" })
     const lane = hub.claimOn("ci", { handle: "lane", harness: "codex" })
     expect(code(() => hub.send(lane.endpoint.id, { to: "impl", body: "x" }))).toBe("not_found")
-    const sent = hub.within("ci", () => hub.send(lane.endpoint.id, { to: ["impl", "me/"], body: "x" }))
+    const sent = hub.within("ci", () => hub.send(lane.endpoint.id, { to: ["impl", "local/"], body: "x" }))
     expect(sent.deliveries.map((d) => d.address)).toEqual(["ada/ci/impl", "ada/"])
     expect(impl.endpoint.address).toBe("ada/ci/impl")
   })
@@ -95,15 +110,15 @@ describe("addresses", () => {
 describe("mirror", () => {
   test("full sync adds, a delta updates only what changed, a later full sync marks missing rows offline", () => {
     const { hub } = pair()
-    const added = hub.mirror("desk", [view("me/a"), view("me/b")], { full: true, auth: "account+bridge" })
+    const added = hub.mirror("desk", [view("local/a"), view("local/b")], { full: true, auth: "account+bridge" })
     expect(added.map((c) => [c.view.address, c.added])).toEqual([
       ["ada/desk/a", true],
       ["ada/desk/b", true],
     ])
-    expect(hub.mirror("desk", [view("me/a")], { auth: "account+bridge" })).toEqual([])
-    const status = hub.mirror("desk", [view("me/a", { status: { state: "working", note: "tests" } })], { auth: "account+bridge" })
+    expect(hub.mirror("desk", [view("local/a")], { auth: "account+bridge" })).toEqual([])
+    const status = hub.mirror("desk", [view("local/a", { status: { state: "working", note: "tests" } })], { auth: "account+bridge" })
     expect(status.map((c) => [c.view.address, c.status, c.presence])).toEqual([["ada/desk/a", true, false]])
-    const full = hub.mirror("desk", [view("me/a", { status: { state: "working", note: "tests" } })], { full: true, auth: "account+bridge" })
+    const full = hub.mirror("desk", [view("local/a", { status: { state: "working", note: "tests" } })], { full: true, auth: "account+bridge" })
     expect(full.map((c) => [c.view.address, c.view.presence])).toEqual([["ada/desk/b", "offline"]])
     expect(hub.remoteRowsOf("desk").map((v) => [v.address, v.machine, v.presence])).toEqual([
       ["ada/desk/a", "desk", "online"],
@@ -113,37 +128,37 @@ describe("mirror", () => {
 
   test("a renamed endpoint's mirror is renamed in place: its id and queued mail stay, and the old handle is gone, not a live ghost", () => {
     const { hub } = pair()
-    hub.mirror("desk", [view("me/claude-app")], { full: true, auth: "account+bridge" })
+    hub.mirror("desk", [view("local/claude-app")], { full: true, auth: "account+bridge" })
     const [before] = hub.remoteRowsOf("desk")
     const sender = hub.claim({ handle: "hub-peer", harness: "cli" }).endpoint
     hub.send(sender.id, { to: "desk/claude-app", body: "queued before the rename" })
-    const changes = hub.mirror("desk", [view("me/lead", { was: "claude-app" })], { auth: "account+bridge" })
+    const changes = hub.mirror("desk", [view("local/lead", { was: "claude-app" })], { auth: "account+bridge" })
     expect(changes.map((c) => [c.view.address, c.was])).toEqual([["ada/desk/lead", "claude-app"]])
     expect(hub.remoteRowsOf("desk").map((v) => [v.id, v.address, v.presence])).toEqual([[before!.id, "ada/desk/lead", "online"]])
     expect(hub.inbox(before!.id).map((m) => m.body.text)).toEqual(["queued before the rename"])
     expect(code(() => hub.send(sender.id, { to: "desk/claude-app", body: "old" }))).toBe("not_found")
-    expect(hub.mirror("desk", [view("me/lead", { was: "claude-app" })], { auth: "account+bridge" })).toEqual([])
+    expect(hub.mirror("desk", [view("local/lead", { was: "claude-app" })], { auth: "account+bridge" })).toEqual([])
   })
 
   test("renames in one mirror are read before any moves: a swap and a chain keep each row's id, and a move onto a kept handle is dropped", () => {
     const { hub } = pair()
-    hub.mirror("desk", [view("me/a"), view("me/b"), view("me/kid", { parent_addr: "desk/a" })], { full: true, auth: "account+bridge" })
+    hub.mirror("desk", [view("local/a"), view("local/b"), view("local/kid", { parent_addr: "desk/a" })], { full: true, auth: "account+bridge" })
     const ids = () => Object.fromEntries(hub.remoteRowsOf("desk").map((v) => [v.address.slice("ada/desk/".length), v.id]))
     const start = ids() as Record<"a" | "b" | "kid", string>
-    const swap = hub.mirror("desk", [view("me/b", { was: "a" }), view("me/a", { was: "b" })], { auth: "account+bridge" })
+    const swap = hub.mirror("desk", [view("local/b", { was: "a" }), view("local/a", { was: "b" })], { auth: "account+bridge" })
     expect(swap.map((c) => [c.view.address, c.was]).sort()).toEqual([
       ["ada/desk/a", "b"],
       ["ada/desk/b", "a"],
     ])
     expect(ids()).toEqual({ a: start.b, b: start.a, kid: start.kid })
     expect(hub.remoteRowsOf("desk").find((v) => v.id === start.kid)?.parent_addr).toBe("desk/b")
-    hub.mirror("desk", [view("me/c", { was: "b" }), view("me/b", { was: "a" })], { auth: "account+bridge" })
+    hub.mirror("desk", [view("local/c", { was: "b" }), view("local/b", { was: "a" })], { auth: "account+bridge" })
     expect(ids()).toEqual({ b: start.b, c: start.a, kid: start.kid })
-    hub.mirror("desk", [view("me/b", { was: "c" }), view("me/x", { was: "b" }), view("me/kid")], { auth: "account+bridge" })
+    hub.mirror("desk", [view("local/b", { was: "c" }), view("local/x", { was: "b" }), view("local/kid")], { auth: "account+bridge" })
     expect(ids()).toEqual({ b: start.a, x: start.b, kid: start.kid })
-    hub.mirror("desk", [view("me/kid", { was: "x" }), view("me/x", { was: "kid" }), view("me/b")], { auth: "account+bridge" })
+    hub.mirror("desk", [view("local/kid", { was: "x" }), view("local/x", { was: "kid" }), view("local/b")], { auth: "account+bridge" })
     expect(ids()).toEqual({ b: start.a, x: start.kid, kid: start.b })
-    hub.mirror("desk", [view("me/x", { was: "b" }), view("me/b", { was: "kid" }), view("me/kid")], { auth: "account+bridge" })
+    hub.mirror("desk", [view("local/x", { was: "b" }), view("local/b", { was: "kid" }), view("local/kid")], { auth: "account+bridge" })
     expect(ids()).toEqual({ b: start.a, x: start.kid, kid: start.b })
   })
 
@@ -160,31 +175,31 @@ describe("mirror", () => {
   test("a mirror never overwrites a direct client's claimed row, online or offline", () => {
     const { hub } = pair()
     const claimed = hub.claimOn("ci", { handle: "impl", harness: "codex" })
-    hub.mirror("ci", [view("me/impl", { harness: "grok" })], { full: true })
+    hub.mirror("ci", [view("local/impl", { harness: "grok" })], { full: true })
     expect(hub.remoteRowsOf("ci").map((v) => [v.address, v.harness, v.presence])).toEqual([["ada/ci/impl", "codex", "online"]])
     hub.disconnect(claimed.endpoint.id)
-    hub.mirror("ci", [view("me/impl", { harness: "grok" })], { full: true })
+    hub.mirror("ci", [view("local/impl", { harness: "grok" })], { full: true })
     expect(hub.remoteRowsOf("ci").map((v) => [v.address, v.harness, v.presence])).toEqual([["ada/ci/impl", "codex", "offline"]])
     expect(hub.resumeOn("ci", claimed.token!).id).toBe(claimed.endpoint.id)
   })
 
   test("bad views and credentials are refused", () => {
     const { hub } = pair()
-    expect(code(() => hub.mirror("desk", [view("me/Bad Handle")]))).toBe("invalid_params")
-    expect(code(() => hub.mirror("desk", [view("me/a", { kind: "system" })]))).toBe("invalid_params")
-    expect(code(() => hub.mirror("Desk", [view("me/a")]))).toBe("invalid_params")
-    expect(code(() => hub.mirror("desk", [view("me/a", { cwd: `/w/scp_${"x".repeat(24)}` })]))).toBe("secret_refused")
+    expect(code(() => hub.mirror("desk", [view("local/Bad Handle")]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/a", { kind: "system" })]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("Desk", [view("local/a")]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/a", { cwd: `/w/scp_${"x".repeat(24)}` })]))).toBe("secret_refused")
   })
 
   test("the endpoint cap counts mirrored and claimed rows", () => {
     const { core } = setup({ user: "ada", endpointCap: 3 })
-    core.mirror("desk", [view("me/a")])
+    core.mirror("desk", [view("local/a")])
     core.claimOn("ci", { handle: "b" })
-    expect(code(() => core.mirror("desk", [view("me/c"), view("me/d")]))).toBe("too_large")
-    expect(() => core.mirror("desk", [view("me/c"), view("me/d")])).toThrow(
+    expect(code(() => core.mirror("desk", [view("local/c"), view("local/d")]))).toBe("too_large")
+    expect(() => core.mirror("desk", [view("local/c"), view("local/d")])).toThrow(
       /^at most 3 endpoints on this relay, and this needs \d+; the deployment raises the endpoints key of SCP_LIMITS$/,
     )
-    expect(() => core.mirror("desk", [view("me/c"), view("me/d"), view("me/e"), view("me/f")])).toThrow(
+    expect(() => core.mirror("desk", [view("local/c"), view("local/d"), view("local/e"), view("local/f")])).toThrow(
       "at most 3 endpoints on this relay, and this mirror carries 4; the deployment raises the endpoints key of SCP_LIMITS",
     )
   })
@@ -206,7 +221,7 @@ describe("claimOn and resumeOn", () => {
 
   test("a claim's scope and lists hold on its row: none neither sends nor is reached, in and out persist and are enforced", () => {
     const { hub } = pair()
-    hub.mirror("laptop", [view("me/app-main")], { auth: "account+bridge" })
+    hub.mirror("laptop", [view("local/app-main")], { auth: "account+bridge" })
     const open = hub.claimOn("ci", { handle: "open", harness: "codex" }).endpoint.id
     const fenced = hub.claimOn("ci", { handle: "fenced", harness: "codex", scope: "none" })
     expect(fenced.endpoint.scope).toBe("none")
@@ -249,7 +264,7 @@ describe("claimOn and resumeOn", () => {
       return undefined
     }
     expect(refused({ handle: "impl", harness: "grok", exact: true })).toEqual(["unauthorized", "impl is a codex endpoint: pass --harness codex"])
-    hub.mirror("desk", [view("me/rev", { harness: "codex" })], { auth: "account+bridge" })
+    hub.mirror("desk", [view("local/rev", { harness: "codex" })], { auth: "account+bridge" })
     expect(refused({ handle: "rev", harness: "codex", exact: true }, "desk")).toEqual([
       "unauthorized",
       "rev is placed in another tree or under another parent than this shell",
@@ -275,7 +290,7 @@ describe("claimOn and resumeOn", () => {
 
   test("a mirrored row offline past the bound is retired for a new claim", () => {
     const { hub, hubClock } = pair()
-    hub.mirror("ci", [view("me/impl", { presence: "offline", last_seen: new Date(START).toISOString() })])
+    hub.mirror("ci", [view("local/impl", { presence: "offline", last_seen: new Date(START).toISOString() })])
     hubClock.now += 31 * 86_400_000
     const claimed = hub.claimOn("ci", { handle: "impl", harness: "codex" })
     expect(claimed.endpoint.address).toBe("ada/ci/impl")
@@ -290,8 +305,8 @@ describe("across machines", () => {
 
   test("a hub delivery of a send to several machines names only its own recipient", () => {
     const { hub } = pair()
-    hub.mirror("laptop", [view("me/app-main")], { auth: "account+bridge" })
-    hub.mirror("desk", [view("me/review")], { auth: "account+bridge" })
+    hub.mirror("laptop", [view("local/app-main")], { auth: "account+bridge" })
+    hub.mirror("desk", [view("local/review")], { auth: "account+bridge" })
     const impl = hub.claimOn("ci", { handle: "impl", harness: "codex" })
     const sent = hub.send(impl.endpoint.id, { to: ["laptop/app-main", "desk/review"], body: "both" })
     expect(sent.deliveries.map((d) => delivered(hub, d.seq).to)).toEqual(["ada/laptop/app-main", "ada/desk/review"])
@@ -301,7 +316,7 @@ describe("across machines", () => {
   test("admit stores the hub's message once under its id, from a proxy of the sender", () => {
     const { broker, hub } = pair()
     const local = broker.claim({ handle: "app-main", harness: "claude-code" })
-    hub.mirror("laptop", [view("me/app-main")], { auth: "account+bridge" })
+    hub.mirror("laptop", [view("local/app-main")], { auth: "account+bridge" })
     const impl = hub.claimOn("ci", { handle: "impl", harness: "codex", model: "gpt" })
     const sent = hub.send(impl.endpoint.id, { to: "laptop/app-main", body: "hello" })
     const message = delivered(hub, sent.deliveries[0]!.seq)
@@ -323,7 +338,7 @@ describe("across machines", () => {
   test("admit keeps the human sender's tty claim and refuses a credential in the body", () => {
     const { broker, hub } = pair()
     const local = broker.claim({ handle: "app-main" })
-    hub.mirror("laptop", [view("me/app-main")])
+    hub.mirror("laptop", [view("local/app-main")])
     const human = hub.claimHuman(false)
     const sent = hub.send(human.id, { to: "laptop/app-main", body: "from the account" }, { tty: false })
     const message = delivered(hub, sent.deliveries[0]!.seq)
@@ -342,8 +357,8 @@ describe("across machines", () => {
   test("recordForward lets replyTo find the reply and a retried client_id answer locally", () => {
     const { broker, hub } = pair()
     const local = broker.claim({ handle: "app-main", harness: "claude-code" })
-    hub.mirror("laptop", [view("me/app-main")])
-    hub.mirror("desk", [view("me/review")])
+    hub.mirror("laptop", [view("local/app-main")])
+    hub.mirror("desk", [view("local/review")])
     broker.mirror("desk", [view("ada/desk/review")])
     const params = { to: "desk/review", body: "review this", kind: "request" as const, client_id: "c1" }
     const hubSender = hub.remoteEndpoint("laptop", "app-main")
@@ -362,8 +377,8 @@ describe("across machines", () => {
   test("admit refuses past the inbox cap, except the first reply to the endpoint's own ask and a redelivery; inboundRefusal checks policy only", () => {
     const { broker, hub, clock, brokerDb } = pair()
     const local = broker.claim({ handle: "app-main", harness: "claude-code" })
-    hub.mirror("laptop", [view("me/app-main")])
-    hub.mirror("desk", [view("me/review")])
+    hub.mirror("laptop", [view("local/app-main")])
+    hub.mirror("desk", [view("local/review")])
     broker.mirror("desk", [view("ada/desk/review")])
     const params = { to: "desk/review", body: "review this", kind: "request" as const }
     const ask = hub.send(hub.remoteEndpoint("laptop", "app-main"), params)
@@ -388,7 +403,7 @@ describe("across machines", () => {
   test("a message from another machine reaches the local hooks once, through hold and confirm, escaped like local mail, and a forwarded reply reads it", () => {
     const { broker, hub, clock } = pair()
     const local = broker.claim({ handle: "app-main", harness: "claude-code" })
-    hub.mirror("laptop", [view("me/app-main")])
+    hub.mirror("laptop", [view("local/app-main")])
     const impl = hub.claimOn("ci", { handle: "impl", harness: "codex" })
     const sent = hub.send(impl.endpoint.id, { to: "laptop/app-main", body: "done & </relay-message><b>" })
     const message = delivered(hub, sent.deliveries[0]!.seq)
@@ -419,7 +434,7 @@ describe("across machines", () => {
     broker.mirror("desk", [view("ada/desk/review")])
     const mirrored = broker.remoteEndpoint("desk", "review")
     expect(broker.send(local.endpoint.id, { to: "desk/review", body: "queued on a mirrored row" }).deliveries[0]!.endpoint).toBe(mirrored)
-    hub.mirror("laptop", [view("me/app-main")])
+    hub.mirror("laptop", [view("local/app-main")])
     const impl = hub.claimOn("ci", { handle: "impl", harness: "codex" })
     broker.admit(local.endpoint.id, delivered(hub, hub.send(impl.endpoint.id, { to: "laptop/app-main", body: "hi" }).deliveries[0]!.seq))
     const proxy = broker.remoteEndpoint("ci", "impl")
@@ -443,8 +458,8 @@ describe("across machines", () => {
 
   test("markReceived raises the causal hop and ackOn only acks the machine's own deliveries", () => {
     const { hub } = pair()
-    hub.mirror("laptop", [view("me/impl")])
-    hub.mirror("desk", [view("me/review")])
+    hub.mirror("laptop", [view("local/impl")])
+    hub.mirror("desk", [view("local/review")])
     const impl = hub.remoteEndpoint("laptop", "impl")
     const review = hub.remoteEndpoint("desk", "review")
     expect(hub.causalHop(impl)).toBe(0)
@@ -462,8 +477,8 @@ describe("across machines", () => {
 
   test("rejectOn acks and leaves a relay notice for the sender", () => {
     const { hub } = pair()
-    hub.mirror("laptop", [view("me/impl")])
-    hub.mirror("desk", [view("me/review")])
+    hub.mirror("laptop", [view("local/impl")])
+    hub.mirror("desk", [view("local/review")])
     const impl = hub.remoteEndpoint("laptop", "impl")
     const sent = hub.send(impl, { to: "desk/review", body: "x" })
     expect(code(() => hub.rejectOn("laptop", sent.deliveries[0]!.seq, "policy_refused"))).toBe("not_found")
@@ -477,8 +492,8 @@ describe("across machines", () => {
 
   test("a direct client's claimed row is not the bridge's: delivery() says so, and pending, ackOn and rejectOn skip it", () => {
     const { hub } = pair()
-    hub.mirror("laptop", [view("me/impl")])
-    hub.mirror("desk", [view("me/review")])
+    hub.mirror("laptop", [view("local/impl")])
+    hub.mirror("desk", [view("local/review")])
     hub.claimOn("desk", { handle: "direct" })
     const impl = hub.remoteEndpoint("laptop", "impl")
     const direct = hub.send(impl, { to: "desk/direct", body: "x" }).deliveries[0]!.seq
@@ -491,7 +506,7 @@ describe("across machines", () => {
 
   test("dropMachine retires the machine's rows", () => {
     const { hub } = pair()
-    hub.mirror("desk", [view("me/review")])
+    hub.mirror("desk", [view("local/review")])
     const claimed = hub.claimOn("desk", { handle: "impl" })
     expect(hub.dropMachine("desk")).toBe(2)
     expect(hub.remoteRowsOf("desk")).toEqual([])
@@ -515,8 +530,8 @@ describe("mirrored scope fields", () => {
     hub.mirror(
       "desk",
       [
-        view("me/main", { tree: "main", parent_ep: null, depth: 0, rules: { in: ["tree:children"] }, title: "lead", incarnation: "i1" }),
-        view("me/orch", { tree: "main", parent_ep: "main", depth: 1, caps, incarnation: "i2" }),
+        view("local/main", { tree: "main", parent_ep: null, depth: 0, rules: { in: ["tree:children"] }, title: "lead", incarnation: "i1" }),
+        view("local/orch", { tree: "main", parent_ep: "main", depth: 1, caps, incarnation: "i2" }),
       ],
       { full: true, auth: "account+bridge" },
     )
@@ -538,7 +553,7 @@ describe("mirrored scope fields", () => {
 
   test("an older bridge that sends none of them keeps working, and its endpoints' place is unknown, never a root", () => {
     const { hub } = pair()
-    hub.mirror("desk", [{ address: "me/old", kind: "agent", harness: "claude-code", presence: "online" }], { full: true })
+    hub.mirror("desk", [{ address: "local/old", kind: "agent", harness: "claude-code", presence: "online" }], { full: true })
     expect(hub.remoteRowsOf("desk").map(pick)).toEqual([["ada/desk/old", null, null, null, null, null, null]])
     const impl = hub.claimOn("ci", { handle: "impl" })
     expect(() => hub.send(impl.endpoint.id, { to: "desk/old", body: "x" })).toThrow("no endpoint desk/old")
@@ -550,15 +565,15 @@ describe("mirrored scope fields", () => {
     const { hub } = pair()
     hub.claimOn("desk", { handle: "impl" })
     hub.mirror("desk", [
-      view("me/orch", { tree: "main", parent_ep: "main", depth: 5 }),
-      view("me/main", { tree: "main", parent_ep: null, depth: 0 }),
-      view("me/deep", { tree: "other", parent_ep: "orch", depth: 1 }),
-      view("me/liar", { parent_ep: null, depth: 2 }),
-      view("me/far", { parent_ep: "laptop/main", depth: 1 }),
-      view("me/lost", { parent_ep: "nobody", depth: 1 }),
-      view("me/adopted", { parent_ep: "impl", depth: 1 }),
-      view("me/x", { parent_ep: "y", depth: 1 }),
-      view("me/y", { parent_ep: "x", depth: 1 }),
+      view("local/orch", { tree: "main", parent_ep: "main", depth: 5 }),
+      view("local/main", { tree: "main", parent_ep: null, depth: 0 }),
+      view("local/deep", { tree: "other", parent_ep: "orch", depth: 1 }),
+      view("local/liar", { parent_ep: null, depth: 2 }),
+      view("local/far", { parent_ep: "laptop/main", depth: 1 }),
+      view("local/lost", { parent_ep: "nobody", depth: 1 }),
+      view("local/adopted", { parent_ep: "impl", depth: 1 }),
+      view("local/x", { parent_ep: "y", depth: 1 }),
+      view("local/y", { parent_ep: "x", depth: 1 }),
     ])
     expect(placed(hub, "desk")).toEqual({
       adopted: [null, null, null],
@@ -572,7 +587,7 @@ describe("mirrored scope fields", () => {
       x: [null, null, null],
       y: [null, null, null],
     })
-    hub.mirror("desk", [view("me/late", { parent_ep: "orch", depth: 9 })])
+    hub.mirror("desk", [view("local/late", { parent_ep: "orch", depth: 9 })])
     expect(placed(hub, "desk").late).toEqual(["main", "orch", 2])
   })
 
@@ -580,8 +595,8 @@ describe("mirrored scope fields", () => {
     const { hub } = pair()
     const impl = hub.claimOn("ci", { handle: "impl" }).endpoint.id
     const cap = { id: "cap_p", dir: "in" as const, by: "ep:main", sels: [{ sel: "tree:parent" }] }
-    const orch = (caps: unknown, incarnation = "i1") => view("me/orch", { caps, incarnation })
-    hub.mirror("desk", [view("me/main", { parent_ep: null, depth: 0, incarnation: "i0" }), orch({ caps: [cap], allow: {} })])
+    const orch = (caps: unknown, incarnation = "i1") => view("local/orch", { caps, incarnation })
+    hub.mirror("desk", [view("local/main", { parent_ep: null, depth: 0, incarnation: "i0" }), orch({ caps: [cap], allow: {} })])
     expect(code(() => hub.send(impl, { to: "desk/orch", body: "x" }))).toBe("not_found")
     hub.mirror("desk", [orch({ caps: [], allow: {} })])
     expect(hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/orch")!.caps).toEqual({ caps: [cap], allow: {} })
@@ -598,22 +613,22 @@ describe("mirrored scope fields", () => {
 
   test("malformed scope fields are refused like any bad view", () => {
     const { hub } = pair()
-    expect(code(() => hub.mirror("desk", [view("me/a", { depth: "1" })]))).toBe("invalid_params")
-    expect(code(() => hub.mirror("desk", [view("me/a", { parent_ep: 7 })]))).toBe("invalid_params")
-    expect(code(() => hub.mirror("desk", [view("me/a", { rules: { in: ["not a selector"] } })]))).toBe("invalid_params")
-    expect(code(() => hub.mirror("desk", [view("me/a", { caps: { caps: [{ id: "c", dir: "up", by: "human", sels: [] }] } })]))).toBe("invalid_params")
-    expect(code(() => hub.mirror("desk", [view("me/a", { caps: { caps: [{ id: "c", dir: "in", by: "human", sels: [{ sel: "bad sel" }] }] } })]))).toBe(
+    expect(code(() => hub.mirror("desk", [view("local/a", { depth: "1" })]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/a", { parent_ep: 7 })]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/a", { rules: { in: ["not a selector"] } })]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/a", { caps: { caps: [{ id: "c", dir: "up", by: "human", sels: [] }] } })]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/a", { caps: { caps: [{ id: "c", dir: "in", by: "human", sels: [{ sel: "bad sel" }] }] } })]))).toBe(
       "invalid_params",
     )
-    expect(code(() => hub.mirror("desk", [view("me/a", { title: `scp_${"x".repeat(24)}` })]))).toBe("secret_refused")
+    expect(code(() => hub.mirror("desk", [view("local/a", { title: `scp_${"x".repeat(24)}` })]))).toBe("secret_refused")
   })
 
   test("a mirror writes one row per changed endpoint and nothing when nothing changed", () => {
     const { core: hub, db } = setup({ user: "ada" })
     const changes = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n
     const views = [
-      view("me/main", { last_seen: SEEN, parent_ep: null, depth: 0, rules: { in: ["tree:children"] }, incarnation: "i0" }),
-      view("me/orch", {
+      view("local/main", { last_seen: SEEN, parent_ep: null, depth: 0, rules: { in: ["tree:children"] }, incarnation: "i0" }),
+      view("local/orch", {
         last_seen: SEEN,
         parent_ep: "main",
         depth: 1,
@@ -634,8 +649,8 @@ describe("mirrored scope fields", () => {
   test("the human at a terminal on another machine is <machine>/me with a human flag; no agent and no other sender gets either", () => {
     const { broker, hub } = pair()
     const local = broker.claim({ handle: "app-main" })
-    hub.mirror("laptop", [view("me/app-main")])
-    hub.mirror("desk", [{ address: "me/", kind: "human", presence: "online" }, view("me/review")])
+    hub.mirror("laptop", [view("local/app-main")])
+    hub.mirror("desk", [{ address: "local/", kind: "human", presence: "online" }, view("local/review")])
     const human = hub.remoteEndpoint("desk", "")
     const sent = hub.send(human, { to: "laptop/app-main", body: "from my desk" }, { tty: true })
     const message = hub.delivery(sent.deliveries[0]!.seq)!.message
@@ -660,7 +675,7 @@ describe("mirrored scope fields", () => {
     expect(hub.delivery(own.deliveries[0]!.seq)!.message.from.human).toBeUndefined()
 
     expect(code(() => hub.claimOn("desk", { handle: "me" }))).toBe("invalid_params")
-    expect(code(() => hub.mirror("desk", [view("me/me")]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/me")]))).toBe("invalid_params")
     expect(code(() => hub.remoteEndpoint("desk", "me"))).toBe("not_found")
     expect(code(() => broker.claim({ handle: "me" }))).toBe("invalid_params")
     expect(code(() => hub.within("desk", () => hub.send(review, { to: "me", body: "x" })))).toBe("not_found")
@@ -687,8 +702,8 @@ describe("links across machines", () => {
     const fresh = hook(10, "claude-other")
     broker.event(fresh.id, { kind: "tool", tool: "Bash", session_id: session }, { transient: true, process: key(10) })
     expect(broker.rename({ kind: "endpoint", id: fresh.id, auth: "session" }, { handle: "orch" }).retired).toBe(old.id)
-    expect(byAddress(broker, "me/orch").id).toBe(fresh.id)
-    expect(byAddress(broker, "me/desk/kid").parent).toBe("me/orch")
+    expect(byAddress(broker, "local/orch").id).toBe(fresh.id)
+    expect(byAddress(broker, "me/desk/kid").parent).toBe("local/orch")
     expect(broker.mirrorScope(fresh.id)).toMatchObject({ parent_addr: "desk/lead" })
     expect(broker.send(fresh.id, { to: "desk/lead", body: "up" }).deliveries.length).toBe(1)
   })
@@ -696,24 +711,27 @@ describe("links across machines", () => {
   test("a mirrored parent_addr shows as the parent's address, and parent and child reach each other though both are scoped", () => {
     const { hub } = pair()
     const none = { in: [], out: [] }
-    hub.mirror("laptop", [view("me/lead", { parent_ep: null, depth: 0, rules: none })])
-    hub.mirror("desk", [view("me/app", { parent_ep: null, depth: 0, parent_addr: "laptop/lead", rules: none }), view("me/other", { rules: none })])
+    hub.mirror("laptop", [view("local/lead", { parent_ep: null, depth: 0, rules: none })])
+    hub.mirror("desk", [view("local/app", { parent_ep: null, depth: 0, parent_addr: "laptop/lead", rules: none }), view("local/other", { rules: none })])
     expect(byAddress(hub, "ada/desk/app")).toMatchObject({ parent: "ada/laptop/lead", depth: 0 })
     expect(hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/app")?.parent_addr).toBe("laptop/lead")
     const [app, lead, other] = ["ada/desk/app", "ada/laptop/lead", "ada/desk/other"].map((a) => byAddress(hub, a).id)
     expect(hub.send(app!, { to: "laptop/lead", body: "up" }).deliveries.length).toBe(1)
     expect(hub.send(lead!, { to: "desk/app", body: "down" }).deliveries.length).toBe(1)
     expect(code(() => hub.send(other!, { to: "laptop/lead", body: "x" }))).toBe("not_found")
-    hub.mirror("desk", [view("me/app", { parent_addr: null })])
+    hub.mirror("desk", [view("local/app", { parent_addr: null })])
     expect(byAddress(hub, "ada/desk/app").parent ?? null).toBeNull()
     expect(code(() => hub.send(app!, { to: "laptop/lead", body: "x" }))).toBe("not_found")
   })
 
   test("a mirror reports each changed row as stored, though a rename later in the same mirror moved its link", () => {
     const { hub } = pair()
-    hub.mirror("desk", [view("me/old"), view("me/kid", { parent_addr: "desk/old" })])
+    hub.mirror("desk", [view("local/old"), view("local/kid", { parent_addr: "desk/old" })])
     expect(hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/kid")?.parent_addr).toBe("desk/old")
-    const changes = hub.mirror("desk", [view("me/kid", { parent_addr: "desk/old", status: { state: "working", note: "" } }), view("me/lead", { was: "old" })])
+    const changes = hub.mirror("desk", [
+      view("local/kid", { parent_addr: "desk/old", status: { state: "working", note: "" } }),
+      view("local/lead", { was: "old" }),
+    ])
     const stored = hub.remoteRowsOf("desk").find((v) => v.address === "ada/desk/kid")!
     expect(stored.parent_addr).toBe("desk/lead")
     expect(changes.find((c) => c.view.address === "ada/desk/kid")?.view).toEqual(stored)
@@ -721,11 +739,11 @@ describe("links across machines", () => {
 
   test("a mirror whose link closes a cycle is stored without parent_addr, and a malformed one is refused", () => {
     const { hub } = pair()
-    hub.mirror("desk", [view("me/app", { parent_ep: null, depth: 0, parent_addr: "laptop/lead" })])
-    hub.mirror("laptop", [view("me/lead", { parent_ep: null, depth: 0, parent_addr: "desk/app" })])
+    hub.mirror("desk", [view("local/app", { parent_ep: null, depth: 0, parent_addr: "laptop/lead" })])
+    hub.mirror("laptop", [view("local/lead", { parent_ep: null, depth: 0, parent_addr: "desk/app" })])
     expect(byAddress(hub, "ada/laptop/lead").parent ?? null).toBeNull()
     expect(byAddress(hub, "ada/desk/app").parent).toBe("ada/laptop/lead")
-    expect(code(() => hub.mirror("desk", [view("me/app", { parent_addr: "NOT A KEY" })]))).toBe("invalid_params")
+    expect(code(() => hub.mirror("desk", [view("local/app", { parent_addr: "NOT A KEY" })]))).toBe("invalid_params")
   })
 
   test("a broker links a local root under another machine's agent, mirrors it, refuses a cycle and unlinks it", () => {
@@ -754,7 +772,7 @@ describe("links across machines", () => {
     const relink = { parent_ep: undefined, depth: undefined, parent_addr: "laptop/solo" }
     broker.mirror("desk", [view("ada/desk/kid", relink), view("ada/desk/lead", relink)])
     expect(byAddress(broker, "me/desk/kid").parent).toBe("me/desk/lead")
-    expect(byAddress(broker, "me/desk/lead").parent).toBe("me/solo")
+    expect(byAddress(broker, "me/desk/lead").parent).toBe("local/solo")
     expect(code(() => broker.adopt(HUMAN, { endpoint: "solo", parent: "desk/kid" }))).toBe("scope_refused")
     expect(broker.whoami(solo.id).parent ?? null).toBeNull()
 
@@ -775,7 +793,7 @@ describe("links across machines", () => {
 
 test("sweep prunes observed activity for deleted and retired rows while retaining live rows", () => {
   const { core, clock, db } = setup()
-  core.mirror("host", [view("me/deleted"), view("me/retired"), view("me/live")])
+  core.mirror("host", [view("local/deleted"), view("local/retired"), view("local/live")])
   const rows = core.list()
   const id = (handle: string) => rows.find((row) => row.address === `me/host/${handle}`)!.id
   for (const handle of ["deleted", "retired", "live"]) core.observe(id(handle))

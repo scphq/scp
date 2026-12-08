@@ -11,7 +11,7 @@ async fn inbox_keeps_deliveries_unread_until_ack() {
         .core
         .send_message(
             "sender",
-            &params(json!({"to":"me/recipient","body":"line\n\u{0} text"})),
+            &params(json!({"to":"local/recipient","body":"line\n\u{0} text"})),
             scp_broker::messages::Origin::default(),
         )
         .await
@@ -130,7 +130,7 @@ async fn inbox_pages_deduplicated_recipients() {
         .await
         .expect("page");
     assert_eq!(first["messages"].as_array().expect("messages").len(), 1);
-    assert_eq!(first["messages"][0]["to"], "me/recipient");
+    assert_eq!(first["messages"][0]["to"], "local/recipient");
     let second = test
         .core
         .inbox("recipient", &params(json!({"after":first["next"]})))

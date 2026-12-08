@@ -5,6 +5,7 @@ import {
   CLI_NAME,
   type ErrorCode,
   type PeerView,
+  LOCAL_ADDRESSES,
   PROTOCOL,
   RelayError,
   type ScopeChange,
@@ -27,7 +28,7 @@ type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => vo
 export interface Hello {
   claim?: Claim
   resume?: string
-  /** the human inbox me/; `tty` says whether a terminal is attached, and is recorded on what it sends */
+  /** the human inbox local/; `tty` says whether a terminal is attached, and is recorded on what it sends */
   human?: boolean
   tty?: boolean
   /** a hook's connection: it claims like an agent but never counts as connected, and posts only event and status */
@@ -160,7 +161,7 @@ export class RelayClient {
   }
 
   hello(hello: Hello): Promise<HelloResult> {
-    return this.request<HelloResult>("hello", { protocol: PROTOCOL, capabilities: [], ...hello })
+    return this.request<HelloResult>("hello", { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES], ...hello })
   }
 
   rules(endpoint?: string): Promise<ScopeView> {

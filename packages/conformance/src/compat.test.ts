@@ -2,15 +2,25 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SendResult } from "@scp-dev/core";
-import { COMPAT_FIXTURE, compatProgram, COMPAT_VERSION } from "./compat";
+import { COMPAT_FIXTURE, compatProgram, COMPAT_VERSION, PARTS_COMPAT_FIXTURE, PARTS_COMPAT_VERSION } from "./compat";
 import { compatConformance } from "./environment";
-import { ensureBuilt, Machine } from "./machines";
+import { currentProgram, ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
 
+/**
+ * each pinned release against this one. The release before local/ addresses also runs as the desk a runner starts a worker on, since a
+ * runner's request keeps `parent` as `me/<machine>/<handle>` for it, and as both CLIs on this release's brokers, as the hooks and MCP
+ * servers of sessions opened before an upgrade go on running
+ */
+const PINS = [
+  { fixture: COMPAT_FIXTURE, version: COMPAT_VERSION, variants: ["old pair", "old laptop", "old desk"] as const },
+  { fixture: PARTS_COMPAT_FIXTURE, version: PARTS_COMPAT_VERSION, variants: ["old desk", "old CLIs on new brokers"] as const },
+];
+
 for (const name of targetNames) {
-  for (const variant of ["old pair", "old laptop", "old desk"] as const) {
-    describe(`${name} CLI ${COMPAT_VERSION} ${variant} compatibility`, () => {
+  for (const { fixture, version, variant } of PINS.flatMap((pin) => pin.variants.map((variant) => ({ ...pin, variant })))) {
+    describe(`${name} CLI ${version} ${variant} compatibility`, () => {
       if (name === "docker") {
         test.skip("pinned broker compatibility does not support docker");
         return;
@@ -28,14 +38,15 @@ for (const name of targetNames) {
       let hello: Record<string, unknown>;
       let cleanupInstall: (() => void) | undefined;
       beforeAll(async () => {
-        const install = await compatProgram();
+        const install = await compatProgram(fixture, version);
         cleanupInstall = install.cleanup;
         const program = install.program;
         ensureBuilt();
         await target.start();
         const { token } = await target.mint("acme", "ada", { device: true });
-        laptop = new Machine("laptop", target, token, variant === "old desk" ? undefined : program);
-        desk = new Machine("desk", target, token, variant === "old laptop" ? undefined : program);
+        const upgraded = variant === "old CLIs on new brokers" ? currentProgram : undefined;
+        laptop = new Machine("laptop", target, token, variant === "old desk" ? undefined : program, upgraded);
+        desk = new Machine("desk", target, token, variant === "old laptop" ? undefined : program, upgraded);
         machines.push(laptop, desk);
         const config = join(laptop.env.XDG_CONFIG_HOME!, "scp");
         mkdirSync(config, { recursive: true });
@@ -60,11 +71,21 @@ for (const name of targetNames) {
         const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason);
         if (errors.length) throw new AggregateError(errors, "fixture cleanup failed");
       });
+      /** whether `m` runs the pinned CLI */
+      const old = (m: Machine) => (m === laptop ? variant !== "old desk" : variant !== "old laptop");
+      /** whether `m`'s broker is the pinned release's: a pinned CLI may run this release's broker, or its native one (SCP_MACHINE_BROKERS) */
+      const oldBroker = (m: Machine) => old(m) && !m.native && variant !== "old CLIs on new brokers";
+      /** how `m`'s broker renders an endpoint of this account's other machine `key`: a pinned one under `me/`, this one under the account */
+      const remoteOn = (m: Machine, key: string) => `${oldBroker(m) ? "me" : "acme"}/${key}`;
+      /** how `m`'s CLI reads its own endpoint `handle`: a pinned one as `me/`, from any broker */
+      const localOn = (m: Machine, handle: string) => `${old(m) ? "me" : "local"}/${handle}`;
+      /** how `m`'s broker writes its own endpoint `handle` where no client reads it, as a waker's input */
+      const brokerLocal = (m: Machine, handle: string) => `${oldBroker(m) ? "me" : "local"}/${handle}`;
       const hubList = async () =>
         (await observer.result<{ endpoints: { address: string; presence: string; wake?: string | null }[] }>("list", { all: true })).endpoints;
       test("version pin matches the fixture manifest", () => {
-        const manifest = JSON.parse(readFileSync(join(COMPAT_FIXTURE, "package.json"), "utf8"));
-        expect(manifest.dependencies["@scp-dev/cli"]).toBe(COMPAT_VERSION);
+        const manifest = JSON.parse(readFileSync(join(fixture, "package.json"), "utf8"));
+        expect(manifest.dependencies["@scp-dev/cli"]).toBe(version);
       });
       test("hello metadata and bridge link", async () => {
         await Promise.all(machines.map((m) => m.linked()));
@@ -81,28 +102,35 @@ for (const name of targetNames) {
         }, "both agents online on the hub");
       });
       test("mirror reaches the peer and hub", async () => {
-        await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/ada"), "old mirror on peer");
-        await waitFor(async () => (await laptop.list()).some((e) => e.address === "me/desk/bob"), "peer mirror on old");
+        await waitFor(async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada")), "old mirror on peer");
+        await waitFor(async () => (await laptop.list()).some((e) => e.address === remoteOn(laptop, "desk/bob")), "peer mirror on old");
         expect(await hubList()).toContainEqual(expect.objectContaining({ address: "acme/laptop/ada", presence: "online" }));
       });
       test("two bridged machines exchange a message and reply on the same thread", async () => {
         const sent = await laptop.send("ada", "desk/bob", "hello desk");
         expect(sent.deliveries).toHaveLength(1);
         const incoming = await waitFor(async () => (await desk.inbox("bob", true)).find((m) => m.id === sent.id), "desk inbox");
-        expect(incoming.from.address).toBe("me/laptop/ada");
+        expect(incoming.from.address).toBe(remoteOn(desk, "laptop/ada"));
         expect(incoming.body.text).toBe("hello desk");
         const reply = await desk.json<SendResult>(["reply", sent.id, "hello laptop", "--as", "bob"]);
         expect(reply.thread).toBe(sent.thread);
         const received = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.id === reply.id), "laptop reply");
         expect(received.thread).toBe(sent.thread);
-        expect(received.from.address).toBe("me/desk/bob");
+        expect(received.from.address).toBe(remoteOn(laptop, "desk/bob"));
         expect(received.body.text).toBe("hello laptop");
         expect(received.reply_to).toBe(sent.id);
+        for (const to of [received.from.address, "me/desk/bob", "acme/desk/bob"]) {
+          const again = await laptop.send("ada", to, `to ${to}`);
+          await waitFor(async () => (await desk.inbox("bob", true)).some((m) => m.id === again.id), `desk inbox by ${to}`);
+        }
         await Promise.all([laptop.inbox("ada"), desk.inbox("bob")]);
       }, 60000);
       test("hibernate mirrors, queues, invokes the waker and clears on claim", async () => {
         await laptop.json(["hibernate", "--wake", "vm", "--ref", "box-42", "--as", "ada"]);
-        await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/ada" && e.presence === "hibernated"), "hibernated peer mirror");
+        await waitFor(
+          async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "hibernated"),
+          "hibernated peer mirror",
+        );
         await waitFor(async () => (await hubList()).some((e) => e.address === "acme/laptop/ada" && e.presence === "hibernated"), "hibernated hub mirror");
         const sent = await desk.send("bob", "laptop/ada", "PRIVATE-QUEUED-BODY");
         expect(sent.deliveries[0]).toMatchObject({ queued: true, hibernated: true });
@@ -115,11 +143,14 @@ for (const name of targetNames) {
             return false;
           }
         }, "fake waker");
-        expect(record.input).toMatchObject({ provider: "vm", ref: "box-42", endpoint: "me/ada", message: { id: sent.id } });
+        expect(record.input).toMatchObject({ provider: "vm", ref: "box-42", endpoint: brokerLocal(laptop, "ada"), message: { id: sent.id } });
         expect(record.env).toMatchObject({ SCP_WAKE_PROVIDER: "vm", SCP_WAKE_REF: "box-42", SCP_WAKE_HANDLE: "ada", SCP_WAKE_MESSAGE_ID: sent.id });
         expect(JSON.stringify(record)).not.toContain("PRIVATE-QUEUED-BODY");
         await laptop.claim("ada");
-        await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/ada" && e.presence === "online"), "resumed peer mirror");
+        await waitFor(
+          async () => (await desk.list()).some((e) => e.address === remoteOn(desk, "laptop/ada") && e.presence === "online"),
+          "resumed peer mirror",
+        );
         await waitFor(async () => (await hubList()).some((e) => e.address === "acme/laptop/ada" && e.presence === "online" && !e.wake), "resumed hub mirror");
         expect((await laptop.inbox("ada")).filter((m) => m.id === sent.id)).toHaveLength(1);
       }, 60000);
@@ -152,12 +183,12 @@ for (const name of targetNames) {
         try {
           await waitFor(() => existsSync(ready), "worker start");
           const remote = await waitFor(
-            async () => (await laptop.list()).find((e) => e.address === "me/desk/worker" && e.parent === "me/ada"),
+            async () => (await laptop.list()).find((e) => e.address === remoteOn(laptop, "desk/worker") && e.parent === localOn(laptop, "ada")),
             "parent on laptop",
           );
-          expect(remote.parent).toBe("me/ada");
-          const local = (await desk.list()).find((e) => e.address === "me/worker");
-          expect(local?.parent).toBe("me/laptop/ada");
+          expect(remote.parent).toBe(localOn(laptop, "ada"));
+          const local = (await desk.list()).find((e) => e.address === localOn(desk, "worker"));
+          expect(local?.parent).toBe(remoteOn(desk, "laptop/ada"));
           const observer = await Wire.connect(target.url, (await target.mint("acme", "ada")).token);
           sockets.push(observer);
           const hello = await observer.hello({ bridge: true, machine: "parent-view" });
@@ -169,10 +200,14 @@ for (const name of targetNames) {
         }
         const result = await outcome;
         if ("error" in result) throw result.error;
-        expect(result.value).toMatchObject({ machine: "desk", address: "me/desk/worker", parent: "me/laptop/ada" });
-        const handback = await waitFor(async () => (await laptop.inbox("ada", true)).find((m) => m.from.address === "me/desk/worker"), "handback");
+        const shownBy = old(laptop) ? "me" : "acme";
+        expect(result.value).toMatchObject({ machine: "desk", address: `${shownBy}/desk/worker`, parent: `${shownBy}/laptop/ada` });
+        const handback = await waitFor(
+          async () => (await laptop.inbox("ada", true)).find((m) => m.from.address === remoteOn(laptop, "desk/worker")),
+          "handback",
+        );
         expect(handback.kind).toBe("message");
-        expect(handback.body.text).toContain("worker done");
+        expect(handback.body.text).toMatch(/^worker (me|acme)\/desk\/worker finished \(exit 0\)\n\nworker done/);
         await laptop.inbox("ada");
       }, 60000);
       test("after a graceful hub restart both brokers link again on their own and messages flow", async () => {
@@ -191,6 +226,40 @@ for (const name of targetNames) {
         await waitFor(async () => (await desk.inbox("bob", true)).find((m) => m.id === sent.id), "the message after the restart");
         await desk.inbox("bob");
       }, 120000);
+      // Last in the suite: the MCP server's claim binds this test process, so a later --as of another agent would be refused.
+      test("an MCP server of the machine's CLI knows its own address and sends from it", async () => {
+        const mcp = Bun.spawn([...laptop.program, "mcp", "--as", "pen"], { env: laptop.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+        const reader = (async function* () {
+          let buffered = "";
+          for await (const chunk of mcp.stdout as unknown as AsyncIterable<Uint8Array>) {
+            buffered += new TextDecoder().decode(chunk);
+            for (let at = buffered.indexOf("\n"); at !== -1; at = buffered.indexOf("\n")) {
+              yield buffered.slice(0, at);
+              buffered = buffered.slice(at + 1);
+            }
+          }
+        })();
+        const lines = { [Symbol.asyncIterator]: () => ({ next: () => reader.next() }) };
+        const call = async (id: number, method: string, params: object) => {
+          mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+          for await (const line of lines) {
+            const frame = JSON.parse(line) as { id?: number; result?: { content?: { text: string }[] } };
+            if (frame.id === id) return frame.result;
+          }
+          throw new Error(`the MCP server closed: ${await new Response(mcp.stderr).text()}`);
+        };
+        try {
+          await call(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "compat", version: "0" } });
+          const whoami = await call(2, "tools/call", { name: "relay_whoami", arguments: {} });
+          expect(whoami?.content?.[0]?.text).toContain(localOn(laptop, "pen"));
+          await call(3, "tools/call", { name: "relay_send", arguments: { to: "desk/bob", body: "from the MCP server" } });
+          const got = await waitFor(async () => (await desk.inbox("bob", true)).find((m) => m.body.text === "from the MCP server"), "desk inbox");
+          expect(got.from.address).toBe(remoteOn(desk, "laptop/pen"));
+          await desk.inbox("bob");
+        } finally {
+          mcp.kill();
+        }
+      }, 60000);
     });
   }
 }

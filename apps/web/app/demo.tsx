@@ -50,12 +50,12 @@ const SCRIPT: Step[] = [
   {
     entry: {
       kind: "msg",
-      inset: "me/parser, after its next tool call",
+      inset: "local/parser, after its next tool call",
       preamble: true,
       steer: true,
-      tag: '<relay-message from="me/orch" relation="parent" key="k3x9qa" harness="claude-code">',
+      tag: '<relay-message from="local/orch" relation="parent" key="k3x9qa" harness="claude-code">',
       body: "Also cover the empty-input case.",
-      expect: "[from your parent me/orch, which started you and gave you your task …]",
+      expect: "[from your parent local/orch, which started you and gave you your task …]",
     },
     flash: { node: "parser", text: "steered" },
     wait: 2600,
@@ -65,9 +65,9 @@ const SCRIPT: Step[] = [
     entry: {
       kind: "msg",
       preamble: true,
-      tag: '<relay-message from="me/bench" relation="child" harness="agy">',
+      tag: '<relay-message from="local/bench" relation="child" harness="agy">',
       body: "Benchmarks ran against main; no regressions.",
-      expect: "[from your worker me/bench: for your information; reply only if useful]",
+      expect: "[from your worker local/bench: for your information; reply only if useful]",
     },
     flash: { node: "bench", text: "message" },
     wait: 2600,
@@ -75,9 +75,9 @@ const SCRIPT: Step[] = [
   {
     entry: {
       kind: "msg",
-      tag: '<relay-message from="me/parser" relation="child" harness="claude-code">',
-      body: "worker me/parser finished (exit 0)\n\nAll 14 parser tests pass.",
-      expect: "[from your worker me/parser: for your information; reply only if useful]",
+      tag: '<relay-message from="local/parser" relation="child" harness="claude-code">',
+      body: "worker local/parser finished (exit 0)\n\nAll 14 parser tests pass.",
+      expect: "[from your worker local/parser: for your information; reply only if useful]",
     },
     set: { parser: "done" },
     wait: 2400,
@@ -85,9 +85,9 @@ const SCRIPT: Step[] = [
   {
     entry: {
       kind: "msg",
-      tag: '<relay-message from="me/docs" relation="child" harness="codex">',
-      body: "worker me/docs finished (exit 0)\n\nCLI reference updated.",
-      expect: "[from your worker me/docs: for your information; reply only if useful]",
+      tag: '<relay-message from="local/docs" relation="child" harness="codex">',
+      body: "worker local/docs finished (exit 0)\n\nCLI reference updated.",
+      expect: "[from your worker local/docs: for your information; reply only if useful]",
     },
     set: { docs: "done" },
     wait: 2000,
@@ -95,9 +95,9 @@ const SCRIPT: Step[] = [
   {
     entry: {
       kind: "msg",
-      tag: '<relay-message from="me/bench" relation="child" harness="agy">',
-      body: "worker me/bench exited (exit 0) with no final output",
-      expect: "[from your worker me/bench: for your information; reply only if useful]",
+      tag: '<relay-message from="local/bench" relation="child" harness="agy">',
+      body: "worker local/bench exited (exit 0) with no final output",
+      expect: "[from your worker local/bench: for your information; reply only if useful]",
     },
     set: { bench: "done" },
     wait: 1400,
@@ -233,7 +233,7 @@ export function Demo() {
     <figure className="demo" ref={root} aria-label="A scripted example: an orchestrator spawns three workers, steers one, and collects their results">
       <div className="d-bar">
         <span className="d-lights" aria-hidden="true" />
-        <span className="d-title">me/orch</span>
+        <span className="d-title">local/orch</span>
         <span className="d-faint-inline">claude-code</span>
         <span className="d-count">
           {workers} {workers === 1 ? "worker" : "workers"} running

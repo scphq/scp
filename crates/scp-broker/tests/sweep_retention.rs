@@ -77,7 +77,7 @@ async fn count(core: &Core, sql: &str) -> i64 {
 async fn message(core: &Core, id: &str, from: &str, kind: &str, expires: i64) {
     core.store
         .all(
-            "INSERT INTO messages (id, thread, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at) VALUES (?, 'thr', ?, ?, 'me/x', 'hi', 'text/plain', 'public', '[]', 0, ?, ?)",
+            "INSERT INTO messages (id, thread, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at) VALUES (?, 'thr', ?, ?, 'local/x', 'hi', 'text/plain', 'public', '[]', 0, ?, ?)",
             &[t(id), t(kind), t(from), SqlValue::Int(expires - DAY), SqlValue::Int(expires)],
         )
         .await

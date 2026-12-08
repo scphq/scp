@@ -30,7 +30,7 @@ type Delivery = {
   };
 };
 const view = (handle: string, extra: object = {}) => ({
-  address: `me/${handle}`,
+  address: `local/${handle}`,
   kind: "agent",
   harness: "cli",
   model: null,
@@ -169,7 +169,7 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
       expect(full[0]).toMatchObject({ machine: "alpha", full: true, own: true });
       expect(full[0]!.endpoints).toHaveLength(2);
       for (const input of [root, child]) {
-        const address = `${account}/alpha/${input.address.slice(3)}`;
+        const address = `${account}/alpha/${input.address.replace(/^[a-z]+\//, "")}`;
         expect(full[0]!.endpoints.find((row) => row.address === address)).toMatchObject({ ...input, address, machine: "alpha" });
       }
       const updated = { ...root, title: "Updated worker" };
@@ -279,7 +279,7 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
       const a = await bridge("alpha", [
         view("evented", { presence: "offline", last_seen: old }),
         view("still", { presence: "offline", last_seen: old }),
-        ...many.map((handle) => ({ address: `me/${handle}`, kind: "agent", presence: "offline", last_seen: old, active_at: old, depth: 0 })),
+        ...many.map((handle) => ({ address: `local/${handle}`, kind: "agent", presence: "offline", last_seen: old, active_at: old, depth: 0 })),
       ]);
       const b = await connect();
       expect((await b.hello({ machine: "beta", bridge: true })).endpoints).toEqual([]);
@@ -502,7 +502,7 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
   test("forward resolves machine, account and human addresses with the inbound envelope", async () => {
     await fixture(target, async ({ account, bridge }) => {
       const a = await bridge("alpha", [view("source")]);
-      const b = await bridge("beta", [view("target"), { address: "me/", kind: "human", presence: "online", labels: {} }]);
+      const b = await bridge("beta", [view("target"), { address: "local/", kind: "human", presence: "online", labels: {} }]);
       await b.result("subscribe", { after: 0 });
       for (const to of ["beta/target", `${account}/beta/target`, "beta/me"]) {
         const sent = await forward(a, to, { thread: "wire-thread" });
@@ -791,7 +791,7 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
 
   test("log pages the newest 200 rows by default and forward from since, and list keeps the human without all", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
-      const b = await bridge("beta", [view("target"), { address: "me/", kind: "human", presence: "offline" }]);
+      const b = await bridge("beta", [view("target"), { address: "local/", kind: "human", presence: "offline" }]);
       await b.result("subscribe", { after: 0 });
       const client = await connect();
       await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
@@ -819,7 +819,7 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
         view("online"),
         view("idle", { harness: "worker", presence: "idle" }),
         view("offline", { presence: "offline" }),
-        { address: "me/", kind: "human", presence: "online" },
+        { address: "local/", kind: "human", presence: "online" },
       ]);
       const observer = await connect();
       await observer.hello({ observe: true });

@@ -82,7 +82,7 @@ pub fn others_moved() -> u64 {
     OTHERS_MOVED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// the account handle another member's machines render under; this member's own stay `me/<machine>/<handle>`
+/// the account handle every machine of the account renders under, `<account>/<machine>/<handle>`, and the machines another member bound
 pub fn set_others(account: &str, machines: impl IntoIterator<Item = String>) {
     if let Ok(mut others) = OTHERS.write() {
         *others = Some(Others {
@@ -106,22 +106,36 @@ pub fn set_other(machine: &str, other: bool) {
     }
 }
 
-/// how this host renders `<machine>/<handle>` of its own account, or the address of another account's stand-in
+/// the account handle the hub reported, None before the first hello
+pub fn account() -> Option<String> {
+    OTHERS
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|others| others.account.clone()))
+}
+
+/// whether `<machine>/<handle>` of this account is on a machine another member bound
+pub fn other_member(remote: &str) -> bool {
+    let machine = machine_part(remote);
+    OTHERS.read().ok().is_some_and(|guard| {
+        guard
+            .as_ref()
+            .is_some_and(|others| others.machines.contains(machine))
+    })
+}
+
+/// whether a row is this host's own or on one of this member's own other machines
+pub fn own_member_row(row: &crate::store::Row) -> bool {
+    crate::core::text(row, "remote")
+        .is_none_or(|remote| !is_foreign(remote) && !other_member(remote))
+}
+
+/// how this host renders `<machine>/<handle>` of its own account (`me/<machine>/<handle>` until the hub names the account), or the address of another account's stand-in
 pub fn remote_address(remote: &str) -> String {
     if let Some(foreign) = remote.strip_prefix('@') {
         return foreign.to_owned();
     }
-    let machine = machine_part(remote);
-    let user = OTHERS
-        .read()
-        .ok()
-        .and_then(|guard| {
-            guard
-                .as_ref()
-                .filter(|others| others.machines.contains(machine))
-                .map(|others| others.account.clone())
-        })
-        .unwrap_or_else(|| "me".into());
+    let user = account().unwrap_or_else(|| "me".into());
     format!("{user}/{remote}")
 }
 
@@ -389,7 +403,7 @@ mod tests {
     #[tokio::test]
     async fn status_has_the_typescript_bridges_fields() {
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-        let status = json!({"enabled": true, "machine": "m", "url": "u", "connected": false, "state": "connecting", "rollout": null, "last_error": null, "since": "s"});
+        let status = json!({"enabled": true, "machine": "m", "account": null, "url": "u", "connected": false, "state": "connecting", "rollout": null, "last_error": null, "since": "s"});
         let config = BridgeConfig::new("http://localhost:7", "desk", None);
         let dir = std::env::temp_dir().join(format!("scp-status-{:032x}", rand::random::<u128>()));
         let mut core = core(&dir).await;

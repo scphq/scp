@@ -235,7 +235,7 @@ for (const interactive of [false, true]) {
           f.alive()
           const list = await f.swarm("list", "--as", "tester", "--all", "--json")
           return (
-            list.stdout.includes('"me/cx"') &&
+            list.stdout.includes('"local/cx"') &&
             /"wake":\s*"codex-app-server"/.test(list.stdout) &&
             (interactive ? f.logItems().some((item) => item.method === "test/ready") : f.diagnostics().includes("waiting for messages"))
           )
@@ -252,7 +252,7 @@ for (const interactive of [false, true]) {
           f.alive()
           const inbox = await f.swarm("inbox", "--as", "tester", "--keep", "--json")
           const messages = (JSON.parse(inbox.stdout || "{}") as { messages?: { from: { address: string }; body: { text: string } }[] }).messages ?? []
-          return messages.some((message) => message.from.address === "me/cx" && message.body.text === "pong")
+          return messages.some((message) => message.from.address === "local/cx" && message.body.text === "pong")
         },
         60_000,
         "pong from cx",

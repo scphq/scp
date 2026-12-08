@@ -31,7 +31,7 @@ brokerSuite("broker group authority and widening", (start) => {
     expect(await la.request("rules_widen", { endpoint: "wa", out: ["ep:wc"] })).toEqual({
       added: ["ep:wc"],
       clipped: [],
-      mirrored: [{ endpoint: "me/wc", dir: "in", added: ["ep:wa"] }],
+      mirrored: [{ endpoint: "local/wc", dir: "in", added: ["ep:wa"] }],
     });
     await send(wa, "wc");
     const rows = await la.request<{ rows: { event: string }[] }>("log", { scope: true });
@@ -42,7 +42,7 @@ brokerSuite("broker group authority and widening", (start) => {
     const broker = await start();
     const { la, wa } = await fleet(broker);
     expect(await la.request("rules_widen", { endpoint: "wc", in: ["ep:wa"] })).toMatchObject({
-      mirrored: [{ endpoint: "me/wa", dir: "out", added: ["ep:wc"] }],
+      mirrored: [{ endpoint: "local/wa", dir: "out", added: ["ep:wc"] }],
     });
     await send(wa, "wc");
   });
@@ -54,7 +54,7 @@ brokerSuite("broker group authority and widening", (start) => {
     expect(await la.request("rules_widen", { endpoint: "wa", out: ["ep:lb"] })).toMatchObject({
       added: ["ep:lb"],
       clipped: [],
-      refused: [{ endpoint: "me/lb", dir: "in" }],
+      refused: [{ endpoint: "local/lb", dir: "in" }],
     });
     expect(await refusal(send(wa, "lb"))).toBe("not_found");
   });
@@ -64,7 +64,7 @@ brokerSuite("broker group authority and widening", (start) => {
     const { la, wa } = await fleet(broker);
     for (const name of ["wb", "missing"]) {
       expect(await la.request("rules_widen", { endpoint: "wa", out: [`ep:${name}`] })).toMatchObject({
-        refused: [{ endpoint: `me/${name}`, dir: "in", unseen: true }],
+        refused: [{ endpoint: `local/${name}`, dir: "in", unseen: true }],
       });
       expect(await refusal(send(wa, name))).toBe("not_found");
     }
@@ -79,7 +79,7 @@ brokerSuite("broker group authority and widening", (start) => {
     await send(wa, "wb");
     await send(wb, "wa");
     expect(await wa.request("why", { from: "wa", to: "wb" })).toMatchObject({ allowed: true });
-    expect(await wa.request("send", { to: "group:qa", body: "all" })).toMatchObject({ deliveries: [{ address: "me/wb" }] });
+    expect(await wa.request("send", { to: "group:qa", body: "all" })).toMatchObject({ deliveries: [{ address: "local/wb" }] });
     await main.request("group", { action: "remove", name: "qa", endpoint: "wb" });
     expect(await refusal(send(wa, "wb"))).toBe("not_found");
     expect(JSON.stringify(await main.request("rules", { endpoint: "wb" }))).not.toContain("group:qa");
@@ -124,9 +124,9 @@ brokerSuite("broker group authority and widening", (start) => {
     await wc.request("rules_set", { scope: "none" });
     expect(await wb.request<unknown[]>("group", { action: "ls" })).toEqual([]);
     expect(await refusal(wb.request("group", { action: "show", name: "team" }))).toBe("not_found");
-    expect(await main.request("group", { action: "show", name: "team" })).toMatchObject({ members: ["me/wa", "me/wc"] });
-    expect(await wa.request("group", { action: "show", name: "team" })).toMatchObject({ members: ["me/wa"] });
-    expect(await wc.request("group", { action: "show", name: "team" })).toMatchObject({ members: ["me/wc"] });
+    expect(await main.request("group", { action: "show", name: "team" })).toMatchObject({ members: ["local/wa", "local/wc"] });
+    expect(await wa.request("group", { action: "show", name: "team" })).toMatchObject({ members: ["local/wa"] });
+    expect(await wc.request("group", { action: "show", name: "team" })).toMatchObject({ members: ["local/wc"] });
   });
 
   test("a group steward can remove an unreachable member but ordinary members cannot", async () => {
@@ -139,7 +139,7 @@ brokerSuite("broker group authority and widening", (start) => {
     await owner.request("group", { action: "create", name: "crew" });
     const human = await broker.human();
     for (const endpoint of ["x", "y"]) await human.request("group", { action: "add", name: "crew", endpoint });
-    expect(await owner.request("group", { action: "show", name: "crew" })).toMatchObject({ members: ["me/x", "me/y"] });
+    expect(await owner.request("group", { action: "show", name: "crew" })).toMatchObject({ members: ["local/x", "local/y"] });
     expect(await refusal(y.request("group", { action: "remove", name: "crew", endpoint: "x" }))).toBe("not_found");
     expect(await owner.request("group", { action: "remove", name: "crew", endpoint: "x" })).toMatchObject({ member: false });
   });
@@ -222,10 +222,10 @@ brokerSuite("broker group and scope privacy", (start) => {
     await adm.request("rules_widen", { endpoint: "wa", out: ["tree:root"] });
     await wa.request("rules_set", { scope: "parent" });
     const own = await wa.request("rules");
-    expect(own).toMatchObject({ tree: null, parent: "me/la" });
-    expect(JSON.stringify(own)).not.toContain("me/main");
-    expect(JSON.stringify(own)).not.toContain("me/adm");
-    expect(await human.request("rules", { endpoint: "wa" })).toMatchObject({ tree: "me/main" });
+    expect(own).toMatchObject({ tree: null, parent: "local/la" });
+    expect(JSON.stringify(own)).not.toContain("local/main");
+    expect(JSON.stringify(own)).not.toContain("local/adm");
+    expect(await human.request("rules", { endpoint: "wa" })).toMatchObject({ tree: "local/main" });
     expect(await main.request("why", { from: "wa", to: "la" })).toMatchObject({ allowed: true });
   });
 

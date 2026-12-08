@@ -41,7 +41,7 @@ export function opencodeLaunch(args: string[], env: Env, bin: string): { name?: 
     else rest.push(arg)
   }
   validateUnder(under, root)
-  name = name?.replace(/^me\//, "")
+  name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`${JSON.stringify(name)} is not a valid agent handle`)
   return {
     ...(name !== undefined ? { name } : {}),

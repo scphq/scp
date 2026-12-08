@@ -79,7 +79,7 @@ test.skipIf(!bin)(
 
     expect(muse("hello").status).toBe(0)
     const listed = JSON.parse(swarm("list", "--as", "tester", "--all", "--json").stdout) as { endpoints: { address: string; harness: string }[] }
-    expect(listed.endpoints.find((e) => e.address === "me/muse-proj")?.harness).toBe("muse")
+    expect(listed.endpoints.find((e) => e.address === "local/muse-proj")?.harness).toBe("muse")
 
     expect(swarm("send", "--as", "tester", "muse-proj", "ping from tester").status).toBe(0)
     expect(muse("hello again").status).toBe(0)
@@ -119,14 +119,14 @@ test.skipIf(!bin)(
       const listed = JSON.parse(swarm("list", "--as", "parent", "--all", "--json").stdout) as {
         endpoints: { address: string; harness: string; wake?: string | null; parent?: string | null; title?: string | null }[]
       }
-      return listed.endpoints.find((e) => e.address === "me/kid")
+      return listed.endpoints.find((e) => e.address === "local/kid")
     }
     await until(
       () => err.includes("kid waiting for messages") && kid()?.wake === "muse-serve",
       60_000,
       () => `kid to advertise muse-serve: ${err}`,
     )
-    expect(kid()).toMatchObject({ harness: "muse", parent: "me/parent" })
+    expect(kid()).toMatchObject({ harness: "muse", parent: "local/parent" })
 
     expect(swarm("send", "--human", "kid", "ping from a peer").status).toBe(0)
     await until(

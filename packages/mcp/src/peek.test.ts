@@ -101,32 +101,32 @@ describe.each(serverModes)("relay MCP peek tools (%s)", (mode) => {
       expect(textOf(await a.call("relay_whoami"))).toContain("peek: off")
       await b.call("relay_whoami")
       expect(textOf(await b.call("relay_list"))).not.toContain("peekable")
-      expect(textOf(await a.call("relay_set_peek", { on: true }))).toBe("me/peek-a: peek local")
+      expect(textOf(await a.call("relay_set_peek", { on: true }))).toBe("local/peek-a: peek local")
       expect(textOf(await a.call("relay_whoami"))).toContain("peek: local")
-      broker.core.peekTurn(id("me/peek-a"), { role: "user", text: "PROMPT-MARKER fix the parser" })
-      broker.core.peekTurn(id("me/peek-a"), { role: "assistant", text: "REPLY-MARKER done, tests green" })
+      broker.core.peekTurn(id("local/peek-a"), { role: "user", text: "PROMPT-MARKER fix the parser" })
+      broker.core.peekTurn(id("local/peek-a"), { role: "assistant", text: "REPLY-MARKER done, tests green" })
 
       const listed = textOf(await b.call("relay_list")).split("\n")
-      expect(listed.find((l) => l.startsWith("me/peek-a "))).toContain("peekable")
+      expect(listed.find((l) => l.startsWith("local/peek-a "))).toContain("peekable")
       expect(
         textOf(await b.call("relay_peers"))
           .split("\n")
-          .find((l) => l.startsWith("me/peek-a ")),
+          .find((l) => l.startsWith("local/peek-a ")),
       ).toContain("peekable")
 
       const peeked = await b.call("relay_peek", { endpoint: "peek-a", turns: 2 })
       expect(peeked.isError).toBeFalsy()
       const text = textOf(peeked)
       expect(text.startsWith(PREAMBLE)).toBe(true)
-      expect(text).toContain('<relay-peek of="me/peek-a"')
+      expect(text).toContain('<relay-peek of="local/peek-a"')
       expect(text).toContain("PROMPT-MARKER")
       expect(text).toContain("REPLY-MARKER")
       expect(text.trimEnd().endsWith("</relay-peek>")).toBe(true)
 
-      expect(textOf(await a.call("relay_whoami"))).toMatch(/peeked by: me\/peek-b/)
-      expect(textOf(await a.call("relay_peek", { who: true }))).toContain("me/peek-b")
+      expect(textOf(await a.call("relay_whoami"))).toMatch(/peeked by: local\/peek-b/)
+      expect(textOf(await a.call("relay_peek", { who: true }))).toContain("local/peek-b")
 
-      expect(textOf(await a.call("relay_set_peek", { on: false }))).toBe("me/peek-a: peek off")
+      expect(textOf(await a.call("relay_set_peek", { on: false }))).toBe("local/peek-a: peek off")
       const refused = await b.call("relay_peek", { endpoint: "peek-a" })
       expect(refused.isError).toBe(true)
       expect(textOf(refused)).toStartWith("not_found: ")

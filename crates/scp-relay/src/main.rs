@@ -425,6 +425,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Account {
             command: AccountCommand::Create { handle },
         } => {
+            if scp_core::address::RESERVED_ACCOUNTS.contains(&handle.as_str()) {
+                return Err(std::io::Error::other(format!(
+                    "account handle {handle} is reserved: it reads as the local user part of an address"
+                ))
+                .into());
+            }
             let a = admin::account(store.as_ref(), &handle).await?;
             println!("{}", json!({"id":a.id,"handle":a.handle}));
         }

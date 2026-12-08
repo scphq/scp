@@ -549,7 +549,7 @@ pub fn placed_root(row: &Row) -> bool {
 
 impl Core {
     pub fn is_local_user(&self, part: &str) -> bool {
-        matches!(part, "me" | "local") || self.federation.aliases.contains(part)
+        scp_core::address::LOCAL_USERS.contains(&part) || self.federation.aliases.contains(part)
     }
 
     /// `<account>/<machine>/<handle>` of another account, or None for any other address
@@ -590,6 +590,9 @@ impl Core {
             return Err(RpcError::invalid_params(
                 "an address is machine/handle, user/handle, or a handle",
             ));
+        }
+        if text.split('/').any(scp_core::address::is_topic) {
+            return Err(unreachable(text));
         }
         let parts: Vec<&str> = text.split('/').collect();
         let (mut machine, mut handle) = match parts.as_slice() {
@@ -1617,7 +1620,7 @@ impl Core {
 
     /// the row of [`Core::local_rows`] whose view has `address`, with that view
     pub async fn local_row_at(&self, address: &str) -> Result<Option<(Row, Value)>, RpcError> {
-        let handle = match address.strip_prefix("me/") {
+        let handle = match scp_core::address::strip_local(address) {
             Some("") => crate::world::HUMAN_HANDLE,
             Some(crate::world::HUMAN_HANDLE) | None => return Ok(None),
             Some(handle) => handle,
@@ -1667,24 +1670,24 @@ mod tests {
 
     #[test]
     fn views_parse_with_their_scope_and_refuse_bad_addresses() {
-        let view = parse_view(&json!({"address": "me/bob", "kind": "agent", "presence": "online", "parent_ep": null, "depth": 0, "incarnation": "abc.0"}), 0).unwrap();
+        let view = parse_view(&json!({"address": "local/bob", "kind": "agent", "presence": "online", "parent_ep": null, "depth": 0, "incarnation": "abc.0"}), 0).unwrap();
         assert_eq!(
             (view.handle.as_str(), view.presence.as_str()),
             ("bob", "online")
         );
         assert_eq!(view.scope.parent, Some(None));
         assert_eq!(view.scope.depth, Some(Some(0)));
-        assert!(parse_view(&json!({"address": "me/", "kind": "agent"}), 0).is_err());
-        assert!(parse_view(&json!({"address": "me/x", "kind": "human"}), 0).is_err());
+        assert!(parse_view(&json!({"address": "local/", "kind": "agent"}), 0).is_err());
+        assert!(parse_view(&json!({"address": "local/x", "kind": "human"}), 0).is_err());
         assert!(
             parse_view(
-                &json!({"address": "me/x", "kind": "agent", "presence": "away"}),
+                &json!({"address": "local/x", "kind": "agent", "presence": "away"}),
                 0
             )
             .is_err()
         );
         assert_eq!(
-            parse_view(&json!({"address": "me/", "kind": "human"}), 0)
+            parse_view(&json!({"address": "local/", "kind": "human"}), 0)
                 .unwrap()
                 .presence,
             "offline"
@@ -1694,7 +1697,7 @@ mod tests {
     #[test]
     fn views_take_relative_selectors_as_the_hub_does() {
         let caps = json!({"caps": [{"id": "cap_1", "dir": "in", "by": "ep:main", "sels": [{"sel": "tree:parent"}, {"sel": "machine:ci", "via": "ep:main"}]}], "allow": {"inherited:in": [{"sel": "tree:descendants:2"}]}});
-        let view = parse_view(&json!({"address": "me/orch", "kind": "agent", "parent_ep": "main", "depth": 1, "rules": {"in": ["tree:children"]}, "caps": caps, "incarnation": "i2"}), 0).unwrap();
+        let view = parse_view(&json!({"address": "local/orch", "kind": "agent", "parent_ep": "main", "depth": 1, "rules": {"in": ["tree:children"]}, "caps": caps, "incarnation": "i2"}), 0).unwrap();
         assert_eq!(
             view.scope.rules,
             Some(Some(json!({"in": ["tree:children"]})))
@@ -1705,7 +1708,7 @@ mod tests {
             json!({"caps": {"caps": [{"id": "c", "dir": "out", "by": "human", "sels": [{"sel": "group:self"}]}]}}),
             json!({"caps": {"caps": [{"id": "c", "dir": "out", "by": "human", "sels": [{"sel": "tree:ancestors:17"}]}]}}),
         ] {
-            let mut view = json!({"address": "me/orch", "kind": "agent"});
+            let mut view = json!({"address": "local/orch", "kind": "agent"});
             view.as_object_mut()
                 .unwrap()
                 .extend(scope.as_object().unwrap().clone());

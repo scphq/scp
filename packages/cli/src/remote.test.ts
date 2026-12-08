@@ -79,7 +79,7 @@ describe("swarm --cloud", () => {
     expect(sent.stderr).toBe("")
     expect(sent.stdout).toContain("sent msg_")
     const got = await impl.request<{ messages: Envelope[] }>("inbox", { wait_s: 5 })
-    expect(got.messages.map((m) => [m.body.text, m.from.address, m.from.auth, m.from.machine])).toEqual([["from ci", "me/ci/tester", "account", "ci"]])
+    expect(got.messages.map((m) => [m.body.text, m.from.address, m.from.auth, m.from.machine])).toEqual([["from ci", "ada/ci/tester", "account", "ci"]])
     await impl.request("ack", { seqs: got.messages.map((m) => m.seq) })
 
     await waitFor(() => broker.core.isRemote("ci/tester"), 5000, "ci/tester on a")

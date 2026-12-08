@@ -72,7 +72,7 @@ test.skipIf(!supported)(
       timeout: 60_000,
     })
     expect(result.status, result.stderr).toBe(0)
-    expect(JSON.parse(result.stdout)).toEqual({ address: "me/smoke", pid: true, body: "ping" })
+    expect(JSON.parse(result.stdout)).toEqual({ address: "local/smoke", pid: true, body: "ping" })
   },
   180_000,
 )

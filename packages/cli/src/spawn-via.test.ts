@@ -151,6 +151,14 @@ describe("runner config", () => {
       `attach: ${attach}`,
     ])
     expect(JSON.parse(viaStarted({ ...base, json: true })[0]!)).toEqual({ ...base.reply, name: "w1", runner: "vm", parent: "me/laptop/lead" })
+    expect(JSON.parse(viaStarted({ ...base, json: true, account: "ada" })[0]!)).toEqual({
+      ...base.reply,
+      address: "ada/vm/w1",
+      name: "w1",
+      runner: "vm",
+      parent: "ada/laptop/lead",
+    })
+    expect(viaStarted({ ...base, reply: undefined, json: false, account: "ada" })[0]).toContain("shows under you as ada/<machine>/w1;")
     expect(viaStarted({ ...base, reply: undefined, json: false })).toHaveLength(1)
   })
 
@@ -208,7 +216,7 @@ describe("swarm spawn --via", () => {
     await lead.hello({ claim: { handle: "lead", harness: "claude-code", process: processKey(process.pid), lineage: [processKey(process.pid)] } })
     const observer = await RelayClient.connect(vm.socket)
     await observer.hello({ observe: true })
-    await until(async () => (await observer.request<Listed>("list", { all: true })).endpoints.some((e) => e.address === "me/laptop/lead"), "laptop/lead on vm")
+    await until(async () => (await observer.request<Listed>("list", { all: true })).endpoints.some((e) => e.address === "ada/laptop/lead"), "laptop/lead on vm")
     observer.close()
   })
 
@@ -225,24 +233,24 @@ describe("swarm spawn --via", () => {
     const spawned = await swarm(["spawn", "--via", "local-ssh-like", "--name", "w1", "--", process.execPath, "--no-env-file", harness], env)
     expect(spawned.stderr).toBe("")
     expect(spawned.code).toBe(0)
-    expect(spawned.stdout).toStartWith("w1 handed to runner local-ssh-like: it starts on machine vm and shows under you as me/vm/w1;")
+    expect(spawned.stdout).toStartWith("w1 handed to runner local-ssh-like: it starts on machine vm and shows under you as ada/vm/w1;")
 
     const handback = await until(
-      async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((m) => m.from.address === "me/vm/w1"),
+      async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((m) => m.from.address === "ada/vm/w1"),
       "the handback",
     )
-    expect(handback.body.text).toBe("worker me/vm/w1 finished (exit 0)\n\nhello from w1 under me/laptop/lead")
+    expect(handback.body.text).toBe("worker ada/vm/w1 finished (exit 0)\n\nhello from w1 under me/laptop/lead")
     const shown = await until(
-      async () => (await lead.request<Listed>("list", { all: true })).endpoints.find((e) => e.address === "me/vm/w1" && e.status?.state === "done"),
+      async () => (await lead.request<Listed>("list", { all: true })).endpoints.find((e) => e.address === "ada/vm/w1" && e.status?.state === "done"),
       "vm/w1 done on laptop",
     )
     expect(laptop.core.viaRecords().find((r) => r.name === "w1")).toMatchObject({ runner: "local-ssh-like", address: "me/vm/w1" })
-    expect(shown.parent).toBe("me/lead")
+    expect(shown.parent).toBe("local/lead")
     expect(shown.status?.note).toBe("exited 0")
 
     const asJson = await swarm(["spawn", "--via", "local-ssh-like", "--name", "w2", "--json", "--", process.execPath, "--no-env-file", harness], env)
-    expect(JSON.parse(asJson.stdout)).toEqual({ name: "w2", runner: "local-ssh-like", parent: "me/laptop/lead", address: "me/vm/w2", machine: "vm" })
-    await until(async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((m) => m.from.address === "me/vm/w2"), "w2's handback")
+    expect(JSON.parse(asJson.stdout)).toEqual({ name: "w2", runner: "local-ssh-like", parent: "ada/laptop/lead", address: "ada/vm/w2", machine: "vm" })
+    await until(async () => (await lead.request<Inbox>("inbox", { wait_s: 1 })).messages.find((m) => m.from.address === "ada/vm/w2"), "w2's handback")
   })
 
   test("list and peek show runner metadata; end prints each outcome and fails only on failure or timeout", async () => {
@@ -265,7 +273,7 @@ describe("swarm spawn --via", () => {
       await lead.request("spawn_via", { name: "lifecycle", runner: "vm", address: "me/vm/lifecycle", machine: "vm", attach: "ssh vm" })
       const listed = await swarm(["list", "--json", "--all"], env)
       expect(listed.code).toBe(0)
-      expect(JSON.parse(listed.stdout).endpoints.find((e: { address: string }) => e.address === "me/vm/lifecycle").runner).toMatchObject({
+      expect(JSON.parse(listed.stdout).endpoints.find((e: { address: string }) => e.address === "ada/vm/lifecycle").runner).toMatchObject({
         name: "vm",
         attach: "ssh vm updated",
         status: { state: "running" },
@@ -281,7 +289,7 @@ describe("swarm spawn --via", () => {
         writeFileSync(runners, JSON.stringify({ vm: fake(code) }))
         const ended = await swarm(["end", "me/vm/lifecycle"], env)
         expect(ended.code).toBe(exit)
-        expect(ended.stdout).toBe(`me/vm/lifecycle runner vm: ${stop} (exit ${code})\n`)
+        expect(ended.stdout).toBe(`ada/vm/lifecycle runner vm: ${stop} (exit ${code})\n`)
       }
       expect(JSON.parse(await Bun.file(stopLog).text())).toMatchObject({ event: "stop", name: "lifecycle" })
       writeFileSync(runners, JSON.stringify({ vm: fake(0, true) }))

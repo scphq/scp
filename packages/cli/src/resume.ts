@@ -97,7 +97,7 @@ export function resumeLaunch(harness: ResumeHarness, args: string[], env: Env, u
   if (args[i] === "--") i++
   const rest = args.slice(i)
   validateUnder(under, root)
-  name = name?.replace(/^me\//, "")
+  name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`${JSON.stringify(name)} is not a valid agent handle`)
   const spec = SPECS[harness]
   const refusal = (flag: string) =>

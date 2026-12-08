@@ -133,6 +133,7 @@ export function startMesh(options: MeshOptions): MeshLink {
   let nextId = 1
   let order = 0
   core.setAliases([account])
+  core.setOthers(account, [])
 
   function report(error: unknown, peer?: Peer | null) {
     lastError = error instanceof Error ? error.message : String(error)
@@ -677,6 +678,7 @@ export function startMesh(options: MeshOptions): MeshLink {
     return {
       enabled: true,
       machine,
+      account,
       url: "mesh",
       connected: live.length > 0,
       state: live.length > 0 ? "linked" : "connecting",

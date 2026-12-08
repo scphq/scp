@@ -363,7 +363,7 @@ mod tests {
             "--scope takes open, tree, parent or none"
         );
         assert_eq!(
-            refused(rules_call(&parsed("rules", &["set", "me/a"]))),
+            refused(rules_call(&parsed("rules", &["set", "local/a"]))),
             "swarm rules set takes --in, --out, --scope or --allow"
         );
         assert_eq!(
@@ -380,21 +380,21 @@ mod tests {
             ))
         );
         assert_eq!(
-            refused(rules_call(&parsed("rules", &["widen", "me/a"]))),
+            refused(rules_call(&parsed("rules", &["widen", "local/a"]))),
             "swarm rules widen takes --in or --out"
         );
         assert_eq!(
-            rules_call(&parsed("rules", &["widen", "me/a", "--out", "me/b"])),
+            rules_call(&parsed("rules", &["widen", "local/a", "--out", "local/b"])),
             Ok(RulesCall::Widen(
                 vec![
-                    ("endpoint", Value::from("me/a")),
-                    ("out", Value::from(vec!["me/b"]))
+                    ("endpoint", Value::from("local/a")),
+                    ("out", Value::from(vec!["local/b"]))
                 ],
-                "me/a".into()
+                "local/a".into()
             ))
         );
         assert!(
-            refused(rules_call(&parsed("rules", &["lift", "me/a"])))
+            refused(rules_call(&parsed("rules", &["lift", "local/a"])))
                 .starts_with("swarm rules takes")
         );
     }
@@ -423,11 +423,11 @@ mod tests {
             "swarm group rules takes --rules, --in or --out"
         );
         assert_eq!(
-            group_call(&parsed("group", &["rm", "g", "me/a"])),
+            group_call(&parsed("group", &["rm", "g", "local/a"])),
             Ok(vec![
                 ("action", Value::from("remove")),
                 ("name", Value::from("g")),
-                ("endpoint", Value::from("me/a"))
+                ("endpoint", Value::from("local/a"))
             ])
         );
         assert_eq!(
@@ -452,18 +452,18 @@ mod tests {
         assert_eq!(
             refused(admin_call(&parsed(
                 "admin",
-                &["grant", "me/a", "--tree", ""]
+                &["grant", "local/a", "--tree", ""]
             ))),
             "swarm admin grant takes one of --tree <root> or --group <name>"
         );
         assert_eq!(
             admin_call(&parsed(
                 "admin",
-                &["revoke", "me/a", "--tree", "", "--group", "g"]
+                &["revoke", "local/a", "--tree", "", "--group", "g"]
             )),
             Ok(Some(Change {
                 action: "revoke".into(),
-                subject: "me/a".into(),
+                subject: "local/a".into(),
                 over: ("group", "g".into())
             }))
         );

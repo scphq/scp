@@ -151,7 +151,7 @@ for (const broker of brokers) {
         try {
           await s.request("initialize", { protocolVersion: "2025-06-18" })
           const who = textOf(await s.call("relay_whoami"))
-          expect(who).toContain("address: me/w-who")
+          expect(who).toContain("address: local/w-who")
           expect(who).toContain("harness: claude-code")
           expect(who).toContain("title: none")
         } finally {
@@ -167,12 +167,12 @@ for (const broker of brokers) {
           await b.call("relay_whoami")
           const sent = await a.call("relay_send", { to: "w-send-b", body: "hello b" })
           expect(textOf(sent)).toStartWith("sent msg_")
-          expect(sent.structuredContent).toMatchObject({ recipients: [{ address: "me/w-send-b" }] })
+          expect(sent.structuredContent).toMatchObject({ recipients: [{ address: "local/w-send-b" }] })
           const inbox = textOf(await b.call("relay_inbox", { wait_s: 5 }))
           expect(inbox.startsWith(PREAMBLE)).toBe(true)
-          expect(inbox).toContain('<relay-message from="me/w-send-a"')
+          expect(inbox).toContain('<relay-message from="local/w-send-a"')
           expect(inbox).toContain("hello b")
-          expect(textOf(await b.call("relay_reply", { id: idOf(inbox).slice(-6), body: "hello a" }))).toContain("to me/w-send-a, answering")
+          expect(textOf(await b.call("relay_reply", { id: idOf(inbox).slice(-6), body: "hello a" }))).toContain("to local/w-send-a, answering")
           const back = textOf(await a.call("relay_inbox", { wait_s: 5 }))
           expect(back).toContain('kind="reply"')
           expect(back).toContain("hello a")
@@ -217,9 +217,9 @@ for (const broker of brokers) {
           await Bun.sleep(300)
           expect(pushes()).toHaveLength(1)
           const params = pushes()[0]!.params as { content: string; meta: Record<string, string> }
-          expect(params.content.startsWith(`${PREAMBLE}\n\n<relay-message from="me/w-chan-peer"`)).toBe(true)
+          expect(params.content.startsWith(`${PREAMBLE}\n\n<relay-message from="local/w-chan-peer"`)).toBe(true)
           expect(Object.keys(params.meta).sort()).toEqual(["from", "id", "seq", "thread"])
-          expect(params.meta.from).toBe("me/w-chan-peer")
+          expect(params.meta.from).toBe("local/w-chan-peer")
           expect(textOf(await c.call("relay_inbox"))).toContain("pushed body")
           expect(pushes()).toHaveLength(1)
         } finally {
@@ -235,12 +235,12 @@ for (const broker of brokers) {
           await s.request("initialize", { protocolVersion: "2025-06-18" })
           await s.call("relay_whoami")
           expect(textOf(await s.call("relay_leave"))).toBe(
-            "me/w-leave left the relay: it shows offline and gets no new messages pushed; its mail is kept until relay_join",
+            "local/w-leave left the relay: it shows offline and gets no new messages pushed; its mail is kept until relay_join",
           )
           expect(textOf(await s.call("relay_join"))).toBe(
-            "joined the relay as me/w-leave: peers can message you, and new messages reach you after your tool calls",
+            "joined the relay as local/w-leave: peers can message you, and new messages reach you after your tool calls",
           )
-          expect(textOf(await s.call("relay_whoami"))).toContain("address: me/w-leave")
+          expect(textOf(await s.call("relay_whoami"))).toContain("address: local/w-leave")
         } finally {
           await s.close()
         }
@@ -250,10 +250,10 @@ for (const broker of brokers) {
         const s = open({ claim: agent("w-status") })
         try {
           await s.request("initialize", { protocolVersion: "2025-06-18" })
-          expect(textOf(await s.call("relay_set_status", { state: "blocked", note: "needs  review" }))).toBe('me/w-status: blocked: "needs review"')
-          expect(textOf(await s.call("relay_set_title", { title: "docs pass" }))).toBe('me/w-status: title "docs pass"')
-          expect(textOf(await s.call("relay_set_now", { now: "  pass\n two " }))).toBe('me/w-status: blocked: "pass two"')
-          expect(textOf(await s.call("relay_list"))).toContain('me/w-status (you)  claude-code  online  title "docs pass"  blocked: "pass two"  "~/proj"')
+          expect(textOf(await s.call("relay_set_status", { state: "blocked", note: "needs  review" }))).toBe('local/w-status: blocked: "needs review"')
+          expect(textOf(await s.call("relay_set_title", { title: "docs pass" }))).toBe('local/w-status: title "docs pass"')
+          expect(textOf(await s.call("relay_set_now", { now: "  pass\n two " }))).toBe('local/w-status: blocked: "pass two"')
+          expect(textOf(await s.call("relay_list"))).toContain('local/w-status (you)  claude-code  online  title "docs pass"  blocked: "pass two"  "~/proj"')
           const bad = await s.call("relay_set_status", { state: "sleeping" })
           expect([bad.isError, textOf(bad)]).toEqual([true, "invalid_params: state must be one of working, waiting, blocked, done"])
         } finally {
@@ -268,10 +268,10 @@ for (const broker of brokers) {
           for (const s of [a, b]) await s.request("initialize", { protocolVersion: "2025-06-18" })
           await b.call("relay_whoami")
           const rules = textOf(await a.call("relay_rules", { action: "show" }))
-          expect(rules).toStartWith("me/w-rules-a: scope ")
+          expect(rules).toStartWith("local/w-rules-a: scope ")
           expect(rules).toContain("\nrules in: ")
-          expect(textOf(await a.call("relay_peers"))).toMatch(/^me\/w-rules-b {2}agent {2}online/m)
-          expect(textOf(await a.call("relay_rules", { action: "why", to: "w-rules-b" }))).toStartWith("me/w-rules-a may message w-rules-b")
+          expect(textOf(await a.call("relay_peers"))).toMatch(/^local\/w-rules-b {2}agent {2}online/m)
+          expect(textOf(await a.call("relay_rules", { action: "why", to: "w-rules-b" }))).toStartWith("local/w-rules-a may message w-rules-b")
         } finally {
           await Promise.all([a.close(), b.close()])
         }

@@ -12,7 +12,7 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn()
 })
 
-const REF = JSON.stringify({ harness: "codex", session: "019a-s", cwd: "/w", argv: ["codex", "exec", "resume", "019a-s"], idle_s: 60, parent: "me/lead" })
+const REF = JSON.stringify({ harness: "codex", session: "019a-s", cwd: "/w", argv: ["codex", "exec", "resume", "019a-s"], idle_s: 60, parent: "local/lead" })
 const key = (pid: number) => `pid:${pid}:Mon-Oct-19-10:00:00-2026`
 
 async function setup(builtin: boolean, dir?: string) {
@@ -91,7 +91,7 @@ describe("broker, held spawns", () => {
     await until(() => broker.core.whoami(held.endpoint.id).presence === "hibernated")
     expect(broker.core.whoami(held.endpoint.id).wake).toBe("hook:spawn")
     await until(() => existsSync(record) && readFileSync(record, "utf8").includes("\n"))
-    expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({ event: "wake", endpoint: "me/w", provider: "spawn", ref: REF, unread: 1 })
+    expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({ event: "wake", endpoint: "local/w", provider: "spawn", ref: REF, unread: 1 })
   })
 
   test("spawn_end closes the holding connection, so the hold ends without a hibernation", async () => {
@@ -102,7 +102,7 @@ describe("broker, held spawns", () => {
     await held.client.request("wake", { via: "spawn-resume", ref: REF })
     const waiting = held.client.request("inbox", { wait_s: 30, offer: true })
     const ended = await lead.client.request<{ endpoint: EndpointView; held: boolean }>("spawn_end", { endpoint: "w" })
-    expect(ended).toMatchObject({ held: true, endpoint: { address: "me/w", wake: null } })
+    expect(ended).toMatchObject({ held: true, endpoint: { address: "local/w", wake: null } })
     expect(await waiting.then(() => "answered").catch(() => "closed")).toBe("closed")
     await sleep(100)
     expect(broker.core.whoami(held.endpoint.id)).toMatchObject({ presence: "offline", wake: null })

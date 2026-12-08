@@ -62,7 +62,7 @@ export function museLaunch(
     else serveArgs.push(arg)
   }
   validateUnder(under, root)
-  name = name?.replace(/^me\//, "")
+  name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`${JSON.stringify(name)} is not a valid agent handle`)
   const approvalMode = APPROVAL[approval]
   if (!approvalMode) throw new RelayUsage(`${CLI_NAME} muse --approval-mode takes never, on-request or untrusted, not ${JSON.stringify(approval)}`)

@@ -48,14 +48,14 @@ describe("rename", () => {
     const root = hook(9).endpoint
     const sent = core.send(peer.id, { to: "claude-app", body: "before the rename" })
     const renamed = core.rename(self(root.id), { handle: "lead" })
-    expect(renamed).toMatchObject({ from: "claude-app", session: key(9), endpoint: { id: root.id, address: "me/lead" } })
+    expect(renamed).toMatchObject({ from: "claude-app", session: key(9), endpoint: { id: root.id, address: "local/lead" } })
     expect(core.inbox(root.id).map((m) => [m.body.text, m.thread])).toEqual([["before the rename", sent.thread]])
     const reply = core.send(peer.id, { to: "lead", body: "after", thread: sent.thread })
     expect(reply.thread).toBe(sent.thread)
     expect(failure(() => core.send(peer.id, { to: "claude-app", body: "old name" })).code).toBe("not_found")
-    expect(hook(9).endpoint).toMatchObject({ id: root.id, address: "me/lead" })
-    expect(core.claim(claim(9)).endpoint).toMatchObject({ id: root.id, address: "me/lead" })
-    expect(core.list({ all: true }).filter((e) => e.address === "me/claude-app")).toEqual([])
+    expect(hook(9).endpoint).toMatchObject({ id: root.id, address: "local/lead" })
+    expect(core.claim(claim(9)).endpoint).toMatchObject({ id: root.id, address: "local/lead" })
+    expect(core.list({ all: true }).filter((e) => e.address === "local/claude-app")).toEqual([])
     expect(core.log({}).find((row) => row.event === "rename")?.detail).toEqual({ from: "claude-app", to: "lead" })
   })
 
@@ -65,12 +65,12 @@ describe("rename", () => {
     const worker = core.claim({ handle: "w1", harness: "codex", process: key(20), session: key(20), lineage: [key(20), key(9)] }, { transient: true }).endpoint
     expect(worker.parent).toBe(root.address)
     const refused = failure(() => core.rename(self(worker.id), { handle: "w2" }))
-    expect([refused.code, refused.message]).toEqual(["scope_refused", "spawned by me/claude-app; its name is set by the spawner"])
+    expect([refused.code, refused.message]).toEqual(["scope_refused", "spawned by local/claude-app; its name is set by the spawner"])
     expect(failure(() => core.rename(self(root.id), { endpoint: "w1", handle: "w2" })).code).toBe("scope_refused")
-    expect(core.rename(HUMAN, { endpoint: "w1", handle: "w2" }).endpoint.address).toBe("me/w2")
+    expect(core.rename(HUMAN, { endpoint: "w1", handle: "w2" }).endpoint.address).toBe("local/w2")
     expect(failure(() => core.rename({ kind: "human", tty: false }, { endpoint: "w2", handle: "w3" })).code).toBe("scope_refused")
     core.setPolicy({ rules: [], defaults: { rename: "self" } })
-    expect(core.rename(self(worker.id), { handle: "w3" }).endpoint.address).toBe("me/w3")
+    expect(core.rename(self(worker.id), { handle: "w3" }).endpoint.address).toBe("local/w3")
   })
 
   test("a handle a live or offline endpoint holds, a reserved or an invalid one is refused, never suffixed", () => {
@@ -84,7 +84,7 @@ describe("rename", () => {
       "old is held by an offline endpoint: pick another name, or take it over with --take-over from a terminal",
     )
     for (const handle of ["relay", "me", "_human", "Bad Name", ""]) expect(failure(() => core.rename(self(root.id), { handle })).code).toBe("invalid_params")
-    expect(core.whoami(root.id).address).toBe("me/claude-app")
+    expect(core.whoami(root.id).address).toBe("local/claude-app")
   })
 
   test("rewrites the stored ep: selectors that named it", () => {
@@ -101,18 +101,18 @@ describe("join and leave", () => {
   test("join registers a session with a name, leave takes it offline with its mail kept, join brings it back", () => {
     const { core, claim, peer } = setup()
     const joined = core.joinSession(claim(9), "lead")
-    expect(joined).toMatchObject({ address: "me/lead", presence: "online" })
+    expect(joined).toMatchObject({ address: "local/lead", presence: "online" })
     core.send(peer.id, { to: "lead", body: "kept" })
     const left = core.leaveSession(self(joined.id))
-    expect(left).toMatchObject({ session: key(9), endpoint: { address: "me/lead", presence: "offline" } })
+    expect(left).toMatchObject({ session: key(9), endpoint: { address: "local/lead", presence: "offline" } })
     expect(core.inbox(joined.id).map((m) => m.body.text)).toEqual(["kept"])
-    expect(core.joinSession(claim(9, { handle: "lead" }))).toMatchObject({ id: joined.id, address: "me/lead", presence: "online" })
+    expect(core.joinSession(claim(9, { handle: "lead" }))).toMatchObject({ id: joined.id, address: "local/lead", presence: "online" })
   })
 
   test("a refused join name keeps nothing; a spawned worker is refused leave", () => {
     const { core, claim, hook } = setup()
     expect(failure(() => core.joinSession(claim(9), "peer")).code).toBe("invalid_params")
-    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("me/claude-app")
+    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("local/claude-app")
     const root = hook(9).endpoint
     const worker = core.claim({ handle: "w1", harness: "codex", process: key(20), session: key(20), lineage: [key(20), key(9)] }, { transient: true }).endpoint
     const refused = failure(() => core.leaveSession(self(worker.id)))
@@ -126,9 +126,9 @@ describe("sends to an endpoint with no live session", () => {
     const root = hook(9).endpoint
     expect(core.send(peer.id, { to: "claude-app", body: "now" }).warnings).toBeUndefined()
     clock.now += (LIMITS.hookIdleS + 60) * 1000
-    expect(core.send(peer.id, { to: "claude-app", body: "later" }).warnings).toEqual(["queued: no live session holds me/claude-app"])
+    expect(core.send(peer.id, { to: "claude-app", body: "later" }).warnings).toEqual(["queued: no live session holds local/claude-app"])
     const refused = failure(() => core.send(peer.id, { to: "claude-app", body: "only live", live: true }))
-    expect([refused.code, refused.message]).toEqual(["not_live", "no live session holds me/claude-app: nothing was queued"])
+    expect([refused.code, refused.message]).toEqual(["not_live", "no live session holds local/claude-app: nothing was queued"])
     expect(core.inbox(root.id).map((m) => m.body.text)).toEqual(["now", "later"])
   })
 })
@@ -156,14 +156,14 @@ describe("a resumed harness session", () => {
   test("its hooks, then its shim, from a new harness process take back the endpoint with its name, place, worker and mail", () => {
     const { core, claim, hook, root, worker } = away()
     const resumed = hook(10, { handle: "claude-other", harness_session: S }).endpoint
-    expect(resumed).toMatchObject({ id: root.id, address: "me/lead", parent: "me/boss", presence: "online" })
+    expect(resumed).toMatchObject({ id: root.id, address: "local/lead", parent: "local/boss", presence: "online" })
     const shim = core.claim(claim(10, { handle: "claude-other", harness_session: S }))
     expect(shim.endpoint.id).toBe(root.id)
     expect(shim.token).toBeDefined()
     expect(hook(10, { handle: "claude-other", harness_session: S }).endpoint.id).toBe(root.id)
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
     expect(core.inbox(root.id).map((m) => m.body.text)).toEqual(["while away"])
-    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("me/claude-other")
+    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("local/claude-other")
     expect(core.log({}).filter((row) => row.event === "scope_reset")).toEqual([])
     expect(core.log({}).find((row) => row.event === "claim" && row.detail?.resumed === true)?.detail).toMatchObject({ handle: "lead", transient: true })
   })
@@ -171,7 +171,7 @@ describe("a resumed harness session", () => {
   test("its shim first, then its hooks, take it back too", () => {
     const { core, claim, hook, root } = away()
     const shim = core.claim(claim(10, { handle: "claude-other", harness_session: S }))
-    expect(shim.endpoint).toMatchObject({ id: root.id, address: "me/lead", parent: "me/boss" })
+    expect(shim.endpoint).toMatchObject({ id: root.id, address: "local/lead", parent: "local/boss" })
     expect(shim.token).toBeDefined()
     expect(hook(10, { handle: "claude-other", harness_session: S }).endpoint.id).toBe(root.id)
     expect(core.inbox(root.id).map((m) => m.body.text)).toEqual(["while away"])
@@ -194,13 +194,13 @@ describe("a resumed harness session", () => {
     const stranded = hook(10, { handle: "claude-other" }).endpoint
     core.event(stranded.id, { kind: "tool", tool: "Bash", session_id: S }, { transient: true, process: key(10) })
     const renamed = core.rename(self(stranded.id), { handle: "lead" })
-    expect(renamed).toMatchObject({ retired: root.id, endpoint: { id: stranded.id, address: "me/lead", parent: "me/boss" } })
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(renamed).toMatchObject({ retired: root.id, endpoint: { id: stranded.id, address: "local/lead", parent: "local/boss" } })
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
     expect(core.inbox(stranded.id).map((m) => m.body.text)).toEqual(["while away"])
     expect(
       core
         .list({ all: true })
-        .filter((e) => e.address === "me/lead")
+        .filter((e) => e.address === "local/lead")
         .map((e) => e.id),
     ).toEqual([stranded.id])
     expect(core.log({}).find((row) => row.event === "take_over")?.detail).toEqual({
@@ -210,15 +210,15 @@ describe("a resumed harness session", () => {
       children: 1,
       by: "session",
     })
-    expect(hook(10, { handle: "claude-other" }).endpoint).toMatchObject({ id: stranded.id, address: "me/lead" })
+    expect(hook(10, { handle: "claude-other" }).endpoint).toMatchObject({ id: stranded.id, address: "local/lead" })
   })
 
   test("a join onto its offline endpoint takes it over the same way", () => {
     const { core, claim, hook, root, worker } = away()
     const stranded = hook(10, { handle: "claude-other" }).endpoint
     core.event(stranded.id, { kind: "tool", tool: "Bash", session_id: S }, { transient: true, process: key(10) })
-    expect(core.joinSession(claim(10, { handle: "claude-other" }), "lead")).toMatchObject({ id: stranded.id, address: "me/lead" })
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(core.joinSession(claim(10, { handle: "claude-other" }), "lead")).toMatchObject({ id: stranded.id, address: "local/lead" })
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
     expect(core.list({ all: true }).map((e) => e.id)).not.toContain(root.id)
   })
 
@@ -262,7 +262,7 @@ describe("harness sessions sharing a handle", () => {
     clock.now += (LIMITS.hookIdleS + 60) * 1000
     expect(core.whoami(a.id).presence).toBe("offline")
     const b = thread(B).endpoint
-    expect(b).toMatchObject({ address: "me/codex-app-2" })
+    expect(b).toMatchObject({ address: "local/codex-app-2" })
     expect(b.id).not.toBe(a.id)
     expect(core.inbox(b.id)).toEqual([])
     expect(core.claim({ handle: "codex-app", harness: "codex-desktop", process: APP, session: `codex:${B}`, harness_session: B }).endpoint.id).toBe(b.id)
@@ -278,7 +278,7 @@ describe("harness sessions sharing a handle", () => {
     core.event(first.id, { kind: "session_end" }, { transient: true, process: key(9) })
     clock.now += (LIMITS.hookEndedGraceS + 1) * 1000
     const next = hook(10, { harness_session: B }).endpoint
-    expect(next).toMatchObject({ id: first.id, address: "me/claude-app" })
+    expect(next).toMatchObject({ id: first.id, address: "local/claude-app" })
     expect(core.inbox(next.id).map((m) => m.body.text)).toEqual(["queued"])
   })
 

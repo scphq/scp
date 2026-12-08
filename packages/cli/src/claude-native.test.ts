@@ -135,7 +135,7 @@ describe.skipIf(!swarmBinary)("swarm claude: the native swarm runs it as the Typ
         [["-c"]],
         [["--append-system-prompt", "mine"]],
         [["--name", "lead", "--", "--continue", "--model", "opus", "hello there"]],
-        [["--as=me/lead", "--root", "--", "-p", "--", "--bg"]],
+        [["--as=local/lead", "--root", "--", "-p", "--", "--bg"]],
         [[CHANNELS_FLAG, "server:mine", "server:scp"]],
       ]),
       undefined,
@@ -343,7 +343,7 @@ describe.skipIf(!swarmBinary)("swarm claude: the native swarm runs it as the Typ
       )
     const lived = await same(each([[["--bg", "--name", "lead"], { SCP_CLAUDE_BG_CONFIRM_S: "1", SCP_MEMORY_FREE_PCT: "50" }]]), live, CHANNELS)
     expect(lived[0]).toMatchObject({ code: 0, stderr: "" })
-    expect((lived[0] as { stdout: string }).stdout).toContain("background session 1a2b3c4d is me/lead on SCP")
+    expect((lived[0] as { stdout: string }).stdout).toContain("background session 1a2b3c4d is local/lead on SCP")
     const clients: RelayClient[] = []
     const started = Date.now()
     const claimed = await same(
@@ -389,15 +389,17 @@ describe.skipIf(!swarmBinary)("swarm claude: the native swarm runs it as the Typ
     const other = await same(once({ SCP_CLAUDE_BG_CONFIRM_S: "60" }), brokered({ handle: "claude-work", connect: true }), CHANNELS)
     expect(other[0]).toMatchObject({
       code: 1,
-      stderr: "swarm claude: background session 1a2b3c4d is me/claude-work on SCP, not me/lead: its claim of me/lead was refused\n",
+      stderr: "swarm claude: background session 1a2b3c4d is local/claude-work on SCP, not local/lead: its claim of local/lead was refused\n",
     })
     const hooked = await same(once({ SCP_CLAUDE_BG_CONFIRM_S: "1" }), brokered({ handle: "claude-work", connect: false }), CHANNELS)
     expect(hooked[0]).toMatchObject({ code: 0, stderr: "" })
     expect((hooked[0] as { stdout: string }).stdout).toContain(
-      "swarm claude: background session 1a2b3c4d is not on SCP yet: it claims me/lead once its scp server connects, and its hooks show it as me/claude-work. swarm claude attach 1a2b3c4d opens it\n",
+      "swarm claude: background session 1a2b3c4d is not on SCP yet: it claims local/lead once its scp server connects, and its hooks show it as local/claude-work. swarm claude attach 1a2b3c4d opens it\n",
     )
     const none = await same(once({ SCP_CLAUDE_BG_CONFIRM_S: "1" }), brokered(undefined), CHANNELS)
-    expect((none[0] as { stdout: string }).stdout).toContain("background session 1a2b3c4d is not on SCP yet: it claims me/lead once its scp server connects.")
+    expect((none[0] as { stdout: string }).stdout).toContain(
+      "background session 1a2b3c4d is not on SCP yet: it claims local/lead once its scp server connects.",
+    )
     for (const client of clients) client.close()
   })
 
@@ -408,7 +410,7 @@ describe.skipIf(!swarmBinary)("swarm claude: the native swarm runs it as the Typ
         const caller = { SCP_NAME: "lead", SCP_GRANT: "krt_lead" }
         const forked = { mcpServers: { scp: { env: { SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" } } } }
         return (async () => [
-          await run(m, ["--bg", "--name", "w1"], { SCP_GRANT: "krt_w1", SCP_UNDER: "me/lead" }),
+          await run(m, ["--bg", "--name", "w1"], { SCP_GRANT: "krt_w1", SCP_UNDER: "local/lead" }),
           await run(m, ["--bg", "--resume", session], caller),
           await run(m, ["--bg", "--", "-r", `/t/${session}.jsonl`], { ...caller, SCP_HARNESS_ORIGIN: "stale" }),
           await (async () => {
@@ -433,7 +435,7 @@ describe.skipIf(!swarmBinary)("swarm claude: the native swarm runs it as the Typ
         [["--name", "lead", "-r", "0f0f0f0f-0000-4000-8000-000000000000"]],
         [["attach", "1a2b3c4d"]],
         [["attach", "0f0f0f0f", "--name", "x"]],
-        [["attach", "nobody", "--as=me/x"]],
+        [["attach", "nobody", "--as=local/x"]],
       ]),
       (m) =>
         writeFileSync(
@@ -491,9 +493,9 @@ describe.skipIf(!swarmBinary)("swarm claude: the native swarm runs it as the Typ
   test("--under places the session without a grant; another machine's parent needs the broker's hub link", async () => {
     await same(
       each([
-        [["--under", "me/lead", "--name", "fg", "--", "--mcp-config", "custom.json"], { SCP_NAME: "caller", SCP_GRANT: "spent" }],
+        [["--under", "local/lead", "--name", "fg", "--", "--mcp-config", "custom.json"], { SCP_NAME: "caller", SCP_GRANT: "spent" }],
         [["--bg", "--name", "worker", "--under", "lead"], { SCP_NAME: "caller", SCP_GRANT: "spent", SCP_SESSION: "s" }],
-        [["--bg", "--under=me/lead", "--resume", "1a2b3c4d"], { SCP_NAME: "caller" }],
+        [["--bg", "--under=local/lead", "--resume", "1a2b3c4d"], { SCP_NAME: "caller" }],
         [["--bg", "--name", "worker", "--under", "me/vm/lead"]],
       ]),
       async (m) => {

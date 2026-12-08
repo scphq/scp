@@ -97,7 +97,7 @@ impl Core {
         take_over: bool,
     ) -> Result<Option<String>, RpcError> {
         let raw = value.as_str().unwrap_or("").trim();
-        let handle = raw.strip_prefix("me/").unwrap_or(raw);
+        let handle = scp_core::address::without_local(raw);
         if !valid_handle(handle) {
             return Err(RpcError::invalid_params(
                 "handle is not valid: lowercase letters, digits, . _ -",
@@ -188,7 +188,7 @@ impl Core {
         }
         self.state
             .addresses
-            .insert(id.into(), format!("me/{handle}"));
+            .insert(id.into(), format!("local/{handle}"));
         self.audit("rename", Some(id), None, json!({"from":from,"to":handle}))
             .await
     }

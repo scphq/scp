@@ -131,11 +131,13 @@ pub fn terminal_attached(body_from_stdin: bool) -> bool {
     tty(0) || (!body_from_stdin && (tty(1) || tty(2)))
 }
 
-/// an --as handle: a local handle, with a leading `me/` dropped
+/// an --as handle: a local handle, with a leading `local/` or `me/` dropped
 pub fn local_handle(raw: &str) -> Result<String, Fail> {
-    let handle = raw.strip_prefix("me/").unwrap_or(raw);
+    let handle = scp_core::address::without_local(raw);
     if handle.is_empty() {
-        return Err(usage("--as me/ names your own human inbox: use --human"));
+        return Err(usage(format!(
+            "--as {raw} names your own human inbox: use --human"
+        )));
     }
     if handle.contains('/') {
         return Err(usage(format!(
@@ -278,7 +280,7 @@ fn plan_from(
         }
         if human {
             return Err(usage(
-                "--human and $SCP_GRANT name two identities: unset the grant to act as me/",
+                "--human and $SCP_GRANT name two identities: unset the grant to act as local/",
             ));
         }
         if cloud {
@@ -290,7 +292,7 @@ fn plan_from(
     if cloud {
         if named.is_none() && !human && !tty && !OBSERVE.contains(&verb) {
             return Err(usage(format!(
-                "{CLI_NAME} {verb} needs an identity: --as HANDLE (or $SCP_NAME) for an agent, or --human for your own inbox me/ (no terminal is attached, so me/ is not assumed)"
+                "{CLI_NAME} {verb} needs an identity: --as HANDLE (or $SCP_NAME) for an agent, or --human for your own inbox local/ (no terminal is attached, so local/ is not assumed)"
             )));
         }
         return hub_plan(verb, parsed, env, shell, tty, given, named, human);
@@ -705,7 +707,7 @@ fn unbound(verb: &str, plan: &Plan) -> Fail {
         _ => "none found".into(),
     };
     usage(format!(
-        "{CLI_NAME} {verb}: no relay agent runs this shell's harness process ({harness}); {CLI_NAME} join <name> puts this session on the relay, or pass --as HANDLE or --human (no terminal is attached, so me/ is not assumed)"
+        "{CLI_NAME} {verb}: no relay agent runs this shell's harness process ({harness}); {CLI_NAME} join <name> puts this session on the relay, or pass --as HANDLE or --human (no terminal is attached, so local/ is not assumed)"
     ))
 }
 

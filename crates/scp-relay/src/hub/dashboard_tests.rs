@@ -338,7 +338,7 @@ async fn local_events_observe_event_time_for_sender_and_recipients() {
     sender["active_at"] = json!(iso(old));
     sender["last_seen"] = json!(iso(old));
     let mut recipient = sender.clone();
-    recipient["address"] = json!("me/recipient");
+    recipient["address"] = json!("local/recipient");
     let response = hub
         .call(
             &account,

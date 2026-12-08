@@ -28,17 +28,17 @@ describe("cross-account limits", () => {
   test("a deployment's caps replace the defaults", () => {
     const xc = counters({ pairPerMinute: 2 })
     for (let i = 0; i < 2; i++) {
-      xc.check(contact, "me/a", "desk/b", "t1")
-      xc.sent(contact, "me/a", "desk/b", "t1")
+      xc.check(contact, "local/a", "desk/b", "t1")
+      xc.sent(contact, "local/a", "desk/b", "t1")
     }
-    expect(() => xc.check(contact, "me/a", "desk/b", "t1")).toThrow("2 messages to desk/b a minute")
+    expect(() => xc.check(contact, "local/a", "desk/b", "t1")).toThrow("2 messages to desk/b a minute")
   })
 
   test("Infinity lifts a count cap", () => {
     const xc = counters({ pairPerMinute: Infinity, pairPerHour: Infinity, accountPerDay: Infinity, threadMax: Infinity })
     for (let i = 0; i < 500; i++) {
-      xc.check(contact, "me/a", "desk/b", "t1")
-      xc.sent(contact, "me/a", "desk/b", "t1")
+      xc.check(contact, "local/a", "desk/b", "t1")
+      xc.sent(contact, "local/a", "desk/b", "t1")
     }
   })
 })

@@ -41,14 +41,14 @@ async fn call(core: &mut Core, conn: u64, method: &str, params: Value) -> Result
 
 fn agent(handle: &str, parent: Option<&str>, depth: i64, parent_addr: Option<&str>) -> Value {
     json!({
-        "address": format!("me/{handle}"), "kind": "agent", "harness": "cli", "presence": "online",
+        "address": format!("local/{handle}"), "kind": "agent", "harness": "cli", "presence": "online",
         "tree": parent.map_or(handle, |_| "boss"), "parent_ep": parent, "depth": depth, "parent_addr": parent_addr,
     })
 }
 
 async fn desk(core: &mut Core, extra: Vec<Value>) {
     let mut views = vec![
-        json!({"address": "me/", "kind": "human", "presence": "online"}),
+        json!({"address": "local/", "kind": "human", "presence": "online"}),
         agent("boss", None, 0, None),
         agent("lead", Some("boss"), 1, None),
     ];
@@ -133,7 +133,7 @@ async fn a_claim_under_an_unknown_remote_parent_stays_pending_and_links_once_mir
     let retried = retry_link_under(&mut core).await.expect("retry");
     assert_eq!(
         retried.linked,
-        vec![("me/worker".to_owned(), "me/desk/lead".to_owned())]
+        vec![("local/worker".to_owned(), "me/desk/lead".to_owned())]
     );
     assert_eq!(
         column(&core, "worker", "parent_addr").await.as_deref(),
@@ -250,7 +250,7 @@ async fn a_link_across_refuses_a_cycle_and_a_second_parent_and_unlinks() {
     assert_eq!(code(&error), "scope_refused");
     assert_eq!(
         error.message,
-        "me/desk/below sits under me/worker: a session cannot go under its own descendant"
+        "me/desk/below sits under local/worker: a session cannot go under its own descendant"
     );
     let linked = call(
         &mut core,
@@ -271,7 +271,7 @@ async fn a_link_across_refuses_a_cycle_and_a_second_parent_and_unlinks() {
     .expect_err("a second parent");
     assert_eq!(
         error.message,
-        "me/worker already sits under me/desk/lead; unlink it first"
+        "local/worker already sits under me/desk/lead; unlink it first"
     );
     let me = call(&mut core, worker, "whoami", json!({}))
         .await
@@ -334,7 +334,7 @@ async fn an_own_machine_key_names_only_the_local_row() {
         .expect("row")
         .expect("child");
     let view = core.view(&child).await.expect("view");
-    assert_eq!(view["parent"], "me/lead");
+    assert_eq!(view["parent"], "local/lead");
     let local = core.lookup("me/laptop/lead").await.expect("lookup");
     assert!(Core::is_local_row(&local));
     let _ = tokio::fs::remove_dir_all(dir).await;

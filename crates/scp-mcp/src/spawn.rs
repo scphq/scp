@@ -502,7 +502,7 @@ mod tests {
     fn spawn_words_follow_the_flags() {
         let request = SpawnRequest {
             command: words(&["codex", "exec", "hi"]),
-            as_: "me/a".into(),
+            as_: "local/a".into(),
             harness: Some("codex".into()),
             name: Some("w".into()),
             title: None,
@@ -515,7 +515,7 @@ mod tests {
             words(&[
                 "--bg",
                 "--as",
-                "me/a",
+                "local/a",
                 "--harness",
                 "codex",
                 "--name",
@@ -723,7 +723,7 @@ mod tests {
             );
             env.insert("SCP_TEST_REPLY".into(), reply.into());
             runtime.block_on(spawn_detached(
-                words(&["--bg", "--as", "me/a", "--", "true"]),
+                words(&["--bg", "--as", "local/a", "--", "true"]),
                 &dir,
                 &env,
                 1,

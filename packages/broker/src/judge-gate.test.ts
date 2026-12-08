@@ -81,9 +81,9 @@ describe("judge gate", () => {
     expect(await inbox(child)).toEqual([])
     const reviewer = await human(broker)
     const sent = await reviewer.client.request<SendResult>("hold_release", { id: requested.held!.hold_id })
-    expect((await inbox(child))[0]).toMatchObject({ id: sent.id, kind: "request", link: { parent: "me/parent" } })
+    expect((await inbox(child))[0]).toMatchObject({ id: sent.id, kind: "request", link: { parent: "local/parent" } })
     broker.core.unlink({ kind: "human", tty: true }, { endpoint: "child" })
-    expect(await child.client.request("link_accept", { id: sent.id })).toMatchObject({ endpoint: { parent: "me/parent" } })
+    expect(await child.client.request("link_accept", { id: sent.id })).toMatchObject({ endpoint: { parent: "local/parent" } })
     expect(broker.core.log({}).find((row) => row.event === "adopt_request")).toMatchObject({ ref: sent.id })
   })
 
@@ -109,7 +109,7 @@ describe("judge gate", () => {
     const started = performance.now()
     const sent = await a.client.request<SendResult>("send", { to: "b", body: "the secret roadmap" })
     expect(performance.now() - started).toBeLessThan(250)
-    expect(sent.deliveries.map((d) => d.address)).toEqual(["me/b"])
+    expect(sent.deliveries.map((d) => d.address)).toEqual(["local/b"])
     expect((await inbox(b)).map((m) => m.body.text)).toEqual(["the secret roadmap"])
     await broker.judge.settled()
     const rows = await judgeLog(await human(broker))
@@ -133,7 +133,7 @@ describe("judge gate", () => {
 
     const me = await human(broker)
     const listed = await me.client.request<{ holds: Record<string, unknown>[] }>("holds")
-    expect(listed.holds.map((h) => [h.id, h.from, h.state, h.categories])).toEqual([[holdId, "me/a", "held", ["private"]]])
+    expect(listed.holds.map((h) => [h.id, h.from, h.state, h.categories])).toEqual([[holdId, "local/a", "held", ["private"]]])
     expect(JSON.stringify(listed)).not.toContain("quarterly")
     expect((await me.client.request<{ body: string }>("hold_show", { id: holdId })).body).toBe("quarterly numbers attached")
 
@@ -144,14 +144,14 @@ describe("judge gate", () => {
       expect((await failure(who.client.request("hold_refuse", { id: holdId, reason: "no" }))).code).toBe("unauthorized")
     }
     const released = await me.client.request<SendResult>("hold_release", { id: holdId })
-    expect(released.deliveries.map((d) => d.address)).toEqual(["me/b"])
-    expect((await inbox(b)).map((m) => [m.from.address, m.body.text])).toEqual([["me/a", "quarterly numbers attached"]])
+    expect(released.deliveries.map((d) => d.address)).toEqual(["local/b"])
+    expect((await inbox(b)).map((m) => [m.from.address, m.body.text])).toEqual([["local/a", "quarterly numbers attached"]])
     expect((await inbox(a)).map((m) => [m.from.address, m.kind, m.body.text.includes(holdId) && m.body.text.includes("released")])).toEqual([
-      ["me/relay", "status", true],
+      ["local/relay", "status", true],
     ])
     expect((await failure(me.client.request("hold_release", { id: holdId }))).code).toBe("not_found")
     const shown = await me.client.request<{ state: string; body?: string; by: string }>("hold_show", { id: holdId })
-    expect([shown.state, shown.body, shown.by]).toEqual(["released", undefined, "me/"])
+    expect([shown.state, shown.body, shown.by]).toEqual(["released", undefined, "local/"])
     const rows = await judgeLog(me)
     expect(rows.map((r) => r.event)).toEqual(["judge_hold", "judge_override"])
     expect(JSON.stringify(rows)).not.toContain("quarterly")

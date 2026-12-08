@@ -75,7 +75,7 @@ async function wire(fake: FakeHubServer) {
 
 const views = (hibernated: number, live: number) => [
   ...Array.from({ length: hibernated }, (_, i) => ({
-    address: `me/h${i}`,
+    address: `local/h${i}`,
     kind: "agent",
     harness: "claude-code",
     presence: "hibernated",
@@ -85,7 +85,7 @@ const views = (hibernated: number, live: number) => [
     depth: 0,
   })),
   ...Array.from({ length: live }, (_, i) => ({
-    address: `me/live${i}`,
+    address: `local/live${i}`,
     kind: "agent",
     harness: "claude-code",
     presence: "online",
@@ -190,7 +190,7 @@ describe("endpoint lists past one part", () => {
     const big = await wire(fake)
     await big.call("hello", { protocol: PROTOCOL, machine: "big", bridge: true })
     const count = 4000
-    const list = Array.from({ length: count }, (_, i) => ({ address: `me/a${i}`, kind: "agent", title: "one" }))
+    const list = Array.from({ length: count }, (_, i) => ({ address: `local/a${i}`, kind: "agent", title: "one" }))
     await big.call("mirror", { endpoints: list.slice(0, 2000), full: true, sync: { id: "s", part: 1, parts: 2 } })
     await big.call("mirror", { endpoints: list.slice(2000), full: false, sync: { id: "s", part: 2, parts: 2 } })
     const before = watcher.endpoints().length

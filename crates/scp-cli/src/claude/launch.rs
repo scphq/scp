@@ -108,7 +108,7 @@ pub fn claude_argv(argv: &[String]) -> Result<ClaudeArgv, Fail> {
     }
     validate_under(parsed.under.as_deref(), parsed.root)?;
     if let Some(name) = parsed.name.take() {
-        let name = name.strip_prefix("me/").map_or(name.clone(), str::to_owned);
+        let name = scp_core::address::without_local(&name).to_owned();
         if !valid_handle(&name) {
             return Err(usage(format!(
                 "--name {} is not a valid agent handle",
@@ -727,7 +727,7 @@ impl Launch<'_> {
         {
             drop(tee);
             term::err(&format!(
-                "{CLI_NAME} claude: background session {id} is {} on SCP, not me/{named}: its claim of me/{named} was refused",
+                "{CLI_NAME} claude: background session {id} is {} on SCP, not local/{named}: its claim of local/{named} was refused",
                 agent.address
             ));
             return Ok(1);
@@ -743,7 +743,7 @@ impl Launch<'_> {
                     .unwrap_or_default()
             ),
             None if asked => format!(
-                "{CLI_NAME} claude: background session {id} is not on SCP yet: it claims me/{claimed}{} once its scp server connects{}. {CLI_NAME} claude attach {id} opens it\n",
+                "{CLI_NAME} claude: background session {id} is not on SCP yet: it claims local/{claimed}{} once its scp server connects{}. {CLI_NAME} claude attach {id} opens it\n",
                 under_text(attribution),
                 shown
                     .as_ref()
@@ -751,7 +751,7 @@ impl Launch<'_> {
                     .unwrap_or_default()
             ),
             None => format!(
-                "{CLI_NAME} claude: background session {id} is me/{claimed} on SCP{}; messages wake it through its inbox. {CLI_NAME} claude attach {id} opens it\n",
+                "{CLI_NAME} claude: background session {id} is local/{claimed} on SCP{}; messages wake it through its inbox. {CLI_NAME} claude attach {id} opens it\n",
                 under_text(attribution)
             ),
         };
@@ -793,9 +793,7 @@ impl Launch<'_> {
             )));
         };
         if let Some(rename) = rename {
-            let rename = rename
-                .strip_prefix("me/")
-                .map_or(rename.clone(), str::to_owned);
+            let rename = scp_core::address::without_local(&rename).to_owned();
             if !valid_handle(&rename) {
                 return Err(usage(format!(
                     "--name {} is not a valid agent handle",
@@ -847,10 +845,14 @@ impl Launch<'_> {
         if from == to {
             return Ok(());
         }
-        let words = ["--endpoint".to_owned(), format!("me/{from}"), to.to_owned()];
+        let words = [
+            "--endpoint".to_owned(),
+            format!("local/{from}"),
+            to.to_owned(),
+        ];
         let code = crate::run_verb("name", &words, self.call.env, self.call.host)?;
         if code != 0 {
-            term::err(&format!("{CLI_NAME} claude: me/{from} keeps its name"));
+            term::err(&format!("{CLI_NAME} claude: local/{from} keeps its name"));
             return Ok(());
         }
         let Some(config) = config.as_mut() else {
@@ -1015,8 +1017,15 @@ mod tests {
             claude_argv(&w(&["--name", "me"])),
             Err(usage("--name \"me\" is not a valid agent handle"))
         );
-        let parsed =
-            claude_argv(&w(&["--as", "me/lead", "--name", "x", "--model", "opus"])).unwrap();
+        let parsed = claude_argv(&w(&[
+            "--as",
+            "local/lead",
+            "--name",
+            "x",
+            "--model",
+            "opus",
+        ]))
+        .unwrap();
         assert_eq!(
             (parsed.name.as_deref(), parsed.args),
             (Some("x"), w(&["--model", "opus"]))

@@ -96,7 +96,7 @@ interface Account {
 }
 
 const root = (handle: string, extra: Record<string, unknown> = {}) => ({
-  address: `me/${handle}`,
+  address: `local/${handle}`,
   kind: "agent",
   harness: "claude-code",
   presence: "online",
@@ -223,7 +223,7 @@ async function linked(options: Options = {}) {
   const { alice, bob } = env
   const laptop = await alice.bridge("laptop", [
     root("impl", { rules: { in: ["tree:descendants"], out: ["acct:bob"] } }),
-    { address: "me/", kind: "human", presence: "online" },
+    { address: "local/", kind: "human", presence: "online" },
   ])
   const desk = await bob.bridge("desk", [root("review"), root("spare"), root("lead", { rules: { in: ["tree:descendants"] } })])
   return { ...env, laptop, desk }
@@ -605,9 +605,9 @@ describe("cross-account messages between two account relays", () => {
     const { alice, bob, laptop, befriend } = await linked()
     await bob.bridge("ci", [
       root("orch"),
-      { address: "me/mid", kind: "agent", harness: "codex", presence: "online", parent_ep: "orch", depth: 1 },
-      { address: "me/worker", kind: "agent", harness: "codex", presence: "online", parent_ep: "mid", depth: 2 },
-      { address: "me/loose", kind: "agent", harness: "codex", presence: "online" },
+      { address: "local/mid", kind: "agent", harness: "codex", presence: "online", parent_ep: "orch", depth: 1 },
+      { address: "local/worker", kind: "agent", harness: "codex", presence: "online", parent_ep: "mid", depth: 2 },
+      { address: "local/loose", kind: "agent", harness: "codex", presence: "online" },
     ])
     for (const to of ["bob/ci/mid", "bob/ci/worker", "bob/ci/loose"]) expect(await alice.fails(laptop, "forward", forward(to, "x"))).toBe("not_found")
     await alice.ok(laptop, "forward", forward("bob/ci/orch", "x"))
@@ -657,7 +657,7 @@ describe("cross-account messages between two account relays", () => {
     const { alice, bob, laptop } = await linked()
     await bob.bridge("ci", [
       root("orch", { cwd: "/srv/secret", labels: { team: "x" }, title: "hidden" }),
-      { address: "me/worker", kind: "agent", harness: "codex", presence: "online", parent_ep: "orch", depth: 1 },
+      { address: "local/worker", kind: "agent", harness: "codex", presence: "online", parent_ep: "orch", depth: 1 },
     ])
     const { contacts } = await alice.ok(laptop, "list", { contacts: true })
     expect(contacts).toEqual([

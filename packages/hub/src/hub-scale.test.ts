@@ -41,7 +41,7 @@ function view(machine: string, i: number): Record<string, unknown> {
   const live = i % 10 === 0
   const active = live ? START : START - (i % 3 === 0 ? 30 * 60_000 : 6 * HOUR)
   return {
-    address: `me/${handle}`,
+    address: `local/${handle}`,
     kind: "agent",
     harness: "claude-code",
     model: "opus",

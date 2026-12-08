@@ -59,8 +59,8 @@ async fn agent_watcher_hides_other_endpoints_messages_while_observer_sees_them()
     assert_eq!(frame["method"], "fleet");
     assert_eq!(frame["params"]["type"], "message");
     assert_eq!(frame["params"]["id"], sent["id"]);
-    assert_eq!(frame["params"]["from"], "me/sender");
-    assert_eq!(frame["params"]["to"], json!(["me/recipient"]));
+    assert_eq!(frame["params"]["from"], "local/sender");
+    assert_eq!(frame["params"]["to"], json!(["local/recipient"]));
     assert!(frame["params"]["at"].is_string());
     test.close().await;
 }
@@ -72,9 +72,9 @@ async fn scoped_events_require_visible_sender_and_recipient_and_trim_recipients(
     let (agent, mut scoped) = watcher(&mut test.core, Some("sender"), Mode::Agent);
     test.core.watch(agent).await.expect("watch");
     for event in [
-        json!({"type":"message","from":"me/recipient","to":["me/sender"]}),
-        json!({"type":"message","from":"me/sender","to":["me/recipient"]}),
-        json!({"type":"presence","endpoint":"me/recipient","presence":"online"}),
+        json!({"type":"message","from":"local/recipient","to":["local/sender"]}),
+        json!({"type":"message","from":"local/sender","to":["local/recipient"]}),
+        json!({"type":"presence","endpoint":"local/recipient","presence":"online"}),
     ] {
         test.core.notify_watchers(event).await;
         assert!(matches!(
@@ -82,9 +82,9 @@ async fn scoped_events_require_visible_sender_and_recipient_and_trim_recipients(
             Err(mpsc::error::TryRecvError::Empty)
         ));
     }
-    let mut shown = json!({"type":"message","id":"message-id","from":"me/sender","to":["me/sender","me/recipient"]});
+    let mut shown = json!({"type":"message","id":"message-id","from":"local/sender","to":["local/sender","local/recipient"]});
     test.core.notify_watchers(shown.clone()).await;
-    shown["to"] = json!(["me/sender"]);
+    shown["to"] = json!(["local/sender"]);
     let mut frame = scoped.try_recv().expect("visible message");
     frame["params"]
         .as_object_mut()
@@ -93,7 +93,7 @@ async fn scoped_events_require_visible_sender_and_recipient_and_trim_recipients(
     assert_eq!(frame["params"], shown);
 
     for event in [
-        json!({"type":"presence","endpoint":"me/sender","presence":"online"}),
+        json!({"type":"presence","endpoint":"local/sender","presence":"online"}),
         json!({"type":"broker","state":"ready"}),
     ] {
         test.core.notify_watchers(event.clone()).await;
@@ -151,19 +151,22 @@ async fn watch_snapshot_scopes_endpoints_activity_and_unread_before_limiting() {
         .filter(|e| e["kind"] == "agent")
         .collect();
     assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0]["address"], "me/renamed");
-    assert_eq!(snapshot["unread"], json!({"me/renamed":1}));
+    assert_eq!(agents[0]["address"], "local/renamed");
+    assert_eq!(snapshot["unread"], json!({"local/renamed":1}));
     let snapshot = test
         .core
         .snapshot_for(agent, &params(json!({"activity": 1})))
         .await
         .expect("snapshot");
     assert_eq!(snapshot["activity"].as_array().expect("activity").len(), 1);
-    assert_eq!(snapshot["activity"][0]["endpoint"], "me/renamed");
+    assert_eq!(snapshot["activity"][0]["endpoint"], "local/renamed");
 
     let snapshot = test.core.watch(terminal).await.expect("terminal snapshot");
     assert!(snapshot["endpoints"].as_array().expect("endpoints").len() >= 3);
     assert_eq!(snapshot["activity"].as_array().expect("activity").len(), 2);
-    assert_eq!(snapshot["unread"], json!({"me/renamed":1,"me/recipient":1}));
+    assert_eq!(
+        snapshot["unread"],
+        json!({"local/renamed":1,"local/recipient":1})
+    );
     test.close().await;
 }

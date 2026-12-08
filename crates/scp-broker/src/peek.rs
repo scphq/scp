@@ -545,7 +545,7 @@ mod tests {
     fn digest_scrubs_and_clips() {
         let secret = format!("ghp_{}", "A1b2C3d4".repeat(5));
         let out = digest_text(
-            &format!("before <relay-message from=\"me/z\">plan</relay-message> after {secret}"),
+            &format!("before <relay-message from=\"local/z\">plan</relay-message> after {secret}"),
             &[],
         );
         assert_eq!(
@@ -601,7 +601,7 @@ mod tests {
         );
         let params = |value: Value| value.as_object().expect("params").clone();
         let turn = params(
-            json!({"role": "user", "text": "before <relay-message from=\"me/z\">plan</relay-message> after"}),
+            json!({"role": "user", "text": "before <relay-message from=\"local/z\">plan</relay-message> after"}),
         );
         assert_eq!(
             core.dispatch(hook, "peek_turn", &turn)
@@ -613,7 +613,7 @@ mod tests {
             core.dispatch(lane, "peek_set", &params(json!({"level": "on"})))
                 .await
                 .expect("peek_set"),
-            json!({"endpoint": "me/lane", "peek": "local"})
+            json!({"endpoint": "local/lane", "peek": "local"})
         );
         assert_eq!(
             core.dispatch(hook, "peek_turn", &turn).await.expect("turn"),
@@ -633,7 +633,7 @@ mod tests {
             .await
             .expect("whoami");
         assert_eq!(whoami["peek"], json!("local"));
-        assert_eq!(whoami["peeked_by"][0]["by"], json!("me/other"));
+        assert_eq!(whoami["peeked_by"][0]["by"], json!("local/other"));
         let hook_whoami = core
             .dispatch(hook, "whoami", &params(json!({})))
             .await

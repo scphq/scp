@@ -24,7 +24,7 @@ pub fn relink_report(pairs: &[Json], dry_run: bool, live: bool) -> Vec<String> {
                 ""
             };
             format!(
-                "me/{} -> me/{} (by {}{held})",
+                "local/{} -> local/{} (by {}{held})",
                 text(pair.get("from")),
                 text(pair.get("to")),
                 text(pair.get("by"))
@@ -138,7 +138,7 @@ pub fn mismatch_report(
         let was = if agent.get("handle").and_then(Json::as_str) == Some(name) {
             String::new()
         } else {
-            format!(" (was me/{name})")
+            format!(" (was local/{name})")
         };
         let by = js_slice(by.and_then(Json::as_str).unwrap_or_default(), 8);
         let line = format!(
@@ -263,7 +263,7 @@ pub fn relink<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Don
             if json {
                 let mismatched = lines
                     .iter()
-                    .filter(|line| line.starts_with("me/"))
+                    .filter(|line| scp_core::address::strip_local(line).is_some())
                     .map(|line| Json::str(line.as_str()))
                     .collect();
                 out(&Json::object(vec![("mismatched", Json::Arr(mismatched))]).pretty());
@@ -318,8 +318,8 @@ mod tests {
         assert_eq!(
             relink_report(&[released, live.clone()], true, false),
             vec![
-                "me/claude-app -> me/lead (by session)",
-                "me/claude-app-2 -> me/orchestrator (by origin, held by its idle origin)",
+                "local/claude-app -> local/lead (by session)",
+                "local/claude-app-2 -> local/orchestrator (by origin, held by its idle origin)",
                 "would relink 2 sessions",
                 "1 takes its name from a session that still holds it: confirm with swarm relink --live, which closes the origin's connections",
             ]
@@ -363,7 +363,7 @@ mod tests {
         let or_null = |v: Option<&str>| v.map_or(Json::Null, Json::str);
         Json::object(vec![
             ("id", Json::str(id)),
-            ("address", Json::str(format!("me/{handle}"))),
+            ("address", Json::str(format!("local/{handle}"))),
             ("handle", Json::str(handle)),
             ("harness_session", or_null(session)),
             ("harness_origin", or_null(origin)),
@@ -396,7 +396,7 @@ mod tests {
         ]);
         assert_eq!(
             mismatch_report(&all, Some(&agents), &[]).unwrap(),
-            ["me/claude-proj-11 ep_p: bg 11111111 but held by session 22222222"]
+            ["local/claude-proj-11 ep_p: bg 11111111 but held by session 22222222"]
         );
         assert_eq!(
             mismatch_report(&all[..2], Some(&agents), &[]).unwrap(),
@@ -428,17 +428,17 @@ mod tests {
                 &all,
                 Some(&agents),
                 &[
-                    rehome("me/worker-b", "lane-a"),
+                    rehome("local/worker-b", "lane-a"),
                     rehome("ep_a", "lane-a"),
-                    rehome("me/lane-o", "unknown"),
+                    rehome("local/lane-o", "unknown"),
                 ]
             )
             .unwrap(),
-            ["me/worker-b ep_a (was me/lane-a): bg 11111111 but held by session 22222222"]
+            ["local/worker-b ep_a (was local/lane-a): bg 11111111 but held by session 22222222"]
         );
         let own = Json::Arr(vec![agent("ep_a", "worker-b", Some(S), None)]);
         assert_eq!(
-            mismatch_report(&all[..1], Some(&own), &[rehome("me/worker-b", "lane-a")]).unwrap(),
+            mismatch_report(&all[..1], Some(&own), &[rehome("local/worker-b", "lane-a")]).unwrap(),
             ["no mismatched endpoints"]
         );
     }

@@ -137,7 +137,7 @@ test("desktop hooks retain provider replies and Claude harness_session", async (
       },
       request: async (method: string) =>
         method === "inject"
-          ? { messages: [], offered: [], hold: null, more: 0, unread: 1, block: true, nudge: [{ seq: 7, from: "me/lead", id: "msg_1", unread: true }] }
+          ? { messages: [], offered: [], hold: null, more: 0, unread: 1, block: true, nudge: [{ seq: 7, from: "local/lead", id: "msg_1", unread: true }] }
           : {},
       close: () => {},
     }

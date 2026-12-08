@@ -181,7 +181,7 @@ brokerSuite("broker policy group bindings", (start) => {
     const broker = await start({ policy: { rules: [], defaults: { human_always: false } } });
     await (await broker.observer()).request("policy");
     const a = await broker.agent("a", "codex", {}, { scope: "none" });
-    expect(await refusal(a.request("send", { to: "me/", body: "no exemption" }))).toBe("not_found");
+    expect(await refusal(a.request("send", { to: "local/", body: "no exemption" }))).toBe("not_found");
     expect(await refusal((await broker.human()).request("send", { to: "a", body: "no exemption" }))).toBe("not_found");
   });
 });

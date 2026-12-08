@@ -80,17 +80,17 @@ describe("a session resumed in process", () => {
       const fresh = first.endpoint
       const second = order === "shim" ? hook(10, { harness_session: S0 }) : shim(10, { harness_session: S0 })
       expect(second.endpoint.id).toBe(fresh.id)
-      expect(fresh.address).toBe("me/claude-app")
+      expect(fresh.address).toBe("local/claude-app")
       tool(fresh.id, 10, S0)
       const resumed = hook(10, { harness_session: H })
       expect(resumed.rehomed).toEqual({ from: "claude-app" })
-      expect(resumed.endpoint).toMatchObject({ id: fresh.id, address: "me/lead", title: "the lead", presence: "online" })
-      expect(core.whoami(worker.id).parent).toBe("me/lead")
+      expect(resumed.endpoint).toMatchObject({ id: fresh.id, address: "local/lead", title: "the lead", presence: "online" })
+      expect(core.whoami(worker.id).parent).toBe("local/lead")
       expect(core.inbox(fresh.id).map((m) => m.body.text)).toEqual(["while away"])
       expect(core.list({ all: true }).map((e) => e.id)).not.toContain(old.id)
       expect(core.log({}).find((row) => row.event === "rehome")?.detail).toEqual({ from: "claude-app", to: "lead", retired: old.id, by: "session" })
       const again = hook(10, { harness_session: H })
-      expect([again.endpoint.address, again.rehomed]).toEqual(["me/lead", undefined])
+      expect([again.endpoint.address, again.rehomed]).toEqual(["local/lead", undefined])
     })
   }
 
@@ -99,7 +99,7 @@ describe("a session resumed in process", () => {
     core.title(old.id, "")
     const fresh = shim(10, { harness_session: S0 }).endpoint
     const resumed = hook(10, { harness_session: H })
-    expect(resumed.endpoint).toMatchObject({ id: fresh.id, address: "me/lead", title: null })
+    expect(resumed.endpoint).toMatchObject({ id: fresh.id, address: "local/lead", title: null })
   })
 
   test("a named endpoint is never rehomed", () => {
@@ -107,16 +107,16 @@ describe("a session resumed in process", () => {
     const fresh = shim(10, { harness_session: S0 }).endpoint
     core.rename(self(fresh.id), { handle: "mine" })
     const resumed = hook(10, { harness_session: H })
-    expect([resumed.endpoint.address, resumed.rehomed]).toEqual(["me/mine", undefined])
-    expect(core.whoami(old.id).address).toBe("me/lead")
+    expect([resumed.endpoint.address, resumed.rehomed]).toEqual(["local/mine", undefined])
+    expect(core.whoami(old.id).address).toBe("local/lead")
   })
 
   test("a live holder is never taken: neither a connected one nor one whose hooks still report from a running process", () => {
     const connected = away({ end: false })
     const fresh = connected.shim(10, { harness_session: S0 }).endpoint
     expect(connected.hook(10, { harness_session: H }).rehomed).toBeUndefined()
-    expect(connected.core.whoami(fresh.id).address).toBe("me/claude-app")
-    expect(connected.core.whoami(connected.old.id).address).toBe("me/lead")
+    expect(connected.core.whoami(fresh.id).address).toBe("local/claude-app")
+    expect(connected.core.whoami(connected.old.id).address).toBe("local/lead")
 
     const hooked = away({ end: false })
     hooked.core.disconnect(hooked.old.id)
@@ -124,8 +124,8 @@ describe("a session resumed in process", () => {
     expect(hooked.core.whoami(hooked.old.id).presence).toBe("idle")
     const other = hooked.shim(10, { harness_session: S0 }).endpoint
     expect(hooked.hook(10, { harness_session: H }).rehomed).toBeUndefined()
-    expect(hooked.core.whoami(other.id).address).toBe("me/claude-app")
-    expect(hooked.core.whoami(hooked.old.id).address).toBe("me/lead")
+    expect(hooked.core.whoami(other.id).address).toBe("local/claude-app")
+    expect(hooked.core.whoami(hooked.old.id).address).toBe("local/lead")
   })
 
   test("another process's hook never rehomes the endpoint", () => {
@@ -136,7 +136,7 @@ describe("a session resumed in process", () => {
       { transient: true },
     )
     expect(stray.rehomed).toBeUndefined()
-    expect(core.whoami(fresh.id).address).toBe("me/claude-app")
+    expect(core.whoami(fresh.id).address).toBe("local/claude-app")
     expect(hook(10, { harness_session: S0 }).endpoint.id).toBe(fresh.id)
     expect(core.whoami(old.id).id).toBe(old.id)
   })
@@ -146,9 +146,9 @@ describe("a forked session", () => {
   test("a claim with a new harness session and the old one as its origin takes the named endpoint back", () => {
     const { core, hook, shim, old, worker } = away()
     const forked = hook(10, { handle: "claude-other", harness_session: S0, harness_origin: H }).endpoint
-    expect(forked).toMatchObject({ id: old.id, address: "me/lead" })
+    expect(forked).toMatchObject({ id: old.id, address: "local/lead" })
     expect(shim(10, { handle: "claude-other", harness_session: S0, harness_origin: H }).endpoint.id).toBe(old.id)
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
     expect(core.inbox(old.id).map((m) => m.body.text)).toEqual(["while away"])
   })
 
@@ -165,7 +165,7 @@ describe("a broker restart", () => {
       core.resetConnections()
       expect(core.whoami(old.id).presence).not.toBe("offline")
       ;(how === "dead" ? dead : reused).add(9)
-      expect(hook(10, { handle: "claude-other", harness_session: H }).endpoint).toMatchObject({ id: old.id, address: "me/lead" })
+      expect(hook(10, { handle: "claude-other", harness_session: H }).endpoint).toMatchObject({ id: old.id, address: "local/lead" })
       expect(shim(10, { handle: "claude-other", harness_session: H }).endpoint.id).toBe(old.id)
     })
   }
@@ -190,11 +190,11 @@ describe("relink", () => {
     const { core, fresh, old, worker } = stranded()
     const pair = { endpoint: fresh.id, from: "claude-app", to: "lead", by: "session" as const }
     expect(core.relink(HUMAN, { dry_run: true })).toEqual({ relinked: [pair] })
-    expect(core.whoami(fresh.id).address).toBe("me/claude-app")
-    expect(core.whoami(old.id).address).toBe("me/lead")
+    expect(core.whoami(fresh.id).address).toBe("local/claude-app")
+    expect(core.whoami(old.id).address).toBe("local/lead")
     expect(core.relink(HUMAN)).toEqual({ relinked: [{ ...pair, retired: old.id }] })
-    expect(core.whoami(fresh.id)).toMatchObject({ address: "me/lead", title: "the lead" })
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(core.whoami(fresh.id)).toMatchObject({ address: "local/lead", title: "the lead" })
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
     expect(core.inbox(fresh.id).map((m) => m.body.text)).toEqual(["while away"])
     expect(core.relink(HUMAN)).toEqual({ relinked: [] })
   })
@@ -214,7 +214,7 @@ describe("relink", () => {
     expect(failure(() => core.relink(self(fresh.id))).code).toBe("scope_refused")
     expect(failure(() => core.relink({ kind: "human", tty: false })).code).toBe("scope_refused")
     expect(failure(() => core.relink(HUMAN, { dry_run: "yes" })).code).toBe("invalid_params")
-    expect(core.whoami(fresh.id).address).toBe("me/claude-app")
+    expect(core.whoami(fresh.id).address).toBe("local/claude-app")
   })
 })
 
@@ -233,7 +233,7 @@ function lane(options: { taken?: boolean; handle?: string; root?: boolean } = {}
   const old = shim(9, { harness_session: H, ...extra }).endpoint
   hook(9, { harness_session: H, ...extra })
   tool(old.id, 9, H)
-  const handle = old.address.slice(3)
+  const handle = old.address.replace(/^[a-z]+\//, "")
   core.title(old.id, "the lane")
   if (!options.root) core.adopt(HUMAN, { endpoint: handle, parent: "boss" })
   const grant = core.grant(self(old.id), { name: "w1" }).token
@@ -242,15 +242,15 @@ function lane(options: { taken?: boolean; handle?: string; root?: boolean } = {}
   core.event(old.id, { kind: "session_end" }, { transient: true, process: key(9) })
   clock.now += (LIMITS.restartGraceS + 1) * 1000
   expect(core.whoami(old.id).presence).toBe("offline")
-  return { ...ctx, old, handle, holder, grant, parent: options.root ? null : "me/boss" }
+  return { ...ctx, old, handle, holder, grant, parent: options.root ? null : "local/boss" }
 }
 
 /** that the ended lane kept its handle, title, place, mail and grants */
 function kept(ctx: ReturnType<typeof lane>) {
   const { core, old, handle, grant, parent } = ctx
-  expect(core.whoami(old.id)).toMatchObject({ address: `me/${handle}`, title: "the lane", parent })
+  expect(core.whoami(old.id)).toMatchObject({ address: `local/${handle}`, title: "the lane", parent })
   expect(core.inbox(old.id).map((m) => m.body.text)).toEqual(["for the lane"])
-  expect(core.claim({ handle: "w1", harness: "codex", grant }).endpoint.parent).toBe(`me/${handle}`)
+  expect(core.claim({ handle: "w1", harness: "codex", grant }).endpoint.parent).toBe(`local/${handle}`)
 }
 
 describe("an unrelated session claiming a colliding name", () => {
@@ -270,14 +270,14 @@ describe("an unrelated session claiming a colliding name", () => {
     const ctx = lane({ taken: true })
     const fresh = ctx.hook(10, { harness_session: S0 }).endpoint
     expect(fresh.id).not.toBe(ctx.old.id)
-    expect(fresh.address).toBe("me/claude-app-3")
+    expect(fresh.address).toBe("local/claude-app-3")
     kept(ctx)
   })
 
   test("an explicit name restarts its own endpoint, with its mail, from another session", () => {
     const ctx = lane({ handle: "lane-a" })
     const back = ctx.shim(10, { handle: "lane-a", harness_session: S0 }).endpoint
-    expect(back).toMatchObject({ id: ctx.old.id, address: "me/lane-a", title: "the lane" })
+    expect(back).toMatchObject({ id: ctx.old.id, address: "local/lane-a", title: "the lane" })
     expect(ctx.core.inbox(back.id).map((m) => m.body.text)).toEqual(["for the lane"])
   })
 
@@ -286,9 +286,9 @@ describe("an unrelated session claiming a colliding name", () => {
     const { core, hook, shim } = ctx
     for (const extra of [{ derived: true }, {}]) expect(shim(10, { harness_session: S0, ...extra }).endpoint.id).not.toBe(ctx.holder!.id)
     const hooked = hook(31, { handle: "lane-b", harness_session: S3 }).endpoint
-    expect(shim(11, { handle: "lane-b", harness_session: S0 }).endpoint.address).toBe("me/lane-b-2")
-    expect(core.whoami(hooked.id).address).toBe("me/lane-b")
-    expect(core.whoami(ctx.holder!.id).address).toBe("me/claude-app")
+    expect(shim(11, { handle: "lane-b", harness_session: S0 }).endpoint.address).toBe("local/lane-b-2")
+    expect(core.whoami(hooked.id).address).toBe("local/lane-b")
+    expect(core.whoami(ctx.holder!.id).address).toBe("local/claude-app")
   })
 })
 
@@ -298,7 +298,7 @@ describe("a resumed session", () => {
       for (const extra of [{ harness_session: H }, { harness_session: S0, harness_origin: H }]) {
         const ctx = lane()
         const claim = how === "shim" ? ctx.shim : ctx.hook
-        expect(claim(10, { ...extra, derived: true }).endpoint).toMatchObject({ id: ctx.old.id, address: "me/claude-app", title: "the lane" })
+        expect(claim(10, { ...extra, derived: true }).endpoint).toMatchObject({ id: ctx.old.id, address: "local/claude-app", title: "the lane" })
       }
       const ctx = lane()
       const claim = how === "shim" ? ctx.shim : ctx.hook
@@ -314,11 +314,11 @@ describe("a resumed session", () => {
       tool(derived.id, 10, S0)
       clock.now += 1000
       const named = shim(10, { handle: "lane-a", harness_session: S0, ...(origin ? { harness_origin: H } : {}) }).endpoint
-      expect(named).toMatchObject({ id: old.id, address: "me/lane-a" })
+      expect(named).toMatchObject({ id: old.id, address: "local/lane-a" })
       const again = hook(10, { harness_session: S0, derived: true })
-      expect([again.endpoint.id, again.endpoint.address, again.rehomed]).toEqual([old.id, "me/lane-a", undefined])
+      expect([again.endpoint.id, again.endpoint.address, again.rehomed]).toEqual([old.id, "local/lane-a", undefined])
       tool(old.id, 10, S0)
-      expect(hook(10, { harness_session: S0, derived: true }).endpoint.address).toBe("me/lane-a")
+      expect(hook(10, { harness_session: S0, derived: true }).endpoint.address).toBe("local/lane-a")
       expect(core.log({}).filter((row) => row.event === "rehome")).toEqual([])
       expect(core.inbox(old.id).map((m) => m.body.text)).toEqual(["for the lane"])
     })
@@ -329,7 +329,7 @@ describe("a resumed session", () => {
     const holder = shim(30, { harness_session: S3, derived: true }).endpoint
     const other = shim(32, { harness_session: "older-lane", derived: true }).endpoint
     tool(other.id, 32, "older-lane")
-    expect(other.address).toBe("me/claude-app-2")
+    expect(other.address).toBe("local/claude-app-2")
     core.title(other.id, "older lane")
     core.disconnect(other.id)
     core.event(other.id, { kind: "session_end" }, { transient: true, process: key(32) })
@@ -337,11 +337,11 @@ describe("a resumed session", () => {
     const derived = hook(10, { harness_session: S0, derived: true }).endpoint
     tool(derived.id, 10, S0)
     const named = shim(10, { handle: "renamed", harness_session: S0, harness_origin: H }).endpoint
-    expect(named.address).toBe("me/renamed")
+    expect(named.address).toBe("local/renamed")
     expect([named.id === other.id, named.id === ctx.old.id]).toEqual([false, false])
-    expect(hook(10, { harness_session: S0, derived: true }).endpoint.address).toBe("me/renamed")
-    expect(core.whoami(other.id)).toMatchObject({ address: "me/claude-app-2", title: "older lane" })
-    expect(core.whoami(holder.id)).toMatchObject({ address: "me/claude-app", presence: "idle" })
+    expect(hook(10, { harness_session: S0, derived: true }).endpoint.address).toBe("local/renamed")
+    expect(core.whoami(other.id)).toMatchObject({ address: "local/claude-app-2", title: "older lane" })
+    expect(core.whoami(holder.id)).toMatchObject({ address: "local/claude-app", presence: "idle" })
     kept(ctx)
   })
 })

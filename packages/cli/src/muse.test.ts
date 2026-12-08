@@ -16,7 +16,7 @@ afterEach(() => {
 
 test("muse launch takes its own flags, passes the rest to muse serve, and drops the launching session", () => {
   const env = { PATH: "/bin", SCP_SESSION: "s", SCP_PARENT: "p", SCP_GRANT: "g", SCP_NAME: "old" }
-  expect(museLaunch(["--name", "me/mu", "--resume=S1", "--approval-mode", "never", "--model", "m", "--", "--name", "x"], env)).toEqual({
+  expect(museLaunch(["--name", "local/mu", "--resume=S1", "--approval-mode", "never", "--model", "m", "--", "--name", "x"], env)).toEqual({
     name: "mu",
     resume: "S1",
     approvalMode: "allowAll",
@@ -151,10 +151,10 @@ test("a muse shim and hook take the name, grant, under, session and launcher a l
   const env = { SCP_DIR: dir }
   const key = `pid:${process.pid}:Mon-Oct-19-00:00:00-2026`
   const grant = `krt_${"a".repeat(64)}`
-  const remove = writeMuseLaunch(key, { name: "kid", grant, under: "me/lead" }, env)
+  const remove = writeMuseLaunch(key, { name: "kid", grant, under: "local/lead" }, env)
   const file = join(dir, "launch", `muse-${process.pid}.json`)
   expect(statSync(file).mode & 0o777).toBe(0o600)
-  expect(readMuseLaunch(key, env)).toEqual({ name: "kid", grant, under: "me/lead" })
+  expect(readMuseLaunch(key, env)).toEqual({ name: "kid", grant, under: "local/lead" })
   expect(readMuseLaunch(`pid:${process.pid}:another-start`, env)).toBeUndefined()
   const claim = (harness: string, extra: Record<string, string> = {}) =>
     relayIdentity({
@@ -166,8 +166,8 @@ test("a muse shim and hook take the name, grant, under, session and launcher a l
       startOf: () => "Mon-Oct-19-00:00:00-2026",
       lineageOf: () => [],
     })
-  expect(claim("muse")).toMatchObject({ handle: "kid", grant, under: "me/lead" })
-  expect(claim("muse", { SCP_UNDER: "me/other" }).under).toBe("me/other")
+  expect(claim("muse")).toMatchObject({ handle: "kid", grant, under: "local/lead" })
+  expect(claim("muse", { SCP_UNDER: "local/other" }).under).toBe("local/other")
   expect(claim("muse", { SCP_NAME: "own" })).toMatchObject({ handle: "own" })
   expect(claim("muse", { SCP_NAME: "own" }).grant).toBeUndefined()
   expect(claim("codex").handle).not.toBe("kid")
@@ -179,8 +179,8 @@ test("a muse shim and hook take the name, grant, under, session and launcher a l
   expect(claim("muse")).toMatchObject({ handle: "kid", session: "env:abc123", process: launcher })
   expect(claim("muse").grant).toBeUndefined()
   resumed()
-  const underOnly = writeMuseLaunch(key, { under: "me/lead" }, env)
-  expect(claim("muse").under).toBe("me/lead")
+  const underOnly = writeMuseLaunch(key, { under: "local/lead" }, env)
+  expect(claim("muse").under).toBe("local/lead")
   underOnly()
   const odd = writeMuseLaunch(key, { name: "kid", session: "a b", launcher: "4242" }, env)
   expect(readMuseLaunch(key, env)).toEqual({ name: "kid" })

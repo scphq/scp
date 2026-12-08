@@ -98,7 +98,7 @@ pub fn codex_launch(args: &[String], env: &Env) -> Result<CodexLaunch, Fail> {
     validate_under(parsed.under.as_deref(), parsed.root)?;
     parsed.name = parsed
         .name
-        .map(|name| name.strip_prefix("me/").unwrap_or(&name).to_owned());
+        .map(|name| scp_core::address::without_local(&name).to_owned());
     if let Some(name) = &parsed.name
         && !valid_handle(name)
     {
@@ -1242,7 +1242,15 @@ mod tests {
             ("SCP_CODEX_THREAD".to_owned(), "old".to_owned()),
         ]);
         let parsed = codex_launch(
-            &w(&["--name", "me/lead", "--model", "gpt", "--", "--name", "x"]),
+            &w(&[
+                "--name",
+                "local/lead",
+                "--model",
+                "gpt",
+                "--",
+                "--name",
+                "x",
+            ]),
             &env,
         )
         .unwrap();

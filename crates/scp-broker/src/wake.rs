@@ -1039,14 +1039,14 @@ mod tests {
     fn job() -> WakeJob {
         WakeJob {
             endpoint: "ep_1".into(),
-            address: "me/lane".into(),
+            address: "local/lane".into(),
             handle: "lane".into(),
             provider: "vm".into(),
             reference: Some("box".into()),
             session: None,
-            message: json!({"id": "msg_1", "from": "me/peer", "kind": "message", "thread": "thr_1"}),
+            message: json!({"id": "msg_1", "from": "local/peer", "kind": "message", "thread": "thr_1"}),
             message_id: "msg_1".into(),
-            from: Some("me/peer".into()),
+            from: Some("local/peer".into()),
             unread: 1,
             ticket: None,
         }
@@ -1102,7 +1102,7 @@ mod tests {
                 || k == "SCP_DIR"
                 || k.starts_with("SCP_WAKE_"))
         );
-        assert!(env.contains(&("SCP_WAKE_FROM".into(), "me/peer".into())));
+        assert!(env.contains(&("SCP_WAKE_FROM".into(), "local/peer".into())));
         assert!(env.contains(&("SCP_DIR".into(), "/relay".into())));
     }
 

@@ -131,7 +131,7 @@ export class BrokerWire {
     this.socket.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
   }
   async hello<T = Hello>(params: Record<string, unknown> = {}) {
-    return this.request<T>("hello", { protocol: "scp/1", ...params });
+    return this.request<T>("hello", { protocol: "scp/1", capabilities: ["local_addresses"], ...params });
   }
   fleet(type?: string) {
     return this.frames

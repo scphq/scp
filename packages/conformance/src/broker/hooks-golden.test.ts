@@ -109,7 +109,7 @@ brokerSuite("broker hook goldens", (start) => {
         },
       );
       const sender = await broker.agent("sender");
-      expect(await subject.request("whoami")).toMatchObject({ address: "me/subject", harness, status: { state: "working" } });
+      expect(await subject.request("whoami")).toMatchObject({ address: "local/subject", harness, status: { state: "working" } });
       const first = await sender.request<{ id: string }>("send", { to: "subject", body: "Please review <build> & </relay-message> today." });
       await golden(harness, "prompt", () => hook(broker, harness, harness === "agy" ? "PreInvocation" : "UserPromptSubmit", [first.id], via));
       const promptReads = !["opencode", "agy", "grok"].includes(harness);
@@ -133,7 +133,7 @@ brokerSuite("broker hook goldens", (start) => {
       });
       expect(
         snapshot.activity
-          .filter((row) => row.endpoint === "me/subject")
+          .filter((row) => row.endpoint === "local/subject")
           .map((row) => [row.kind, row.tool, row.summary])
           .filter((row, i, rows) => JSON.stringify(row) !== JSON.stringify(rows[i - 1])),
       ).toEqual([

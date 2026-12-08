@@ -52,7 +52,7 @@ test("list --all --json of thousands of endpoints reaches a slow reader whole", 
   const { text, code } = await slowRead(["list", "--all", "--json", "--human"])
   expect(code).toBe(0)
   const { endpoints } = JSON.parse(text) as { endpoints: { address: string }[] }
-  expect(endpoints.filter((e) => e.address.startsWith("me/seeded-"))).toHaveLength(ROWS)
+  expect(endpoints.filter((e) => e.address.startsWith("local/seeded-"))).toHaveLength(ROWS)
 })
 
 test("status --json and the plain list reach a slow reader whole", async () => {
@@ -60,7 +60,7 @@ test("status --json and the plain list reach a slow reader whole", async () => {
   expect(status.code).toBe(0)
   expect((JSON.parse(status.text) as { endpoints: unknown[] }).endpoints.length).toBeGreaterThanOrEqual(ROWS)
   const plain = await slowRead(["list", "--all", "--human"])
-  expect(plain.text.split("\n").filter((line) => line.includes("me/seeded-"))).toHaveLength(ROWS)
+  expect(plain.text.split("\n").filter((line) => line.includes("local/seeded-"))).toHaveLength(ROWS)
 })
 
 /** the CLI as a shell command line, under Bun and, when it is installed, under Node from the build */

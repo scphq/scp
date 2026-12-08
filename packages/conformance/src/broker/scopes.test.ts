@@ -133,12 +133,12 @@ brokerSuite("broker scopes", (start) => {
   test("list, snapshot, peers and why hide endpoints outside directional reach", async () => {
     const broker = await start();
     const { main, w } = await fleet(broker);
-    expect(addresses((await w.request<{ endpoints: View[] }>("list", { all: true })).endpoints)).toEqual(["me/", "me/orch", "me/w"]);
-    expect(addresses((await w.request<{ endpoints: View[] }>("snapshot", { all: true })).endpoints)).toEqual(["me/", "me/orch", "me/w"]);
-    expect(addresses((await w.request<{ peers: View[] }>("peers")).peers)).toEqual(["me/", "me/orch"]);
+    expect(addresses((await w.request<{ endpoints: View[] }>("list", { all: true })).endpoints)).toEqual(["local/", "local/orch", "local/w"]);
+    expect(addresses((await w.request<{ endpoints: View[] }>("snapshot", { all: true })).endpoints)).toEqual(["local/", "local/orch", "local/w"]);
+    expect(addresses((await w.request<{ peers: View[] }>("peers")).peers)).toEqual(["local/", "local/orch"]);
     expect(await w.request("why", { from: "w", to: "orch" })).toMatchObject({ allowed: true });
     expect(await refusal(w.request("why", { from: "main", to: "orch" }))).toBe("not_found");
-    expect(addresses((await main.request<{ endpoints: View[] }>("list")).endpoints)).toEqual(["me/", "me/main", "me/orch", "me/w"]);
+    expect(addresses((await main.request<{ endpoints: View[] }>("list")).endpoints)).toEqual(["local/", "local/main", "local/orch", "local/w"]);
   });
 
   test("an agent with no list reaches its own tree and the roots until the human widens it", async () => {
@@ -148,12 +148,17 @@ brokerSuite("broker scopes", (start) => {
     await placed(broker, "w", 300, [200, 100]);
     const r2 = await placed(broker, "r2", 400);
     await placed(broker, "c2", 500, [400]);
-    expect(addresses((await orch.request<{ peers: View[] }>("peers", { all: true, historic: true })).peers)).toEqual(["me/", "me/main", "me/r2", "me/w"]);
-    expect(addresses((await r2.request<{ peers: View[] }>("peers", { historic: true })).peers)).toEqual(["me/", "me/c2", "me/main"]);
+    expect(addresses((await orch.request<{ peers: View[] }>("peers", { all: true, historic: true })).peers)).toEqual([
+      "local/",
+      "local/main",
+      "local/r2",
+      "local/w",
+    ]);
+    expect(addresses((await r2.request<{ peers: View[] }>("peers", { historic: true })).peers)).toEqual(["local/", "local/c2", "local/main"]);
     expect(await refusal(send(orch, "c2"))).toBe("not_found");
     expect(await refusal(send(r2, "w"))).toBe("not_found");
     await send(orch, "r2");
-    const listed = (await r2.request<{ endpoints: View[] }>("list", { historic: true })).endpoints.find((e) => e.address === "me/r2");
+    const listed = (await r2.request<{ endpoints: View[] }>("list", { historic: true })).endpoints.find((e) => e.address === "local/r2");
     expect(Date.parse(String(listed?.active_at))).not.toBeNaN();
     await (await broker.human()).request("rules_set", { endpoint: "r2", out: ["*"] });
     await send(r2, "w");
@@ -178,16 +183,16 @@ brokerSuite("broker scopes", (start) => {
     const script = await broker.human(false);
     expect(await refusal(send(script, "main"))).toBe("not_found");
     await send(script, "orch");
-    expect(addresses((await script.request<{ endpoints: View[] }>("list", { all: true })).endpoints)).toEqual(["me/", "me/orch"]);
-    expect(addresses((await script.request<{ peers: View[] }>("peers")).peers)).toEqual(["me/orch"]);
+    expect(addresses((await script.request<{ endpoints: View[] }>("list", { all: true })).endpoints)).toEqual(["local/", "local/orch"]);
+    expect(addresses((await script.request<{ peers: View[] }>("peers")).peers)).toEqual(["local/orch"]);
     expect(await refusal(script.request("rules_set", { endpoint: "w", in: [] }))).toBe("scope_refused");
     expect(await refusal(script.request("grant", { under: "main" }))).toBe("scope_refused");
     expect(await refusal(script.request("group", { action: "create", name: "team" }))).toBe("scope_refused");
     expect(await refusal(script.request("admin", { action: "grant", subject: "orch", tree: "main" }))).toBe("scope_refused");
     const h = await broker.human();
     await send(h, "w");
-    await send(w, "me/");
-    expect(addresses((await h.request<{ endpoints: View[] }>("list")).endpoints)).toEqual(["me/", "me/main", "me/orch", "me/w"]);
+    await send(w, "local/");
+    expect(addresses((await h.request<{ endpoints: View[] }>("list")).endpoints)).toEqual(["local/", "local/main", "local/orch", "local/w"]);
   });
 
   test("observer lineage narrows the view and only self attestation permits sending", async () => {
@@ -195,12 +200,12 @@ brokerSuite("broker scopes", (start) => {
     await fleet(broker);
     const shell = await broker.observer({ lineage: [key(301), key(300), key(200)] });
     expect(shell.hello.endpoint).toBeNull();
-    expect(await shell.request("rules")).toMatchObject({ address: "me/w" });
+    expect(await shell.request("rules")).toMatchObject({ address: "local/w" });
     expect(await refusal(send(shell, "orch"))).toBe("unauthorized");
     await shell.request("rules_set", { in: [] });
     expect(await refusal(shell.request("rules_widen", { endpoint: "w", out: ["*"] }))).toBe("scope_refused");
     const own = await broker.observer({ self: [key(301), key(300)], lineage: [key(301), key(300), key(200)] });
-    expect(own.hello.endpoint?.address).toBe("me/w");
+    expect(own.hello.endpoint?.address).toBe("local/w");
     await send(own, "orch");
     const bare = await broker.observer();
     expect(await refusal(bare.request("rules"))).toBe("unauthorized");
@@ -210,10 +215,10 @@ brokerSuite("broker scopes", (start) => {
     const broker = await start();
     await fleet(broker);
     const own = await broker.observer({ self: [302, 301, 300, 200].map(key), lineage: [302, 301, 300, 200, 100].map(key) });
-    expect(own.hello.endpoint?.address).toBe("me/w");
+    expect(own.hello.endpoint?.address).toBe("local/w");
     const stray = await broker.observer({ self: [key(999)], lineage: [999, 200, 100].map(key) });
     expect(stray.hello.endpoint).toBeNull();
-    expect(await stray.request("rules")).toMatchObject({ address: "me/orch" });
+    expect(await stray.request("rules")).toMatchObject({ address: "local/orch" });
     expect(await refusal(stray.request("title", { text: "no" }))).toBe("unauthorized");
   });
 
@@ -230,7 +235,7 @@ brokerSuite("broker scopes", (start) => {
       ["group", { action: "ls" }],
       ["admin", { action: "ls" }],
       ["peers", {}],
-      ["why", { from: "main", to: "me/" }],
+      ["why", { from: "main", to: "local/" }],
       ["spawn_exit", { grant: `krt_${"0".repeat(64)}`, code: 0 }],
     ] as [string, Record<string, unknown>][])
       expect(await refusal(h.request(method, params))).toBe("scope_refused");
@@ -267,7 +272,7 @@ brokerSuite("broker scopes", (start) => {
     await main.request("status", { state: "working", note: "hidden" });
     await orch.request("status", { state: "working", note: "visible" });
     await waitFor(() => w.fleet("status").length === 1, "visible status");
-    expect(w.fleet("status").map((e) => e.endpoint)).toEqual(["me/orch"]);
+    expect(w.fleet("status").map((e) => e.endpoint)).toEqual(["local/orch"]);
   });
 
   test("groups require authority and members cannot leave ruled groups", async () => {
@@ -295,7 +300,7 @@ brokerSuite("broker scopes", (start) => {
     await human.request("group", { action: "pin", name: "team" });
     await human.request("admin", { action: "grant", subject: "adm", tree: "w" });
     expect(await refusal(send(adm, "w"))).toBe("scope_refused");
-    expect(await adm.request("admin", { action: "ls" })).toMatchObject([{ subject: "me/adm", tree: "me/main" }]);
+    expect(await adm.request("admin", { action: "ls" })).toMatchObject([{ subject: "local/adm", tree: "local/main" }]);
     expect(await adm.request("rules_widen", { endpoint: "w", out: ["ep:orch"] })).toMatchObject({ added: ["ep:orch"] });
     await human.request("admin", { action: "revoke", subject: "adm", tree: "main" });
   });
@@ -321,7 +326,7 @@ brokerSuite("broker scopes", (start) => {
       expect(await refusal(main.request("grant", { in: [`group:${name}`] }))).toBe("invalid_params");
       expect(await refusal(placed(broker, "k", 500, [], { in: [`group:${name}`] }))).toBe("invalid_params");
     }
-    expect((await main.request<{ endpoints: View[] }>("list")).endpoints.map((e) => e.address)).not.toContain("me/k");
+    expect((await main.request<{ endpoints: View[] }>("list")).endpoints.map((e) => e.address)).not.toContain("local/k");
   });
 
   test("group identities survive neither drop nor recreation and admin rows become stale", async () => {
@@ -343,7 +348,7 @@ brokerSuite("broker scopes", (start) => {
     await main.request("rules_set", { in: ["group:team"] });
     await send(g, "main");
     await human.request("admin", { action: "grant", subject: "x", group: "team" });
-    expect(await x.request("admin", { action: "ls" })).toMatchObject([{ subject: "me/x", group: "team" }]);
+    expect(await x.request("admin", { action: "ls" })).toMatchObject([{ subject: "local/x", group: "team" }]);
   });
 
   test("inherited caps derive live and only terminal human lifts them per direction", async () => {
@@ -369,8 +374,8 @@ brokerSuite("broker scopes", (start) => {
     const { main, orch, w } = await fleet(broker);
     await send(main, "w");
     await send(main, "orch");
-    expect(await w.request("snapshot")).toMatchObject({ unread: { "me/w": 1 } });
-    expect(await orch.request("snapshot")).toMatchObject({ unread: { "me/orch": 1 } });
+    expect(await w.request("snapshot")).toMatchObject({ unread: { "local/w": 1 } });
+    expect(await orch.request("snapshot")).toMatchObject({ unread: { "local/orch": 1 } });
   });
 });
 

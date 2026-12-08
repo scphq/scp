@@ -86,15 +86,15 @@ describe("broker", () => {
     const b = await agent(broker, "b", "codex")
     const listed = await a.client.request<{ endpoints: { address: string; harness: string; presence: string }[] }>("list")
     expect(listed.endpoints.map((e) => [e.address, e.harness, e.presence])).toEqual([
-      ["me/", "human", "offline"],
-      ["me/a", "claude-code", "online"],
-      ["me/b", "codex", "online"],
+      ["local/", "human", "offline"],
+      ["local/a", "claude-code", "online"],
+      ["local/b", "codex", "online"],
     ])
     const waiting = b.client.request<{ messages: { seq: number; body: { text: string }; from: { address: string } }[] }>("inbox", { wait_s: 5 })
     await Bun.sleep(50)
     await a.client.request("send", { to: "b", body: "ping" })
     const got = await waiting
-    expect(got.messages.map((m) => [m.from.address, m.body.text])).toEqual([["me/a", "ping"]])
+    expect(got.messages.map((m) => [m.from.address, m.body.text])).toEqual([["local/a", "ping"]])
     expect(await b.client.request<{ acked: number }>("ack", { seqs: [got.messages[0]!.seq] })).toEqual({ acked: 1 })
   })
 
@@ -119,7 +119,7 @@ describe("broker", () => {
     const { broker } = await setup()
     const a = await agent(broker, "a")
     await agent(broker, "b")
-    expect(await code(a.client.request("send", { to: "b", body: "x", from: { address: "me/" } }))).toBe("invalid_params")
+    expect(await code(a.client.request("send", { to: "b", body: "x", from: { address: "local/" } }))).toBe("invalid_params")
     expect(await code(a.client.request("send", { to: "b", body: "x", hop: 0 }))).toBe("invalid_params")
   })
 
@@ -131,18 +131,18 @@ describe("broker", () => {
     const child = await agent(broker, "child")
     const stranger = await agent(broker, "stranger")
     await agent(broker, "loose")
-    expect(await parent.client.request("adopt", { endpoint: "loose" })).toMatchObject({ endpoint: { parent: "me/parent", depth: 1 } })
+    expect(await parent.client.request("adopt", { endpoint: "loose" })).toMatchObject({ endpoint: { parent: "local/parent", depth: 1 } })
     broker.core.adopt(HUMAN, { endpoint: "child", parent: "stranger" })
     const requested = await parent.client.request<{ requested: string }>("adopt", { endpoint: "child" })
-    expect(broker.core.whoami(child.hello.endpoint!.id).parent).toBe("me/stranger")
+    expect(broker.core.whoami(child.hello.endpoint!.id).parent).toBe("local/stranger")
     const { messages } = await child.client.request<{ messages: { id: string; link?: { parent: string } }[] }>("inbox")
-    expect(messages[0]).toMatchObject({ id: requested.requested, link: { parent: "me/parent" } })
+    expect(messages[0]).toMatchObject({ id: requested.requested, link: { parent: "local/parent" } })
     expect(await code(stranger.client.request("link_accept", { id: requested.requested }))).toBe("not_found")
     expect(await code(parent.client.request("adopt", { endpoint: "child", parent: "stranger" }))).toBe("scope_refused")
     for (const method of ["send", "ask"])
-      expect(await code(parent.client.request(method, { to: "child", body: "x", link: { parent: "me/parent" } }))).toBe("invalid_params")
+      expect(await code(parent.client.request(method, { to: "child", body: "x", link: { parent: "local/parent" } }))).toBe("invalid_params")
     broker.core.unlink(HUMAN, { endpoint: "child" })
-    expect(await child.client.request("link_accept", { id: requested.requested.slice(-6) })).toMatchObject({ endpoint: { parent: "me/parent", depth: 1 } })
+    expect(await child.client.request("link_accept", { id: requested.requested.slice(-6) })).toMatchObject({ endpoint: { parent: "local/parent", depth: 1 } })
   })
 
   test("human and hook connections cannot accept; lineage cannot accept or adopt an ancestor; self can accept", async () => {
@@ -170,7 +170,7 @@ describe("broker", () => {
     expect(await code(lineage.request("link_accept", { id }))).toBe("scope_refused")
     expect(await code(lineage.request("adopt", { endpoint: "other" }))).toBe("scope_refused")
     await human.request("unlink", { endpoint: "child" })
-    expect(await self.request("link_accept", { id })).toMatchObject({ endpoint: { id: hello.endpoint!.id, parent: "me/parent" } })
+    expect(await self.request("link_accept", { id })).toMatchObject({ endpoint: { id: hello.endpoint!.id, parent: "local/parent" } })
   })
 
   test("the human at a terminal adopts under a live connected session", async () => {
@@ -184,7 +184,10 @@ describe("broker", () => {
     const hello = await parent.hello({ claim: { handle: "parent", harness: "claude-code", session: "live-parent" } })
     await agent(broker, "child")
     await human.hello({ human: true, tty: true })
-    expect(await human.request("adopt", { endpoint: "child", parent: "parent" })).toMatchObject({ endpoint: { parent: "me/parent" }, parent: "me/parent" })
+    expect(await human.request("adopt", { endpoint: "child", parent: "parent" })).toMatchObject({
+      endpoint: { parent: "local/parent" },
+      parent: "local/parent",
+    })
     expect(await parent.request("whoami")).toMatchObject({ id: hello.endpoint!.id, presence: "online" })
   })
 
@@ -212,10 +215,10 @@ describe("broker", () => {
     a.client.close()
     await Bun.sleep(100)
     expect(events.map((e) => e.type)).toEqual(["presence", "presence", "message", "status", "activity", "presence", "status"])
-    expect(events[2]).toMatchObject({ from: "me/lane-impl", to: ["me/b"], kind: "message" })
+    expect(events[2]).toMatchObject({ from: "local/lane-impl", to: ["local/b"], kind: "message" })
     expect(JSON.stringify(events)).not.toContain("secret plan")
-    expect(events.at(-2)).toMatchObject({ endpoint: "me/lane-impl", presence: "offline" })
-    expect(events.at(-1)).toMatchObject({ endpoint: "me/lane-impl", status: null })
+    expect(events.at(-2)).toMatchObject({ endpoint: "local/lane-impl", presence: "offline" })
+    expect(events.at(-1)).toMatchObject({ endpoint: "local/lane-impl", status: null })
   })
 
   test("the policy file is picked up on change, and an invalid one refuses everything", async () => {
@@ -225,10 +228,10 @@ describe("broker", () => {
     expect(await code(grok.client.request("send", { to: "rev", body: "open" }))).toBeUndefined()
     writeFileSync(policyPath, JSON.stringify({ rules: [{ match: "harness:grok", send_to: ["kind:human"] }] }))
     expect(await code(grok.client.request("send", { to: "rev", body: "x" }))).toBe("policy_refused")
-    expect(await code(grok.client.request("send", { to: "me/", body: "x" }))).toBeUndefined()
+    expect(await code(grok.client.request("send", { to: "local/", body: "x" }))).toBeUndefined()
     expect(await grok.client.request<{ allowed: boolean }>("policy_check", { from: "grok-1", to: "rev" })).toMatchObject({ allowed: false })
     writeFileSync(policyPath, "{ not json")
-    expect(await code(grok.client.request("send", { to: "me/", body: "x" }))).toBe("policy_refused")
+    expect(await code(grok.client.request("send", { to: "local/", body: "x" }))).toBe("policy_refused")
     rmSync(policyPath)
     expect(await code(grok.client.request("send", { to: "rev", body: "open again" }))).toBeUndefined()
   })
@@ -258,7 +261,7 @@ describe("broker", () => {
     const client = await connectBroker(dir, () => {
       void startBroker({ env: { XDG_CONFIG_HOME: join(root, "config") }, dir, idleMs, policyPath: join(root, "none.json") }).then((b) => (started = b))
     })
-    expect((await client.hello({ human: true })).endpoint!.address).toBe("me/")
+    expect((await client.hello({ human: true })).endpoint!.address).toBe("local/")
     client.close()
     await Promise.race([started!.stopped, Bun.sleep(idleMs + 8000).then(() => Promise.reject(new Error("broker did not idle out")))])
   }, 20_000)
@@ -579,7 +582,7 @@ describe("broker, hardening", () => {
       [8, -32600],
     ])
     const a = await agent(broker, "after")
-    expect(a.hello.endpoint!.address).toBe("me/after")
+    expect(a.hello.endpoint!.address).toBe("local/after")
   })
 
   test("a policy file that exists but cannot be read refuses sends instead of opening them", async () => {
@@ -603,7 +606,7 @@ describe("broker, hardening", () => {
     expect(hello.broker).toMatchObject({ socket: broker.socket, policy: { file: policyPath, state: "loaded" } })
     expect(await observer.request("snapshot")).toMatchObject({ broker: { socket: broker.socket, pid: process.pid } })
     expect(await observer.request("policy")).toMatchObject({ state: "loaded", policy: { rules: [] } })
-    expect(await code(observer.request("send", { to: "me/", body: "x" }))).toBe("unauthorized")
+    expect(await code(observer.request("send", { to: "local/", body: "x" }))).toBe("unauthorized")
     expect(await code(observer.request("inbox"))).toBe("unauthorized")
   })
 
@@ -727,14 +730,14 @@ describe("broker, hooks", () => {
     const h = await hook(broker, { handle: "claude-code", harness: "claude-code", session: "s1" })
     expect(h.hello.endpoint!.id).toBe(claimed.endpoint!.id)
     expect(h.hello.token).toBeUndefined()
-    expect(await h.client.request("whoami")).toMatchObject({ address: "me/lane" })
+    expect(await h.client.request("whoami")).toMatchObject({ address: "local/lane" })
     expect(await h.client.request("event", { kind: "tool", tool: "Bash", agent: "Explore 3f2a9c" })).toMatchObject({
-      endpoint: "me/lane",
+      endpoint: "local/lane",
       agent: "Explore 3f2a9c",
     })
     expect(await h.client.request("status", { state: "working", note: "hooked" })).toMatchObject({ status: { state: "working" } })
     for (const method of ["send", "inbox", "ack", "list", "snapshot", "watch"]) {
-      expect(await code(h.client.request(method, { to: "me/", body: "x", seqs: [] }))).toBe("unauthorized")
+      expect(await code(h.client.request(method, { to: "local/", body: "x", seqs: [] }))).toBe("unauthorized")
     }
     for (const extra of [{ human: true }, { observe: true }, { resume: claimed.token! }]) {
       const client = await RelayClient.connect(broker.socket)
@@ -769,14 +772,15 @@ describe("broker, hooks", () => {
     await hook(broker, { handle: "worker", harness: "codex", session: "s2" })
     clock.now += (LIMITS.hookIdleS + 1) * 1000
     const presence = async () =>
-      (await watcher.request<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints.find((e) => e.address === "me/worker")!
-        .presence
+      (await watcher.request<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })).endpoints.find(
+        (e) => e.address === "local/worker",
+      )!.presence
     expect(await presence()).toBe("offline")
     await first.client.request("event", { kind: "tool", tool: "Read" })
     expect(await presence()).toBe("online")
     await hook(broker, { handle: "worker", harness: "codex", session: "s2" })
     await Bun.sleep(50)
-    expect(events.filter((e) => e.type === "presence")).toEqual([expect.objectContaining({ endpoint: "me/worker", presence: "online" })])
+    expect(events.filter((e) => e.type === "presence")).toEqual([expect.objectContaining({ endpoint: "local/worker", presence: "online" })])
     clock.now += (LIMITS.hookIdleS + 1) * 1000
     await hook(broker, { handle: "worker", harness: "codex", session: "s2" })
     await Bun.sleep(50)
@@ -832,7 +836,7 @@ describe("broker, hooks", () => {
     clock.now += LIMITS.injectHoldS * 1000
     expect(await h.client.request("inject", {})).toMatchObject({ messages: [], offered: [] })
     expect(await shim.client.request<unknown>("inbox", { offer: true })).toMatchObject({ messages: [], hold: null })
-    expect(await shim.client.request("message", { id: sent.id })).toMatchObject({ message: { id: sent.id, from: { address: "me/peer" } } })
+    expect(await shim.client.request("message", { id: sent.id })).toMatchObject({ message: { id: sent.id, from: { address: "local/peer" } } })
     expect(await peer.client.request<unknown>("message", { id: sent.id })).toEqual({ message: null })
     expect(await peer.client.request<unknown>("message", { id: sent.id, member: true })).toEqual({ message: null })
     const third = await agent(broker, "third")
@@ -840,7 +844,7 @@ describe("broker, hooks", () => {
     const aside = await peer.client.request<{ id: string }>("send", { to: "confirmer", body: "aside", thread: kick.thread })
     expect(await third.client.request<unknown>("message", { id: aside.id })).toEqual({ message: null })
     const member = await third.client.request<{ message: Record<string, unknown> }>("message", { id: aside.id.slice(-6), member: true })
-    expect(member.message).toMatchObject({ id: aside.id, thread: kick.thread, from: { address: "me/peer" } })
+    expect(member.message).toMatchObject({ id: aside.id, thread: kick.thread, from: { address: "local/peer" } })
     expect(member.message).not.toHaveProperty("body")
     expect(await code(h.client.request("message", { id: sent.id }))).toBe("unauthorized")
   })
@@ -883,7 +887,7 @@ describe("broker, hooks", () => {
       unread: 1,
       block: true,
       forced: false,
-      nudge: [{ seq: expect.any(Number), from: "me/peer", id: asked.id, unread: true }],
+      nudge: [{ seq: expect.any(Number), from: "local/peer", id: asked.id, unread: true }],
     })
     expect(JSON.stringify(stop)).not.toContain("QUESTION-BODY")
     const child = await hook(broker, { harness: "claude-code", session: "env:nudge", process: "pid:200:Wed-Oct-15-10:00:00-2026" })
@@ -915,7 +919,7 @@ describe("broker, hooks", () => {
     const claimed = await shim.hello({ claim: { handle: "renamed-lane", harness: "codex", session: "rn", process: `pid:${process.pid}` } })
     expect(claimed.endpoint!.id).toBe(hooked.hello.endpoint!.id)
     await Bun.sleep(50)
-    expect(events.filter((e) => e.type === "presence").map((e) => e.endpoint)).toEqual(["me/codex-repo", "me/renamed-lane"])
+    expect(events.filter((e) => e.type === "presence").map((e) => e.endpoint)).toEqual(["local/codex-repo", "local/renamed-lane"])
   })
 
   test("presence events come only on a change: a second connection and one-shot commands add none", async () => {
@@ -940,8 +944,8 @@ describe("broker, hooks", () => {
     first.client.close()
     await Bun.sleep(100)
     expect(events.filter((e) => e.type === "presence").map((e) => [e.endpoint, e.presence])).toEqual([
-      ["me/steady", "online"],
-      ["me/steady", "offline"],
+      ["local/steady", "online"],
+      ["local/steady", "offline"],
     ])
     expect(events.filter((e) => e.type === "status").map((e) => (e.status as { state: string } | null)?.state)).toEqual(["done"])
   })
@@ -956,7 +960,7 @@ describe("broker, limits", () => {
     expect(refused).toBeInstanceOf(RelayError)
     expect((refused as RelayError).code).toBe("too_large")
     expect((refused as RelayError).message).toContain("line limit")
-    expect(await a.client.request("whoami")).toMatchObject({ address: "me/a" })
+    expect(await a.client.request("whoami")).toMatchObject({ address: "local/a" })
   })
 
   test("one response larger than the outbound cap still goes, but a reader that lets responses pile up past it is ended", async () => {
@@ -1011,7 +1015,7 @@ describe("broker, limits", () => {
     expect(refused!.code).toBe("rate_limited")
     expect(refused!.message).toMatch(
       new RegExp(
-        `^${TEST_RATES.pairBurst + 1} messages between me/[ab] and me/[ab] in ${LIMITS.pairBurstWindowS} s \\(limit ${TEST_RATES.pairBurst}\\): pausing this pair; retry after \\d+ s$`,
+        `^${TEST_RATES.pairBurst + 1} messages between local/[ab] and local/[ab] in ${LIMITS.pairBurstWindowS} s \\(limit ${TEST_RATES.pairBurst}\\): pausing this pair; retry after \\d+ s$`,
       ),
     )
     const human = await RelayClient.connect(broker.socket)
@@ -1088,7 +1092,7 @@ describe("broker, scopes", () => {
     cleanups.push(() => hook.close())
     await hook.hello({ transient: true, claim: { handle: "lane", harness: "codex", session: key(100), process: key(100) } })
     for (const method of ["rules", "rules_set", "rules_widen", "rules_lift", "grant", "group", "admin", "peers", "why", "spawn_exit"]) {
-      expect(await code(hook.request(method, { endpoint: "lane", in: ["tree:self"], cap: "cap_x", action: "ls", from: "lane", to: "me/" }))).toBe(
+      expect(await code(hook.request(method, { endpoint: "lane", in: ["tree:self"], cap: "cap_x", action: "ls", from: "lane", to: "local/" }))).toBe(
         "scope_refused",
       )
     }
@@ -1097,11 +1101,11 @@ describe("broker, scopes", () => {
   test("lineage places agents under the endpoint holding the nearest key, and the views say so", async () => {
     const { broker } = await setup()
     const { main, orch, w } = await fleet(broker)
-    expect(await main.client.rules("orch")).toMatchObject({ address: "me/orch", parent: "me/main", tree: "me/main", depth: 1 })
-    expect(await orch.client.rules("w")).toMatchObject({ address: "me/w", parent: "me/orch", depth: 2, preset: "parent" })
+    expect(await main.client.rules("orch")).toMatchObject({ address: "local/orch", parent: "local/main", tree: "local/main", depth: 1 })
+    expect(await orch.client.rules("w")).toMatchObject({ address: "local/w", parent: "local/orch", depth: 2, preset: "parent" })
     expect(await code(w.client.rules("orch"))).toBe("not_found")
     const listed = await orch.client.request<{ endpoints: { address: string; parent?: string | null; depth?: number }[] }>("list")
-    expect(listed.endpoints.find((e) => e.address === "me/w")).toMatchObject({ parent: "me/orch", depth: 2 })
+    expect(listed.endpoints.find((e) => e.address === "local/w")).toMatchObject({ parent: "local/orch", depth: 2 })
   })
 
   test("an agent lists, snapshots and logs only what it could message or be messaged by; the human sees everything", async () => {
@@ -1109,14 +1113,14 @@ describe("broker, scopes", () => {
     const { main, w } = await fleet(broker)
     expect(await code(w.client.request("send", { to: "main", body: "hi" }))).toBe("not_found")
     const seen = await w.client.request<{ endpoints: { address: string }[] }>("list", { all: true, viewer: (main.hello.endpoint as { id: string }).id })
-    expect(addresses(seen.endpoints)).toEqual(["me/", "me/orch", "me/w"])
+    expect(addresses(seen.endpoints)).toEqual(["local/", "local/orch", "local/w"])
     const snapshot = await w.client.request<{ endpoints: { address: string }[] }>("snapshot", { all: true })
-    expect(addresses(snapshot.endpoints)).toEqual(["me/", "me/orch", "me/w"])
+    expect(addresses(snapshot.endpoints)).toEqual(["local/", "local/orch", "local/w"])
     const everyone = await (await human(broker, true)).request<{ endpoints: { address: string }[] }>("list", { all: true })
-    expect(addresses(everyone.endpoints)).toEqual(["me/", "me/main", "me/orch", "me/w"])
+    expect(addresses(everyone.endpoints)).toEqual(["local/", "local/main", "local/orch", "local/w"])
     const log = await w.client.request<{ rows: { endpoint: string | null; event: string }[] }>("log", { scope: true })
     expect(log.rows.length).toBeGreaterThan(0)
-    expect(log.rows.every((row) => row.event.startsWith("scope_") && row.endpoint !== "me/main")).toBe(true)
+    expect(log.rows.every((row) => row.event.startsWith("scope_") && row.endpoint !== "local/main")).toBe(true)
     const all = await main.client.request<{ rows: { event: string }[] }>("log", { scope: true })
     expect(all.rows.every((row) => row.event.startsWith("scope_"))).toBe(true)
   })
@@ -1141,15 +1145,19 @@ describe("broker, scopes", () => {
     const { broker } = await setup()
     await fleet(broker)
     const shell = await observer(broker, [301, 300, 200])
-    expect(addresses((await shell.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["me/", "me/orch", "me/w"])
-    expect(await shell.rules()).toMatchObject({ address: "me/w" })
+    expect(addresses((await shell.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["local/", "local/orch", "local/w"])
+    expect(await shell.rules()).toMatchObject({ address: "local/w" })
     expect(await code(shell.rulesWiden({ endpoint: "w", out: ["*"] }))).toBe("scope_refused")
-    expect(await shell.rulesSet({ in: [] })).toMatchObject({ address: "me/w", rules: { in: [] } })
+    expect(await shell.rulesSet({ in: [] })).toMatchObject({ address: "local/w", rules: { in: [] } })
     expect(await code(shell.request("send", { to: "orch", body: "x" }))).toBe("unauthorized")
     const orchShell = await observer(broker, [201, 200])
     expect(await code(orchShell.rulesWiden({ endpoint: "w", out: ["handle:main"] }))).toBe("scope_refused")
     const bare = await observer(broker)
-    expect(addresses((await bare.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["me/", "me/main", "me/orch"])
+    expect(addresses((await bare.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual([
+      "local/",
+      "local/main",
+      "local/orch",
+    ])
     expect(await code(bare.why("w", "main"))).toBe("not_found")
     expect(await bare.why("orch", "main")).toMatchObject({ allowed: true })
     for (const method of ["rules", "rules_set", "grant", "group", "peers"])
@@ -1167,19 +1175,19 @@ describe("broker, scopes", () => {
     const scoped: Record<string, unknown>[] = []
     shell.onNotification((method, params) => method === "fleet" && scoped.push(params as Record<string, unknown>))
     const first = await shell.request<{ endpoints: { address: string }[] }>("watch")
-    expect(addresses(first.endpoints)).toEqual(["me/", "me/orch", "me/w"])
+    expect(addresses(first.endpoints)).toEqual(["local/", "local/orch", "local/w"])
     await main.client.request("status", { state: "working", note: "main" })
     await main.client.request("event", { kind: "tool", tool: "Bash" })
     await orch.client.request("status", { state: "working", note: "orch" })
     await main.client.request("send", { to: "orch", body: "x" })
     await Bun.sleep(100)
     expect(all.map((e) => [e.type, e.endpoint ?? e.from])).toEqual([
-      ["status", "me/main"],
-      ["activity", "me/main"],
-      ["status", "me/orch"],
-      ["message", "me/main"],
+      ["status", "local/main"],
+      ["activity", "local/main"],
+      ["status", "local/orch"],
+      ["message", "local/main"],
     ])
-    expect(scoped.map((e) => [e.type, e.endpoint])).toEqual([["status", "me/orch"]])
+    expect(scoped.map((e) => [e.type, e.endpoint])).toEqual([["status", "local/orch"]])
   })
 
   test("a human hello without a terminal gets no exemption, a filtered view and no powers; the human at a terminal keeps them", async () => {
@@ -1189,18 +1197,18 @@ describe("broker, scopes", () => {
     const script = await human(broker, false)
     expect(await code(script.request("send", { to: "main", body: "x" }))).toBe("not_found")
     expect(await code(script.request("send", { to: "orch", body: "x" }))).toBeUndefined()
-    expect(addresses((await script.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["me/", "me/orch"])
-    expect(addresses(await script.peers())).toEqual(["me/orch"])
+    expect(addresses((await script.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["local/", "local/orch"])
+    expect(addresses(await script.peers())).toEqual(["local/orch"])
     expect(await code(script.rulesSet({ endpoint: "w", in: [] }))).toBe("scope_refused")
     expect(await code(script.grant({ under: "main" }))).toBe("scope_refused")
     expect(await code(script.rules("main"))).toBe("not_found")
     const boss = await human(broker, true)
     expect(await code(boss.request("send", { to: "main", body: "x" }))).toBeUndefined()
     expect(addresses((await boss.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual([
-      "me/",
-      "me/main",
-      "me/orch",
-      "me/w",
+      "local/",
+      "local/main",
+      "local/orch",
+      "local/w",
     ])
     expect((await boss.rulesSet({ endpoint: "w", in: ["tree:parent"] })).caps.map((cap) => cap.by)).toContain("human")
     expect((await boss.grant({ under: "main" })).token).toMatch(/^krt_/)
@@ -1212,14 +1220,14 @@ describe("broker, scopes", () => {
     const { main, orch } = await fleet(broker)
     await main.client.rulesSet({ in: ["tree:children"] })
     const shell = await human(broker, true, [301, 300, 200])
-    expect(await shell.request<{ address: string }>("whoami")).toMatchObject({ address: "me/w" })
+    expect(await shell.request<{ address: string }>("whoami")).toMatchObject({ address: "local/w" })
     expect(await code(shell.request("send", { to: "main", body: "x" }))).toBe("not_found")
     await shell.request("send", { to: "orch", body: "from w's shell" })
     const inbox = await orch.client.request<{ messages: { from: { address: string } }[] }>("inbox")
-    expect(inbox.messages.map((m) => m.from.address)).toEqual(["me/w"])
-    expect(addresses((await shell.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["me/", "me/orch", "me/w"])
+    expect(inbox.messages.map((m) => m.from.address)).toEqual(["local/w"])
+    expect(addresses((await shell.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual(["local/", "local/orch", "local/w"])
     expect(await code(shell.rulesWiden({ endpoint: "w", out: ["*"] }))).toBe("scope_refused")
-    expect(await shell.rulesSet({ in: [] })).toMatchObject({ address: "me/w", rules: { in: [] } })
+    expect(await shell.rulesSet({ in: [] })).toMatchObject({ address: "local/w", rules: { in: [] } })
     expect(await code(shell.admin({ action: "grant", subject: "orch", tree: "main" }))).toBe("scope_refused")
     const orchShell = await human(broker, false, [201, 200])
     expect(await code(orchShell.rulesWiden({ endpoint: "w", out: ["handle:main"] }))).toBe("scope_refused")
@@ -1229,9 +1237,9 @@ describe("broker, scopes", () => {
     const boss = await human(broker, true)
     const listed = await boss.request<{ endpoints: { address: string; kind: string; presence: string }[] }>("list", { all: true })
     expect(listed.endpoints.filter((e) => e.kind !== "human").map((e) => [e.address, e.presence])).toEqual([
-      ["me/main", "online"],
-      ["me/orch", "online"],
-      ["me/w", "online"],
+      ["local/main", "online"],
+      ["local/orch", "online"],
+      ["local/w", "online"],
     ])
   })
 
@@ -1241,44 +1249,44 @@ describe("broker, scopes", () => {
     const cli = await RelayClient.connect(broker.socket)
     cleanups.push(() => cli.close())
     const hello = await cli.hello({ claim: { handle: "w", harness: "cli", lineage: [301, 300, 250, 200, 100].map(key) }, brief: true })
-    expect(hello.endpoint).toMatchObject({ address: "me/w" })
+    expect(hello.endpoint).toMatchObject({ address: "local/w" })
     expect(hello.token).toBeUndefined()
     expect(await code(cli.request("send", { to: "main", body: "x" }))).toBe("not_found")
     await cli.request("send", { to: "orch", body: "from w's cli" })
     const inbox = await orch.client.request<{ messages: { from: { address: string } }[] }>("inbox")
-    expect(inbox.messages.map((m) => m.from.address)).toEqual(["me/w"])
+    expect(inbox.messages.map((m) => m.from.address)).toEqual(["local/w"])
     expect(await code(cli.rulesWiden({ endpoint: "w", out: ["*"] }))).toBe("scope_refused")
     const other = await RelayClient.connect(broker.socket)
     cleanups.push(() => other.close())
     expect((await other.hello({ claim: { handle: "kid", harness: "cli", lineage: [302, 300, 250, 200, 100].map(key) }, brief: true })).endpoint).toMatchObject({
-      address: "me/kid",
+      address: "local/kid",
     })
     cli.close()
     await Bun.sleep(50)
     const listed = await (await human(broker, true)).request<{ endpoints: { address: string; presence: string }[] }>("list", { all: true })
-    expect(listed.endpoints.find((e) => e.address === "me/w")).toMatchObject({ presence: "online" })
-    expect(listed.endpoints.some((e) => e.address === "me/w-2")).toBe(false)
+    expect(listed.endpoints.find((e) => e.address === "local/w")).toMatchObject({ presence: "online" })
+    expect(listed.endpoints.some((e) => e.address === "local/w-2")).toBe(false)
   })
 
   test("the scope methods map to the core as the connection's actor", async () => {
     const { broker } = await setup()
     const { main, orch, w } = await fleet(broker)
     const narrowed = await orch.client.rulesSet({ endpoint: "w", out: ["tree:parent"] })
-    const cap = narrowed.caps.find((c) => c.by === "me/orch")!
+    const cap = narrowed.caps.find((c) => c.by === "local/orch")!
     expect(cap).toMatchObject({ dir: "out" })
     expect(await main.client.rulesWiden({ endpoint: "w", out: ["handle:main"] })).toEqual({ added: ["handle:main"], clipped: [] })
     expect(await code(w.client.rulesWiden({ endpoint: "w", out: ["*"] }))).toBe("scope_refused")
     expect((await orch.client.rulesLift({ endpoint: "w", cap: cap.id })).caps.some((c) => c.id === cap.id)).toBe(false)
     expect((await w.client.why("w", "orch")).allowed).toBe(true)
     expect(await code(w.client.why("main", "orch"))).toBe("not_found")
-    expect((await w.client.peers()).map((p) => p.address).sort()).toEqual(["me/", "me/orch"])
+    expect((await w.client.peers()).map((p) => p.address).sort()).toEqual(["local/", "local/orch"])
     const { token, env } = await orch.client.grant({ name: "late", scope: "parent" })
     expect(token).toMatch(/^krt_[0-9a-f]{64}$/)
     expect(env).toEqual({ SCP_GRANT: token, SCP_NAME: "late" })
     const late = await RelayClient.connect(broker.socket)
     cleanups.push(() => late.close())
     await late.hello({ claim: { handle: "late", harness: "codex", grant: token } })
-    expect(await orch.client.rules("late")).toMatchObject({ parent: "me/orch", depth: 2 })
+    expect(await orch.client.rules("late")).toMatchObject({ parent: "local/orch", depth: 2 })
     await orch.client.group({ action: "create", name: "team", rules: ["group:self", "tree:parent"] })
     await orch.client.group({ action: "add", name: "team", endpoint: "w" })
     expect(await w.client.rules()).toMatchObject({ groups: ["team"] })
@@ -1323,20 +1331,20 @@ describe("broker, self bind and titles", () => {
     const { orch, w } = await fleet(broker)
     const shell = await connect(broker)
     const hello = await shell.hello({ observe: true, self: [301, 300].map(key), lineage: [301, 300, 200, 100].map(key), brief: true })
-    expect(hello.endpoint).toMatchObject({ address: "me/w" })
+    expect(hello.endpoint).toMatchObject({ address: "local/w" })
     await orch.request("send", { to: "w", body: "for w" })
-    expect(await shell.request<{ unread: Record<string, number> }>("snapshot")).toMatchObject({ unread: { "me/w": 1 } })
+    expect(await shell.request<{ unread: Record<string, number> }>("snapshot")).toMatchObject({ unread: { "local/w": 1 } })
     const inbox = await shell.request<{ messages: { seq: number; body: { text: string } }[] }>("inbox")
     expect(inbox.messages.map((m) => m.body.text)).toEqual(["for w"])
     expect(await shell.request<{ acked: number }>("ack", { seqs: [inbox.messages[0]!.seq] })).toEqual({ acked: 1 })
     await shell.request("send", { to: "orch", body: "from w's shell" })
-    expect((await orch.request<{ messages: { from: { address: string } }[] }>("inbox")).messages.map((m) => m.from.address)).toEqual(["me/w"])
+    expect((await orch.request<{ messages: { from: { address: string } }[] }>("inbox")).messages.map((m) => m.from.address)).toEqual(["local/w"])
     expect(await code(shell.request("send", { to: "main", body: "x" }))).toBe("not_found")
     expect(await code(shell.rulesWiden({ endpoint: "w", out: ["*"] }))).toBe("scope_refused")
-    expect(await shell.rulesSet({ in: [] })).toMatchObject({ address: "me/w", rules: { in: [] } })
+    expect(await shell.rulesSet({ in: [] })).toMatchObject({ address: "local/w", rules: { in: [] } })
     w.close()
     await Bun.sleep(50)
-    expect(await shell.request("whoami")).toMatchObject({ address: "me/w", presence: "offline" })
+    expect(await shell.request("whoami")).toMatchObject({ address: "local/w", presence: "offline" })
   })
 
   test("a self hello on the harness's own endpoint widens and lifts within its subtree like its session; a plain lineage observer only narrows", async () => {
@@ -1348,7 +1356,7 @@ describe("broker, self bind and titles", () => {
     expect(await code(stray.rulesWiden({ endpoint: "w", out: ["tree:root"] }))).toBe("scope_refused")
     const shell = await connect(broker)
     expect((await shell.hello({ observe: true, self: [201, 200].map(key), lineage: [201, 200, 100].map(key), brief: true })).endpoint).toMatchObject({
-      address: "me/orch",
+      address: "local/orch",
     })
     expect(await shell.rulesWiden({ endpoint: "w", out: ["tree:root"] })).toMatchObject({ added: ["tree:root"] })
     expect(
@@ -1365,8 +1373,8 @@ describe("broker, self bind and titles", () => {
     await fleet(broker)
     const bound = async (self: number[]) =>
       (await (await connect(broker)).hello({ observe: true, self: self.map(key), lineage: [...self, 100].map(key), brief: true })).endpoint
-    expect(await bound([302, 301, 300, 200])).toMatchObject({ address: "me/w" })
-    expect(await bound([202, 201, 200])).toMatchObject({ address: "me/orch" })
+    expect(await bound([302, 301, 300, 200])).toMatchObject({ address: "local/w" })
+    expect(await bound([202, 201, 200])).toMatchObject({ address: "local/orch" })
   })
 
   test("a self that lands nowhere observes by the full lineage, with no endpoint", async () => {
@@ -1376,12 +1384,12 @@ describe("broker, self bind and titles", () => {
     const hello = await stray.hello({ observe: true, self: [key(999)], lineage: [999, 200, 100].map(key), brief: true })
     expect(hello.endpoint).toBeNull()
     expect(addresses((await stray.request<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints)).toEqual([
-      "me/",
-      "me/main",
-      "me/orch",
-      "me/w",
+      "local/",
+      "local/main",
+      "local/orch",
+      "local/w",
     ])
-    expect(await stray.rules()).toMatchObject({ address: "me/orch" })
+    expect(await stray.rules()).toMatchObject({ address: "local/orch" })
     expect(await code(stray.request("send", { to: "main", body: "x" }))).toBe("unauthorized")
     expect(await code(stray.request("title", { text: "x" }))).toBe("unauthorized")
   })
@@ -1411,8 +1419,8 @@ describe("broker, self bind and titles", () => {
     const grandkid = await connect(broker)
     await grandkid.hello({ claim: { handle: "gk", harness: "codex", process: key(500), lineage: [500, 400, 200, 100].map(key), grant: token } })
     for (const [pid, address] of [
-      [400, "me/kid"],
-      [500, "me/gk"],
+      [400, "local/kid"],
+      [500, "local/gk"],
     ] as const) {
       const shell = await connect(broker)
       expect(
@@ -1435,14 +1443,14 @@ describe("broker, self bind and titles", () => {
     expect(
       (await asKid.hello({ claim: { handle: "kid", harness: "cli", exact: true, lineage: [401, 400, 200, 100].map(key), grant: token }, brief: true }))
         .endpoint,
-    ).toMatchObject({ address: "me/kid" })
+    ).toMatchObject({ address: "local/kid" })
     expect(await grantHello([201, 200], token)).toBe("unauthorized")
     expect(
       broker.core
         .list({ all: true })
         .map((e) => e.address)
         .sort(),
-    ).toEqual(["me/", "me/gk", "me/kid", "me/main", "me/orch", "me/w"])
+    ).toEqual(["local/", "local/gk", "local/kid", "local/main", "local/orch", "local/w"])
   })
 
   test("a named claim from its endpoint's own harness shell acts with self auth; from a child harness or the spawner's shell it does not", async () => {
@@ -1476,20 +1484,20 @@ describe("broker, self bind and titles", () => {
         .map((row) => row.detail.auth)
     expect(await code(kid.request("send", { to: "wc", body: "x" }))).toBe("not_found")
     const own = await named("lead", [401, 400], [401, 400, 100], leadToken)
-    expect(own.hello.endpoint).toMatchObject({ address: "me/lead" })
+    expect(own.hello.endpoint).toMatchObject({ address: "local/lead" })
     expect(await own.shell.rulesWiden({ endpoint: "kid", out: ["ep:wc"] })).toMatchObject({
       added: ["ep:wc"],
-      mirrored: [{ endpoint: "me/wc", dir: "in", added: ["ep:kid"] }],
+      mirrored: [{ endpoint: "local/wc", dir: "in", added: ["ep:kid"] }],
     })
     expect(auths()).toEqual(["self", "self"])
     await kid.request("send", { to: "wc", body: "widened by lead" })
-    expect((await wc.request<{ messages: { from: { address: string } }[] }>("inbox")).messages.map((m) => m.from.address)).toEqual(["me/kid"])
+    expect((await wc.request<{ messages: { from: { address: string } }[] }>("inbox")).messages.map((m) => m.from.address)).toEqual(["local/kid"])
     expect(await code(own.shell.rulesWiden({ endpoint: "wb", out: ["ep:kid"] }))).toBe("not_found")
     expect(await code(own.shell.rulesWiden({ endpoint: "lb", out: ["ep:kid"] }))).toBe("not_found")
     const plain = await named("lead", [401, 400], [401, 400, 100])
     expect(await plain.shell.rulesWiden({ endpoint: "kid", out: ["ep:lead"] })).toMatchObject({ added: ["ep:lead"] })
     const unclaimed = await named("lead", [801, 800], [801, 800, 401, 400, 100], leadToken)
-    expect(unclaimed.hello.endpoint).toMatchObject({ address: "me/lead" })
+    expect(unclaimed.hello.endpoint).toMatchObject({ address: "local/lead" })
     expect(await code(unclaimed.shell.rulesWiden({ endpoint: "kid", out: ["tree:root"] }))).toBe("scope_refused")
     expect(await code(named("lead", [501, 500], [501, 500, 401, 400, 100], leadToken))).toBe("unauthorized")
     expect(await code(named("lead", [401, 400], [401, 400, 100], kidToken))).toBe("unauthorized")
@@ -1504,7 +1512,7 @@ describe("broker, self bind and titles", () => {
         .list({ all: true })
         .map((e) => e.address)
         .sort(),
-    ).toEqual(["me/", "me/kid", "me/lb", "me/lead", "me/main", "me/orch", "me/w", "me/wb", "me/wc"])
+    ).toEqual(["local/", "local/kid", "local/lb", "local/lead", "local/main", "local/orch", "local/w", "local/wb", "local/wc"])
   })
 
   test("an exact claim the core refuses is an error and claims nothing; from the session's own shell it binds to the session", async () => {
@@ -1516,30 +1524,30 @@ describe("broker, self bind and titles", () => {
     })
     const elsewhere = await connect(broker)
     const refused = elsewhere.hello({ claim: { handle: "bo", harness: "cli", lineage: [key(900)], exact: true }, brief: true })
-    await expect(refused).rejects.toThrow(/^me\/bo is held by a live session; a detached job can't act as it/)
+    await expect(refused).rejects.toThrow(/^local\/bo is held by a live session; a detached job can't act as it/)
     expect(await code(elsewhere.hello({ claim: { handle: "bo", harness: "cli", lineage: [key(900)], exact: true }, brief: true }))).toBe("unauthorized")
     const own = await connect(broker)
     expect(
       (await own.hello({ claim: { handle: "bo", harness: "cli", lineage: [key(601), key(600), key(process.pid)], exact: true }, brief: true })).endpoint,
     ).toMatchObject({
-      address: "me/bo",
+      address: "local/bo",
     })
-    expect(broker.core.list({ all: true }).map((e) => e.address)).toEqual(["me/", "me/bo"])
+    expect(broker.core.list({ all: true }).map((e) => e.address)).toEqual(["local/", "local/bo"])
   })
 
   test("a session or lineage-bound connection sets its title, which list shows; a hook connection may not", async () => {
     const { broker } = await setup()
     const { orch, w } = await fleet(broker)
-    expect(await w.request("title", { text: "docx viewer" })).toMatchObject({ address: "me/w", title: "docx viewer" })
+    expect(await w.request("title", { text: "docx viewer" })).toMatchObject({ address: "local/w", title: "docx viewer" })
     const listed = await orch.request<{ endpoints: { address: string; title: string | null }[] }>("list")
-    expect(listed.endpoints.find((e) => e.address === "me/w")!.title).toBe("docx viewer")
+    expect(listed.endpoints.find((e) => e.address === "local/w")!.title).toBe("docx viewer")
     const shell = await connect(broker)
     await shell.hello({ observe: true, self: [301, 300].map(key), lineage: [301, 300, 200, 100].map(key), brief: true })
-    expect(await shell.request("title", { text: "" })).toMatchObject({ address: "me/w", title: null })
+    expect(await shell.request("title", { text: "" })).toMatchObject({ address: "local/w", title: null })
     const hook = await connect(broker)
     await hook.hello({ transient: true, claim: { handle: "hooked", harness: "claude-code", session: key(700), process: key(700) } })
     expect(await code(hook.request("title", { text: "x" }))).toBe("unauthorized")
-    expect(broker.core.list({ all: true }).find((e) => e.address === "me/hooked")!.title).toBeNull()
+    expect(broker.core.list({ all: true }).find((e) => e.address === "local/hooked")!.title).toBeNull()
   })
 
   test("a prompt reminds the agent to refresh its note every n prompts, counted from its last note or reminder", async () => {
@@ -1563,7 +1571,7 @@ describe("broker, self bind and titles", () => {
       await client.hello({ transient: true, claim: { handle: "inf", harness: "claude-code", session: key(800), process: key(800) } })
       return client
     }
-    const title = () => broker.core.list({ all: true }).find((e) => e.address === "me/inf")!.title
+    const title = () => broker.core.list({ all: true }).find((e) => e.address === "local/inf")!.title
     const h = await hook()
     expect(await h.request("title_infer", { from: "prompt", text: "fix the  parser\n tests" })).toEqual({ changed: true })
     expect(title()).toBe("fix the parser tests")
@@ -1612,7 +1620,7 @@ describe("broker, spawn bindings and ended asks", () => {
     expect(await code(orch.grant({ bind_process: "pid:250" }))).toBe("invalid_params")
     const shim = await connect(broker)
     const hello = await shim.hello({ claim: { handle: "muse-work", harness: "muse", process: key(260), lineage: [260, 250, 200].map(key) } })
-    expect([hello.endpoint!.address, hello.endpoint!.parent]).toEqual(["me/wm", "me/orch"])
+    expect([hello.endpoint!.address, hello.endpoint!.parent]).toEqual(["local/wm", "local/orch"])
     await shim.request("status", { state: "blocked", note: "on it" })
     shim.close()
     await Bun.sleep(50)
@@ -1621,11 +1629,11 @@ describe("broker, spawn bindings and ended asks", () => {
     const exited = await orch.request<{ handback: string }>("spawn_exit", { grant: token, code: 3, output: "\u001b[32mshipped\u001b[0m" })
     expect(exited).toMatchObject({ joined: true, name: "wm", endpoint: { presence: "offline", status: { state: "done", note: "exited 3; on it" } } })
     expect((await waiting).messages.map((m) => [m.id, m.from.address, m.body.text])).toEqual([
-      [exited.handback, "me/wm", "worker me/wm finished (exit 3)\n\nshipped"],
+      [exited.handback, "local/wm", "worker local/wm finished (exit 3)\n\nshipped"],
     ])
     await Bun.sleep(50)
-    expect(events).toContainEqual(expect.objectContaining({ type: "status", endpoint: "me/wm", status: { state: "done", note: "exited 3; on it" } }))
-    expect(events).toContainEqual(expect.objectContaining({ type: "message", id: exited.handback, from: "me/wm", to: ["me/orch"] }))
+    expect(events).toContainEqual(expect.objectContaining({ type: "status", endpoint: "local/wm", status: { state: "done", note: "exited 3; on it" } }))
+    expect(events).toContainEqual(expect.objectContaining({ type: "message", id: exited.handback, from: "local/wm", to: ["local/orch"] }))
     const never = await orch.grant({ name: "nj", bind_process: key(270) })
     expect(await orch.spawnExit({ grant: never.token, code: 0 })).toEqual({
       joined: false,
@@ -1636,7 +1644,7 @@ describe("broker, spawn bindings and ended asks", () => {
     const late = await connect(broker)
     expect(
       (await late.hello({ claim: { handle: "muse-work", harness: "muse", process: key(280), lineage: [280, 270, 200].map(key) } })).endpoint!.address,
-    ).toBe("me/muse-work")
+    ).toBe("local/muse-work")
   })
 
   test("ask stops waiting once every recipient present at the send ended without replying; one offline at the send keeps it waiting", async () => {
@@ -1651,8 +1659,11 @@ describe("broker, spawn bindings and ended asks", () => {
     const result = await asking
     expect(Date.now() - started).toBeGreaterThanOrEqual(9000)
     expect(Date.now() - started).toBeLessThan(15000)
-    expect(result).toMatchObject({ pending: true, ended: [{ address: "me/b", state: "blocked" }] })
-    expect(await a.client.request("ask_wait", { id: result.id, wait_s: 20 })).toMatchObject({ pending: true, ended: [{ address: "me/b", state: "blocked" }] })
+    expect(result).toMatchObject({ pending: true, ended: [{ address: "local/b", state: "blocked" }] })
+    expect(await a.client.request("ask_wait", { id: result.id, wait_s: 20 })).toMatchObject({
+      pending: true,
+      ended: [{ address: "local/b", state: "blocked" }],
+    })
     const offline = await a.client.request<{ pending?: boolean; ended?: unknown }>("ask", { to: "b", body: "later?", wait_s: 1.5 })
     expect(offline.pending).toBe(true)
     expect(offline.ended).toBeUndefined()

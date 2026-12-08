@@ -153,7 +153,7 @@ describe("SCP_NATIVE", () => {
     try {
       const human = await swarm(["whoami", "--human"], env)
       expect(human.code).toBe(0)
-      expect(human.stdout.split("\n")[0]).toBe("me/ (human, human)")
+      expect(human.stdout.split("\n")[0]).toBe("local/ (human, human)")
       expect(human.stderr.match(new RegExp(FALLBACK.source, "gm"))).toHaveLength(1)
       const status = await swarm(["status"], env)
       expect(status.stdout).toContain(`(pid ${lockPid(env.SCP_DIR)}, engine ts)`)
@@ -167,7 +167,7 @@ describe("SCP_NATIVE", () => {
     try {
       const human = await swarm(["whoami", "--human"], env)
       expect([human.code, human.stderr]).toEqual([0, ""])
-      expect(human.stdout.split("\n")[0]).toBe("me/ (human, human)")
+      expect(human.stdout.split("\n")[0]).toBe("local/ (human, human)")
       const status = await swarm(["status"], env)
       expect([status.stdout.includes(`(pid ${lockPid(env.SCP_DIR)}, engine ts)`), status.stderr]).toEqual([true, ""])
     } finally {
@@ -320,7 +320,7 @@ describe.skipIf(!swarmBinary)("SCP_NATIVE=1 with the native swarm in SCP_SWARM_B
     try {
       const human = await swarm(["whoami", "--human"], env)
       expect([human.code, human.stderr]).toEqual([0, ""])
-      expect(human.stdout.split("\n")[0]).toBe("me/ (human, human)")
+      expect(human.stdout.split("\n")[0]).toBe("local/ (human, human)")
       pid = lockPid(env.SCP_DIR)
       const command = Bun.spawnSync(["ps", "-p", String(pid), "-o", "command="])
         .stdout.toString()
@@ -332,7 +332,7 @@ describe.skipIf(!swarmBinary)("SCP_NATIVE=1 with the native swarm in SCP_SWARM_B
         endpoints: { address: string; status: { state: string; note: string } | null }[]
       }
       expect(status.broker).toMatchObject({ pid, engine: "native" })
-      expect(status.endpoints.find((e) => e.address === "me/lane")!.status).toEqual({ state: "blocked", note: "native" })
+      expect(status.endpoints.find((e) => e.address === "local/lane")!.status).toEqual({ state: "blocked", note: "native" })
       expect((await swarm(["status"], env)).stdout).toContain(`(pid ${pid}, engine native)`)
       expect((await swarm(["daemon", "stop"], env)).stdout).toContain(`stopped the relay broker (pid ${pid})`)
       expect(alive(pid)).toBe(false)
@@ -382,7 +382,7 @@ describe.skipIf(!swarmBinary)("SCP_NATIVE=1 with the native swarm in SCP_SWARM_B
         endpoints: { address: string; status: { state: string; note: string } | null }[]
       }
       expect(status.broker).toMatchObject({ pid, engine: "ts" })
-      expect(status.endpoints.find((e) => e.address === "me/lane")!.status).toEqual({ state: "blocked", note: "kept" })
+      expect(status.endpoints.find((e) => e.address === "local/lane")!.status).toEqual({ state: "blocked", note: "kept" })
       expect(lockPid(env.SCP_DIR)).toBe(pid)
       expect((await swarm(["daemon", "stop"], unset)).stdout).toContain(`stopped the relay broker (pid ${pid})`)
       expect(alive(pid)).toBe(false)

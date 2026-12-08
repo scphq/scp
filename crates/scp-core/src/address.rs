@@ -2,10 +2,14 @@
 
 /// Handles no agent may take.
 pub const RESERVED_HANDLES: [&str; 3] = ["user", "me", "relay"];
-/// User parts that always name the local user, besides its alias.
-pub const LOCAL_USERS: [&str; 2] = ["me", "local"];
-/// The local user alias when none is configured.
-pub const DEFAULT_USER: &str = "me";
+/// User parts that always name the local user, besides its alias: `local`, and `me`, its deprecated input alias.
+pub const LOCAL_USERS: [&str; 2] = ["local", "me"];
+/// The local user alias when none is configured; every local address renders under it.
+pub const DEFAULT_USER: &str = "local";
+/// Account handles no hub may create: they read as the local user part.
+pub const RESERVED_ACCOUNTS: [&str; 2] = ["local", "me"];
+/// The first character of an address segment that names a topic, not an endpoint.
+pub const TOPIC_MARKER: char = '#';
 /// The stored handle of a broker's human endpoint; it renders as `<user>/`.
 pub const HUMAN_HANDLE: &str = "_human";
 /// The stored handle of a broker's system endpoint; it renders as `<user>/relay`.
@@ -32,6 +36,71 @@ pub fn valid_machine(machine: &str) -> bool {
 pub fn valid_account(account: &str) -> bool {
     name(account, 64, b"-")
 }
+/// Whether an account handle may be created: valid and not reserved.
+pub fn creatable_account(account: &str) -> bool {
+    valid_account(account) && !RESERVED_ACCOUNTS.contains(&account)
+}
+/// Whether an address segment is a topic (`local/#name`, `<org>/#name`), which never names an endpoint.
+pub fn is_topic(segment: &str) -> bool {
+    segment.starts_with(TOPIC_MARKER)
+}
+/// The rest of a local address after its user part `local/` or `me/`, or None for any other address.
+pub fn strip_local(address: &str) -> Option<&str> {
+    LOCAL_USERS
+        .iter()
+        .find_map(|user| address.strip_prefix(user)?.strip_prefix('/'))
+}
+/// An address without a leading `local/` or `me/`.
+pub fn without_local(address: &str) -> &str {
+    strip_local(address).unwrap_or(address)
+}
+/// The client capability of a connection that reads `local/` addresses; a connection without it gets them as `me/`.
+pub const LOCAL_ADDRESSES: &str = "local_addresses";
+
+/// Members whose string value is free text or an opaque id, never an address a client parses.
+const FREE_TEXT: [&str; 15] = [
+    "id", "text", "body", "note", "title", "now", "summary", "prompt", "detail", "reason",
+    "message", "context", "output", "stderr", "attach",
+];
+
+fn rendered_local(text: &str) -> bool {
+    text.strip_prefix("local/").is_some_and(|rest| {
+        rest.is_empty()
+            || (rest.len() <= 128
+                && rest.bytes().enumerate().all(|(i, c)| {
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || c == b'_'
+                        || (i > 0 && matches!(c, b'.' | b'-'))
+                }))
+    })
+}
+
+/// `value` as a connection without [`LOCAL_ADDRESSES`] reads it: every local address `local/<handle>` and `local/`, as a value or a key, as `me/`; free text and ids untouched.
+pub fn legacy_addresses(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) if rendered_local(text) => *text = format!("me/{}", &text[6..]),
+        Value::Array(items) => items.iter_mut().for_each(legacy_addresses),
+        Value::Object(members) => {
+            let renamed = members.keys().any(|key| rendered_local(key));
+            let taken = std::mem::take(members);
+            for (key, mut member) in taken {
+                if !(member.is_string() && FREE_TEXT.contains(&key.as_str())) {
+                    legacy_addresses(&mut member);
+                }
+                let key = if renamed && rendered_local(&key) {
+                    format!("me/{}", &key[6..])
+                } else {
+                    key
+                };
+                members.insert(key, member);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A label name, `^[a-z0-9][a-z0-9._-]{0,31}$`.
 pub fn valid_label(label: &str) -> bool {
     name(label, 32, b"._-")
@@ -132,6 +201,9 @@ pub struct Host<'a> {
 pub fn locate<'a>(address: &'a str, host: &Host<'a>) -> Result<Located<'a>, LocateError> {
     if address.trim().is_empty() {
         return Err(LocateError::Blank);
+    }
+    if address.trim().split('/').any(is_topic) {
+        return Err(LocateError::Unreachable);
     }
     let (mut machine, mut handle) = match segments(address).ok_or(LocateError::Unreachable)? {
         Segments::One(h) => (None, h),
@@ -241,9 +313,83 @@ mod tests {
 
     #[test]
     fn renders() {
-        assert_eq!(render("me", "a"), "me/a");
-        assert_eq!(render("me", HUMAN_HANDLE), "me/");
+        assert_eq!(render(DEFAULT_USER, "a"), "local/a");
+        assert_eq!(render(DEFAULT_USER, HUMAN_HANDLE), "local/");
+        assert_eq!(render(DEFAULT_USER, SYSTEM_HANDLE), "local/relay");
         assert_eq!(render("alice", SYSTEM_HANDLE), "alice/relay");
+    }
+
+    #[test]
+    fn legacy_connections_read_me() {
+        let mut value = serde_json::json!({
+            "endpoint": {"address": "local/lead", "parent": "local/", "remote": "acme/box/a"},
+            "members": ["local/a", "local/_gone_x", "box/a"],
+            "body": {"text": "local/lead"},
+            "note": "local/x",
+            "peek": "local",
+            "relay": "local/relay",
+            "unread": {"local/lead": 1},
+            "id": "local/x",
+        });
+        legacy_addresses(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "endpoint": {"address": "me/lead", "parent": "me/", "remote": "acme/box/a"},
+                "members": ["me/a", "me/_gone_x", "box/a"],
+                "body": {"text": "local/lead"},
+                "note": "local/x",
+                "peek": "local",
+                "relay": "me/relay",
+                "unread": {"me/lead": 1},
+                "id": "local/x",
+            })
+        );
+    }
+
+    #[test]
+    fn local_prefix() {
+        assert_eq!(strip_local("local/a"), Some("a"));
+        assert_eq!(strip_local("me/a"), Some("a"));
+        assert_eq!(strip_local("me/"), Some(""));
+        assert_eq!(strip_local("local/m/h"), Some("m/h"));
+        assert_eq!(strip_local("acme/a"), None);
+        assert_eq!(strip_local("locally/a"), None);
+        assert_eq!(strip_local("mea"), None);
+        assert_eq!(without_local("me/a"), "a");
+        assert_eq!(without_local("box/a"), "box/a");
+    }
+
+    #[test]
+    fn reserved_accounts() {
+        for name in ["local", "me"] {
+            assert!(valid_account(name) && !creatable_account(name), "{name}");
+        }
+        assert!(creatable_account("acme") && !creatable_account("-a"));
+    }
+
+    #[test]
+    fn topics_name_no_endpoint() {
+        let host = Host {
+            users: Users::default(),
+            machine: None,
+            scope: None,
+            known_account: &|_| false,
+        };
+        assert!(is_topic("#news") && !is_topic("news"));
+        for address in [
+            "local/#news",
+            "me/#news",
+            "acme/#news",
+            "#news",
+            "local/box/#news",
+        ] {
+            assert_eq!(
+                locate(address, &host),
+                Err(LocateError::Unreachable),
+                "{address}"
+            );
+        }
     }
 
     #[test]
@@ -260,7 +406,9 @@ mod tests {
         };
         let at = |machine, handle| Ok(Located { machine, handle });
         assert_eq!(locate("a", &host), at(None, "a"));
+        assert_eq!(locate("local/a", &host), at(None, "a"));
         assert_eq!(locate("me/a", &host), at(None, "a"));
+        assert_eq!(locate("me/", &host), at(None, ""));
         assert_eq!(locate("local/", &host), at(None, ""));
         assert_eq!(locate("team/a", &host), at(None, "a"));
         assert_eq!(locate("box/a", &host), at(Some("box"), "a"));
@@ -268,6 +416,7 @@ mod tests {
         assert_eq!(locate("laptop/a", &host), at(None, "a"));
         assert_eq!(locate("alice/box/a", &host), at(Some("box"), "a"));
         assert_eq!(locate("me/box/me", &host), at(Some("box"), ""));
+        assert_eq!(locate("local/box/a", &host), at(Some("box"), "a"));
         assert_eq!(locate("me/laptop/a", &host), at(None, "a"));
         assert_eq!(
             locate("acme/me", &host),
@@ -302,6 +451,7 @@ mod tests {
         assert_eq!(foreign_account("acme/box/me", &users), f("acme", "box", ""));
         assert_eq!(foreign_account("acme/box/", &users), f("acme", "box", ""));
         assert_eq!(foreign_account("me/box/a", &users), None);
+        assert_eq!(foreign_account("local/box/a", &users), None);
         assert_eq!(foreign_account("alice/box/a", &users), None);
         assert_eq!(foreign_account("acme/b.x/a", &users), None);
         assert_eq!(foreign_account("acme/box/-a", &users), None);

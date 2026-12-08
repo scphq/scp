@@ -447,7 +447,7 @@ impl Core {
             None => presence.to_owned(),
         };
         let mut view = json!({
-            "id": text(row, "id"), "address": if remote.is_some() { crate::views::address(row) } else if handle == "_human" { "me/".to_owned() } else { format!("me/{handle}") },
+            "id": text(row, "id"), "address": if remote.is_some() { crate::views::address(row) } else if handle == "_human" { "local/".to_owned() } else { format!("local/{handle}") },
             "kind": text(row, "kind"), "harness": text(row, "harness"), "model": text(row, "model"), "cwd": text(row, "cwd"),
             "labels": labels, "title": text(row, "title"), "presence": presence,
             "status": status, "last_seen": integer(row, "last_seen").and_then(timestamp),

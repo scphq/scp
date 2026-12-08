@@ -18,7 +18,7 @@ fn task_helper() {
     writeln!(
         writer,
         "{}",
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","human":true}})
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"human":true}})
     )
     .expect("hello");
     let mut line = String::new();

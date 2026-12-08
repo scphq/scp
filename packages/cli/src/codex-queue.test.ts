@@ -151,7 +151,7 @@ async function wakeSetup() {
     const printed: string[] = []
     const code = await codexWakeCommand(
       { ...env, SCP_WAKE_TICKET: job!.ticket! },
-      { ...deps, platform: "darwin", stdin: Readable.from([JSON.stringify({ endpoint: "me/lane", ref })]), stdout: (text) => printed.push(text) },
+      { ...deps, platform: "darwin", stdin: Readable.from([JSON.stringify({ endpoint: "local/lane", ref })]), stdout: (text) => printed.push(text) },
     )
     broker.core.wakeResult(lane.id, {
       ok: code === 0,
@@ -177,7 +177,7 @@ describe("codex-wake", () => {
     expect(queue.args).toHaveLength(3)
     expect(queue.args[2]).toStartWith("--message=")
     expect(queue.args[2]).toContain(body)
-    expect(queue.args[2]).toContain('<relay-message from="me/peer"')
+    expect(queue.args[2]).toContain('<relay-message from="local/peer"')
     expect(calls.at(-1)).toEqual({ bin: "open", args: ["-g", `codex://threads/wake/${THREAD}`] })
     expect(broker.core.hasUnread(lane.id)).toBe(false)
   })
@@ -283,7 +283,7 @@ describe("codex-wake", () => {
     const job = broker.core.wakeDue(lane.id, Date.now())!
     const client = await RelayClient.connect(broker.socket)
     cleanups.push(() => client.close())
-    expect((await client.hello({ observe: true, ticket: job.ticket! })).endpoint?.address).toBe("me/lane")
+    expect((await client.hello({ observe: true, ticket: job.ticket! })).endpoint?.address).toBe("local/lane")
     broker.core.wakeResult(lane.id, { ok: true, ms: 1 })
     const late = await RelayClient.connect(broker.socket)
     cleanups.push(() => late.close())
@@ -353,7 +353,7 @@ describe("codex thread identity", () => {
     cleanups.push(() => launcher.close())
     await launcher.hello({ claim: { handle: "swarm-lane", harness: "codex", session: `pid:20:${START}`, process: `pid:20:${START}` } })
     await launcher.request("wake", { via: "codex-app-server" })
-    const spawned = broker.core.list({ all: true }).find((e) => e.address === "me/swarm-lane")!
+    const spawned = broker.core.list({ all: true }).find((e) => e.address === "local/swarm-lane")!
     await runHook(["codex"], {
       env: { SCP_DIR: join(root, "state"), SCP_SHIM_BINDING: "ab", SCP_NAME: "swarm-lane" },
       cwd: root,

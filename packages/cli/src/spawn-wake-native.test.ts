@@ -10,7 +10,7 @@ const work = join(root, "work")
 mkdirSync(work)
 const SESSION = "0199f3c2-7a1b-7c3d-9e8f-0123456789ab"
 const ref = (over: Record<string, unknown> = {}) =>
-  JSON.stringify({ harness: "codex", session: SESSION, cwd: work, argv: ["/bin/codex", "exec", "resume", SESSION], idle_s: 600, parent: "me/lead", ...over })
+  JSON.stringify({ harness: "codex", session: SESSION, cwd: work, argv: ["/bin/codex", "exec", "resume", SESSION], idle_s: 600, parent: "local/lead", ...over })
 
 /** `swarm spawn-wake` on the TypeScript CLI or the native swarm, with `request` on stdin */
 async function wake(engine: "ts" | "native", request: object | string, env: Record<string, string> = {}) {
@@ -34,16 +34,16 @@ async function wake(engine: "ts" | "native", request: object | string, env: Reco
 
 const CASES: { name: string; request: object | string; env?: Record<string, string> }[] = [
   { name: "a request that is not JSON", request: "not json" },
-  { name: "a ref of another harness", request: { handle: "w", endpoint: "me/w", ref: ref({ harness: "agy" }) } },
+  { name: "a ref of another harness", request: { handle: "w", endpoint: "local/w", ref: ref({ harness: "agy" }) } },
   {
     name: "a ref with no idle and the variables' handle",
     request: { ref: ref({ idle_s: null }) },
-    env: { SCP_WAKE_HANDLE: "Bad Handle", SCP_WAKE_ENDPOINT: "me/w" },
+    env: { SCP_WAKE_HANDLE: "Bad Handle", SCP_WAKE_ENDPOINT: "local/w" },
   },
-  { name: "a ref whose directory is gone", request: { handle: "w", endpoint: "me/w", ref: ref({ cwd: join(root, "gone") }) } },
+  { name: "a ref whose directory is gone", request: { handle: "w", endpoint: "local/w", ref: ref({ cwd: join(root, "gone") }) } },
   { name: "a ref from the variables, with no endpoint", request: {}, env: { SCP_WAKE_REF: ref(), SCP_WAKE_HANDLE: "w" } },
-  { name: "a run without a wake ticket", request: { handle: "w", endpoint: "me/w", ref: ref() } },
-  { name: "a ref from the variables, with no wake ticket", request: { handle: "w", endpoint: "me/w" }, env: { SCP_WAKE_REF: ref({ idle_s: 1800.5 }) } },
+  { name: "a run without a wake ticket", request: { handle: "w", endpoint: "local/w", ref: ref() } },
+  { name: "a ref from the variables, with no wake ticket", request: { handle: "w", endpoint: "local/w" }, env: { SCP_WAKE_REF: ref({ idle_s: 1800.5 }) } },
 ]
 
 describe.skipIf(!swarmBinary)("spawn-wake: the native swarm against this CLI", () => {
@@ -55,7 +55,7 @@ describe.skipIf(!swarmBinary)("spawn-wake: the native swarm against this CLI", (
 
   test("a runner that cannot take the endpoint back says why once it gave up", async () => {
     const env = { SCP_WAKE_TICKET: "kwt_x" }
-    const request = { handle: "w", endpoint: "me/w", ref: ref() }
+    const request = { handle: "w", endpoint: "local/w", ref: ref() }
     const [ts, native] = await Promise.all([wake("ts", request, env), wake("native", request, env)])
     expect(native).toEqual(ts)
     expect(native.code).toBe(1)

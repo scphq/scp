@@ -22,17 +22,17 @@ function world() {
   const fenced = broker.claim({ handle: "fenced", harness: "claude-code", scope: "tree" }).endpoint.id
   const open = broker.claim({ handle: "open", harness: "claude-code" }).endpoint.id
   const views = [
-    { address: "me/review", kind: "agent", harness: "codex", presence: "online", parent_ep: null, depth: 0 },
-    { address: "me/", kind: "human", presence: "online" },
+    { address: "local/review", kind: "agent", harness: "codex", presence: "online", parent_ep: null, depth: 0 },
+    { address: "local/", kind: "human", presence: "online" },
   ]
   hub.mirror("laptop", [
-    { address: "me/fenced", kind: "agent", presence: "online", parent_ep: null, depth: 0 },
-    { address: "me/open", kind: "agent", presence: "online", parent_ep: null, depth: 0 },
+    { address: "local/fenced", kind: "agent", presence: "online", parent_ep: null, depth: 0 },
+    { address: "local/open", kind: "agent", presence: "online", parent_ep: null, depth: 0 },
   ])
   hub.mirror("desk", views)
   broker.mirror(
     "desk",
-    views.map((v) => ({ ...v, address: `ada/desk/${v.address.slice(3)}` })),
+    views.map((v) => ({ ...v, address: `ada/desk/${v.address.replace(/^[a-z]+\//, "")}` })),
   )
   const fromHub = (from: string, to: string, extra: Record<string, unknown> = {}, tty?: boolean): Envelope => {
     const sent = hub.send(from, { to, body: "x", ...extra }, tty === undefined ? {} : { tty })
@@ -65,7 +65,7 @@ describe("scopes with other machines", () => {
     expect(broker.why({ kind: "human", tty: true }, "fenced", "desk/review").reasons.at(-1)).toContain("only within its own fleet")
     broker.rulesSet({ kind: "endpoint", id: fenced, auth: "session" }, { scope: "tree", allow: ["machine:desk"] })
     expect(code(() => broker.scopeCheck(fenced, "desk/review"))).toBeUndefined()
-    expect(code(() => broker.scopeCheck(fenced, "me/"))).toBeUndefined()
+    expect(code(() => broker.scopeCheck(fenced, "local/"))).toBeUndefined()
   })
 
   test("a hub delivery from another machine to a scoped endpoint is refused as not_found, except a reply to its own message", () => {
@@ -107,7 +107,7 @@ describe("scopes with other machines", () => {
     const { broker, hub, fenced, fromHub } = world()
     const human = broker.claimHuman(false).id
     expect(code(() => broker.send(human, { to: "fenced", body: "x" }))).toBeUndefined()
-    expect(code(() => broker.send(fenced, { to: "me/", body: "x" }))).toBeUndefined()
+    expect(code(() => broker.send(fenced, { to: "local/", body: "x" }))).toBeUndefined()
     const platform = hub.claimHuman(false).id
     expect(broker.inboundRefusal(fenced, fromHub(platform, "laptop/fenced", {}, false))).toBeNull()
     const desk = hub.remoteEndpoint("desk", "")
@@ -151,7 +151,7 @@ describe("scopes with other machines", () => {
   })
   test("a mirrored endpoint's own rules apply on the hub and on other machines' brokers: a sender it does not admit is refused where it used to pass", () => {
     const { broker, hub, open, fromHub } = world()
-    const review = (rules: unknown) => [{ address: "me/review", kind: "agent", harness: "codex", presence: "online", parent_ep: null, depth: 0, rules }]
+    const review = (rules: unknown) => [{ address: "local/review", kind: "agent", harness: "codex", presence: "online", parent_ep: null, depth: 0, rules }]
     const sync = (rules: unknown) => {
       hub.mirror("desk", review(rules), { auth: "account+bridge" })
       broker.mirror("desk", hub.remoteRowsOf("desk"))
@@ -176,14 +176,14 @@ describe("scopes with other machines", () => {
   test("a mirrored cap's widened entry is clipped by its widener's mirrored scope, as the local core clips it; an unmirrored widener admits nothing", () => {
     const { hub } = world()
     const caps = { caps: [{ id: "cap_h", dir: "out", by: "human", sels: [{ sel: "*" }] }], allow: {} }
-    hub.mirror("laptop", [{ address: "me/open", kind: "agent", presence: "online", parent_ep: null, depth: 0, caps }])
+    hub.mirror("laptop", [{ address: "local/open", kind: "agent", presence: "online", parent_ep: null, depth: 0, caps }])
     const laptopOpen = hub.remoteEndpoint("laptop", "open")
     const desk = (leadRules: unknown, via = "ep:lead") => {
       hub.mirror("desk", [
-        { address: "me/main", kind: "agent", presence: "online", parent_ep: null, depth: 0 },
-        { address: "me/lead", kind: "agent", presence: "online", parent_ep: "main", depth: 1, rules: leadRules },
+        { address: "local/main", kind: "agent", presence: "online", parent_ep: null, depth: 0 },
+        { address: "local/lead", kind: "agent", presence: "online", parent_ep: "main", depth: 1, rules: leadRules },
         {
-          address: "me/orch",
+          address: "local/orch",
           kind: "agent",
           presence: "online",
           parent_ep: "lead",
@@ -233,11 +233,11 @@ function desks() {
   }
   const open = laptop.claim({ handle: "open", harness: "claude-code" }).endpoint.id
   laptop.rulesSet(HUMAN, { endpoint: "open", out: ["*"] })
-  hub.mirror("laptop", [{ address: "me/open", kind: "agent", harness: "claude-code", presence: "online", ...laptop.mirrorScope(open) }])
+  hub.mirror("laptop", [{ address: "local/open", kind: "agent", harness: "claude-code", presence: "online", ...laptop.mirrorScope(open) }])
   const laptopOpen = hub.remoteEndpoint("laptop", "open")
   const as = (handle: string): ScopeActor => ({ kind: "endpoint", id: ids[handle]!, auth: "session" })
   const views = () =>
-    Object.entries(ids).map(([handle, id]) => ({ ...desk.mirrorScope(id), address: `me/${handle}`, kind: "agent", harness: "codex", presence: "online" }))
+    Object.entries(ids).map(([handle, id]) => ({ ...desk.mirrorScope(id), address: `local/${handle}`, kind: "agent", harness: "codex", presence: "online" }))
   const sync = (edit: (view: ReturnType<typeof views>[number]) => object = (view) => view) => {
     hub.mirror("desk", views().map(edit), { full: true, auth: "account+bridge" })
     laptop.mirror("desk", hub.remoteRowsOf("desk"))
@@ -415,8 +415,8 @@ describe("a mirrored endpoint's holder", () => {
         .filter((row) => row.event === "scope_reset")
         .map((row) => [row.detail.target, row.detail.reason]),
     ).toEqual([
-      ["me/work", "another process took over the endpoint"],
-      ["me/orch", "a new spawn took over the endpoint"],
+      ["local/work", "another process took over the endpoint"],
+      ["local/orch", "a new spawn took over the endpoint"],
     ])
     expect(parts(incarnation("orch")).identity).not.toBe(orch.identity)
   })

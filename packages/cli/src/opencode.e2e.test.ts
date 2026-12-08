@@ -179,7 +179,7 @@ async function turn(opened: boolean) {
   const endpoint = () => JSON.parse(swarm("list", "--as", "tester", "--json").stdout || "[]") as Listed[] | { endpoints?: Listed[] }
   const ocdemo = () => {
     const listed = endpoint()
-    return (Array.isArray(listed) ? listed : (listed.endpoints ?? [])).find((e) => e.address === "me/ocdemo")
+    return (Array.isArray(listed) ? listed : (listed.endpoints ?? [])).find((e) => e.address === "local/ocdemo")
   }
   await until(() => (ocdemo()?.wake === "opencode-plugin" ? true : undefined), 30_000, "the opencode endpoint, wake on")
   expect(ocdemo()?.harness).toBe("opencode")
@@ -192,7 +192,7 @@ async function turn(opened: boolean) {
       JSON.parse(swarm("inbox", "--as", "tester", "--json", "--keep").stdout || "{}") as {
         messages?: { from: { address: string }; body: { text: string } }[]
       }
-    ).messages?.filter((message) => message.from.address === "me/ocdemo" && message.body.text === "pong").length ?? 0
+    ).messages?.filter((message) => message.from.address === "local/ocdemo" && message.body.text === "pong").length ?? 0
   await until(() => (replies() >= 1 ? true : undefined), 60_000, "the reply")
   const last = JSON.stringify(model.requests[model.requests.length - 1]!.messages)
   expect(last).toContain("ping")

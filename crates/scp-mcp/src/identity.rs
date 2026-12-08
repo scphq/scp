@@ -1116,8 +1116,8 @@ mod tests {
                 ("SCP_NAME", "worker"),
                 ("SCP_SESSION", "s1"),
                 ("SCP_GRANT", "g"),
-                ("SCP_UNDER", "me/boss"),
-                ("SCP_PARENT", "me/p"),
+                ("SCP_UNDER", "local/boss"),
+                ("SCP_PARENT", "local/p"),
                 ("SCP_LABELS", "machine=m"),
             ]),
             &cwd,
@@ -1126,8 +1126,8 @@ mod tests {
         assert_eq!(named["harness"], "mcp");
         assert_eq!(named["session"], "env:s1");
         assert_eq!(named["grant"], "g");
-        assert_eq!(named["under"], "me/boss");
-        assert_eq!(named["parent"], "me/p");
+        assert_eq!(named["under"], "local/boss");
+        assert_eq!(named["parent"], "local/p");
         assert!(!named.contains_key("derived"));
         let resumed = |origin: &str| {
             relay_identity(&input(

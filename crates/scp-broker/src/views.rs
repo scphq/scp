@@ -17,9 +17,9 @@ pub fn address(row: &Row) -> String {
         return crate::bridge::remote_address(remote);
     }
     match text(row, "kind") {
-        Some("human") => "me/".into(),
-        Some("system") => "me/relay".into(),
-        _ => format!("me/{}", text(row, "handle").unwrap_or("")),
+        Some("human") => "local/".into(),
+        Some("system") => "local/relay".into(),
+        _ => format!("local/{}", text(row, "handle").unwrap_or("")),
     }
 }
 
@@ -432,7 +432,7 @@ pub(crate) fn judge_detail_for_agents(detail: Value) -> Value {
     Value::Object(map)
 }
 
-/// Whether a value names, as `me/<handle>`, an endpoint outside `shown`.
+/// Whether a value names, as `local/<handle>` or `me/<handle>`, an endpoint outside `shown`.
 fn mentions_hidden(world: &World, shown: &HashSet<String>, value: &Value) -> bool {
     match value {
         Value::String(text) => addresses_in(text).iter().any(|address| {
@@ -459,7 +459,7 @@ fn address_char(c: char) -> bool {
 
 fn addresses_in(value: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    for user in ["me/", "local/"] {
+    for user in ["local/", "me/"] {
         for (at, _) in value.match_indices(user) {
             if value[..at].chars().next_back().is_some_and(address_char) {
                 continue;
@@ -826,10 +826,10 @@ mod tests {
 
     #[test]
     fn judge_rows_for_agents_drop_the_reason_and_redaction_kinds() {
-        let detail = json!({"verdict":"redact","reason":"note","redacted":{"n":2,"kinds":["pii"]},"to":["me/b"]});
+        let detail = json!({"verdict":"redact","reason":"note","redacted":{"n":2,"kinds":["pii"]},"to":["local/b"]});
         assert_eq!(
             judge_detail_for_agents(detail),
-            json!({"verdict":"redact","redacted":{"n":2},"to":["me/b"]})
+            json!({"verdict":"redact","redacted":{"n":2},"to":["local/b"]})
         );
         assert_eq!(
             judge_detail_for_agents(json!({"reason":"x","redacted":{"kinds":[]}})),

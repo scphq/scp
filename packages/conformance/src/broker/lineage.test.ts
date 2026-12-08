@@ -16,11 +16,11 @@ brokerSuite("broker lineage", (start) => {
     const app = await broker.agent("app");
     const peer = await broker.agent("peer");
     await h.request("adopt", { endpoint: "peer", parent: "app" });
-    expect(await h.request("adopt", { endpoint: "app", parent: "lead" })).toMatchObject({ parent: "me/lead", endpoint: { id: app.id, depth: 1 } });
-    expect(await peer.request("whoami")).toMatchObject({ parent: "me/app", depth: 2 });
-    expect(await h.request("unlink", { endpoint: "app" })).toMatchObject({ parent: "me/lead", endpoint: { parent: null, depth: 0 } });
-    expect(await peer.request("whoami")).toMatchObject({ parent: "me/app", depth: 1 });
-    expect(await h.request("rules", { endpoint: "app" })).toMatchObject({ parent: null, tree: "me/app", caps: [] });
+    expect(await h.request("adopt", { endpoint: "app", parent: "lead" })).toMatchObject({ parent: "local/lead", endpoint: { id: app.id, depth: 1 } });
+    expect(await peer.request("whoami")).toMatchObject({ parent: "local/app", depth: 2 });
+    expect(await h.request("unlink", { endpoint: "app" })).toMatchObject({ parent: "local/lead", endpoint: { parent: null, depth: 0 } });
+    expect(await peer.request("whoami")).toMatchObject({ parent: "local/app", depth: 1 });
+    expect(await h.request("rules", { endpoint: "app" })).toMatchObject({ parent: null, tree: "local/app", caps: [] });
     expect(await refusal(h.request("unlink", { endpoint: "app" }))).toBe("invalid_params");
   });
 
@@ -38,7 +38,7 @@ brokerSuite("broker lineage", (start) => {
     const lead = await broker.agent("lead");
     const peer = await broker.agent("peer");
     await broker.agent("other");
-    expect(await lead.request("adopt", { endpoint: "peer" })).toMatchObject({ parent: "me/lead", endpoint: { id: peer.id, depth: 1 } });
+    expect(await lead.request("adopt", { endpoint: "peer" })).toMatchObject({ parent: "local/lead", endpoint: { id: peer.id, depth: 1 } });
     expect(await peer.request("inbox")).toMatchObject({ messages: [] });
     await peer.request("send", { to: "lead", body: "allowed" });
     expect(await refusal(peer.request("send", { to: "other", body: "hidden" }))).toBe("not_found");
@@ -55,7 +55,7 @@ brokerSuite("broker lineage", (start) => {
     await (await broker.human()).request("adopt", { endpoint: "peer", parent: "app" });
     const shell = await broker.wire();
     await shell.hello({ human: true, tty: false, lineage: [key(40), key(1)] });
-    expect(await shell.request("adopt", { endpoint: "app" })).toMatchObject({ endpoint: { parent: "me/lead" } });
+    expect(await shell.request("adopt", { endpoint: "app" })).toMatchObject({ endpoint: { parent: "local/lead" } });
     expect(await peer.request("whoami")).toMatchObject({ depth: 2 });
   });
 
@@ -66,7 +66,7 @@ brokerSuite("broker lineage", (start) => {
     const h = await broker.human();
     expect(await refusal(lead.request("adopt", { endpoint: "lead" }))).toBe("scope_refused");
     expect(await refusal(lead.request("adopt", { endpoint: "peer", parent: "peer" }))).toBe("scope_refused");
-    expect(await refusal(lead.request("adopt", { endpoint: "me/" }))).toBe("invalid_params");
+    expect(await refusal(lead.request("adopt", { endpoint: "local/" }))).toBe("invalid_params");
     await lead.request("adopt", { endpoint: "peer" });
     expect(await refusal(peer.request("adopt", { endpoint: "lead" }))).toBe("scope_refused");
     expect(await refusal(h.request("adopt", { endpoint: "lead", parent: "peer" }))).toBe("scope_refused");
@@ -85,14 +85,14 @@ brokerSuite("broker lineage", (start) => {
     await h.request("adopt", { endpoint: "peer", parent: "other" });
     await h.request("rules_set", { endpoint: "lead", in: ["*"], out: ["*"] });
     const result = await lead.request<{ requested: string }>("adopt", { endpoint: "peer" });
-    expect(await peer.request("inbox")).toMatchObject({ messages: [{ id: result.requested, kind: "request", link: { parent: "me/lead" } }] });
+    expect(await peer.request("inbox")).toMatchObject({ messages: [{ id: result.requested, kind: "request", link: { parent: "local/lead" } }] });
     expect(await refusal(peer.request("link_accept", { id: result.requested }))).toBe("scope_refused");
     await h.request("unlink", { endpoint: "peer" });
     expect(await refusal(lead.request("link_accept", { id: result.requested }))).toBe("not_found");
     expect(await refusal(h.request("link_accept", { id: result.requested }))).toBe("scope_refused");
     const ordinary = await lead.request<{ id: string }>("send", { to: "peer", kind: "request", body: "join me" });
     expect(await refusal(peer.request("link_accept", { id: ordinary.id }))).toBe("not_found");
-    expect(await peer.request("link_accept", { id: result.requested.slice(-6) })).toMatchObject({ parent: "me/lead", endpoint: { depth: 1 } });
+    expect(await peer.request("link_accept", { id: result.requested.slice(-6) })).toMatchObject({ parent: "local/lead", endpoint: { depth: 1 } });
   });
 
   test("a hidden child of another parent is not_found like a missing endpoint and gets no link request", async () => {
@@ -141,7 +141,7 @@ brokerSuite("broker lineage", (start) => {
     const broker = await start();
     await broker.agent("lead");
     const app = await broker.hook({ handle: "app", ...claim(2), under: "lead" });
-    expect(app.hello.endpoint).toMatchObject({ parent: "me/lead", depth: 1 });
+    expect(app.hello.endpoint).toMatchObject({ parent: "local/lead", depth: 1 });
     expect((await broker.hook({ handle: "app", ...claim(2), under: "lead" })).hello.endpoint?.id).toBe(app.hello.endpoint?.id);
     const lone = await broker.hook({ handle: "lone", ...claim(3), under: "nobody" });
     expect(lone.hello.endpoint?.parent).toBeNull();
@@ -165,23 +165,27 @@ brokerSuite("broker lineage", (start) => {
     const broker = await start();
     await broker.agent("lead", "claude-code", {}, claim(1));
     const lane = await broker.agent("lane", "codex", {}, { ...claim(2), lineage: [key(2), key(1)] });
-    expect(lane.hello.endpoint).toMatchObject({ parent: "me/lead", depth: 1 });
+    expect(lane.hello.endpoint).toMatchObject({ parent: "local/lead", depth: 1 });
     const placed = await job(broker, "lane-job", "codex", [900]);
     expect(placed.hello.endpoint).toMatchObject({ parent: null, depth: 0 });
     await placed.request("rules_set", { out: ["tree:parent"] });
     const narrowed = await (await broker.human()).request<{ rules: unknown }>("rules", { endpoint: "lane-job" });
     expect(narrowed.rules).toMatchObject({ out: ["tree:parent"] });
     await placed.close();
-    expect((await job(broker, "lane-job", "codex", [901, 2], "me/lane")).hello.endpoint).toMatchObject({ id: placed.id, parent: "me/lane", depth: 2 });
+    expect((await job(broker, "lane-job", "codex", [901, 2], "local/lane")).hello.endpoint).toMatchObject({ id: placed.id, parent: "local/lane", depth: 2 });
     expect(await (await broker.human()).request("rules", { endpoint: "lane-job" })).toMatchObject({ rules: narrowed.rules });
     const linked = await job(broker, "lane-cron", "codex", [902]);
     await linked.close();
-    expect((await job(broker, "lane-cron", "codex-desktop", [903], "me/lane")).hello.endpoint).toMatchObject({ id: linked.id, parent: "me/lane", depth: 2 });
+    expect((await job(broker, "lane-cron", "codex-desktop", [903], "local/lane")).hello.endpoint).toMatchObject({
+      id: linked.id,
+      parent: "local/lane",
+      depth: 2,
+    });
     const human = await broker.human();
     const log = await human.request<{ rows: { event: string; detail: Record<string, unknown> }[] }>("log");
     expect(log.rows.filter((row) => row.event === "claim_rehome").map((row) => row.detail)).toEqual([
-      { target: "me/lane-job", parent: "me/lane" },
-      { target: "me/lane-cron", parent: "me/lane" },
+      { target: "local/lane-job", parent: "local/lane" },
+      { target: "local/lane-cron", parent: "local/lane" },
     ]);
   });
 
@@ -193,29 +197,29 @@ brokerSuite("broker lineage", (start) => {
     const busy = await broker.hook({ handle: "busy", harness: "codex", process: running, session: running, lineage: [running] });
     await busy.request("event", { kind: "tool" });
     await busy.close();
-    expect(await refused(job(broker, "busy", "codex", [900], "me/lane"))).toEqual([
+    expect(await refused(job(broker, "busy", "codex", [900], "local/lane"))).toEqual([
       "unauthorized",
-      "me/busy is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER=busy swarm send --as busy-wake ...",
+      "local/busy is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER=busy swarm send --as busy-wake ...",
     ]);
     const held = await job(broker, "held-job", "codex", [901]);
-    expect(await refusal(job(broker, "held-job", "codex", [902, 2], "me/lane"))).toBe("unauthorized");
+    expect(await refusal(job(broker, "held-job", "codex", [902, 2], "local/lane"))).toBe("unauthorized");
     expect(await held.request("whoami")).toMatchObject({ parent: null, depth: 0 });
     const other = await job(broker, "other-job", "claude-code", [903]);
     await other.close();
-    expect(await refusal(job(broker, "other-job", "codex", [904, 2], "me/lane"))).toBe("unauthorized");
+    expect(await refusal(job(broker, "other-job", "codex", [904, 2], "local/lane"))).toBe("unauthorized");
     const kid = await job(broker, "kid-job", "codex", [905]);
     await kid.close();
     await broker.agent("kid-worker", "codex", {}, claim(6));
     await (await broker.human()).request("adopt", { endpoint: "kid-worker", parent: "kid-job" });
-    expect(await refusal(job(broker, "kid-job", "codex", [906, 2], "me/lane"))).toBe("unauthorized");
+    expect(await refusal(job(broker, "kid-job", "codex", [906, 2], "local/lane"))).toBe("unauthorized");
     const away = await job(broker, "away-job", "codex", [907]);
     await away.close();
     await broker.agent("peer", "codex", {}, claim(8));
-    expect(await refusal(job(broker, "away-job", "codex", [908, 8], "me/lane"))).toBe("unauthorized");
+    expect(await refusal(job(broker, "away-job", "codex", [908, 8], "local/lane"))).toBe("unauthorized");
     await lane.request("rules_set", { in: [] });
     const hidden = await job(broker, "hidden-job", "codex", [909]);
     await hidden.close();
-    expect(await refusal(job(broker, "hidden-job", "codex-desktop", [910], "me/lane"))).toBe("unauthorized");
+    expect(await refusal(job(broker, "hidden-job", "codex-desktop", [910], "local/lane"))).toBe("unauthorized");
     const log = await (await broker.human()).request<{ rows: { event: string }[] }>("log");
     expect(log.rows.filter((row) => row.event === "claim_rehome")).toEqual([]);
   });
@@ -227,14 +231,14 @@ brokerSuite("broker lineage", (start) => {
     await (await broker.human()).request("rules_set", { endpoint: "lead", out: ["tree:children"], in: ["*"] });
     const w = await broker.wire();
     const hello = await w.hello({ transient: true, claim: { handle: "app", harness: "codex", ...claim(2) }, join: { under: "lead" } });
-    expect(hello.endpoint?.parent).toBe("me/lead");
+    expect(hello.endpoint?.parent).toBe("local/lead");
     const self = await broker.observer({ self: [key(2)], lineage: [key(2)] });
     expect(await refusal(self.request("send", { to: "peer", body: "hidden" }))).toBe("not_found");
     await lead.request("rules_set", { in: [] });
     expect(
       await refusal((await broker.wire()).hello({ transient: true, claim: { handle: "nope", harness: "codex", ...claim(3) }, join: { under: "lead" } })),
     ).toBe("not_found");
-    expect((await (await broker.human()).request<{ endpoints: View[] }>("list", { all: true })).endpoints.some((e) => e.address === "me/nope")).toBe(false);
+    expect((await (await broker.human()).request<{ endpoints: View[] }>("list", { all: true })).endpoints.some((e) => e.address === "local/nope")).toBe(false);
   });
 
   test("unlink requires terminal authority unless policy allows self unlink", async () => {
@@ -251,7 +255,7 @@ brokerSuite("broker lineage", (start) => {
     const lead = await broker.agent("lead", "claude-code", {}, claim(1));
     expect(await refusal(sub(broker, "missing", { stop: true }))).toBe("not_found");
     const first = await sub(broker);
-    expect(first.hello).toMatchObject({ subagent: true, created: true, endpoint: { address: "me/lead-explore-aceb", parent: lead.address, depth: 1 } });
+    expect(first.hello).toMatchObject({ subagent: true, created: true, endpoint: { address: "local/lead-explore-aceb", parent: lead.address, depth: 1 } });
     expect((await sub(broker)).hello).toMatchObject({ subagent: true, endpoint: { id: first.hello.endpoint?.id } });
     expect((await sub(broker)).hello.created).toBeUndefined();
     await first.request("status", { state: "done" });
@@ -292,7 +296,7 @@ brokerSuite("broker lineage", (start) => {
     expect((await sub(broker, "f00d42")).hello.endpoint?.title).toBe("Review the parser");
     await lead.request("rename", { handle: "chief" });
     const child = await sub(broker);
-    expect(child.hello.endpoint?.address).toBe("me/chief-explore-aceb");
+    expect(child.hello.endpoint?.address).toBe("local/chief-explore-aceb");
     expect(await parent.request("subagent_title", { id: "aceb553c19f223c70", title: "inferred" })).toEqual({ changed: true });
     const shell = await broker.wire();
     await shell.hello({ claim: { handle: "chief-explore-aceb", harness: "cli", exact: true, lineage: [key(40), key(1)] }, self: [key(40), key(1)] });
@@ -308,10 +312,10 @@ brokerSuite("broker lineage", (start) => {
     const short = ["gp", "explore", "plan", "statusline", "claude", "code", "x".repeat(16)];
     for (let i = 0; i < kinds.length; i++) {
       const hook = await broker.hook({ handle: "lead", ...claim(1), subagent: { id: `abcd${i}`, type: kinds[i] } });
-      expect(hook.hello.endpoint?.address).toBe(`me/lead-${short[i]}-abcd`);
+      expect(hook.hello.endpoint?.address).toBe(`local/lead-${short[i]}-abcd`);
     }
-    expect((await sub(broker, "aceb01")).hello.endpoint?.address).toBe("me/lead-explore-aceb");
-    expect((await sub(broker, "aceb02")).hello.endpoint?.address).toBe("me/lead-explore-aceb-2");
+    expect((await sub(broker, "aceb01")).hello.endpoint?.address).toBe("local/lead-explore-aceb");
+    expect((await sub(broker, "aceb02")).hello.endpoint?.address).toBe("local/lead-explore-aceb-2");
   });
 });
 
@@ -327,7 +331,7 @@ brokerSuite("broker exact lineage state", (start) => {
     await kid.close();
     const again = await shell(broker, "kid", [31, 1]);
     expect(again.hello.endpoint).toMatchObject({ id: kid.id, status: { state: "blocked", note: "on it" } });
-    expect(await (await broker.human()).request("group", { action: "show", name: "crew" })).toMatchObject({ owner: "me/kid" });
+    expect(await (await broker.human()).request("group", { action: "show", name: "crew" })).toMatchObject({ owner: "local/kid" });
     expect((await (await broker.human()).request<{ rows: { event: string }[] }>("log", { scope: true })).rows.filter((r) => r.event === "scope_reset")).toEqual(
       [],
     );
@@ -345,7 +349,7 @@ brokerSuite("broker exact lineage state", (start) => {
       "child offline",
     );
     expect((await shell(broker, "kid", [35, 20, 15, 1])).id).toBe(kid.id);
-    expect(await human.request("group", { action: "show", name: "crew" })).toMatchObject({ owner: "me/" });
+    expect(await human.request("group", { action: "show", name: "crew" })).toMatchObject({ owner: "local/" });
     const rows = await human.request<{ rows: { event: string }[] }>("log", { scope: true });
     expect(rows.rows.filter((r) => r.event === "scope_reset")).not.toHaveLength(0);
   });
@@ -384,7 +388,7 @@ brokerSuite("broker subagent handle bounds", (start) => {
     const root = "a".repeat(63);
     await broker.agent(root, "claude-code", {}, claim(1));
     const child = await broker.hook({ handle: root, ...claim(1), subagent: { id: "aceb553c19f223c70", type: "Some Plugin:Very-Long-Agent-Type-Name" } });
-    const handle = child.hello.endpoint!.address.slice(3);
+    const handle = child.hello.endpoint!.address.replace(/^[a-z]+\//, "");
     expect(handle.length).toBeLessThanOrEqual(58);
     expect(handle).toEndWith("a-some-aceb");
     const mixed = await broker.hook({ handle: root, ...claim(1), subagent: { id: "ABC_def12" } });

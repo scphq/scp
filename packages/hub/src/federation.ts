@@ -52,6 +52,9 @@ import {
   validSelector,
   type Wake,
   WAKES,
+  hasTopic,
+  isLocalUser,
+  LOCAL_USERS,
 } from "@scp-dev/core"
 
 export type RelayAuth = Envelope["from"]["auth"]
@@ -437,7 +440,7 @@ export class FederatedCore extends RelayCore {
     this.aliases = new Set(aliases)
   }
 
-  /** the account handle another member's machines render under, `<account>/<machine>/<handle>`; this member's own stay `me/<machine>/<handle>` */
+  /** the account handle every machine of the account renders under, `<account>/<machine>/<handle>`, and the machines another member bound */
   setOthers(account: string, machines: Iterable<string>): void {
     this.account = account
     this.others = new Set(machines)
@@ -449,9 +452,19 @@ export class FederatedCore extends RelayCore {
     else this.others.delete(machine)
   }
 
-  /** how this host renders `<machine>/<handle>` of its own account */
+  /** how this host renders `<machine>/<handle>` of its own account: under the account handle, `me/` until a hub names it */
   remoteAddress(remote: string): string {
-    return `${this.account && this.others.has(machinePart(remote)) ? this.account : this.user}/${remote}`
+    return `${this.account || (isLocalUser(this.user) ? "me" : this.user)}/${remote}`
+  }
+
+  protected override remoteKey(row: EndpointRow): string | null {
+    const remote = (row as FederatedRow).remote
+    return remote && !isForeign(remote) ? remote : null
+  }
+
+  protected override ownMemberRow(row: EndpointRow): boolean {
+    const remote = (row as FederatedRow).remote
+    return !remote || (!isForeign(remote) && !this.others.has(machinePart(remote)))
   }
 
   /** runs `fn` with unqualified handles resolving on `machine`: a direct client's own namespace on the hub */
@@ -519,7 +532,7 @@ export class FederatedCore extends RelayCore {
   }
 
   private isLocalUser(part: string): boolean {
-    return part === "me" || part === "local" || part === this.user || this.aliases.has(part)
+    return isLocalUser(part) || part === this.user || this.aliases.has(part)
   }
 
   /** whether an endpoint of another account `part` ever reached this relay, so `<part>/me` is that account's human */
@@ -535,6 +548,7 @@ export class FederatedCore extends RelayCore {
     if (typeof address !== "string" || !address.trim()) throw new RelayError("invalid_params", "an address is machine/handle, user/handle, or a handle")
     const text = address.trim()
     const parts = text.split("/")
+    if (hasTopic(text)) throw unreachable(text)
     let machine: string | null
     let handle: string
     if (parts.length === 1) [machine, handle] = [null, parts[0]!]
@@ -566,7 +580,7 @@ export class FederatedCore extends RelayCore {
   }
 
   protected override addressUsers(): string[] {
-    return [this.user, "me", "local", ...this.aliases]
+    return [this.user, ...LOCAL_USERS, ...this.aliases]
   }
 
   protected override localRow(row: EndpointRow): boolean {

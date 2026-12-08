@@ -110,7 +110,7 @@ pub fn muse_launch(args: &[String], env: &Env) -> Result<MuseArgs, Fail> {
     validate_under(parsed.under.as_deref(), parsed.root)?;
     parsed.name = parsed
         .name
-        .map(|name| name.strip_prefix("me/").unwrap_or(&name).to_owned());
+        .map(|name| scp_core::address::without_local(&name).to_owned());
     if let Some(name) = &parsed.name
         && !valid_handle(name)
     {

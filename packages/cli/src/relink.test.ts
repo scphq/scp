@@ -7,8 +7,8 @@ const live = { from: "claude-app-2", to: "orchestrator", by: "origin", live: tru
 describe("relinkReport", () => {
   test("a dry run asks to confirm the pairs a live origin still holds", () => {
     expect(relinkReport([released, live], true, false)).toEqual([
-      "me/claude-app -> me/lead (by session)",
-      "me/claude-app-2 -> me/orchestrator (by origin, held by its idle origin)",
+      "local/claude-app -> local/lead (by session)",
+      "local/claude-app-2 -> local/orchestrator (by origin, held by its idle origin)",
       "would relink 2 sessions",
       "1 takes its name from a session that still holds it: confirm with swarm relink --live, which closes the origin's connections",
     ])
@@ -32,7 +32,7 @@ describe("mismatchReport", () => {
   const R = "44444444-aaaa-4bbb-8ccc-000000000004"
   const agent = (id: string, handle: string, harness_session: string | null, harness_origin: string | null = null) => ({
     id,
-    address: `me/${handle}`,
+    address: `local/${handle}`,
     handle,
     harness_session,
     harness_origin,
@@ -55,7 +55,7 @@ describe("mismatchReport", () => {
       agent("ep_c", "lane-c", null),
       agent("ep_d", "lane-d", R),
     ]
-    expect(mismatchReport(sessions, agents)).toEqual(["me/claude-proj-11 ep_p: bg 11111111 but held by session 22222222"])
+    expect(mismatchReport(sessions, agents)).toEqual(["local/claude-proj-11 ep_p: bg 11111111 but held by session 22222222"])
     expect(mismatchReport(sessions.slice(0, 2), agents)).toEqual(["no mismatched endpoints"])
   })
 
@@ -66,9 +66,9 @@ describe("mismatchReport", () => {
     ]
     const agents = [agent("ep_a", "worker-b", X), agent("ep_o", "lane-o", F)]
     const rehome = (endpoint: string, from: string) => ({ endpoint, detail: { from, to: "claude-proj-11" } })
-    expect(mismatchReport(sessions, agents, [rehome("me/worker-b", "lane-a"), rehome("ep_a", "lane-a"), rehome("me/lane-o", "unknown")])).toEqual([
-      "me/worker-b ep_a (was me/lane-a): bg 11111111 but held by session 22222222",
+    expect(mismatchReport(sessions, agents, [rehome("local/worker-b", "lane-a"), rehome("ep_a", "lane-a"), rehome("local/lane-o", "unknown")])).toEqual([
+      "local/worker-b ep_a (was local/lane-a): bg 11111111 but held by session 22222222",
     ])
-    expect(mismatchReport(sessions.slice(0, 1), [agent("ep_a", "worker-b", S)], [rehome("me/worker-b", "lane-a")])).toEqual(["no mismatched endpoints"])
+    expect(mismatchReport(sessions.slice(0, 1), [agent("ep_a", "worker-b", S)], [rehome("local/worker-b", "lane-a")])).toEqual(["no mismatched endpoints"])
   })
 })

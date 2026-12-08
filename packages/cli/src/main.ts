@@ -36,6 +36,7 @@ import {
   wrapMessage,
   type XListed,
   CLI_NAME,
+  stripLocal,
 } from "@scp-dev/core"
 import { type Broker, type BrokerInfo, BrokerRunning, connectBroker, type RelayClient, relayDir, startBroker } from "@scp-dev/broker"
 import {
@@ -273,7 +274,7 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
   TypeScript broker; ${CLI_NAME} status names the broker's engine and each harness mount's MCP engine
 
 agent sessions:
-  ${CLI_NAME} mcp [--as NAME] [--harness H] [--channels] [--cowork-only]   the MCP shim a harness mounts: relay tools for one agent, never me/
+  ${CLI_NAME} mcp [--as NAME] [--harness H] [--channels] [--cowork-only]   the MCP shim a harness mounts: relay tools for one agent, never local/
   ${CLI_NAME} mcp install --harness claude|codex|opencode|grok|muse|agy [--as NAME]   prints the command that mounts it
   ${CLI_NAME} hooks install --harness claude|codex|opencode|agy|muse [--scope project|user|local] [--write]
         [--block-stop-on-unread] [--push-wait S] prints the hooks and their file; --write merges them in (with a backup); claude
@@ -334,11 +335,11 @@ agent sessions:
                                                  <parent> had spawned it: it shows under <parent> in list --tree, the dashboard
                                                  and the graph, and takes on a worker's scope (the policy's child_default: by
                                                  default it reaches only what <parent> reaches). Narrowing, so always allowed.
-                                                 <parent> may be on another machine of the account (me/<machine>/<handle>):
+                                                 <parent> may be on another machine of the account (<org>/<machine>/<handle>):
                                                  the session stays a root there, takes no child scope, and the two reach
                                                  each other both ways
   ${CLI_NAME} adopt <child> [--parent <p>]      link a local root agent and its subtree under <p>, for the human at a terminal;
-                                                 <p> may be on another machine of the account (me/<machine>/<handle>).
+                                                 <p> may be on another machine of the account (<org>/<machine>/<handle>).
                                                  With --parent and a terminal, inherited $SCP_NAME and $SCP_GRANT are ignored
                                                  unless --as is explicit. An agent (from its session or its shell) adopts under
                                                  itself only: a local root it may message links at once, never itself, one of
@@ -379,12 +380,12 @@ relay:
   --machine NAME ($SCP_MACHINE, else the short hostname) names this machine on the hub; it requires --cloud.
 
 identity:
-  --as HANDLE (or --as=HANDLE, anywhere on the line, or $SCP_NAME, a local handle; a leading me/ is dropped) acts as that agent, with --harness H
+  --as HANDLE (or --as=HANDLE, anywhere on the line, or $SCP_NAME, a local handle; a leading local/ is dropped) acts as that agent, with --harness H
   ($SCP_HARNESS, default the harness this shell runs under, else cli), $SCP_LABELS (role=impl,lane=relay) and $SCP_PARENT. An offline
   agent of the same handle and harness (or a generic one: cli, hook, mcp) is taken back with its inbox; a handle a live session holds is refused, never
   suffixed. Run from that agent's own process, it acts as the agent, narrowing only. A session renamed with join or
   name keeps its new handle: its hooks, its shim and commands with $SCP_NAME from its shell claim that one.
-  Without --as, at a terminal or with --human you are your own human inbox (me/); messages sent with --human and no
+  Without --as, at a terminal or with --human you are your own human inbox (local/); messages sent with --human and no
   terminal are marked tty="false" and get no scope exemption. From an agent's process, --human acts as that agent.
   Without either and without a terminal, a command acts as the agent whose harness process runs this shell (the
   nearest ancestor that is not a shell or a wrapper such as env or timeout), and fails when there is none; list,
@@ -1006,7 +1007,7 @@ async function runVerb(
     case "send":
     case "ask": {
       const [to, text] = positionals
-      if (!to) throw new RelayUsage(`${CLI_NAME} ${verb} needs an address: a handle, me/<handle>, or me/ for your own inbox`)
+      if (!to) throw new RelayUsage(`${CLI_NAME} ${verb} needs an address: a handle, local/<handle>, or local/ for your own inbox`)
       const replyTo = values["reply-to"] ? ((await lookup(client, values["reply-to"] as string, true))?.id ?? values["reply-to"]) : undefined
       const params = {
         to,
@@ -1259,7 +1260,7 @@ async function runVerb(
           since = rows.at(-1)!.id
         }
         const lines = mismatchReport(sessions, agents, rehomes)
-        if (asJson) json({ mismatched: lines.filter((line) => line.startsWith("me/")) })
+        if (asJson) json({ mismatched: lines.filter((line) => stripLocal(line) !== null) })
         else out(lines.join("\n"))
         return 0
       }

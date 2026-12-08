@@ -455,7 +455,7 @@ pub fn admits(
 }
 
 fn short(e: &ScopeNode) -> &str {
-    e.address.strip_prefix("me/").unwrap_or(&e.address)
+    crate::address::without_local(&e.address)
 }
 
 fn name_of(world: &dyn ScopeWorld, id: &str, e: &ScopeNode) -> String {

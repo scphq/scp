@@ -29,7 +29,7 @@ brokerSuite("broker limits and hardening", (start) => {
       expect(await refusal(a.request("send", { to: "b", body: "x", ...change }, { unchecked: true }))).toBe("too_large");
     }
     expect(await b.request("inbox")).toMatchObject({ messages: [] });
-    expect(await a.request("whoami")).toMatchObject({ address: "me/a" });
+    expect(await a.request("whoami")).toMatchObject({ address: "local/a" });
   });
 
   test("credentials are refused in messages and status and redacted in activity without audit leaks", async () => {
@@ -206,7 +206,7 @@ brokerSuite("broker limits and hardening", (start) => {
     expect(observer.hello.endpoint).toBeNull();
     expect(observer.hello.broker).toEqual(expect.any(Object));
     expect((await observer.request("snapshot")).broker).toEqual(expect.any(Object));
-    expect(await refusal(observer.request("send", { to: "me/", body: "x" }))).toBe("unauthorized");
+    expect(await refusal(observer.request("send", { to: "local/", body: "x" }))).toBe("unauthorized");
     expect(await refusal(observer.request("inbox"))).toBe("unauthorized");
   });
 });

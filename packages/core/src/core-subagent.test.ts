@@ -45,14 +45,14 @@ describe("subagent endpoints", () => {
     const root = hook(9).endpoint
     const sub = hook(9, { subagent: { id: AGENT, type: "general-purpose" } })
     expect(sub).toMatchObject({ subagent: true, created: true })
-    expect(sub.endpoint.address).toBe("me/claude-app-gp-aceb")
+    expect(sub.endpoint.address).toBe("local/claude-app-gp-aceb")
     expect(sub.endpoint).toMatchObject({ parent: root.address, depth: 1, harness: "claude-code" })
     const again = hook(9, { subagent: { id: AGENT, type: "general-purpose" } })
     expect(again.endpoint.id).toBe(sub.endpoint.id)
     expect(again.created).toBeUndefined()
     expect(hook(9).endpoint.id).toBe(root.id)
     expect(core.placeLineage([key(30), key(9)])).toBe(root.id)
-    expect(core.placeLineage([key(30), key(9)], sub.endpoint.address.slice(3))).toBe(sub.endpoint.id)
+    expect(core.placeLineage([key(30), key(9)], sub.endpoint.address.replace(/^[a-z]+\//, ""))).toBe(sub.endpoint.id)
     const audit = core.log({}).find((row) => row.event === "claim" && row.detail.handle === "claude-app-gp-aceb")
     expect(audit?.detail).toMatchObject({ subagent: "general-purpose", parent: root.address, transient: true })
   })
@@ -94,13 +94,13 @@ describe("subagent endpoints", () => {
     const { token } = core.grant({ kind: "endpoint", id: lead.id, auth: "session" }, { name: "w1", bind_process: key(5) })
     const lineage = [key(9), key(5), key(2)]
     const worker = core.claim({ handle: "claude-x", harness: "claude-code", process: key(9), session: key(9), lineage }, { transient: true }).endpoint
-    expect(worker).toMatchObject({ address: "me/w1", parent: "me/lead" })
+    expect(worker).toMatchObject({ address: "local/w1", parent: "local/lead" })
     expect(token).toStartWith("krt_")
     const sub = core.claim(
       { handle: "claude-x", harness: "claude-code", process: key(9), session: key(9), lineage, subagent: { id: AGENT } },
       { transient: true },
     ).endpoint
-    expect(sub).toMatchObject({ address: "me/w1-agent-aceb", parent: "me/w1", depth: 2 })
+    expect(sub).toMatchObject({ address: "local/w1-agent-aceb", parent: "local/w1", depth: 2 })
   })
 
   test("a stop's claim takes only an endpoint the subagent already has; a tool claim after done resumes it working", () => {
@@ -155,10 +155,10 @@ describe("subagent endpoints", () => {
     const root = hook(9).endpoint
     const before = hook(9, { subagent: { id: AGENT, type: "Explore" } }).endpoint
     core.rename({ kind: "endpoint", id: root.id, auth: "session" }, { handle: "lead" })
-    expect(hook(9, { subagent: { id: "b107cb", type: "Explore" } }).endpoint).toMatchObject({ address: "me/lead-explore-b107", parent: "me/lead" })
+    expect(hook(9, { subagent: { id: "b107cb", type: "Explore" } }).endpoint).toMatchObject({ address: "local/lead-explore-b107", parent: "local/lead" })
     core.joinSession({ handle: "claude-app", harness: "claude-code", process: key(9), session: key(9), lineage: [key(9), key(1)] }, "chief")
-    expect(hook(9, { subagent: { id: "c107cb", type: "Plan" } }).endpoint.address).toBe("me/chief-plan-c107")
-    expect(core.whoami(before.id).address).toBe("me/claude-app-explore-aceb")
+    expect(hook(9, { subagent: { id: "c107cb", type: "Plan" } }).endpoint.address).toBe("local/chief-plan-c107")
+    expect(core.whoami(before.id).address).toBe("local/claude-app-explore-aceb")
   })
 
   test("a subagent whose short handle another's offline endpoint holds gets a suffix instead of taking it over", () => {
@@ -171,7 +171,7 @@ describe("subagent endpoints", () => {
     clock.now += 3600_000
     hook(9)
     const second = hook(9, { subagent: { id: "aceb02", type: "Explore" } }).endpoint
-    expect(second).toMatchObject({ address: "me/claude-app-explore-aceb-2" })
+    expect(second).toMatchObject({ address: "local/claude-app-explore-aceb-2" })
     expect(second.id).not.toBe(first.id)
     expect(hook(9, { subagent: { id: "aceb01", type: "Explore" } }).endpoint.id).toBe(first.id)
   })
@@ -188,7 +188,7 @@ describe("subagent titles", () => {
     expect(core.whoami(sub.id).title).toBe("Map the broker")
     expect(core.subagentTitle(root.id, { id: "f00d42", title: "Review the parser" }, HOOK)).toBeNull()
     const later = hook(9, { subagent: { id: "f00d42", type: "general-purpose" } }).endpoint
-    expect(later).toMatchObject({ address: "me/claude-app-gp-f00d", title: "Review the parser" })
+    expect(later).toMatchObject({ address: "local/claude-app-gp-f00d", title: "Review the parser" })
     expect(hook(9).endpoint.title).toBeNull()
   })
 
@@ -232,7 +232,7 @@ describe("--as from inside the tree", () => {
     core.disconnect(second.id)
     expect(as(core, "kid", [32, 9]).id).toBe(first.id)
     expect(core.whoami(first.id).status).toMatchObject({ state: "working", note: "on it" })
-    expect(core.group(HUMAN, { action: "show", name: "kq" })).toMatchObject({ owner: "me/kid" })
+    expect(core.group(HUMAN, { action: "show", name: "kq" })).toMatchObject({ owner: "local/kid" })
     expect(resets()).toEqual([])
   })
 
@@ -243,8 +243,8 @@ describe("--as from inside the tree", () => {
     core.group({ kind: "endpoint", id: kid.id, auth: "session" }, { action: "create", name: "kq" })
     core.disconnect(kid.id)
     expect(as(core, "kid", [35, 20, 15, 9]).id).toBe(kid.id)
-    expect(resets().map((row) => [row.detail.target, row.detail.reason])).toEqual([["me/kid", "another process took over the endpoint"]])
-    expect(core.group(HUMAN, { action: "show", name: "kq" })).not.toMatchObject({ owner: "me/kid" })
+    expect(resets().map((row) => [row.detail.target, row.detail.reason])).toEqual([["local/kid", "another process took over the endpoint"]])
+    expect(core.group(HUMAN, { action: "show", name: "kq" })).not.toMatchObject({ owner: "local/kid" })
     core.disconnect(kid.id)
     expect(core.claim({ handle: "kid", exact: true, harness: "cli", lineage: [key(36), key(9)] }).endpoint.id).toBe(kid.id)
     expect(resets()).toHaveLength(2)
@@ -262,7 +262,7 @@ describe("--as from inside the tree", () => {
     expect(failure(() => as(core, "kid", [50, 20, 15, 9])).code).toBe("unauthorized")
     expect(failure(() => as(core, "claude-app", [50, 20, 15, 9])).code).toBe("unauthorized")
     expect(failure(() => as(core, "claude-app", [51, 21, 9])).code).toBe("unauthorized")
-    expect(core.whoami(root.id).address).toBe("me/claude-app")
+    expect(core.whoami(root.id).address).toBe("local/claude-app")
     expect(resets()).toEqual([])
   })
 
@@ -276,7 +276,11 @@ describe("--as from inside the tree", () => {
     const lead = shim("lead", 20, { grant: core.grant(self(root.id), { name: "lead" }).token }).endpoint
     const sib = shim("sib", 30, { grant: core.grant(self(root.id), { name: "sib" }).token }).endpoint
     const kid = shim("kid", 40, { grant: core.grant(self(lead.id), { name: "kid" }).token }).endpoint
-    expect([core.whoami(lead.id).parent, core.whoami(sib.id).parent, core.whoami(kid.id).parent]).toEqual(["me/claude-app", "me/claude-app", "me/lead"])
+    expect([core.whoami(lead.id).parent, core.whoami(sib.id).parent, core.whoami(kid.id).parent]).toEqual([
+      "local/claude-app",
+      "local/claude-app",
+      "local/lead",
+    ])
     const tries = () =>
       [
         ["claude-app", [41, 40, 39]],
@@ -290,10 +294,10 @@ describe("--as from inside the tree", () => {
     clock.now += (LIMITS.hookIdleS + 1) * 1000
     expect(core.whoami(root.id).presence).toBe("offline")
     expect(tries()).toEqual(Array(5).fill("unauthorized"))
-    expect(core.whoami(root.id).address).toBe("me/claude-app")
-    expect(core.whoami(sib.id).address).toBe("me/sib")
+    expect(core.whoami(root.id).address).toBe("local/claude-app")
+    expect(core.whoami(sib.id).address).toBe("local/sib")
     const fresh = as(core, "lead-placeholder", [41, 40, 39])
-    expect(fresh).toMatchObject({ parent: "me/kid", depth: 3 })
+    expect(fresh).toMatchObject({ parent: "local/kid", depth: 3 })
     expect(resets()).toEqual([])
   })
 
@@ -307,7 +311,7 @@ describe("--as from inside the tree", () => {
     expect(w.parent).toBe(root.address)
     core.disconnect(w.id)
     expect(as(core, "w", [33, 9]).id).toBe(w.id)
-    expect(resets().map((row) => row.detail.target)).toEqual(["me/solo", "me/w"])
+    expect(resets().map((row) => row.detail.target)).toEqual(["local/solo", "local/w"])
     core.disconnect(w.id)
     expect(as(core, "w", [34, 9]).id).toBe(w.id)
     expect(resets()).toHaveLength(2)
@@ -330,14 +334,14 @@ describe("message ids", () => {
     const one = core.send(a.id, { to: "b", body: "one" })
     const unseen = failure(() => core.delivered(b.id, "last"))
     expect(unseen.code).toBe("invalid_params")
-    expect(unseen.message).toBe(`a newer message arrived from me/a (${shortId(one.id)}); read it first or name the id`)
+    expect(unseen.message).toBe(`a newer message arrived from local/a (${shortId(one.id)}); read it first or name the id`)
     core.ack(
       b.id,
       core.inbox(b.id).map((m) => m.seq),
     )
     expect(core.delivered(b.id, "last")?.id).toBe(one.id)
     const two = core.send(c.id, { to: "b", body: "two" })
-    expect(failure(() => core.delivered(b.id, "last")).message).toContain("from me/c")
+    expect(failure(() => core.delivered(b.id, "last")).message).toContain("from local/c")
     const { offered, hold } = core.inject(b.id)
     core.injected(offered, hold)
     expect(core.delivered(b.id, "last")?.id).toBe(two.id)
@@ -392,9 +396,9 @@ describe("group names", () => {
     const loner = core.claim({ handle: "loner", harness: "codex", process: key(4), lineage: [key(4)] }).endpoint
     core.rulesSet({ kind: "endpoint", id: loner.id, auth: "session" }, { scope: "none" })
     core.group({ kind: "endpoint", id: a.id, auth: "session" }, { action: "create", name: "team" })
-    expect(failure(() => core.group(HUMAN, { action: "create", name: "team" })).message).toBe("group team is owned by me/a; pick another name")
+    expect(failure(() => core.group(HUMAN, { action: "create", name: "team" })).message).toBe("group team is owned by local/a; pick another name")
     expect(failure(() => core.group({ kind: "endpoint", id: kid.id, auth: "session" }, { action: "create", name: "team" })).message).toBe(
-      "group team is owned by me/a; pick another name",
+      "group team is owned by local/a; pick another name",
     )
     expect(failure(() => core.group({ kind: "endpoint", id: loner.id, auth: "session" }, { action: "create", name: "team" })).message).toBe(
       "group team is owned by another endpoint; pick another name",

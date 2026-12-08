@@ -108,7 +108,7 @@ test("server hooks use supplied process starts and confine file access", async (
       client.close()
     }
     expect(lookups).toBe(0)
-    expect(broker.core.list().find((endpoint) => endpoint.address === "me/snapshot")?.harness).toBe("codex")
+    expect(broker.core.list().find((endpoint) => endpoint.address === "local/snapshot")?.harness).toBe("codex")
     for (const file of [join(dir, "conversation"), join(root, "outside")]) {
       const client = await RelayClient.connect(broker.socket)
       try {

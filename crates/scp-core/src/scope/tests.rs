@@ -16,7 +16,7 @@ fn entries(list: &[&str]) -> Vec<ScopeEntry> {
 fn node(id: &str, ancestors: &[&str]) -> ScopeNode {
     ScopeNode {
         id: id.into(),
-        address: format!("me/{id}"),
+        address: format!("local/{id}"),
         subject: PolicySubject {
             handle: id.into(),
             harness: Some("cli".into()),
@@ -357,14 +357,17 @@ fn default_reach_and_unlisted_direction() {
     let root = node("other", &[]);
     let child = node("x", &["other"]);
     let world = World::default();
-    assert_eq!(admits(&world, &e, In, &child, None).why, "in(me/e) is open");
+    assert_eq!(
+        admits(&world, &e, In, &child, None).why,
+        "in(local/e) is open"
+    );
     assert_eq!(
         admits(&world, &e, Out, &root, None).why,
-        "out(me/e) has the default reach"
+        "out(local/e) has the default reach"
     );
     assert_eq!(
         admits(&world, &e, Out, &child, None).why,
-        format!("out(me/e) {BEYOND}")
+        format!("out(local/e) {BEYOND}")
     );
     assert!(is_root(&root));
     let mut unplaced = root.clone();
@@ -375,11 +378,11 @@ fn default_reach_and_unlisted_direction() {
     assert!(has_scope(&e));
     assert_eq!(
         admits(&world, &e, Out, &root, None).why,
-        "out(me/e) admits only its own fleet"
+        "out(local/e) admits only its own fleet"
     );
     assert_eq!(
         admits(&world, &e, Out, &node("s", &["r"]), None).why,
-        "out(me/e) has no list"
+        "out(local/e) has no list"
     );
     let mut human = node("human", &[]);
     human.subject.scope = None;
@@ -400,7 +403,7 @@ fn own_rules_and_caps_intersect() {
         admits(&world, &e, Out, &sibling, None),
         Admission {
             ok: true,
-            why: "out(me/e) admits me/s by tree:siblings (your own rules)".into(),
+            why: "out(local/e) admits local/s by tree:siblings (your own rules)".into(),
             by: Some(strings(&["tree:siblings"]))
         }
     );
@@ -417,7 +420,7 @@ fn own_rules_and_caps_intersect() {
     );
     assert_eq!(
         admitted.why,
-        "out(me/e) admits me/s by tree:siblings (your own rules), by ep:s via the human (a limit set by the human)"
+        "out(local/e) admits local/s by tree:siblings (your own rules), by ep:s via the human (a limit set by the human)"
     );
     e.rules.out = Some(vec![]);
     assert_eq!(
@@ -441,7 +444,7 @@ fn cross_fleet_requires_leaving_and_widening_in_every_list() {
     assert!(admits(&world, &e, Out, &root, None).ok);
     assert_eq!(
         admits(&world, &e, Out, &child, None).why,
-        format!("out(me/e) {BEYOND}")
+        format!("out(local/e) {BEYOND}")
     );
     e.rules.out = None;
     e.caps.caps.push(cap("human", Out, &["*"]));
@@ -668,7 +671,7 @@ fn decision_reasons_and_bypasses() {
         ScopeDecision {
             allowed: true,
             dir: None,
-            reasons: strings(&["out(me/a) has the default reach", "in(me/b) is open"]),
+            reasons: strings(&["out(local/a) has the default reach", "in(local/b) is open"]),
             admitted: Some(vec![])
         }
     );
@@ -689,7 +692,7 @@ fn decision_reasons_and_bypasses() {
     assert_eq!(
         no.reasons,
         strings(&[
-            "out(me/a) admits me/b by ep:b (a's own rules)",
+            "out(local/a) admits local/b by ep:b (a's own rules)",
             "your own rules limit who may message you to nobody; widen them with swarm rules set --in ep:a"
         ])
     );
@@ -705,14 +708,14 @@ fn decision_reasons_and_bypasses() {
                 solicited: true,
                 ..opts
             },
-            "a reply to me/b's message in its thread",
+            "a reply to local/b's message in its thread",
         ),
         (
             ScopeDecisionOptions {
                 linked: true,
                 ..opts
             },
-            "me/a and me/b are parent and child across machines",
+            "local/a and local/b are parent and child across machines",
         ),
     ] {
         assert_eq!(
@@ -755,7 +758,7 @@ fn decision_reasons_and_bypasses() {
     b.human = None;
     assert_eq!(
         scope_decision(&world, &root, &b, opts).reasons,
-        strings(&["me/r is an ancestor of me/b: scopes never stop it"])
+        strings(&["local/r is an ancestor of local/b: scopes never stop it"])
     );
     assert!(
         !scope_decision(
@@ -780,17 +783,17 @@ fn refusal_setter_names_and_inherited_limits() {
     e.caps.caps.push(cap("inherited", Out, &[]));
     assert_eq!(
         admits(&world, &e, Out, &x, None).why,
-        "your messages reach only what me/p (your parent) reaches, an inherited limit; widen with swarm rules widen e --out ep:x"
+        "your messages reach only what local/p (your parent) reaches, an inherited limit; widen with swarm rules widen e --out ep:x"
     );
     e.caps.caps[0].dir = In;
     assert_eq!(
         admits(&world, &e, In, &x, None).why,
-        "only what me/p (your parent) reaches may message you, an inherited limit; widen with swarm rules widen e --in ep:x"
+        "only what local/p (your parent) reaches may message you, an inherited limit; widen with swarm rules widen e --in ep:x"
     );
     e.caps.caps[0].by = "r".into();
     assert_eq!(
         admits(&world, &e, In, &x, None).why,
-        "me/r (your ancestor) limits who may message you to nobody; widen with swarm rules widen e --in ep:x"
+        "local/r (your ancestor) limits who may message you to nobody; widen with swarm rules widen e --in ep:x"
     );
     world.viewer = Some("r".into());
     assert_eq!(
@@ -1048,7 +1051,7 @@ fn example_fleet_message_matrix() {
     human.subject.scope = None;
     human.subject.kind = "human".into();
     human.human = Some(true);
-    human.address = "me/".into();
+    human.address = "local/".into();
     all.push(human);
     world.nodes = all.into_iter().map(|n| (n.id.clone(), n)).collect();
     let columns = [
@@ -1209,7 +1212,7 @@ fn pinned_groups_leave_fleets_but_only_authorized_lists_widen() {
     assert!(admits(&world, &e, Out, &root, None).ok);
     assert_eq!(
         admits(&world, &e, Out, &child, None).why,
-        format!("out(me/e) {BEYOND}")
+        format!("out(local/e) {BEYOND}")
     );
     world.identity(true, false);
     assert!(admits(&world, &e, Out, &root, None).ok);

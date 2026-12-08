@@ -27,7 +27,7 @@ test.skipIf(!supported)(
       expect(result.status, result.stderr).toBe(0)
       return result
     }
-    expect(swarm("whoami", "--as", "peer").stdout).toStartWith("me/peer (agent, cli)")
+    expect(swarm("whoami", "--as", "peer").stdout).toStartWith("local/peer (agent, cli)")
     swarm("send", "--as", "smoke", "peer", "ping")
     const inbox = JSON.parse(swarm("inbox", "--as", "peer", "--json").stdout) as { messages: { body: { text: string } }[] }
     expect(inbox.messages.map((m) => m.body.text)).toEqual(["ping"])
@@ -54,7 +54,7 @@ test.skipIf(!supported)(
     `
     const result = spawnSync(node!, ["-e", parent], { env, encoding: "utf8", timeout: 60_000 })
     const { code, out } = JSON.parse(result.stdout) as { code: number; out: string }
-    expect([code, out]).toEqual([0, expect.stringMatching(/^me\/peer \(agent, cli\)[\s\S]*\nafter\n$/)])
+    expect([code, out]).toEqual([0, expect.stringMatching(/^local\/peer \(agent, cli\)[\s\S]*\nafter\n$/)])
   },
   180_000,
 )

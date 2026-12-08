@@ -45,7 +45,7 @@
       "fleet": [
         {
           "id": "ep_me",
-          "address": "me/",
+          "address": "local/",
           "kind": "human",
           "harness": "human",
           "cwd": null,
@@ -55,8 +55,8 @@
           "status": null
         },
         {
-          "id": "ep_me/lead",
-          "address": "me/lead",
+          "id": "ep_local/lead",
+          "address": "local/lead",
           "kind": "agent",
           "harness": "codex",
           "cwd": "/home/u/src/app",
@@ -76,8 +76,8 @@
           "wake": "spawn"
         },
         {
-          "id": "ep_me/kid",
-          "address": "me/kid",
+          "id": "ep_local/kid",
+          "address": "local/kid",
           "kind": "agent",
           "harness": "codex",
           "cwd": "/home/u",
@@ -88,7 +88,7 @@
             "state": "blocked",
             "note": "ci red"
           },
-          "parent": "me/lead",
+          "parent": "local/lead",
           "wake": null,
           "scope": "tree",
           "runner": {
@@ -97,8 +97,8 @@
           }
         },
         {
-          "id": "ep_me/grandkid",
-          "address": "me/grandkid",
+          "id": "ep_local/grandkid",
+          "address": "local/grandkid",
           "kind": "agent",
           "harness": "claude-code",
           "cwd": null,
@@ -109,13 +109,13 @@
             "state": "waiting",
             "note": ""
           },
-          "parent": "me/kid",
+          "parent": "local/kid",
           "wake": null,
           "peekable": "local"
         },
         {
-          "id": "ep_me/w_1",
-          "address": "me/w_1",
+          "id": "ep_local/w_1",
+          "address": "local/w_1",
           "kind": "agent",
           "harness": "claude-code",
           "cwd": null,
@@ -132,8 +132,8 @@
           "wake": null
         },
         {
-          "id": "ep_me/w-2",
-          "address": "me/w-2",
+          "id": "ep_local/w-2",
+          "address": "local/w-2",
           "kind": "agent",
           "harness": "claude-code",
           "cwd": "/elsewhere",
@@ -145,8 +145,8 @@
           "wake": null
         },
         {
-          "id": "ep_me/Zed",
-          "address": "me/Zed",
+          "id": "ep_local/Zed",
+          "address": "local/Zed",
           "kind": "agent",
           "harness": "grok",
           "cwd": null,
@@ -163,8 +163,8 @@
           "wake": null
         },
         {
-          "id": "ep_me/old",
-          "address": "me/old",
+          "id": "ep_local/old",
+          "address": "local/old",
           "kind": "agent",
           "harness": "codex",
           "cwd": null,
@@ -177,8 +177,8 @@
           "historic": true
         },
         {
-          "id": "ep_me/far",
-          "address": "me/far",
+          "id": "ep_local/far",
+          "address": "local/far",
           "kind": "agent",
           "harness": "pi",
           "cwd": null,
@@ -188,12 +188,12 @@
           "title": null,
           "presence": "online",
           "status": null,
-          "parent": "me/far",
+          "parent": "local/far",
           "wake": null
         },
         {
-          "id": "ep_me/loop-a",
-          "address": "me/loop-a",
+          "id": "ep_local/loop-a",
+          "address": "local/loop-a",
           "kind": "agent",
           "harness": "codex",
           "cwd": null,
@@ -201,12 +201,12 @@
           "title": null,
           "presence": "online",
           "status": null,
-          "parent": "me/loop-b",
+          "parent": "local/loop-b",
           "wake": null
         },
         {
-          "id": "ep_me/loop-b",
-          "address": "me/loop-b",
+          "id": "ep_local/loop-b",
+          "address": "local/loop-b",
           "kind": "agent",
           "harness": "codex",
           "cwd": null,
@@ -214,71 +214,71 @@
           "title": null,
           "presence": "online",
           "status": null,
-          "parent": "me/loop-a",
+          "parent": "local/loop-a",
           "wake": null
         }
       ],
       "me": null,
       "endpoints": [
-        "ADDRESS          TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         PEEK   RUNNER",
-        "me/                                 offline                -",
+        "ADDRESS             TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         PEEK   RUNNER",
+        "local/                                 offline                -",
         "laptop",
         "  claude-code",
-        "    me/grandkid                     idle (next turn)       turn   waiting                                                       local",
-        "    me/w_1       日本語                online                 turn   waiting: \"review\"             lane=a",
-        "    me/w-2                          hibernated (wakeable)  turn   -                                                 /elsewhere",
+        "    local/grandkid                     idle (next turn)       turn   waiting                                                       local",
+        "    local/w_1       日本語                online                 turn   waiting: \"review\"             lane=a",
+        "    local/w-2                          hibernated (wakeable)  turn   -                                                 /elsewhere",
         "  codex",
-        "    me/lead      Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
-        "    me/kid                          online                 turn   blocked: \"ci red\"                                 ~                  tmux  attach: tmux attach -t kid",
-        "    me/old                          offline                turn   -",
-        "    me/loop-a                       online                 turn   -",
-        "    me/loop-b                       online                 turn   -",
+        "    local/lead      Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
+        "    local/kid                          online                 turn   blocked: \"ci red\"                                 ~                  tmux  attach: tmux attach -t kid",
+        "    local/old                          offline                turn   -",
+        "    local/loop-a                       online                 turn   -",
+        "    local/loop-b                       online                 turn   -",
         "Apex",
         "  pi",
-        "    me/far                          online                 turn   -",
+        "    local/far                          online                 turn   -",
         "desk",
         "  grok",
-        "    me/Zed                          offline                turn   done: \"x\""
+        "    local/Zed                          offline                turn   done: \"x\""
       ],
       "tree": [
-        "ADDRESS          SCOPE  TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         RUNNER",
-        "me/                                        offline                -",
-        "me/lead          open   Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
-        "  me/kid         tree                      online                 turn   blocked: \"ci red\"                                 ~           tmux  attach: tmux attach -t kid",
-        "    me/grandkid  open                      idle (next turn)       turn   waiting",
-        "me/w_1           open   日本語                online                 turn   waiting: \"review\"             lane=a",
-        "me/w-2           open                      hibernated (wakeable)  turn   -                                                 /elsewhere",
-        "me/Zed           open                      offline                turn   done: \"x\"",
-        "me/old           open                      offline                turn   -",
-        "me/far           open                      online                 turn   -"
+        "ADDRESS             SCOPE  TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         RUNNER",
+        "local/                                        offline                -",
+        "local/lead          open   Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
+        "  local/kid         tree                      online                 turn   blocked: \"ci red\"                                 ~           tmux  attach: tmux attach -t kid",
+        "    local/grandkid  open                      idle (next turn)       turn   waiting",
+        "local/w_1           open   日本語                online                 turn   waiting: \"review\"             lane=a",
+        "local/w-2           open                      hibernated (wakeable)  turn   -                                                 /elsewhere",
+        "local/Zed           open                      offline                turn   done: \"x\"",
+        "local/old           open                      offline                turn   -",
+        "local/far           open                      online                 turn   -"
       ],
       "unlisted": {
         "shown": [
-          "me/",
-          "me/lead",
-          "me/kid",
-          "me/grandkid",
-          "me/w_1",
-          "me/w-2",
-          "me/far",
-          "me/loop-a",
-          "me/loop-b"
+          "local/",
+          "local/lead",
+          "local/kid",
+          "local/grandkid",
+          "local/w_1",
+          "local/w-2",
+          "local/far",
+          "local/loop-a",
+          "local/loop-b"
         ],
         "hidden": 1,
         "historic": 1
       },
       "unspawned": [
-        "me/Zed",
-        "me/old",
-        "me/w-2",
-        "me/w_1"
+        "local/Zed",
+        "local/old",
+        "local/w-2",
+        "local/w_1"
       ]
     },
     {
       "fleet": [
         {
           "id": "ep_me",
-          "address": "me/",
+          "address": "local/",
           "kind": "human",
           "harness": "human",
           "cwd": null,
@@ -288,8 +288,8 @@
           "status": null
         },
         {
-          "id": "ep_me/lead",
-          "address": "me/lead",
+          "id": "ep_local/lead",
+          "address": "local/lead",
           "kind": "agent",
           "harness": "codex",
           "cwd": "/home/u/src/app",
@@ -309,8 +309,8 @@
           "wake": "spawn"
         },
         {
-          "id": "ep_me/kid",
-          "address": "me/kid",
+          "id": "ep_local/kid",
+          "address": "local/kid",
           "kind": "agent",
           "harness": "codex",
           "cwd": "/home/u",
@@ -321,7 +321,7 @@
             "state": "blocked",
             "note": "ci red"
           },
-          "parent": "me/lead",
+          "parent": "local/lead",
           "wake": null,
           "scope": "tree",
           "runner": {
@@ -330,8 +330,8 @@
           }
         },
         {
-          "id": "ep_me/grandkid",
-          "address": "me/grandkid",
+          "id": "ep_local/grandkid",
+          "address": "local/grandkid",
           "kind": "agent",
           "harness": "claude-code",
           "cwd": null,
@@ -342,13 +342,13 @@
             "state": "waiting",
             "note": ""
           },
-          "parent": "me/kid",
+          "parent": "local/kid",
           "wake": null,
           "peekable": "local"
         },
         {
-          "id": "ep_me/w_1",
-          "address": "me/w_1",
+          "id": "ep_local/w_1",
+          "address": "local/w_1",
           "kind": "agent",
           "harness": "claude-code",
           "cwd": null,
@@ -365,8 +365,8 @@
           "wake": null
         },
         {
-          "id": "ep_me/w-2",
-          "address": "me/w-2",
+          "id": "ep_local/w-2",
+          "address": "local/w-2",
           "kind": "agent",
           "harness": "claude-code",
           "cwd": "/elsewhere",
@@ -378,8 +378,8 @@
           "wake": null
         },
         {
-          "id": "ep_me/Zed",
-          "address": "me/Zed",
+          "id": "ep_local/Zed",
+          "address": "local/Zed",
           "kind": "agent",
           "harness": "grok",
           "cwd": null,
@@ -396,8 +396,8 @@
           "wake": null
         },
         {
-          "id": "ep_me/old",
-          "address": "me/old",
+          "id": "ep_local/old",
+          "address": "local/old",
           "kind": "agent",
           "harness": "codex",
           "cwd": null,
@@ -410,8 +410,8 @@
           "historic": true
         },
         {
-          "id": "ep_me/far",
-          "address": "me/far",
+          "id": "ep_local/far",
+          "address": "local/far",
           "kind": "agent",
           "harness": "pi",
           "cwd": null,
@@ -421,12 +421,12 @@
           "title": null,
           "presence": "online",
           "status": null,
-          "parent": "me/far",
+          "parent": "local/far",
           "wake": null
         },
         {
-          "id": "ep_me/loop-a",
-          "address": "me/loop-a",
+          "id": "ep_local/loop-a",
+          "address": "local/loop-a",
           "kind": "agent",
           "harness": "codex",
           "cwd": null,
@@ -434,12 +434,12 @@
           "title": null,
           "presence": "online",
           "status": null,
-          "parent": "me/loop-b",
+          "parent": "local/loop-b",
           "wake": null
         },
         {
-          "id": "ep_me/loop-b",
-          "address": "me/loop-b",
+          "id": "ep_local/loop-b",
+          "address": "local/loop-b",
           "kind": "agent",
           "harness": "codex",
           "cwd": null,
@@ -447,13 +447,13 @@
           "title": null,
           "presence": "online",
           "status": null,
-          "parent": "me/loop-a",
+          "parent": "local/loop-a",
           "wake": null
         }
       ],
       "me": {
-        "id": "ep_me/kid",
-        "address": "me/kid",
+        "id": "ep_local/kid",
+        "address": "local/kid",
         "kind": "agent",
         "harness": "codex",
         "cwd": "/home/u",
@@ -464,7 +464,7 @@
           "state": "blocked",
           "note": "ci red"
         },
-        "parent": "me/lead",
+        "parent": "local/lead",
         "wake": null,
         "scope": "tree",
         "runner": {
@@ -473,65 +473,65 @@
         }
       },
       "endpoints": [
-        "ADDRESS           TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         PEEK   RUNNER",
-        "me/                                  offline                -",
+        "ADDRESS              TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         PEEK   RUNNER",
+        "local/                                  offline                -",
         "laptop",
         "  claude-code",
-        "    me/grandkid                      idle (next turn)       turn   waiting                                                       local",
-        "    me/w_1        日本語                online                 turn   waiting: \"review\"             lane=a",
-        "    me/w-2                           hibernated (wakeable)  turn   -                                                 /elsewhere",
+        "    local/grandkid                      idle (next turn)       turn   waiting                                                       local",
+        "    local/w_1        日本語                online                 turn   waiting: \"review\"             lane=a",
+        "    local/w-2                           hibernated (wakeable)  turn   -                                                 /elsewhere",
         "  codex",
-        "    me/lead       Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
-        "    me/kid (you)                     online                 turn   blocked: \"ci red\"                                 ~                  tmux  attach: tmux attach -t kid",
-        "    me/old                           offline                turn   -",
-        "    me/loop-a                        online                 turn   -",
-        "    me/loop-b                        online                 turn   -",
+        "    local/lead       Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
+        "    local/kid (you)                     online                 turn   blocked: \"ci red\"                                 ~                  tmux  attach: tmux attach -t kid",
+        "    local/old                           offline                turn   -",
+        "    local/loop-a                        online                 turn   -",
+        "    local/loop-b                        online                 turn   -",
         "Apex",
         "  pi",
-        "    me/far                           online                 turn   -",
+        "    local/far                           online                 turn   -",
         "desk",
         "  grok",
-        "    me/Zed                           offline                turn   done: \"x\""
+        "    local/Zed                           offline                turn   done: \"x\""
       ],
       "tree": [
-        "ADDRESS          SCOPE  TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         RUNNER",
-        "me/                                        offline                -",
-        "me/lead          open   Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
-        "  me/kid (you)   tree                      online                 turn   blocked: \"ci red\"                                 ~           tmux  attach: tmux attach -t kid",
-        "    me/grandkid  open                      idle (next turn)       turn   waiting",
-        "me/w_1           open   日本語                online                 turn   waiting: \"review\"             lane=a",
-        "me/w-2           open                      hibernated (wakeable)  turn   -                                                 /elsewhere",
-        "me/Zed           open                      offline                turn   done: \"x\"",
-        "me/old           open                      offline                turn   -",
-        "me/far           open                      online                 turn   -"
+        "ADDRESS             SCOPE  TITLE              PRESENCE               WAKE   STATUS                        LABELS              CWD         RUNNER",
+        "local/                                        offline                -",
+        "local/lead          open   Lead — ünïcode 😀  online                 spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
+        "  local/kid (you)   tree                      online                 turn   blocked: \"ci red\"                                 ~           tmux  attach: tmux attach -t kid",
+        "    local/grandkid  open                      idle (next turn)       turn   waiting",
+        "local/w_1           open   日本語                online                 turn   waiting: \"review\"             lane=a",
+        "local/w-2           open                      hibernated (wakeable)  turn   -                                                 /elsewhere",
+        "local/Zed           open                      offline                turn   done: \"x\"",
+        "local/old           open                      offline                turn   -",
+        "local/far           open                      online                 turn   -"
       ],
       "unlisted": {
         "shown": [
-          "me/",
-          "me/lead",
-          "me/kid",
-          "me/grandkid",
-          "me/w_1",
-          "me/w-2",
-          "me/far",
-          "me/loop-a",
-          "me/loop-b"
+          "local/",
+          "local/lead",
+          "local/kid",
+          "local/grandkid",
+          "local/w_1",
+          "local/w-2",
+          "local/far",
+          "local/loop-a",
+          "local/loop-b"
         ],
         "hidden": 1,
         "historic": 1
       },
       "unspawned": [
-        "me/Zed",
-        "me/old",
-        "me/w-2",
-        "me/w_1"
+        "local/Zed",
+        "local/old",
+        "local/w-2",
+        "local/w_1"
       ]
     },
     {
       "fleet": [
         {
           "id": "ep_me",
-          "address": "me/",
+          "address": "local/",
           "kind": "human",
           "harness": "human",
           "cwd": null,
@@ -541,8 +541,8 @@
           "status": null
         },
         {
-          "id": "ep_me/lead",
-          "address": "me/lead",
+          "id": "ep_local/lead",
+          "address": "local/lead",
           "kind": "agent",
           "harness": "codex",
           "cwd": "/home/u/src/app",
@@ -562,8 +562,8 @@
           "wake": "spawn"
         },
         {
-          "id": "ep_me/kid",
-          "address": "me/kid",
+          "id": "ep_local/kid",
+          "address": "local/kid",
           "kind": "agent",
           "harness": "codex",
           "cwd": "/home/u",
@@ -574,7 +574,7 @@
             "state": "blocked",
             "note": "ci red"
           },
-          "parent": "me/lead",
+          "parent": "local/lead",
           "wake": null,
           "scope": "tree",
           "runner": {
@@ -585,7 +585,7 @@
       ],
       "me": {
         "id": "ep_me",
-        "address": "me/",
+        "address": "local/",
         "kind": "human",
         "harness": "human",
         "cwd": null,
@@ -595,24 +595,24 @@
         "status": null
       },
       "endpoints": [
-        "ADDRESS      TITLE              PRESENCE  WAKE   STATUS                        LABELS              CWD        RUNNER",
-        "me/ (you)                       offline   -",
+        "ADDRESS         TITLE              PRESENCE  WAKE   STATUS                        LABELS              CWD        RUNNER",
+        "local/ (you)                       offline   -",
         "laptop",
         "  codex",
-        "    me/lead  Lead — ünïcode 😀  online    spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
-        "    me/kid                      online    turn   blocked: \"ci red\"                                 ~          tmux  attach: tmux attach -t kid"
+        "    local/lead  Lead — ünïcode 😀  online    spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
+        "    local/kid                      online    turn   blocked: \"ci red\"                                 ~          tmux  attach: tmux attach -t kid"
       ],
       "tree": [
-        "ADDRESS    SCOPE  TITLE              PRESENCE  WAKE   STATUS                        LABELS              CWD        RUNNER",
-        "me/ (you)                            offline   -",
-        "me/lead    open   Lead — ünïcode 😀  online    spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
-        "  me/kid   tree                      online    turn   blocked: \"ci red\"                                 ~          tmux  attach: tmux attach -t kid"
+        "ADDRESS       SCOPE  TITLE              PRESENCE  WAKE   STATUS                        LABELS              CWD        RUNNER",
+        "local/ (you)                            offline   -",
+        "local/lead    open   Lead — ünïcode 😀  online    spawn  working: \"fix \\\"it\\\" \\\\ now\"  10=x,role=lead,a=b  ~/src/app",
+        "  local/kid   tree                      online    turn   blocked: \"ci red\"                                 ~          tmux  attach: tmux attach -t kid"
       ],
       "unlisted": {
         "shown": [
-          "me/",
-          "me/lead",
-          "me/kid"
+          "local/",
+          "local/lead",
+          "local/kid"
         ],
         "hidden": 0,
         "historic": 0
@@ -623,7 +623,7 @@
       "fleet": [
         {
           "id": "ep_me",
-          "address": "me/",
+          "address": "local/",
           "kind": "human",
           "harness": "human",
           "cwd": null,
@@ -636,15 +636,15 @@
       "me": null,
       "endpoints": [
         "ADDRESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD",
-        "me/             offline   -"
+        "local/          offline   -"
       ],
       "tree": [
         "ADDRESS  SCOPE  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD",
-        "me/                    offline   -"
+        "local/                 offline   -"
       ],
       "unlisted": {
         "shown": [
-          "me/"
+          "local/"
         ],
         "hidden": 0,
         "historic": 0
@@ -658,7 +658,7 @@
         "endpoints": [
           {
             "id": "ep_me",
-            "address": "me/",
+            "address": "local/",
             "kind": "human",
             "harness": "human",
             "cwd": null,
@@ -668,8 +668,8 @@
             "status": null
           },
           {
-            "id": "ep_me/lead",
-            "address": "me/lead",
+            "id": "ep_local/lead",
+            "address": "local/lead",
             "kind": "agent",
             "harness": "codex",
             "cwd": "/home/u/src/app",
@@ -689,8 +689,8 @@
             "wake": "spawn"
           },
           {
-            "id": "ep_me/kid",
-            "address": "me/kid",
+            "id": "ep_local/kid",
+            "address": "local/kid",
             "kind": "agent",
             "harness": "codex",
             "cwd": "/home/u",
@@ -701,7 +701,7 @@
               "state": "blocked",
               "note": "ci red"
             },
-            "parent": "me/lead",
+            "parent": "local/lead",
             "wake": null,
             "scope": "tree",
             "runner": {
@@ -710,8 +710,8 @@
             }
           },
           {
-            "id": "ep_me/grandkid",
-            "address": "me/grandkid",
+            "id": "ep_local/grandkid",
+            "address": "local/grandkid",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": null,
@@ -722,13 +722,13 @@
               "state": "waiting",
               "note": ""
             },
-            "parent": "me/kid",
+            "parent": "local/kid",
             "wake": null,
             "peekable": "local"
           },
           {
-            "id": "ep_me/w_1",
-            "address": "me/w_1",
+            "id": "ep_local/w_1",
+            "address": "local/w_1",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": null,
@@ -745,8 +745,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/w-2",
-            "address": "me/w-2",
+            "id": "ep_local/w-2",
+            "address": "local/w-2",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": "/elsewhere",
@@ -758,8 +758,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/Zed",
-            "address": "me/Zed",
+            "id": "ep_local/Zed",
+            "address": "local/Zed",
             "kind": "agent",
             "harness": "grok",
             "cwd": null,
@@ -776,8 +776,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/old",
-            "address": "me/old",
+            "id": "ep_local/old",
+            "address": "local/old",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -790,8 +790,8 @@
             "historic": true
           },
           {
-            "id": "ep_me/far",
-            "address": "me/far",
+            "id": "ep_local/far",
+            "address": "local/far",
             "kind": "agent",
             "harness": "pi",
             "cwd": null,
@@ -801,12 +801,12 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/far",
+            "parent": "local/far",
             "wake": null
           },
           {
-            "id": "ep_me/loop-a",
-            "address": "me/loop-a",
+            "id": "ep_local/loop-a",
+            "address": "local/loop-a",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -814,12 +814,12 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/loop-b",
+            "parent": "local/loop-b",
             "wake": null
           },
           {
-            "id": "ep_me/loop-b",
-            "address": "me/loop-b",
+            "id": "ep_local/loop-b",
+            "address": "local/loop-b",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -827,17 +827,17 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/loop-a",
+            "parent": "local/loop-a",
             "wake": null
           }
         ],
         "activity": [],
         "unread": {
           "10": 1,
-          "me/w-2": 2,
-          "me/kid": 0,
-          "me/Zed": 1,
-          "me/a_b": 3
+          "local/w-2": 2,
+          "local/kid": 0,
+          "local/Zed": 1,
+          "local/a_b": 3
         }
       },
       "me": null,
@@ -850,11 +850,11 @@
         "  pi: 1 no status",
         "",
         "waiting or blocked:",
-        "  me/grandkid waiting",
-        "  me/kid blocked: \"ci red\"",
-        "  me/w_1 waiting: \"review\"",
+        "  local/grandkid waiting",
+        "  local/kid blocked: \"ci red\"",
+        "  local/w_1 waiting: \"review\"",
         "",
-        "unread: 10 1, me/a_b 3, me/w-2 2, me/Zed 1"
+        "unread: 10 1, local/a_b 3, local/w-2 2, local/Zed 1"
       ],
       "quotes": true
     },
@@ -863,7 +863,7 @@
         "endpoints": [
           {
             "id": "ep_me",
-            "address": "me/",
+            "address": "local/",
             "kind": "human",
             "harness": "human",
             "cwd": null,
@@ -873,8 +873,8 @@
             "status": null
           },
           {
-            "id": "ep_me/lead",
-            "address": "me/lead",
+            "id": "ep_local/lead",
+            "address": "local/lead",
             "kind": "agent",
             "harness": "codex",
             "cwd": "/home/u/src/app",
@@ -894,8 +894,8 @@
             "wake": "spawn"
           },
           {
-            "id": "ep_me/kid",
-            "address": "me/kid",
+            "id": "ep_local/kid",
+            "address": "local/kid",
             "kind": "agent",
             "harness": "codex",
             "cwd": "/home/u",
@@ -906,7 +906,7 @@
               "state": "blocked",
               "note": "ci red"
             },
-            "parent": "me/lead",
+            "parent": "local/lead",
             "wake": null,
             "scope": "tree",
             "runner": {
@@ -915,8 +915,8 @@
             }
           },
           {
-            "id": "ep_me/grandkid",
-            "address": "me/grandkid",
+            "id": "ep_local/grandkid",
+            "address": "local/grandkid",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": null,
@@ -927,13 +927,13 @@
               "state": "waiting",
               "note": ""
             },
-            "parent": "me/kid",
+            "parent": "local/kid",
             "wake": null,
             "peekable": "local"
           },
           {
-            "id": "ep_me/w_1",
-            "address": "me/w_1",
+            "id": "ep_local/w_1",
+            "address": "local/w_1",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": null,
@@ -950,8 +950,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/w-2",
-            "address": "me/w-2",
+            "id": "ep_local/w-2",
+            "address": "local/w-2",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": "/elsewhere",
@@ -963,8 +963,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/Zed",
-            "address": "me/Zed",
+            "id": "ep_local/Zed",
+            "address": "local/Zed",
             "kind": "agent",
             "harness": "grok",
             "cwd": null,
@@ -981,8 +981,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/old",
-            "address": "me/old",
+            "id": "ep_local/old",
+            "address": "local/old",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -995,8 +995,8 @@
             "historic": true
           },
           {
-            "id": "ep_me/far",
-            "address": "me/far",
+            "id": "ep_local/far",
+            "address": "local/far",
             "kind": "agent",
             "harness": "pi",
             "cwd": null,
@@ -1006,12 +1006,12 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/far",
+            "parent": "local/far",
             "wake": null
           },
           {
-            "id": "ep_me/loop-a",
-            "address": "me/loop-a",
+            "id": "ep_local/loop-a",
+            "address": "local/loop-a",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -1019,12 +1019,12 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/loop-b",
+            "parent": "local/loop-b",
             "wake": null
           },
           {
-            "id": "ep_me/loop-b",
-            "address": "me/loop-b",
+            "id": "ep_local/loop-b",
+            "address": "local/loop-b",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -1032,15 +1032,15 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/loop-a",
+            "parent": "local/loop-a",
             "wake": null
           }
         ],
         "activity": []
       },
       "me": {
-        "id": "ep_me/kid",
-        "address": "me/kid",
+        "id": "ep_local/kid",
+        "address": "local/kid",
         "kind": "agent",
         "harness": "codex",
         "cwd": "/home/u",
@@ -1051,7 +1051,7 @@
           "state": "blocked",
           "note": "ci red"
         },
-        "parent": "me/lead",
+        "parent": "local/lead",
         "wake": null,
         "scope": "tree",
         "runner": {
@@ -1061,7 +1061,7 @@
       },
       "all": true,
       "lines": [
-        "you: me/kid (agent, codex) online, status blocked: \"ci red\"",
+        "you: local/kid (agent, codex) online, status blocked: \"ci red\"",
         "",
         "agents: 6 online, 1 idle, 1 hibernated, 2 offline",
         "  claude-code: 2 waiting, 1 no status",
@@ -1070,9 +1070,9 @@
         "  pi: 1 no status",
         "",
         "waiting or blocked:",
-        "  me/grandkid waiting",
-        "  me/kid blocked: \"ci red\"",
-        "  me/w_1 waiting: \"review\""
+        "  local/grandkid waiting",
+        "  local/kid blocked: \"ci red\"",
+        "  local/w_1 waiting: \"review\""
       ],
       "quotes": true
     },
@@ -1081,7 +1081,7 @@
         "endpoints": [
           {
             "id": "ep_me",
-            "address": "me/",
+            "address": "local/",
             "kind": "human",
             "harness": "human",
             "cwd": null,
@@ -1095,7 +1095,7 @@
       },
       "me": {
         "id": "ep_me",
-        "address": "me/",
+        "address": "local/",
         "kind": "human",
         "harness": "human",
         "cwd": null,
@@ -1106,7 +1106,7 @@
       },
       "all": false,
       "lines": [
-        "you: me/ (human, human) offline",
+        "you: local/ (human, human) offline",
         "",
         "agents: 0 online, 0 idle, 0 offline"
       ],
@@ -1117,7 +1117,7 @@
         "endpoints": [
           {
             "id": "ep_me",
-            "address": "me/",
+            "address": "local/",
             "kind": "human",
             "harness": "human",
             "cwd": null,
@@ -1127,8 +1127,8 @@
             "status": null
           },
           {
-            "id": "ep_me/lead",
-            "address": "me/lead",
+            "id": "ep_local/lead",
+            "address": "local/lead",
             "kind": "agent",
             "harness": "codex",
             "cwd": "/home/u/src/app",
@@ -1148,8 +1148,8 @@
             "wake": "spawn"
           },
           {
-            "id": "ep_me/kid",
-            "address": "me/kid",
+            "id": "ep_local/kid",
+            "address": "local/kid",
             "kind": "agent",
             "harness": "codex",
             "cwd": "/home/u",
@@ -1160,7 +1160,7 @@
               "state": "blocked",
               "note": "ci red"
             },
-            "parent": "me/lead",
+            "parent": "local/lead",
             "wake": null,
             "scope": "tree",
             "runner": {
@@ -1169,8 +1169,8 @@
             }
           },
           {
-            "id": "ep_me/grandkid",
-            "address": "me/grandkid",
+            "id": "ep_local/grandkid",
+            "address": "local/grandkid",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": null,
@@ -1181,13 +1181,13 @@
               "state": "waiting",
               "note": ""
             },
-            "parent": "me/kid",
+            "parent": "local/kid",
             "wake": null,
             "peekable": "local"
           },
           {
-            "id": "ep_me/w_1",
-            "address": "me/w_1",
+            "id": "ep_local/w_1",
+            "address": "local/w_1",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": null,
@@ -1204,8 +1204,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/w-2",
-            "address": "me/w-2",
+            "id": "ep_local/w-2",
+            "address": "local/w-2",
             "kind": "agent",
             "harness": "claude-code",
             "cwd": "/elsewhere",
@@ -1217,8 +1217,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/Zed",
-            "address": "me/Zed",
+            "id": "ep_local/Zed",
+            "address": "local/Zed",
             "kind": "agent",
             "harness": "grok",
             "cwd": null,
@@ -1235,8 +1235,8 @@
             "wake": null
           },
           {
-            "id": "ep_me/old",
-            "address": "me/old",
+            "id": "ep_local/old",
+            "address": "local/old",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -1249,8 +1249,8 @@
             "historic": true
           },
           {
-            "id": "ep_me/far",
-            "address": "me/far",
+            "id": "ep_local/far",
+            "address": "local/far",
             "kind": "agent",
             "harness": "pi",
             "cwd": null,
@@ -1260,12 +1260,12 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/far",
+            "parent": "local/far",
             "wake": null
           },
           {
-            "id": "ep_me/loop-a",
-            "address": "me/loop-a",
+            "id": "ep_local/loop-a",
+            "address": "local/loop-a",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -1273,12 +1273,12 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/loop-b",
+            "parent": "local/loop-b",
             "wake": null
           },
           {
-            "id": "ep_me/loop-b",
-            "address": "me/loop-b",
+            "id": "ep_local/loop-b",
+            "address": "local/loop-b",
             "kind": "agent",
             "harness": "codex",
             "cwd": null,
@@ -1286,15 +1286,15 @@
             "title": null,
             "presence": "online",
             "status": null,
-            "parent": "me/loop-a",
+            "parent": "local/loop-a",
             "wake": null
           }
         ],
         "activity": []
       },
       "me": {
-        "id": "ep_me/kid",
-        "address": "me/kid",
+        "id": "ep_local/kid",
+        "address": "local/kid",
         "kind": "agent",
         "harness": null,
         "cwd": "/home/u",
@@ -1305,7 +1305,7 @@
           "state": "blocked",
           "note": "ci red"
         },
-        "parent": "me/lead",
+        "parent": "local/lead",
         "wake": null,
         "scope": "tree",
         "runner": {
@@ -1315,7 +1315,7 @@
       },
       "all": false,
       "lines": [
-        "you: me/kid (agent) online \"say \\\"hi\\\"\", status blocked: \"ci red\"",
+        "you: local/kid (agent) online \"say \\\"hi\\\"\", status blocked: \"ci red\"",
         "",
         "agents: 6 online, 1 idle, 1 hibernated, 2 offline",
         "  claude-code: 2 waiting, 1 no status",
@@ -1323,9 +1323,9 @@
         "  pi: 1 no status",
         "",
         "waiting or blocked:",
-        "  me/grandkid waiting",
-        "  me/kid blocked: \"ci red\"",
-        "  me/w_1 waiting: \"review\""
+        "  local/grandkid waiting",
+        "  local/kid blocked: \"ci red\"",
+        "  local/w_1 waiting: \"review\""
       ],
       "quotes": true
     }
@@ -1335,94 +1335,94 @@
       "event": {
         "at": "a while ago",
         "type": "presence",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "presence": "online",
         "harness": "pi"
       },
-      "line": "a while ago me/a is online (pi)"
+      "line": "a while ago local/a is online (pi)"
     },
     {
       "event": {
         "at": "a while ago",
         "type": "presence",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "presence": "offline"
       },
-      "line": "a while ago me/a is offline"
+      "line": "a while ago local/a is offline"
     },
     {
       "event": {
         "at": "a while ago",
         "type": "message",
-        "from": "me/a",
+        "from": "local/a",
         "to": [
-          "me/b",
-          "me/c"
+          "local/b",
+          "local/c"
         ],
         "kind": "ask",
         "id": "msg_1",
         "hop": 2
       },
-      "line": "a while ago me/a -> me/b, me/c ask msg_1 hop 2"
+      "line": "a while ago local/a -> local/b, local/c ask msg_1 hop 2"
     },
     {
       "event": {
         "at": "a while ago",
         "type": "message",
-        "from": "me/a",
+        "from": "local/a",
         "to": [
-          "me/b"
+          "local/b"
         ],
         "kind": "message",
         "id": "msg_2",
         "hop": 0
       },
-      "line": "a while ago me/a -> me/b message msg_2"
+      "line": "a while ago local/a -> local/b message msg_2"
     },
     {
       "event": {
         "at": "a while ago",
         "type": "status",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "status": {
           "state": "waiting",
           "note": "on \"x\""
         }
       },
-      "line": "a while ago me/a status waiting: \"on \\\"x\\\"\""
+      "line": "a while ago local/a status waiting: \"on \\\"x\\\"\""
     },
     {
       "event": {
         "at": "a while ago",
         "type": "status",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "status": null
       },
-      "line": "a while ago me/a status cleared"
+      "line": "a while ago local/a status cleared"
     },
     {
       "event": {
         "at": "a while ago",
         "type": "activity",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "agent": "Plan 9a",
         "kind": "tool",
         "tool": "Edit",
         "summary": "did \\ it"
       },
-      "line": "a while ago me/a [Plan 9a] tool Edit: \"did \\\\ it\""
+      "line": "a while ago local/a [Plan 9a] tool Edit: \"did \\\\ it\""
     },
     {
       "event": {
         "at": "a while ago",
         "type": "activity",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "agent": null,
         "kind": "turn",
         "tool": null,
         "summary": ""
       },
-      "line": "a while ago me/a turn"
+      "line": "a while ago local/a turn"
     },
     {
       "event": {
@@ -1480,13 +1480,13 @@
     "éclair",
     "Éclair",
     "ìo",
+    "local/10",
+    "local/9",
+    "local/a-b",
+    "local/a/b",
+    "local/x",
+    "local/X",
     "me-x",
-    "me/10",
-    "me/9",
-    "me/a-b",
-    "me/a/b",
-    "me/x",
-    "me/X",
     "ñ",
     "Ñu",
     "ö",

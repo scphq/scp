@@ -35,7 +35,7 @@ export function piLaunch(args: string[], env: Env, extension: string): { name?: 
   if (args[i] === "--") i++
   const rest = args.slice(i)
   validateUnder(under, root)
-  name = name?.replace(/^me\//, "")
+  name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`${JSON.stringify(name)} is not a valid agent handle`)
   return {
     ...(name !== undefined ? { name } : {}),

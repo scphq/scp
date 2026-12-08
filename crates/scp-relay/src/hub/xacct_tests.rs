@@ -753,7 +753,7 @@ async fn workers_and_unknown_depth_follow_allowlists() {
 #[tokio::test]
 async fn human_terminal_identity_and_credential_scan() {
     let mut r = linked(None).await;
-    let mirrored=r.hub.call(&r.a,&r.ai,request(10,"mirror",json!({"endpoints":[{"address":"me/","kind":"human","presence":"online","harness":"human"}]})),false).await;
+    let mirrored=r.hub.call(&r.a,&r.ai,request(10,"mirror",json!({"endpoints":[{"address":"local/","kind":"human","presence":"online","harness":"human"}]})),false).await;
     assert!(mirrored["error"].is_null(), "{mirrored}");
     for (tty, address, human) in [(true, "acme/me", true), (false, "acme/laptop/me", false)] {
         let result=r.hub.call(&r.a,&r.ai,request(10,"forward",json!({"from":"","tty":tty,"params":{"to":"beta/desk/root","body":"from human"}})),false).await;

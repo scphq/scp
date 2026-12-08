@@ -20,7 +20,7 @@ brokerSuite("broker peek", (start) => {
     expect(await hook.request("peek_turn", { role: "user", text: "while off" })).toEqual({ stored: false });
     expect(await refusal(other.request("peek", { endpoint: "lane" }))).toBe("not_found");
     expect(await refusal(other.request("peek", { endpoint: "unknown" }))).toBe("not_found");
-    expect(await agent.request("peek_set", { level: "on" })).toEqual({ endpoint: "me/lane", peek: "local" });
+    expect(await agent.request("peek_set", { level: "on" })).toEqual({ endpoint: "local/lane", peek: "local" });
     await hook.request("peek_turn", { role: "user", text: "ship the fix" });
     await hook.request("event", { kind: "tool", tool: "Edit" });
     await hook.request("event", { kind: "tool", tool: "Edit" });
@@ -28,13 +28,13 @@ brokerSuite("broker peek", (start) => {
     await hook.request("peek_turn", { role: "assistant", text: "shipped" });
     await hook.request("event", { kind: "tool", tool: "Read" });
     const seen = await other.request<Peek>("peek", { endpoint: "lane", turns: 2 });
-    expect(seen).toMatchObject({ endpoint: "me/lane", source: "digest", level: "local", recent_tools: ["Read"] });
+    expect(seen).toMatchObject({ endpoint: "local/lane", source: "digest", level: "local", recent_tools: ["Read"] });
     expect(seen.turns.map((turn) => [turn.text, turn.tools])).toEqual([
       ["ship the fix", []],
       ["shipped", ["Edit", "Edit", "Bash"]],
     ]);
-    expect(await agent.request("whoami")).toMatchObject({ peek: "local", peeked_by: [{ by: "me/other", auth: "session", turns: 2 }] });
-    expect(await agent.request("peek_who")).toMatchObject({ peeked_by: [{ by: "me/other" }] });
+    expect(await agent.request("whoami")).toMatchObject({ peek: "local", peeked_by: [{ by: "local/other", auth: "session", turns: 2 }] });
+    expect(await agent.request("peek_who")).toMatchObject({ peeked_by: [{ by: "local/other" }] });
     expect(await hook.request("whoami")).not.toHaveProperty("peek");
     expect(await refusal(other.request("peek_who", { endpoint: "lane" }))).toBe("not_found");
     for (const [method, params] of [
@@ -45,7 +45,7 @@ brokerSuite("broker peek", (start) => {
       expect(await refusal(hook.request(method, params))).toBe("scope_refused");
     for (const method of ["list", "peers"]) {
       const result = await other.request<Record<string, { address: string; peekable?: string }[]>>(method);
-      expect(result[method === "list" ? "endpoints" : "peers"]!.find((row) => row.address === "me/lane")?.peekable).toBe("local");
+      expect(result[method === "list" ? "endpoints" : "peers"]!.find((row) => row.address === "local/lane")?.peekable).toBe("local");
     }
   });
 
@@ -72,9 +72,9 @@ brokerSuite("broker peek", (start) => {
     await agent.request("peek_set", { level: "on" });
     const body = "QUOTE-MARKER the staging database password moves to the vault next week";
     await other.request("send", { to: "lane", body });
-    await hook.request("peek_turn", { role: "user", text: `before <relay-message from="me/z">private plan</relay-message> after ${secret}` });
+    await hook.request("peek_turn", { role: "user", text: `before <relay-message from="local/z">private plan</relay-message> after ${secret}` });
     await hook.request("peek_turn", { role: "assistant", text: `noted: ${body.slice(0, 50)}, will do` });
-    await hook.request("peek_turn", { role: "user", text: 'keep <channel source="scp" from="me/z" thread="thr_9">private channel</channel> end' });
+    await hook.request("peek_turn", { role: "user", text: 'keep <channel source="scp" from="local/z" thread="thr_9">private channel</channel> end' });
     const seen = await other.request<Peek>("peek", { endpoint: "lane" });
     expect(JSON.stringify(seen)).not.toContain(secret);
     expect(seen.turns.map((turn) => turn.text)).toEqual([
@@ -103,7 +103,7 @@ brokerSuite("broker peek", (start) => {
     const { agent, hook } = await lane(broker);
     await agent.request("peek_set", { level: "on" });
     await hook.request("peek_turn", { role: "user", text: "before" });
-    expect(await agent.request("peek_set", { level: "off" })).toEqual({ endpoint: "me/lane", peek: null });
+    expect(await agent.request("peek_set", { level: "off" })).toEqual({ endpoint: "local/lane", peek: null });
     await agent.request("peek_set", { level: "on" });
     expect(await agent.request("peek", { endpoint: "lane" })).toMatchObject({ source: "status", turns: [] });
   });
@@ -164,7 +164,7 @@ brokerSuite("broker peek", (start) => {
     expect(Number.isInteger(after)).toBe(true);
     expect(after).toBeGreaterThan(0);
     expect(after).toBeLessThanOrEqual(3600);
-    for (let n = 0; n < 20; n++) expect(await human.request("peek", { endpoint: "target" })).toMatchObject({ endpoint: "me/target" });
+    for (let n = 0; n < 20; n++) expect(await human.request("peek", { endpoint: "target" })).toMatchObject({ endpoint: "local/target" });
   });
 
   test("only a human terminal can raise another endpoint's level and peek while off", async () => {
@@ -200,7 +200,7 @@ brokerSuite("broker peek", (start) => {
     const grant = await parent.request<{ token: string }>("grant", { name: "child", peek: "local" });
     const child = await broker.agent("child", "codex", {}, { grant: grant.token });
     expect(await child.request("whoami")).toMatchObject({ peek: "local" });
-    expect(await parent.request("peek_set", { endpoint: "child", level: "off" })).toEqual({ endpoint: "me/child", peek: null });
+    expect(await parent.request("peek_set", { endpoint: "child", level: "off" })).toEqual({ endpoint: "local/child", peek: null });
     expect(await refusal(parent.request("peek_set", { endpoint: "child", level: "on" }))).toBe("scope_refused");
     await child.request("peek_set", { level: "on" });
     expect(await child.request("whoami")).toMatchObject({ peek: "local" });

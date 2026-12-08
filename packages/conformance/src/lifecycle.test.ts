@@ -51,11 +51,11 @@ describe.each(targetNames)("%s default reach across bridged brokers", (name) => 
     await laptop.child(await laptop.claim("lroot"), "lkid");
     const dkid = await desk.child(await desk.claim("droot"), "dkid");
     const list = async () => (await dkid.request<{ endpoints: EndpointView[] }>("list", { all: true })).endpoints.map((e) => e.address);
-    await waitFor(async () => (await desk.list()).some((e) => e.address === "me/laptop/lkid"), "laptop/lkid mirrored to desk");
+    await waitFor(async () => (await desk.list()).some((e) => e.address === "acme/laptop/lkid"), "laptop/lkid mirrored to desk");
     const seen = await list();
-    expect(seen).toContain("me/laptop/lroot");
-    expect(seen).toContain("me/droot");
-    expect(seen).not.toContain("me/laptop/lkid");
+    expect(seen).toContain("acme/laptop/lroot");
+    expect(seen).toContain("local/droot");
+    expect(seen).not.toContain("acme/laptop/lkid");
     expect((await dkid.request<{ deliveries: object[] }>("send", { to: "laptop/lroot", body: "hello root" })).deliveries).toHaveLength(1);
     await expect(dkid.request("send", { to: "laptop/lkid", body: "hello child" })).rejects.toMatchObject({ code: "not_found" });
   }, 60000);

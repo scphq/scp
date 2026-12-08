@@ -95,7 +95,7 @@ impl Core {
     ) -> Result<bool, RpcError> {
         let foreign = |a: &&str| {
             a.split_once('/')
-                .is_some_and(|(u, _)| !matches!(u, "me" | "local"))
+                .is_some_and(|(u, _)| !scp_core::address::LOCAL_USERS.contains(&u))
         };
         if !addresses.iter().any(foreign) {
             return Ok(false);
@@ -572,14 +572,14 @@ mod tests {
             &parse_policy(&json!({"mode":"enforce","boundaries":[{}]})).expect("policy"),
         ));
         gate.set_client(client.clone());
-        let groups = vec![("* to *".into(), vec!["me/b".into()])];
+        let groups = vec![("* to *".into(), vec!["local/b".into()])];
         let first = gate
-            .judge("contact worker@example.test", "me/a", &groups)
+            .judge("contact worker@example.test", "local/a", &groups)
             .await;
         assert_eq!(first.verdict, "redact");
         assert_eq!(first.source, "model");
         assert_eq!(
-            gate.judge("contact worker@example.test", "me/a", &groups)
+            gate.judge("contact worker@example.test", "local/a", &groups)
                 .await
                 .source,
             "cache"
@@ -587,8 +587,8 @@ mod tests {
         assert_eq!(client.calls.load(Ordering::Relaxed), 1);
         gate.judge(
             "contact worker@example.test",
-            "me/a",
-            &[("ep:a to ep:b".into(), vec!["me/b".into()])],
+            "local/a",
+            &[("ep:a to ep:b".into(), vec!["local/b".into()])],
         )
         .await;
         assert_eq!(client.calls.load(Ordering::Relaxed), 2);
@@ -609,8 +609,8 @@ mod tests {
             let verdict = gate
                 .judge(
                     "plain work",
-                    "me/a",
-                    &[("* to *".into(), vec!["me/b".into()])],
+                    "local/a",
+                    &[("* to *".into(), vec!["local/b".into()])],
                 )
                 .await;
             assert_eq!(verdict.verdict, expected);

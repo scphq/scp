@@ -86,7 +86,7 @@ function fleet() {
 
 const ROWS = ["main", "orch-a", "orch-b", "a1", "app-main", "human"] as const
 const COLUMNS = ["main", "orch-a", "orch-b", "a1", "a2", "b1", "app-main", "human"] as const
-const address = (name: string) => (name === "human" ? "me/" : `me/${name}`)
+const address = (name: string) => (name === "human" ? "local/" : `local/${name}`)
 const TABLE: Record<(typeof ROWS)[number], Partial<Record<(typeof COLUMNS)[number], boolean>>> = {
   main: { "orch-a": true, "orch-b": true, a1: true, a2: true, b1: true, "app-main": false, human: true },
   "orch-a": { main: true, "orch-b": true, a1: true, a2: true, b1: false, "app-main": true, human: true },
@@ -98,11 +98,11 @@ const TABLE: Record<(typeof ROWS)[number], Partial<Record<(typeof COLUMNS)[numbe
 
 test("lineage and grants place the fleet: orchestrators under main, workers under their orchestrator, app-main a root", () => {
   const { core, as } = fleet()
-  expect(core.scopeView(HUMAN, "orch-a")).toMatchObject({ tree: "me/main", parent: "me/main", depth: 1, preset: "custom" })
-  expect(core.scopeView(HUMAN, "a3")).toMatchObject({ tree: "me/main", parent: "me/orch-a", depth: 2, groups: ["team-a"] })
-  expect(core.scopeView(HUMAN, "c4")).toMatchObject({ parent: "me/orch-c", groups: ["team-c"] })
-  expect(core.scopeView(HUMAN, "app-main")).toMatchObject({ tree: "me/app-main", parent: null, depth: 0, preset: "open" })
-  expect(core.scopeView(as("main"), "a1").address).toBe("me/a1")
+  expect(core.scopeView(HUMAN, "orch-a")).toMatchObject({ tree: "local/main", parent: "local/main", depth: 1, preset: "custom" })
+  expect(core.scopeView(HUMAN, "a3")).toMatchObject({ tree: "local/main", parent: "local/orch-a", depth: 2, groups: ["team-a"] })
+  expect(core.scopeView(HUMAN, "c4")).toMatchObject({ parent: "local/orch-c", groups: ["team-c"] })
+  expect(core.scopeView(HUMAN, "app-main")).toMatchObject({ tree: "local/app-main", parent: null, depth: 0, preset: "open" })
+  expect(core.scopeView(as("main"), "a1").address).toBe("local/a1")
   expect(code(() => core.scopeView(as("a1"), "main"))).toBe("not_found")
 })
 
@@ -117,14 +117,14 @@ test("the who-can-message-whom table holds through send and why", () => {
       expect([from, to, core.why(HUMAN, address(from), address(to)).allowed]).toEqual([from, to, expected])
     }
   }
-  expect(core.why(HUMAN, "main", "a1").reasons).toEqual(["me/main is an ancestor of me/a1: scopes never stop it"])
+  expect(core.why(HUMAN, "main", "a1").reasons).toEqual(["local/main is an ancestor of local/a1: scopes never stop it"])
   expect(core.why(HUMAN, "app-main", "a1").reasons.at(-1)).toBe(
-    "out(me/app-main) has the default reach: its own tree and the roots; only the human, the policy or a widening reaches further",
+    "out(local/app-main) has the default reach: its own tree and the roots; only the human, the policy or a widening reaches further",
   )
   expect(core.why(HUMAN, "app-main", "orch-a").reasons.at(-1)).toBe(
-    "out(me/app-main) has the default reach: its own tree and the roots; only the human, the policy or a widening reaches further",
+    "out(local/app-main) has the default reach: its own tree and the roots; only the human, the policy or a widening reaches further",
   )
-  expect(core.why(HUMAN, "main", "app-main").reasons.at(-1)).toContain("out(me/main) admits only its own fleet")
+  expect(core.why(HUMAN, "main", "app-main").reasons.at(-1)).toContain("out(local/main) admits only its own fleet")
   expect(core.why(HUMAN, "app-main", "main").reasons.at(-1)).toContain("who may message main")
   const refused = core.log({ scope: true }).filter((row) => row.event === "scope_refused")
   expect(refused.length).toBe(
@@ -132,17 +132,17 @@ test("the who-can-message-whom table holds through send and why", () => {
       .flatMap((row) => Object.values(row))
       .filter((allowed) => !allowed).length,
   )
-  expect(refused[0]!.detail).toMatchObject({ from: "me/main", to: "me/app-main", dir: "out" })
+  expect(refused[0]!.detail).toMatchObject({ from: "local/main", to: "local/app-main", dir: "out" })
 })
 
 test("discovery: a third-order worker does not see main, and the error is the unknown-address one", () => {
   const { core, ids } = fleet()
   const listed = core.list({ all: true, viewer: ids.a1 }).map((view) => view.address)
-  expect(listed).toContain("me/orch-a")
-  expect(listed).toContain("me/a2")
-  expect(listed).toContain("me/")
-  expect(listed).not.toContain("me/main")
-  expect(listed).not.toContain("me/b1")
+  expect(listed).toContain("local/orch-a")
+  expect(listed).toContain("local/a2")
+  expect(listed).toContain("local/")
+  expect(listed).not.toContain("local/main")
+  expect(listed).not.toContain("local/b1")
   let message = ""
   try {
     core.send(ids.a1!, { to: "main", body: "hi" })
@@ -150,7 +150,7 @@ test("discovery: a third-order worker does not see main, and the error is the un
     message = (error as Error).message
   }
   expect(message).toBe("no endpoint main that you can reach (swarm peers lists who you may message)")
-  expect(core.peers(ids.a1!).find((peer) => peer.address === "me/orch-a")!.reason).toContain("tree:parent")
+  expect(core.peers(ids.a1!).find((peer) => peer.address === "local/orch-a")!.reason).toContain("tree:parent")
 })
 
 test("the widening steps apply in order, each with its audit row", () => {
@@ -159,27 +159,30 @@ test("the widening steps apply in order, each with its audit row", () => {
   const lastScopeRow = () => core.log({ scope: true }).at(-1)!
 
   expect(core.rulesWiden(as("main"), { endpoint: "a1", out: ["handle:main"] })).toEqual({ added: ["handle:main"], clipped: [] })
-  expect(lastScopeRow()).toMatchObject({ event: "scope_widen", detail: { by: "me/main", target: "me/a1", dir: "out", added: ["handle:main"] } })
+  expect(lastScopeRow()).toMatchObject({ event: "scope_widen", detail: { by: "local/main", target: "local/a1", dir: "out", added: ["handle:main"] } })
 
   expect(core.rulesSet(as("main"), { in: ["tree:children", "handle:a1"] }).rules).toEqual({ in: ["tree:children", "handle:a1"] })
-  expect(lastScopeRow()).toMatchObject({ event: "scope_widen", detail: { by: "me/main", target: "me/main", dir: "in" } })
+  expect(lastScopeRow()).toMatchObject({ event: "scope_widen", detail: { by: "local/main", target: "local/main", dir: "in" } })
 
   expect(send("a1", "main")).toBeUndefined()
   expect(send("a2", "main")).toBe("not_found")
 
   expect(code(() => core.rulesWiden(as("orch-b"), { endpoint: "b1", out: ["fleet:app-main"] }))).toBe("scope_refused")
-  expect(lastScopeRow()).toMatchObject({ event: "scope_refused", detail: { by: "me/orch-b", target: "me/b1", clipped: ["fleet:app-main"] } })
+  expect(lastScopeRow()).toMatchObject({ event: "scope_refused", detail: { by: "local/orch-b", target: "local/b1", clipped: ["fleet:app-main"] } })
   expect(send("b1", "app-main")).toBe("not_found")
 
   expect(core.rulesWiden(as("orch-a"), { endpoint: "a1", out: ["fleet:app-main"] })).toEqual({ added: ["fleet:app-main"], clipped: [] })
-  expect(lastScopeRow()).toMatchObject({ event: "scope_widen", detail: { by: "me/orch-a", via: "me/orch-a", target: "me/a1", added: ["fleet:app-main"] } })
+  expect(lastScopeRow()).toMatchObject({
+    event: "scope_widen",
+    detail: { by: "local/orch-a", via: "local/orch-a", target: "local/a1", added: ["fleet:app-main"] },
+  })
   expect(send("a1", "app-main")).toBeUndefined()
   expect(send("a2", "app-main")).toBe("not_found")
 
   core.rulesSet(as("main"), { endpoint: "orch-a", out: ["tree:parent", "tree:siblings", "tree:children"] })
   expect(lastScopeRow()).toMatchObject({
     event: "scope_narrow",
-    detail: { by: "me/main", target: "me/orch-a", dir: "out", after: ["tree:parent", "tree:siblings", "tree:children"] },
+    detail: { by: "local/main", target: "local/orch-a", dir: "out", after: ["tree:parent", "tree:siblings", "tree:children"] },
   })
   expect(send("orch-a", "app-main")).toBe("not_found")
   expect(send("a1", "app-main")).toBe("not_found")
@@ -187,15 +190,15 @@ test("the widening steps apply in order, each with its audit row", () => {
 
   expect(code(() => core.rulesWiden(as("a1"), { endpoint: "a1", out: ["*"] }))).toBe("scope_refused")
   expect(code(() => core.rulesWiden(as("a1"), { endpoint: "a2", out: ["*"] }))).toBe("scope_refused")
-  expect(lastScopeRow()).toMatchObject({ event: "scope_refused", detail: { by: "me/a1", target: "me/a2", reason: "no authority" } })
+  expect(lastScopeRow()).toMatchObject({ event: "scope_refused", detail: { by: "local/a1", target: "local/a2", reason: "no authority" } })
 
   expect(code(() => core.group(as("a1"), { action: "remove", name: "team-a", endpoint: "a1" }))).toBe("scope_refused")
-  expect(lastScopeRow()).toMatchObject({ event: "scope_refused", detail: { by: "me/a1", target: "group:team-a" } })
-  expect((core.group(HUMAN, { action: "show", name: "team-a" }) as { members: string[] }).members).toContain("me/a1")
+  expect(lastScopeRow()).toMatchObject({ event: "scope_refused", detail: { by: "local/a1", target: "group:team-a" } })
+  expect((core.group(HUMAN, { action: "show", name: "team-a" }) as { members: string[] }).members).toContain("local/a1")
 
   expect(code(() => core.rulesWiden(as("orch-a"), { endpoint: "b1", out: ["handle:a1"] }))).toBe("not_found")
   core.admin(HUMAN, { action: "grant", subject: "orch-a", tree: "main" })
-  expect(lastScopeRow()).toMatchObject({ event: "scope_admin", detail: { by: "me/", target: "me/orch-a", action: "grant", tree: "me/main" } })
+  expect(lastScopeRow()).toMatchObject({ event: "scope_admin", detail: { by: "local/", target: "local/orch-a", action: "grant", tree: "local/main" } })
   expect(core.rulesWiden(as("orch-a"), { endpoint: "b1", out: ["handle:a1", "fleet:app-main"] })).toEqual({ added: ["handle:a1"], clipped: ["fleet:app-main"] })
   expect(send("b1", "a1")).toBe("not_found")
   expect(core.rulesWiden(as("orch-a"), { endpoint: "a1", in: ["handle:b1"] })).toEqual({ added: ["handle:b1"], clipped: [] })
@@ -219,8 +222,8 @@ test("the widening steps apply in order, each with its audit row", () => {
   expect(send("a1", "human")).toBeUndefined()
   core.rulesSet(HUMAN, { endpoint: "app-main", out: ["ep:orch-a"] })
   expect(send("app-main", "orch-a")).toBeUndefined()
-  expect(core.inbox(ids.human!).some((m) => m.kind === "status" && m.body.text.includes("paused the tree of me/main"))).toBe(true)
-  expect(core.inbox(ids.main!).some((m) => m.kind === "status" && m.body.text.includes("paused the tree of me/main"))).toBe(true)
+  expect(core.inbox(ids.human!).some((m) => m.kind === "status" && m.body.text.includes("paused the tree of local/main"))).toBe(true)
+  expect(core.inbox(ids.main!).some((m) => m.kind === "status" && m.body.text.includes("paused the tree of local/main"))).toBe(true)
   expect(
     core
       .log()

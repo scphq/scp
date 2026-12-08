@@ -971,7 +971,7 @@ impl Core {
         json!(if rest.contains('/') {
             super::remote_address(rest)
         } else {
-            format!("me/{account}/{rest}")
+            super::remote_address(&format!("{account}/{rest}"))
         })
     }
 

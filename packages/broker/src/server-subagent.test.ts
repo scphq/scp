@@ -33,7 +33,7 @@ describe("broker, subagent endpoints", () => {
   test("a hook's subagent hello lands on a child of the root, said so once it is made; a --as of it from the root's shell binds it as itself", async () => {
     const { broker, main, claim } = await setup()
     const first = await (await open(broker)).hello({ transient: true, claim: { ...claim, subagent: { id: "aceb553c19f223c70", type: "Explore" } } })
-    expect(first).toMatchObject({ subagent: true, created: true, endpoint: { address: "me/claude-app-explore-aceb", parent: "me/claude-app", depth: 1 } })
+    expect(first).toMatchObject({ subagent: true, created: true, endpoint: { address: "local/claude-app-explore-aceb", parent: "local/claude-app", depth: 1 } })
     const again = await (await open(broker)).hello({ transient: true, claim: { ...claim, subagent: { id: "aceb553c19f223c70", type: "Explore" } } })
     expect(again.subagent).toBe(true)
     expect(again.created).toBeUndefined()
@@ -43,7 +43,7 @@ describe("broker, subagent endpoints", () => {
       self: [key(40), key(1)],
       brief: true,
     })
-    expect(bound.endpoint?.address).toBe("me/claude-app-explore-aceb")
+    expect(bound.endpoint?.address).toBe("local/claude-app-explore-aceb")
     expect(bound.token).toBeUndefined()
     await main.request("send", { to: "claude-app-explore-aceb", body: "for you" })
     const { messages } = await shell.request<{ messages: { body: { text: string } }[] }>("inbox", {})
@@ -67,15 +67,15 @@ describe("broker, subagent endpoints", () => {
       shell.close()
       return hello.endpoint?.address
     }
-    expect(await as("claude-app", [40, 1])).toBe("me/claude-app")
-    expect(await as("kid", [41, 1])).toBe("me/kid")
+    expect(await as("claude-app", [40, 1])).toBe("local/claude-app")
+    expect(await as("kid", [41, 1])).toBe("local/kid")
     await Bun.sleep(50)
-    expect(await as("kid", [42, 1])).toBe("me/kid")
-    expect(await as("claude-app", [43, 1])).toBe("me/claude-app")
+    expect(await as("kid", [42, 1])).toBe("local/kid")
+    expect(await as("claude-app", [43, 1])).toBe("local/claude-app")
     expect(resets()).toEqual([])
     await Bun.sleep(50)
-    expect(await as("kid", [44, 20, 15, 1])).toBe("me/kid")
-    expect(resets()).toEqual(["me/kid"])
+    expect(await as("kid", [44, 20, 15, 1])).toBe("local/kid")
+    expect(resets()).toEqual(["local/kid"])
     main.close()
   })
 
@@ -106,7 +106,7 @@ describe("broker, subagent endpoints", () => {
         .filter((e) => e.kind === "agent")
         .map((e) => e.address)
         .sort(),
-    ).toEqual(["me/claude-app", "me/claude-app-explore-aceb"])
+    ).toEqual(["local/claude-app", "local/claude-app-explore-aceb"])
   })
 
   test("a parent hook's subagent_title names the subagent before or after its endpoint exists; a renamed root's new subagents carry its new name", async () => {
@@ -115,10 +115,10 @@ describe("broker, subagent endpoints", () => {
     await parent.hello({ transient: true, claim })
     expect(await parent.request("subagent_title", { id: "f00d42", title: "Review the parser" })).toEqual({ changed: false })
     const first = await (await open(broker)).hello({ transient: true, claim: { ...claim, subagent: { id: "f00d42", type: "Explore" } } })
-    expect(first.endpoint).toMatchObject({ address: "me/claude-app-explore-f00d", title: "Review the parser" })
+    expect(first.endpoint).toMatchObject({ address: "local/claude-app-explore-f00d", title: "Review the parser" })
     await main.request("rename", { handle: "lead" })
     const second = await (await open(broker)).hello({ transient: true, claim: { ...claim, subagent: { id: "aceb553c19f223c70", type: "general-purpose" } } })
-    expect(second.endpoint?.address).toBe("me/lead-gp-aceb")
+    expect(second.endpoint?.address).toBe("local/lead-gp-aceb")
     expect(await parent.request("subagent_title", { id: "aceb553c19f223c70", title: "Map the broker" })).toEqual({ changed: true })
     expect(broker.core.whoami(second.endpoint!.id).title).toBe("Map the broker")
   })
@@ -150,7 +150,7 @@ describe("broker, subagent endpoints", () => {
     await peer.request("send", { to: sub.endpoint!.address, body: "one more thing" })
     const { messages } = await waiting
     expect(Date.now() - started).toBeLessThan(2000)
-    expect(messages).toMatchObject([{ body: { text: "one more thing" }, for: { address: "me/claude-app-explore-aceb", subagent: "aceb553c19f223c70" } }])
+    expect(messages).toMatchObject([{ body: { text: "one more thing" }, for: { address: "local/claude-app-explore-aceb", subagent: "aceb553c19f223c70" } }])
     const other = await open(broker)
     await other.hello({ claim: { ...claim, handle: "claude-app", exact: true }, self: [key(1)] })
     await peer.request("send", { to: sub.endpoint!.address, body: "and another" })

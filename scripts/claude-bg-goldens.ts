@@ -70,10 +70,10 @@ const TABLES: (string | null)[] = [
 
 const agent = (overrides: Record<string, unknown> = {}) => ({
   id: "worker-id",
-  address: "me/w1",
+  address: "local/w1",
   handle: "w1",
   harness: null,
-  parent: "me/lead",
+  parent: "local/lead",
   children: 0,
   subagents: 0,
   harness_session: sessionId,
@@ -90,7 +90,7 @@ const agent = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 const child = (overrides: Record<string, unknown> = {}) =>
-  agent({ id: "child-id", address: "me/c1", handle: "c1", parent: "me/w1", harness_session: "child-session", state: "working", ...overrides });
+  agent({ id: "child-id", address: "local/c1", handle: "c1", parent: "local/w1", harness_session: "child-session", state: "working", ...overrides });
 const entry = (overrides: Partial<ClaudeEntry> = {}): ClaudeEntry => ({
   id,
   sessionId,
@@ -140,7 +140,7 @@ const AGENTS: unknown[][] = [
   [agent({ children: 1 }), child()],
   [agent({ children: 1 }), child({ presence: "offline", state: "working" })],
   [agent({ children: 2 }), child({ presence: "offline", state: "done" })],
-  [agent({ children: 2 }), child({ historic: true }), child({ id: "c2", address: "me/c2", presence: "offline", state: "done" })],
+  [agent({ children: 2 }), child({ historic: true }), child({ id: "c2", address: "local/c2", presence: "offline", state: "done" })],
   [agent({ subagents: 2 })],
   [agent({ hibernate: "claude-bg" })],
   [agent({ hibernate: "claude-bg", connections: 0 })],

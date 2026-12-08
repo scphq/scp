@@ -3,9 +3,9 @@ use crate::{hash, now_ms, random, valid_name};
 use scp_relay_store::*;
 use std::collections::BTreeMap;
 
-/// Create an account idempotently by its validated handle.
+/// Create an account idempotently by its validated handle; `local` and `me` are reserved.
 pub async fn account(store: &dyn RelayStore, handle: &str) -> Result<Account> {
-    if !valid_name(handle) {
+    if !valid_name(handle) || scp_core::address::RESERVED_ACCOUNTS.contains(&handle) {
         return Err(StoreError::Conflict);
     }
     store
@@ -77,4 +77,23 @@ pub fn credential(
         last_used_at: None,
     };
     (secret, c)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn local_user_parts_are_no_account_handles() {
+        let store = scp_relay_store::connect("sqlite::memory:").await.unwrap();
+        for reserved in ["local", "me"] {
+            assert!(matches!(
+                super::account(store.as_ref(), reserved).await,
+                Err(super::StoreError::Conflict)
+            ));
+            assert!(store.account(reserved).await.unwrap().is_none());
+        }
+        assert_eq!(
+            super::account(store.as_ref(), "acme").await.unwrap().handle,
+            "acme"
+        );
+    }
 }

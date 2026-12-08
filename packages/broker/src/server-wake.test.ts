@@ -43,7 +43,7 @@ describe("broker, wake", () => {
     const broker = await setup()
     const lane = await connect(broker, { claim: { handle: "lane", harness: "codex", session: "s1", process: key(process.pid) } })
     const peer = await connect(broker, { claim: { handle: "peer", harness: "claude-code" } })
-    const wakeOf = async () => (await peer.request<{ endpoints: EndpointView[] }>("list")).endpoints.find((e) => e.address === "me/lane")!.wake
+    const wakeOf = async () => (await peer.request<{ endpoints: EndpointView[] }>("list")).endpoints.find((e) => e.address === "local/lane")!.wake
     expect(await wakeOf()).toBeNull()
     expect(await lane.request<object>("wake", { via: "channels" })).toEqual({ changed: true })
     expect(await wakeOf()).toBe("channels")
@@ -55,7 +55,7 @@ describe("broker, wake", () => {
     expect(await launcher.request<object>("wake", { via: "codex-app-server" })).toEqual({ changed: true })
     expect(await wakeOf()).toBe("codex-app-server")
     const sent = await peer.request<SendResult>("send", { to: "lane", body: "hi" })
-    expect(sent.deliveries[0]).toMatchObject({ address: "me/lane", wake: "codex-app-server" })
+    expect(sent.deliveries[0]).toMatchObject({ address: "local/lane", wake: "codex-app-server" })
     const observer = await connect(broker, { observe: true })
     expect(await code(observer.request("wake", { via: "channels" }))).toBe("unauthorized")
   })
@@ -72,11 +72,11 @@ describe("broker, wake", () => {
     const events: Record<string, unknown>[] = []
     watcher.onNotification((method, params) => method === "fleet" && events.push(params as Record<string, unknown>))
     await watcher.request("watch")
-    const lane = async () => (await watcher.request<{ endpoints: EndpointView[] }>("list")).endpoints.find((e) => e.address === "me/lane")?.presence
+    const lane = async () => (await watcher.request<{ endpoints: EndpointView[] }>("list")).endpoints.find((e) => e.address === "local/lane")?.presence
     expect(await lane()).toBe("idle")
     launcher.close()
     await Bun.sleep(100)
-    expect(events).toContainEqual(expect.objectContaining({ type: "presence", endpoint: "me/lane", presence: "offline" }))
+    expect(events).toContainEqual(expect.objectContaining({ type: "presence", endpoint: "local/lane", presence: "offline" }))
     expect(await lane()).toBe("offline")
   })
 
@@ -115,7 +115,7 @@ client.close()
     expect(await hook.request<object>("wake", { via: "codex-queue" })).toEqual({ changed: true })
     hook.close()
     const peer = await connect(broker, { claim: { handle: "peer", harness: "claude-code" } })
-    const lane = () => broker.core.list({ all: true }).find((e) => e.address === "me/lane")!
+    const lane = () => broker.core.list({ all: true }).find((e) => e.address === "local/lane")!
     expect(lane().wake).toBe("codex-queue")
     const woke = () =>
       existsSync(log)
@@ -127,7 +127,7 @@ client.close()
     const sent = await peer.request<SendResult>("send", { to: "lane", body: "first" })
     expect(sent.deliveries[0]).toMatchObject({ wake: "codex-queue" })
     for (const deadline = Date.now() + 10_000; woke().length < 1 && Date.now() < deadline; ) await Bun.sleep(25)
-    expect(woke()[0]).toMatchObject({ event: { provider: "codex-queue", ref: thread, endpoint: "me/lane" }, bodies: ["first"] })
+    expect(woke()[0]).toMatchObject({ event: { provider: "codex-queue", ref: thread, endpoint: "local/lane" }, bodies: ["first"] })
     await peer.request("send", { to: "lane", body: "second" })
     for (const deadline = Date.now() + 10_000; woke().length < 2 && Date.now() < deadline; ) await Bun.sleep(25)
     expect(woke()[1].bodies).toEqual(["second"])

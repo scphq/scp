@@ -108,25 +108,25 @@ mod tests {
             sent_lines(&held),
             ["held for review by your human: hold hold_1; nothing was delivered"]
         );
-        let queued = json!({"id": "msg_0abcdef", "deliveries": [{"address": "me/a", "queued": true}], "warnings": ["w"]});
+        let queued = json!({"id": "msg_0abcdef", "deliveries": [{"address": "local/a", "queued": true}], "warnings": ["w"]});
         assert_eq!(
             sent_lines(&queued),
             [
-                "sent msg_0abcdef to me/a (queued: recipient not connected right now)",
+                "sent msg_0abcdef to local/a (queued: recipient not connected right now)",
                 "  w"
             ]
         );
         let running = json!({
             "id": "msg_0abcdef",
-            "deliveries": [{"address": "me/a", "state": "running"}, {"address": "me/b", "state": "ended"}],
+            "deliveries": [{"address": "local/a", "state": "running"}, {"address": "local/b", "state": "ended"}],
             "redacted": {"n": 2, "kinds": ["email", "phone"]}
         });
         assert_eq!(
             sent_lines(&running),
             [
-                "sent msg_0abcdef to me/a, me/b; redacted 2 spans (email, phone) before delivery",
-                "  me/a: delivered; it sees this at its next tool call or when its turn ends",
-                "  me/b: its run ended; it will not see this unless it is started again",
+                "sent msg_0abcdef to local/a, local/b; redacted 2 spans (email, phone) before delivery",
+                "  local/a: delivered; it sees this at its next tool call or when its turn ends",
+                "  local/b: its run ended; it will not see this unless it is started again",
                 "  swarm status abcdef shows when it is read"
             ]
         );
@@ -142,20 +142,20 @@ mod tests {
             "data_class": "public",
             "created_at": "not a time",
             "reply_to": "msg_0prev",
-            "from": {"address": "me/a", "auth": "local-uid", "account": "acct", "human": true, "claims": {"harness": "codex"}},
+            "from": {"address": "local/a", "auth": "local-uid", "account": "acct", "human": true, "claims": {"harness": "codex"}},
             "body": {"text": "hi"}
         });
         let text = message_text(&message);
         let head = text.lines().next().unwrap();
         assert_eq!(
             head,
-            "#3 message from me/a (human, account acct, contact) not a time  id abc123 (msg_0abc123)  reply to msg_0prev"
+            "#3 message from local/a (human, account acct, contact) not a time  id abc123 (msg_0abc123)  reply to msg_0prev"
         );
         assert!(text.ends_with("\n\n"));
         let bare =
-            json!({"from": {"address": "me/b", "claims": {"tty": false}}, "id": "msg_1234567"});
+            json!({"from": {"address": "local/b", "claims": {"tty": false}}, "id": "msg_1234567"});
         assert!(message_text(&bare).starts_with(
-            "#undefined undefined from me/b (human, no terminal) undefined  id 234567 (msg_1234567)\n"
+            "#undefined undefined from local/b (human, no terminal) undefined  id 234567 (msg_1234567)\n"
         ));
     }
 }

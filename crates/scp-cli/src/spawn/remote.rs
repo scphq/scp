@@ -16,7 +16,7 @@ use crate::open::{self, start_broker, terminal_attached};
 use crate::{Call, Done, Fail, route, term, usage};
 use scp_broker::runners::{Runner, parse_entries, run};
 use scp_broker::spawn::runner_reply;
-use scp_core::address::{valid_handle, valid_machine};
+use scp_core::address::{strip_local, valid_account, valid_handle, valid_machine, without_local};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::{CallError, Client, Start, connect_or_start, relay_dir};
 use scp_mcp::identity::{labels_for, normalize_harness, safe_cwd, short_hostname};
@@ -163,15 +163,27 @@ fn reply_entries(reply: &Map<String, Value>) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// what `spawn --via` prints once the runner started the worker
+/// what `spawn --via` prints once the runner started the worker, every address under the account (`me/` until the hub names it)
 pub fn via_started(
     name: &str,
     runner: &str,
     parent: &str,
     reply: Option<&Map<String, Value>>,
     json: bool,
+    account: Option<&str>,
 ) -> Vec<String> {
-    let entries = reply.map(reply_entries).unwrap_or_default();
+    let org = account.filter(|a| !a.is_empty()).unwrap_or("me");
+    let parent = &format!("{org}/{}", without_local(parent));
+    let mut entries = reply.map(reply_entries).unwrap_or_default();
+    let machine = entries
+        .iter()
+        .find(|(k, _)| *k == "machine")
+        .map(|(_, v)| v.clone());
+    if let (Some(machine), Some((_, address))) =
+        (machine, entries.iter_mut().find(|(k, _)| *k == "address"))
+    {
+        *address = format!("{org}/{machine}/{name}");
+    }
     let field = |key: &str| {
         entries
             .iter()
@@ -197,7 +209,7 @@ pub fn via_started(
             field("machine").unwrap_or_default(),
             field("address").unwrap_or_default()
         ),
-        None => format!("on another machine and shows under you as me/<machine>/{name}"),
+        None => format!("on another machine and shows under you as {org}/<machine>/{name}"),
     };
     let mut lines = vec![format!(
         "{name} handed to runner {runner}: it starts {place}; its result arrives as a relay message by itself"
@@ -211,7 +223,7 @@ pub fn via_started(
 /// `--name`, else the default worker name, as a valid handle
 fn spawn_name(values: &Parsed, command: &[String]) -> Result<String, Fail> {
     let name = match values.text("name") {
-        Some(name) => name.strip_prefix("me/").unwrap_or(name).to_owned(),
+        Some(name) => without_local(name).to_owned(),
         None => worker_name(command, name_suffix),
     };
     if !valid_handle(&name) {
@@ -224,11 +236,14 @@ fn spawn_name(values: &Parsed, command: &[String]) -> Result<String, Fail> {
 }
 
 /// this broker's machine on the hub, refusing when the broker is not linked to one
-async fn hub_machine(client: &Client, why: &str) -> Result<String, Fail> {
+async fn hub_link(client: &Client, why: &str) -> Result<(String, Option<String>), Fail> {
     let bridge = client.request("cloud_status", json!({})).await?;
     let enabled = scp_mcp::tools::truthy(get(&bridge, "enabled"));
+    let account = get(&bridge, "account")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     match get(&bridge, "machine").and_then(Value::as_str) {
-        Some(machine) if enabled && !machine.is_empty() => Ok(machine.to_owned()),
+        Some(machine) if enabled && !machine.is_empty() => Ok((machine.to_owned(), account)),
         _ => Err(usage(format!(
             "{why}, but this relay broker is not linked to a hub ({CLI_NAME} login, then {CLI_NAME} cloud enable)"
         ))),
@@ -319,13 +334,14 @@ async fn via_run(
 ) -> Done {
     let address = get(me, "address").and_then(Value::as_str).unwrap_or("");
     let agent = get(me, "kind").and_then(Value::as_str) == Some("agent");
-    let Some(handle) = address.strip_prefix("me/").filter(|_| agent) else {
+    let Some(handle) = strip_local(address).filter(|_| agent) else {
         return Err(usage(format!(
             "{CLI_NAME} spawn --via starts a worker under you: run it from an agent's session, or name the agent with --as"
         )));
     };
     let why = format!("{CLI_NAME} spawn --via shows the worker under you through the hub");
-    let parent = format!("me/{}/{handle}", hub_machine(client, &why).await?);
+    let (machine, account) = hub_link(client, &why).await?;
+    let parent = format!("me/{machine}/{handle}");
     let labels = ordered_labels(values.text("labels"));
     let request = spawn_request(name, title, command, cwd, &parent, &labels);
     let result = run(
@@ -350,7 +366,14 @@ async fn via_run(
                 error.message()
             ));
         }
-        for line in via_started(name, via, &parent, reply.as_ref(), values.on("json")) {
+        for line in via_started(
+            name,
+            via,
+            &parent,
+            reply.as_ref(),
+            values.on("json"),
+            account.as_deref(),
+        ) {
             term::out(&line);
         }
         return Ok(0);
@@ -374,18 +397,21 @@ async fn via_run(
 pub struct LinkedPlan {
     pub parent: String,
     pub machine: String,
+    pub account: Option<String>,
     pub name: String,
     pub title: Option<String>,
     pub labels: Option<String>,
 }
 
-/// the machine `me/<machine>/<handle>` names, when `under` is one
+/// the machine `<org>/<machine>/<handle>` names (`local/` or `me/` in place of `<org>/`), when `under` is one
 fn machine_of(under: &str) -> Option<&str> {
-    let (machine, agent) = under.strip_prefix("me/")?.split_once('/')?;
-    (valid_machine(machine) && !agent.is_empty() && !agent.contains('/')).then_some(machine)
+    let (org, rest) = under.split_once('/')?;
+    let (machine, agent) = rest.split_once('/')?;
+    (valid_account(org) && valid_machine(machine) && !agent.is_empty() && !agent.contains('/'))
+        .then_some(machine)
 }
 
-/// `--under me/<machine>/<handle>` naming an agent on another machine: the linked spawn's plan; None for an agent of this machine
+/// `--under <org>/<machine>/<handle>` naming an agent on another machine: the linked spawn's plan; None for an agent of this machine
 pub async fn linked_plan(
     values: &Parsed,
     command: &[String],
@@ -397,17 +423,17 @@ pub async fn linked_plan(
     let Some(remote) = machine_of(under) else {
         return Ok(None);
     };
-    let machine = {
+    let (machine, account) = {
         let client = connect(env).await?;
         let mut hello = Map::new();
         hello.insert("observe".into(), Value::Bool(true));
         let why = format!("--under {under} names an agent on machine {remote}");
-        let machine = match client.hello(hello).await {
-            Ok(_) => hub_machine(&client, &why).await,
+        let link = match client.hello(hello).await {
+            Ok(_) => hub_link(&client, &why).await,
             Err(error) => Err(error.into()),
         };
         client.close();
-        machine?
+        link?
     };
     if machine == remote {
         return Ok(None);
@@ -429,6 +455,7 @@ pub async fn linked_plan(
     Ok(Some(LinkedPlan {
         parent: under.to_owned(),
         machine,
+        account,
         name: spawn_name(values, command)?,
         title: values.text("title").map(str::to_owned),
         labels: values.text("labels").map(str::to_owned),
@@ -540,7 +567,15 @@ async fn try_handback(
         let hello = client.hello(hello).await?;
         let me = get(&hello, "endpoint").cloned().unwrap_or(Value::Null);
         let own = get(&me, "address").and_then(Value::as_str).unwrap_or("");
-        let address = format!("me/{}/{}", plan.machine, own.get(3..).unwrap_or(""));
+        let address = format!(
+            "{}/{}/{}",
+            plan.account
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .unwrap_or("me"),
+            plan.machine,
+            without_local(own)
+        );
         let titled = scp_mcp::tools::truthy(get(&me, "title"));
         if let Some(title) = plan.title.as_deref().filter(|t| !t.is_empty() && !titled) {
             client.request("title", json!({ "text": title })).await?;
@@ -600,27 +635,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            via_started("w", "vm", "me/l/lead", Some(&reply), true),
+            via_started("w", "vm", "me/l/lead", Some(&reply), true, None),
             vec![
                 r#"{"name":"w","runner":"vm","parent":"me/l/lead","address":"me/vm/w","machine":"vm","ref":"r1","attach":"ssh vm"}"#
             ]
         );
         assert_eq!(
-            via_started("w", "vm", "me/l/lead", Some(&reply), false),
+            via_started("w", "vm", "me/l/lead", Some(&reply), false, None),
             vec![
                 "w handed to runner vm: it starts on machine vm and shows under you as me/vm/w; its result arrives as a relay message by itself",
                 "attach: ssh vm"
             ]
         );
         assert_eq!(
-            via_started("w", "vm", "me/l/lead", None, false),
+            via_started("w", "vm", "me/l/lead", None, false, None),
             vec![
                 "w handed to runner vm: it starts on another machine and shows under you as me/<machine>/w; its result arrives as a relay message by itself"
             ]
         );
         assert_eq!(
-            via_started("w", "vm", "me/l/lead", None, true),
+            via_started("w", "vm", "me/l/lead", None, true, None),
             vec![r#"{"name":"w","runner":"vm","parent":"me/l/lead"}"#]
+        );
+        assert_eq!(
+            via_started("w", "vm", "me/l/lead", Some(&reply), true, Some("acme")),
+            vec![
+                r#"{"name":"w","runner":"vm","parent":"acme/l/lead","address":"acme/vm/w","machine":"vm","ref":"r1","attach":"ssh vm"}"#
+            ]
+        );
+        assert_eq!(
+            via_started("w", "vm", "me/l/lead", None, false, Some("acme")),
+            vec![
+                "w handed to runner vm: it starts on another machine and shows under you as acme/<machine>/w; its result arrives as a relay message by itself"
+            ]
         );
     }
 
@@ -649,9 +696,13 @@ mod tests {
     fn only_an_agent_on_a_named_machine_is_linked() {
         assert_eq!(machine_of("me/box/lead"), Some("box"));
         assert_eq!(machine_of("me/b0x-1/a.b"), Some("b0x-1"));
+        assert_eq!(machine_of("acme/box/lead"), Some("box"));
+        assert_eq!(machine_of("local/box/lead"), Some("box"));
         for local in [
             "lead",
             "me/lead",
+            "local/lead",
+            "Acme/box/lead",
             "me/Box/lead",
             "me/-box/lead",
             "me/box/",

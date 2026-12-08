@@ -270,7 +270,7 @@ describe("presets and own rules", () => {
     for (const handle of ["a", "b", "c"]) expect(next.scopeView(as(handle)).preset).toBe("tree")
 
     const migrated = next.log({ scope: true }).filter((entry) => entry.event === "scope_migrate")
-    expect(migrated.map((entry) => entry.detail.target)).toEqual(["me/a", "me/b", "me/c", "me/orch"])
+    expect(migrated.map((entry) => entry.detail.target)).toEqual(["local/a", "local/b", "local/c", "local/orch"])
     expect(migrated[2]!.detail).toMatchObject({
       lists: [
         { list: "own rules", dir: "in", before: ["tree:self"], after: tree },
@@ -309,7 +309,7 @@ describe("the check", () => {
     core.rulesSet(as("a"), { out: ["*"] })
     expect(send("a", "b")).toBeUndefined()
     expect(send("b", "x")).toBeUndefined()
-    expect(send("a", "me/")).toBeUndefined()
+    expect(send("a", "local/")).toBeUndefined()
     expect(send("x", "machine:laptop")).toBe("not_found")
   })
 
@@ -445,14 +445,14 @@ describe("the check", () => {
       return undefined
     }
     expect(refusal("main")).toBeUndefined()
-    expect(refusal("adm")).toEqual(["scope_refused", "me/main (w's parent) limits who may message w to nobody; widen with swarm rules widen w --in ep:adm"])
+    expect(refusal("adm")).toEqual(["scope_refused", "local/main (w's parent) limits who may message w to nobody; widen with swarm rules widen w --in ep:adm"])
     expect(refusal("x")).toEqual(["not_found", "no endpoint w that you can reach (swarm peers lists who you may message)"])
     expect(
       core
         .log()
         .filter((row) => row.event === "scope_refused")
         .map((row) => row.detail.from),
-    ).toEqual(["me/adm", "me/x"])
+    ).toEqual(["local/adm", "local/x"])
   })
 
   test("scope audit rows name addresses, and log --scope keeps only them", () => {
@@ -464,7 +464,15 @@ describe("the check", () => {
     const rows = core.log({ scope: true })
     expect(rows.every((row) => row.event.startsWith("scope_"))).toBe(true)
     expect(rows.map((row) => row.event)).toEqual(["scope_place", "scope_narrow", "scope_widen"])
-    expect(rows[2]!.detail).toMatchObject({ by: "me/r", auth: "session", via: "me/r", target: "me/c", dir: "in", added: ["tree:siblings"], clipped: [] })
+    expect(rows[2]!.detail).toMatchObject({
+      by: "local/r",
+      auth: "session",
+      via: "local/r",
+      target: "local/c",
+      dir: "in",
+      added: ["tree:siblings"],
+      clipped: [],
+    })
     expect(core.log().some((row) => row.event === "claim")).toBe(true)
   })
 
@@ -477,9 +485,9 @@ describe("the check", () => {
     core.rulesWiden(as("r"), { endpoint: "c", in: ["tree:siblings"] })
     const rows = core.log({ scope: true })
     expect(rows.find((row) => row.event === "scope_grant")!.detail).toMatchObject({
-      by: "me/r",
+      by: "local/r",
       auth: "session",
-      target: "me/r",
+      target: "local/r",
       name: "kid",
       caps: [{ dir: "out", sels: ["tree:parent"] }],
     })
@@ -513,10 +521,10 @@ describe("downward, replies, the own shell and ep:", () => {
     expect(send("main", "wa3")).toBeUndefined()
     expect(send("main", "wb3")).toBeUndefined()
     expect(send("la3", "wa3")).toBeUndefined()
-    expect(core.why(HUMAN, "main", "wb3")).toEqual({ allowed: true, reasons: ["me/main is an ancestor of me/wb3: scopes never stop it"] })
-    expect(core.list({ viewer: ids.main }).map((view) => view.address)).toEqual(expect.arrayContaining(["me/wa3", "me/wb3"]))
-    expect(core.peers(ids.main!).map((peer) => peer.address)).toEqual(expect.arrayContaining(["me/wa3", "me/wb3"]))
-    expect(core.peers(ids.la3!).map((peer) => peer.address)).not.toContain("me/wb3")
+    expect(core.why(HUMAN, "main", "wb3")).toEqual({ allowed: true, reasons: ["local/main is an ancestor of local/wb3: scopes never stop it"] })
+    expect(core.list({ viewer: ids.main }).map((view) => view.address)).toEqual(expect.arrayContaining(["local/wa3", "local/wb3"]))
+    expect(core.peers(ids.main!).map((peer) => peer.address)).toEqual(expect.arrayContaining(["local/wa3", "local/wb3"]))
+    expect(core.peers(ids.la3!).map((peer) => peer.address)).not.toContain("local/wb3")
     expect(send("wb3", "main")).toBe("not_found")
     expect(send("wa3", "lb3")).toBe("not_found")
     expect(send("la3", "lb3")).toBe("not_found")
@@ -573,7 +581,7 @@ describe("downward, replies, the own shell and ep:", () => {
     expect(validSelector("ep:lb3")).toBe(true)
     expect(validSelector("ep:lb*")).toBe(false)
     expect(validSelector("ep:lb3", { absolute: true })).toBe(true)
-    expect(core.rulesWiden(as("main"), { endpoint: "wa3", out: ["ep:lb3"] }).mirrored).toEqual([{ endpoint: "me/lb3", dir: "in", added: ["ep:wa3"] }])
+    expect(core.rulesWiden(as("main"), { endpoint: "wa3", out: ["ep:lb3"] }).mirrored).toEqual([{ endpoint: "local/lb3", dir: "in", added: ["ep:wa3"] }])
     expect(send("wa3", "lb3")).toBeUndefined()
     expect(send("wb3", "la3")).toBe("not_found")
     expect(send("wa3", "la3")).toBeUndefined()
@@ -594,8 +602,10 @@ describe("downward, replies, the own shell and ep:", () => {
   test("a send to a known offline endpoint queues and is delivered when it is back; an unknown handle is not_found", () => {
     const { core, db, ids, send } = leads()
     db.run("UPDATE endpoints SET connections = 0, hook_seen = NULL WHERE id = ?", [ids.wb3!])
-    expect(core.list({ all: true }).find((view) => view.address === "me/wb3")!.presence).toBe("offline")
-    expect(core.send(ids.main!, { to: "wb3", body: "while you were out" }).deliveries).toEqual([expect.objectContaining({ address: "me/wb3", queued: true })])
+    expect(core.list({ all: true }).find((view) => view.address === "local/wb3")!.presence).toBe("offline")
+    expect(core.send(ids.main!, { to: "wb3", body: "while you were out" }).deliveries).toEqual([
+      expect.objectContaining({ address: "local/wb3", queued: true }),
+    ])
     expect(send("main", "nobody")).toBe("not_found")
     expect(core.inbox(ids.wb3!).map((m) => m.body.text)).toEqual(["while you were out"])
   })
@@ -610,17 +620,17 @@ describe("discovery", () => {
     core.rulesSet(as("w"), { scope: "parent" })
     core.event(ids.x!, { kind: "tool", tool: "Bash" })
     core.event(ids.main!, { kind: "tool", tool: "Read" })
-    expect(core.list({ viewer: ids.w }).map((view) => view.address)).toEqual(["me/", "me/main", "me/w"])
+    expect(core.list({ viewer: ids.w }).map((view) => view.address)).toEqual(["local/", "local/main", "local/w"])
     expect(core.list({}).length).toBe(4)
     expect(core.peers(ids.w!).map((peer) => [peer.address, peer.reason.includes("tree:parent") || peer.reason.includes("human")])).toEqual([
-      ["me/", true],
-      ["me/main", true],
+      ["local/", true],
+      ["local/main", true],
     ])
     const snapshot = core.snapshot({ viewer: ids.w })
-    expect(snapshot.endpoints.map((view) => view.address)).not.toContain("me/x")
-    expect(snapshot.activity.map((row) => row.endpoint)).toEqual(["me/main"])
+    expect(snapshot.endpoints.map((view) => view.address)).not.toContain("local/x")
+    expect(snapshot.activity.map((row) => row.endpoint)).toEqual(["local/main"])
     expect(core.list({ viewer: ids.w })[1]).toMatchObject({ parent: null, depth: 0, scope: "open" })
-    expect(core.list({ viewer: ids.w })[2]).toMatchObject({ parent: "me/main", depth: 1, scope: "parent" })
+    expect(core.list({ viewer: ids.w })[2]).toMatchObject({ parent: "local/main", depth: 1, scope: "parent" })
   })
 
   test("reasons say who set a limit and how to widen it, never a cap id, and peers say who each peer is to you", () => {
@@ -634,16 +644,16 @@ describe("discovery", () => {
     core.rulesSet(as("lead"), { endpoint: "wa", out: ["tree:parent"] })
     expect(core.why(HUMAN, "wa", "wb")).toEqual({
       allowed: false,
-      reasons: ["me/lead (wa's parent) limits wa's messages to tree:parent; widen with swarm rules widen wa --out ep:wb"],
+      reasons: ["local/lead (wa's parent) limits wa's messages to tree:parent; widen with swarm rules widen wa --out ep:wb"],
     })
     expect(core.why(as("lead"), "wa", "wb").reasons).toEqual(["you limit wa's messages to tree:parent; widen with swarm rules widen wa --out ep:wb"])
     expect(core.why(as("wa"), "wa", "lead")).toMatchObject({ allowed: true })
     expect(core.why(as("wa"), "wa", "lead").reasons.join("; ")).not.toContain("cap_")
     expect(core.peers(ids.wa!).map((peer) => [peer.address, peer.reason])).toEqual([
-      ["me/", "the human is always reachable"],
-      ["me/lead", "your parent (tree:parent)"],
+      ["local/", "the human is always reachable"],
+      ["local/lead", "your parent (tree:parent)"],
     ])
-    expect(core.peers(ids.wb!).find((peer) => peer.address === "me/wc")!.reason).toBe("your sibling (open)")
+    expect(core.peers(ids.wb!).find((peer) => peer.address === "local/wc")!.reason).toBe("your sibling (open)")
     core.rulesSet(as("wa"), { in: ["tree:parent"] })
     expect(core.why(HUMAN, "wb", "wa").reasons.at(-1)).toBe(
       "wa's own rules limit who may message wa to tree:parent; wa widens them with swarm rules set --in tree:parent,ep:wb",
@@ -656,7 +666,7 @@ describe("discovery", () => {
     core.group(as("lead"), { action: "create", name: "crew", rules: ["group:self"] })
     core.group(as("lead"), { action: "add", name: "crew", endpoint: "wc" })
     expect(core.why(HUMAN, "wc", "wa").reasons[0]).toBe(
-      "group crew's rules (set by me/lead (wc's parent)) limit wc's messages to group:crew; widen with swarm rules widen wc --out ep:wa",
+      "group crew's rules (set by local/lead (wc's parent)) limit wc's messages to group:crew; widen with swarm rules widen wc --out ep:wa",
     )
     core.rulesSet(as("wd"), { out: ["tree:parent"] })
     const refusals = () =>
@@ -667,7 +677,7 @@ describe("discovery", () => {
     expect(send("wa", "wb")).toBe("not_found")
     expect(send("wd", "wb")).toBe("not_found")
     expect(refusals().slice(-2)).toEqual([
-      ["out", "me/lead (your parent) limits your messages to tree:parent; widen with swarm rules widen wa --out ep:wb"],
+      ["out", "local/lead (your parent) limits your messages to tree:parent; widen with swarm rules widen wa --out ep:wb"],
       ["out", "your own rules limit your messages to tree:parent; widen them with swarm rules set --out tree:parent,ep:wb"],
     ])
   })
@@ -714,8 +724,8 @@ describe("discovery", () => {
     claim("main", 1)
     claim("lead", 2, [1], { grant: core.grant(as("main"), { scope: "parent" }).token })
     claim("w", 3, [2, 1], { grant: core.grant(as("lead"), { scope: "parent" }).token })
-    expect(core.scopeView(HUMAN, "w").caps.map((cap) => cap.by)).toContain("inherited from me/lead")
-    expect(core.list({}).find((view) => view.address === "me/w")).toMatchObject({ scope: "parent" })
+    expect(core.scopeView(HUMAN, "w").caps.map((cap) => cap.by)).toContain("inherited from local/lead")
+    expect(core.list({}).find((view) => view.address === "local/w")).toMatchObject({ scope: "parent" })
     expect(core.scopeView(HUMAN, "w").preset).toBe("parent")
   })
 
@@ -751,7 +761,7 @@ describe("discovery", () => {
     expect(core.why(as("main"), "v", "x")).toMatchObject({ allowed: true })
     const why = core.why(as("adm"), "adm", "w")
     expect(why.allowed).toBe(false)
-    expect(why.reasons.at(-1)).toBe("me/main (w's parent) limits who may message w to nobody; widen with swarm rules widen w --in ep:adm")
+    expect(why.reasons.at(-1)).toBe("local/main (w's parent) limits who may message w to nobody; widen with swarm rules widen w --in ep:adm")
     expect(code(() => core.why(as("x"), "x", "w"))).toBe("not_found")
     expect(code(() => core.why(as("x"), "main", "w"))).toBe("not_found")
     expect(code(() => core.why(as("v"), "w", "x"))).toBe("not_found")
@@ -794,7 +804,7 @@ describe("placement", () => {
     const { core, claim } = setup()
     claim("r", 1)
     claim("c", 2, [1])
-    expect(claim("g", 3, [99, 2, 1]).parent).toBe("me/c")
+    expect(claim("g", 3, [99, 2, 1]).parent).toBe("local/c")
     expect(core.claim({ handle: "bare", harness: "codex", lineage: ["pid:2", "env:abc"] }).endpoint.parent).toBeNull()
     expect(claim("deep", 4, [3, 2, 1]).depth).toBe(3)
     expect(
@@ -802,7 +812,7 @@ describe("placement", () => {
         .log({ scope: true })
         .filter((row) => row.event === "scope_place")
         .map((row) => row.detail.parent),
-    ).toEqual(["me/r", "me/c", "me/g"])
+    ).toEqual(["local/r", "local/c", "local/g"])
   })
 
   test("a claim deeper than the depth limit is refused and spends no grant", () => {
@@ -813,15 +823,15 @@ describe("placement", () => {
     expect(code(() => claim("deep", 2000, [], { grant: token }))).toBe("scope_refused")
     expect(code(() => claim("plain", 2001, [1000 + LIMITS.depthMax]))).toBe("scope_refused")
     expect(db.query("SELECT used_by FROM grants").all()).toEqual([{ used_by: null }])
-    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("me/deep")
+    expect(core.list({ all: true }).map((e) => e.address)).not.toContain("local/deep")
   })
 
   test("several endpoints on one process key: the shallowest wins", () => {
     const { core, claim } = setup()
     claim("main", 1)
     const lane = core.claim({ handle: "lane", harness: "cli", process: key(1), lineage: [key(1)] }).endpoint
-    expect(lane.parent).toBe("me/main")
-    expect(claim("worker", 2, [1]).parent).toBe("me/main")
+    expect(lane.parent).toBe("local/main")
+    expect(claim("worker", 2, [1]).parent).toBe("local/main")
   })
 
   test("grants place at or below lineage, never above, once, and detached", () => {
@@ -829,13 +839,13 @@ describe("placement", () => {
     claim("main", 1)
     claim("lane", 2, [1])
     const below = core.grant(as("main"), { under: "lane", scope: "tree" }).token
-    expect(claim("w1", 3, [1], { grant: below })).toMatchObject({ parent: "me/lane", scope: "tree" })
-    expect(core.scopeView(HUMAN, "w1").caps.map((cap) => cap.by)).toEqual(["me/main", "me/main"])
+    expect(claim("w1", 3, [1], { grant: below })).toMatchObject({ parent: "local/lane", scope: "tree" })
+    expect(core.scopeView(HUMAN, "w1").caps.map((cap) => cap.by)).toEqual(["local/main", "local/main"])
     expect(code(() => claim("w2", 4, [], { grant: below }))).toBe("unauthorized")
-    expect(claim("w4", 7, [1], { grant: below })).toMatchObject({ parent: "me/main", scope: "open" })
+    expect(claim("w4", 7, [1], { grant: below })).toMatchObject({ parent: "local/main", scope: "open" })
     const above = core.grant(as("main"), {}).token
     expect(code(() => claim("w3", 5, [2, 1], { grant: above }))).toBe("unauthorized")
-    expect(core.list().map((row) => row.address)).not.toContain("me/w2")
+    expect(core.list().map((row) => row.address)).not.toContain("local/w2")
     expect(
       core
         .log({ scope: true })
@@ -844,7 +854,7 @@ describe("placement", () => {
     ).toEqual(["grant used", "grant above lineage"])
     const detached = core.grant(as("lane"), { name: "bg" })
     expect(detached.env).toEqual({ SCP_GRANT: detached.token, SCP_NAME: "bg" })
-    expect(claim("bg", 6, [], { grant: detached.token }).parent).toBe("me/lane")
+    expect(claim("bg", 6, [], { grant: detached.token }).parent).toBe("local/lane")
     expect(JSON.stringify(db.query("SELECT * FROM grants").all())).not.toContain(detached.token)
     expect(code(() => core.grant(as("lane"), { under: "main" }))).toBe("not_found")
     expect(code(() => core.grant(as("lane"), { ttl_s: LIMITS.grantTtlS + 1 }))).toBe("invalid_params")
@@ -856,7 +866,7 @@ describe("placement", () => {
     const token = core.grant(as("main"), {}).token
     core.setPolicy({ rules: [], defaults: { verify_lineage: true } })
     expect(claim("a", 2, [1]).parent).toBeNull()
-    expect(claim("b", 3, [1], { grant: token }).parent).toBe("me/main")
+    expect(claim("b", 3, [1], { grant: token }).parent).toBe("local/main")
   })
 
   test("an offline endpoint is taken over only from its own tree; a claim from another tree gets -2", () => {
@@ -865,8 +875,8 @@ describe("placement", () => {
     claim("w", 2, [1])
     claim("other", 9)
     core.disconnect(ids.w!)
-    expect(claim("w", 3, [9]).address).toBe("me/w-2")
-    expect(core.claim({ handle: "w", harness: "codex" }).endpoint.address).toBe("me/w-3")
+    expect(claim("w", 3, [9]).address).toBe("local/w-2")
+    expect(core.claim({ handle: "w", harness: "codex" }).endpoint.address).toBe("local/w-3")
     expect(claim("w", 4, [1]).id).toBe(ids.w!)
   })
 
@@ -883,10 +893,10 @@ describe("placement", () => {
     /** a claim from a process `shell` under a1 (pid 40), with no process key of its own when `process` is false */
     const fromA1 = (handle: string, shell: number, process = true) =>
       core.claim({ handle, harness: "codex", ...(process ? { process: key(shell) } : {}), lineage: [shell, 40, 20, 10].map(key) }).endpoint
-    expect(fromA1("main", 41).address).toBe("me/main-2")
-    expect(fromA1("orch-b", 42).address).toBe("me/orch-b-2")
-    expect(fromA1("a2", 43).address).toBe("me/a2-2")
-    expect(fromA1("a1", 44, false).address).toBe("me/a1-2")
+    expect(fromA1("main", 41).address).toBe("local/main-2")
+    expect(fromA1("orch-b", 42).address).toBe("local/orch-b-2")
+    expect(fromA1("a2", 43).address).toBe("local/a2-2")
+    expect(fromA1("a1", 44, false).address).toBe("local/a1-2")
     expect(claim("a2", 46, [20, 10]).id).toBe(a2!)
     expect(claim("orch-b", 31, [10]).id).toBe(orchB!)
     expect(claim("main", 11).id).toBe(main!)
@@ -934,10 +944,10 @@ describe("groups", () => {
     expect(code(() => core.group(as("w"), { action: "add", name: "team", endpoint: "v" }))).toBe("scope_refused")
     core.group(as("o"), { action: "add", name: "team", endpoint: "w" })
     core.group(as("v", "lineage"), { action: "add", name: "team" })
-    expect((core.group(as("w"), { action: "show", name: "team" }) as { members: string[] }).members).toEqual(["me/v", "me/w"])
+    expect((core.group(as("w"), { action: "show", name: "team" }) as { members: string[] }).members).toEqual(["local/v", "local/w"])
     expect(code(() => core.group(as("w"), { action: "remove", name: "team" }))).toBe("scope_refused")
     expect(code(() => core.group(as("o", "lineage"), { action: "remove", name: "team", endpoint: "w" }))).toBe("scope_refused")
-    expect(core.group(as("main"), { action: "remove", name: "team", endpoint: "w" })).toEqual({ name: "team", endpoint: "me/w", member: false })
+    expect(core.group(as("main"), { action: "remove", name: "team", endpoint: "w" })).toEqual({ name: "team", endpoint: "local/w", member: false })
     expect((core.group(HUMAN, { action: "ls" }) as { name: string; members: number }[]).map((g) => [g.name, g.members])).toEqual([["team", 1]])
     expect(claim("y", 6, [2, 1], { groups: ["team"] }) && core.scopeView(HUMAN, "y").groups).toEqual(["team"])
     expect(claim("z", 7, [], { groups: ["team"] }) && core.scopeView(HUMAN, "z").groups).toEqual([])
@@ -959,7 +969,7 @@ describe("groups", () => {
     core.group(as("o", "lineage"), { action: "add", name: "team" })
     core.group(as("v", "lineage"), { action: "add", name: "team", endpoint: "v" })
     core.group(as("o"), { action: "add", name: "team", endpoint: "w" })
-    expect((core.group(as("o"), { action: "show", name: "team" }) as { members: string[] }).members).toEqual(["me/o", "me/v", "me/w"])
+    expect((core.group(as("o"), { action: "show", name: "team" }) as { members: string[] }).members).toEqual(["local/o", "local/v", "local/w"])
   })
 
   test("a steward removes a member it cannot message and shows it; others still cannot find it", () => {
@@ -972,10 +982,10 @@ describe("groups", () => {
     core.group(as("orch"), { action: "create", name: "crew" })
     for (const m of ["x", "y"]) core.group(HUMAN, { action: "add", name: "crew", endpoint: m })
     const members = (actor: ScopeActor) => (core.group(actor, { action: "show", name: "crew" }) as { members: string[] }).members
-    expect(members(as("orch"))).toEqual(["me/x", "me/y"])
-    expect(members(as("y"))).toEqual(["me/y"])
+    expect(members(as("orch"))).toEqual(["local/x", "local/y"])
+    expect(members(as("y"))).toEqual(["local/y"])
     expect(code(() => core.group(as("y"), { action: "remove", name: "crew", endpoint: "x" }))).toBe("not_found")
-    expect(core.group(as("orch"), { action: "remove", name: "crew", endpoint: "x" })).toEqual({ name: "crew", endpoint: "me/x", member: false })
+    expect(core.group(as("orch"), { action: "remove", name: "crew", endpoint: "x" })).toEqual({ name: "crew", endpoint: "local/x", member: false })
     expect(code(() => core.group(as("orch"), { action: "remove", name: "crew", endpoint: "x" }))).toBe("not_found")
   })
 
@@ -997,8 +1007,8 @@ describe("groups", () => {
     core.group(as("o"), { action: "rules", name: "team", out: ["group:self", "tree:parent", "fleet:x"] })
     expect((core.group(as("o"), { action: "show", name: "team" }) as { rules: { out: unknown[] } }).rules.out).toEqual([
       { sel: "group:self" },
-      { sel: "tree:parent", via: "me/o" },
-      { sel: "fleet:x", via: "me/o" },
+      { sel: "tree:parent", via: "local/o" },
+      { sel: "fleet:x", via: "local/o" },
     ])
     expect(send("w", "o")).toBeUndefined()
     expect(send("w", "x")).toBe("not_found")
@@ -1069,16 +1079,16 @@ describe("groups", () => {
     for (const m of ["w", "v", "u"]) core.group(as("o"), { action: "add", name: "team", endpoint: m })
     core.rulesSet(as("u"), { in: [] })
     const sent = core.send(ids.w!, { to: "group:team", body: "all" })
-    expect(sent.deliveries.map((d) => d.address)).toEqual(["me/v"])
+    expect(sent.deliveries.map((d) => d.address)).toEqual(["local/v"])
     expect(
       core
         .log()
         .filter((row) => row.event === "send")
         .at(-1)!.detail.to,
-    ).toEqual(["me/v"])
+    ).toEqual(["local/v"])
     expect(send("o", "group:team")).toBe("not_found")
     expect(send("w", "group:nope")).toBe("not_found")
-    expect(core.send(ids.o!, { to: "tree:children", body: "kids" }).deliveries.map((d) => d.address)).toEqual(["me/u", "me/v", "me/w"])
+    expect(core.send(ids.o!, { to: "tree:children", body: "kids" }).deliveries.map((d) => d.address)).toEqual(["local/u", "local/v", "local/w"])
     expect(send("w", "tree:children")).toBe("not_found")
   })
 
@@ -1127,7 +1137,7 @@ describe("groups", () => {
     expect(code(() => core.admin(as("main"), { action: "grant", subject: "a", tree: "main" }))).toBe("scope_refused")
     expect(code(() => core.admin({ kind: "human", tty: false }, { action: "grant", subject: "a", tree: "main" }))).toBe("scope_refused")
     core.admin(HUMAN, { action: "grant", subject: "a", tree: "b1" })
-    expect(core.admin(as("a"), { action: "ls" })).toEqual([{ subject: "me/a", tree: "me/main", granted_at: expect.any(String) }])
+    expect(core.admin(as("a"), { action: "ls" })).toEqual([{ subject: "local/a", tree: "local/main", granted_at: expect.any(String) }])
     expect(core.rulesWiden(as("a"), { endpoint: "b1", out: ["handle:main"] }).added).toEqual(["handle:main"])
     expect(send("b1", "main")).toBeUndefined()
     core.admin(HUMAN, { action: "revoke", subject: "a", tree: "main" })
@@ -1172,7 +1182,7 @@ describe("groups", () => {
     core.admin(HUMAN, { action: "grant", subject: "x", group: "team" })
     expect(send("g", "main")).toBeUndefined()
     expect(send("orch", "g")).toBeUndefined()
-    expect(core.scopeView(as("x"), "g").address).toBe("me/g")
+    expect(core.scopeView(as("x"), "g").address).toBe("local/g")
     core.group(as("main"), { action: "drop", name: "team" })
     core.group(as("g"), { action: "create", name: "team" })
     core.group(as("g"), { action: "add", name: "team" })
@@ -1233,8 +1243,8 @@ describe("group selectors need a group", () => {
         expect(failure(() => core.claim({ handle: "k", harness: "codex", process: key(5), ...params }), name)).toEqual(nope)
       }
     }
-    expect(core.list().map((row) => row.address)).not.toContain("me/k")
-    expect(claim("k", 5, [1], { in: ["group:mine"] }).parent).toBe("me/main")
+    expect(core.list().map((row) => row.address)).not.toContain("local/k")
+    expect(claim("k", 5, [1], { in: ["group:mine"] }).parent).toBe("local/main")
   })
 
   test("a policy group: selector binds at load to the group of that name then, or to none", () => {
@@ -1390,12 +1400,12 @@ describe("group selectors need a group", () => {
       }))
     core.group(as("main"), { action: "create", name: "team" })
     core.admin(HUMAN, { action: "grant", subject: "x", group: "team" })
-    expect(ls()).toEqual([{ subject: "me/x", group: "team", stale: undefined }])
+    expect(ls()).toEqual([{ subject: "local/x", group: "team", stale: undefined }])
     remake()
-    expect(ls()).toEqual([{ subject: "me/x", group: "team", stale: true }])
+    expect(ls()).toEqual([{ subject: "local/x", group: "team", stale: true }])
     expect((core.admin(as("x"), { action: "ls" }) as { stale?: boolean }[]).map((row) => row.stale)).toEqual([true])
     core.admin(HUMAN, { action: "grant", subject: "x", group: "team" })
-    expect(ls()).toEqual([{ subject: "me/x", group: "team", stale: undefined }])
+    expect(ls()).toEqual([{ subject: "local/x", group: "team", stale: undefined }])
     remake()
     core.admin(HUMAN, { action: "revoke", subject: "x", group: "team" })
     expect(ls()).toEqual([])
@@ -1457,7 +1467,7 @@ describe("group selectors need a group", () => {
     core.group(as("main"), { action: "add", name: "team", endpoint: "g2" })
     expect(send("g2", "y")).toBe("not_found")
     expect((core.admin(HUMAN, { action: "ls" }) as { stale?: boolean }[]).map((row) => row.stale)).toEqual([true])
-    expect(claim("late", 4, [], { grant: token }).parent).toBe("me/main")
+    expect(claim("late", 4, [], { grant: token }).parent).toBe("local/main")
     expect(core.scopeView(HUMAN, "late").groups).toEqual([])
   })
 
@@ -1525,9 +1535,9 @@ describe("policy", () => {
       ["policy", "out"],
     ])
     expect(code(() => core.rulesWiden(HUMAN, { endpoint: "c", out: ["*"] }))).toBe("scope_refused")
-    expect(send("c", "me/")).toBeUndefined()
+    expect(send("c", "local/")).toBeUndefined()
     core.setPolicy(parsePolicy({ rules: [{ match: "handle:c", scope: ["tree:parent"] }], defaults: { human_always: false } }))
-    expect(send("c", "me/")).toBe("not_found")
+    expect(send("c", "local/")).toBe("not_found")
     core.setPolicy(parsePolicy({ rules: [{ match: "handle:c", scope: ["tree:parent"] }], defaults: { symmetric_presets: false } }))
     expect(send("d", "c")).toBeUndefined()
     expect(send("c", "d")).toBe("not_found")
@@ -1612,15 +1622,15 @@ describe("single-use grants", () => {
     core.disconnect(w)
     const named = core.grant(as("orch"), { name: "spawned" }).token
     expect(code(() => claim("w", 4, [], { grant: named }))).toBe("unauthorized")
-    expect(claim("spawned", 5, [], { grant: named }).parent).toBe("me/orch")
+    expect(claim("spawned", 5, [], { grant: named }).parent).toBe("local/orch")
     expect(code(() => claim("spawned-again", 6, [], { grant: named }))).toBe("unauthorized")
     const open = core.grant(as("orch"), {}).token
     expect(claim("w", 7, [], { grant: open, cwd: "/work/w" }).id).toBe(w)
     expect(code(() => claim("fresh", 8, [], { grant: open }))).toBe("unauthorized")
-    expect(core.list().map((row) => row.address)).not.toContain("me/w-2")
+    expect(core.list().map((row) => row.address)).not.toContain("local/w-2")
     const joining = core.grant(as("orch"), {}).token
     const hook = core.claim({ handle: "j", harness: "codex", session: "sess-1", process: key(9), lineage: [key(9), key(2)] }, { transient: true })
-    expect(hook.endpoint.parent).toBe("me/orch")
+    expect(hook.endpoint.parent).toBe("local/orch")
     expect(core.claim({ handle: "j", harness: "codex", session: "sess-1", process: key(9), lineage: [key(9), key(2)], grant: joining }).endpoint.id).toBe(
       hook.endpoint.id,
     )
@@ -1641,18 +1651,22 @@ describe("single-use grants", () => {
     expect(code(() => core.send(hook.id, { to: "y", body: "before" }))).toBeUndefined()
     const grant = core.grant(as("orch"), { name: "w", scope: "parent", title: "docs pass" }).token
     const shim = core.claim({ handle: "w", ...session, grant }).endpoint
-    expect(shim).toMatchObject({ id: hook.id, address: "me/w", parent: "me/orch", title: "docs pass" })
+    expect(shim).toMatchObject({ id: hook.id, address: "local/w", parent: "local/orch", title: "docs pass" })
     expect(code(() => core.send(hook.id, { to: "y", body: "after" }))).toBe("not_found")
     expect(db.query("SELECT depth, tree FROM endpoints WHERE id = ?").get(hook.id)).toEqual({
       depth: 2,
-      tree: core.list().find((e) => e.address === "me/main")!.id,
+      tree: core.list().find((e) => e.address === "local/main")!.id,
     })
-    const placed = core.log({}).filter((row) => row.event === "scope_place" && row.detail.target === "me/w")
-    expect(placed.map((row) => row.detail)).toEqual([{ by: "me/orch", target: "me/w", parent: "me/orch", grant: true }])
+    const placed = core.log({}).filter((row) => row.event === "scope_place" && row.detail.target === "local/w")
+    expect(placed.map((row) => row.detail)).toEqual([{ by: "local/orch", target: "local/w", parent: "local/orch", grant: true }])
     core.disconnect(hook.id)
-    expect(core.claim({ handle: "w", ...session, grant }).endpoint).toMatchObject({ id: hook.id, parent: "me/orch" })
-    expect(core.claim({ handle: "claude-app", ...session }, { transient: true }).endpoint).toMatchObject({ id: hook.id, address: "me/w", parent: "me/orch" })
-    expect(core.log({}).filter((row) => row.event === "scope_place" && row.detail.target === "me/w")).toHaveLength(1)
+    expect(core.claim({ handle: "w", ...session, grant }).endpoint).toMatchObject({ id: hook.id, parent: "local/orch" })
+    expect(core.claim({ handle: "claude-app", ...session }, { transient: true }).endpoint).toMatchObject({
+      id: hook.id,
+      address: "local/w",
+      parent: "local/orch",
+    })
+    expect(core.log({}).filter((row) => row.event === "scope_place" && row.detail.target === "local/w")).toHaveLength(1)
   })
 
   test("a grant joining a session's endpoint that is placed, named, has children, spent a grant or was connected moves nothing", () => {
@@ -1668,15 +1682,15 @@ describe("single-use grants", () => {
       expect(joined.id).toBe(hook.id)
       return joined
     }
-    expect(join(10, [1]).parent).toBe("me/main")
+    expect(join(10, [1]).parent).toBe("local/main")
     expect(join(11, [99], (id) => core.rename({ kind: "endpoint", id, auth: "session" }, { handle: "mine" }))).toMatchObject({
-      address: "me/mine",
+      address: "local/mine",
       parent: null,
     })
     expect(join(12, [99], () => claim("kid", 13, [12])).parent).toBeNull()
-    expect(core.list().find((e) => e.address === "me/kid")?.parent).toBe("me/hooks-12")
+    expect(core.list().find((e) => e.address === "local/kid")?.parent).toBe("local/hooks-12")
     const once = join(14, [99])
-    expect(once.parent).toBe("me/orch")
+    expect(once.parent).toBe("local/orch")
     core.unlink(HUMAN, { endpoint: once.address })
     const session = { harness: "claude", session: "sess-14", process: key(14), lineage: [key(14), key(99)] }
     expect(core.claim({ handle: "hooks-14", ...session, grant: core.grant(as("orch"), {}).token }).endpoint).toMatchObject({ id: once.id, parent: null })
@@ -1692,7 +1706,7 @@ describe("single-use grants", () => {
     claim("spawned", 3)
     const named = core.grant(as("orch"), { name: "spawned" }).token
     expect(code(() => claim("spawned", 4, [], { grant: named }))).toBe("unauthorized")
-    expect(core.list().map((row) => row.address)).not.toContain("me/spawned-2")
+    expect(core.list().map((row) => row.address)).not.toContain("local/spawned-2")
     expect(db.query("SELECT used_by FROM grants").all()).toEqual([{ used_by: null }])
   })
 
@@ -1705,7 +1719,7 @@ describe("single-use grants", () => {
     const token = core.grant(as("orch"), { groups: ["g1"] }).token
     core.group(as("orch"), { action: "drop", name: "g1" })
     core.group(as("y"), { action: "create", name: "g1", rules: ["group:self"] })
-    expect(claim("n", 4, [], { grant: token }).parent).toBe("me/orch")
+    expect(claim("n", 4, [], { grant: token }).parent).toBe("local/orch")
     expect(core.scopeView(HUMAN, "n").groups).toEqual([])
   })
 
@@ -1776,13 +1790,13 @@ describe("single-use grants", () => {
     core.disconnect(w)
     clock.now += 120_000
     core.sweep()
-    expect(shim(4)).toMatchObject({ id: w, address: "me/w", parent: "me/orch" })
+    expect(shim(4)).toMatchObject({ id: w, address: "local/w", parent: "local/orch" })
     expect(shim(4, [], true).id).toBe(w)
     expect(send("w", "y")).toBe("not_found")
     expect(code(() => claim("w", 5, [], { grant: token }))).toBe("unauthorized")
-    expect(claim("kid", 6, [4], { grant: token }).parent).toBe("me/w")
+    expect(claim("kid", 6, [4], { grant: token }).parent).toBe("local/w")
     core.disconnect(w)
-    expect(claim("w", 7, [6, 4], { grant: token })).toMatchObject({ address: "me/w-2", parent: "me/kid" })
+    expect(claim("w", 7, [6, 4], { grant: token })).toMatchObject({ address: "local/w-2", parent: "local/kid" })
     expect(send("kid", "y")).toBe("not_found")
   })
 
@@ -1794,7 +1808,7 @@ describe("single-use grants", () => {
     const token = core.grant(as("orch"), { scope: "parent" }).token
     const w = claim("w", 3, [], { grant: token, cwd: "/work/w" }).id
     core.disconnect(w)
-    expect(claim("w", 10, [9], { grant: token })).toMatchObject({ address: "me/w-2", parent: "me/y" })
+    expect(claim("w", 10, [9], { grant: token })).toMatchObject({ address: "local/w-2", parent: "local/y" })
     expect(claim("w", 11, [1], { grant: token, cwd: "/work/w" }).id).toBe(w)
     core.disconnect(w)
     expect(claim("w", 12, [], { grant: token, cwd: "/work/w" }).id).toBe(w)
@@ -1843,10 +1857,10 @@ describe("single-use grants", () => {
     claim("w", 3, [], { grant: spent })
     clock.now += 120_000
     expect(code(() => claim("a", 4, [], { grant: expired }))).toBe("unauthorized")
-    expect(claim("a", 5, [2, 1], { grant: expired }).parent).toBe("me/orch")
+    expect(claim("a", 5, [2, 1], { grant: expired }).parent).toBe("local/orch")
     core.disconnect(ids.a!)
-    expect(claim("a", 6, [2, 1], { grant: expired }).address).toBe("me/a")
-    expect(claim("b", 7, [2, 1], { grant: spent }).parent).toBe("me/orch")
+    expect(claim("a", 6, [2, 1], { grant: expired }).address).toBe("local/a")
+    expect(claim("b", 7, [2, 1], { grant: spent }).parent).toBe("local/orch")
     expect(code(() => claim("c", 8, [], { grant: spent }))).toBe("unauthorized")
     const ignored = core.log().filter((row) => row.event === "scope_grant_ignored")
     expect(ignored.map((row) => row.detail.reason).sort()).toEqual(["grant invalid", "grant invalid", "grant used"])
@@ -1888,8 +1902,8 @@ describe("a reused handle", () => {
     expect(send("wb", "lb")).toBeUndefined()
     expect((core.group(HUMAN, { action: "show", name: "qa" }) as { members: string[] }).members).toEqual([])
     expect(resets(core).map((row) => [row.detail.target, row.detail.by, row.detail.groups])).toEqual([
-      ["me/wa", "me/la", ["qa"]],
-      ["me/wb", "me/lb", ["qa"]],
+      ["local/wa", "local/la", ["qa"]],
+      ["local/wb", "local/lb", ["qa"]],
     ])
   })
 
@@ -1923,14 +1937,14 @@ describe("a reused handle", () => {
     expect(kid.status).toBeNull()
     const view = core.scopeView(HUMAN, "kid")
     expect(view.rules).toEqual({})
-    expect(view.caps.every((cap) => cap.by === "me/la" && cap.sels.every((entry) => entry.via === undefined))).toBe(true)
+    expect(view.caps.every((cap) => cap.by === "local/la" && cap.sels.every((entry) => entry.via === undefined))).toBe(true)
     expect(send("kid", "lb")).toBe("not_found")
     expect(send("kid", "la")).toBeUndefined()
     expect(core.admin(HUMAN, { action: "ls" })).toEqual([])
     const [row] = resets(core)
     expect(row?.detail).toMatchObject({
-      by: "me/la",
-      target: "me/kid",
+      by: "local/la",
+      target: "local/kid",
       groups: [],
       admins: 1,
       before: { rules: { in: ["tree:parent", "ep:lb"] }, status: "working", note: "old task" },
@@ -1947,7 +1961,7 @@ describe("a reused handle", () => {
     expect(core.inbox(ids.wa!)).toEqual([])
     expect(send("wa", "wb", { kind: "reply", reply_to: toWa.id })).toBe("not_found")
     expect(send("wb", "wa", { kind: "reply", reply_to: toWb.id })).toBe("not_found")
-    expect(resets(core)[0]?.detail).toMatchObject({ target: "me/wa", dropped: 1 })
+    expect(resets(core)[0]?.detail).toMatchObject({ target: "local/wa", dropped: 1 })
     clock.now += 1000
     const asked = core.send(ids.la!, { to: "wa", body: "status?", kind: "request" })
     core.rulesSet(as("wa"), { out: [] })
@@ -1989,7 +2003,7 @@ describe("a reused handle", () => {
     expect(view.caps.filter((cap) => cap.by === "human").map((cap) => [cap.dir, cap.sels.map((entry) => entry.sel)])).toEqual([
       ["in", ["ep:la", "ep:main", "ep:wb"]],
     ])
-    expect(view.caps.filter((cap) => cap.by === "me/la").every((cap) => cap.sels.every((entry) => entry.via === undefined))).toBe(true)
+    expect(view.caps.filter((cap) => cap.by === "local/la").every((cap) => cap.sels.every((entry) => entry.via === undefined))).toBe(true)
     expect(send("wa", "lb")).toBe("not_found")
     expect(send("wb", "wa")).toBe("not_found")
     expect(core.admin(HUMAN, { action: "ls" })).toEqual([])
@@ -2002,8 +2016,8 @@ describe("a reused handle", () => {
         .map((cap) => cap.sels.map((entry) => entry.sel)),
     ).toEqual([["tree:children"]])
     expect(resets(core).map((row) => [row.detail.target, row.detail.by])).toEqual([
-      ["me/wa", "me/wa"],
-      ["me/main", "me/main"],
+      ["local/wa", "local/wa"],
+      ["local/main", "local/main"],
     ])
   })
 
@@ -2016,9 +2030,9 @@ describe("a reused handle", () => {
     expect(code(() => core.group(as("wa"), { action: "add", name: "wq", endpoint: "wb" }))).toBeDefined()
     expect(code(() => core.group(as("wa"), { action: "rules", name: "wq", out: ["tree:parent"] }))).toBeDefined()
     expect(code(() => core.group(as("wa"), { action: "drop", name: "wq" }))).toBeDefined()
-    expect(core.group(HUMAN, { action: "show", name: "wq" })).toMatchObject({ owner: "me/la", tree: "me/main" })
+    expect(core.group(HUMAN, { action: "show", name: "wq" })).toMatchObject({ owner: "local/la", tree: "local/main" })
     expect(core.group(as("la"), { action: "drop", name: "wq" })).toEqual({ name: "wq", dropped: true })
-    expect(resets(core)[0]?.detail).toMatchObject({ target: "me/wa", owned: ["wq"], owner: "me/la" })
+    expect(resets(core)[0]?.detail).toMatchObject({ target: "local/wa", owned: ["wq"], owner: "local/la" })
   })
 
   test("a takeover from another process hands the groups the earlier holder created to the human; a restart keeps them", () => {
@@ -2027,14 +2041,14 @@ describe("a reused handle", () => {
     core.group(as("wb"), { action: "create", name: "wr" })
     core.disconnect(ids.wb!)
     expect(claim("wb", 5, [], { grant: tokens.wb }).id).toBe(ids.wb!)
-    expect(core.group(HUMAN, { action: "show", name: "wr" })).toMatchObject({ owner: "me/wb" })
+    expect(core.group(HUMAN, { action: "show", name: "wr" })).toMatchObject({ owner: "local/wb" })
     expect(core.group(as("wb"), { action: "rules", name: "wr", out: ["tree:parent"] })).toMatchObject({ name: "wr" })
     core.disconnect(ids.wa!)
     expect(claim("wa", 24, [2, 1]).id).toBe(ids.wa!)
     expect(code(() => core.group(as("wa"), { action: "drop", name: "wq" }))).toBeDefined()
     const human = core.group(HUMAN, { action: "show", name: "wq" }) as { owner: string }
     expect(human.owner).toBe(core.whoami(core.humanId()).address)
-    expect(resets(core).map((row) => [row.detail.target, row.detail.owned, row.detail.owner])).toEqual([["me/wa", ["wq"], human.owner]])
+    expect(resets(core).map((row) => [row.detail.target, row.detail.owned, row.detail.owner])).toEqual([["local/wa", ["wq"], human.owner]])
   })
 
   test("a hook claim from another process takes over an ended endpoint like a lasting claim; one from the endpoint's own process restarts it", () => {
@@ -2053,7 +2067,7 @@ describe("a reused handle", () => {
     expect(hook(2, [1], "s-la").id).toBe(ids.wa!)
     expect(send("wa", "lb")).toBe("not_found")
     expect(core.admin(HUMAN, { action: "ls" })).toEqual([])
-    expect(resets(core).map((row) => [row.detail.target, row.detail.reason])).toEqual([["me/wa", "another process took over the endpoint"]])
+    expect(resets(core).map((row) => [row.detail.target, row.detail.reason])).toEqual([["local/wa", "another process took over the endpoint"]])
   })
 })
 
@@ -2082,19 +2096,19 @@ describe("a widening names the other end", () => {
     expect(core.rulesWiden(as("la"), { endpoint: "wa", out: ["ep:wc"] })).toEqual({
       added: ["ep:wc"],
       clipped: [],
-      mirrored: [{ endpoint: "me/wc", dir: "in", added: ["ep:wa"] }],
+      mirrored: [{ endpoint: "local/wc", dir: "in", added: ["ep:wa"] }],
     })
     expect(send("wa", "wc")).toBeUndefined()
     expect(widens(core)).toEqual([
-      ["me/wa", "out", ["ep:wc"]],
-      ["me/wc", "in", ["ep:wa"]],
+      ["local/wa", "out", ["ep:wc"]],
+      ["local/wc", "in", ["ep:wa"]],
     ])
     expect(core.rulesWiden(as("la"), { endpoint: "wc", in: ["ep:wa"] })).toEqual({ added: ["ep:wa"], clipped: [] })
   })
 
   test("an --in widening widens the other end's out side the same way", () => {
     const { core, as, send } = leads()
-    expect(core.rulesWiden(as("la"), { endpoint: "wc", in: ["ep:wa"] }).mirrored).toEqual([{ endpoint: "me/wa", dir: "out", added: ["ep:wc"] }])
+    expect(core.rulesWiden(as("la"), { endpoint: "wc", in: ["ep:wa"] }).mirrored).toEqual([{ endpoint: "local/wa", dir: "out", added: ["ep:wc"] }])
     expect(send("wa", "wc")).toBeUndefined()
   })
 
@@ -2104,19 +2118,19 @@ describe("a widening names the other end", () => {
     expect(core.rulesWiden(as("la"), { endpoint: "wa", out: ["ep:lb"] })).toEqual({
       added: ["ep:lb"],
       clipped: [],
-      refused: [{ endpoint: "me/lb", dir: "in", fix: "swarm rules widen me/lb --in ep:wa" }],
+      refused: [{ endpoint: "local/lb", dir: "in", fix: "swarm rules widen local/lb --in ep:wa" }],
     })
     expect(send("wa", "lb")).toBe("not_found")
-    expect(widens(core)).toEqual([["me/wa", "out", ["ep:lb"]]])
+    expect(widens(core)).toEqual([["local/wa", "out", ["ep:lb"]]])
   })
 
   test("an other end the widener does not see, or no endpoint at all, gets the same hint, which tells neither apart", () => {
     const { core, as, send } = leads()
-    const hint = (name: string) => [{ endpoint: `me/${name}`, dir: "in" as const, fix: `swarm rules widen me/${name} --in ep:wa`, unseen: true as const }]
+    const hint = (name: string) => [{ endpoint: `local/${name}`, dir: "in" as const, fix: `swarm rules widen local/${name} --in ep:wa`, unseen: true as const }]
     expect(core.rulesWiden(as("la"), { endpoint: "wa", out: ["ep:wb"] }).refused).toEqual(hint("wb"))
     expect(core.rulesWiden(as("la"), { endpoint: "wa", out: ["ep:nobody"] }).refused).toEqual(hint("nobody"))
     expect(send("wa", "wb")).toBe("not_found")
-    core.rulesWiden(as("lb"), { endpoint: "me/wb", in: ["ep:wa"] })
+    core.rulesWiden(as("lb"), { endpoint: "local/wb", in: ["ep:wa"] })
     expect(send("wa", "wb")).toBeUndefined()
   })
 })
@@ -2153,16 +2167,16 @@ describe("group membership given by an adder with authority", () => {
     expect(send("wa", "wb")).toBeUndefined()
     const asked = core.send(ids.wb!, { to: "wa", body: "ping", kind: "request" })
     expect(send("wa", "wb", { kind: "reply", reply_to: asked.id })).toBeUndefined()
-    expect(core.send(ids.wa!, { to: "group:qa", body: "all" }).deliveries.map((d) => d.address)).toEqual(["me/wb"])
-    expect(core.list({ viewer: ids.wa! }).map((e) => e.address)).toContain("me/wb")
+    expect(core.send(ids.wa!, { to: "group:qa", body: "all" }).deliveries.map((d) => d.address)).toEqual(["local/wb"])
+    expect(core.list({ viewer: ids.wa! }).map((e) => e.address)).toContain("local/wb")
     expect(core.why(as("wa"), "wa", "wb")).toMatchObject({ allowed: true })
     expect(send("wa", "lb")).toBe("not_found")
     const rows = core.log().filter((row) => row.event === "scope_widen" && row.detail.group === "qa")
     expect(rows.map((row) => [row.endpoint, row.detail.dir, row.detail.via, row.detail.added])).toEqual([
-      ["me/wa", "in", "me/r", ["group:qa"]],
-      ["me/wa", "out", "me/r", ["group:qa"]],
-      ["me/wb", "in", "me/r", ["group:qa"]],
-      ["me/wb", "out", "me/r", ["group:qa"]],
+      ["local/wa", "in", "local/r", ["group:qa"]],
+      ["local/wa", "out", "local/r", ["group:qa"]],
+      ["local/wb", "in", "local/r", ["group:qa"]],
+      ["local/wb", "out", "local/r", ["group:qa"]],
     ])
     core.group(as("r"), { action: "remove", name: "qa", endpoint: "wb" })
     expect(send("wa", "wb")).toBe("not_found")
@@ -2207,7 +2221,7 @@ describe("group membership given by an adder with authority", () => {
     for (const m of ["wa", "wc"]) core.group(as("la"), { action: "add", name: "crew", endpoint: m })
     expect(send("wa", "wc")).toBeUndefined()
     expect(send("wc", "wa")).toBeUndefined()
-    const cap = core.rulesSet(as("r"), { endpoint: "wa", out: ["tree:parent"] }).caps.find((c) => c.by === "me/r")!
+    const cap = core.rulesSet(as("r"), { endpoint: "wa", out: ["tree:parent"] }).caps.find((c) => c.by === "local/r")!
     expect(send("wa", "wc")).toBe("not_found")
     expect(send("wc", "wa")).toBeUndefined()
     core.rulesLift(as("r"), { endpoint: "wa", cap: cap.id })
@@ -2277,10 +2291,10 @@ describe("no leaks past the scope", () => {
     expect(code(() => core.group(as("b1"), { action: "show", name: "team-a" }))).toBe("not_found")
     expect(code(() => core.group(as("orch-b"), { action: "show", name: "team-a" }))).toBe("not_found")
     const members = (actor: ScopeActor) => (core.group(actor, { action: "show", name: "team-a" }) as { members: string[] }).members
-    expect(members(as("main"))).toEqual(["me/a1", "me/a3"])
-    expect(members(as("orch-a"))).toEqual(["me/a1", "me/a3"])
-    expect(members(as("a1"))).toEqual(["me/a1"])
-    expect(members(as("a3"))).toEqual(["me/a3"])
+    expect(members(as("main"))).toEqual(["local/a1", "local/a3"])
+    expect(members(as("orch-a"))).toEqual(["local/a1", "local/a3"])
+    expect(members(as("a1"))).toEqual(["local/a1"])
+    expect(members(as("a3"))).toEqual(["local/a3"])
     expect((core.group(as("a3"), { action: "ls" }) as { members: number }[]).map((g) => g.members)).toEqual([1])
   })
 
@@ -2291,19 +2305,19 @@ describe("no leaks past the scope", () => {
     claim("w", 3, [2, 1])
     core.rulesSet(as("w"), { scope: "parent" })
     const rows = core.log({ viewer: ids.w })
-    expect(JSON.stringify(rows)).not.toContain("me/main")
-    expect(rows.some((row) => row.event === "scope_place" && row.detail.target === "me/w")).toBe(true)
-    expect(core.log({}).some((row) => row.detail.parent === "me/main")).toBe(true)
+    expect(JSON.stringify(rows)).not.toContain("local/main")
+    expect(rows.some((row) => row.event === "scope_place" && row.detail.target === "local/w")).toBe(true)
+    expect(core.log({}).some((row) => row.detail.parent === "local/main")).toBe(true)
   })
 
   test("watch, activity and log visibility run both ways; list and peers stay what the viewer may message", () => {
     const { core, ids } = oneWay()
     core.event(ids.v!, { kind: "tool", tool: "Read" })
-    expect(core.list({ viewer: ids.w }).map((view) => view.address)).not.toContain("me/v")
-    expect(core.peers(ids.w!).map((peer) => peer.address)).not.toContain("me/v")
-    expect(core.activity({ viewer: ids.w }).map((row) => row.endpoint)).toContain("me/v")
-    expect([...core.visibleTo(ids.w!)]).toContain("me/v")
-    expect(core.log({ viewer: ids.w }).some((row) => row.endpoint === "me/v")).toBe(true)
+    expect(core.list({ viewer: ids.w }).map((view) => view.address)).not.toContain("local/v")
+    expect(core.peers(ids.w!).map((peer) => peer.address)).not.toContain("local/v")
+    expect(core.activity({ viewer: ids.w }).map((row) => row.endpoint)).toContain("local/v")
+    expect([...core.visibleTo(ids.w!)]).toContain("local/v")
+    expect(core.log({ viewer: ids.w }).some((row) => row.endpoint === "local/v")).toBe(true)
   })
 
   test("changing the scope of an endpoint the actor cannot find answers not_found, as for an unknown one", () => {
@@ -2336,10 +2350,10 @@ describe("no leaks past the scope", () => {
     expect(core.scopeView(HUMAN, "c").groups).toEqual([])
     expect(send("a", "b")).toBe("not_found")
     expect(send("c", "b")).toBeUndefined()
-    expect(core.group(HUMAN, { action: "show", name: "reviewers" })).toMatchObject({ policy: true, members: ["me/a"] })
+    expect(core.group(HUMAN, { action: "show", name: "reviewers" })).toMatchObject({ policy: true, members: ["local/a"] })
     expect(core.group(HUMAN, { action: "ls" })).toEqual([
       { name: "reviewers", owner: "policy", members: 1, pinned: true, policy: true },
-      { name: "reviewers", owner: "me/a", members: 2, pinned: false, policy: false, ignored: "a policy group has this name" },
+      { name: "reviewers", owner: "local/a", members: 2, pinned: false, policy: false, ignored: "a policy group has this name" },
     ])
     expect((core.group(as("a"), { action: "ls" }) as unknown[]).length).toBe(1)
   })
@@ -2351,9 +2365,9 @@ describe("no leaks past the scope", () => {
     claim("w", 3, [2, 1])
     core.rulesSet(as("w"), { scope: "parent" })
     const views = core.list({ viewer: ids.w })
-    expect(views.find((view) => view.address === "me/orch")!.parent).toBeNull()
-    expect(views.find((view) => view.address === "me/w")!.parent).toBe("me/orch")
-    expect(core.list({}).find((view) => view.address === "me/orch")!.parent).toBe("me/main")
+    expect(views.find((view) => view.address === "local/orch")!.parent).toBeNull()
+    expect(views.find((view) => view.address === "local/w")!.parent).toBe("local/orch")
+    expect(core.list({}).find((view) => view.address === "local/orch")!.parent).toBe("local/main")
   })
 
   test("a delivery of a send to several addresses names only its own recipient; a fan-out keeps its target", () => {
@@ -2361,15 +2375,15 @@ describe("no leaks past the scope", () => {
     claim("r", 1)
     claim("c1", 2, [1])
     claim("c2", 3, [1])
-    core.send(ids.r!, { to: ["c1", "me/c2"], body: "both" })
-    expect(core.inbox(ids.c1!).map((m) => m.to)).toEqual(["me/c1"])
-    expect(core.inbox(ids.c2!).map((m) => m.to)).toEqual(["me/c2"])
+    core.send(ids.r!, { to: ["c1", "local/c2"], body: "both" })
+    expect(core.inbox(ids.c1!).map((m) => m.to)).toEqual(["local/c1"])
+    expect(core.inbox(ids.c2!).map((m) => m.to)).toEqual(["local/c2"])
     core.group(as("r"), { action: "create", name: "crew" })
     for (const m of ["r", "c1", "c2"]) core.group(as("r"), { action: "add", name: "crew", endpoint: m })
     core.send(ids.r!, { to: "group:crew", body: "all" })
-    expect(core.inbox(ids.c1!).map((m) => m.to)).toEqual(["me/c1", "group:crew"])
+    expect(core.inbox(ids.c1!).map((m) => m.to)).toEqual(["local/c1", "group:crew"])
     core.send(ids.r!, { to: "tree:children", body: "kids" })
-    expect(core.inbox(ids.c2!).map((m) => m.to)).toEqual(["me/c2", "group:crew", "tree:children"])
+    expect(core.inbox(ids.c2!).map((m) => m.to)).toEqual(["local/c2", "group:crew", "tree:children"])
   })
 
   test("a reason names a widener the viewer cannot see only as an ancestor or admin", () => {
@@ -2382,14 +2396,14 @@ describe("no leaks past the scope", () => {
     core.rulesSet(as("orch-a"), { endpoint: "a1", out: ["tree:parent"] })
     core.admin(HUMAN, { action: "grant", subject: "adm", tree: "main" })
     core.rulesWiden(as("adm"), { endpoint: "a1", out: ["tree:siblings"] })
-    expect([...core.visibleTo(ids.a1!)]).not.toContain("me/adm")
-    const reason = core.peers(ids.a1!).find((peer) => peer.address === "me/a2")!.reason
+    expect([...core.visibleTo(ids.a1!)]).not.toContain("local/adm")
+    const reason = core.peers(ids.a1!).find((peer) => peer.address === "local/a2")!.reason
     expect(reason).toContain("via an ancestor or admin")
-    expect(reason).not.toContain("me/adm")
-    expect(core.why(as("a1"), "a1", "a2").reasons.join("; ")).not.toContain("me/adm")
-    expect(core.why(HUMAN, "a1", "a2").reasons.join("; ")).toContain("via me/adm")
+    expect(reason).not.toContain("local/adm")
+    expect(core.why(as("a1"), "a1", "a2").reasons.join("; ")).not.toContain("local/adm")
+    expect(core.why(HUMAN, "a1", "a2").reasons.join("; ")).toContain("via local/adm")
     core.rulesWiden(as("orch-a"), { endpoint: "a1", out: ["tree:root"] })
-    expect(core.peers(ids.a1!).find((peer) => peer.address === "me/main")!.reason).toBe("your ancestor (tree:root via me/orch-a)")
+    expect(core.peers(ids.a1!).find((peer) => peer.address === "local/main")!.reason).toBe("your ancestor (tree:root via local/orch-a)")
   })
 
   test("a scope view and a group view name a hidden root, parent or widener only as the viewer sees them", () => {
@@ -2406,19 +2420,19 @@ describe("no leaks past the scope", () => {
     core.group(as("orch"), { action: "add", name: "crew", endpoint: "w" })
     core.group(as("adm"), { action: "rules", name: "crew", rules: ["group:self", "tree:parent", "tree:root"] })
     const own = core.scopeView(as("w"))
-    expect(own).toMatchObject({ address: "me/w", tree: null, parent: "me/orch" })
-    expect(JSON.stringify(own)).not.toContain("me/main")
-    expect(JSON.stringify(own)).not.toContain("me/adm")
+    expect(own).toMatchObject({ address: "local/w", tree: null, parent: "local/orch" })
+    expect(JSON.stringify(own)).not.toContain("local/main")
+    expect(JSON.stringify(own)).not.toContain("local/adm")
     expect(JSON.stringify(own)).toContain("an ancestor or admin")
     const shown = core.group(as("w"), { action: "show", name: "crew" })
     expect(shown).toMatchObject({ tree: null })
-    expect(JSON.stringify(shown)).not.toContain("me/main")
-    expect(JSON.stringify(shown)).not.toContain("me/adm")
-    expect(core.scopeView(HUMAN, "w")).toMatchObject({ tree: "me/main", parent: "me/orch" })
-    expect(JSON.stringify(core.scopeView(HUMAN, "w"))).toContain("me/adm")
+    expect(JSON.stringify(shown)).not.toContain("local/main")
+    expect(JSON.stringify(shown)).not.toContain("local/adm")
+    expect(core.scopeView(HUMAN, "w")).toMatchObject({ tree: "local/main", parent: "local/orch" })
+    expect(JSON.stringify(core.scopeView(HUMAN, "w"))).toContain("local/adm")
     expect(core.group(HUMAN, { action: "show", name: "crew" })).toMatchObject({
-      tree: "me/main",
-      rules: { out: [{ sel: "group:self" }, { sel: "tree:parent" }, { sel: "tree:root", via: "me/adm" }] },
+      tree: "local/main",
+      rules: { out: [{ sel: "group:self" }, { sel: "tree:parent" }, { sel: "tree:root", via: "local/adm" }] },
     })
     core.rulesSet(as("w"), { scope: "none" })
     expect(core.scopeView(as("w"))).toMatchObject({ tree: null, parent: null })
@@ -2437,8 +2451,8 @@ describe("no leaks past the scope", () => {
     for (const m of ["main", "q"]) core.group(HUMAN, { action: "add", name: "crew", endpoint: m })
     const asked = core.send(ids.main!, { to: "w", body: "status?", kind: "request" })
     const reply = core.send(ids.w!, { to: "group:crew", body: "done", kind: "reply", reply_to: asked.id })
-    expect(reply.deliveries.map((d) => d.address)).toEqual(["me/main"])
-    expect(core.send(ids.w!, { to: "group:crew", body: "again", kind: "reply", reply_to: asked.id }).deliveries.map((d) => d.address)).toEqual(["me/main"])
+    expect(reply.deliveries.map((d) => d.address)).toEqual(["local/main"])
+    expect(core.send(ids.w!, { to: "group:crew", body: "again", kind: "reply", reply_to: asked.id }).deliveries.map((d) => d.address)).toEqual(["local/main"])
   })
 })
 
@@ -2461,7 +2475,7 @@ describe("the human without a terminal", () => {
     expect(code(() => core.send(script, { to: "main", body: "x" }, { tty: false, unverified: true }))).toBe("not_found")
     expect(code(() => core.send(script, { to: "w", body: "x" }, { tty: false, unverified: true }))).toBeUndefined()
     expect(code(() => core.send(core.claimHuman(true).id, { to: "main", body: "x" }, { tty: true }))).toBeUndefined()
-    expect(code(() => core.send(ids.main!, { to: "me/", body: "x" }))).toBeUndefined()
+    expect(code(() => core.send(ids.main!, { to: "local/", body: "x" }))).toBeUndefined()
   })
 
   test("it sees only what it may message with no exemption", () => {
@@ -2472,21 +2486,21 @@ describe("the human without a terminal", () => {
         .list({ all: true, viewer: script })
         .map((e) => e.address)
         .sort(),
-    ).toEqual(["me/", "me/open", "me/w"])
+    ).toEqual(["local/", "local/open", "local/w"])
     expect(
       core
         .peers(script, { unverified: true })
         .map((p) => p.address)
         .sort(),
-    ).toEqual(["me/open", "me/w"])
+    ).toEqual(["local/open", "local/w"])
     expect(
       core
         .peers(script)
         .map((p) => p.address)
         .sort(),
-    ).toEqual(["me/main", "me/open", "me/w"])
+    ).toEqual(["local/main", "local/open", "local/w"])
     expect(code(() => core.scopeView(NO_TTY, "main"))).toBe("not_found")
-    expect(core.scopeView(NO_TTY, "w")).toMatchObject({ address: "me/w" })
+    expect(core.scopeView(NO_TTY, "w")).toMatchObject({ address: "local/w" })
     expect(code(() => core.why(NO_TTY, "w", "main"))).toBe("not_found")
     expect(core.why(NO_TTY, "w", "open")).toMatchObject({ allowed: true })
   })
@@ -2534,7 +2548,7 @@ describe("children inherit their parent's limits", () => {
     const { core, claim, as, send } = capped()
     expect(send("w", "x")).toBeUndefined()
     expect(send("w", "y")).toBe("not_found")
-    expect(claim("kid", 50, [20, 10]).parent).toBe("me/w")
+    expect(claim("kid", 50, [20, 10]).parent).toBe("local/w")
     expect(send("kid", "x")).toBeUndefined()
     expect(send("kid", "main")).toBeUndefined()
     expect(send("kid", "w")).toBeUndefined()
@@ -2542,8 +2556,8 @@ describe("children inherit their parent's limits", () => {
     expect(send("y", "kid")).toBe("not_found")
     const caps = core.scopeView(HUMAN, "kid").caps
     expect(caps.map((cap) => [cap.dir, cap.by, cap.sels])).toEqual([
-      ["in", "inherited from me/w", [{ sel: "*", via: "me/w" }]],
-      ["out", "inherited from me/w", [{ sel: "*", via: "me/w" }]],
+      ["in", "inherited from local/w", [{ sel: "*", via: "local/w" }]],
+      ["out", "inherited from local/w", [{ sel: "*", via: "local/w" }]],
     ])
     expect(code(() => core.rulesLift(as("w"), { endpoint: "kid", cap: caps[1]!.id }))).toBe("scope_refused")
   })
@@ -2561,11 +2575,11 @@ describe("children inherit their parent's limits", () => {
     expect(send("a1", "bo-main")).toBe("not_found")
     const shell = [41, 40, 20, 10].map(key)
     const again = core.claim({ handle: "a1", harness: "cli", lineage: shell, grant: g1 }).endpoint
-    expect(again).toMatchObject({ address: "me/a1-2", parent: "me/a1" })
+    expect(again).toMatchObject({ address: "local/a1-2", parent: "local/a1" })
     const kid = core.claim({ handle: "kid", harness: "cli", lineage: shell }).endpoint
-    expect(kid.parent).toBe("me/a1")
+    expect(kid.parent).toBe("local/a1")
     const reach = (id: string) => core.peers(id).map((peer) => peer.address)
-    const subtree = ["me/a1", again.address, kid.address]
+    const subtree = ["local/a1", again.address, kid.address]
     for (const id of [again.id, kid.id]) {
       expect(code(() => core.send(id, { to: "bo-main", body: "x" }))).toBe("not_found")
       expect(reach(id).filter((address) => !subtree.includes(address) && !reach(a1).includes(address))).toEqual([])
@@ -2584,7 +2598,7 @@ describe("children inherit their parent's limits", () => {
   test("a capped parent's grant cannot widen its child past the parent", () => {
     const { core, claim, as, send } = capped()
     const token = core.grant(as("w"), { scope: "open", out: ["*"], in: ["*"] }).token
-    expect(claim("kid", 50, [], { grant: token }).parent).toBe("me/w")
+    expect(claim("kid", 50, [], { grant: token }).parent).toBe("local/w")
     expect(send("kid", "y")).toBe("not_found")
     expect(send("kid", "x")).toBeUndefined()
   })
@@ -2604,9 +2618,9 @@ describe("children inherit their parent's limits", () => {
     claim("main", 10)
     claim("y", 95)
     core.rulesSet(HUMAN, { endpoint: "main", out: ["tree:self"] })
-    expect(claim("kid", 20, [10]).parent).toBe("me/main")
+    expect(claim("kid", 20, [10]).parent).toBe("local/main")
     expect(send("kid", "y")).toBe("not_found")
-    expect(core.scopeView(HUMAN, "kid").caps.map((cap) => cap.by)).toEqual(["inherited from me/main", "inherited from me/main"])
+    expect(core.scopeView(HUMAN, "kid").caps.map((cap) => cap.by)).toEqual(["inherited from local/main", "inherited from local/main"])
     expect(code(() => core.rulesLift(as("main"), { endpoint: "kid", cap: core.scopeView(HUMAN, "kid").caps[0]!.id }))).toBe("scope_refused")
     const t = setup()
     t.claim("root", 1)
@@ -2614,11 +2628,11 @@ describe("children inherit their parent's limits", () => {
     t.claim("w", 3, [2, 1])
     t.core.group(t.as("o"), { action: "create", name: "crew", rules: ["group:self", "tree:parent"] })
     t.core.group(t.as("o"), { action: "add", name: "crew", endpoint: "w" })
-    expect(t.claim("v", 4, [3, 2, 1]).parent).toBe("me/w")
+    expect(t.claim("v", 4, [3, 2, 1]).parent).toBe("local/w")
     expect(t.send("v", "root")).toBe("not_found")
     expect(t.send("v", "o")).toBeUndefined()
     const caps = t.core.scopeView(HUMAN, "v").caps
-    expect(caps.map((cap) => cap.by)).toEqual(["inherited from me/w", "inherited from me/w"])
+    expect(caps.map((cap) => cap.by)).toEqual(["inherited from local/w", "inherited from local/w"])
     expect(code(() => t.core.rulesLift(t.as("w"), { endpoint: "v", cap: caps[0]!.id }))).toBe("scope_refused")
     expect(code(() => t.core.rulesLift(t.as("o"), { endpoint: "v", cap: caps[0]!.id }))).toBe("scope_refused")
   })
@@ -2656,8 +2670,8 @@ describe("children inherit their parent's limits", () => {
     core.admin(HUMAN, { action: "grant", subject: "adm", tree: "main" })
     const caps = core.scopeView(HUMAN, "kid").caps
     expect(caps.map((cap) => [cap.id, cap.dir, cap.by, cap.sels])).toEqual([
-      ["inherited:in", "in", "inherited from me/w", [{ sel: "*", via: "me/w" }]],
-      ["inherited:out", "out", "inherited from me/w", [{ sel: "*", via: "me/w" }]],
+      ["inherited:in", "in", "inherited from local/w", [{ sel: "*", via: "local/w" }]],
+      ["inherited:out", "out", "inherited from local/w", [{ sel: "*", via: "local/w" }]],
     ])
     expect(core.why(HUMAN, "kid", "y").reasons.join(" ")).toContain("inherited")
     expect(core.rulesWiden(as("w"), { endpoint: "kid", out: ["*"] }).added).toEqual(["*"])
@@ -2674,7 +2688,7 @@ describe("children inherit their parent's limits", () => {
         .log({ scope: true })
         .filter((row) => row.event === "scope_lift")
         .at(-1),
-    ).toMatchObject({ detail: { target: "me/kid", auth: "tty" } })
+    ).toMatchObject({ detail: { target: "local/kid", auth: "tty" } })
     expect(send("kid", "y")).toBeUndefined()
     expect(claim("grandkid", 60, [50, 20, 10]).scope).toBe("open")
     expect(send("grandkid", "y")).toBeUndefined()
@@ -2750,14 +2764,14 @@ describe("exact claims", () => {
     core.disconnect(ids.w!)
     expect(core.claim({ handle: "w", harness: "codex", lineage: [3, 1].map(key), exact: true }).endpoint.id).toBe(ids.w!)
     const lane = exact(core, "lane", [5, 1])
-    expect(lane.parent).toBe("me/main")
+    expect(lane.parent).toBe("local/main")
     const joined = exact(core, "lane", [6, 1])
     expect(joined).toMatchObject({ id: lane.id, presence: "online" })
     core.disconnect(lane.id)
     core.disconnect(lane.id)
     expect(core.whoami(lane.id).presence).toBe("offline")
     expect(exact(core, "lane", [7, 1]).id).toBe(lane.id)
-    expect(core.list({ all: true }).map((e) => e.address)).toEqual(["me/", "me/lane", "me/main", "me/w"])
+    expect(core.list({ all: true }).map((e) => e.address)).toEqual(["local/", "local/lane", "local/main", "local/w"])
   })
 
   test("an exact claim joining a live CLI identity leaves its holder's resume token in place", () => {
@@ -2784,14 +2798,14 @@ describe("exact claims", () => {
     refused(
       "bo",
       [60],
-      /^me\/bo is held by a live session; a detached job can't act as it\. Give the job its own name, e\.g\. SCP_UNDER=bo swarm send --as bo-wake \.\.\.$/,
+      /^local\/bo is held by a live session; a detached job can't act as it\. Give the job its own name, e\.g\. SCP_UNDER=bo swarm send --as bo-wake \.\.\.$/,
     )
     refused("cx", [8, 1], /codex endpoint.*--harness/)
     refused("lane", [70], /another tree or under another parent/)
     refused("lane", [6, 2, 1], /another tree or under another parent/)
     expect(core.list({ all: true }).some((e) => /-\d+$/.test(e.address))).toBe(false)
-    expect(core.claim({ handle: "lane", harness: "cli", lineage: [key(70)] }).endpoint.address).toBe("me/lane-2")
-    expect(core.claim({ handle: "bo", harness: "cli" }).endpoint.address).toBe("me/bo-2")
+    expect(core.claim({ handle: "lane", harness: "cli", lineage: [key(70)] }).endpoint.address).toBe("local/lane-2")
+    expect(core.claim({ handle: "bo", harness: "cli" }).endpoint.address).toBe("local/bo-2")
   })
 
   test("a lineage with a handle binds to that handle among the endpoints holding the first matching key, never further up", () => {
@@ -2818,13 +2832,13 @@ describe("snapshot unread", () => {
     core.send(ids.orch!, { to: "w", body: "down" })
     core.send(ids.orch!, { to: "w", body: "short", ttl_s: 60 })
     core.send(ids.w!, { to: "orch", body: "back" })
-    expect(core.snapshot().unread).toEqual({ "me/main": 1, "me/orch": 1, "me/w": 2 })
-    expect(core.snapshot({ viewer: ids.w! }).unread).toEqual({ "me/orch": 1, "me/w": 2 })
+    expect(core.snapshot().unread).toEqual({ "local/main": 1, "local/orch": 1, "local/w": 2 })
+    expect(core.snapshot({ viewer: ids.w! }).unread).toEqual({ "local/orch": 1, "local/w": 2 })
     clock.now += 61_000
     core.ack(
       ids.orch!,
       core.inbox(ids.orch!).map((m) => m.seq),
     )
-    expect(core.snapshot({ viewer: ids.w! }).unread).toEqual({ "me/w": 1 })
+    expect(core.snapshot({ viewer: ids.w! }).unread).toEqual({ "local/w": 1 })
   })
 })

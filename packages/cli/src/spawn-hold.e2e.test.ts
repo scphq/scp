@@ -154,7 +154,7 @@ async function fixture() {
     return pid
   }
   const view = async (handle: string) =>
-    (await lead.request<{ endpoints: EndpointView[] }>("list", { all: true })).endpoints.find((e) => e.address === `me/${handle}`)
+    (await lead.request<{ endpoints: EndpointView[] }>("list", { all: true })).endpoints.find((e) => e.address === `local/${handle}`)
   const read = async () => {
     const { messages } = await lead.request<{ messages: Envelope[] }>("inbox")
     if (messages.length) await lead.request("ack", { seqs: messages.map((m) => m.seq) })
@@ -165,7 +165,7 @@ async function fixture() {
   const next = async (handle: string, prefix = "worker "): Promise<Envelope> => {
     for (const deadline = Date.now() + 30_000; Date.now() < deadline; await Bun.sleep(50)) {
       mail.push(...(await read()))
-      const at = mail.findIndex((m) => m.from.address === `me/${handle}` && m.body.text.startsWith(prefix))
+      const at = mail.findIndex((m) => m.from.address === `local/${handle}` && m.body.text.startsWith(prefix))
       if (at >= 0) return mail.splice(at, 1)[0]!
     }
     const log = existsSync(join(env.SCP_DIR!, "broker.log")) ? readFileSync(join(env.SCP_DIR!, "broker.log"), "utf8") : ""
@@ -216,7 +216,7 @@ test("a held codex exec worker resumes its session for each batch of messages, h
   await f.up(1)
   f.go(1)
   const first = await f.next("hw")
-  expect(first.body.text).toBe("worker me/hw finished (exit 0)\n\nrun 1 done\n\nme/hw stays resumable: message it to resume its session")
+  expect(first.body.text).toBe("worker local/hw finished (exit 0)\n\nrun 1 done\n\nlocal/hw stays resumable: message it to resume its session")
   await until(async () => (await f.view("hw"))?.wake === "spawn-resume", 10_000, "the spawn-resume wake")
   expect((await f.view("hw"))?.presence).not.toBe("offline")
 
@@ -226,23 +226,23 @@ test("a held codex exec worker resumes its session for each batch of messages, h
   expect(second.argv.slice(second.argv.indexOf("resume"))).toContain("sess-hw")
   expect(second.argv.at(-1)).toContain("now the tests")
   expect(second.argv.at(-1)).toContain("<relay-message")
-  expect([second.address, second.launcher]).toEqual(["me/hw", String(runner)])
+  expect([second.address, second.launcher]).toEqual(["local/hw", String(runner)])
   expect(second.session).toMatch(/^[0-9a-f]{32}$/)
   await f.lead.request("send", { to: "hw", body: "and the docs" })
   await Bun.sleep(300)
   f.go(2)
   const reply = await f.next("hw")
-  expect(reply.body.text).toBe("worker me/hw finished (exit 0)\n\nrun 2 done\n\nme/hw stays resumable: message it to resume its session")
+  expect(reply.body.text).toBe("worker local/hw finished (exit 0)\n\nrun 2 done\n\nlocal/hw stays resumable: message it to resume its session")
   expect([reply.reply_to, reply.thread]).toEqual([steer.id, steer.thread])
   await f.up(3)
   expect(f.runs()[2]!.argv.at(-1)).toContain("and the docs")
   expect(f.runs()[2]!.argv.at(-1)).not.toContain("now the tests")
   f.go(3)
   await f.next("hw")
-  expect(f.runs().map((r) => r.address)).toEqual(["me/hw", "me/hw", "me/hw"])
+  expect(f.runs().map((r) => r.address)).toEqual(["local/hw", "local/hw", "local/hw"])
 
   const ended = f.swarm("end", "hw")
-  expect([ended.status, ended.stdout]).toEqual([0, "me/hw ended: no message resumes it now; messages to it queue as for any offline agent\n"])
+  expect([ended.status, ended.stdout]).toEqual([0, "local/hw ended: no message resumes it now; messages to it queue as for any offline agent\n"])
   await waitFor(() => !alive(runner), 10_000, "the runner to exit")
   expect((await f.view("hw"))?.wake ?? null).toBeNull()
   await f.lead.request("send", { to: "hw", body: "after the end" })
@@ -267,7 +267,7 @@ test("an idle --no-durable worker is let go after --idle seconds; one ended duri
   await f.up(3)
   expect((await f.lead.request<{ held: boolean }>("spawn_end", { endpoint: "hb" })).held).toBe(true)
   f.go(3)
-  expect((await f.next("hb")).body.text).toStartWith("worker me/hb finished (exit 0)\n\nrun 3 done")
+  expect((await f.next("hb")).body.text).toStartWith("worker local/hb finished (exit 0)\n\nrun 3 done")
   await waitFor(() => !alive(busy), 10_000, "the ended runner to exit")
   await f.lead.request("send", { to: "hb", body: "too late" })
   await Bun.sleep(500)
@@ -291,13 +291,13 @@ test("a worker with a parent is durable by default: after $SCP_IDLE_AFTER_S it h
 
   const steer = await f.lead.request<{ id: string }>("send", { to: "hd", body: "wake up and continue" })
   const back = await f.next("hd")
-  expect(back.body.text).toBe("worker me/hd finished (exit 0)\n\nrun 2 done")
+  expect(back.body.text).toBe("worker local/hd finished (exit 0)\n\nrun 2 done")
   expect(back.reply_to).toBe(steer.id)
   const resumed = f.runs()[1]!
   expect(resumed.argv.slice(resumed.argv.indexOf("resume"))).toContain("sess-hd")
   expect(resumed.argv.at(-1)).toContain("wake up and continue")
-  expect(resumed.address).toBe("me/hd")
-  expect((await f.view("hd"))?.parent).toBe("me/lead")
+  expect(resumed.address).toBe("local/hd")
+  expect((await f.view("hd"))?.parent).toBe("local/lead")
   expect((await f.view("hd"))?.labels).toEqual(asleep!.labels)
   const db = new Database(join(f.env.SCP_DIR!, "relay.db"), { readonly: true })
   const audits = (event: string) => db.query("SELECT detail FROM audit WHERE event = ?").all(event) as { detail: string }[]
@@ -317,13 +317,13 @@ test("a codex exec worker whose hooks report no session is durable by the thread
   f.env.SCP_IDLE_AFTER_S = "2"
   f.env.FAKE_CODEX_THREAD = thread
   const runner = f.spawn("--name", "ht", "--", "codex", "exec", "--skip-git-repo-check", "-m", "m1", "-c", "k=v", "remember HERON")
-  expect((await f.next("ht")).body.text).toBe("worker me/ht finished (exit 0)\n\nrun 1 done\n\nme/ht stays resumable: message it to resume its session")
+  expect((await f.next("ht")).body.text).toBe("worker local/ht finished (exit 0)\n\nrun 1 done\n\nlocal/ht stays resumable: message it to resume its session")
   await waitFor(() => !alive(runner), 15_000, "the runner to hibernate and exit")
   expect(await f.view("ht")).toMatchObject({ presence: "hibernated", wake: "hook:spawn", revivable: true })
   expect(await f.lead.request<{ deliveries: { state?: string }[] }>("send", { to: "ht", body: "the codeword?" })).toMatchObject({
     deliveries: [{ state: "running", hibernated: true }],
   })
-  expect((await f.next("ht")).body.text).toBe("worker me/ht finished (exit 0)\n\nrun 2 done")
+  expect((await f.next("ht")).body.text).toBe("worker local/ht finished (exit 0)\n\nrun 2 done")
   const resumed = f.runs()[1]!.argv
   const own = resumed
     .slice(resumed.indexOf("resume") + 1)
@@ -337,7 +337,7 @@ test("a grok -p worker is durable: its ref leaves out the allow rules launch add
   const f = await fixture()
   f.env.SCP_IDLE_AFTER_S = "2"
   const runner = f.spawn("--name", "hg", "--", "grok", "-p", "remember HERON")
-  expect((await f.next("hg")).body.text).toEndWith("me/hg stays resumable: message it to resume its session")
+  expect((await f.next("hg")).body.text).toEndWith("local/hg stays resumable: message it to resume its session")
   await waitFor(() => !alive(runner), 15_000, "the runner to hibernate and exit")
   expect(await f.view("hg")).toMatchObject({ presence: "hibernated", wake: "hook:spawn", revivable: true })
   await f.lead.request("send", { to: "hg", body: "the codeword?" })
@@ -347,7 +347,7 @@ test("a grok -p worker is durable: its ref leaves out the allow rules launch add
   expect(again!.args.slice(0, 3)).toEqual(["--resume", session, "-p"])
   expect(again!.args[3]).toContain("the codeword?")
   expect(again!.args.slice(4)).toEqual(opened!.args.slice(4))
-  expect(again!.address).toBe("me/hg")
+  expect(again!.address).toBe("local/hg")
   await f.lead.request("spawn_end", { endpoint: "hg" })
 })
 
@@ -363,7 +363,7 @@ test("a woken durable worker ended during its run still hands that run back, the
   await f.up(2)
   expect((await f.lead.request<{ held: boolean }>("spawn_end", { endpoint: "hz" })).held).toBe(true)
   f.go(2)
-  expect((await f.next("hz")).body.text).toStartWith("worker me/hz finished (exit 0)\n\nrun 2 done")
+  expect((await f.next("hz")).body.text).toStartWith("worker local/hz finished (exit 0)\n\nrun 2 done")
   await until(async () => (await f.view("hz"))?.presence === "offline", 15_000, "the ended worker to go offline")
   await f.lead.request("send", { to: "hz", body: "too late" })
   await Bun.sleep(500)
@@ -386,7 +386,7 @@ test("a durable worker whose spawn dies, or whose broker restarts, is hibernated
   expect(f.swarm("daemon", "stop").status).toBe(0)
   await waitFor(() => !alive(second), 10_000, "the runner to see its broker go")
   const listed = JSON.parse(f.swarm("list", "--all", "--json").stdout) as { endpoints: EndpointView[] }
-  expect(listed.endpoints.find((e) => e.address === "me/hr")).toMatchObject({ presence: "hibernated", wake: "hook:spawn" })
+  expect(listed.endpoints.find((e) => e.address === "local/hr")).toMatchObject({ presence: "hibernated", wake: "hook:spawn" })
 })
 
 test("--durable refuses a command it cannot resume, and --idle takes seconds, durations or Infinity", async () => {
@@ -417,10 +417,10 @@ test("headless agy and grok workers stay resumable: a message resumes the conver
   await f.lead.request("send", { to: "ga", body: "agy again" })
   await f.next("ga")
   const [first, resumed] = f.turns()
-  expect(first).toEqual({ args: ["-p", "hi"], address: "me/ga" })
+  expect(first).toEqual({ args: ["-p", "hi"], address: "local/ga" })
   expect(resumed!.args.slice(0, 3)).toEqual(["--conversation", "conv-1", "-p"])
   expect(resumed!.args[3]).toContain("agy again")
-  expect(resumed!.address).toBe("me/ga")
+  expect(resumed!.address).toBe("local/ga")
   await f.lead.request("spawn_end", { endpoint: "ga" })
   await waitFor(() => !alive(agy), 10_000, "agy's runner to exit")
 
@@ -437,7 +437,7 @@ test("headless agy and grok workers stay resumable: a message resumes the conver
   expect(again!.args[3]).toContain("grok again")
   expect(again!.args.slice(4)).toEqual(opened!.args.slice(4))
   expect(again!.args[4]).toBe("--allow")
-  expect([opened!.address, again!.address]).toEqual(["me/gk", "me/gk"])
+  expect([opened!.address, again!.address]).toEqual(["local/gk", "local/gk"])
   await f.lead.request("spawn_end", { endpoint: "gk" })
   await waitFor(() => !alive(grok), 10_000, "grok's runner to exit")
 })
@@ -445,11 +445,11 @@ test("headless agy and grok workers stay resumable: a message resumes the conver
 test("a muse exec worker, whose shim gets no SCP_* variables, stays resumable as itself: a message resumes it with exec --session-id, durably too", async () => {
   const f = await fixture()
   const muse = f.spawn("--idle", "60", "--name", "mu", "--", "muse", "exec", "--model", "m", "hi")
-  expect((await f.next("mu")).body.text).toStartWith("worker me/mu finished (exit 0)\n\nturn done")
+  expect((await f.next("mu")).body.text).toStartWith("worker local/mu finished (exit 0)\n\nturn done")
   await until(async () => (await f.view("mu"))?.wake === "spawn-resume", 10_000, "muse's hold")
   const steer = await f.lead.request<{ id: string }>("send", { to: "mu", body: "muse again" })
   const back = await f.next("mu")
-  expect(back.body.text).toStartWith("worker me/mu finished (exit 0)\n\nturn done")
+  expect(back.body.text).toStartWith("worker local/mu finished (exit 0)\n\nturn done")
   expect(back.reply_to).toBe(steer.id)
   const [opened, again] = f.turns()
   const session = opened!.args[opened!.args.indexOf("--session-id") + 1]!
@@ -458,9 +458,9 @@ test("a muse exec worker, whose shim gets no SCP_* variables, stays resumable as
   expect(again!.args.slice(0, -1)).toEqual(["exec", "--contributor-mode", "off", "--model", "m", "--session-id", session])
   expect(again!.args.at(-1)).toContain("muse again")
   expect(again!.args.at(-1)).toContain("<relay-message")
-  expect([opened!.address, again!.address]).toEqual(["me/mu", "me/mu"])
+  expect([opened!.address, again!.address]).toEqual(["local/mu", "local/mu"])
   const addresses = async () => (await f.lead.request<{ endpoints: EndpointView[] }>("list", { all: true })).endpoints.map((e) => e.address)
-  expect(await addresses()).not.toContain(expect.stringMatching(/^me\/muse-/))
+  expect(await addresses()).not.toContain(expect.stringMatching(/^local\/muse-/))
   await f.lead.request("spawn_end", { endpoint: "mu" })
   await waitFor(() => !alive(muse), 10_000, "muse's runner to exit")
 
@@ -469,12 +469,12 @@ test("a muse exec worker, whose shim gets no SCP_* variables, stays resumable as
   await waitFor(() => !alive(durable), 15_000, "the muse runner to hibernate and exit")
   expect(await f.view("md")).toMatchObject({ presence: "hibernated", wake: "hook:spawn" })
   await f.lead.request("send", { to: "md", body: "wake muse" })
-  expect((await f.next("md")).body.text).toBe("worker me/md finished (exit 0)\n\nturn done")
+  expect((await f.next("md")).body.text).toBe("worker local/md finished (exit 0)\n\nturn done")
   const [, , first, woken] = f.turns()
   expect(first!.args).toEqual(["exec", "--contributor-mode", "off", "--session-id", "mine-1", "hi"])
   expect(woken!.args.slice(1, -1)).toEqual(["--contributor-mode", "off", "--session-id", "mine-1"])
   expect(woken!.args.at(-1)).toContain("wake muse")
-  expect(woken!.address).toBe("me/md")
-  expect(await addresses()).not.toContain(expect.stringMatching(/^me\/muse-/))
+  expect(woken!.address).toBe("local/md")
+  expect(await addresses()).not.toContain(expect.stringMatching(/^local\/muse-/))
   await until(async () => (await f.view("md"))?.presence === "hibernated", 15_000, "the woken muse worker to hibernate again")
 })

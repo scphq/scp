@@ -37,8 +37,8 @@ test("join and shell commands use the codex shim binding when the sandbox hides 
     await shim.hello({ claim })
     const joined = await run("join", "--under", "sandbox-parent", "--json")
     expect([joined.code, joined.stderr]).toEqual([0, ""])
-    expect(JSON.parse(joined.stdout)).toMatchObject({ address: "me/sandbox-worker", parent: "me/sandbox-parent" })
-    expect((await run("whoami")).stdout.split("\n")[0]).toBe("me/sandbox-worker (agent, codex)")
+    expect(JSON.parse(joined.stdout)).toMatchObject({ address: "local/sandbox-worker", parent: "local/sandbox-parent" })
+    expect((await run("whoami")).stdout.split("\n")[0]).toBe("local/sandbox-worker (agent, codex)")
     clear()
     const missing = await run("join", "--under", "sandbox-parent")
     expect(missing.code).toBe(125)
@@ -171,40 +171,40 @@ describe("swarm join, leave and name, from a session's shell", () => {
   test("manual mode: dark until join, listed and pushed to after it, offline with mail kept after leave, and back on join", async () => {
     expect(await hook("SessionStart", { source: "startup" })).toBeUndefined()
     expect(await tool()).toBeUndefined()
-    expect(addresses().filter((a) => a.startsWith("me/claude"))).toEqual([])
+    expect(addresses().filter((a) => a.startsWith("local/claude"))).toEqual([])
 
     const joined = await swarm("join", "lead")
-    expect([joined.code, joined.stderr, joined.stdout.split(":")[0]]).toEqual([0, "", "joined as me/lead"])
-    expect((await swarm("list")).stdout).toContain("me/lead")
+    expect([joined.code, joined.stderr, joined.stdout.split(":")[0]]).toEqual([0, "", "joined as local/lead"])
+    expect((await swarm("list")).stdout).toContain("local/lead")
     await peer.request("send", { to: "lead", body: "welcome aboard" })
     expect(await tool()).toContain("welcome aboard")
 
     const left = await swarm("leave")
-    expect([left.code, left.stdout]).toEqual([0, "me/lead left the relay: offline, no messages pushed; its mail is kept until swarm join\n"])
-    expect(broker.core.list({ all: true }).find((e) => e.address === "me/lead")?.presence).toBe("offline")
-    expect((await swarm("list")).stdout).not.toContain("me/lead")
-    expect((await swarm("list", "--all")).stdout).toContain("me/lead")
+    expect([left.code, left.stdout]).toEqual([0, "local/lead left the relay: offline, no messages pushed; its mail is kept until swarm join\n"])
+    expect(broker.core.list({ all: true }).find((e) => e.address === "local/lead")?.presence).toBe("offline")
+    expect((await swarm("list")).stdout).not.toContain("local/lead")
+    expect((await swarm("list", "--all")).stdout).toContain("local/lead")
     const queued = await swarm("send", "lead", "while you were away", "--as", "peer2")
-    expect(queued.stdout).toContain("  queued: no live session holds me/lead\n")
+    expect(queued.stdout).toContain("  queued: no live session holds local/lead\n")
     const live = await swarm("send", "lead", "only if live", "--live", "--as", "peer2")
     expect(live.code).not.toBe(0)
-    expect(live.stderr).toContain("no live session holds me/lead: nothing was queued")
+    expect(live.stderr).toContain("no live session holds local/lead: nothing was queued")
     expect(await tool()).toBeUndefined()
 
-    expect((await swarm("join")).stdout.split(":")[0]).toBe("joined as me/lead")
+    expect((await swarm("join")).stdout.split(":")[0]).toBe("joined as local/lead")
     const shown = await tool()
     expect(shown).toContain("while you were away")
     expect(shown).not.toContain("only if live")
   })
 
   test("swarm name prints and renames the session in place; its hooks follow the new handle and never fork the old one", async () => {
-    expect((await swarm("name")).stdout).toBe("me/lead\n")
-    expect((await swarm("name", "boss")).stdout).toBe("me/lead is now me/boss\n")
+    expect((await swarm("name")).stdout).toBe("local/lead\n")
+    expect((await swarm("name", "boss")).stdout).toBe("local/lead is now local/boss\n")
     await peer.request("send", { to: "boss", body: "renamed mail" })
     expect(await tool()).toContain("renamed mail")
-    expect((await swarm("join", "chief")).stdout.split(":")[0]).toBe("joined as me/chief")
+    expect((await swarm("join", "chief")).stdout.split(":")[0]).toBe("joined as local/chief")
     await hook("SessionStart", { source: "resume" })
-    expect(addresses().filter((a) => ["me/lead", "me/boss", "me/chief"].includes(a) || a.startsWith("me/claude"))).toEqual(["me/chief"])
+    expect(addresses().filter((a) => ["local/lead", "local/boss", "local/chief"].includes(a) || a.startsWith("local/claude"))).toEqual(["local/chief"])
     const taken = await swarm("name", "peer")
     expect(taken.code).not.toBe(0)
     expect(taken.stderr).toContain("peer is held by a live endpoint: pick another name")
@@ -248,10 +248,10 @@ describe("swarm join --under, adopt and unlink", () => {
     expect((await swarm("join", "app")).code).toBe(0)
     expect((await swarm("send", "other", "before")).code).toBe(0)
     const joined = await swarm("join", "--under", "orch")
-    expect([joined.code, joined.stderr, joined.stdout.split(":")[0]]).toEqual([0, "", "joined as me/app under me/orch"])
-    expect(view("me/app")).toMatchObject({ parent: "me/orch", depth: 1 })
+    expect([joined.code, joined.stderr, joined.stdout.split(":")[0]]).toEqual([0, "", "joined as local/app under local/orch"])
+    expect(view("local/app")).toMatchObject({ parent: "local/orch", depth: 1 })
     const tree = (await swarm("list", "--tree")).stdout.split("\n")
-    expect(tree.findIndex((line) => line.startsWith("  me/app"))).toBe(tree.findIndex((line) => line.startsWith("me/orch")) + 1)
+    expect(tree.findIndex((line) => line.startsWith("  local/app"))).toBe(tree.findIndex((line) => line.startsWith("local/orch")) + 1)
     const refused = await swarm("send", "other", "after")
     expect(refused.code).not.toBe(0)
     other.close()
@@ -262,15 +262,15 @@ describe("swarm join --under, adopt and unlink", () => {
     await solo.hello({ claim: { handle: "solo", harness: "codex" } })
     await human.request("rules_set", { endpoint: "orch", out: ["*"] })
     const byAgent = await swarm("adopt", "solo")
-    expect([byAgent.code, byAgent.stdout]).toEqual([0, "me/solo now sits under me/app\n"])
-    expect(view("me/solo")).toMatchObject({ parent: "me/app", depth: 2 })
+    expect([byAgent.code, byAgent.stdout]).toEqual([0, "local/solo now sits under local/app\n"])
+    expect(view("local/solo")).toMatchObject({ parent: "local/app", depth: 2 })
     const ward = await RelayClient.connect(broker.socket)
     await ward.hello({ claim: { handle: "ward", harness: "codex" } })
     await human.request("adopt", { endpoint: "ward", parent: "orch" })
     const asked = await swarm("adopt", "ward")
-    expect(asked.stdout).toMatch(/^asked me\/ward to link under me\/app; it accepts with swarm link accept [a-z0-9]+\n$/)
+    expect(asked.stdout).toMatch(/^asked local\/ward to link under local\/app; it accepts with swarm link accept [a-z0-9]+\n$/)
     const { messages } = await ward.request<{ messages: { id: string; link?: { parent: string } }[] }>("inbox")
-    expect(messages[0]?.link).toEqual({ parent: "me/app" })
+    expect(messages[0]?.link).toEqual({ parent: "local/app" })
     const cycle = await human.request("adopt", { endpoint: "orch", parent: "solo" }).catch((error: Error) => error.message)
     expect(cycle).toContain("cannot go under its own descendant")
     solo.close()
@@ -281,8 +281,8 @@ describe("swarm join --under, adopt and unlink", () => {
     const self = await swarm("unlink")
     expect(self.code).not.toBe(0)
     expect(self.stderr).toContain("only the human at a terminal unlinks it")
-    expect(await human.request("unlink", { endpoint: "app" })).toMatchObject({ parent: "me/orch", endpoint: { parent: null, depth: 0 } })
-    expect(view("me/solo")).toMatchObject({ parent: "me/app", depth: 1 })
+    expect(await human.request("unlink", { endpoint: "app" })).toMatchObject({ parent: "local/orch", endpoint: { parent: null, depth: 0 } })
+    expect(view("local/solo")).toMatchObject({ parent: "local/app", depth: 1 })
     expect((await swarm("send", "other", "free again")).code).toBe(0)
   })
 
@@ -294,8 +294,8 @@ describe("swarm join --under, adopt and unlink", () => {
     await human.request("unlink", { endpoint: "app" })
     keeper.close()
     const accepted = await swarm("link", "accept", id.slice(-6))
-    expect(accepted).toEqual({ code: 0, stderr: "", stdout: "me/app now sits under me/orch\n" })
-    expect(view("me/app")).toMatchObject({ parent: "me/orch", depth: 1 })
+    expect(accepted).toEqual({ code: 0, stderr: "", stdout: "local/app now sits under local/orch\n" })
+    expect(view("local/app")).toMatchObject({ parent: "local/orch", depth: 1 })
     expect((await swarm("link", "accept")).code).not.toBe(0)
   })
 
@@ -322,13 +322,13 @@ describe("swarm join --under, adopt and unlink", () => {
       })
       try {
         const [code] = await Promise.all([command.exited, closed])
-        expect({ code, output: output.replace(/\r/g, "") }).toEqual({ code: 0, output: "me/terminal-child now sits under me/terminal-parent\n" })
+        expect({ code, output: output.replace(/\r/g, "") }).toEqual({ code: 0, output: "local/terminal-child now sits under local/terminal-parent\n" })
       } finally {
         command.terminal?.close()
       }
-      expect(view("me/terminal-child")).toMatchObject({ parent: "me/terminal-parent", depth: 1 })
-      expect(broker.core.log({}).find((row) => row.event === "adopt" && row.detail.target === "me/terminal-child")?.detail).toMatchObject({
-        by: "me/",
+      expect(view("local/terminal-child")).toMatchObject({ parent: "local/terminal-parent", depth: 1 })
+      expect(broker.core.log({}).find((row) => row.event === "adopt" && row.detail.target === "local/terminal-child")?.detail).toMatchObject({
+        by: "local/",
         auth: "tty",
       })
     } finally {
@@ -368,12 +368,12 @@ describe("a resumed Claude Code session", () => {
       expect(refused.code).not.toBe(0)
       expect(refused.stderr).toContain("only the human at a terminal takes over another endpoint")
       await tool(process.pid)
-      const first = broker.core.list({ all: true }).find((e) => e.address === "me/claude-lane")!
+      const first = broker.core.list({ all: true }).find((e) => e.address === "local/claude-lane")!
       broker.core.rename({ kind: "endpoint", id: first.id, auth: "session" }, { handle: "orch" })
       clock.now += (LIMITS.hookIdleS + 1) * 1000
       await tool(process.ppid)
-      expect(broker.core.list({ all: true }).filter((e) => e.address === "me/orch" || e.address === "me/claude-lane")).toMatchObject([
-        { id: first.id, address: "me/orch", presence: "online" },
+      expect(broker.core.list({ all: true }).filter((e) => e.address === "local/orch" || e.address === "local/claude-lane")).toMatchObject([
+        { id: first.id, address: "local/orch", presence: "online" },
       ])
     } finally {
       peer.close()

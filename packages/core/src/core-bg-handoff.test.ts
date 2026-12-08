@@ -64,10 +64,10 @@ describe("a background hand-off", () => {
       expect(first.handedOff).toEqual({ from: "claude-app", retired: old.id })
       const fork = first.endpoint
       expect(fork.id).not.toBe(old.id)
-      expect(core.whoami(fork.id)).toMatchObject({ address: "me/lead", title: "the lead" })
-      expect(core.whoami(worker.id).parent).toBe("me/lead")
+      expect(core.whoami(fork.id)).toMatchObject({ address: "local/lead", title: "the lead" })
+      expect(core.whoami(worker.id).parent).toBe("local/lead")
       expect(core.inbox(fork.id).map((m) => m.body.text)).toEqual(["while away"])
-      expect(core.whoami(old.id).address.startsWith(`me/${GONE_PREFIX}`)).toBe(true)
+      expect(core.whoami(old.id).address.startsWith(`local/${GONE_PREFIX}`)).toBe(true)
       const second = order === "hook" ? shim(30, HANDOFF) : hook(30, HANDOFF)
       expect(second.endpoint.id).toBe(fork.id)
       expect(second.handedOff).toBeUndefined()
@@ -85,8 +85,8 @@ describe("a background hand-off", () => {
       (moved) => heard.push(moved),
     )
     expect(heard).toEqual([{ from: "claude-app", retired: old.id }])
-    expect(fork.address).toBe("me/lead")
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(fork.address).toBe("local/lead")
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
   })
 
   test("leaves the origin's process a fresh name of its own, never taken back by the fork", () => {
@@ -96,10 +96,10 @@ describe("a background hand-off", () => {
     const back = shim(9, { harness_session: ORIGIN }).endpoint
     expect(back.id).not.toBe(old.id)
     expect(back.id).not.toBe(fork.id)
-    expect(core.whoami(back.id).address).toBe("me/claude-app")
+    expect(core.whoami(back.id).address).toBe("local/claude-app")
     quiet(clock)
     expect(hook(30, HANDOFF).handedOff).toBeUndefined()
-    expect(core.whoami(fork.id).address).toBe("me/lead")
+    expect(core.whoami(fork.id).address).toBe("local/lead")
   })
 
   test("a parallel fork without the hand-off gets a name of its own", () => {
@@ -108,9 +108,9 @@ describe("a background hand-off", () => {
     const fork = hook(30, { harness_session: FORK, harness_origin: ORIGIN })
     expect(fork.handedOff).toBeUndefined()
     expect(shim(30, { harness_session: FORK, harness_origin: ORIGIN }).endpoint.id).toBe(fork.endpoint.id)
-    expect(core.whoami(fork.endpoint.id).address).toBe("me/claude-app")
-    expect(core.whoami(old.id).address).toBe("me/lead")
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(core.whoami(fork.endpoint.id).address).toBe("local/claude-app")
+    expect(core.whoami(old.id).address).toBe("local/lead")
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
   })
 
   test("waits while the origin just reported, then takes over once it stayed quiet since", () => {
@@ -118,10 +118,10 @@ describe("a background hand-off", () => {
     clock.now += 5000
     const fork = hook(30, HANDOFF)
     expect(fork.handedOff).toBeUndefined()
-    expect(core.whoami(fork.endpoint.id).address).toBe("me/claude-app")
+    expect(core.whoami(fork.endpoint.id).address).toBe("local/claude-app")
     clock.now += 5000
     expect(hook(30, HANDOFF).handedOff).toEqual({ from: "claude-app", retired: old.id })
-    expect(core.whoami(fork.endpoint.id).address).toBe("me/lead")
+    expect(core.whoami(fork.endpoint.id).address).toBe("local/lead")
   })
 
   test("never takes a busy origin: one whose hooks reported after the fork started", () => {
@@ -132,8 +132,8 @@ describe("a background hand-off", () => {
     tool(old.id, 9, ORIGIN)
     quiet(clock)
     expect(hook(30, HANDOFF).handedOff).toBeUndefined()
-    expect(core.whoami(fork.id).address).toBe("me/claude-app")
-    expect(core.whoami(old.id).address).toBe("me/lead")
+    expect(core.whoami(fork.id).address).toBe("local/claude-app")
+    expect(core.whoami(old.id).address).toBe("local/lead")
   })
 
   test("never hands the origin to a fork started inside the origin's own process tree, or one placed under it", () => {
@@ -141,14 +141,14 @@ describe("a background hand-off", () => {
     clock.now += 5000
     const inside = { ...HANDOFF, lineage: [key(30), key(29), key(9), key(1)] }
     const fork = hook(30, inside).endpoint
-    expect(core.whoami(fork.id).parent).toBe("me/lead")
+    expect(core.whoami(fork.id).parent).toBe("local/lead")
     clock.now += 5000
     expect(hook(30, inside).handedOff).toBeUndefined()
     quiet(clock)
     expect(hook(30, inside).handedOff).toBeUndefined()
-    expect(core.whoami(old.id).address).toBe("me/lead")
-    expect(core.whoami(fork.id).address).not.toBe("me/lead")
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(core.whoami(old.id).address).toBe("local/lead")
+    expect(core.whoami(fork.id).address).not.toBe("local/lead")
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
     expect(audit("handoff_refused").at(-1)).toMatchObject({ to: "lead", code: "scope_refused" })
     const placed = core.claim({
       handle: "kid",
@@ -159,14 +159,14 @@ describe("a background hand-off", () => {
       harness_session: "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
       under: "lead",
     }).endpoint
-    expect(core.whoami(placed.id).parent).toBe("me/lead")
+    expect(core.whoami(placed.id).parent).toBe("local/lead")
     quiet(clock)
     const below = { harness_session: "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d", harness_origin: ORIGIN, harness_handoff: true }
     expect(
       core.claim({ handle: "kid", harness: "claude-code", process: key(40), session: key(40), lineage: [key(40), key(1)], ...below }, { transient: true })
         .handedOff,
     ).toBeUndefined()
-    expect(core.whoami(old.id).address).toBe("me/lead")
+    expect(core.whoami(old.id).address).toBe("local/lead")
   })
 
   test("never hands the origin to a fork that asks to sit under it", () => {
@@ -174,8 +174,8 @@ describe("a background hand-off", () => {
     quiet(clock)
     const fork = hook(30, { ...HANDOFF, under: "lead" })
     expect(fork.handedOff).toBeUndefined()
-    expect(core.whoami(old.id).address).toBe("me/lead")
-    expect(core.whoami(fork.endpoint.id).address).not.toBe("me/lead")
+    expect(core.whoami(old.id).address).toBe("local/lead")
+    expect(core.whoami(fork.endpoint.id).address).not.toBe("local/lead")
     expect(audit("handoff_refused").at(-1)).toMatchObject({ to: "lead", code: "scope_refused" })
   })
 
@@ -201,10 +201,10 @@ describe("relink of a stranded background session", () => {
     const pair = { endpoint: fork.id, from: "claude-app", to: "lead", by: "origin" as const, live: true as const }
     expect(core.relink(HUMAN, { dry_run: true })).toEqual({ relinked: [pair] })
     expect(core.relink(HUMAN, {})).toEqual({ relinked: [pair] })
-    expect(core.whoami(fork.id).address).toBe("me/claude-app")
+    expect(core.whoami(fork.id).address).toBe("local/claude-app")
     expect(core.relink(HUMAN, { live: true })).toEqual({ relinked: [{ ...pair, retired: old.id }] })
-    expect(core.whoami(fork.id).address).toBe("me/lead")
-    expect(core.whoami(worker.id).parent).toBe("me/lead")
+    expect(core.whoami(fork.id).address).toBe("local/lead")
+    expect(core.whoami(worker.id).parent).toBe("local/lead")
     expect(core.inbox(fork.id).map((m) => m.body.text)).toEqual(["while away"])
   })
 

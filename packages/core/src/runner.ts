@@ -3,7 +3,8 @@ import { findSecret } from "./scrub"
 export const RUNNER_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/
 const RUNNER_REF = /^[\x21-\x7e]{1,256}$/
 export const RUNNER_ATTACH = /^[^\u0000-\u001f\u007f-\u009f]{1,1024}$/
-const MACHINE_ADDRESS = /^me\/([a-z0-9][a-z0-9-]{0,31})\/([^/]+)$/
+/** `<org>/<machine>/<name>`, or `me/<machine>/<name>` from a runner written before `<org>/` */
+const MACHINE_ADDRESS = /^[a-z0-9][a-z0-9-]{0,63}\/([a-z0-9][a-z0-9-]{0,31})\/([^/]+)$/
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 
 export interface RunnerReply {

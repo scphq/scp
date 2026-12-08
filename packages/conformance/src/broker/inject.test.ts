@@ -25,12 +25,12 @@ brokerSuite("broker injection", (start) => {
     expect(hook.hello.endpoint!.id).toBe(agent.id);
     expect(hook.hello.token).toBeUndefined();
     expect(await hook.request("event", { kind: "tool", tool: "Bash", agent: "Explore 3f2a9c" })).toMatchObject({
-      endpoint: "me/lane",
+      endpoint: "local/lane",
       agent: "Explore 3f2a9c",
     });
     expect(await hook.request("status", { state: "working", note: "hooked" })).toMatchObject({ status: { state: "working" } });
     for (const [method, params] of [
-      ["send", { to: "me/", body: "x" }],
+      ["send", { to: "local/", body: "x" }],
       ["inbox", {}],
       ["ack", { seqs: [] }],
       ["list", {}],
@@ -120,7 +120,7 @@ brokerSuite("broker injection", (start) => {
     const { agent, hook } = await session(broker);
     const sent = await peer.request<{ id: string }>("send", { to: "lane", body: "QUESTION-BODY", kind: "request" });
     const stop = await hook.request<Offer>("inject", { stop: true, count: true });
-    expect(stop).toMatchObject({ messages: [], offered: [], block: true, forced: false, nudge: [{ id: sent.id, unread: true, from: "me/peer" }] });
+    expect(stop).toMatchObject({ messages: [], offered: [], block: true, forced: false, nudge: [{ id: sent.id, unread: true, from: "local/peer" }] });
     expect(JSON.stringify(stop)).not.toContain("QUESTION-BODY");
     expect((await hook.request<Offer>("inject", { stop: true })).nudge).toEqual(stop.nudge);
     expect(await hook.request("injected", { seqs: [], hold: null, nudged: stop.nudge.map((n) => n.seq) })).toEqual({ injected: 0, nudged: 1 });
@@ -226,8 +226,8 @@ brokerSuite("broker injection", (start) => {
     expect(await refusal(hook.request("event", { kind: "tool", agent: "a".repeat(65) }, { unchecked: true }))).toBe("too_large");
     const snapshot = await observer.request<{ activity: { endpoint: string; kind: string }[] }>("snapshot");
     expect(snapshot.activity.map((row) => [row.endpoint, row.kind])).toEqual([
-      ["me/lane", "session_start"],
-      ["me/lane", "tool"],
+      ["local/lane", "session_start"],
+      ["local/lane", "tool"],
     ]);
   });
 
@@ -301,7 +301,7 @@ brokerSuite("broker injection", (start) => {
       wire.request<Offer>("inject"),
     ]);
     expect(hello.endpoint!.id).toBe(agent.id);
-    expect(activity).toMatchObject({ endpoint: "me/lane", kind: "tool" });
+    expect(activity).toMatchObject({ endpoint: "local/lane", kind: "tool" });
     expect(offer.messages.map((m) => m.body.text)).toEqual(["pipeline"]);
   });
 
@@ -309,7 +309,7 @@ brokerSuite("broker injection", (start) => {
     const broker = await start();
     const agent = await broker.agent("lane", "claude-code", {}, { process: processKey, session: "s1", model: "opus", cwd: "/w", labels: { role: "impl" } });
     const hook = await broker.hook({ handle: "other", process: processKey, session: "s1", model: "sonnet" });
-    expect(hook.hello.endpoint).toMatchObject({ id: agent.id, address: "me/lane", model: "sonnet", cwd: "/w", labels: { role: "impl" } });
+    expect(hook.hello.endpoint).toMatchObject({ id: agent.id, address: "local/lane", model: "sonnet", cwd: "/w", labels: { role: "impl" } });
     const resumed = await broker.wire();
     expect((await resumed.hello({ resume: agent.hello.token })).endpoint!.id).toBe(agent.id);
   });
@@ -321,7 +321,7 @@ brokerSuite("broker injection", (start) => {
     const token = agent.hello.token;
     await broker.restart();
     const hook = await broker.hook({ handle: "derived", process: processKey, session: "session-lane" });
-    expect(hook.hello.endpoint).toMatchObject({ id, address: "me/lane", presence: "online" });
+    expect(hook.hello.endpoint).toMatchObject({ id, address: "local/lane", presence: "online" });
     const resumed = await broker.wire();
     expect((await resumed.hello({ resume: token })).endpoint!.id).toBe(id);
   });
@@ -340,8 +340,8 @@ brokerSuite("broker injection", (start) => {
     await first.close();
     await waitFor(() => watcher.fleet("presence").some((e) => e.presence === "offline"), "offline presence");
     expect(watcher.fleet("presence").map((e) => [e.endpoint, e.presence])).toEqual([
-      ["me/steady", "online"],
-      ["me/steady", "offline"],
+      ["local/steady", "online"],
+      ["local/steady", "offline"],
     ]);
     expect(watcher.fleet("status").map((e) => e.status)).toEqual([{ state: "done", note: "" }]);
   });
@@ -375,7 +375,7 @@ brokerSuite("broker injection", (start) => {
     await peer.request("send", { to: "lane", body: "parent only" });
     const child = await broker.agent("lane", "claude-code", {}, { session: "shared" });
     expect(child.id).not.toBe(parent.id);
-    expect(child.address).toBe("me/lane-2");
+    expect(child.address).toBe("local/lane-2");
     expect(child.hello.token).not.toBe(parent.hello.token);
     expect(await child.request("inbox")).toMatchObject({ messages: [] });
     expect(await parent.request("inbox")).toMatchObject({ messages: [{ body: { text: "parent only" } }] });
@@ -393,13 +393,13 @@ brokerSuite("broker injection", (start) => {
     const shim = await broker.agent("chosen", "claude-code", {}, { process: processKey, session: "renaming" });
     expect(shim.id).toBe(hook.hello.endpoint!.id);
     expect(await shim.request("inbox")).toMatchObject({ messages: [{ body: { text: "before shim" } }] });
-    await waitFor(() => watcher.fleet("presence").some((e) => e.endpoint === "me/chosen"), "renamed presence");
+    await waitFor(() => watcher.fleet("presence").some((e) => e.endpoint === "local/chosen"), "renamed presence");
     expect(
       watcher
         .fleet("presence")
-        .filter((e) => e.endpoint !== "me/peer")
+        .filter((e) => e.endpoint !== "local/peer")
         .map((e) => e.endpoint),
-    ).toEqual(["me/derived", "me/chosen"]);
+    ).toEqual(["local/derived", "local/chosen"]);
     expect((await broker.hook({ handle: "derived", process: processKey, session: "renaming" })).hello.endpoint!.id).toBe(shim.id);
   });
 
@@ -424,9 +424,9 @@ brokerSuite("broker injection", (start) => {
       const observer = await broker.observer();
       const result = await observer.request<{ endpoints: { address: string; status: { state: string } | null }[] }>(method, { all: true });
       expect(
-        ["working", "waiting", "blocked", "done"].map((state) => result.endpoints.find((e) => e.address === `me/gone-${state}`)!.status?.state ?? null),
+        ["working", "waiting", "blocked", "done"].map((state) => result.endpoints.find((e) => e.address === `local/gone-${state}`)!.status?.state ?? null),
       ).toEqual([null, null, "blocked", "done"]);
-      expect(result.endpoints.find((e) => e.address === "me/live")!.status).toMatchObject({ state: "working" });
+      expect(result.endpoints.find((e) => e.address === "local/live")!.status).toMatchObject({ state: "working" });
     });
   }
 });
