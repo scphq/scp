@@ -17,6 +17,7 @@ export {
   type EndpointRow,
   type LocalAgent,
   type MessageRow,
+  type TopicRow,
   type LinkPending,
   type Relinked,
   type Surface,

@@ -66,6 +66,8 @@ export interface GateContext {
   peer_id?: string
   /** egress: the sending endpoint, which a release sends as again */
   sender?: string
+  /** a topic delivery, which is never held: a gate answers it pass, redact or refuse, and the hub refuses a hold as a refusal */
+  topic?: true
 }
 
 /** the one hook a judge plugs into: called once as a message leaves an account, once as it enters the other */

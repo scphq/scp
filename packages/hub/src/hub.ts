@@ -1886,22 +1886,16 @@ export class RelayHub {
     if (!link || this.deps.topics === false) throw missing()
     const contact = await link.contactById(fromAccountId)
     if (!contact || contact.dir === "in" || contact.peerId !== fromAccountId) throw missing()
-    if (typeof call.address !== "string" || typeof call.endpoint !== "string" || call.endpoint.length > 128)
+    if (typeof call.address !== "string" || typeof call.endpoint !== "string" || !call.endpoint || call.endpoint.length > 128)
       throw new RelayError("invalid_params", "the caller is not valid")
-    const proxy = core.xtopicProxy(call.address, contact.peerHandle)
-    if (!proxy) throw missing()
-    switch (call.method) {
-      case "subscribe": {
-        const done = core.subscribe(proxy, { topic })
-        core.topicPeer(topic, proxy, call.endpoint)
-        return { topic: done.topic, cursor: done.cursor, replayed: 0 }
-      }
-      case "unsubscribe":
-        return core.unsubscribe(proxy, { topic })
-      case "mute":
-        return core.mute(proxy, { topic, muted: call.muted })
-    }
-    throw new RelayError("invalid_params", "method is subscribe, unsubscribe or mute")
+    return core.xtopicSubscription({
+      method: call.method,
+      topic,
+      account: contact.peerHandle,
+      peer: call.endpoint,
+      address: call.address,
+      ...(call.muted !== undefined ? { muted: call.muted } : {}),
+    })
   }
 
   /** a publish's contact subscribers, one call per contact account through the link, folded into the publish's counts */
@@ -1931,12 +1925,14 @@ export class RelayHub {
       }
       const own = `${link.self.handle}/${sender.machine}/${sender.handle || "me"}`
       const expiresAt = now + (send.ttl_s ?? LIMITS.ttlDefaultS) * 1000
+      const bucket = `${account}|${result.topic}`
       try {
-        this.xcounters.check(contact, sender.remote, result.topic, result.thread)
+        this.xcounters.check(contact, sender.remote, bucket, result.thread)
       } catch {
         refuse()
         continue
       }
+      const declared = declaredLimits(contact.limits)
       let message: XTopicDelivery["message"] = {
         id: result.id,
         from: {
@@ -1956,19 +1952,26 @@ export class RelayHub {
         created_at: now,
         expires_at: expiresAt,
         grant: replyGrant(this.deps.hash, this.xkey, result.id, from, contact.peerId, expiresAt),
+        ...(declared ? { limits: declared } : {}),
       }
       const verdict = await link.gate.egress(
         { ...message, to: "topic/", reply_to: null },
-        { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: from },
+        { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: from, topic: true },
       )
       if (verdict.verdict === "redact") message = { ...message, body: verdict.body }
       else if (verdict.verdict !== "pass") {
         refuse()
         continue
       }
-      const refund = this.xcounters.sent(contact, sender.remote, result.topic, result.thread)
       try {
-        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints: endpoints.map((e) => e.peer), message })
+        this.xcounters.check(contact, sender.remote, bucket, result.thread)
+      } catch {
+        refuse()
+        continue
+      }
+      const refund = this.xcounters.sent(contact, sender.remote, bucket, result.thread)
+      try {
+        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints, message })
         counts.reached += delivered.reached
         counts.queued += delivered.queued
         counts.refused += delivered.refused
@@ -1977,7 +1980,9 @@ export class RelayHub {
         refuse()
       }
     }
-    return { ...result, ...counts }
+    const done = { ...result, ...counts }
+    if (typeof send.client_id === "string") core.settlePublish(from, send.client_id, done)
+    return done
   }
 
   /** one publish from a contact's topic to subscribers of this account (the host's internal route, never a client) */
@@ -1986,70 +1991,90 @@ export class RelayHub {
     const link = this.deps.crossAccount
     const delivery = parseXTopicDelivery(raw)
     const msg = delivery.message
-    const counts: XTopicDelivered = { reached: 0, queued: 0, refused: 0 }
-    if (!link || !this.xcounters || !this.xkey) return { ...counts, refused: delivery.endpoints.length }
+    const all = new Set(delivery.endpoints)
+    const none = { reached: 0, queued: 0, refused: all.size }
+    if (!link || !this.xcounters || !this.xkey || this.deps.topics === false) return none
     const contact = await link.contactById(fromAccountId)
-    if (!contact || contact.dir === "out" || contact.peerId !== fromAccountId || msg.from.account !== contact.peerHandle || !honestSender(msg.from))
-      return { ...counts, refused: delivery.endpoints.length }
+    if (!contact || contact.dir === "out" || contact.peerId !== fromAccountId || msg.from.account !== contact.peerHandle || !honestSender(msg.from)) return none
     if (!delivery.topic.startsWith(`${contact.peerHandle}/#`)) throw new RelayError("invalid_params", "the topic is not of the sending account")
     if (new TextEncoder().encode(msg.body).length > XLIMITS.bodyBytes || msg.hop > this.limits.hopMax || msg.expires_at <= this.now() || findSecret(msg.body))
-      return { ...counts, refused: delivery.endpoints.length }
-    const verdict: GateVerdict = await link.gate.ingress(
-      { ...msg, to: "topic/", reply_to: null },
-      { side: "ingress", account: link.self.handle, peer: contact.peerHandle, peer_id: fromAccountId },
-    )
-    if (verdict.verdict !== "pass" && verdict.verdict !== "redact") return { ...counts, refused: delivery.endpoints.length }
-    const body = verdict.verdict === "redact" ? verdict.body : msg.body
+      return none
     const parts = msg.from.address.split("/")
     const peer = { account: contact.peerHandle, machine: parts[1] ?? "me", handle: parts[2] ?? "" }
-    for (const id of new Set(delivery.endpoints)) {
+    const envelopeFor = (body: string): Envelope => ({
+      id: msg.id,
+      thread: msg.thread,
+      reply_to: null,
+      kind: msg.kind,
+      from: {
+        address: msg.from.address,
+        endpoint: msg.from.address,
+        user: contact.peerHandle,
+        auth: "contact",
+        ...(msg.from.machine ? { machine: msg.from.machine } : {}),
+        claims: { harness: msg.from.harness ?? null, model: null },
+        rel: `contact:${contact.peerHandle}`,
+        account: contact.peerHandle,
+      },
+      to: delivery.topic,
+      body: { text: body, mime: "text/markdown" },
+      data_class: "public",
+      attachments: [],
+      hop: msg.hop,
+      created_at: new Date(msg.created_at).toISOString(),
+      expires_at: new Date(msg.expires_at).toISOString(),
+      via: delivery.topic,
+    })
+    const bytes = new TextEncoder().encode(JSON.stringify(envelopeFor(msg.body))).length
+    const admitted = (id: string): { target: XEndpoint; clientId: string } | "duplicate" | null => {
       const target = core.xsender(id)
-      if (!target || !allowlisted(contact.allow, target.machine, target.handle, target.depth) || !core.crossAdmission(id, "in", peer).ok) {
-        counts.refused++
-        continue
-      }
-      const address = `${link.self.handle}/${target.machine}/${target.handle || "me"}`
+      if (
+        !target ||
+        !core.topicMember(id) ||
+        !allowlisted(contact.allow, target.machine, target.handle, target.depth) ||
+        !core.crossAdmission(id, "in", peer).ok
+      )
+        return null
       const clientId = this.deps.hash(`${msg.client_id}|${id}`)
-      if (core.xduplicate(fromAccountId, clientId)) {
+      if (core.xduplicate(fromAccountId, clientId)) return "duplicate"
+      try {
+        this.xadmit(fromAccountId, contact, { ...msg, to: `${target.machine}/${target.handle}`, reply_to: null }, target, bytes)
+      } catch {
+        return null
+      }
+      return { target, clientId }
+    }
+    const counts: XTopicDelivered = { reached: 0, queued: 0, refused: 0 }
+    const pending: string[] = []
+    for (const id of all) {
+      const ok = admitted(id)
+      if (ok === "duplicate") counts.reached++
+      else if (ok === null) counts.refused++
+      else pending.push(id)
+    }
+    if (!pending.length) return counts
+    const verdict: GateVerdict = await link.gate.ingress(
+      { ...msg, to: "topic/", reply_to: null },
+      { side: "ingress", account: link.self.handle, peer: contact.peerHandle, peer_id: fromAccountId, topic: true },
+    )
+    if (verdict.verdict !== "pass" && verdict.verdict !== "redact") return { ...counts, refused: counts.refused + pending.length }
+    const envelope = envelopeFor(verdict.verdict === "redact" ? verdict.body : msg.body)
+    const message = JSON.stringify(envelope)
+    const stored = new TextEncoder().encode(message).length
+    for (const id of pending) {
+      const ok = admitted(id)
+      if (ok === "duplicate") {
         counts.reached++
         continue
       }
-      const envelope: Envelope = {
-        id: msg.id,
-        thread: msg.thread,
-        reply_to: null,
-        kind: msg.kind,
-        from: {
-          address: msg.from.address,
-          endpoint: msg.from.address,
-          user: contact.peerHandle,
-          auth: "contact",
-          ...(msg.from.machine ? { machine: msg.from.machine } : {}),
-          claims: { harness: msg.from.harness ?? null, model: null },
-          rel: `contact:${contact.peerHandle}`,
-          account: contact.peerHandle,
-        },
-        to: delivery.topic,
-        body: { text: body, mime: "text/markdown" },
-        data_class: "public",
-        attachments: [],
-        hop: msg.hop,
-        created_at: new Date(msg.created_at).toISOString(),
-        expires_at: new Date(msg.expires_at).toISOString(),
-        via: delivery.topic,
-      }
-      const message = JSON.stringify(envelope)
-      const stored = new TextEncoder().encode(message).length
-      try {
-        this.xadmit(fromAccountId, contact, { ...msg, to: `${target.machine}/${target.handle}`, reply_to: null }, target, stored)
-      } catch {
+      if (ok === null) {
         counts.refused++
         continue
       }
       const seq = core.xinsert({
         id: msg.id,
         from_account: fromAccountId,
-        client_id: clientId,
+        client_id: ok.clientId,
         endpoint: id,
         sender: msg.from.address,
         message,
@@ -2066,8 +2091,8 @@ export class RelayHub {
       this.stash(stored)
       let pushed = false
       for (const socket of this.deps.sockets()) {
-        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== target.machine || this.gone.has(socket.conn.id)) continue
-        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: target.remote, message: envelope } })
+        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== ok.target.machine || this.gone.has(socket.conn.id)) continue
+        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: ok.target.remote, message: envelope } })
         pushed = true
       }
       this.wake(id)

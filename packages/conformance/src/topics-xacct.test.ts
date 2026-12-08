@@ -96,4 +96,64 @@ describe.each(targetNames)("%s topics across accounts", (name) => {
       expect(await ok<Published>(a, "source", "publish", { topic: "a/#t", body: "z" })).toMatchObject({ reached: 0, refused: 1 });
     });
   });
+
+  test("a contact subscription follows the subscriber's id through a rename, and a new agent on the old handle has its own", async () => {
+    await scenario(name, async ({ target, connect }) => {
+      const bridge = async (account: string, machine: string, endpoints: object[], topics = true) => {
+        const wire = await connect(account);
+        await wire.hello({ machine, bridge: true, ...(topics ? { topics: true } : {}) });
+        await wire.result("mirror", { endpoints, full: true });
+        await wire.result("subscribe", { after: 0 });
+        return wire;
+      };
+      const a = await bridge("a", "alpha", [view("source")]);
+      const b = await bridge("b", "beta", [view("target")]);
+      await target.contact("invite", "a", "b");
+      await target.contact("accept", "b", "a");
+      await ok(a, "source", "topic_create", { topic: "a/#r", open: "all", subscribe: false });
+      await ok(b, "target", "subscribe", { topic: "a/#r" });
+      await b.result("mirror", { endpoints: [view("renamed", { was: "target" })], full: false });
+      await ok(b, "renamed", "mute", { topic: "a/#r", muted: true });
+      expect(await ok<Published>(a, "source", "publish", { topic: "a/#r", body: "muted" })).toMatchObject({ reached: 0, refused: 0 });
+      await b.result("mirror", { endpoints: [view("target")], full: false });
+      await ok(b, "target", "subscribe", { topic: "a/#r" });
+      const sent = await ok<Published>(a, "source", "publish", { topic: "a/#r", body: "one", client_id: "c1" });
+      expect(sent).toMatchObject({ reached: 1, refused: 0 });
+      expect((await delivered(b, sent.id)).endpoint).toBe("beta/target");
+      expect(await ok<Published>(a, "source", "publish", { topic: "a/#r", body: "one", client_id: "c1" })).toMatchObject({ reached: 1, duplicate: true });
+      expect(await ok(b, "renamed", "unsubscribe", { topic: "a/#r" })).toEqual({ unsubscribed: true });
+      expect((await ok<{ topics: { subscribers: number }[] }>(a, "source", "topics", { topic: "a/#r" })).topics).toMatchObject([{ subscribers: 1 }]);
+      await b.close();
+      const legacy = await bridge("b", "beta", [view("target"), view("renamed")], false);
+      expect(await ok<Published>(a, "source", "publish", { topic: "a/#r", body: "old bridge" })).toMatchObject({ reached: 0, refused: 1 });
+      await legacy.close();
+    });
+  });
+
+  test("each contact account has its own counters, so one publish reaches subscribers of two accounts under a limit of one", async () => {
+    await scenario(
+      name,
+      async ({ target, connect }) => {
+        const bridge = async (account: string, machine: string, endpoints: object[]) => {
+          const wire = await connect(account);
+          await wire.hello({ machine, bridge: true, topics: true });
+          await wire.result("mirror", { endpoints, full: true });
+          await wire.result("subscribe", { after: 0 });
+          return wire;
+        };
+        const a = await bridge("a", "alpha", [view("source")]);
+        const b = await bridge("b", "beta", [view("target")]);
+        const c = await bridge("c", "gamma", [view("target")]);
+        for (const peer of ["b", "c"]) {
+          await target.contact("invite", "a", peer);
+          await target.contact("accept", peer, "a");
+        }
+        await ok(a, "source", "topic_create", { topic: "a/#two", open: "all", subscribe: false });
+        await ok(b, "target", "subscribe", { topic: "a/#two" });
+        await ok(c, "target", "subscribe", { topic: "a/#two" });
+        expect(await ok<Published>(a, "source", "publish", { topic: "a/#two", body: "both" })).toMatchObject({ reached: 2, refused: 0 });
+      },
+      { contactPerMinute: 1 },
+    );
+  });
 });

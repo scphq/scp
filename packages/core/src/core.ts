@@ -241,7 +241,7 @@ const MIGRATION = [
   `CREATE INDEX IF NOT EXISTS peek_turns_endpoint ON peek_turns (endpoint, id)`,
   `CREATE TABLE IF NOT EXISTS topics (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, tree TEXT, access TEXT NOT NULL, grp TEXT, publish TEXT NOT NULL, retain INTEGER NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, last_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS topic_members (topic TEXT NOT NULL, endpoint TEXT NOT NULL, publish INTEGER NOT NULL, added_by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint)) WITHOUT ROWID`,
-  `CREATE TABLE IF NOT EXISTS topic_subs (topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, peer TEXT, PRIMARY KEY (topic, endpoint)) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS topic_subs (topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint)) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS topic_subs_endpoint ON topic_subs (endpoint)`,
   `CREATE TABLE IF NOT EXISTS topic_retained (topic TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (topic, seq)) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS topic_retained_message ON topic_retained (message_id)`,
@@ -570,7 +570,7 @@ interface GroupRow {
 }
 
 /** a group from the table or the policy file, with its rules as entries per direction */
-interface TopicRow {
+export interface TopicRow {
   id: string
   name: string
   owner: string
@@ -824,8 +824,6 @@ export class RelayCore {
     if (!messageColumns.includes("link_parent")) this.sql.all(`ALTER TABLE messages ADD COLUMN link_parent TEXT`)
     if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
     if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
-    if (!this.sql.all<{ name: string }>(`PRAGMA table_info(topic_subs)`).some((c) => c.name === "peer"))
-      this.sql.all(`ALTER TABLE topic_subs ADD COLUMN peer TEXT`)
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -7373,10 +7371,21 @@ export class RelayCore {
     return this.actorRow(actor)
   }
 
-  /** the contact account a subscriber row stands for, which the hub delivers to through its link; null for an endpoint of this account */
-  protected topicContact(_row: EndpointRow): string | null {
-    return null
+  /**
+   * the subscribers of other accounts a publish reaches, by account, as a hub keeps them; `refused` counts those `sender`'s scope keeps out.
+   * A broker has none
+   */
+  protected topicContacts(_topic: TopicRow, _sender: EndpointRow): { contacts: NonNullable<Published["contacts"]>; refused: number } {
+    return { contacts: [], refused: 0 }
   }
+
+  /** subscriptions of other accounts' endpoints a hub keeps: counted toward a topic's cap and shown in its count */
+  protected topicContactCount(_topic: TopicRow): number {
+    return 0
+  }
+
+  /** drops what a hub keeps of other accounts' subscriptions to the topic: all of them, or with `narrowed` only if it is no longer open to all */
+  protected dropTopicContacts(_topic: TopicRow, _narrowed: boolean): void {}
 
   /** whether `row` is a descendant of `ancestor` */
   protected topicBelow(row: EndpointRow, ancestor: EndpointRow): boolean {
@@ -7455,7 +7464,7 @@ export class RelayCore {
       publish: topic.publish as TopicPublish,
       retain: topic.retain,
       seq: topic.seq,
-      subscribers: one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_subs WHERE topic = ?`, topic.id)!.n,
+      subscribers: one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_subs WHERE topic = ?`, topic.id)!.n + this.topicContactCount(topic),
       created_at: iso(topic.created_at)!,
       last_at: iso(topic.last_at),
       rate_1m: one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM tree_events WHERE tree = ? AND at > ?`, `topic:${topic.id}`, now - 60_000)!.n,
@@ -7616,6 +7625,8 @@ export class RelayCore {
   }
 
   private dropTopic(id: string): void {
+    const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE id = ?`, id)
+    if (topic) this.dropTopicContacts(topic, false)
     for (const table of ["topic_subs", "topic_members", "topic_retained"]) this.sql.all(`DELETE FROM ${table} WHERE topic = ?`, id)
     this.sql.all(`DELETE FROM topics WHERE id = ?`, id)
   }
@@ -7640,7 +7651,7 @@ export class RelayCore {
     const had = one<TopicSubRow>(this.sql, `SELECT * FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, row.id)
     if (had) return { cursor: had.cursor, added: false }
     this.pruneTopic(topic)
-    const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_subs WHERE topic = ?`, topic.id)!.n
+    const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_subs WHERE topic = ?`, topic.id)!.n + this.topicContactCount(topic)
     if (n >= this.rates.topicSubscribers)
       throw new RelayError(
         "too_large",
@@ -7720,6 +7731,17 @@ export class RelayCore {
     return { topic: address, muted: params.muted }
   }
 
+  /** records a publish's final counts under its client_id, once its hub delivered to contacts, so a repeat answers them */
+  settlePublish(from: string, clientId: string, result: Published): void {
+    const { deliveries: _, contacts: __, ...counts } = result
+    this.sql.all(
+      `UPDATE idempotency SET result = ? WHERE from_ep = ? AND client_id = ?`,
+      JSON.stringify({ ...counts, deliveries: [], duplicate: undefined }),
+      from,
+      clientId,
+    )
+  }
+
   /** the ids of the subscribers a publish from `from` would reach now, as a judge sees them */
   topicAudience(from: string, address: unknown, unverified = false): Set<string> {
     return new Set(this.topicReach(this.mustEndpoint(from), address, unverified).map((row) => row.id))
@@ -7744,6 +7766,7 @@ export class RelayCore {
 
   /** drops the subscriptions, muted ones too, of endpoints the topic no longer admits */
   private pruneTopic(topic: TopicRow): void {
+    this.dropTopicContacts(topic, true)
     const dropped = this.sql
       .all<{ endpoint: string }>(`SELECT endpoint FROM topic_subs WHERE topic = ?`, topic.id)
       .filter(({ endpoint }) => {
@@ -7818,16 +7841,9 @@ export class RelayCore {
         )
     }
     const accepted: EndpointRow[] = []
-    const contacts = new Map<string, { id: string; peer: string }[]>()
     const refusals: { row: EndpointRow; code: RelayError["code"] }[] = []
+    const external = this.topicContacts(topic, sender)
     for (const row of this.subscribersOf(topic, sender)) {
-      const contact = this.topicContact(row)
-      if (contact !== null) {
-        const peer = one<{ peer: string | null }>(this.sql, `SELECT peer FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, row.id)?.peer
-        if (!peer || this.topicScopeRefusal(sender, row, unverified) !== null) refusals.push({ row, code: "not_found" })
-        else contacts.set(contact, [...(contacts.get(contact) ?? []), { id: row.id, peer }])
-        continue
-      }
       if (this.topicScopeRefusal(sender, row, unverified) !== null) {
         refusals.push({ row, code: sender.kind === "agent" && this.authority(sender, row) ? "scope_refused" : "not_found" })
         continue
@@ -7886,7 +7902,7 @@ export class RelayCore {
         `UPDATE topic_subs SET cursor = ? WHERE topic = ? AND endpoint IN (SELECT value FROM json_each(?))`,
         seq,
         topic.id,
-        JSON.stringify([from, ...accepted.map((r) => r.id), ...[...contacts.values()].flat().map((c) => c.id)]),
+        JSON.stringify([from, ...accepted.map((r) => r.id)]),
       )
       if (sender.kind === "agent") this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, tree, now)
       this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, `topic:${topic.id}`, now)
@@ -7905,10 +7921,10 @@ export class RelayCore {
         seq,
         reached: accepted.length - queued,
         queued,
-        refused: refusals.length,
+        refused: refusals.length + external.refused,
         ...(named.length ? { refusals: named.map(({ row, code }) => ({ address: this.address(row), code })) } : {}),
         deliveries,
-        ...(contacts.size ? { contacts: [...contacts].map(([account, endpoints]) => ({ account, endpoints })) } : {}),
+        ...(external.contacts.length ? { contacts: external.contacts } : {}),
       }
       if (clientId) {
         this.sql.all(
@@ -7929,7 +7945,7 @@ export class RelayCore {
         data_class: dataClass,
         reached: result.reached,
         queued,
-        refused: refusals.length,
+        refused: refusals.length + external.refused,
         ...(refusals.length ? { codes: [...new Set(refusals.map((r) => r.code))] } : {}),
       })
       for (const recipient of accepted) this.detectPingPong(sender, recipient)

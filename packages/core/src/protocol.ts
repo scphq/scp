@@ -756,8 +756,8 @@ export interface PublishResult {
 /** a publish as the core returns it: the wire result plus each delivery, for waking subscribers */
 export type Published = PublishResult & {
   deliveries: SendResult["deliveries"]
-  /** subscribers of contact accounts, by account, for the hub to deliver through its link: their row here and their id on that hub */
-  contacts?: { account: string; endpoints: { id: string; peer: string }[] }[]
+  /** subscribers of contact accounts, by account, for the hub to deliver through its link: their ids on that account's hub */
+  contacts?: { account: string; endpoints: string[] }[]
 }
 
 export interface SendResult {
