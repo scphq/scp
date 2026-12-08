@@ -128,7 +128,7 @@ impl Wire {
         self.call(
             json!(1),
             "hello",
-            json!({"protocol":"scp/1", "observe":true}),
+            json!({"protocol":"scp/1","capabilities":["local_addresses"], "observe":true}),
         )
         .await
     }
@@ -157,7 +157,7 @@ async fn hello_authorization_notifications_and_malformed_order() {
     for code in [-32700, -32600, -32600, -32600, -32600] {
         assert_eq!(wire.next().await.expect("error")["error"]["code"], code);
     }
-    wire.raw(b"{\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"observe\":true}}\n{\"id\":\"after\",\"method\":\"cloud_status\"}\n").await;
+    wire.raw(b"{\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"capabilities\":[\"local_addresses\"],\"observe\":true}}\n{\"id\":\"after\",\"method\":\"cloud_status\"}\n").await;
     let frame = wire.next().await.expect("notification ran");
     assert_eq!(frame["id"], "after");
     assert_eq!(frame["result"], json!({"enabled":false}));
@@ -244,7 +244,7 @@ async fn human_no_bridge_single_instance_and_permissions() {
         .call(
             json!(1),
             "hello",
-            json!({"protocol":"scp/1", "human":true, "tty":true}),
+            json!({"protocol":"scp/1","capabilities":["local_addresses"], "human":true, "tty":true}),
         )
         .await;
     assert_eq!(hello["result"]["endpoint"]["address"], "local/");
@@ -292,7 +292,7 @@ async fn handoff_and_live_relink_close_all_retired_connections() {
     for (handoff, transient) in [(true, true), (true, false), (false, true)] {
         let broker = Broker::start("600").await;
         let mut old = broker.wire().await;
-        let origin = old.call(json!(1), "hello", json!({"protocol":"scp/1","claim":{"handle":"app","harness":"agent-test","session":"origin-process"}})).await;
+        let origin = old.call(json!(1), "hello", json!({"protocol":"scp/1","capabilities":["local_addresses"],"claim":{"handle":"app","harness":"agent-test","session":"origin-process"}})).await;
         old.call(
             json!(2),
             "event",
@@ -305,7 +305,7 @@ async fn handoff_and_live_relink_close_all_retired_connections() {
             .call(
                 json!(1),
                 "hello",
-                json!({"protocol":"scp/1","resume":origin["result"]["token"]}),
+                json!({"protocol":"scp/1","capabilities":["local_addresses"],"resume":origin["result"]["token"]}),
             )
             .await;
         let mut human = broker.wire().await;
@@ -313,12 +313,12 @@ async fn handoff_and_live_relink_close_all_retired_connections() {
             .call(
                 json!(1),
                 "hello",
-                json!({"protocol":"scp/1","human":true,"tty":true}),
+                json!({"protocol":"scp/1","capabilities":["local_addresses"],"human":true,"tty":true}),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(5)).await;
         let mut fork = broker.wire().await;
-        let claimed = fork.call(json!(1), "hello", json!({"protocol":"scp/1","transient":transient,"claim":{"handle":"app","harness":"agent-test","session":"fork-process","harness_session":"fork","harness_origin":"origin","harness_handoff":handoff}})).await;
+        let claimed = fork.call(json!(1), "hello", json!({"protocol":"scp/1","capabilities":["local_addresses"],"transient":transient,"claim":{"handle":"app","harness":"agent-test","session":"fork-process","harness_session":"fork","harness_origin":"origin","harness_handoff":handoff}})).await;
         assert!(claimed.get("error").is_none(), "{claimed}");
         if handoff {
             assert_eq!(claimed["result"]["endpoint"]["address"], "local/lead");
