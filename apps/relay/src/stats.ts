@@ -59,7 +59,7 @@ async function orgHub(env: Env, orgId: string, since: number): Promise<OrgHubSta
       return (await res.json()) as OrgHubStats;
     } catch (e) {
       console.error("scp-relay hub stats failed", orgId, e);
-      return { error: "hub unreachable" };
+      return { error: "hub failed" };
     }
   })();
   try {
