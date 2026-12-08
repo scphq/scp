@@ -1011,10 +1011,7 @@ impl AccountHub {
         let mut changes = HubWrite::default();
         self.topic_prune(&mut t, &rows, &machines, &mut changes)
             .await?;
-        let all = self
-            .store
-            .pairs(&self.account_id, None, None, now - 3_600_000, false)
-            .await?;
+        let all = self.sender_pairs(from, now - 3_600_000).await?;
         let mut accepted = Vec::new();
         let mut refusals = Vec::new();
         let by_id: HashMap<&str, &Endpoint> = rows.iter().map(|r| (r.id.as_str(), r)).collect();

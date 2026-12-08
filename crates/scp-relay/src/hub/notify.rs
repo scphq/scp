@@ -689,14 +689,24 @@ impl AccountHub {
             .message(&self.account_id, &d.message_id)
             .await?
             .ok_or_else(|| Error::new("not_found", "message expired"))?;
-        let mut value: Value = serde_json::from_str(&message.envelope)
+        let value: Value = serde_json::from_str(&message.envelope)
             .map_err(|_| Error::new("unavailable", "invalid stored message"))?;
         let endpoints = self.all_endpoints().await?;
+        Ok(self.render_delivery(value, &message.from_ep, d, &endpoints, inbox))
+    }
+    fn render_delivery(
+        &self,
+        mut value: Value,
+        from_ep: &str,
+        d: &Delivery,
+        endpoints: &[Endpoint],
+        inbox: bool,
+    ) -> Value {
         if let Some(e) = endpoints.iter().find(|e| e.id == d.endpoint) {
             if value["to"].as_str().is_some_and(|s| s.contains(',')) {
                 value["to"] = json!(self.address(e));
             }
-            if let Some(sender) = endpoints.iter().find(|e| e.id == message.from_ep) {
+            if let Some(sender) = endpoints.iter().find(|e| e.id == from_ep) {
                 value["from"]["address"] = json!(self.address(sender));
                 let f = fields(sender);
                 value["from"]["claims"]["harness"] = f["harness"].clone();
@@ -715,7 +725,7 @@ impl AccountHub {
         if inbox {
             value["seq"] = json!(d.seq);
         }
-        Ok(value)
+        value
     }
     pub(super) async fn push(&self, deliveries: &[Delivery]) -> Result<()> {
         self.push_with_capacity(deliveries, false).await
@@ -726,11 +736,29 @@ impl AccountHub {
         wait: bool,
     ) -> Result<()> {
         let endpoints = self.endpoints().await?;
+        let everyone = self.all_endpoints().await?;
+        let mut messages: HashMap<String, (Value, String)> = HashMap::new();
+        for d in deliveries {
+            if !messages.contains_key(&d.message_id) {
+                let message = self
+                    .store
+                    .message(&self.account_id, &d.message_id)
+                    .await?
+                    .ok_or_else(|| Error::new("not_found", "message expired"))?;
+                let value = serde_json::from_str(&message.envelope)
+                    .map_err(|_| Error::new("unavailable", "invalid stored message"))?;
+                messages.insert(d.message_id.clone(), (value, message.from_ep));
+            }
+        }
+        let by_id: HashMap<&str, &Endpoint> =
+            endpoints.iter().map(|e| (e.id.as_str(), e)).collect();
         let mut batches: HashMap<String, (super::SocketHandle, Vec<String>)> = HashMap::new();
         for d in deliveries {
-            let Some(e) = endpoints.iter().find(|e| e.id == d.endpoint) else {
+            let Some(e) = by_id.get(d.endpoint.as_str()).copied() else {
                 continue;
             };
+            let (value, from_ep) = &messages[&d.message_id];
+            let rendered = self.render_delivery(value.clone(), from_ep, d, &everyone, false);
             let mut pushed = false;
             for (id, c) in self.connections.iter().filter(|(_, c)| {
                 c.role == "bridge"
@@ -740,7 +768,7 @@ impl AccountHub {
             }) {
                 if let Some(s) = &c.socket {
                     pushed = true;
-                    let frame = json!({"jsonrpc":"2.0","method":"deliver","params":{"seq":d.seq,"endpoint":format!("{}/{}",e.machine,e.handle),"message":self.delivery_value(d,false).await?}}).to_string();
+                    let frame = json!({"jsonrpc":"2.0","method":"deliver","params":{"seq":d.seq,"endpoint":format!("{}/{}",e.machine,e.handle),"message":rendered.clone()}}).to_string();
                     if wait {
                         if !s.send_wait(frame).await {
                             return Err(Error::new("unavailable", "connection closed"));
@@ -755,7 +783,7 @@ impl AccountHub {
                 }
             }
             if !pushed && e.token_hash.is_none() {
-                let message = self.delivery_value(d, false).await?;
+                let message = rendered;
                 if message["from"]["account"]
                     .as_str()
                     .is_none_or(|a| a == self.handle)

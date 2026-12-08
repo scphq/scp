@@ -3,4 +3,5 @@ CREATE TABLE topic_members (account_id TEXT NOT NULL, topic TEXT NOT NULL, endpo
 CREATE TABLE topic_subs (account_id TEXT NOT NULL, topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor BIGINT NOT NULL, muted BIGINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY(account_id,topic,endpoint), FOREIGN KEY(account_id,topic) REFERENCES topics(account_id,id) ON DELETE CASCADE);
 CREATE INDEX topic_subs_endpoint ON topic_subs(account_id,endpoint);
 CREATE TABLE topic_xsubs (account_id TEXT NOT NULL, topic TEXT NOT NULL, peer_account TEXT NOT NULL, peer TEXT NOT NULL, address TEXT NOT NULL, cursor BIGINT NOT NULL, muted BIGINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY(account_id,topic,peer_account,peer), FOREIGN KEY(account_id,topic) REFERENCES topics(account_id,id) ON DELETE CASCADE);
-CREATE TABLE topic_retained (account_id TEXT NOT NULL, topic TEXT NOT NULL, seq BIGINT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(account_id,topic,seq), FOREIGN KEY(account_id,topic) REFERENCES topics(account_id,id) ON DELETE CASCADE)
+CREATE TABLE topic_retained (account_id TEXT NOT NULL, topic TEXT NOT NULL, seq BIGINT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(account_id,topic,seq), FOREIGN KEY(account_id,topic) REFERENCES topics(account_id,id) ON DELETE CASCADE);
+CREATE INDEX pair_events_to ON pair_events(account_id,to_ep,at);

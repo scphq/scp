@@ -317,6 +317,26 @@ impl AccountHub {
             })
             .collect())
     }
+    /// The pair events since `since` that this endpoint sent or received, in store order.
+    pub(super) async fn sender_pairs(
+        &self,
+        id: &str,
+        since: i64,
+    ) -> Result<Vec<scp_relay_store::PairEvent>> {
+        let mut all = self
+            .store
+            .pairs(&self.account_id, Some(id), None, since, false)
+            .await?;
+        all.extend(
+            self.store
+                .pairs(&self.account_id, None, Some(id), since, false)
+                .await?
+                .into_iter()
+                .filter(|p| p.from_ep != id),
+        );
+        all.sort_by(|a, b| (a.at, &a.from_ep, &a.to_ep).cmp(&(b.at, &b.from_ep, &b.to_ep)));
+        Ok(all)
+    }
     pub(super) async fn ping_pong(
         &self,
         sender: &Endpoint,
@@ -339,25 +359,23 @@ impl AccountHub {
         )
         .unwrap_or(i64::MAX);
         let all = self
-            .store
-            .pairs(
-                &self.account_id,
-                None,
-                None,
-                now.saturating_sub(window),
-                false,
-            )
+            .sender_pairs(&sender.id, now.saturating_sub(window))
             .await?;
+        let mut threads: HashMap<&str, Vec<&str>> = HashMap::new();
+        for p in &all {
+            let other = if p.from_ep == sender.id {
+                &p.to_ep
+            } else {
+                &p.from_ep
+            };
+            threads
+                .entry(other.as_str())
+                .or_default()
+                .push(p.from_ep.as_str());
+        }
         let mut changes = Vec::new();
         for e in recipients.iter().filter(|e| e.id != sender.id) {
-            let mut senders: Vec<_> = all
-                .iter()
-                .filter(|p| {
-                    (p.from_ep == sender.id && p.to_ep == e.id)
-                        || (p.from_ep == e.id && p.to_ep == sender.id)
-                })
-                .map(|p| p.from_ep.as_str())
-                .collect();
+            let mut senders = threads.get(e.id.as_str()).cloned().unwrap_or_default();
             senders.push(&sender.id);
             let alternations = senders.windows(2).filter(|w| w.first() != w.get(1)).count();
             if alternations as u64 >= limit {
