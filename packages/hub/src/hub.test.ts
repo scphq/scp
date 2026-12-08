@@ -1987,7 +1987,7 @@ describe("machine waker", () => {
 
 describe("stats", () => {
   test("an operator's numbers count endpoints, machines, stored and local messages and pending deliveries, by week, without a body or name", async () => {
-    const { hub, db, clock, bridge, connect, ok, disconnect } = setup()
+    const { hub, db, clock, writes, bridge, connect, ok, disconnect } = setup()
     const laptop = await bridge("laptop", [{ address: "me/impl" }, { address: "me/review", presence: "hibernated", wake: "hook:claude-bg" }])
     const lead = connect("tok_b")
     await ok(lead, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "lead" } })
@@ -2006,10 +2006,12 @@ describe("stats", () => {
     clock.now += 8 * 86_400_000
     await ok(lead, "send", { to: "laptop/impl", body: "the quarterly secret plan" })
 
+    const before = writes.n
     const stats = hub.stats(clock.now - 14 * 86_400_000)
+    expect(writes.n).toBe(before)
     expect(stats.endpoints).toMatchObject({ total: 4, agent: 4, human: 0, system: 0, hibernated: 1 })
     expect(stats.endpoints.online + stats.endpoints.idle + stats.endpoints.hibernated + stats.endpoints.offline).toBe(4)
-    expect(stats.active).toEqual({ d1: 1, d7: 1, d42: 4 })
+    expect(stats.active).toEqual({ d1: 2, d7: 2, d42: 4 })
     expect(stats.machines).toEqual({ total: 2, bridges: 1, online: 2, revoked: 1 })
     expect(stats.messages).toMatchObject({ total: 3, local: 1 })
     expect(stats.messages.weekly).toHaveLength(3)

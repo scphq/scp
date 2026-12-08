@@ -153,8 +153,10 @@ describe("operator stats", () => {
   });
 
   test("counts match the seeded orgs, and an org whose hub fails or stalls reports its own error", async () => {
+    const started = Date.now();
     const res = await stats();
     expect(res.status).toBe(200);
+    expect(Date.now() - started).toBeLessThan(7_500);
     const text = await res.text();
     const body = JSON.parse(text) as Stats;
     expect(body.weeks).toBe(6);

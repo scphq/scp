@@ -113,26 +113,20 @@ export function countLocal(sql: Sql, ats: number[]): void {
 
 const table = (sql: Sql, name: string): boolean => !!one(sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, name)
 
-/** the SQL half of {@link HubStats}: every query a single pass over one table or an index range, each answer one row or one per week or state */
+/** the SQL half of {@link HubStats} but presence and activity: each query one pass over a table or an index range, each answer one row or one per week or state */
 export function hubStatsSql(
   sql: Sql,
   since: number,
   now: number,
-): Pick<HubStats, "active" | "messages" | "deliveries" | "cross_account" | "holds"> & {
+): Pick<HubStats, "messages" | "deliveries" | "cross_account" | "holds"> & {
   endpoints: Pick<HubStats["endpoints"], "total" | "agent" | "human" | "system">
   machines: Pick<HubStats["machines"], "total" | "bridges" | "revoked">
 } {
-  const e = one<Record<"total" | "agent" | "human" | "system" | "d1" | "d7" | "d42" | "foreign", number | null>>(
+  const e = one<Record<"total" | "agent" | "human" | "system" | "foreign", number | null>>(
     sql,
     `SELECT COUNT(*) AS total, SUM(kind = 'agent') AS agent, SUM(kind = 'human') AS human, SUM(kind = 'system') AS system,
-       SUM(MAX(COALESCE(last_seen, created_at), COALESCE(mirrored_active, 0)) > ?) AS d1,
-       SUM(MAX(COALESCE(last_seen, created_at), COALESCE(mirrored_active, 0)) > ?) AS d7,
-       SUM(MAX(COALESCE(last_seen, created_at), COALESCE(mirrored_active, 0)) > ?) AS d42,
        SUM(substr(remote, 1, 1) = '@') AS "foreign"
      FROM endpoints WHERE handle NOT IN (?, ?)`,
-    now - 86_400_000,
-    now - 7 * 86_400_000,
-    now - 42 * 86_400_000,
     HUMAN_HANDLE,
     SYSTEM_HANDLE,
   )!
@@ -157,7 +151,6 @@ export function hubStatsSql(
   const firsts = [sums.first === null ? null : weekStart(sums.first), counted].filter((v): v is number => v !== null)
   const out: ReturnType<typeof hubStatsSql> = {
     endpoints: { total: e.total ?? 0, agent: e.agent ?? 0, human: e.human ?? 0, system: e.system ?? 0 },
-    active: { d1: e.d1 ?? 0, d7: e.d7 ?? 0, d42: e.d42 ?? 0 },
     machines: { total: m.total, bridges: m.bridges ?? 0, revoked },
     messages: { total: sums.messages ?? 0, local: sums.local ?? 0, since: firsts.length ? day(Math.min(...firsts)) : null, weekly },
     deliveries: { pending },

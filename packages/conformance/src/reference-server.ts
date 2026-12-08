@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -78,6 +79,8 @@ const credentials = open("credentials.db");
 credentials.exec(
   `CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, id TEXT, account TEXT, member TEXT, device INTEGER, name TEXT, role TEXT, revoked INTEGER DEFAULT 0, expires_at INTEGER, created_at INTEGER)`,
 );
+if (!(credentials.query("PRAGMA table_info(tokens)").all() as { name: string }[]).some((c) => c.name === "created_at"))
+  credentials.exec("ALTER TABLE tokens ADD COLUMN created_at INTEGER");
 credentials.exec(`CREATE TABLE IF NOT EXISTS contacts (account TEXT, peer TEXT, state TEXT, config TEXT, PRIMARY KEY (account, peer));
 CREATE TABLE IF NOT EXISTS contact_invites (account TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS judge (account TEXT PRIMARY KEY, enabled INTEGER);
@@ -334,7 +337,8 @@ async function judgeRoute(request: Request, path: string, token: Token, state: A
 function adminStats(request: Request): Response {
   const header = request.headers.get("authorization") ?? "";
   if (!header.startsWith("Bearer ")) return Response.json({ error: "unauthorized" }, { status: 401 });
-  if (header.slice(7) !== process.env.SCP_CONFORMANCE_ADMIN) return Response.json({ error: "forbidden" }, { status: 403 });
+  const digest = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest();
+  if (!timingSafeEqual(digest(header.slice(7)), digest(process.env.SCP_CONFORMANCE_ADMIN!))) return Response.json({ error: "forbidden" }, { status: 403 });
   if (request.method !== "GET") return Response.json({ error: "method_not_allowed" }, { status: 405 });
   const raw = new URL(request.url).searchParams.get("weeks");
   const weeks = raw === null ? 6 : Number(raw);

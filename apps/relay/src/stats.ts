@@ -41,29 +41,23 @@ function weeksParam(url: URL): number {
   return n;
 }
 
-/** one org hub's numbers, or why there are none; never the hub's own error text */
+/** one org hub's numbers, or why there are none; never the hub's own error text. A hub past the timeout has its request aborted, so its pool slot frees only once nothing is left open */
 async function orgHub(env: Env, orgId: string, since: number): Promise<HubStatsAnswer> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<{ error: string }>((resolve) => {
-    timer = setTimeout(() => resolve({ error: "timeout" }), HUB_TIMEOUT_MS);
-  });
-  const ask = (async (): Promise<HubStatsAnswer> => {
-    try {
-      const res = await hubStub(env, orgId).fetch(`https://hub.internal/stats?since=${since}`);
-      if (!res.ok) {
-        await res.body?.cancel();
-        return { error: `hub answered ${res.status}` };
-      }
-      return (await res.json()) as HubStatsAnswer;
-    } catch (e) {
-      console.error("scp-relay hub stats failed", orgId, e);
-      return { error: "hub failed" };
-    }
-  })();
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), HUB_TIMEOUT_MS);
   try {
-    return await Promise.race([ask, timeout]);
+    const res = await hubStub(env, orgId).fetch(`https://hub.internal/stats?since=${since}`, { signal: abort.signal });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return { error: `hub answered ${res.status}` };
+    }
+    return (await res.json()) as HubStatsAnswer;
+  } catch (e) {
+    if (abort.signal.aborted) return { error: "timeout" };
+    console.error("scp-relay hub stats failed", orgId, e);
+    return { error: "hub failed" };
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 

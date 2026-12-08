@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { forward, scenario, view } from "./scenarios";
 import { enabled, targetNames } from "./targets";
 
@@ -60,4 +64,39 @@ describe.each(targetNames)("%s operator stats conformance", (name) => {
       for (const leak of ["vault", "4417", "source", "helper", "impl", "alpha", "beta", "owner"]) expect(text).not.toContain(leak);
     });
   });
+});
+
+test("the reference server takes a credentials store from before tokens had a creation time", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scp-stats-upgrade-"));
+  const old = new Database(join(dir, "credentials.db"));
+  old.run(
+    "CREATE TABLE tokens (hash TEXT PRIMARY KEY, id TEXT, account TEXT, member TEXT, device INTEGER, name TEXT, role TEXT, revoked INTEGER DEFAULT 0, expires_at INTEGER)",
+  );
+  old.run("INSERT INTO tokens (hash, id, account, member, device, name, role) VALUES ('h', 'tok_old', 'acme', 'owner', 1, 'cli', 'owner')");
+  old.close();
+  const secret = crypto.randomUUID();
+  const server = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "reference-server.ts"), "--listen", "127.0.0.1:0", "--dir", dir], {
+    env: { ...process.env, SCP_CONFORMANCE_ADMIN: secret },
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  try {
+    const reader = server.stdout.getReader();
+    let text = "";
+    while (!text.includes("\n")) text += new TextDecoder().decode((await reader.read()).value);
+    const url = (JSON.parse(text.slice(0, text.indexOf("\n"))) as { url: string }).url;
+    const minted = await fetch(`${url}/_admin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "mint", account: "acme", member: "second", device: true }),
+    });
+    expect(minted.status).toBe(200);
+    const res = await fetch(`${url}/v1/admin/stats`, { headers: { authorization: `Bearer ${secret}` } });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as Stats).totals).toMatchObject({ orgs: 1, users: 2, devices: { live: 2 } });
+  } finally {
+    server.kill();
+    await server.exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

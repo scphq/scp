@@ -6884,6 +6884,36 @@ export class RelayCore {
     }
   }
 
+  /**
+   * presence and activity counts over every endpoint but the human's and the relay's, read only: no sweep, no view. `active[i]` counts
+   * the endpoints whose {@link activeAt} is at or after `since[i]`; only rows that may be live or active are read
+   */
+  endpointCounts(since: number[]): { online: number; idle: number; hibernated: number; active: number[] } {
+    const now = this.now()
+    const active = this.activeSql(Math.min(now, ...since))
+    const counts = { online: 0, idle: 0, hibernated: 0, active: since.map(() => 0) }
+    for (const row of this.sql.all<EndpointRow>(
+      `SELECT * FROM endpoints WHERE handle NOT IN (?, ?) AND (connections > 0 OR hook_seen IS NOT NULL OR wake IS NOT NULL OR hibernate IS NOT NULL
+       OR substr(session, 1, 4) = 'sub:' OR ${this.recentAlso()} OR ${active.sql})`,
+      HUMAN_HANDLE,
+      SYSTEM_HANDLE,
+      ...active.params,
+    )) {
+      const presence = this.shownPresenceOf(row, now)
+      if (presence !== "offline") counts[presence]++
+      const at = this.activeAt(row)
+      since.forEach((s, i) => {
+        if (at >= s) counts.active[i]!++
+      })
+    }
+    return counts
+  }
+
+  /** the presence a view of `row` shows */
+  protected shownPresenceOf(row: EndpointRow, now: number): Presence {
+    return this.presence(row, now)
+  }
+
   /** an SQL condition over `endpoints` for the idle rows {@link sweep} keeps anyway: a subclass's rows that still hold something of their own */
   protected purgeKeeps(): string {
     return "0"

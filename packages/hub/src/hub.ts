@@ -2686,13 +2686,11 @@ export class RelayHub {
   stats(since: number): HubStats {
     const now = this.now()
     const sql = hubStatsSql(this.deps.sql, since, now)
-    const reserved = new Set(this.deps.sql.all<{ id: string }>(`SELECT id FROM endpoints WHERE handle IN (?, ?)`, HUMAN_HANDLE, SYSTEM_HANDLE).map((r) => r.id))
-    const presence = { online: 0, idle: 0, hibernated: 0 }
-    for (const e of this.relay.list({ historic: true })) if (e.presence !== "offline" && !reserved.has(e.id)) presence[e.presence]++
-    const shown = presence.online + presence.idle + presence.hibernated
+    const { online, idle, hibernated, active } = this.relay.endpointCounts([now - DAY_MS, now - 7 * DAY_MS, now - 42 * DAY_MS])
     return {
       ...sql,
-      endpoints: { ...sql.endpoints, ...presence, offline: Math.max(0, sql.endpoints.total - shown) },
+      endpoints: { ...sql.endpoints, online, idle, hibernated, offline: Math.max(0, sql.endpoints.total - online - idle - hibernated) },
+      active: { d1: active[0]!, d7: active[1]!, d42: active[2]! },
       machines: { ...sql.machines, online: this.liveMachines().size },
     }
   }
