@@ -657,13 +657,13 @@ const RESUMES: string[][] = [
 for (const command of RESUMES) add("resumeArgv", { command, session: "019a-thread", prompt: "steer: go" });
 
 const STEERS: unknown[] = [
-  { key: "abc123", parent: "me/lead" },
-  { key: "ABC123", parent: "me/lead" },
-  { key: "abc12", parent: "me/lead" },
+  { key: "abc123", parent: "local/lead" },
+  { key: "ABC123", parent: "local/lead" },
+  { key: "abc12", parent: "local/lead" },
   { key: "abc123", parent: "me lead" },
   { key: "abc123", parent: "me]lead" },
   { key: "abc123", parent: "" },
-  { key: "abc123", parent: "me/\u00a0lead" },
+  { key: "abc123", parent: "local/\u00a0lead" },
   { key: "abc123", parent: "émile" },
   { key: 123456, parent: "x" },
   { key: "abc123" },
@@ -941,11 +941,11 @@ for (const [command, session] of [
   add("resumeBase", { command, session });
 const PATHED = { PATH: `/nonexistent:${F}/bin` };
 for (const input of [
-  { harness: "codex", session: "t1", cwd: "/work", base: ["codex", "exec", "resume", "t1"], idle: 600, parent: "me/lead", env: PATHED },
-  { harness: "grok", session: "g1", cwd: "/work", base: ["grok", "--resume", "g1", "-p"], idle: 0.5, parent: "me/lead", env: PATHED },
-  { harness: "agy", session: "a1", cwd: "/w/x", base: ["./bin/agy", "--conversation", "a1", "-p"], parent: "me/m/lead", env: {} },
-  { harness: "muse", session: "m1", cwd: "/w", base: ["env", "A=1", "../muse", "--session-id", "m1"], idle: 1e21, parent: "me/p", env: {} },
-  { harness: "codex", session: 't"q', cwd: "/w\u2028é", base: ["codex", "-c", 'x="y"'], idle: 3, parent: "me/p", env: {} },
+  { harness: "codex", session: "t1", cwd: "/work", base: ["codex", "exec", "resume", "t1"], idle: 600, parent: "local/lead", env: PATHED },
+  { harness: "grok", session: "g1", cwd: "/work", base: ["grok", "--resume", "g1", "-p"], idle: 0.5, parent: "local/lead", env: PATHED },
+  { harness: "agy", session: "a1", cwd: "/w/x", base: ["./bin/agy", "--conversation", "a1", "-p"], parent: "local/m/lead", env: {} },
+  { harness: "muse", session: "m1", cwd: "/w", base: ["env", "A=1", "../muse", "--session-id", "m1"], idle: 1e21, parent: "local/p", env: {} },
+  { harness: "codex", session: 't"q', cwd: "/w\u2028é", base: ["codex", "-c", 'x="y"'], idle: 3, parent: "local/p", env: {} },
 ])
   add("durableRef", input);
 for (const ref of [
@@ -1022,8 +1022,8 @@ const ENVELOPE = (id: string, relation?: string, extra: Record<string, unknown> 
   thread: id,
   reply_to: null,
   kind: "message",
-  from: { address: "me/lead", endpoint: "ep_lead", user: "u", auth: "local-uid", claims: { harness: "codex", model: null } },
-  to: "me/w",
+  from: { address: "local/lead", endpoint: "ep_lead", user: "u", auth: "local-uid", claims: { harness: "codex", model: null } },
+  to: "local/w",
   body: { text: `body of ${id}`, mime: "text/plain" },
   data_class: "internal",
   attachments: [],
@@ -1179,7 +1179,7 @@ for (const input of [
     labels: null,
   },
   { parent: { SCP_LABELS: "x=1" }, grant: {}, labels: "role=worker" },
-  { parent: {}, grant: { SCP_UNDER: "me/u" }, labels: "" },
+  { parent: {}, grant: { SCP_UNDER: "local/u" }, labels: "" },
 ])
   add("spawnEnvironment", input);
 

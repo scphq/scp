@@ -1436,7 +1436,7 @@ mod tests {
             "harness_handoff": true, "derived": true, "lineage": ["pid:12:34"], "grant": "grant", "exact": false,
             "subagent": {"id": "sub", "type": "explore", "stop": false},
             "scope": "tree", "in": ["*"], "out": ["parent"], "groups": ["team"],
-            "under": "me/root", "ticket": "ticket"
+            "under": "local/root", "ticket": "ticket"
         });
         let claim: Claim = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(claim.harness_handoff, Some(true));
@@ -1454,14 +1454,14 @@ mod tests {
     fn envelope_round_trips_exact_wire_fields() {
         let value = json!({
             "seq": 4, "id": "m", "thread": "t", "reply_to": null, "kind": "request",
-            "from": {"address": "me/root", "endpoint": "ep-root", "user": "me", "auth": "local-uid",
+            "from": {"address": "local/root", "endpoint": "ep-root", "user": "me", "auth": "local-uid",
                 "machine": "host", "account": "sender", "claims": {"harness": null, "model": "model", "tty": false},
                 "rel": "parent", "human": true},
-            "to": "me/worker", "body": {"text": "hello", "mime": "text/plain"}, "data_class": "private",
+            "to": "local/worker", "body": {"text": "hello", "mime": "text/plain"}, "data_class": "private",
             "attachments": [{"kind": "path", "path": "/work/result"}], "hop": 1,
             "created_at": "2026-01-01T00:00:00Z", "expires_at": "2026-01-02T00:00:00Z",
-            "require_reply": true, "link": {"parent": "me/root"}, "shown_at": "2026-01-01T00:00:00Z",
-            "relation": "parent", "parent_key": "key", "for": {"address": "me/worker", "subagent": "sub"}
+            "require_reply": true, "link": {"parent": "local/root"}, "shown_at": "2026-01-01T00:00:00Z",
+            "relation": "parent", "parent_key": "key", "for": {"address": "local/worker", "subagent": "sub"}
         });
         let envelope: Envelope = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(envelope.kind, MessageKind::Request);
@@ -1472,9 +1472,9 @@ mod tests {
     #[test]
     fn optional_nullable_fields_preserve_missing_null_and_value() {
         for value in [
-            json!({"address": "me/a", "read_at": null, "shown_at": null}),
-            json!({"address": "me/a", "read_at": null, "shown_at": null, "delivered_at": null}),
-            json!({"address": "me/a", "read_at": null, "shown_at": null, "delivered_at": "time"}),
+            json!({"address": "local/a", "read_at": null, "shown_at": null}),
+            json!({"address": "local/a", "read_at": null, "shown_at": null, "delivered_at": null}),
+            json!({"address": "local/a", "read_at": null, "shown_at": null, "delivered_at": "time"}),
         ] {
             let receipt: RecipientReceipt = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(receipt).unwrap(), value);
@@ -1494,7 +1494,7 @@ mod tests {
             let wake: DeliveryWake = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(wake).unwrap(), value);
         }
-        for value in [json!("me/worker"), json!(["me/a", "me/b"])] {
+        for value in [json!("local/worker"), json!(["local/a", "local/b"])] {
             let to: SendTo = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(to).unwrap(), value);
         }

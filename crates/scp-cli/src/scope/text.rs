@@ -298,18 +298,18 @@ mod tests {
     #[test]
     fn a_scope_prints_its_rules_caps_and_groups() {
         let view = parse(
-            r#"{"address":"me/a","preset":"tree","tree":"me/r","parent":null,"depth":1,"rules":{"in":[],"out":null},
-            "caps":[{"id":"c1","dir":"in","by":"me/r","sels":[{"sel":"me/b","via":"g"},{"sel":"me/c"}]},{"id":"c2","dir":"out","by":"me/r","sels":[]}],
+            r#"{"address":"local/a","preset":"tree","tree":"local/r","parent":null,"depth":1,"rules":{"in":[],"out":null},
+            "caps":[{"id":"c1","dir":"in","by":"local/r","sels":[{"sel":"local/b","via":"g"},{"sel":"local/c"}]},{"id":"c2","dir":"out","by":"local/r","sels":[]}],
             "groups":["g","h"]}"#,
         );
         assert_eq!(
             scope_lines(&view),
             [
-                "me/a  scope tree  tree me/r  depth 1",
+                "local/a  scope tree  tree local/r  depth 1",
                 "rules in: (none)",
                 "rules out: open",
-                "cap c1 in by me/r: me/b (via g),me/c",
-                "cap c2 out by me/r: (none)",
+                "cap c1 in by local/r: local/b (via g),local/c",
+                "cap c2 out by local/r: (none)",
                 "groups: g, h",
             ]
         );
@@ -320,9 +320,9 @@ mod tests {
         assert_eq!(group_text(&parse("[]")), "no groups");
         assert_eq!(
             group_text(&parse(
-                r#"[{"name":"g","owner":"me/a","members":1,"pinned":true},{"name":"h","owner":"me/b","members":2,"policy":true,"ignored":"x"}]"#
+                r#"[{"name":"g","owner":"local/a","members":1,"pinned":true},{"name":"h","owner":"local/b","members":2,"policy":true,"ignored":"x"}]"#
             )),
-            "g  owner me/a  1 member  pinned\nh  owner me/b  2 members  policy  ignored: x"
+            "g  owner local/a  1 member  pinned\nh  owner local/b  2 members  policy  ignored: x"
         );
         assert_eq!(
             group_text(&parse(r#"{"name":"g","dropped":true}"#)),
@@ -339,24 +339,24 @@ mod tests {
         assert_eq!(group_text(&Json::Null), "null");
         assert_eq!(
             group_text(&parse(
-                r#"{"name":"g","owner":"me/a","tree":"me/r","members":[],"rules":{"in":[{"sel":"me/x","via":"v"}],"out":[]}}"#
+                r#"{"name":"g","owner":"local/a","tree":"local/r","members":[],"rules":{"in":[{"sel":"local/x","via":"v"}],"out":[]}}"#
             )),
-            "group g  owner me/a  tree me/r\nrules in: me/x (via v)\nrules out: (none)\nmembers: none"
+            "group g  owner local/a  tree local/r\nrules in: local/x (via v)\nrules out: (none)\nmembers: none"
         );
     }
 
     #[test]
     fn a_hold_shows_its_fields_padded_and_its_body_stripped() {
         let hold = parse(
-            r#"{"id":"h1","from":"me/a","to":["me/b","me/c"],"state":"held","created_at":"x","expires_at":"y","boundary":"b",
+            r#"{"id":"h1","from":"local/a","to":["local/b","local/c"],"state":"held","created_at":"x","expires_at":"y","boundary":"b",
             "categories":[],"reason":"r\u0007","redactions":[{"kind":"key"},{"kind":"pii","quote":"a\"b"}],"by":null,"body":"hi\u001b"}"#,
         );
         assert_eq!(
             hold_lines(&hold),
             [
                 "id          h1",
-                "from        me/a",
-                "to          me/b, me/c",
+                "from        local/a",
+                "to          local/b, local/c",
                 "state       held",
                 "held        x",
                 "expires     y",
@@ -375,13 +375,13 @@ mod tests {
     fn admin_and_peek_rows() {
         assert_eq!(
             admin_line(&parse(
-                r#"{"subject":"me/a","group":"g","granted_at":"t","stale":true}"#
+                r#"{"subject":"local/a","group":"g","granted_at":"t","stale":true}"#
             )),
-            "me/a admin of group g since t (stale: granted on an earlier group of that name)"
+            "local/a admin of group g since t (stale: granted on an earlier group of that name)"
         );
         assert_eq!(
-            seen_line(&parse(r#"{"at":"t","by":"me/a","auth":"tree","turns":1}"#)),
-            "t me/a (tree) 1 turn"
+            seen_line(&parse(r#"{"at":"t","by":"local/a","auth":"tree","turns":1}"#)),
+            "t local/a (tree) 1 turn"
         );
     }
 }

@@ -2,9 +2,9 @@
   "views": [
     {
       "view": {
-        "address": "me/a",
+        "address": "local/a",
         "preset": "open",
-        "tree": "me/a",
+        "tree": "local/a",
         "parent": null,
         "depth": 0,
         "rules": {},
@@ -12,17 +12,17 @@
         "groups": []
       },
       "lines": [
-        "me/a  scope open  tree me/a  depth 0",
+        "local/a  scope open  tree local/a  depth 0",
         "rules in: open",
         "rules out: open"
       ]
     },
     {
       "view": {
-        "address": "me/kid",
+        "address": "local/kid",
         "preset": "custom",
-        "tree": "me/r",
-        "parent": "me/r",
+        "tree": "local/r",
+        "parent": "local/r",
         "depth": 2,
         "rules": {
           "in": [],
@@ -35,14 +35,14 @@
           {
             "id": "cap_1",
             "dir": "in",
-            "by": "me/r",
+            "by": "local/r",
             "sels": [
               {
                 "sel": "tree:parent"
               },
               {
                 "sel": "ep:x",
-                "via": "me/r"
+                "via": "local/r"
               }
             ]
           },
@@ -59,10 +59,10 @@
         ]
       },
       "lines": [
-        "me/kid  scope custom  tree me/r  parent me/r  depth 2",
+        "local/kid  scope custom  tree local/r  parent local/r  depth 2",
         "rules in: (none)",
         "rules out: ep:b,*",
-        "cap cap_1 in by me/r: tree:parent,ep:x (via me/r)",
+        "cap cap_1 in by local/r: tree:parent,ep:x (via local/r)",
         "cap group:g:out out by group:g: (none)",
         "groups: g, ünï"
       ]
@@ -77,21 +77,21 @@
       "result": [
         {
           "name": "g",
-          "owner": "me/a",
+          "owner": "local/a",
           "members": 1,
           "pinned": true,
           "policy": false
         },
         {
           "name": "h",
-          "owner": "me/b",
+          "owner": "local/b",
           "members": 0,
           "pinned": false,
           "policy": true,
           "ignored": "no such tree"
         }
       ],
-      "text": "g  owner me/a  1 member  pinned\nh  owner me/b  0 members  policy  ignored: no such tree"
+      "text": "g  owner local/a  1 member  pinned\nh  owner local/b  0 members  policy  ignored: no such tree"
     },
     {
       "result": {
@@ -103,45 +103,45 @@
     {
       "result": {
         "name": "g",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "member": true
       },
-      "text": "me/a joined group g"
+      "text": "local/a joined group g"
     },
     {
       "result": {
         "name": "g",
-        "endpoint": "me/a",
+        "endpoint": "local/a",
         "member": false
       },
-      "text": "me/a left group g"
+      "text": "local/a left group g"
     },
     {
       "result": {
         "name": "g",
-        "owner": "me/a",
+        "owner": "local/a",
         "tree": null,
         "pinned": false,
         "members": [],
         "rules": {}
       },
-      "text": "group g  owner me/a\nrules in: open\nrules out: open\nmembers: none"
+      "text": "group g  owner local/a\nrules in: open\nrules out: open\nmembers: none"
     },
     {
       "result": {
         "name": "g",
-        "owner": "me/a",
-        "tree": "me/r",
+        "owner": "local/a",
+        "tree": "local/r",
         "pinned": true,
         "members": [
-          "me/a",
-          "me/b"
+          "local/a",
+          "local/b"
         ],
         "rules": {
           "in": [
             {
               "sel": "ep:a",
-              "via": "me/r"
+              "via": "local/r"
             },
             {
               "sel": "*"
@@ -150,7 +150,7 @@
           "out": []
         }
       },
-      "text": "group g  owner me/a  tree me/r  pinned\nrules in: ep:a (via me/r),*\nrules out: (none)\nmembers: me/a, me/b"
+      "text": "group g  owner local/a  tree local/r  pinned\nrules in: ep:a (via local/r),*\nrules out: (none)\nmembers: local/a, local/b"
     },
     {
       "result": {

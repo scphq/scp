@@ -746,7 +746,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            hello["result"]["endpoint"]["address"], "me/worker",
+            hello["result"]["endpoint"]["address"], "local/worker",
             "{hello}"
         );
         let mut by = Vec::new();
@@ -765,7 +765,7 @@ mod tests {
                     &mut human,
                     id + step,
                     "hibernate",
-                    json!({"endpoint":"me/worker","wake":wake}),
+                    json!({"endpoint":"local/worker","wake":wake}),
                 )
                 .await;
                 assert!(done.get("result").is_some(), "{done}");
@@ -791,8 +791,8 @@ mod tests {
         assert_eq!(
             by,
             [
-                "hibernate me/",
-                "unhibernate me/",
+                "hibernate local/",
+                "unhibernate local/",
                 "hibernate broker",
                 "unhibernate broker"
             ]
@@ -911,7 +911,7 @@ mod tests {
         .expect("next response")
         .expect("read response");
         let response: Value = serde_json::from_str(&response).expect("response JSON");
-        assert_eq!(response["result"]["endpoint"]["address"], "me/second");
+        assert_eq!(response["result"]["endpoint"]["address"], "local/second");
         drop(client);
         tokio::time::timeout(Duration::from_secs(2), connection)
             .await
@@ -1034,13 +1034,13 @@ mod tests {
                 .await
                 .expect(method);
             assert_eq!(&read, locked, "{method}");
-            assert!(!read.to_string().contains("me/late"), "{method}");
+            assert!(!read.to_string().contains("local/late"), "{method}");
         }
         drop(replica);
         for (id, method) in methods.iter().enumerate() {
             let answer = call(&mut human, 10 + id as u64, method, json!({})).await;
             let result = answer.get("result").expect("a listing");
-            assert!(result.to_string().contains("me/late"), "{method}: {answer}");
+            assert!(result.to_string().contains("local/late"), "{method}: {answer}");
             let fresh = {
                 let mut core = core.lock().await;
                 core.read_listing(conn, method, &none).await.expect(method)

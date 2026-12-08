@@ -692,11 +692,11 @@ mod tests {
 
     #[test]
     fn list_lines_shorten_home_and_quote_what_agents_wrote() {
-        let e = json!({ "id": "e1", "address": "me/a", "harness": "codex", "kind": "agent", "presence": "online", "cwd": "/work/proj", "status": { "state": "blocked", "note": "x  y" } });
+        let e = json!({ "id": "e1", "address": "local/a", "harness": "codex", "kind": "agent", "presence": "online", "cwd": "/work/proj", "status": { "state": "blocked", "note": "x  y" } });
         let me = json!({ "id": "e1" });
         assert_eq!(
             list_line(&e, Some(&me), Some("/work")),
-            "me/a (you)  codex  online  blocked: \"x y\"  \"~/proj\""
+            "local/a (you)  codex  online  blocked: \"x y\"  \"~/proj\""
         );
         let rows = [
             json!({ "kind": "agent", "presence": "offline" }),
@@ -715,18 +715,18 @@ mod tests {
 
     #[test]
     fn scope_and_group_text() {
-        let view = json!({ "address": "me/a", "preset": "tree", "depth": 1, "parent": "me/p", "rules": { "in": [], "out": null }, "caps": [{ "id": "c1", "dir": "in", "by": "human", "sels": [{ "sel": "*", "via": "e2" }] }], "groups": ["g"] });
+        let view = json!({ "address": "local/a", "preset": "tree", "depth": 1, "parent": "local/p", "rules": { "in": [], "out": null }, "caps": [{ "id": "c1", "dir": "in", "by": "human", "sels": [{ "sel": "*", "via": "e2" }] }], "groups": ["g"] });
         assert_eq!(
             scope_text(&view),
-            "me/a: scope tree, parent me/p, depth 1\nrules in: (none)\nrules out: open\ncap c1 in by human: * (via e2)\ngroups: g"
+            "local/a: scope tree, parent local/p, depth 1\nrules in: (none)\nrules out: open\ncap c1 in by human: * (via e2)\ngroups: g"
         );
         assert_eq!(
-            group_text(&json!([{ "name": "crew", "owner": "me/a", "members": 1 }])),
-            "crew  owner me/a  1 member"
+            group_text(&json!([{ "name": "crew", "owner": "local/a", "members": 1 }])),
+            "crew  owner local/a  1 member"
         );
         assert_eq!(
-            group_text(&json!({ "name": "crew", "endpoint": "me/b", "member": true })),
-            "me/b joined group crew"
+            group_text(&json!({ "name": "crew", "endpoint": "local/b", "member": true })),
+            "local/b joined group crew"
         );
     }
 }

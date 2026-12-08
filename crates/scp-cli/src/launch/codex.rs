@@ -1242,7 +1242,7 @@ mod tests {
             ("SCP_CODEX_THREAD".to_owned(), "old".to_owned()),
         ]);
         let parsed = codex_launch(
-            &w(&["--name", "me/lead", "--model", "gpt", "--", "--name", "x"]),
+            &w(&["--name", "local/lead", "--model", "gpt", "--", "--name", "x"]),
             &env,
         )
         .unwrap();

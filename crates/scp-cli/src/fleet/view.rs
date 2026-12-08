@@ -859,14 +859,14 @@ mod tests {
     #[test]
     fn strings_sort_as_the_root_collation_does() {
         let mut words = vec![
-            "b", "B", "a-b", "ab", "a_b", "aB", "Ab", "a1", "a.b", "me/x", "me/X", "me-x", "a", "A",
+            "b", "B", "a-b", "ab", "a_b", "aB", "Ab", "a1", "a.b", "local/x", "local/X", "me-x", "a", "A",
         ];
         words.sort_by(|a, b| locale_cmp(a, b));
         assert_eq!(
             words,
             vec![
-                "a", "A", "a_b", "a-b", "a.b", "a1", "ab", "aB", "Ab", "b", "B", "me-x", "me/x",
-                "me/X"
+                "a", "A", "a_b", "a-b", "a.b", "a1", "ab", "aB", "Ab", "b", "B", "me-x", "local/x",
+                "local/X"
             ]
         );
         assert_eq!(locale_cmp("\u{1}a", "a"), Ordering::Equal);

@@ -87,7 +87,7 @@ async fn fresh_grants_do_not_resume_another_spawns_session_or_origin() {
         let (fresh_conn, fresh) = hello(&mut core, json!({"claim":claim})).await;
         assert_ne!(fresh["endpoint"]["id"], old["endpoint"]["id"]);
         assert_ne!(fresh["token"], old["token"]);
-        assert_eq!(fresh["endpoint"]["parent"], "me/parent");
+        assert_eq!(fresh["endpoint"]["parent"], "local/parent");
         assert_eq!(
             call(&mut core, fresh_conn, "inbox", json!({})).await["messages"],
             json!([])
@@ -117,7 +117,7 @@ async fn adopt_requests_consent_and_direct_links_refuse_existing_parents() {
         json!({"endpoint":"child","parent":"first"}),
     )
     .await;
-    assert_eq!(adopted["endpoint"]["parent"], "me/first");
+    assert_eq!(adopted["endpoint"]["parent"], "local/first");
     assert!(
         call(&mut core, first, "adopt", json!({"endpoint":"child"}))
             .await
@@ -132,12 +132,12 @@ async fn adopt_requests_consent_and_direct_links_refuse_existing_parents() {
     )
     .await;
     let requested = call(&mut core, second, "adopt", json!({"endpoint":"child"})).await;
-    assert_eq!(requested["endpoint"]["parent"], "me/first");
+    assert_eq!(requested["endpoint"]["parent"], "local/first");
     assert!(requested["requested"].is_string());
     let inbox = call(&mut core, child, "inbox", json!({})).await;
     assert_eq!(inbox["messages"][0]["id"], requested["requested"]);
     assert_eq!(inbox["messages"][0]["kind"], "request");
-    assert_eq!(inbox["messages"][0]["link"]["parent"], "me/second");
+    assert_eq!(inbox["messages"][0]["link"]["parent"], "local/second");
     assert!(
         inbox["messages"][0]["body"]["text"]
             .as_str()
@@ -176,7 +176,7 @@ async fn adopt_requests_consent_and_direct_links_refuse_existing_parents() {
     assert!(error.message.contains("only the session itself"));
     assert_eq!(
         call(&mut core, child, "whoami", json!({})).await["parent"],
-        "me/first"
+        "local/first"
     );
     let error = core
         .dispatch(
@@ -344,14 +344,14 @@ async fn handoff_moves_children_and_mail_for_hooks_and_connecting_claims() {
             json!({"transient":transient,"claim":handoff_claim()}),
         )
         .await;
-        assert_eq!(fork["endpoint"]["address"], "me/lead");
+        assert_eq!(fork["endpoint"]["address"], "local/lead");
         assert_ne!(fork["endpoint"]["id"], origin["endpoint"]["id"]);
         tokio::time::timeout(std::time::Duration::from_secs(1), notified)
             .await
             .expect("origin closed");
         assert_eq!(
             call(&mut core, child, "whoami", json!({})).await["parent"],
-            "me/lead"
+            "local/lead"
         );
         if !transient {
             assert_eq!(
@@ -389,7 +389,7 @@ async fn handoff_waits_for_recent_hooks_and_skips_origins_busy_since_creation() 
             .await
             .unwrap();
         let (_, fork) = hello(&mut core, json!({"transient":true,"claim":handoff_claim()})).await;
-        assert_eq!(fork["endpoint"]["address"], "me/app");
+        assert_eq!(fork["endpoint"]["address"], "local/app");
         if busy {
             core.store
                 .all(
@@ -406,7 +406,7 @@ async fn handoff_waits_for_recent_hooks_and_skips_origins_busy_since_creation() 
         assert_eq!(retry["endpoint"]["id"], fork["endpoint"]["id"]);
         assert_eq!(
             retry["endpoint"]["address"],
-            if busy { "me/app" } else { "me/lead" }
+            if busy { "local/app" } else { "local/lead" }
         );
         drop(core);
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
@@ -496,7 +496,7 @@ async fn refused_handoff_preserves_the_claim_and_audits_the_reason() {
     .await;
     let (_, retry) = hello(&mut core, json!({"transient":true,"claim":handoff_claim()})).await;
     assert_eq!(retry["endpoint"]["id"], fork["endpoint"]["id"]);
-    assert_eq!(retry["endpoint"]["address"], "me/app");
+    assert_eq!(retry["endpoint"]["address"], "local/app");
     let row = core
         .must_endpoint(fork["endpoint"]["id"].as_str().unwrap())
         .await
@@ -511,7 +511,7 @@ async fn refused_handoff_preserves_the_claim_and_audits_the_reason() {
         )
         .await
         .unwrap()["address"],
-        "me/lead"
+        "local/lead"
     );
     let audit = core
         .store
@@ -554,7 +554,7 @@ async fn handoff_and_live_relink_skip_ineligible_origins() {
             .await
             .unwrap();
         let (_, fork) = hello(&mut core, json!({"transient":true,"claim":handoff_claim()})).await;
-        assert_eq!(fork["endpoint"]["address"], "me/app", "{change}");
+        assert_eq!(fork["endpoint"]["address"], "local/app", "{change}");
         assert_eq!(
             call(&mut core, human, "relink", json!({"live":true})).await,
             json!({"relinked":[]}),
@@ -610,7 +610,7 @@ async fn a_shim_taking_back_its_name_after_its_hooks_derived_claim_is_never_reho
     assert_eq!(shim["endpoint"]["id"], json!(lane_id));
     let (_, again) = hello(&mut core, derived).await;
     assert_eq!(again["endpoint"]["id"], json!(lane_id));
-    assert_eq!(again["endpoint"]["address"], "me/lane-a");
+    assert_eq!(again["endpoint"]["address"], "local/lane-a");
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
@@ -646,7 +646,7 @@ async fn a_derived_claim_takes_no_ended_endpoint_of_another_session() {
     )
     .await;
     assert_ne!(fresh["endpoint"]["id"], old["endpoint"]["id"]);
-    assert_eq!(fresh["endpoint"]["address"], "me/app-2");
+    assert_eq!(fresh["endpoint"]["address"], "local/app-2");
     let (_, back) = hello(
         &mut core,
         json!({"claim":{"handle":"app","harness":"agent-test","harness_session":"lane","derived":true}}),
@@ -683,7 +683,7 @@ async fn claims_read_the_rows_as_written_since_and_never_a_rolled_back_one() {
         json!({"claim":{"handle":"child","lineage":["pid:999998:first"]}}),
     )
     .await;
-    assert_eq!(child["endpoint"]["parent"], "me/parent");
+    assert_eq!(child["endpoint"]["parent"], "local/parent");
 
     core.store
         .all(
@@ -697,7 +697,7 @@ async fn claims_read_the_rows_as_written_since_and_never_a_rolled_back_one() {
         json!({"claim":{"handle":"moved","lineage":["pid:999998:second"]}}),
     )
     .await;
-    assert_eq!(moved["endpoint"]["parent"], "me/renamed");
+    assert_eq!(moved["endpoint"]["parent"], "local/renamed");
     let (_, stale) = hello(
         &mut core,
         json!({"claim":{"handle":"stale","lineage":["pid:999998:first"]}}),

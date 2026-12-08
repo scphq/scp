@@ -481,9 +481,9 @@ fn change(list: String, dir: Value) -> Value {
 
 fn address(row: &Row) -> StoreResult<String> {
     Ok(match text(row, "kind")? {
-        "human" => "me/".to_owned(),
-        "system" => "me/relay".to_owned(),
-        _ => format!("me/{}", text(row, "handle")?),
+        "human" => "local/".to_owned(),
+        "system" => "local/relay".to_owned(),
+        _ => format!("local/{}", text(row, "handle")?),
     })
 }
 

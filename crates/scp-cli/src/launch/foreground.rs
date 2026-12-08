@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(opencode.name.as_deref(), Some("x"));
         assert_eq!(opencode.argv, w(&["oc", "run", "--name", "y"]));
         assert_eq!(opencode.env["SCP_WAKE"], "1");
-        let pi = pi_launch(&w(&["--as", "me/x", "--name", "session"]), &env, "/e").unwrap();
+        let pi = pi_launch(&w(&["--as", "local/x", "--name", "session"]), &env, "/e").unwrap();
         assert_eq!(pi.name.as_deref(), Some("session"));
         assert_eq!(pi.argv, w(&["pi", "--extension", "/e"]));
         let pi = pi_launch(&w(&["--model", "m", "--name", "session"]), &env, "/e").unwrap();

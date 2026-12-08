@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn an_explicit_parent_is_checked_before_anything_runs() {
-        for address in ["lead", "me/lead", "me/vm/lead"] {
+        for address in ["lead", "local/lead", "local/vm/lead"] {
             assert!(validate_under(Some(address), false).is_ok());
         }
         assert_eq!(
@@ -383,11 +383,11 @@ mod tests {
         );
         for bad in [
             "",
-            "me/VM/lead",
-            "me/-vm/lead",
-            "me/vm/Bad",
-            "me/vm/lead/extra",
-            "me/",
+            "local/VM/lead",
+            "local/-vm/lead",
+            "local/vm/Bad",
+            "local/vm/lead/extra",
+            "local/",
         ] {
             assert_eq!(
                 validate_under(Some(bad), false),
@@ -414,7 +414,7 @@ mod tests {
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         let placement = Placement {
-            under: Some("me/lead"),
+            under: Some("local/lead"),
             resume: true,
             ..Placement::default()
         };
@@ -423,12 +423,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut vars = Map::new();
-        vars.insert("SCP_UNDER".into(), Value::from("me/lead"));
+        vars.insert("SCP_UNDER".into(), Value::from("local/lead"));
         assert_eq!(
             got,
             Attribution {
                 env: vars,
-                parent: Some("me/lead".into())
+                parent: Some("local/lead".into())
             }
         );
         let launched = attributed(&env, Some(&got));
@@ -438,7 +438,7 @@ mod tests {
             keys,
             [
                 (&"SCP_DIR".to_owned(), &"/tmp/unused".to_owned()),
-                (&"SCP_UNDER".to_owned(), &"me/lead".to_owned())
+                (&"SCP_UNDER".to_owned(), &"local/lead".to_owned())
             ]
         );
     }
@@ -452,8 +452,8 @@ mod tests {
         assert_eq!(under_text(None), "");
         let linked = Attribution {
             env: Map::new(),
-            parent: Some("me/lead".into()),
+            parent: Some("local/lead".into()),
         };
-        assert_eq!(under_text(Some(&linked)), " under me/lead");
+        assert_eq!(under_text(Some(&linked)), " under local/lead");
     }
 }

@@ -29,8 +29,8 @@ fn args(words: &[&str]) -> Vec<String> {
 fn done() -> Value {
     json!({
         "id": "msg_w1", "seq": 12, "thread": "thr_1", "reply_to": null, "kind": "message",
-        "from": {"address": "me/w1", "endpoint": "ep_w1", "user": "me", "auth": "local-uid", "claims": {"harness": "codex", "model": null}},
-        "to": "me/orch", "body": {"text": "done-42", "mime": "text/markdown"}, "data_class": "public",
+        "from": {"address": "local/w1", "endpoint": "ep_w1", "user": "me", "auth": "local-uid", "claims": {"harness": "codex", "model": null}},
+        "to": "local/orch", "body": {"text": "done-42", "mime": "text/markdown"}, "data_class": "public",
         "attachments": [], "hop": 1, "created_at": "1970-01-01T00:00:00.000Z", "expires_at": "1970-01-01T00:00:00.000Z",
         "relation": "child"
     })
@@ -44,7 +44,7 @@ fn with(mut base: Value, extra: Value) -> Value {
 }
 
 fn empty_wait() -> Value {
-    json!({"messages": [], "offered": [], "hold": null, "more": 0, "workers": ["me/w1"], "starting": 0, "others": 0, "pushes_left": 20})
+    json!({"messages": [], "offered": [], "hold": null, "more": 0, "workers": ["local/w1"], "starting": 0, "others": 0, "pushes_left": 20})
 }
 
 #[test]
@@ -303,11 +303,11 @@ fn injected(messages: Vec<Value>, extra: Value) -> Value {
 fn injection_framing_marks_parents_and_the_brief_preamble() {
     let parent = with(
         done(),
-        json!({"from": {"address": "me/orch", "auth": "local-uid", "claims": {"harness": "codex"}}, "relation": "parent"}),
+        json!({"from": {"address": "local/orch", "auth": "local-uid", "claims": {"harness": "codex"}}, "relation": "parent"}),
     );
     let text = injection_text(&injected(vec![parent.clone()], json!({})), 0, true).unwrap();
     assert!(text.starts_with(&format!(
-        "{PREAMBLE}\n\n{PARENT_EXCEPTION}\n\n<relay-message from=\"me/orch\" relation=\"parent\""
+        "{PREAMBLE}\n\n{PARENT_EXCEPTION}\n\n<relay-message from=\"local/orch\" relation=\"parent\""
     )));
     assert!(text.ends_with(&format!(
         "These are now marked read. Apply your parent's instruction before you finish; reply to others only where it helps: {}",
@@ -367,15 +367,15 @@ fn push_text_names_who_still_runs() {
         json!({"messages": [done()], "offered": [12], "hold": "hld_1"}),
     );
     let t = |extra: Value| push_text(&with(got.clone(), extra)).unwrap();
-    assert!(t(json!({"workers": ["me/w1", "me/w2"], "starting": 1})).ends_with(
-        "Workers you spawned still running: me/w1, me/w2, 1 not joined yet. End your turn to wait for them; no reply needed."
+    assert!(t(json!({"workers": ["local/w1", "local/w2"], "starting": 1})).ends_with(
+        "Workers you spawned still running: local/w1, local/w2, 1 not joined yet. End your turn to wait for them; no reply needed."
     ));
     assert!(t(json!({"workers": []})).ends_with("No worker you spawned is still running."));
-    assert!(t(json!({"workers": [], "background": ["me/sleeper"]})).ends_with(
-        "No worker your stop waits on is still running; me/sleeper (--no-push) still runs in the background."
+    assert!(t(json!({"workers": [], "background": ["local/sleeper"]})).ends_with(
+        "No worker your stop waits on is still running; local/sleeper (--no-push) still runs in the background."
     ));
-    assert!(t(json!({"workers": ["me/a"], "background": ["me/s1", "me/s2"]})).ends_with(
-        "Workers you spawned still running: me/a. End your turn to wait for them; no reply needed. Also running with --no-push: me/s1, me/s2."
+    assert!(t(json!({"workers": ["local/a"], "background": ["local/s1", "local/s2"]})).ends_with(
+        "Workers you spawned still running: local/a. End your turn to wait for them; no reply needed. Also running with --no-push: local/s1, local/s2."
     ));
     assert!(t(json!({"others": 1, "others_shown": true})).contains(
         "1 more relay message is unread: call relay_inbox, or run swarm inbox from a shell, to read it."
@@ -405,24 +405,24 @@ fn pointers_nudges_and_intros() {
     );
     assert_eq!(unread_pointer(0, 0), None);
     let nudge = [
-        json!({"seq": 3, "from": "me/lead", "id": "msg_0000aaaaaa", "unread": true}),
-        json!({"seq": 4, "from": "me/peer", "id": "msg_0000bbbbbb", "unread": false}),
+        json!({"seq": 3, "from": "local/lead", "id": "msg_0000aaaaaa", "unread": true}),
+        json!({"seq": 4, "from": "local/peer", "id": "msg_0000bbbbbb", "unread": false}),
     ];
     assert_eq!(
         nudge_text(&nudge, 2).as_deref(),
         Some(
-            "me/lead asked you something (aaaaaa); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.\nme/peer asked you something (bbbbbb); reply with relay_reply if it helps, otherwise stop.\nand 2 more."
+            "local/lead asked you something (aaaaaa); reply with relay_reply if it helps, otherwise stop. Read it with relay_inbox.\nme/peer asked you something (bbbbbb); reply with relay_reply if it helps, otherwise stop.\nand 2 more."
         )
     );
     assert_eq!(nudge_text(&[], 0), None);
     assert!(
-        intro_text("me/orch", Some("ab12cd")).contains("(relation=\"parent\", key=\"ab12cd\")")
+        intro_text("local/orch", Some("ab12cd")).contains("(relation=\"parent\", key=\"ab12cd\")")
     );
-    assert!(intro_text("me/\u{1b}orch", Some("BAD")).starts_with("swarm: me/orch started you"));
-    assert!(intro_text("me/orch", None).contains("(relation=\"parent\")"));
+    assert!(intro_text("local/\u{1b}orch", Some("BAD")).starts_with("swarm: local/orch started you"));
+    assert!(intro_text("local/orch", None).contains("(relation=\"parent\")"));
     assert_eq!(
-        subagent_intro("me/x-1"),
-        "swarm: you are a subagent with your own relay address me/x-1; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as x-1 to every swarm command (swarm --as x-1 inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait for one, keep running with swarm --as x-1 inbox --wait <seconds>."
+        subagent_intro("local/x-1"),
+        "swarm: you are a subagent with your own relay address local/x-1; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as x-1 to every swarm command (swarm --as x-1 inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait for one, keep running with swarm --as x-1 inbox --wait <seconds>."
     );
 }
 
@@ -778,7 +778,7 @@ impl Case {
             env: vec![],
             inject,
             waits,
-            hello: json!({"endpoint": {"title": "t", "address": "me/orch"}}),
+            hello: json!({"endpoint": {"title": "t", "address": "local/orch"}}),
             stopping: false,
         }
     }
@@ -850,10 +850,10 @@ async fn a_stop_waits_on_spawned_workers_and_pushes_their_message() {
     .await;
     let context = ran.context();
     assert!(context.starts_with(PREAMBLE));
-    assert!(context.contains("<relay-message from=\"me/w1\" relation=\"child\""));
+    assert!(context.contains("<relay-message from=\"local/w1\" relation=\"child\""));
     assert!(context.contains("2 other relay messages are unread"));
     assert!(context.ends_with(
-        "Workers you spawned still running: me/w1. End your turn to wait for them; no reply needed."
+        "Workers you spawned still running: local/w1. End your turn to wait for them; no reply needed."
     ));
     let waits = wait_s(&ran);
     assert_eq!(waits.len(), 2);
@@ -982,7 +982,7 @@ async fn a_stop_passes_without_workers_budget_or_wait() {
 
 #[tokio::test]
 async fn a_stop_holds_with_nudges_and_confirms_them() {
-    let nudge = json!([{"seq": 5, "from": "me/lead", "id": "msg_00000lead1", "unread": true}]);
+    let nudge = json!([{"seq": 5, "from": "local/lead", "id": "msg_00000lead1", "unread": true}]);
     let ran = Case::stop(
         &["claude", BLOCK_STOP],
         json!({"unread": 1, "block": true, "forced": true, "awaiting": 1, "nudge": nudge, "offered": [], "hold": "h1"}),
@@ -1010,13 +1010,13 @@ async fn a_prompt_shows_mail_once_with_the_intro_and_tells_the_broker() {
         payload: json!({"hook_event_name": "UserPromptSubmit", "prompt": "go on"}),
         ..Case::stop(
             &["claude"],
-            json!({"messages": [done()], "offered": [12], "hold": "h", "unread": 1, "intro": "me/orch", "intro_key": "ab12cd"}),
+            json!({"messages": [done()], "offered": [12], "hold": "h", "unread": 1, "intro": "local/orch", "intro_key": "ab12cd"}),
             vec![],
         )
     };
     let ran = case.run().await;
     let context = ran.context();
-    assert!(context.starts_with("swarm: me/orch started you"));
+    assert!(context.starts_with("swarm: local/orch started you"));
     assert!(context.contains("done-42"));
     assert_eq!(ran.sent("prompted"), vec![json!({"tldr_every": 10})]);
     assert_eq!(
@@ -1148,7 +1148,7 @@ async fn the_wake_path_prints_and_confirms_a_waiting_message() {
 async fn a_subagent_hears_its_address_once_and_takes_its_own_mail() {
     let case = Case {
         payload: json!({"hook_event_name": "PostToolUse", "tool_name": "Read", "agent_id": "sub-1", "agent_type": "Explore"}),
-        hello: json!({"subagent": true, "created": true, "endpoint": {"address": "me/orch-explore"}}),
+        hello: json!({"subagent": true, "created": true, "endpoint": {"address": "local/orch-explore"}}),
         ..Case::stop(
             &["claude", SUBAGENT],
             json!({"messages": [done()], "offered": [12], "hold": "h"}),
@@ -1159,7 +1159,7 @@ async fn a_subagent_hears_its_address_once_and_takes_its_own_mail() {
     let context = ran.context();
     assert!(
         context
-            .starts_with("swarm: you are a subagent with your own relay address me/orch-explore;")
+            .starts_with("swarm: you are a subagent with your own relay address local/orch-explore;")
     );
     assert!(context.contains("done-42"));
     let hello = ran.sent("hello");

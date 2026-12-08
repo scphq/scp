@@ -29,14 +29,14 @@ async fn fixture() -> (Core, std::path::PathBuf) {
 /// a machine's views: its human, `agents` roots, and a child under each
 fn views(agents: usize) -> Value {
     let mut views = vec![
-        json!({"address": "me/", "kind": "human", "presence": "online", "last_seen": "2026-01-01T00:00:00.000Z"}),
+        json!({"address": "local/", "kind": "human", "presence": "online", "last_seen": "2026-01-01T00:00:00.000Z"}),
     ];
     for i in 0..agents {
         let root = format!("agent-{i}");
         let child = format!("child-{i}");
         for (handle, parent, depth) in [(&root, None, 0), (&child, Some(&root), 1)] {
             views.push(json!({
-                "address": format!("me/{handle}"), "kind": "agent", "harness": "cli",
+                "address": format!("local/{handle}"), "kind": "agent", "harness": "cli",
                 "presence": if i % 3 == 0 { "offline" } else { "online" },
                 "last_seen": "2026-01-01T00:00:00.000Z", "labels": {}, "status": null,
                 "title": null, "wake": null, "tree": root, "parent_ep": parent, "depth": depth,

@@ -247,7 +247,7 @@ async fn human_no_bridge_single_instance_and_permissions() {
             json!({"protocol":"scp/1", "human":true, "tty":true}),
         )
         .await;
-    assert_eq!(hello["result"]["endpoint"]["address"], "me/");
+    assert_eq!(hello["result"]["endpoint"]["address"], "local/");
     assert_eq!(hello["result"]["endpoint"]["kind"], "human");
     assert_eq!(hello["result"]["endpoint"]["presence"], "online");
     assert_eq!(
@@ -321,7 +321,7 @@ async fn handoff_and_live_relink_close_all_retired_connections() {
         let claimed = fork.call(json!(1), "hello", json!({"protocol":"scp/1","transient":transient,"claim":{"handle":"app","harness":"agent-test","session":"fork-process","harness_session":"fork","harness_origin":"origin","harness_handoff":handoff}})).await;
         assert!(claimed.get("error").is_none(), "{claimed}");
         if handoff {
-            assert_eq!(claimed["result"]["endpoint"]["address"], "me/lead");
+            assert_eq!(claimed["result"]["endpoint"]["address"], "local/lead");
         } else {
             let relinked = human.call(json!(2), "relink", json!({"live":true})).await;
             assert_eq!(
@@ -333,7 +333,7 @@ async fn handoff_and_live_relink_close_all_retired_connections() {
         assert!(other.next().await.is_none());
         assert_eq!(
             fork.call(json!(2), "whoami", json!({})).await["result"]["address"],
-            "me/lead"
+            "local/lead"
         );
         drop((old, other, human, fork));
         broker.stop().await;

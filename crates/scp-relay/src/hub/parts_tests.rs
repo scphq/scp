@@ -3,9 +3,9 @@ use super::*;
 
 fn rows(hibernated: usize, live: usize) -> Vec<Value> {
     let mut rows: Vec<Value> = (0..hibernated)
-        .map(|i| json!({"address":format!("me/h{i}"),"kind":"agent","presence":"hibernated","wake":"hook:vm","harness":"cli","tree":format!("h{i}"),"parent_ep":null,"depth":0}))
+        .map(|i| json!({"address":format!("local/h{i}"),"kind":"agent","presence":"hibernated","wake":"hook:vm","harness":"cli","tree":format!("h{i}"),"parent_ep":null,"depth":0}))
         .collect();
-    rows.extend((0..live).map(|i| json!({"address":format!("me/live{i}"),"kind":"agent","presence":"online","harness":"cli","tree":format!("live{i}"),"parent_ep":null,"depth":0})));
+    rows.extend((0..live).map(|i| json!({"address":format!("local/live{i}"),"kind":"agent","presence":"online","harness":"cli","tree":format!("live{i}"),"parent_ep":null,"depth":0})));
     rows
 }
 
@@ -340,7 +340,7 @@ async fn a_delta_that_closes_a_link_cycle_through_a_row_it_does_not_name_drops_t
     let (hub, g) = super::tests::fixture().await;
     let (account, id, _rx) = bridge(&hub, &g, "host").await;
     let view = |handle: &str, extra: Value| {
-        let mut v = json!({"address":format!("me/{handle}"),"kind":"agent","presence":"online","harness":"cli","tree":handle,"parent_ep":null,"depth":0});
+        let mut v = json!({"address":format!("local/{handle}"),"kind":"agent","presence":"online","harness":"cli","tree":handle,"parent_ep":null,"depth":0});
         for (k, val) in extra.as_object().unwrap() {
             v[k] = val.clone();
         }

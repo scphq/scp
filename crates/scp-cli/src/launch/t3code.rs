@@ -1005,7 +1005,7 @@ mod tests {
             ("SCP_HARNESS_PID".to_owned(), "1".to_owned()),
         ]);
         let parsed = t3_launch(
-            &w(&["--thread=t", "--name", "me/x", "--base-dir", "/b"]),
+            &w(&["--thread=t", "--name", "local/x", "--base-dir", "/b"]),
             &env,
         )
         .unwrap();

@@ -154,8 +154,8 @@ mod tests {
         let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         assert_eq!(set_peek_args(&words(&["on"])), Ok(("on", None)));
         assert_eq!(
-            set_peek_args(&words(&["off", "me/a"])),
-            Ok(("off", Some("me/a")))
+            set_peek_args(&words(&["off", "local/a"])),
+            Ok(("off", Some("local/a")))
         );
         assert_eq!(set_peek_args(&words(&["local", ""])), Ok(("local", None)));
         for bad in [&[][..], &["no"], &["on", "a", "b"], &[""]] {

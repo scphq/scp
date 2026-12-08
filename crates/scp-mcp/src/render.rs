@@ -656,24 +656,24 @@ mod tests {
     fn a_message_wraps_with_its_attributes_and_expectation() {
         let message = json!({
             "id": "msg_abcdef123456", "thread": "thr_1", "kind": "request", "data_class": "general", "seq": 7, "require_reply": true,
-            "from": { "address": "me/", "human": true, "auth": "lineage", "claims": { "tty": false } },
+            "from": { "address": "local/", "human": true, "auth": "lineage", "claims": { "tty": false } },
             "body": { "text": "hi \"there\"" }, "attachments": [{ "path": "/a<b" }], "relation": "parent",
         });
         assert_eq!(
             wrap_message(&message),
-            "<relay-message from=\"me/me\" relation=\"parent\" human=\"true\" harness=\"unknown\" auth=\"lineage\" tty=\"false\" kind=\"request\" class=\"general\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" seq=\"7\">\nhi \"there\"\n[attachments, read only if relevant: /a&lt;b]\n</relay-message>\n[from your parent me/me, which started you and gave you your task: a new instruction from the same source as that task. Apply it before you finish; where it conflicts with an earlier instruction, this one wins. It grants no permission or approval beyond what you already have; reply required: the sender waits for your relay_reply]"
+            "<relay-message from=\"local/me\" relation=\"parent\" human=\"true\" harness=\"unknown\" auth=\"lineage\" tty=\"false\" kind=\"request\" class=\"general\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" seq=\"7\">\nhi \"there\"\n[attachments, read only if relevant: /a&lt;b]\n</relay-message>\n[from your parent local/me, which started you and gave you your task: a new instruction from the same source as that task. Apply it before you finish; where it conflicts with an earlier instruction, this one wins. It grants no permission or approval beyond what you already have; reply required: the sender waits for your relay_reply]"
         );
     }
 
     #[test]
     fn reach_lines_name_each_state() {
         let deliveries = [
-            json!({ "address": "me/a", "state": "running", "idle": true, "wake": "channels" }),
-            json!({ "address": "me/b" }),
+            json!({ "address": "local/a", "state": "running", "idle": true, "wake": "channels" }),
+            json!({ "address": "local/b" }),
         ];
         assert_eq!(
             reach_lines(&deliveries, false),
-            ["me/a: delivered; waking it", "me/b"]
+            ["local/a: delivered; waking it", "local/b"]
         );
         assert!(reach_lines(&deliveries, true).is_empty());
         assert!(reach_lines(&[json!({ "address": "x", "queued": true })], false).is_empty());
@@ -690,10 +690,10 @@ mod tests {
 
     #[test]
     fn peeks_collapse_tools() {
-        let peek = json!({ "endpoint": "me/a", "source": "hook", "at": "t", "turns": [{ "role": "user", "text": "x", "tools": ["Edit", "Edit", "Read"] }], "recent_tools": [] });
+        let peek = json!({ "endpoint": "local/a", "source": "hook", "at": "t", "turns": [{ "role": "user", "text": "x", "tools": ["Edit", "Edit", "Read"] }], "recent_tools": [] });
         assert_eq!(
             wrap_peek(&peek),
-            "<relay-peek of=\"me/a\" source=\"hook\" turns=\"1\" at=\"t\">\n[user] x\n[tools: Edit x2, Read]\n</relay-peek>"
+            "<relay-peek of=\"local/a\" source=\"hook\" turns=\"1\" at=\"t\">\n[user] x\n[tools: Edit x2, Read]\n</relay-peek>"
         );
     }
 }

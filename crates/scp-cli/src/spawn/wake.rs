@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_ref_parses_only_as_spawn_wrote_it() {
-        let reference = r#"{"harness":"codex","session":"019a-s","cwd":"/w","argv":["/bin/codex","exec","resume","019a-s"],"idle_s":1800,"parent":"me/lead"}"#;
+        let reference = r#"{"harness":"codex","session":"019a-s","cwd":"/w","argv":["/bin/codex","exec","resume","019a-s"],"idle_s":1800,"parent":"local/lead"}"#;
         let parsed = parse_hold_ref(Some(reference)).unwrap();
         assert_eq!(parsed.text(), reference);
         let null = reference.replace("1800", "null");
@@ -436,7 +436,7 @@ mod tests {
             reference.replace("1800", "-1"),
             reference.replace("1800", "\"1800\""),
             reference.replace(",\"idle_s\":1800", ""),
-            reference.replace("me/lead", ""),
+            reference.replace("local/lead", ""),
             reference.replace(r#"["/bin/codex","exec","resume","019a-s"]"#, "[]"),
             reference.replace(r#""exec","resume""#, r#""exec",7"#),
             "not json".to_owned(),
@@ -458,27 +458,27 @@ mod tests {
     #[test]
     fn a_linked_handback_keeps_the_stderr_tail_of_a_failed_or_silent_run() {
         assert_eq!(
-            linked_handback_body("me/m/w", 0, "done", "warn"),
-            "worker me/m/w finished (exit 0)\n\ndone"
+            linked_handback_body("local/m/w", 0, "done", "warn"),
+            "worker local/m/w finished (exit 0)\n\ndone"
         );
         assert_eq!(
-            linked_handback_body("me/m/w", 0, "", "denied"),
-            "worker me/m/w exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied"
+            linked_handback_body("local/m/w", 0, "", "denied"),
+            "worker local/m/w exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied"
         );
         assert_eq!(
-            linked_handback_body("me/m/w", 0, "", ""),
-            "worker me/m/w exited without replying (exit 0)"
+            linked_handback_body("local/m/w", 0, "", ""),
+            "worker local/m/w exited without replying (exit 0)"
         );
         assert_eq!(
-            linked_handback_body("me/m/w", 2, "", "boom"),
-            "worker me/m/w exited without replying (exit 2)\n\nstderr (last 1 KB):\nboom"
+            linked_handback_body("local/m/w", 2, "", "boom"),
+            "worker local/m/w exited without replying (exit 2)\n\nstderr (last 1 KB):\nboom"
         );
         assert_eq!(
-            linked_handback_body("me/m/w", 1, "", ""),
-            "worker me/m/w exited without replying (exit 1)"
+            linked_handback_body("local/m/w", 1, "", ""),
+            "worker local/m/w exited without replying (exit 1)"
         );
         let long = "x".repeat(20_000);
-        let body = linked_handback_body("me/w", 1, &long, "err");
+        let body = linked_handback_body("local/w", 1, &long, "err");
         assert!(body.ends_with("\n\nstderr (last 1 KB):\nerr"));
         let kept = body.split("\n\n").nth(1).unwrap();
         assert!(

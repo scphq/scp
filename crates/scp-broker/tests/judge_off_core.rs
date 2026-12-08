@@ -121,7 +121,7 @@ async fn the_model_is_asked_with_the_core_free_and_the_send_commits_after() {
     drop(core);
     gated.release.add_permits(1);
     let sent = sending.await.expect("task").expect("sent");
-    assert_eq!(sent["deliveries"][0]["address"], "me/recipient", "{sent}");
+    assert_eq!(sent["deliveries"][0]["address"], "local/recipient", "{sent}");
     assert_eq!(unread(store.as_ref()).await, 1);
     assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
     done(shared, store, dir).await;
@@ -172,7 +172,7 @@ async fn a_policy_changed_while_the_model_judged_is_judged_again() {
     gated.entered.notified().await;
     gated.release.add_permits(1);
     let sent = sending.await.expect("task").expect("sent");
-    assert_eq!(sent["deliveries"][0]["address"], "me/recipient", "{sent}");
+    assert_eq!(sent["deliveries"][0]["address"], "local/recipient", "{sent}");
     assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
     assert_eq!(unread(store.as_ref()).await, 1);
     done(shared, store, dir).await;

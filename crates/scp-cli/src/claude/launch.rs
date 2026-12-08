@@ -1018,7 +1018,7 @@ mod tests {
             Err(usage("--name \"me\" is not a valid agent handle"))
         );
         let parsed =
-            claude_argv(&w(&["--as", "me/lead", "--name", "x", "--model", "opus"])).unwrap();
+            claude_argv(&w(&["--as", "local/lead", "--name", "x", "--model", "opus"])).unwrap();
         assert_eq!(
             (parsed.name.as_deref(), parsed.args),
             (Some("x"), w(&["--model", "opus"]))
@@ -1040,7 +1040,7 @@ mod tests {
         assert_eq!(parsed.args, w(&["-p", "--", "--bg"]));
         assert!(!claude_argv(&w(&["--", "-p", "--", "--bg"])).unwrap().bg);
         let parsed = claude_argv(&w(&[
-            "--under=me/vm/lead",
+            "--under=local/vm/lead",
             "--bg",
             "--",
             "--resume",
@@ -1049,7 +1049,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (parsed.under.as_deref(), parsed.bg, parsed.args),
-            (Some("me/vm/lead"), true, w(&["--resume", "session"]))
+            (Some("local/vm/lead"), true, w(&["--resume", "session"]))
         );
         assert_eq!(
             claude_argv(&w(&["--", "--under", "prompt"])).unwrap().args,
@@ -1059,7 +1059,7 @@ mod tests {
             w(&["--root", "--under=lead"]),
             w(&["--under=lead", "--root"]),
             w(&["--under"]),
-            w(&["--under=me/vm/lead/extra"]),
+            w(&["--under=local/vm/lead/extra"]),
         ] {
             assert!(
                 matches!(claude_argv(&args), Err(Fail::Usage(_))),

@@ -1332,11 +1332,11 @@ mod tests {
 
     #[test]
     fn wrapped_message_names_sender_and_expectation() {
-        let envelope = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"request","require_reply":true,"seq":7,"data_class":"public","attachments":[],"relation":"child","from":{"address":"me/w1","auth":"local-uid","claims":{"harness":"codex"}},"body":{"text":"done & \"ok\""}});
+        let envelope = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"request","require_reply":true,"seq":7,"data_class":"public","attachments":[],"relation":"child","from":{"address":"local/w1","auth":"local-uid","claims":{"harness":"codex"}},"body":{"text":"done & \"ok\""}});
         let wrapped = wrap_message(&envelope);
-        assert!(wrapped.starts_with("<relay-message from=\"me/w1\" relation=\"child\" harness=\"codex\" auth=\"local-uid\" kind=\"request\" class=\"public\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" seq=\"7\">\ndone & \"ok\"\n</relay-message>\n"));
+        assert!(wrapped.starts_with("<relay-message from=\"local/w1\" relation=\"child\" harness=\"codex\" auth=\"local-uid\" kind=\"request\" class=\"public\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" seq=\"7\">\ndone & \"ok\"\n</relay-message>\n"));
         assert!(wrapped.ends_with(
-            "[from your worker me/w1: reply required: the sender waits for your relay_reply]"
+            "[from your worker local/w1: reply required: the sender waits for your relay_reply]"
         ));
     }
 

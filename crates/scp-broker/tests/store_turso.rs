@@ -37,7 +37,7 @@ async fn write_rows(store: &dyn Storage, tag: &str, now: i64) {
         .expect("endpoint");
     store
         .all(
-            "INSERT INTO messages (id, thread, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at) VALUES (?, ?, 'note', ?, 'me/x', ?, 'text/plain', 'internal', '[]', 0, ?, ?)",
+            "INSERT INTO messages (id, thread, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at) VALUES (?, ?, 'note', ?, 'local/x', ?, 'text/plain', 'internal', '[]', 0, ?, ?)",
             &[
                 text(&format!("msg_{tag}")),
                 text(&format!("msg_{tag}")),

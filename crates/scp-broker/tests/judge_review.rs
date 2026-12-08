@@ -98,20 +98,20 @@ async fn terminal_releases_as_sender_and_resolved_hold_purges_body() {
         .review_hold(human, "hold_release", &params(json!({"id":id})))
         .await
         .expect("release");
-    assert_eq!(released["deliveries"][0]["address"], "me/recipient");
+    assert_eq!(released["deliveries"][0]["address"], "local/recipient");
     let recipient = test
         .core
         .inbox("recipient", &params(json!({})))
         .await
         .expect("inbox");
-    assert_eq!(recipient["messages"][0]["from"]["address"], "me/sender");
+    assert_eq!(recipient["messages"][0]["from"]["address"], "local/sender");
     assert_eq!(recipient["messages"][0]["body"]["text"], SUSPECT);
     let notice = test
         .core
         .inbox("sender", &params(json!({})))
         .await
         .expect("notice");
-    assert_eq!(notice["messages"][0]["from"]["address"], "me/relay");
+    assert_eq!(notice["messages"][0]["from"]["address"], "local/relay");
     assert_eq!(notice["messages"][0]["kind"], "status");
     assert!(
         notice["messages"][0]["body"]["text"]
@@ -125,7 +125,7 @@ async fn terminal_releases_as_sender_and_resolved_hold_purges_body() {
         .await
         .expect("show");
     assert_eq!(shown["state"], "released");
-    assert_eq!(shown["by"], "me/");
+    assert_eq!(shown["by"], "local/");
     assert!(shown.get("body").is_none());
     let audit = test
         .core

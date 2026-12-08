@@ -826,10 +826,10 @@ mod tests {
 
     #[test]
     fn judge_rows_for_agents_drop_the_reason_and_redaction_kinds() {
-        let detail = json!({"verdict":"redact","reason":"note","redacted":{"n":2,"kinds":["pii"]},"to":["me/b"]});
+        let detail = json!({"verdict":"redact","reason":"note","redacted":{"n":2,"kinds":["pii"]},"to":["local/b"]});
         assert_eq!(
             judge_detail_for_agents(detail),
-            json!({"verdict":"redact","redacted":{"n":2},"to":["me/b"]})
+            json!({"verdict":"redact","redacted":{"n":2},"to":["local/b"]})
         );
         assert_eq!(
             judge_detail_for_agents(json!({"reason":"x","redacted":{"kinds":[]}})),

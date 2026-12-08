@@ -76,7 +76,7 @@ pub(in crate::hub) async fn bridge(
     (account, id, rx)
 }
 pub(in crate::hub) fn view(name: &str) -> Value {
-    json!({"address":format!("me/{name}"),"kind":"agent","presence":"online","harness":"cli","tree":name,"parent_ep":null,"depth":0})
+    json!({"address":format!("local/{name}"),"kind":"agent","presence":"online","harness":"cli","tree":name,"parent_ep":null,"depth":0})
 }
 #[tokio::test]
 async fn claim_resume_long_poll_and_deduplication() {
@@ -207,8 +207,8 @@ async fn mirror_sync_rename_placement_and_scope_caps() {
         .await;
     assert!(renamed.get("error").is_none());
     let root =
-        json!({"address":"me/root","kind":"agent","presence":"online","parent_ep":null,"depth":0});
-    let child = json!({"address":"me/child","kind":"agent","presence":"online","parent_ep":"root","depth":15,"tree":"fake"});
+        json!({"address":"local/root","kind":"agent","presence":"online","parent_ep":null,"depth":0});
+    let child = json!({"address":"local/child","kind":"agent","presence":"online","parent_ep":"root","depth":15,"tree":"fake"});
     hub.call(
         &account,
         &id,
@@ -245,7 +245,7 @@ async fn mirror_sync_rename_placement_and_scope_caps() {
             .unwrap()["presence"],
         "offline"
     );
-    let secret=hub.call(&account,&id,call(6,json!({"endpoints":[{"address":"me/secret","kind":"agent","model":format!("kre_{}","a".repeat(64))}]})),false).await;
+    let secret=hub.call(&account,&id,call(6,json!({"endpoints":[{"address":"local/secret","kind":"agent","model":format!("kre_{}","a".repeat(64))}]})),false).await;
     assert_eq!(secret["error"]["data"]["code"], "secret_refused");
     let invalid = hub
         .call(
@@ -253,7 +253,7 @@ async fn mirror_sync_rename_placement_and_scope_caps() {
             &id,
             call(
                 7,
-                json!({"endpoints":[{"address":"me/bad","kind":"agent","caps":[]}]}),
+                json!({"endpoints":[{"address":"local/bad","kind":"agent","caps":[]}]}),
             ),
             false,
         )
@@ -574,7 +574,7 @@ async fn null_incarnation_keeps_caps_and_a_new_holder_discards_delivery_rows() {
         request(
             5,
             "mirror",
-            json!({"endpoints":[{"address":"me/unknown","kind":"agent","tree":"fake"}]}),
+            json!({"endpoints":[{"address":"local/unknown","kind":"agent","tree":"fake"}]}),
         ),
         false,
     )

@@ -64,7 +64,7 @@ const CASES: string[][] = [
   ["whoami", '--a"b'],
   ["set-now", "--as", "x", "fixing", "--json", "the", "build"],
   ["set-now", "--as", "-"],
-  ["set-status", "done", "PR", "open", "--as=me/x"],
+  ["set-status", "done", "PR", "open", "--as=local/x"],
   ["set-status", "--harness", "--json"],
   ["set-status", "--harness", "codex", "--human"],
   ["set-title", ""],
@@ -77,7 +77,7 @@ const CASES: string[][] = [
   ["log", "--scope", "x"],
   ["log", "--scope=x"],
   ["list", "--scope", "x"],
-  ["admin", "--tree", "me/a"],
+  ["admin", "--tree", "local/a"],
   ["admin", "--tree"],
   ["list", "--tree", "--all"],
   ["daemon"],
@@ -93,17 +93,17 @@ const CASES: string[][] = [
   ["whoami", "--json", "--json"],
   ["whoami", "--as", "a", "--human", "--harness", "h", "--machine=m"],
   ["rules", "set", "--allow", "a", "--allow=b,c", "--scope", "tree", "--in", "x"],
-  ["rules", "widen", "me/a", "--out"],
+  ["rules", "widen", "local/a", "--out"],
   ["group", "create", "g", "--rules", "a,b", "--json"],
   ["group", "ls", "--all"],
-  ["admin", "grant", "me/a", "--tree", "me/r", "--group", "g"],
+  ["admin", "grant", "local/a", "--tree", "local/r", "--group", "g"],
   ["holds", "refuse", "h", "--reason", "no", "--redacted"],
   ["holds", "ls", "--all", "--reason="],
-  ["peek", "me/a", "--turns", "2", "--full", "--who"],
+  ["peek", "local/a", "--turns", "2", "--full", "--who"],
   ["peek", "--turns"],
   ["set-peek", "on", "--all"],
   ["spawn-env", "--json"],
-  ["spawn-env", "--title", "a b", "--scope", "tree", "--group", "g", "--ttl", "1h", "--under", "me/x"],
+  ["spawn-env", "--title", "a b", "--scope", "tree", "--group", "g", "--ttl", "1h", "--under", "local/x"],
 ];
 
 const NODE_PARSE = `
@@ -182,31 +182,31 @@ const agent = (address: string, extra: Record<string, unknown> = {}) => ({
   wake: null,
   ...extra,
 });
-const human = { id: "ep_me", address: "me/", kind: "human", harness: "human", cwd: null, labels: {}, title: null, presence: "offline", status: null };
+const human = { id: "ep_me", address: "local/", kind: "human", harness: "human", cwd: null, labels: {}, title: null, presence: "offline", status: null };
 const FLEET = [
   human,
-  agent("me/lead", {
+  agent("local/lead", {
     title: "Lead — ünïcode 😀",
     labels: { role: "lead", "10": "x", machine: "laptop", a: "b" },
     status: { state: "working", note: 'fix "it" \\ now' },
     cwd: `${HOME}/src/app`,
     wake: "spawn",
   }),
-  agent("me/kid", {
-    parent: "me/lead",
+  agent("local/kid", {
+    parent: "local/lead",
     status: { state: "blocked", note: "ci red" },
     cwd: HOME,
     scope: "tree",
     runner: { name: "tmux", attach: "tmux attach -t kid" },
   }),
-  agent("me/grandkid", { parent: "me/kid", harness: "claude-code", presence: "idle", status: { state: "waiting", note: "" }, peekable: "local" }),
-  agent("me/w_1", { harness: "claude-code", title: "日本語", labels: { lane: "a" }, status: { state: "waiting", note: "review" } }),
-  agent("me/w-2", { harness: "claude-code", presence: "hibernated", cwd: "/elsewhere" }),
-  agent("me/Zed", { harness: "grok", presence: "offline", status: { state: "done", note: "x" }, labels: { machine: "desk" } }),
-  agent("me/old", { presence: "offline", historic: true }),
-  agent("me/far", { labels: { machine: "Apex" }, harness: "pi", parent: "me/far" }),
-  agent("me/loop-a", { parent: "me/loop-b" }),
-  agent("me/loop-b", { parent: "me/loop-a" }),
+  agent("local/grandkid", { parent: "local/kid", harness: "claude-code", presence: "idle", status: { state: "waiting", note: "" }, peekable: "local" }),
+  agent("local/w_1", { harness: "claude-code", title: "日本語", labels: { lane: "a" }, status: { state: "waiting", note: "review" } }),
+  agent("local/w-2", { harness: "claude-code", presence: "hibernated", cwd: "/elsewhere" }),
+  agent("local/Zed", { harness: "grok", presence: "offline", status: { state: "done", note: "x" }, labels: { machine: "desk" } }),
+  agent("local/old", { presence: "offline", historic: true }),
+  agent("local/far", { labels: { machine: "Apex" }, harness: "pi", parent: "local/far" }),
+  agent("local/loop-a", { parent: "local/loop-b" }),
+  agent("local/loop-b", { parent: "local/loop-a" }),
 ];
 const ME = FLEET[2];
 
@@ -242,7 +242,7 @@ function fleetGoldens(): string {
       };
     });
     const summaries = [
-      { snapshot: { endpoints: FLEET, activity: [], unread: { "me/w-2": 2, "me/kid": 0, "me/Zed": 1, "me/a_b": 3, "10": 1 } }, me: null, all: false },
+      { snapshot: { endpoints: FLEET, activity: [], unread: { "local/w-2": 2, "local/kid": 0, "local/Zed": 1, "local/a_b": 3, "10": 1 } }, me: null, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: ME, all: true },
       { snapshot: { endpoints: [human], activity: [] }, me: human, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: { ...ME, title: 'say "hi"', harness: null }, all: false },
@@ -251,14 +251,14 @@ function fleetGoldens(): string {
       return { snapshot, me, all, lines, quotes: result };
     });
     const events = [
-      { at, type: "presence", endpoint: "me/a", presence: "online", harness: "pi" },
-      { at, type: "presence", endpoint: "me/a", presence: "offline" },
-      { at, type: "message", from: "me/a", to: ["me/b", "me/c"], kind: "ask", id: "msg_1", hop: 2 },
-      { at, type: "message", from: "me/a", to: ["me/b"], kind: "message", id: "msg_2", hop: 0 },
-      { at, type: "status", endpoint: "me/a", status: { state: "waiting", note: 'on "x"' } },
-      { at, type: "status", endpoint: "me/a", status: null },
-      { at, type: "activity", endpoint: "me/a", agent: "Plan 9a", kind: "tool", tool: "Edit", summary: "did \\ it" },
-      { at, type: "activity", endpoint: "me/a", agent: null, kind: "turn", tool: null, summary: "" },
+      { at, type: "presence", endpoint: "local/a", presence: "online", harness: "pi" },
+      { at, type: "presence", endpoint: "local/a", presence: "offline" },
+      { at, type: "message", from: "local/a", to: ["local/b", "local/c"], kind: "ask", id: "msg_1", hop: 2 },
+      { at, type: "message", from: "local/a", to: ["local/b"], kind: "message", id: "msg_2", hop: 0 },
+      { at, type: "status", endpoint: "local/a", status: { state: "waiting", note: 'on "x"' } },
+      { at, type: "status", endpoint: "local/a", status: null },
+      { at, type: "activity", endpoint: "local/a", agent: "Plan 9a", kind: "tool", tool: "Edit", summary: "did \\ it" },
+      { at, type: "activity", endpoint: "local/a", agent: null, kind: "turn", tool: null, summary: "" },
       { at, type: "lagged", z: { "2": 1, b: [1.5, null] } },
     ].map((event) => ({ event, line: fleetLine(event) }));
     const words = [
@@ -271,18 +271,18 @@ function fleetGoldens(): string {
       "Ab",
       "a1",
       "a.b",
-      "me/x",
-      "me/X",
+      "local/x",
+      "local/X",
       "me-x",
       "a",
       "A",
-      "me/a/b",
-      "me/a-b",
+      "local/a/b",
+      "local/a-b",
       "~",
       "$",
       " x",
       "x y",
-      "me/10",
+      "local/10",
       "aé",
       "áe",
       "aë",
@@ -297,7 +297,7 @@ function fleetGoldens(): string {
       "ßa",
       "sß",
       "st",
-      "me/9",
+      "local/9",
       "é",
       "è",
       "ê",
@@ -358,16 +358,16 @@ function holdsCase(words: string[], values: Values) {
 
 function scopeGoldens(): string {
   const views = [
-    { address: "me/a", preset: "open", tree: "me/a", parent: null, depth: 0, rules: {}, caps: [], groups: [] },
+    { address: "local/a", preset: "open", tree: "local/a", parent: null, depth: 0, rules: {}, caps: [], groups: [] },
     {
-      address: "me/kid",
+      address: "local/kid",
       preset: "custom",
-      tree: "me/r",
-      parent: "me/r",
+      tree: "local/r",
+      parent: "local/r",
       depth: 2,
       rules: { in: [], out: ["ep:b", "*"] },
       caps: [
-        { id: "cap_1", dir: "in", by: "me/r", sels: [{ sel: "tree:parent" }, { sel: "ep:x", via: "me/r" }] },
+        { id: "cap_1", dir: "in", by: "local/r", sels: [{ sel: "tree:parent" }, { sel: "ep:x", via: "local/r" }] },
         { id: "group:g:out", dir: "out", by: "group:g", sels: [] },
       ],
       groups: ["g", "ünï"],
@@ -376,14 +376,14 @@ function scopeGoldens(): string {
   const groups = [
     [],
     [
-      { name: "g", owner: "me/a", members: 1, pinned: true, policy: false },
-      { name: "h", owner: "me/b", members: 0, pinned: false, policy: true, ignored: "no such tree" },
+      { name: "g", owner: "local/a", members: 1, pinned: true, policy: false },
+      { name: "h", owner: "local/b", members: 0, pinned: false, policy: true, ignored: "no such tree" },
     ],
     { name: "g", dropped: true },
-    { name: "g", endpoint: "me/a", member: true },
-    { name: "g", endpoint: "me/a", member: false },
-    { name: "g", owner: "me/a", tree: null, pinned: false, members: [], rules: {} },
-    { name: "g", owner: "me/a", tree: "me/r", pinned: true, members: ["me/a", "me/b"], rules: { in: [{ sel: "ep:a", via: "me/r" }, { sel: "*" }], out: [] } },
+    { name: "g", endpoint: "local/a", member: true },
+    { name: "g", endpoint: "local/a", member: false },
+    { name: "g", owner: "local/a", tree: null, pinned: false, members: [], rules: {} },
+    { name: "g", owner: "local/a", tree: "local/r", pinned: true, members: ["local/a", "local/b"], rules: { in: [{ sel: "ep:a", via: "local/r" }, { sel: "*" }], out: [] } },
     { z: 1, "2": [true], a: { y: null, b: "é" } },
     null,
   ].map((result) => ({ result, text: groupText(result) }));

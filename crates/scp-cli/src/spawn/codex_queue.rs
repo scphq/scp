@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn large_messages_split_into_batches_one_oversized_message_alone() {
-        let message = |id: &str, body: String| json!({ "id": id, "seq": 1, "from": { "address": "me/peer" }, "kind": "message", "body": { "text": body }, "ts": 0 });
+        let message = |id: &str, body: String| json!({ "id": id, "seq": 1, "from": { "address": "local/peer" }, "kind": "message", "body": { "text": body }, "ts": 0 });
         let small: Vec<Value> = (0..3)
             .map(|i| message(&format!("m{i}"), "hi".into()))
             .collect();

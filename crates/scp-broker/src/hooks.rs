@@ -1097,7 +1097,7 @@ mod tests {
         client.observe(json!({})).await;
         let result = client.call(2, "hook", params(now_ms() + 5000)).await;
         assert_eq!(result["result"], json!({"exit": 0}));
-        assert_eq!(outcome.recv().await, Some(json!("me/rendered")));
+        assert_eq!(outcome.recv().await, Some(json!("local/rendered")));
         assert_eq!(outcome.recv().await, Some(json!(true)));
         broker.cleanup().await;
     }

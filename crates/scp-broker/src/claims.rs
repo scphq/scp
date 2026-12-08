@@ -2434,14 +2434,14 @@ mod link_pending_tests {
     #[test]
     fn a_pending_link_keeps_its_field_order_and_refuses_partial_text() {
         let pending = LinkPending {
-            under: "me/desk/lead".into(),
+            under: "local/desk/lead".into(),
             code: "not_found".into(),
-            message: "no endpoint me/desk/lead".into(),
+            message: "no endpoint local/desk/lead".into(),
         };
         let text = pending.text();
         assert_eq!(
             text,
-            r#"{"under":"me/desk/lead","code":"not_found","message":"no endpoint me/desk/lead"}"#
+            r#"{"under":"local/desk/lead","code":"not_found","message":"no endpoint local/desk/lead"}"#
         );
         assert_eq!(LinkPending::parse(Some(&text)), Some(pending));
         assert_eq!(
@@ -2490,7 +2490,7 @@ mod exact_refusal_tests {
             refused(&live, "codex"),
             (
                 ErrorCode::Unauthorized,
-                "me/lane is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER=lane swarm send --as lane-wake ...".into()
+                "local/lane is held by a live session; a detached job can't act as it. Give the job its own name, e.g. SCP_UNDER=lane swarm send --as lane-wake ...".into()
             )
         );
         let connected = row(

@@ -1509,7 +1509,7 @@ mod tests {
         } = fixture(false).await;
         assert_eq!(
             stop(&mut core, main, false).await["workers"],
-            json!(["me/w1"])
+            json!(["local/w1"])
         );
         send(&mut core, worker, "main", "done-42").await;
         assert!(stop(&mut core, main, true).await["hold"].is_null());
@@ -1568,7 +1568,7 @@ mod tests {
         assert_eq!(result["workers"], json!([]));
         assert_eq!(result["messages"], json!([]));
         assert_eq!(result["others"], 1);
-        assert_eq!(result["background"], json!(["me/w1"]));
+        assert_eq!(result["background"], json!(["local/w1"]));
     }
 
     #[tokio::test]
@@ -1593,7 +1593,7 @@ mod tests {
         assert!(exit["handback"].is_string());
         let result = stop(&mut core, main, false).await;
         assert_eq!(result["workers"], json!([]));
-        assert_eq!(texts(&result), ["worker me/w1 finished (exit 0)\n\ndone"]);
+        assert_eq!(texts(&result), ["worker local/w1 finished (exit 0)\n\ndone"]);
         let again = core
             .dispatch(main, "spawn_exit", &map(json!({"grant":token,"code":0})))
             .await
@@ -1625,7 +1625,7 @@ mod tests {
         let result = stop(&mut core, main, false).await;
         assert_eq!(
             texts(&result),
-            ["worker me/w1 exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied"]
+            ["worker local/w1 exited without replying (exit 0)\n\nstderr (last 1 KB):\ndenied"]
         );
     }
 
@@ -1701,7 +1701,7 @@ mod tests {
         .await
         .expect("idle");
         assert!(began.elapsed() >= Duration::from_millis(150));
-        assert_eq!(idle["workers"], json!(["me/w1"]));
+        assert_eq!(idle["workers"], json!(["local/w1"]));
         let guard = shared.clone().lock_owned().await;
         let bad = Core::execute(
             shared,
