@@ -1,6 +1,6 @@
-import { OrgHub as Hub } from "../src/hub/object";
+import { OrgHub as Hub } from "../../src/hub/object";
 
-export { default } from "../src/index";
+export { default } from "../../src/index";
 
 /** the org hub, but the hub of `brokenco` throws on a stats call and that of `slowco` answers only after the Worker gave up */
 export class OrgHub extends Hub {

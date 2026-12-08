@@ -46,7 +46,7 @@ async function rpc(org: string, calls: { method: string; params?: object }[]): P
 const hello = (handle: string) => ({ method: "hello", params: { protocol: PROTOCOL, machine: "ci", claim: { handle } } });
 
 beforeAll(async () => {
-  relay = await startRelay({ bindings: { ROLLOUT_SECRET: SECRET }, entry: join(import.meta.dir, "stats-entry.ts") });
+  relay = await startRelay({ bindings: { ROLLOUT_SECRET: SECRET }, entry: join(import.meta.dir, "worker/stats-entry.ts") });
   const db = await relay.mf.getD1Database("DB");
   const now = Date.now();
   const run = (sql: string, ...values: unknown[]) => db.prepare(sql).bind(...values).run();

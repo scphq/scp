@@ -1,4 +1,4 @@
-import { type HubStats, isoWeek, STATS_WEEKS_MAX, statsWeeks, WEEK_MS, weekOf, weekStart } from "@scp-dev/hub";
+import { type HubStatsAnswer, isoWeek, STATS_WEEKS_MAX, sumHubStats, WEEK_MS, weekOf, weekStart } from "@scp-dev/hub";
 import type { Env } from "./env";
 import { hubStub } from "./hub/routes";
 import { HttpError, json, safeEqual } from "./util";
@@ -10,8 +10,6 @@ const HUB_TIMEOUT_MS = 5_000;
 /** the most org hubs one request asks; the orgs past it are listed without hub numbers and the response says so */
 const MAX_HUBS = 500;
 const WEEK_SQL = `(created_at - ${weekStart(0)}) / ${WEEK_MS}`;
-
-type OrgHubStats = HubStats & { judge: boolean };
 
 interface OrgRow {
   id: string;
@@ -44,19 +42,19 @@ function weeksParam(url: URL): number {
 }
 
 /** one org hub's numbers, or why there are none; never the hub's own error text */
-async function orgHub(env: Env, orgId: string, since: number): Promise<OrgHubStats | { error: string }> {
+async function orgHub(env: Env, orgId: string, since: number): Promise<HubStatsAnswer> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<{ error: string }>((resolve) => {
     timer = setTimeout(() => resolve({ error: "timeout" }), HUB_TIMEOUT_MS);
   });
-  const ask = (async (): Promise<OrgHubStats | { error: string }> => {
+  const ask = (async (): Promise<HubStatsAnswer> => {
     try {
       const res = await hubStub(env, orgId).fetch(`https://hub.internal/stats?since=${since}`);
       if (!res.ok) {
         await res.body?.cancel();
         return { error: `hub answered ${res.status}` };
       }
-      return (await res.json()) as OrgHubStats;
+      return (await res.json()) as HubStatsAnswer;
     } catch (e) {
       console.error("scp-relay hub stats failed", orgId, e);
       return { error: "hub failed" };
@@ -119,47 +117,8 @@ export async function adminStats(req: Request, env: Env, url: URL): Promise<Resp
   const asked = orgs.slice(0, MAX_HUBS);
   const hubs = await pooled(asked, CONCURRENCY, (org) => orgHub(env, org.id, since));
 
-  const hub = {
-    endpoints: 0,
-    agents: 0,
-    machines: 0,
-    bridges: 0,
-    messages: 0,
-    local_messages: 0,
-    deliveries_pending: 0,
-    active_1d: 0,
-    active_7d: 0,
-    active_42d: 0,
-    holds_held: 0,
-    judged_orgs: 0,
-    errors: 0,
-  };
-  const weekly = statsWeeks(since, now).map((w) => ({ week: w.week, start: w.start, orgs: 0, users: 0, devices: 0, messages: 0, local_messages: 0 }));
-  const byWeek = new Map(weekly.map((w) => [w.start, w]));
-  for (const h of hubs) {
-    if ("error" in h) {
-      hub.errors++;
-      continue;
-    }
-    hub.endpoints += h.endpoints.total;
-    hub.agents += h.endpoints.agent;
-    hub.machines += h.machines.total;
-    hub.bridges += h.machines.bridges;
-    hub.messages += h.messages.total;
-    hub.local_messages += h.messages.local;
-    hub.deliveries_pending += h.deliveries.pending;
-    hub.active_1d += h.active.d1;
-    hub.active_7d += h.active.d7;
-    hub.active_42d += h.active.d42;
-    hub.holds_held += h.holds?.held ?? 0;
-    if (h.judge) hub.judged_orgs++;
-    for (const w of h.messages.weekly) {
-      const into = byWeek.get(w.start);
-      if (!into) continue;
-      into.messages += w.messages;
-      into.local_messages += w.local;
-    }
-  }
+  const summed = sumHubStats(hubs, since, now);
+  const weekly = summed.weekly.map((w) => ({ week: w.week, start: w.start, orgs: 0, users: 0, devices: 0, messages: w.messages, local_messages: w.local_messages }));
   const added = { orgs: counts(newOrgs!.results as never), users: counts(newUsers!.results as never), devices: counts(newDevices!.results as never) };
   for (const w of weekly) {
     const week = weekOf(Date.parse(w.start));
@@ -178,7 +137,7 @@ export async function adminStats(req: Request, env: Env, url: URL): Promise<Resp
       memberships: t.memberships,
       devices: { live: t.devices_live, revoked: t.devices_revoked, expired: t.devices_expired },
       api_tokens: { live: t.api_tokens_live, revoked: t.api_tokens_revoked },
-      hub,
+      hub: summed.hub,
     },
     weekly,
     orgs: orgs.map((org, i) => ({

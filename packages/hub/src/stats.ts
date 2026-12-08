@@ -170,3 +170,73 @@ export function hubStatsSql(
     )
   return out
 }
+
+/** a hub's numbers as an operator's fan-out got them: with the org's judge flag, or why it got none */
+export type HubStatsAnswer = (HubStats & { judge?: boolean }) | { error: string }
+
+/** the sums of many hubs' numbers, the hubs that gave none counted in `errors` */
+export interface HubTotals {
+  endpoints: number
+  agents: number
+  machines: number
+  bridges: number
+  messages: number
+  local_messages: number
+  deliveries_pending: number
+  active_1d: number
+  active_7d: number
+  active_42d: number
+  holds_held: number
+  judged_orgs: number
+  errors: number
+}
+
+/** sums hubs' numbers, and their weekly message counts into the weeks from `since` to now */
+export function sumHubStats(
+  hubs: HubStatsAnswer[],
+  since: number,
+  now: number,
+): { hub: HubTotals; weekly: { week: string; start: string; messages: number; local_messages: number }[] } {
+  const hub: HubTotals = {
+    endpoints: 0,
+    agents: 0,
+    machines: 0,
+    bridges: 0,
+    messages: 0,
+    local_messages: 0,
+    deliveries_pending: 0,
+    active_1d: 0,
+    active_7d: 0,
+    active_42d: 0,
+    holds_held: 0,
+    judged_orgs: 0,
+    errors: 0,
+  }
+  const weekly = statsWeeks(since, now).map((w) => ({ week: w.week, start: w.start, messages: 0, local_messages: 0 }))
+  const byStart = new Map(weekly.map((w) => [w.start, w]))
+  for (const h of hubs) {
+    if ("error" in h) {
+      hub.errors++
+      continue
+    }
+    hub.endpoints += h.endpoints.total
+    hub.agents += h.endpoints.agent
+    hub.machines += h.machines.total
+    hub.bridges += h.machines.bridges
+    hub.messages += h.messages.total
+    hub.local_messages += h.messages.local
+    hub.deliveries_pending += h.deliveries.pending
+    hub.active_1d += h.active.d1
+    hub.active_7d += h.active.d7
+    hub.active_42d += h.active.d42
+    hub.holds_held += h.holds?.held ?? 0
+    if (h.judge) hub.judged_orgs++
+    for (const w of h.messages.weekly) {
+      const into = byStart.get(w.start)
+      if (!into) continue
+      into.messages += w.messages
+      into.local_messages += w.local
+    }
+  }
+  return { hub, weekly }
+}

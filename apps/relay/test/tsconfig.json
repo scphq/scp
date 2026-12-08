@@ -3,6 +3,9 @@
   "include": [
     "."
   ],
+  "exclude": [
+    "worker"
+  ],
   "compilerOptions": {
     "types": [
       "bun",
