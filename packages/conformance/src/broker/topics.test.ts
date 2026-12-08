@@ -267,6 +267,69 @@ brokerSuite("broker topics", (start) => {
     expect((await main.request<{ topics: Topic[] }>("topics")).topics[0]).toMatchObject({ topic: "local/#mine" });
   });
 
+  test("a human without a terminal publishes without the human's scope exemption", async () => {
+    const broker = await start();
+    const { main, la } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#hq", subscribe: false });
+    await la.request("subscribe", { topic: "local/#hq" });
+    await la.request("rules_set", { in: ["ep:main"] });
+    expect(await publish(await broker.human(), "local/#hq", "verified")).toMatchObject({ reached: 1, refused: 0 });
+    const unverified = await publish(await broker.human(false), "local/#hq", "unverified");
+    expect(unverified).toMatchObject({ reached: 0, refused: 1 });
+    expect(unverified).not.toHaveProperty("refusals");
+    expect(await texts(la)).toEqual(["verified"]);
+  });
+
+  test("a narrow-only shell does not grant publish", async () => {
+    const broker = await start();
+    const { main } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#n", publish: "restricted" });
+    const shell = await broker.wire();
+    await shell.hello({ human: true, tty: true, lineage: [key(101), key(100)] });
+    expect(await refusal(shell.request("topic_add", { topic: "local/#n", endpoint: "wa", publish: true }))).toBe("scope_refused");
+    expect(await shell.request("topic_add", { topic: "local/#n", endpoint: "wa" })).toMatchObject({ topic: "local/#n" });
+    expect(await main.request("topic_add", { topic: "local/#n", endpoint: "wa", publish: true })).toMatchObject({ topic: "local/#n" });
+  });
+
+  test("a narrow-only shell does not turn a group topic into a tree topic", async () => {
+    const broker = await start();
+    const { main } = await fleet(broker);
+    const human = await broker.human();
+    await human.request("group", { action: "create", name: "qa" });
+    await human.request("group", { action: "add", name: "qa", endpoint: "la" });
+    await main.request("topic_create", { topic: "local/#n", open: "group:qa" });
+    const shell = await broker.wire();
+    await shell.hello({ human: true, tty: true, lineage: [key(101), key(100)] });
+    expect(await refusal(shell.request("topic_open", { topic: "local/#n", to: "tree" }))).toBe("scope_refused");
+    expect(await shell.request("topic_open", { topic: "local/#n", to: "private" })).toMatchObject({ access: "private" });
+    expect(await main.request("topic_open", { topic: "local/#n", to: "tree" })).toMatchObject({ access: "tree" });
+  });
+
+  test("a tree topic follows its owner's tree after a re-home", async () => {
+    const broker = await start();
+    const { main, la, wa } = await fleet(broker);
+    await la.request("topic_create", { topic: "local/#t", open: "tree" });
+    await main.request("subscribe", { topic: "local/#t" });
+    await wa.request("subscribe", { topic: "local/#t" });
+    expect(await publish(la, "local/#t", "before")).toMatchObject({ reached: 2 });
+    const human = await broker.human();
+    await human.request("unlink", { endpoint: "la" });
+    expect(await publish(la, "local/#t", "after")).toMatchObject({ reached: 1 });
+    expect(await refusal(main.request("subscribe", { topic: "local/#t" }))).toBe("not_found");
+    expect(await texts(main)).toEqual(["before"]);
+  });
+
+  test("publishing back and forth pauses the pair as sends do", async () => {
+    const broker = await start({ limits: { pingPongAlternations: 2 } });
+    const { main, la } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#pp" });
+    await la.request("subscribe", { topic: "local/#pp" });
+    expect(await publish(main, "local/#pp", "1")).toMatchObject({ reached: 1 });
+    expect(await publish(la, "local/#pp", "2")).toMatchObject({ reached: 1 });
+    expect(await publish(main, "local/#pp", "3")).toMatchObject({ reached: 1 });
+    expect(await publish(la, "local/#pp", "4")).toMatchObject({ reached: 0, refused: 1, refusals: [{ address: "me/main", code: "loop_guard" }] });
+  });
+
   test("a limited subscriber is refused alone while the others get the message, and idempotency repeats the result", async () => {
     const broker = await start({ limits: { pairPerMinute: 1 } });
     const { main, la, wa } = await fleet(broker);
@@ -302,6 +365,20 @@ brokerSuite("broker topics", (start) => {
       expect(await refusal(main.request("publish", { topic: "local/#r", body: "x", ...extra }, { unchecked: true }))).toBe("invalid_params");
     await publish(main, "local/#r", "one");
     expect(await refusal(publish(main, "local/#r", "two"))).toBe("rate_limited");
+  });
+});
+
+brokerSuite("broker topic judge", (start) => {
+  test("a retained message is not replayed across a judge boundary its publish did not cross", async () => {
+    const judge = { mode: "enforce", model: { id: "openai/test-judge", key_env: "CONFORMANCE_MISSING_JUDGE_KEY" }, boundaries: [{ to: "ep:wa" }] };
+    const broker = await start({ policy: { rules: [], judge } });
+    const { main, la, wa } = await fleet(broker);
+    await main.request("topic_create", { topic: "local/#j", retain: 2 });
+    await publish(main, "local/#j", "plain");
+    expect(await la.request("subscribe", { topic: "local/#j", replay: true })).toMatchObject({ replayed: 1 });
+    expect(await wa.request("subscribe", { topic: "local/#j", replay: true })).toMatchObject({ replayed: 0 });
+    expect(await publish(main, "local/#j", "judged now")).toMatchObject({ reached: 2 });
+    expect(await texts(wa)).toEqual(["judged now"]);
   });
 });
 

@@ -50,7 +50,7 @@ export class BrokerFixture {
 export type Start = (files?: BrokerFiles) => Promise<BrokerFixture>;
 
 /** suites the native engine does not implement yet; they are registered as pending on its targets */
-export const rustPending = new Set<string>(["broker topics", "broker topic wakes"]);
+export const rustPending = new Set<string>(["broker topics", "broker topic judge", "broker topic wakes"]);
 
 /** single tests the native engine does not implement yet, as `<suite title> > <test name>`; they are todo on its targets */
 export const rustPendingTests = new Set<string>([]);
