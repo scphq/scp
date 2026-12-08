@@ -593,11 +593,7 @@ pub(crate) async fn serve_connection(
                         Ok(request) => request,
                         Err(frame) => { output.send(frame); continue; }
                     };
-                    if request.method == "hello" {
-                        not_plain |= crate::hooks::not_plain(&request.params);
-                        let announced = request.params.get("capabilities").and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(scp_core::address::LOCAL_ADDRESSES)));
-                        output.legacy.store(!announced, Ordering::Relaxed);
-                    }
+                    if request.method == "hello" { not_plain |= crate::hooks::not_plain(&request.params); }
                     if let (Some(handler), Some(calls)) = (&hook, &hooks)
                         && matches!(request.method.as_str(), "hook" | "hook_commit")
                     {
@@ -622,9 +618,11 @@ pub(crate) async fn serve_connection(
                     let core = core.clone();
                     let output = output.clone();
                     let advertise = hook.is_some() && request.method == "hello";
+                    let announced = (request.method == "hello").then(|| request.params.get("capabilities").and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(scp_core::address::LOCAL_ADDRESSES))));
                     requests.spawn(async move {
                         let mut result = Core::execute(core, guard, conn, request.method, request.params).await;
                         if advertise && let Ok(result) = &mut result { crate::hooks::advertise(result); }
+                        if let (Some(announced), Ok(_)) = (announced, &result) { output.legacy.store(!announced, Ordering::Relaxed); }
                         if let Some(id) = request.id {
                             output.send(match result {
                                 Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),

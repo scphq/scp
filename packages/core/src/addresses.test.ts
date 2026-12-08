@@ -10,6 +10,8 @@ test("a connection without local_addresses reads local addresses as me/, other a
       note: "local/x",
       peek: "local",
       relay: "local/relay",
+      unread: { "local/lead": 1 },
+      id: "local/x",
     }),
   ).toEqual({
     endpoint: { address: "me/lead", parent: "me/", remote: "acme/box/a" },
@@ -18,6 +20,8 @@ test("a connection without local_addresses reads local addresses as me/, other a
     note: "local/x",
     peek: "local",
     relay: "me/relay",
+    unread: { "me/lead": 1 },
+    id: "local/x",
   })
 })
 

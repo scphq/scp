@@ -291,7 +291,7 @@ fn hook_runs_in_process() {
         let mut reader = BufReader::new(stream);
         assert_eq!(
             line(&mut reader)["params"],
-            json!({"protocol":"scp/1","observe":true})
+            json!({"protocol":"scp/1","capabilities":["local_addresses"],"observe":true})
         );
         send(
             &mut reader,

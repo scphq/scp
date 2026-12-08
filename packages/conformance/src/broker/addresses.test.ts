@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { brokerSuite, test } from "./suite";
+import { waitFor } from "../targets";
 import { refusal } from "./wire";
 
 type Sent = { deliveries: { address: string }[] };
@@ -22,6 +23,11 @@ brokerSuite("broker addresses", (start) => {
     await lead.request("send", { to: "me/old", body: "back to local/old" });
     const back = await legacy.request<{ messages: { from: { address: string }; body: { text: string } }[] }>("inbox");
     expect(back.messages[0]).toMatchObject({ from: { address: "me/lead" }, body: { text: "back to local/old" } });
+    legacy.raw(`${JSON.stringify({ jsonrpc: "2.0", id: "local/lead", method: "whoami", params: {} })}\n`);
+    await waitFor(() => legacy.frames.find((frame) => frame.id === "local/lead"), "a response under the request's own id");
+    const fresh = await broker.agent("fresh");
+    expect(await refusal(fresh.request("hello", { protocol: "scp/1", capabilities: [], claim: { handle: "fresh" } }))).toBe("invalid_params");
+    expect(await fresh.request("whoami")).toMatchObject({ address: "local/fresh" });
     const observer = await broker.wire();
     await observer.request("hello", { protocol: "scp/1", observe: true });
     expect((await observer.request<{ endpoints: View[] }>("list", { all: true })).endpoints.map((e) => e.address)).toContain("me/lead");

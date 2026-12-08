@@ -281,16 +281,33 @@ export function withoutLocal(address: string): string {
 export const LOCAL_ADDRESSES = "local_addresses"
 
 const RENDERED_LOCAL = /^local\/([a-z0-9_][a-z0-9._-]{0,127})?$/
-/** members whose string value is free text, never an address a client parses */
-const FREE_TEXT = new Set(["text", "body", "note", "title", "now", "summary", "prompt", "detail", "reason", "message", "context", "output", "stderr", "attach"])
+/** members whose string value is free text or an opaque id, never an address a client parses */
+const FREE_TEXT = new Set([
+  "id",
+  "text",
+  "body",
+  "note",
+  "title",
+  "now",
+  "summary",
+  "prompt",
+  "detail",
+  "reason",
+  "message",
+  "context",
+  "output",
+  "stderr",
+  "attach",
+])
+const legacyAddress = (text: string): string => (RENDERED_LOCAL.test(text) ? `me/${text.slice(6)}` : text)
 
-/** `value` as a connection without {@link LOCAL_ADDRESSES} reads it: every local address `local/<handle>` and `local/` as `me/`, free text untouched */
+/** `value` as a connection without {@link LOCAL_ADDRESSES} reads it: every local address `local/<handle>` and `local/`, as a value or a key, as `me/`; free text and ids untouched */
 export function legacyAddresses(value: unknown): unknown {
-  if (typeof value === "string") return RENDERED_LOCAL.test(value) ? `me/${value.slice(6)}` : value
+  if (typeof value === "string") return legacyAddress(value)
   if (Array.isArray(value)) return value.map(legacyAddresses)
   if (typeof value !== "object" || value === null) return value
   return Object.fromEntries(
-    Object.entries(value).map(([key, member]) => [key, typeof member === "string" && FREE_TEXT.has(key) ? member : legacyAddresses(member)]),
+    Object.entries(value).map(([key, member]) => [legacyAddress(key), typeof member === "string" && FREE_TEXT.has(key) ? member : legacyAddresses(member)]),
   )
 }
 

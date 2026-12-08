@@ -57,10 +57,10 @@ pub fn without_local(address: &str) -> &str {
 /// The client capability of a connection that reads `local/` addresses; a connection without it gets them as `me/`.
 pub const LOCAL_ADDRESSES: &str = "local_addresses";
 
-/// Members whose string value is free text, never an address a client parses.
-const FREE_TEXT: [&str; 14] = [
-    "text", "body", "note", "title", "now", "summary", "prompt", "detail", "reason", "message",
-    "context", "output", "stderr", "attach",
+/// Members whose string value is free text or an opaque id, never an address a client parses.
+const FREE_TEXT: [&str; 15] = [
+    "id", "text", "body", "note", "title", "now", "summary", "prompt", "detail", "reason",
+    "message", "context", "output", "stderr", "attach",
 ];
 
 fn rendered_local(text: &str) -> bool {
@@ -76,17 +76,25 @@ fn rendered_local(text: &str) -> bool {
     })
 }
 
-/// `value` as a connection without [`LOCAL_ADDRESSES`] reads it: every local address `local/<handle>` and `local/` as `me/`, free text untouched.
+/// `value` as a connection without [`LOCAL_ADDRESSES`] reads it: every local address `local/<handle>` and `local/`, as a value or a key, as `me/`; free text and ids untouched.
 pub fn legacy_addresses(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::String(text) if rendered_local(text) => *text = format!("me/{}", &text[6..]),
         Value::Array(items) => items.iter_mut().for_each(legacy_addresses),
         Value::Object(members) => {
-            for (key, member) in members.iter_mut() {
+            let renamed = members.keys().any(|key| rendered_local(key));
+            let taken = std::mem::take(members);
+            for (key, mut member) in taken {
                 if !(member.is_string() && FREE_TEXT.contains(&key.as_str())) {
-                    legacy_addresses(member);
+                    legacy_addresses(&mut member);
                 }
+                let key = if renamed && rendered_local(&key) {
+                    format!("me/{}", &key[6..])
+                } else {
+                    key
+                };
+                members.insert(key, member);
             }
         }
         _ => {}
@@ -320,6 +328,8 @@ mod tests {
             "note": "local/x",
             "peek": "local",
             "relay": "local/relay",
+            "unread": {"local/lead": 1},
+            "id": "local/x",
         });
         legacy_addresses(&mut value);
         assert_eq!(
@@ -331,6 +341,8 @@ mod tests {
                 "note": "local/x",
                 "peek": "local",
                 "relay": "me/relay",
+                "unread": {"me/lead": 1},
+                "id": "local/x",
             })
         );
     }

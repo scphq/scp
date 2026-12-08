@@ -70,7 +70,10 @@ fn handshake(listener: UnixListener) -> BufReader<UnixStream> {
         .unwrap();
     let mut reader = BufReader::new(stream);
     let hello = line(&mut reader);
-    assert_eq!(hello["params"], json!({"protocol":"scp/1","observe":true}));
+    assert_eq!(
+        hello["params"],
+        json!({"protocol":"scp/1","capabilities":["local_addresses"],"observe":true})
+    );
     send(
         &mut reader,
         json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":["hook"]}}),
