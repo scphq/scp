@@ -136,7 +136,8 @@ for (const name of targetNames) {
               (error: { code?: string }) => error.code ?? "error",
             );
           await waitFor(async () => (await code(client.request("topic_create", { topic: "acme/#compat", open: "org" }))) === "ok", "topic created");
-          expect(await code(client.request("topic_add", { topic: "acme/#compat", endpoint: oldName }))).toBe("not_found");
+          // a fixture on the native broker runs the current one under the pinned CLI, so the hub knows its agents and refuses for want of authority
+          expect(await code(client.request("topic_add", { topic: "acme/#compat", endpoint: oldName }))).toBe(old.native ? "scope_refused" : "not_found");
           const sent = await client.request<{ id: string; reached: number; refused: number }>("publish", { topic: "acme/#compat", body: "new only" });
           expect(sent).toMatchObject({ reached: 0, refused: 0 });
           await Bun.sleep(1000);

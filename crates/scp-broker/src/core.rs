@@ -35,6 +35,8 @@ pub struct Core {
     pub runners: Arc<crate::runners::Service>,
     pub runner_job: Option<crate::runners::Job>,
     pub hub_job: Option<crate::bridge::HubJob>,
+    /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
+    pub(crate) audience: Option<std::collections::HashSet<String>>,
 }
 
 impl Core {
@@ -104,6 +106,7 @@ impl Core {
             runners,
             runner_job: None,
             hub_job: None,
+            audience: None,
         };
         core.load_policy().await?;
         core.hibernate_held(None).await?;
@@ -657,9 +660,12 @@ impl Core {
         let defer = matches!(method, "send" | "ask" | "adopt" | "publish");
         let mut round = 0;
         let mut charged = Vec::new();
+        let mut audience = None;
         loop {
             guard.judge.begin_round(defer, std::mem::take(&mut charged));
+            guard.audience = audience.take();
             let result = guard.dispatch(conn, method, params).await;
+            audience = guard.audience.take();
             charged = guard.judge.take_charged();
             let calls = guard.judge.take_pending();
             let shadow = guard.judge.shadow.take();
@@ -837,6 +843,7 @@ impl Core {
             runners: self.runners.clone(),
             runner_job: None,
             hub_job: None,
+            audience: None,
         }))
     }
 }

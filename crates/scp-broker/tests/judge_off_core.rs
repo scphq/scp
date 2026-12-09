@@ -276,7 +276,7 @@ async fn a_send_judged_again_is_charged_against_the_budget_as_it_stands_at_commi
 }
 
 #[tokio::test]
-async fn a_publish_is_judged_with_the_core_free_and_again_for_a_boundary_a_late_subscriber_adds() {
+async fn a_publish_is_judged_with_the_core_free_and_refuses_a_late_subscriber_across_a_boundary() {
     let (mut test, gated) = setup(
         json!({"rules":[],"judge":{"mode":"enforce","boundaries":[{"to":"ep:recipient"},{"to":"ep:outsider"}]}}),
     )
@@ -316,14 +316,14 @@ async fn a_publish_is_judged_with_the_core_free_and_again_for_a_boundary_a_late_
         .await
         .expect("task")
         .expect("subscribed");
-    gated.release.add_permits(2);
+    gated.release.add_permits(1);
     let sent = publishing.await.expect("task").expect("published");
+    assert_eq!(sent["reached"], 1, "{sent}");
     assert_eq!(
-        (&sent["reached"], &sent["refused"]),
-        (&json!(2), &json!(0)),
-        "{sent}"
+        sent["refusals"],
+        json!([{"address":"local/outsider","code":"judge_refused"}])
     );
-    assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
     assert_eq!(unread(store.as_ref()).await, 1);
     done(shared, store, dir).await;
 }

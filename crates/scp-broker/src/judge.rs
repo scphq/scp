@@ -132,7 +132,11 @@ impl Core {
         for value in addresses {
             let value = value.trim();
             let rows = if scp_core::topic::is_topic(value) {
-                self.topic_reach(sender, value, unverified).await?
+                let mut reach = self.topic_reach(sender, value, unverified).await?;
+                if let Some(audience) = &self.audience {
+                    reach.retain(|row| text(row, "id").is_some_and(|id| audience.contains(id)));
+                }
+                reach
             } else if value.starts_with("group:") || value == "tree:children" {
                 self.expand(sender, value, parent.as_ref()).await?
             } else {

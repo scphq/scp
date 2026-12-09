@@ -988,11 +988,6 @@ impl Core {
         after: i64,
         now: i64,
     ) -> Result<usize, RpcError> {
-        let enforced = self
-            .judge
-            .policy
-            .clone()
-            .filter(|policy| policy["mode"] == "enforce");
         let id = row_id(row);
         let mut replayed = 0;
         let retained = self
@@ -1017,12 +1012,7 @@ impl Core {
             {
                 continue;
             }
-            if let Some(policy) = &enforced
-                && !self
-                    .judge_boundaries(policy, sender, &[id.to_owned()])
-                    .await?
-                    .is_empty()
-            {
+            if self.crosses(sender, id).await? {
                 continue;
             }
             let message_id = row_id(&message);
@@ -1204,7 +1194,7 @@ impl Core {
     }
 
     /// the unmuted subscribers but `sender`, after a prune
-    async fn audience<'w>(
+    async fn unmuted<'w>(
         &self,
         world: &'w World,
         topic: &Topic,
@@ -1231,7 +1221,7 @@ impl Core {
             .seen_topic(&world, sender, Some(&json!(address)))
             .await?;
         Ok(self
-            .audience(&world, &topic, sender)
+            .unmuted(&world, &topic, sender)
             .await?
             .into_iter()
             .filter(|row| {
@@ -1241,6 +1231,29 @@ impl Core {
             })
             .cloned()
             .collect())
+    }
+
+    /// whether `to` joined after the judge read the publish's audience, across a boundary it enforces
+    async fn unjudged(&self, sender: &Row, to: &str) -> Result<bool, RpcError> {
+        if self
+            .audience
+            .as_ref()
+            .is_none_or(|audience| audience.contains(to))
+        {
+            return Ok(false);
+        }
+        self.crosses(sender, to).await
+    }
+
+    /// whether the judge enforces a boundary between `sender` and `to`
+    async fn crosses(&self, sender: &Row, to: &str) -> Result<bool, RpcError> {
+        match &self.judge.policy {
+            Some(policy) if policy["mode"] == "enforce" => Ok(!self
+                .judge_boundaries(policy, sender, &[to.to_owned()])
+                .await?
+                .is_empty()),
+            _ => Ok(false),
+        }
     }
 
     /// per recipient, the first check a publish from `sender` fails: pair pause, burst, pair rates, policy, inbox capacity
@@ -1402,9 +1415,10 @@ impl Core {
             _ => Origin::default(),
         };
         let sender = self.must_endpoint(&from).await?;
-        let world = self.world().await?;
-        self.seen_topic(&world, &sender, params.get("topic"))
-            .await?;
+        let reach = self.topic_reach(&sender, named, origin.unverified).await?;
+        if self.audience.is_none() {
+            self.audience = Some(reach.iter().map(|row| row_id(row).to_owned()).collect());
+        }
         let result = self.judged_send(&from, &send, origin).await?;
         Ok(publish_wire(result, named))
     }
@@ -1540,16 +1554,22 @@ impl Core {
 
         let mut refusals: Vec<(&Row, ErrorCode)> = Vec::new();
         let mut reachable = Vec::new();
-        for row in self.audience(&world, &topic, &sender).await? {
-            if world
-                .refusal(from, row_id(row), unverified, false)
-                .is_none()
-            {
-                reachable.push(row);
-            } else if agent && world.authority(from, row_id(row)) {
-                refusals.push((row, ErrorCode::ScopeRefused));
+        for row in self.unmuted(&world, &topic, &sender).await? {
+            let to = row_id(row);
+            if world.refusal(from, to, unverified, false).is_some() {
+                let known = agent && world.authority(from, to);
+                refusals.push((
+                    row,
+                    if known {
+                        ErrorCode::ScopeRefused
+                    } else {
+                        ErrorCode::NotFound
+                    },
+                ));
+            } else if self.unjudged(&sender, to).await? {
+                refusals.push((row, ErrorCode::JudgeRefused));
             } else {
-                refusals.push((row, ErrorCode::NotFound));
+                reachable.push(row);
             }
         }
         let checked = self
@@ -1781,7 +1801,6 @@ impl Core {
                     ),
                 ));
             }
-            request["hop_floor"] = json!(self.causal_hop(&from).await?);
         }
         if let Mode::Human { tty } = connection.mode {
             request["tty"] = json!(tty);

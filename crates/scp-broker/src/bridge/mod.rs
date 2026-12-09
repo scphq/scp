@@ -86,7 +86,7 @@ impl HubJob {
                 bridge,
                 request,
                 then,
-            } => match (bridge.topic_forward(request).await, then) {
+            } => match (topic_call(core, &bridge, request, &then).await, then) {
                 (Ok(answer), TopicAnswer::Plain) => Ok(answer),
                 (Ok(answer), TopicAnswer::Listed(mut topics)) => {
                     topics.extend(answer["topics"].as_array().into_iter().flatten().cloned());
@@ -108,6 +108,20 @@ impl HubJob {
             },
         }
     }
+}
+
+/// a topic call once the outbox is sent; a publish takes the hop its sender's mail gives it then
+async fn topic_call(
+    core: &SharedCore,
+    bridge: &Bridge,
+    mut request: Value,
+    then: &TopicAnswer,
+) -> Result<Value, RpcError> {
+    bridge.outbox_flushed().await?;
+    if let TopicAnswer::Published { from, .. } = then {
+        request["hop_floor"] = json!(core.lock().await.causal_hop(from).await?);
+    }
+    bridge.topic_forward(request).await
 }
 
 struct Others {

@@ -927,8 +927,8 @@ impl Bridge {
         self.link().topics
     }
 
-    /// a method on a global topic, once the outbox it must not overtake is sent; never call it holding the core
-    pub async fn topic_forward(&self, request: Value) -> Result<Value, RpcError> {
+    /// waits until the outbox, which a topic call must not overtake, is sent; never call it holding the core
+    pub async fn outbox_flushed(&self) -> Result<(), RpcError> {
         loop {
             let (connected, flushing) = {
                 let link = self.link();
@@ -938,10 +938,14 @@ impl Bridge {
                 return Err(self.unavailable());
             }
             if !flushing {
-                break;
+                return Ok(());
             }
             tokio::time::sleep(FLUSH_POLL).await;
         }
+    }
+
+    /// a method on a global topic; never call it holding the core
+    pub async fn topic_forward(&self, request: Value) -> Result<Value, RpcError> {
         self.request("topic_forward", request)
             .await
             .map_err(|f| f.error)
