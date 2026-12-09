@@ -1,9 +1,7 @@
 //! Topics (SPEC section 20): local ones kept, opened and fanned out here, global ones sent to the hub once the core is released.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
-use regex::Regex;
 use scp_core::protocol::{CLI_NAME, ErrorCode, LIMITS};
 use scp_core::topic::{TopicRef, is_topic, narrows, parse};
 use serde_json::{Map, Value, json};
@@ -167,15 +165,11 @@ fn local(row: &Row) -> bool {
     matches!(kind_of(row), "agent" | "human") && Core::is_local_row(row) && !is_gone(row)
 }
 
-/// whether `text` names a topic `viewer` may not see
-pub(crate) fn names_hidden(world: &World, topics: &[Topic], viewer: &str, text: &str) -> bool {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    let pattern = PATTERN.get_or_init(|| {
-        Regex::new(r"(?:[A-Za-z0-9._-]+/)?#[a-z0-9][a-z0-9._-]{0,62}").expect("constant pattern")
-    });
-    pattern
-        .find_iter(text)
-        .any(|found| !shown(world, topics, viewer, found.as_str()))
+/// whether an audit row's `detail` is about a topic `viewer` may not see: its writer records that topic in `detail.topic`
+pub(crate) fn about_hidden(world: &World, topics: &[Topic], viewer: &str, detail: &Value) -> bool {
+    detail["topic"]
+        .as_str()
+        .is_some_and(|address| !shown(world, topics, viewer, address))
 }
 
 fn shown(world: &World, topics: &[Topic], viewer: &str, address: &str) -> bool {
@@ -480,7 +474,16 @@ impl Core {
         let target = params
             .get("topic")
             .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
-        self.need_tty(&actor, &me, target).await?;
+        if matches!(actor, Actor::Human { tty: false }) {
+            return Err(self
+                .refused(
+                    &actor,
+                    &me,
+                    json!({"target": target, "topic": target, "reason": "no terminal"}),
+                    "only the human at a terminal sets caps, grants, groups and admins",
+                )
+                .await);
+        }
         match method {
             "topic_create" => self.topic_create(&actor, &me, params).await,
             "topic_add" => self.topic_add(&actor, &me, params).await,
@@ -500,7 +503,7 @@ impl Core {
         self.refused(
             actor,
             me,
-            json!({"target": target, "reason": reason}),
+            json!({"target": target, "topic": target, "reason": reason}),
             &message,
         )
         .await
@@ -607,7 +610,7 @@ impl Core {
             self.refused(
                 actor,
                 me,
-                json!({"target": named, "endpoint": shown, "reason": reason}),
+                json!({"target": named, "topic": named, "endpoint": shown, "reason": reason}),
                 &message,
             )
             .await
@@ -1471,7 +1474,7 @@ impl Core {
                     ErrorCode::ScopeRefused,
                     format!("{named} is publish-restricted: only its owner, the owner's ancestors and members added with publish post to it"),
                     None,
-                    json!({}),
+                    json!({"topic": named}),
                 )
                 .await?);
         }
@@ -1536,6 +1539,7 @@ impl Core {
                 sender: &sender,
                 recipients: &[],
                 addressed: &addressed,
+                topic: Some(&named),
                 thread: &thread,
                 hop,
                 has_parent: false,
@@ -1547,7 +1551,8 @@ impl Core {
         .await?;
         let agent = kind_of(&sender) == "agent";
         if agent {
-            self.tree_guard(&sender, 1, now, &addressed).await?;
+            self.tree_guard(&sender, 1, now, &addressed, Some(&named))
+                .await?;
         }
         let rate_key = topic.rate_key();
         self.topic_rate(from, &rate_key, &named, now).await?;

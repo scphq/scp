@@ -28,11 +28,21 @@ fn retry_after(first: Option<i64>, window_s: i64, now: i64) -> i64 {
     ceil_s(first.unwrap_or(now) + window_s * 1000 - now).max(1)
 }
 
+/// a refusal's audit detail, with the topic it is about
+fn about(topic: Option<&str>, mut detail: Value) -> Value {
+    if let Some(topic) = topic {
+        detail["topic"] = json!(topic);
+    }
+    detail
+}
+
 /// What a send asks of the guards: the sender, its resolved recipients and the facts each check needs.
 pub struct SendGuard<'a> {
     pub sender: &'a Row,
     pub recipients: &'a [Row],
     pub addressed: &'a [String],
+    /// the topic a publish goes to
+    pub topic: Option<&'a str>,
     pub thread: &'a str,
     pub hop: i64,
     pub has_parent: bool,
@@ -134,7 +144,7 @@ impl Core {
                     ErrorCode::LoopGuard,
                     format!("{chain} (limit {hop_max}): agents may be answering each other in a loop; stop and report to your user"),
                     None,
-                    json!({"to": guard.addressed, "hop": guard.hop, "limit": hop_max, "thread": guard.thread}),
+                    about(guard.topic, json!({"to": guard.addressed, "hop": guard.hop, "limit": hop_max, "thread": guard.thread})),
                 )
                 .await?);
         }
@@ -152,7 +162,7 @@ impl Core {
                         ErrorCode::LoopGuard,
                         format!("thread {} reached {thread_max} messages", guard.thread),
                         None,
-                        json!({"to": guard.addressed, "limit": thread_max, "thread": guard.thread}),
+                        about(guard.topic, json!({"to": guard.addressed, "limit": thread_max, "thread": guard.thread})),
                     )
                     .await?);
             }
@@ -175,7 +185,10 @@ impl Core {
                         ErrorCode::RateLimited,
                         format!("{per_day} messages in the last day"),
                         Some(3600),
-                        json!({"to": guard.addressed, "limit": per_day, "window_s": 86_400}),
+                        about(
+                            guard.topic,
+                            json!({"to": guard.addressed, "limit": per_day, "window_s": 86_400}),
+                        ),
                     )
                     .await?);
             }
@@ -221,7 +234,7 @@ impl Core {
             0
         };
         if tree_sends > 0 {
-            self.tree_guard(guard.sender, tree_sends, now, guard.addressed)
+            self.tree_guard(guard.sender, tree_sends, now, guard.addressed, guard.topic)
                 .await?;
         }
         if let Some(per_minute) = self.rate("groupPerMinute") {
@@ -339,7 +352,7 @@ impl Core {
                 ErrorCode::RateLimited,
                 format!("{limit} messages to {name} in 60 s"),
                 Some(retry_after(first_at, 60, now)),
-                json!({"to": [name], "limit": limit, "window_s": 60}),
+                json!({"to": [name], "topic": name, "limit": limit, "window_s": 60}),
             )
             .await?)
     }
@@ -358,6 +371,7 @@ impl Core {
         sends: i64,
         now: i64,
         to: &[String],
+        topic: Option<&str>,
     ) -> Result<(), RpcError> {
         let from = text(sender, "id").unwrap_or_default();
         let tree = Self::tree_of(sender);
@@ -377,7 +391,7 @@ impl Core {
                     ErrorCode::LoopGuard,
                     format!("the tree of {name} is paused: it sent too many messages; only the human can be messaged"),
                     Some(ceil_s(until - now)),
-                    json!({"to": to, "tree": name, "until": timestamp(until)}),
+                    about(topic, json!({"to": to, "tree": name, "until": timestamp(until)})),
                 )
                 .await?);
         }
@@ -445,7 +459,10 @@ impl Core {
                     "the tree of {name} sent too many messages and is paused for {minutes} minutes"
                 ),
                 Some(pause),
-                json!({"to": to, "tree": name, "limit": limit, "window_s": window}),
+                about(
+                    topic,
+                    json!({"to": to, "tree": name, "limit": limit, "window_s": window}),
+                ),
             )
             .await?)
     }

@@ -365,6 +365,24 @@ brokerSuite("broker topics", (start) => {
     expect(JSON.stringify(await la.request("log", { limit: 100 }))).toContain("#secret");
   });
 
+  test("text like #123 hides no audit row from a scoped viewer, while every row about a private topic stays hidden", async () => {
+    const broker = await start({ limits: { topicPerMinute: 1, threadMax: 1 } });
+    const { main, la, wa } = await fleet(broker);
+    const lb = await placed(broker, "lb", 400, [100]);
+    await la.request("title", { text: "fix #123, paint it #fff, see repo/#45" });
+    await la.request("topic_create", { topic: "#hush", subscribe: false });
+    expect(await refusal(wa.request("topic_open", { topic: "#hush", to: "org" }))).toBe("scope_refused");
+    await publish(la, "#hush", "one", { thread: "thr_hush" });
+    expect(await refusal(publish(la, "#hush", "two", { thread: "thr_hush" }))).toBe("loop_guard");
+    expect(await refusal(publish(la, "#hush", "three"))).toBe("rate_limited");
+    expect(await refusal((await broker.human(false)).request("topic_open", { topic: "#hush", to: "org" }))).toBe("scope_refused");
+    for (const viewer of [main, lb]) {
+      const { rows } = await viewer.request<{ rows: { event: string; detail: { title?: string } }[] }>("log", { limit: 200 });
+      expect(rows.find((r) => r.event === "title")?.detail.title).toBe("fix #123, paint it #fff, see repo/#45");
+      expect(JSON.stringify(rows).includes("#hush")).toBe(viewer === main);
+    }
+  });
+
   test("replayed messages count toward the pair limits as they are delivered", async () => {
     const broker = await start({ limits: { pairPerMinute: 1 } });
     const { main, wa } = await fleet(broker);

@@ -909,6 +909,7 @@ impl Core {
                 sender: &sender,
                 recipients: &recipients,
                 addressed: &addressed,
+                topic: None,
                 thread: &thread,
                 hop,
                 has_parent: parent.is_some(),

@@ -131,9 +131,9 @@ impl AccountHub {
                     let mut seen = HashMap::new();
                     let mut kept = Vec::with_capacity(rows.len());
                     for event in rows {
-                        let text = json!([event.reference, event.detail]).to_string();
+                        let detail = event_view(&event)["detail"].take();
                         if self
-                            .topic_names_shown(viewer, &text, &live, &mut seen)
+                            .topic_row_shown(viewer, &detail, &live, &mut seen)
                             .await?
                         {
                             kept.push(event);

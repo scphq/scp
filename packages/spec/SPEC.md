@@ -1810,7 +1810,7 @@ The result:
 
 Muted subscribers are counted in none of `reached`, `queued` and `refused`.
 
-Each delivery is an ordinary inbox message: `from` is the publisher, `to` and `via` are the topic address. A topic delivery carries no `relation`, so a publish is never a parent directive. A reply goes to the publisher alone, by the reply grant of section 10.4, never to the topic. A broker's `fleet` `message` event for a publish carries `via` to a watcher that may see the topic; to any other it goes without. Audit rows naming a topic are shown only to those who may see it.
+Each delivery is an ordinary inbox message: `from` is the publisher, `to` and `via` are the topic address. A topic delivery carries no `relation`, so a publish is never a parent directive. A reply goes to the publisher alone, by the reply grant of section 10.4, never to the topic. A broker's `fleet` `message` event for a publish carries `via` to a watcher that may see the topic; to any other it goes without. An audit row about a topic names it in its detail's `topic` and is shown only to those who may see that topic; text elsewhere in a row, such as `#123` in a title, names no topic.
 
 ### 20.5 Methods
 

@@ -354,39 +354,30 @@ impl AccountHub {
         Ok(())
     }
 
-    /// Whether every topic address in `text` names a topic `viewer` may see: one it is admitted to or stewards.
-    pub(super) async fn topic_names_shown(
+    /// Whether an audit row with this `detail` is about no topic, or one `viewer` is admitted to or stewards: its writer records the
+    /// topic in `detail.topic`.
+    pub(super) async fn topic_row_shown(
         &self,
         viewer: &Endpoint,
-        text: &str,
+        detail: &Value,
         rows: &[Endpoint],
         seen: &mut HashMap<String, bool>,
     ) -> Result<bool> {
-        static TOPIC_IN_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?:[A-Za-z0-9._-]+/)?#[a-z0-9][a-z0-9._-]{0,62}")
-                .expect("valid pattern")
-        });
-        for found in TOPIC_IN_TEXT.find_iter(text) {
-            let address = found.as_str();
-            if let Some(&shown) = seen.get(address) {
-                if !shown {
-                    return Ok(false);
-                }
-                continue;
-            }
-            let topic = match self.topic_name(&json!(address)) {
-                Ok(name) => self.topic_load(&name).await?,
-                Err(_) => None,
-            };
-            let shown = topic.is_some_and(|t| {
-                Self::topic_admits(&t, viewer, rows, true) || Self::topic_steward(&t, viewer, rows)
-            });
-            seen.insert(address.to_owned(), shown);
-            if !shown {
-                return Ok(false);
-            }
+        let Some(address) = detail["topic"].as_str() else {
+            return Ok(true);
+        };
+        if let Some(&shown) = seen.get(address) {
+            return Ok(shown);
         }
-        Ok(true)
+        let topic = match self.topic_name(&detail["topic"]) {
+            Ok(name) => self.topic_load(&name).await?,
+            Err(_) => None,
+        };
+        let shown = topic.is_some_and(|t| {
+            Self::topic_admits(&t, viewer, rows, true) || Self::topic_steward(&t, viewer, rows)
+        });
+        seen.insert(address.to_owned(), shown);
+        Ok(shown)
     }
 
     /// A topic method other than publish, as the actor.

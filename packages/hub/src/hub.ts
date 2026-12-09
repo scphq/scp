@@ -1405,14 +1405,15 @@ export class RelayHub {
         conn.watching = true
         this.save(socket)
         return core.snapshot({ activity: 20 })
-      case "log":
+      case "log": {
         // no hosted connection is a verified human at a terminal: judge rows lose their reason and kinds (the dashboard shows them)
+        const audited = core.log({ since: params.since as number | undefined, limit: params.limit as number | undefined })
         return {
-          rows: core
-            .log({ since: params.since as number | undefined, limit: params.limit as number | undefined })
-            .filter((row) => !me || core.topicNamesShown(me, JSON.stringify([row.ref, row.detail])))
-            .map((row) => (row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row)),
+          rows: (me ? core.topicRowsFor(me, audited) : audited).map((row) =>
+            row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row,
+          ),
         }
+      }
       case "topics":
         if (!me && this.deps.topics !== false) return core.topics(null, { topic: params.topic })
         break

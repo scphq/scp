@@ -277,8 +277,10 @@ describe.each(targetNames)("%s hub topics", (name) => {
       const client = await Wire.connect(target.url, token);
       try {
         await client.hello({ machine: "laptop", claim: { handle: "cli", harness: "cli" } });
+        await client.result("title", { text: "fix #123" });
         const text = JSON.stringify((await client.result<{ rows: unknown[] }>("log", { limit: 1000 })).rows);
         expect(text).toContain("#shared");
+        expect(text).toContain("fix #123");
         expect(text).not.toContain("#secret");
       } finally {
         await client.close();

@@ -404,11 +404,11 @@ impl Core {
                 if !listed
                     || mentions_hidden(world, shown, &reference)
                     || mentions_hidden(world, shown, &detail)
-                    || crate::topics::names_hidden(
+                    || crate::topics::about_hidden(
                         world,
                         &entries,
                         viewer.unwrap_or_default(),
-                        &json!([reference, detail]).to_string(),
+                        &detail,
                     )
                 {
                     continue;

@@ -110,8 +110,6 @@ const REFUSAL_DEDUPE_S = 60
 /** the noise rows one sweep deletes at most, so a backlog drains over several sweeps instead of stalling one */
 const NOISE_PRUNE_ROWS = 5000
 const SQL_NOW_MS = `CAST(strftime('%s', 'now') AS INTEGER) * 1000`
-/** a topic address inside audit text: an optional user or org part, then `#<name>` */
-const TOPIC_IN_TEXT = /(?:[A-Za-z0-9._-]+\/)?#[a-z0-9][a-z0-9._-]{0,62}/g
 /** how long a retried publish waits for its first try to reach other accounts' subscribers; past it, those it never confirmed count as refused */
 const PUBLISH_SETTLE_MS = 600_000
 const NOISE_SQL = NOISE_EVENTS.map((event) => `'${event}'`).join(", ")
@@ -3611,6 +3609,7 @@ export class RelayCore {
     requestedThread: string | null,
     now: number,
     addressed: string[],
+    about: { topic?: string } = {},
   ): { thread: string; hop: number } {
     const from = sender.id
     const thread = parent?.thread ?? requestedThread ?? newId("thr", now)
@@ -3625,6 +3624,7 @@ export class RelayCore {
         undefined,
         {
           to: addressed,
+          ...about,
           hop,
           limit: this.rates.hopMax,
           thread,
@@ -3636,6 +3636,7 @@ export class RelayCore {
     if (inThread >= this.rates.threadMax)
       throw this.refuse(from, "loop_guard", `thread ${thread} reached ${this.rates.threadMax} messages`, undefined, {
         to: addressed,
+        ...about,
         limit: this.rates.threadMax,
         thread,
       })
@@ -3659,6 +3660,7 @@ export class RelayCore {
     if (today >= this.rates.userPerDay)
       throw this.refuse(from, "rate_limited", `${this.rates.userPerDay} messages in the last day`, 3600, {
         to: addressed,
+        ...about,
         limit: this.rates.userPerDay,
         window_s: 86_400,
       })
@@ -4864,7 +4866,7 @@ export class RelayCore {
       if (Array.isArray(value)) return value.some(hidden)
       return typeof value === "object" && value !== null && Object.values(value).some(hidden)
     }
-    return (forward ? rows : rows.reverse())
+    const listed = (forward ? rows : rows.reverse())
       .map((row) => ({
         id: row.id,
         at: iso(row.at)!,
@@ -4874,8 +4876,8 @@ export class RelayCore {
         detail: JSON.parse(row.detail) as Record<string, unknown>,
       }))
       .filter((row) => !seen || (row.endpoint !== null && seen.has(row.endpoint) && !hidden(row.ref) && !hidden(row.detail)))
-      .filter((row) => options.viewer === undefined || this.topicNamesShown(options.viewer, JSON.stringify([row.ref, row.detail])))
-      .map((row) => (seen && row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row))
+    const visible = options.viewer === undefined ? listed : this.topicRowsFor(options.viewer, listed)
+    return visible.map((row) => (seen && row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row))
   }
 
   /** drops what expired: deliveries, message bodies past their grace, old guard state and old audit rows */
@@ -6795,12 +6797,12 @@ export class RelayCore {
   }
 
   /** the human's powers need a terminal: without one, a claim to be the human is any local process's */
-  private needTerminal(actor: ScopeActor, me: EndpointRow, target: unknown): void {
+  private needTerminal(actor: ScopeActor, me: EndpointRow, target: unknown, topic = false): void {
     if (actor.kind !== "human" || actor.tty) return
     throw this.scopeRefused(
       actor,
       me,
-      { target: target === undefined ? null : String(target), reason: "no terminal" },
+      { target: target === undefined ? null : String(target), ...(topic ? { topic: String(target) } : {}), reason: "no terminal" },
       "only the human at a terminal sets caps, grants, groups and admins",
     )
   }
@@ -7267,7 +7269,7 @@ export class RelayCore {
   }
 
   /** the per-tree circuit breaker: a paused tree sends only to the human; past the caps it pauses, and the human and the root are told */
-  private treeGuard(sender: EndpointRow, tree: string, sends: number, now: number, to: string[]): void {
+  private treeGuard(sender: EndpointRow, tree: string, sends: number, now: number, to: string[], about: { topic?: string } = {}): void {
     const pair = `tree:${tree}`
     const root = this.byId(tree)
     const name = root ? this.address(root) : tree
@@ -7280,6 +7282,7 @@ export class RelayCore {
         Math.ceil((blocked.until - now) / 1000),
         {
           to,
+          ...about,
           tree: name,
           until: iso(blocked.until),
         },
@@ -7303,6 +7306,7 @@ export class RelayCore {
       this.rates.treePauseS,
       {
         to,
+        ...about,
         tree: name,
         limit: minute + sends > this.rates.treePerMinute ? this.rates.treePerMinute : this.rates.treePerHour,
         window_s: minute + sends > this.rates.treePerMinute ? 60 : 3600,
@@ -7416,9 +7420,14 @@ export class RelayCore {
     return rule ? `the relay policy (${rule.match}, send_to) limits whom this endpoint messages, which a global topic cannot check` : null
   }
 
-  /** whether `viewer` may see every topic `text` names */
-  topicNamesShown(viewer: string, text: string): boolean {
-    return [...text.matchAll(TOPIC_IN_TEXT)].every((match) => this.topicVisible(viewer, match[0]))
+  /** the audit rows but those about a topic `viewer` may not see: a writer records the topic a row is about in `detail.topic` */
+  topicRowsFor<T extends { detail: Record<string, unknown> }>(viewer: string, rows: T[]): T[] {
+    const known = new Map<string, boolean>()
+    return rows.filter(({ detail: { topic } }) => {
+      if (typeof topic !== "string") return true
+      if (!known.has(topic)) known.set(topic, this.topicVisible(viewer, topic))
+      return known.get(topic)!
+    })
   }
 
   /** whether `viewer` may see the topic `address` names: admitted or a steward */
@@ -7493,14 +7502,19 @@ export class RelayCore {
     self?: string,
   ): TopicView {
     const me = this.topicActor(actor, self)
-    this.needTerminal(actor, me, params.topic)
+    this.needTerminal(actor, me, params.topic, true)
     const name = this.topicName(params.topic)
     const access = params.open === undefined || params.open === false ? "private" : params.open === true ? "all" : topicAccess(params.open)
     const publish = params.publish === undefined ? "subscribers" : topicPublish(params.publish)
     const retain = this.topicRetain(params.retain ?? 0)
     if (params.subscribe !== undefined && typeof params.subscribe !== "boolean") throw new RelayError("invalid_params", "subscribe is true or false")
     if (access !== "private" && this.narrowOnly(actor))
-      throw this.scopeRefused(actor, me, { target: this.topicAddress(name), reason: "narrow-only" }, "a narrow-only actor creates only private topics")
+      throw this.scopeRefused(
+        actor,
+        me,
+        { target: this.topicAddress(name), topic: this.topicAddress(name), reason: "narrow-only" },
+        "a narrow-only actor creates only private topics",
+      )
     const grp = this.topicGroup(me, access)
     if (one(this.sql, `SELECT 1 FROM topics WHERE name = ?`, name))
       throw new RelayError("invalid_params", `topic ${this.topicAddress(name)} exists; pick another name`)
@@ -7541,12 +7555,13 @@ export class RelayCore {
     self?: string,
   ): TopicView {
     const me = this.topicActor(actor, self)
-    this.needTerminal(actor, me, params.topic)
+    this.needTerminal(actor, me, params.topic, true)
     const topic = this.seenTopic(me, params.topic)
     const target = this.topicTarget(me, params.endpoint)
     const address = this.topicAddress(topic.name)
     const steward = this.topicSteward(me, topic)
-    const refused = (reason: string, message: string) => this.scopeRefused(actor, me, { target: address, endpoint: this.address(target), reason }, message)
+    const refused = (reason: string, message: string) =>
+      this.scopeRefused(actor, me, { target: address, topic: address, endpoint: this.address(target), reason }, message)
     for (const key of ["publish", "subscribe", "remove"] as const)
       if (params[key] !== undefined && typeof params[key] !== "boolean") throw new RelayError("invalid_params", `${key} is true or false`)
     const now = this.now()
@@ -7586,11 +7601,16 @@ export class RelayCore {
 
   topicOpen(actor: ScopeActor, params: { topic?: unknown; to?: unknown; publish?: unknown; retain?: unknown }, self?: string): TopicView {
     const me = this.topicActor(actor, self)
-    this.needTerminal(actor, me, params.topic)
+    this.needTerminal(actor, me, params.topic, true)
     const topic = this.seenTopic(me, params.topic)
     const address = this.topicAddress(topic.name)
     if (!this.topicSteward(me, topic))
-      throw this.scopeRefused(actor, me, { target: address, reason: "not a steward" }, `only ${address}'s owner, its ancestors or the human change it`)
+      throw this.scopeRefused(
+        actor,
+        me,
+        { target: address, topic: address, reason: "not a steward" },
+        `only ${address}'s owner, its ancestors or the human change it`,
+      )
     if (params.to === undefined && params.publish === undefined && params.retain === undefined)
       throw new RelayError("invalid_params", "topic_open takes to, publish or retain")
     const access = params.to === undefined ? (topic.access as TopicAccess) : topicAccess(params.to)
@@ -7599,7 +7619,7 @@ export class RelayCore {
     const grp = access === topic.access ? topic.grp : this.topicGroup(me, access)
     const widens = !narrowsAccess(topic.access as TopicAccess, access) || (publish === "subscribers" && topic.publish === "restricted")
     if (widens && this.narrowOnly(actor))
-      throw this.scopeRefused(actor, me, { target: address, reason: "narrow-only" }, "a narrow-only actor only narrows a topic")
+      throw this.scopeRefused(actor, me, { target: address, topic: address, reason: "narrow-only" }, "a narrow-only actor only narrows a topic")
     return this.tx(() => {
       this.sql.all(`UPDATE topics SET access = ?, grp = ?, publish = ?, retain = ? WHERE id = ?`, access, grp, publish, retain, topic.id)
       const after = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE id = ?`, topic.id)!
@@ -7616,11 +7636,16 @@ export class RelayCore {
 
   topicRm(actor: ScopeActor, params: { topic?: unknown }, self?: string): { removed: string } {
     const me = this.topicActor(actor, self)
-    this.needTerminal(actor, me, params.topic)
+    this.needTerminal(actor, me, params.topic, true)
     const topic = this.seenTopic(me, params.topic)
     const address = this.topicAddress(topic.name)
     if (!this.topicSteward(me, topic))
-      throw this.scopeRefused(actor, me, { target: address, reason: "not a steward" }, `only ${address}'s owner, its ancestors or the human remove it`)
+      throw this.scopeRefused(
+        actor,
+        me,
+        { target: address, topic: address, reason: "not a steward" },
+        `only ${address}'s owner, its ancestors or the human remove it`,
+      )
     this.tx(() => {
       this.dropTopic(topic.id)
       this.audit("topic_rm", me.id, topic.id, { ...this.actorDetail(actor, me), topic: address })
@@ -7822,6 +7847,8 @@ export class RelayCore {
         from,
         "scope_refused",
         `${address} is publish-restricted: only its owner, the owner's ancestors and members added with publish post to it`,
+        undefined,
+        { topic: address },
       )
     }
     const requestedThread = this.threadRef(from, cleanText(params.thread, "thread", 64))
@@ -7845,9 +7872,9 @@ export class RelayCore {
         return { ...result, refused: result.refused + (waiting ?? 0), duplicate: true }
       }
     }
-    const { thread, hop } = this.chain(sender, senderTty, undefined, requestedThread, now, [address])
+    const { thread, hop } = this.chain(sender, senderTty, undefined, requestedThread, now, [address], { topic: address })
     const tree = sender.tree ?? sender.id
-    if (sender.kind === "agent") this.treeGuard(sender, tree, 1, now, [address])
+    if (sender.kind === "agent") this.treeGuard(sender, tree, 1, now, [address], { topic: address })
     if (Number.isFinite(this.rates.topicPerMinute)) {
       const recent = one<{ n: number; first: number | null }>(
         this.sql,
@@ -7861,7 +7888,7 @@ export class RelayCore {
           "rate_limited",
           `${this.rates.topicPerMinute} messages to ${address} in 60 s`,
           Math.max(1, Math.ceil(((recent.first ?? now) + 60_000 - now) / 1000)),
-          { to: [address], limit: this.rates.topicPerMinute, window_s: 60 },
+          { to: [address], topic: address, limit: this.rates.topicPerMinute, window_s: 60 },
         )
     }
     const accepted: EndpointRow[] = []
