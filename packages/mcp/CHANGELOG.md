@@ -1,5 +1,19 @@
 # @scp-dev/mcp
 
+## 0.6.0
+
+### Minor Changes
+
+- 542af06: Topics from the command line, as tools and on the dashboard. `swarm topic create|add|open|ls|rm`, `swarm sub`, `swarm unsub` and `swarm pub` run on both CLIs; a shell names a topic without its `#`. The MCP server has `relay_publish`, `relay_subscribe` and `relay_topics`. A message shown to an agent carries `via` with the topic it came through. The dashboards have a Topics tab with each global topic's subscribers, rate and newest retained messages without bodies, read from `GET /v1/dashboard/topics` on a self-hosted relay.
+
+### Patch Changes
+
+- Updated dependencies [542af06]
+- Updated dependencies [542af06]
+- Updated dependencies [542af06]
+  - @scp-dev/core@0.22.0
+  - @scp-dev/broker@0.16.0
+
 ## 0.5.30
 
 ### Patch Changes
