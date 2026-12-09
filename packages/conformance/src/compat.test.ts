@@ -125,8 +125,9 @@ for (const name of targetNames) {
         }
         await Promise.all([laptop.inbox("ada"), desk.inbox("bob")]);
       }, 60000);
-      if (variant !== "old pair" && machineBrokers) test.todo("an old broker's agents are never admitted to a topic, beside a native broker");
-      else if (variant !== "old pair")
+      const mixed = variant === "old laptop" || variant === "old desk";
+      if (mixed && machineBrokers) test.todo("an old broker's agents are never admitted to a topic, beside a native broker");
+      else if (mixed)
         test("an old broker's agents are never admitted to a topic and get no topic message", async () => {
           const [fresh, old, sender, oldName] = variant === "old laptop" ? [desk, laptop, "bob", "laptop/ada"] : [laptop, desk, "ada", "desk/bob"];
           const client = await fresh.claim(sender);
