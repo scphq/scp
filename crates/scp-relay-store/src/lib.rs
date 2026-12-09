@@ -439,6 +439,23 @@ pub trait RelayStore: Send + Sync + 'static {
         message: Message,
         inbox: XInbox,
     ) -> Result<(XInbox, bool)>;
+    /// `xinbox` with an empty `message` in each row, as admission reads it.
+    async fn xinbox_meta(&self, account_id: &str) -> Result<Vec<XInbox>>;
+    /// Count each of these endpoints' unread, unexpired deliveries that are not cross-account; missing endpoints have none.
+    async fn local_unread_counts(
+        &self,
+        account_id: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>>;
+    /// `xinsert` of one message for several endpoints, all in ONE transaction, in order, each with whether it is a duplicate. The
+    /// message may be stored already from the same sender to the same address; any other message under its id is a conflict.
+    async fn xinsert_many(
+        &self,
+        account_id: &str,
+        message: Message,
+        inboxes: Vec<XInbox>,
+    ) -> Result<Vec<(XInbox, bool)>>;
     /// Advance each endpoint's cross-account cursor over the leading requested run.
     async fn xack(
         &self,

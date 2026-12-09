@@ -995,6 +995,25 @@ impl<T: Backend> RelayStore for T {
     async fn xinbox(&self, a: &str) -> Result<Vec<XInbox>> {
         self.db().xinbox(a).await
     }
+    async fn xinbox_meta(&self, a: &str) -> Result<Vec<XInbox>> {
+        self.db().xinbox_meta(a).await
+    }
+    async fn local_unread_counts(
+        &self,
+        a: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        self.db().local_unread_counts(a, endpoints, now).await
+    }
+    async fn xinsert_many(
+        &self,
+        a: &str,
+        m: Message,
+        xs: Vec<XInbox>,
+    ) -> Result<Vec<(XInbox, bool)>> {
+        self.db().xinsert_many(a, m, xs).await
+    }
     async fn xinsert(&self, a: &str, m: Message, x: XInbox) -> Result<(XInbox, bool)> {
         self.db().xinsert(a, m, x).await
     }

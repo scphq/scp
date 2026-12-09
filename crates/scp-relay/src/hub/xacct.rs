@@ -139,7 +139,6 @@ pub(super) struct Pending {
 struct XMail {
     peer: String,
     rows: HashMap<String, Vec<XInbox>>,
-    seqs: std::collections::HashSet<i64>,
     clients: std::collections::HashSet<String>,
     times: Vec<i64>,
     local: HashMap<String, i64>,
@@ -147,7 +146,6 @@ struct XMail {
 }
 impl XMail {
     fn add(&mut self, x: XInbox) {
-        self.seqs.insert(x.seq);
         if x.from_account == self.peer {
             self.times.push(x.at);
             self.clients.insert(x.client_id.clone());
@@ -854,17 +852,21 @@ impl AccountHub {
         target: &Endpoint,
         bytes: usize,
     ) -> Result<()> {
-        let mut mail = self.xmail(peer).await?;
+        let mut mail = self.xmail(peer, std::slice::from_ref(&target.id)).await?;
         self.xadmit_in(&mut mail, c, msg, target, bytes).await
     }
-    /// The account's cross-account mail as admission reads it, for messages from `peer`.
-    async fn xmail(&self, peer: &str) -> Result<XMail> {
+    /// The account's mail as admission reads it, for messages from `peer` to `targets`.
+    async fn xmail(&self, peer: &str, targets: &[String]) -> Result<XMail> {
         let mut mail = XMail {
             peer: peer.into(),
             stored: self.store.stored_bytes(&self.account_id).await?,
+            local: self
+                .store
+                .local_unread_counts(&self.account_id, targets, crate::now_ms())
+                .await?,
             ..XMail::default()
         };
-        for x in self.store.xinbox(&self.account_id).await? {
+        for x in self.store.xinbox_meta(&self.account_id).await? {
             mail.add(x);
         }
         Ok(mail)
@@ -940,21 +942,7 @@ impl AccountHub {
             .iter()
             .filter(|x| !x.acked && x.expires_at > now)
             .count() as i64;
-        let local = if let Some(n) = mail.local.get(to) {
-            *n
-        } else {
-            let n = self
-                .store
-                .deliveries(&self.account_id, to, 0)
-                .await?
-                .iter()
-                .filter(|d| {
-                    d.acked_at.is_none() && d.expires_at > now && !mail.seqs.contains(&d.seq)
-                })
-                .count() as i64;
-            mail.local.insert(to.clone(), n);
-            n
-        };
+        let local = mail.local.get(to).copied().unwrap_or(0);
         if local + cross >= 1000 {
             return Err(Error::new(
                 "inbox_full",
@@ -1694,7 +1682,7 @@ impl AccountHub {
         let (mut reached, mut queued, mut refused) = (0usize, 0usize, 0usize);
         let mut pending: Vec<Endpoint> = Vec::new();
         let first = envelope_of(&msg.body).to_string().len();
-        let mut mail = self.xmail(from_account).await?;
+        let mut mail = self.xmail(from_account, &all).await?;
         let by_id: HashMap<&str, &Endpoint> = rows.iter().map(|e| (e.id.as_str(), e)).collect();
         for id in all.iter().collect::<std::collections::BTreeSet<_>>() {
             let Some(target) = by_id.get(id.as_str()).copied().filter(|e| mirrored(e)) else {
@@ -1761,7 +1749,7 @@ impl AccountHub {
         let envelope = envelope_of(&body);
         let encoded = envelope.to_string();
         let now = crate::now_ms();
-        let mut landed: Vec<(Endpoint, i64)> = Vec::new();
+        let mut admitted: Vec<(Endpoint, XInbox)> = Vec::new();
         for target in pending {
             let routed = XMessage {
                 to: remote(&target),
@@ -1776,45 +1764,48 @@ impl AccountHub {
                 refused += 1;
                 continue;
             }
-            let (x, duplicate) = self
-                .store
-                .xinsert(
-                    &self.account_id,
-                    StoredMessage {
-                        id: msg.id.clone(),
-                        thread: msg.thread.clone(),
-                        reply_to: None,
-                        kind: msg.kind.clone(),
-                        from_ep: msg.from.address.clone(),
-                        to_addr: topic.clone(),
-                        created_at: msg.created_at,
-                        expires_at: msg.expires_at,
-                        envelope: encoded.clone(),
-                    },
-                    XInbox {
-                        seq: 0,
-                        id: msg.id.clone(),
-                        endpoint: target.id.clone(),
-                        from_account: from_account.into(),
-                        sender: msg.from.address.clone(),
-                        client_id: crate::hash(&format!("{}|{}", msg.client_id, target.id)),
-                        message: encoded.clone(),
-                        thread: msg.thread.clone(),
-                        grant: msg.grant.clone(),
-                        expires_at: msg.expires_at,
-                        at: now,
-                        acked: false,
-                    },
-                )
-                .await?;
+            let x = XInbox {
+                seq: 0,
+                id: msg.id.clone(),
+                endpoint: target.id.clone(),
+                from_account: from_account.into(),
+                sender: msg.from.address.clone(),
+                client_id: crate::hash(&format!("{}|{}", msg.client_id, target.id)),
+                message: encoded.clone(),
+                thread: msg.thread.clone(),
+                grant: msg.grant.clone(),
+                expires_at: msg.expires_at,
+                at: now,
+                acked: false,
+            };
+            mail.stored = mail.stored.saturating_add(encoded.len() as u64);
+            mail.add(x.clone());
+            admitted.push((target, x));
+        }
+        let (targets, rows): (Vec<_>, Vec<_>) = admitted.into_iter().unzip();
+        let message = StoredMessage {
+            id: msg.id.clone(),
+            thread: msg.thread.clone(),
+            reply_to: None,
+            kind: msg.kind.clone(),
+            from_ep: msg.from.address.clone(),
+            to_addr: topic.clone(),
+            created_at: msg.created_at,
+            expires_at: msg.expires_at,
+            envelope: encoded,
+        };
+        let inserted = self
+            .store
+            .xinsert_many(&self.account_id, message, rows)
+            .await?;
+        let mut landed: Vec<(Endpoint, i64)> = Vec::new();
+        for (target, (x, duplicate)) in targets.into_iter().zip(inserted) {
             if duplicate {
                 reached += 1;
                 continue;
             }
             self.observe(&target.id, now);
-            mail.stored = mail.stored.saturating_add(encoded.len() as u64);
             landed.push((target, x.seq));
-            mail.add(x);
         }
         let mut batches: std::collections::BTreeMap<
             String,

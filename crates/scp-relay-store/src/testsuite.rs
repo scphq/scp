@@ -1,6 +1,6 @@
 //! Backend conformance suite. Each invocation requires a fresh, empty store.
 use crate::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Exercise every store method, cross-account isolation, rollback, ordering,
 /// expiry boundaries and concurrent single-use redemption on an empty store.
@@ -2307,6 +2307,80 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
         .await
         .unwrap();
     assert_eq!(many.len(), 1);
+    let cross = Message {
+        id: "x1".into(),
+        from_ep: "a/m/p".into(),
+        to_addr: "a/#news".into(),
+        ..message("x1")
+    };
+    let inbox = |e: &str| XInbox {
+        seq: 0,
+        id: "x1".into(),
+        endpoint: e.into(),
+        from_account: "a".into(),
+        sender: "a/m/p".into(),
+        client_id: format!("c-{e}"),
+        message: "{}".into(),
+        thread: "t".into(),
+        grant: None,
+        expires_at: cross.expires_at,
+        at: 7,
+        acked: false,
+    };
+    let first = s
+        .xinsert_many(a, cross.clone(), vec![inbox("s2"), inbox("s1")])
+        .await
+        .unwrap();
+    assert!(first.iter().all(|(_, duplicate)| !duplicate));
+    let again = s
+        .xinsert_many(a, cross.clone(), vec![inbox("s1"), inbox("s3")])
+        .await
+        .unwrap();
+    assert_eq!(
+        (again[0].0.seq, again[0].1, again[1].1),
+        (first[1].0.seq, true, false)
+    );
+    let held = s.xinbox(a).await.unwrap();
+    assert_eq!(
+        held.iter()
+            .map(|x| x.endpoint.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["s1", "s2", "s3"])
+    );
+    assert_eq!(s.xinbox_meta(a).await.unwrap(), held);
+    assert_eq!(
+        s.local_unread_counts(a, &["s1".into(), "s2".into()], 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [("s1".to_owned(), 1)]
+    );
+    let taken = XInbox {
+        id: "m1".into(),
+        client_id: "taken".into(),
+        ..inbox("s1")
+    };
+    let foreign = Message {
+        id: "m1".into(),
+        ..cross.clone()
+    };
+    assert!(
+        s.xinsert_many(a, foreign.clone(), vec![taken.clone()])
+            .await
+            .is_err()
+    );
+    assert!(s.xinsert(a, foreign, taken).await.is_err());
+    s.hub_write(
+        a,
+        HubWrite {
+            clear_inboxes: vec!["s1".into()],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(s.message(a, "x1").await.unwrap().is_some());
 }
 
 #[cfg(test)]
