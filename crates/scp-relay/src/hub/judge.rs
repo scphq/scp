@@ -392,6 +392,11 @@ impl AccountHub {
             return self.send_message(c, from, p, floor, false).await;
         };
         if recipients.is_empty() {
+            if let Some(client_id) = client_id.as_str()
+                && let Some(seen) = self.judge_seen(from, client_id, p).await?
+            {
+                return Ok(seen);
+            }
             return self.send_message(c, from, p, floor, false).await;
         }
         let ttl = match p.get("ttl_s") {
@@ -847,9 +852,16 @@ impl AccountHub {
                 continue;
             };
             let applied = if review.action == "release" {
-                self.hold_release(&hold.id, review.redacted, &review.by)
-                    .await
-                    .map(|_| ())
+                self.topic_fanout = None;
+                let released = self
+                    .hold_release(&hold.id, review.redacted, &review.by)
+                    .await;
+                released.map(|result| {
+                    if let Some(mut fanout) = self.topic_fanout.take() {
+                        fanout.result = result;
+                        self.released_fanouts.push(fanout);
+                    }
+                })
             } else {
                 self.hold_refuse(&hold.id, review.reason.as_deref().unwrap_or(""), &review.by)
                     .await

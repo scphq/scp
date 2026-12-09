@@ -185,6 +185,8 @@ pub struct AccountHub {
     topics: bool,
     /// a publish's contact deliveries, run once the call that made it returns and the account is released
     topic_fanout: Option<xacct::Fanout>,
+    /// the contact deliveries of held publishes a maintenance pass released, run once the account is released
+    released_fanouts: Vec<xacct::Fanout>,
     /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
     audience: Option<std::collections::HashSet<String>>,
     wake_options: WakeOptions,
@@ -597,6 +599,7 @@ impl Hub {
                         wake_options: self.wake_options.clone(),
                         topics: self.topics,
                         topic_fanout: None,
+                        released_fanouts: Vec::new(),
                         audience: None,
                         owner: owner.clone(),
                         dashboard: tokio::sync::broadcast::channel(256).0,
@@ -681,6 +684,13 @@ impl Hub {
             };
             if done.is_err() {
                 tracing::warn!("hub sweep unavailable");
+            }
+            let fanouts = std::mem::take(&mut hub.released_fanouts);
+            drop(hub);
+            for fanout in fanouts {
+                if self.fanout(&account, fanout).await.is_err() {
+                    tracing::warn!("a released publish did not settle its contact deliveries");
+                }
             }
         }
         if full { Some(now) } else { swept }

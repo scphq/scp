@@ -195,7 +195,10 @@ export class JudgeGate {
       return result
     }
     const { groups, tree } = this.boundaries(policy, from, params, origin)
-    if (!groups.size) return deliver(from, params, origin)
+    if (!groups.size) {
+      const before = params.client_id !== undefined && isTopicAddress(params.to) ? this.seen(from, params) : undefined
+      return before ?? deliver(from, params, origin)
+    }
     const ttl = params.ttl_s ?? LIMITS.ttlDefaultS
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > LIMITS.ttlMaxS) throw new RelayError("invalid_params", `ttl_s must be 1 to ${LIMITS.ttlMaxS}`)
     const seen = params.client_id === undefined ? undefined : this.seen(from, params)

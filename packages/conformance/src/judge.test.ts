@@ -159,6 +159,11 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
         const first = await call(source, "source", "publish", counted);
         expect(first).toMatchObject({ reached: 2, refused: 0 });
         expect(await call(source, "source", "publish", counted)).toMatchObject({ id: first.id, reached: 2, refused: 0, duplicate: true });
+        const redacted = { topic: "acme/#open", body: "Falcon STUB-REDACT", client_id: "c2" };
+        const shown = await call(source, "source", "publish", redacted);
+        await call(local, "local", "unsubscribe", { topic: "acme/#open" });
+        expect(await call(source, "source", "publish", redacted)).toMatchObject({ id: shown.id, duplicate: true });
+        await call(local, "local", "subscribe", { topic: "acme/#open" });
         const publishing = call(source, "source", "publish", { topic: "acme/#open", body: "slowly STUB-PAUSE" });
         await waitFor(() => model.seen.some((s) => s.body.includes("STUB-PAUSE")), "the judge to be asked");
         await call(local, "late", "subscribe", { topic: "acme/#open" });
@@ -173,7 +178,7 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
         await call(source, "source", "publish", { topic: "acme/#open", body: "loud STUB-HOLD" });
         const agent = await connect("acme");
         await agent.hello({ machine: "lap", claim: { handle: "cli", harness: "cli" } });
-        expect((await judgeRows(agent)).map((row) => row.detail.topic)).toEqual(["acme/#open"]);
+        expect((await judgeRows(agent)).map((row) => row.detail.topic)).toEqual(["acme/#open", "acme/#open"]);
       });
     },
     60000,
@@ -279,6 +284,30 @@ describe.each(["rust-sqlite"].filter((name) => targetNames.includes(name)))("%s 
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
+  test("a hold command that releases a publish reaches the topic's contact subscribers", async () => {
+    await judged(name, async ({ target, connect }) => {
+      const bridge = async (account: string, machine: string, handle: string) => {
+        const wire = await connect(account);
+        await wire.hello({ machine, bridge: true, topics: true });
+        await wire.result("mirror", { endpoints: [view(handle)], full: true });
+        await wire.result("subscribe", { after: 0 });
+        return wire;
+      };
+      const source = await bridge("acme", "gamma", "source");
+      const local = await bridge("acme", "delta", "local");
+      const peer = await bridge("peer", "far", "reader");
+      await target.contact("invite", "acme", "peer");
+      await target.contact("accept", "peer", "acme");
+      const call = (wire: Wire, from: string, method: string, params: object) => wire.result<SendResult>("topic_forward", { from, method, params });
+      await call(source, "source", "topic_create", { topic: "acme/#held", open: "all", subscribe: false });
+      await call(local, "local", "subscribe", { topic: "acme/#held" });
+      await call(peer, "reader", "subscribe", { topic: "acme/#held" });
+      await target.judge("acme", true);
+      const held = await call(source, "source", "publish", { topic: "acme/#held", body: "by command STUB-HOLD" });
+      await target.relayCommand(["holds", "release", held.held!.hold_id, "--account", "acme", "--by", "operator"]);
+      for (const wire of [local, peer]) await waitFor(() => bodies(wire).includes("by command STUB-HOLD"), "the released publish");
+    });
+  }, 60000);
   test("the judge and hold commands act on a running relay", async () => {
     await judged(name, async ({ target, alpha, beta }) => {
       expect(JSON.parse(await target.relayCommand(["judge", "on", "--account", "acme"]))).toEqual({ account: "acme", enabled: true });

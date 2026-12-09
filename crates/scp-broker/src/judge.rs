@@ -224,6 +224,11 @@ impl Core {
             .await?;
         let groups = self.judge_boundaries(&policy, &sender, &targets).await?;
         if groups.is_empty() {
+            if topic_of(params.get("to")).is_some()
+                && let Some(result) = self.judge_seen(endpoint, params).await?
+            {
+                return Ok(result);
+            }
             return self.send_message(endpoint, params, origin).await;
         }
         let default_ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
