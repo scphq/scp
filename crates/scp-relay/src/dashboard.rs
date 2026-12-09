@@ -448,7 +448,7 @@ mod tests {
             .filter_map(|part| part.split('"').nth(1))
             .filter(|path| path.starts_with(concat!("/v1/", "dashboard/")))
             .collect();
-        assert_eq!(paths.len(), 7);
+        assert_eq!(paths.len(), 8);
         assert_eq!(yaml.matches("name: historic").count(), 2);
         assert_eq!(yaml.matches("        historic:").count(), 2);
         assert!(yaml.contains("        active_at:"));
