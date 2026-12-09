@@ -118,19 +118,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-      parameters:
-        - in: query
-          name: historic
-          description: Include historic agents. Hidden by default, along with activity and edges touching omitted endpoints.
-          schema:
-            type: string
-            enum: ["1", "true", "0", "false"]
-        - in: query
-          name: minutes
-          description: Floored and clamped to 1..60. Invalid input uses 15.
-          schema:
-            type: number
-            default: 15
     options:
       security: []
       description: Exact configured origins receive allow-origin, allow-headers authorization and content-type,
