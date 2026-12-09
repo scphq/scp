@@ -157,6 +157,7 @@ export class OrgHub extends DurableObject<Env> {
       if (!(await this.ready())) return Response.json({ machines: [], endpoints: [], activity: [] });
       return Response.json(this.hub.overview());
     }
+    if (request.method === "GET" && url.pathname === "/topics") return Response.json({ topics: (await this.ready()) ? this.hub.topicBoard() : [] });
     if (request.method === "GET" && url.pathname === "/stats") {
       const now = Date.now();
       const since = Number(url.searchParams.get("since"));

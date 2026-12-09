@@ -432,7 +432,7 @@ const server = Bun.serve<Data>({
   async fetch(request, srv) {
     const path = new URL(request.url).pathname;
     const judging = path === "/v1/dashboard/judge" || path === "/v1/dashboard/holds" || /^\/v1\/dashboard\/holds\/(release|refuse)$/.test(path);
-    if (judging || ["session", "overview", "graph", "events"].some((route) => path === `/v1/dashboard/${route}`)) {
+    if (judging || ["session", "overview", "topics", "graph", "events"].some((route) => path === `/v1/dashboard/${route}`)) {
       const headers = new Headers({ "cache-control": "no-store", vary: "origin" });
       const origin = request.headers.get("origin");
       if (origin && values["cors-origin"]?.includes(origin)) {
@@ -467,6 +467,7 @@ const server = Bun.serve<Data>({
       const query = new URL(request.url).searchParams;
       const historic = ["1", "true"].includes(query.get("historic") ?? "");
       if (path.endsWith("/overview")) return json(state.hub.overview(20, { historic }));
+      if (path.endsWith("/topics")) return json({ topics: state.hub.topicBoard() });
       if (path.endsWith("/graph")) {
         const raw = query.get("minutes");
         const number = raw === null ? 15 : Number(raw);

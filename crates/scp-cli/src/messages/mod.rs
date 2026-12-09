@@ -82,7 +82,7 @@ async fn lookup(opened: &Opened, id: &str, member: bool) -> Result<Option<Json>,
 }
 
 /// the body: the text given, else stdin
-async fn read_body(text: Option<&str>) -> Result<String, Fail> {
+pub(crate) async fn read_body(text: Option<&str>) -> Result<String, Fail> {
     if let Some(text) = text.filter(|t| *t != "-") {
         return Ok(text.to_owned());
     }
@@ -220,7 +220,7 @@ fn print_ask(answer: &Json, as_json: bool, to: &str) -> i32 {
 }
 
 /// `--attach` paths as the broker takes them, relative ones under the working directory
-fn attachments(paths: &[String]) -> Vec<Value> {
+pub(crate) fn attachments(paths: &[String]) -> Vec<Value> {
     if paths.is_empty() {
         return Vec::new();
     }

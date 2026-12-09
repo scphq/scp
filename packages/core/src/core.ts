@@ -45,6 +45,7 @@ import {
   type ThreadMessage,
   type Published,
   type TopicAccess,
+  type TopicBoardRow,
   type TopicPublish,
   type TopicView,
   BROKER_WAKES,
@@ -7647,6 +7648,19 @@ export class RelayCore {
     return {
       topics: rows.filter((t) => me === null || this.topicAdmits(t, me) || this.topicSteward(me, t)).map((t) => this.topicView(t, me)),
     }
+  }
+
+  /** every topic with the newest messages it retains as metadata, for a dashboard */
+  topicBoard(): TopicBoardRow[] {
+    return this.sql.all<TopicRow>(`SELECT * FROM topics ORDER BY name`).map((topic) => ({
+      ...this.topicView(topic, null),
+      recent: this.sql
+        .all<{ from_ep: string; kind: MessageKind; bytes: number; created_at: number }>(
+          `SELECT m.from_ep, m.kind, LENGTH(CAST(m.body AS BLOB)) AS bytes, m.created_at FROM topic_retained r JOIN messages m ON m.id = r.message_id WHERE r.topic = ? ORDER BY r.seq DESC LIMIT 5`,
+          topic.id,
+        )
+        .map((m) => ({ from: this.addressOf(m.from_ep), kind: m.kind, bytes: m.bytes, at: iso(m.created_at)! })),
+    }))
   }
 
   /** subscribes `row`, refused past the topic's subscriber cap; an existing subscription is kept as it is */

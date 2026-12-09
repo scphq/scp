@@ -736,6 +736,9 @@ export interface TopicView {
   members?: { address: string; publish: boolean }[]
 }
 
+/** a topic for a dashboard, with the newest messages it retains, never their bodies */
+export type TopicBoardRow = TopicView & { recent: { from: string; kind: MessageKind; bytes: number; at: string }[] }
+
 /** a publish: `reached` live subscribers, `queued` ones that sleep or are offline, `refused` ones a per-subscriber check refused */
 export interface PublishResult {
   id: string

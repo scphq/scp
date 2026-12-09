@@ -8,7 +8,9 @@ import {
   type JudgeHeld,
   type JudgeRedacted,
   type SendResult,
+  type PublishResult,
   type ScopeView,
+  type TopicView,
   type PeekSeen,
 } from "./protocol"
 import { clock, PREAMBLE, presenceText, reachLines, wrapMessage } from "./render"
@@ -222,6 +224,54 @@ export const TOOLS = [
     },
   },
   {
+    name: "relay_publish",
+    description:
+      "Publish one message to a topic: every subscriber gets it, and a reply comes to you alone. Use it for news several agents follow; use relay_send for a message to agents you name.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: { type: "string", description: "local/#<name>, or <org>/#<name> as relay_topics lists it" },
+        body: { type: "string" },
+        thread: { type: "string" },
+        private: { type: "boolean" },
+      },
+      required: ["topic", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "relay_subscribe",
+    description: "Subscribe to a topic, so its messages reach you as relay messages do; unsubscribe, or mute and unmute to pause it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: { type: "string" },
+        action: { type: "string", enum: ["subscribe", "unsubscribe", "mute", "unmute"], description: "default subscribe" },
+        replay: { type: "integer", minimum: 0, description: "subscribe: also deliver the last n retained messages you lack; 0 for all since your last" },
+      },
+      required: ["topic"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "relay_topics",
+    description:
+      "Topics: list those you may see, create one (yours and your descendants' until opened), add an agent below you and subscribe it, or open it wider.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "create", "add", "open"], description: "default list" },
+        topic: { type: "string", description: "local/#<name>; required but for list" },
+        endpoint: { type: "string", description: "add: the agent" },
+        to: { type: "string", description: "create, open: private, tree, group:<name>, org or all" },
+        restricted: { type: "boolean", description: "create, open: only you, your ancestors and members added with publish post" },
+        publish: { type: "boolean", description: "add: let the agent post to a restricted topic" },
+        retain: { type: "integer", minimum: 0, description: "create, open: messages kept for late joiners" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "relay_peers",
     description: "The agents you may message, each with the rule that admits it.",
     inputSchema: {
@@ -319,6 +369,14 @@ export function bool(args: Json, key: string): boolean | undefined {
   return value
 }
 
+/** a whole number, 0 or more */
+export function whole(args: Json, key: string): number | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  if (!Number.isSafeInteger(value) || (value as number) < 0) throw new ToolInputError(`${key} must be a whole number, 0 or more`)
+  return value as number
+}
+
 export function selectors(args: Json, key: string): string[] | undefined {
   const value = args[key]
   if (value === undefined) return undefined
@@ -360,6 +418,53 @@ export function scopeText(view: ScopeView): string {
     ),
     ...(view.groups.length ? [`groups: ${view.groups.join(", ")}`] : []),
   ].join("\n")
+}
+
+function topicLine(t: TopicView): string {
+  const members = (t.members ?? []).map((m) => `${m.address}${m.publish ? " (publish)" : ""}`)
+  return [
+    t.topic,
+    `owner ${t.owner}`,
+    t.access,
+    ...(t.publish === "restricted" ? ["publish restricted"] : []),
+    `${t.subscribers} subscriber${t.subscribers === 1 ? "" : "s"}`,
+    `${t.rate_1m}/min`,
+    ...(t.retain ? [`retains ${t.retain}`] : []),
+    ...(t.subscribed ? [`${t.muted ? "muted" : "subscribed"}${t.behind ? `, ${t.behind} behind` : ""}`] : []),
+    ...(members.length ? [`members ${members.join(", ")}`] : []),
+  ].join("  ")
+}
+
+/** a topic method's answer, but a publish's, as lines */
+export function topicText(method: string, result: unknown): string[] {
+  switch (method) {
+    case "topics": {
+      const { topics } = result as { topics: TopicView[] }
+      return topics.length ? topics.map(topicLine) : ["no topics"]
+    }
+    case "topic_rm":
+      return [`removed ${(result as { removed: string }).removed}`]
+    case "subscribe": {
+      const { topic, replayed } = result as { topic: string; replayed: number }
+      return [`subscribed to ${topic}${replayed ? `; ${replayed} retained message${replayed === 1 ? "" : "s"} delivered` : ""}`]
+    }
+    case "unsubscribe":
+      return [(result as { unsubscribed: boolean }).unsubscribed ? "unsubscribed" : "you were not subscribed"]
+    case "mute": {
+      const { topic, muted } = result as { topic: string; muted: boolean }
+      return [`${muted ? "muted" : "unmuted"} ${topic}`]
+    }
+  }
+  return [topicLine(result as TopicView)]
+}
+
+/** a publish's outcome as lines: held, else how many subscribers it reached, then each refused one the publisher may see */
+export function publishText(result: PublishResult): string[] {
+  if (result.held) return [heldText(result.held)]
+  return [
+    `published ${result.id} to ${result.topic}: ${result.reached} reached, ${result.queued} queued, ${result.refused} refused${redactedText(result.redacted)}`,
+    ...(result.refusals ?? []).map((r) => `  ${r.address} refused it: ${r.code}`),
+  ]
 }
 
 export function groupText(result: unknown): string {

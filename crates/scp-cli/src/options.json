@@ -218,6 +218,36 @@
     },
     "clear": {
       "type": "boolean"
+    },
+    "open": {
+      "type": "boolean"
+    },
+    "restricted": {
+      "type": "boolean"
+    },
+    "unrestricted": {
+      "type": "boolean"
+    },
+    "retain": {
+      "type": "string"
+    },
+    "no-sub": {
+      "type": "boolean"
+    },
+    "pub": {
+      "type": "boolean"
+    },
+    "rm": {
+      "type": "boolean"
+    },
+    "replay": {
+      "type": "boolean"
+    },
+    "mute": {
+      "type": "boolean"
+    },
+    "unmute": {
+      "type": "boolean"
     }
   },
   "verb_options": {
@@ -534,6 +564,52 @@
       "machine",
       "tree",
       "group"
+    ],
+    "topic": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "open",
+      "restricted",
+      "unrestricted",
+      "retain",
+      "no-sub",
+      "pub",
+      "rm",
+      "all"
+    ],
+    "sub": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "replay",
+      "mute",
+      "unmute"
+    ],
+    "unsub": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine"
+    ],
+    "pub": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "thread",
+      "private",
+      "attach"
     ],
     "spawn-env": [
       "as",

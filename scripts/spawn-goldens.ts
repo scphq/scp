@@ -1200,7 +1200,7 @@ function goldens(): string {
   }
 }
 
-if (MESSAGING.length !== 11) throw new Error("MESSAGING changed: update the native table");
+if (MESSAGING.length !== 13) throw new Error("MESSAGING changed: update the native table");
 
 const check = process.argv.includes("--check");
 let drifted = false;

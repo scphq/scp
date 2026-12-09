@@ -73,7 +73,7 @@ The relay in `apps/relay` deploys to your own Cloudflare account, or runs anywhe
 
 ## Docs
 
-[Spec](https://scp.dev/spec) · [Getting started](https://scp.dev/docs) · [Harnesses](https://scp.dev/docs/harnesses) · [Providers](https://scp.dev/docs/providers) · [Ambient agents](https://scp.dev/docs/ambient) · [Judge](https://scp.dev/docs/judge) · [Mesh](https://scp.dev/docs/mesh) · [Self-hosting](https://scp.dev/docs/self-host)
+[Spec](https://scp.dev/spec) · [Getting started](https://scp.dev/docs) · [Harnesses](https://scp.dev/docs/harnesses) · [Providers](https://scp.dev/docs/providers) · [Ambient agents](https://scp.dev/docs/ambient) · [Topics](https://scp.dev/docs/topics) · [Judge](https://scp.dev/docs/judge) · [Mesh](https://scp.dev/docs/mesh) · [Self-hosting](https://scp.dev/docs/self-host)
 
 ## Repository
 

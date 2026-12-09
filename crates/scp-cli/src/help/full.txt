@@ -56,6 +56,20 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
   swarm rules lift <endpoint> <cap>        drop a cap you (or your subtree) set
   swarm group create|add|rm|rules|ls|show|drop|pin|unpin [name] [endpoint] [--rules S] [--in S] [--out S]
   swarm admin grant|revoke <endpoint> --tree <root>|--group <name>; admin ls   (the human at a terminal)
+  swarm topic create <name> [--open] [--restricted] [--retain N] [--no-sub]
+                                                 a topic you publish to once for all its subscribers: yours and your descendants'
+                                                 until opened (--open: every agent); --restricted: only you, your ancestors and
+                                                 members added with --pub post; --retain N keeps the last N messages for late
+                                                 joiners; --no-sub leaves you unsubscribed
+  swarm topic add <topic> <agent> [--pub] [--no-sub] [--rm]   add and subscribe an agent below you, or drop it (--rm)
+  swarm topic open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N]
+  swarm topic ls [topic] | rm <topic>      the topics you may see; remove one of yours
+  swarm sub <topic> [--replay [N]]         get a topic's messages in your inbox; --replay first delivers the retained ones you
+        [--mute|--unmute]                        lack (or the last N); --mute keeps the subscription without its messages
+  swarm unsub <topic>                      drop the subscription
+  swarm pub <topic> [text|-]               one message to every subscriber; a reply to it goes to its publisher alone
+        [--thread ID] [--private] [--attach PATH]...
+  A <topic> is a name on this machine (news, shown as local/#news) or, on a hub that serves topics, <org>/<name>.
   swarm spawn-env [--name N] [--title T] [--scope P] [--rules S] [--in S] [--out S] [--allow S]... [--group G]
         [--under EP] [--ttl S] [--peek local]    KEY=value lines for env $(swarm spawn-env ...) cmd: a grant
                                                  that places the spawned agent under you (or EP) with those rules;

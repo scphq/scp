@@ -27,7 +27,7 @@ use std::rc::Rc;
 pub const CLOUD_OBSERVE: [&str; 5] = ["list", "status", "watch", "log", "machines"];
 
 /// verbs that run with no identity of the caller's
-pub const OBSERVE: [&str; 14] = [
+pub const OBSERVE: [&str; 15] = [
     "list",
     "status",
     "watch",
@@ -42,6 +42,7 @@ pub const OBSERVE: [&str; 14] = [
     "why",
     "peek",
     "set-peek",
+    "topic",
 ];
 
 /// what a shell whose process table read failed is told
@@ -97,6 +98,13 @@ pub struct Opened {
     pub harness_pid: Option<i64>,
     /// on the cloud transport, which hub, account and machine the command runs on
     pub hub: Option<String>,
+    /// what the broker or hub said it serves in `hello`
+    pub capabilities: Vec<String>,
+}
+
+/// the capabilities a `hello` answered
+pub fn capabilities(hello: &Value) -> Vec<String> {
+    scp_mcp::render::strings(get(hello, "capabilities"))
 }
 
 impl Opened {
@@ -687,6 +695,7 @@ pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
         bound,
         harness_pid: plan.harness_pid,
         hub: None,
+        capabilities: capabilities(&hello),
     })
 }
 

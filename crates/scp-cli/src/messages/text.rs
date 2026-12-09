@@ -37,13 +37,16 @@ pub fn message_text(message: &Value) -> String {
     let id = js(get(message, "id"));
     let reply_to = get(message, "reply_to").filter(|r| truthy(Some(r)));
     let mut text = format!(
-        "#{} {} from {} ({harness}) {}  id {} ({id}){}\n",
+        "#{} {} from {} ({harness}) {}  id {} ({id}){}{}\n",
         js(get(message, "seq")),
         js(get(message, "kind")),
         js(from_of("address")),
         time(get(message, "created_at")),
         short_id(&id),
-        reply_to.map_or(String::new(), |r| format!("  reply to {}", js(Some(r))))
+        reply_to.map_or(String::new(), |r| format!("  reply to {}", js(Some(r)))),
+        get(message, "via")
+            .filter(|v| truthy(Some(v)))
+            .map_or(String::new(), |v| format!("  via {}", js(Some(v))))
     );
     if let Some(shown) = get(message, "shown_at").filter(|s| truthy(Some(s))) {
         text.push_str(&format!(

@@ -291,6 +291,9 @@ pub fn wrap_message(message: &serde_json::Value) -> String {
     let kind = field(&message["kind"]);
     let id = field(&message["id"]);
     let mut attrs = vec![("from", from.clone())];
+    if let Some(via) = message["via"].as_str() {
+        attrs.push(("via", via.to_owned()));
+    }
     if let Some(relation) = message["relation"].as_str() {
         attrs.push(("relation", relation.to_owned()));
     }

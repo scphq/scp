@@ -6,7 +6,7 @@ use scp_mcp::tools::js_trim;
 
 /// whether `verb` takes its body from stdin: a send, ask or reply with no text or `-`
 pub fn body_from_stdin(verb: &str, parsed: &Parsed) -> bool {
-    matches!(verb, "send" | "ask" | "reply")
+    matches!(verb, "send" | "ask" | "reply" | "pub")
         && matches!(
             parsed.positionals.get(1).map(String::as_str),
             None | Some("-")

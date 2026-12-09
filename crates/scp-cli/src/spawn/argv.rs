@@ -465,7 +465,7 @@ pub fn has_flag(args: &[String], flags: &[&str]) -> bool {
 }
 
 /// the relay tools a spawned worker messages with, as allow rules: never peek settings, groups or rules
-pub const MESSAGING: [&str; 11] = [
+pub const MESSAGING: [&str; 13] = [
     "mcp__scp__relay_send",
     "mcp__scp__relay_ask",
     "mcp__scp__relay_ask_wait",
@@ -473,6 +473,8 @@ pub const MESSAGING: [&str; 11] = [
     "mcp__scp__relay_inbox",
     "mcp__scp__relay_list",
     "mcp__scp__relay_peers",
+    "mcp__scp__relay_publish",
+    "mcp__scp__relay_subscribe",
     "mcp__scp__relay_whoami",
     "mcp__scp__relay_set_status",
     "mcp__scp__relay_set_now",

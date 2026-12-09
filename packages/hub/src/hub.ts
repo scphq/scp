@@ -42,6 +42,7 @@ import {
   parseTopic,
   type Published,
   type PublishResult,
+  type TopicBoardRow,
   type ScopeActor,
   type Sql,
   SYSTEM_HANDLE,
@@ -3096,6 +3097,11 @@ export class RelayHub {
   overview(activity = 20, options: { historic?: boolean } = {}): { machines: MachineRow[]; endpoints: EndpointView[]; activity: ActivityRow[] } {
     const endpoints = this.relay.list({ historic: options.historic === true })
     return { machines: this.machineList(), endpoints, activity: this.relay.activity({ limit: activity, among: endpoints.map((e) => e.id) }) }
+  }
+
+  /** the account's topics for a dashboard: subscribers, rate and the newest retained messages, never a body */
+  topicBoard(): TopicBoardRow[] {
+    return this.deps.topics === false ? [] : this.relay.topicBoard()
   }
 
   /**

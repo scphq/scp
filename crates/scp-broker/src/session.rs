@@ -405,6 +405,9 @@ pub fn wrap_message(m: &Value) -> String {
         address
     };
     let mut attrs: Vec<(&str, String)> = vec![("from", from.clone())];
+    if let Some(via) = m["via"].as_str() {
+        attrs.push(("via", via.into()));
+    }
     if let Some(relation) = m["relation"].as_str() {
         attrs.push(("relation", relation.into()));
     }

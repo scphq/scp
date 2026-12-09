@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import type { DeviceCode, MemberSession, Session, Snapshot } from "../src/browser/api";
 
-type Tab = "overview" | "activity" | "sessions" | "graph" | "graph/full" | "tokens" | "members";
+type Tab = "overview" | "activity" | "sessions" | "topics" | "graph" | "graph/full" | "tokens" | "members";
 type Markup = { value: string };
 type Member = { org: { handle: string; name: string }; role: "owner" | "admin" | "member" };
 
@@ -243,7 +243,7 @@ test("graph page builders use the factored tab and full-window bodies", () => {
         : layout({ ...chrome, bare: true }, graphFull(session.org, null, { historic: true }));
     expect(dashboardPage(session, tab, data, now)).toBe(expected);
   }
-  expect(new Bun.CryptoHasher("sha256").update(graphTab(m, null).value).digest("hex")).toBe("d96a05a53939f7b41e453ec835cca0a45d1633ae20f61c30647800181d64f613");
+  expect(new Bun.CryptoHasher("sha256").update(graphTab(m, null).value).digest("hex")).toBe("30d40b39fbad5aa2cb6e22e90a7d44e1734629941304b91a530d6bb27b3a5a9d");
 });
 
 for (const mode of ["hook", "fallback", "null", "throw"] as const) {
@@ -337,4 +337,26 @@ test("the browser bundle initializes with no Worker or server globals", async ()
   await Bun.sleep(0);
   expect(requests).toEqual(["/v1/dashboard/session"]);
   expect(redirects).toEqual(["/orgs/acme"]);
+});
+
+test("the topics tab shows each topic's subscribers, rate and retained messages, escaped", () => {
+  const topic = {
+    topic: "acme/#news",
+    owner: "acme/desk/lead",
+    access: "org" as const,
+    publish: "restricted" as const,
+    retain: 2,
+    seq: 3,
+    subscribers: 4,
+    created_at: new Date(now).toISOString(),
+    last_at: new Date(now - 60_000).toISOString(),
+    rate_1m: 2,
+    subscribed: false,
+    may_publish: false,
+    recent: [{ from: "acme/desk/<b>", kind: "message" as const, bytes: 12, at: new Date(now - 60_000).toISOString() }],
+  };
+  const shown = dashboardPage(session, "topics", { overview: null, graph: null, topics: [topic] }, now);
+  for (const part of ["acme/#news", "org, restricted", "<td>4</td>", "2/min", "message, 12 bytes", "&lt;b&gt;"]) expect(shown).toContain(part);
+  expect(dashboardPage(session, "topics", { overview: null, graph: null, topics: [] }, now)).toContain("No topics yet");
+  expect(dashboardPage(session, "topics", { overview: null, graph: null }, now)).toContain("The hub did not answer");
 });

@@ -1322,6 +1322,39 @@ impl AccountHub {
     }
 
     /// `topics` for the hub's observers: every topic, as the human sees them.
+    /// Every topic with its newest retained messages' sender, kind, size and time, for a dashboard.
+    pub(super) async fn topic_board(&self) -> Result<Value> {
+        if !self.topics {
+            return Ok(json!({"topics":[]}));
+        }
+        let rows = self.endpoints().await?;
+        let now = crate::now_ms();
+        let mut topics = Vec::new();
+        for row in self.store.topics(&self.account_id).await? {
+            let Some(t) = self.topic_load(&row.name).await? else {
+                continue;
+            };
+            let retained = self.store.topic_retained(&self.account_id, &row.id).await?;
+            let mut recent = Vec::new();
+            for (_, id) in retained.iter().rev().take(5) {
+                if let Some(m) = self.store.message(&self.account_id, id).await? {
+                    let from = rows
+                        .iter()
+                        .find(|r| r.id == m.from_ep)
+                        .map_or_else(|| m.from_ep.clone(), |r| self.address(r));
+                    let envelope: Value = serde_json::from_str(&m.envelope).unwrap_or(Value::Null);
+                    let bytes = envelope["body"]["text"].as_str().map_or(0, str::len);
+                    recent.push(
+                        json!({"from":from,"kind":m.kind,"bytes":bytes,"at":iso(m.created_at)}),
+                    );
+                }
+            }
+            let mut view = self.topic_view(&t, None, &rows, now);
+            view["recent"] = json!(recent);
+            topics.push(view);
+        }
+        Ok(json!({"topics":topics}))
+    }
     pub(super) async fn topics_observed(&self, p: &Value) -> Result<Value> {
         let rows = self.endpoints().await?;
         let now = crate::now_ms();

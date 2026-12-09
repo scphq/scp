@@ -238,6 +238,18 @@ async fn overview(
             })?,
     ))
 }
+async fn topics(
+    State(s): State<AppState>,
+    RequestAuth(request): RequestAuth,
+) -> ApiResult<Json<Value>> {
+    let i = identity(&s, &request).await?;
+    Ok(Json(s.hub.topic_board(&i.account).await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"server_error"}),
+        )
+    })?))
+}
 async fn graph(
     State(s): State<AppState>,
     RequestAuth(request): RequestAuth,
@@ -395,6 +407,10 @@ pub(crate) fn routes(router: Router<AppState>, state: &AppState) -> Router<AppSt
             .route(
                 "/v1/dashboard/overview",
                 get(overview).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/v1/dashboard/topics",
+                get(topics).options(|| async { StatusCode::NO_CONTENT }),
             )
             .route(
                 "/v1/dashboard/graph",

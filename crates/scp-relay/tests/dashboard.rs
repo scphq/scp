@@ -265,6 +265,7 @@ async fn custom_chain_covers_http_and_both_socket_transports() {
         "/v1/whoami",
         "/v1/dashboard/session",
         "/v1/dashboard/overview",
+        "/v1/dashboard/topics",
         "/v1/dashboard/graph",
     ] {
         assert_eq!(
@@ -307,6 +308,7 @@ async fn custom_chain_covers_http_and_both_socket_transports() {
         "/v1/whoami",
         "/v1/dashboard/session",
         "/v1/dashboard/overview",
+        "/v1/dashboard/topics",
         "/v1/dashboard/graph",
         "/v1/dashboard/events",
     ] {

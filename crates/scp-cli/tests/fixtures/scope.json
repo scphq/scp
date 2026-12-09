@@ -290,5 +290,630 @@
       "values": {},
       "error": "swarm holds takes ls [--all], show <id>, release <id> [--redacted] or refuse <id> --reason TEXT"
     }
+  ],
+  "topics": [
+    {
+      "verb": "topic",
+      "words": [],
+      "values": {},
+      "call": {
+        "method": "topics",
+        "params": {}
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "ls",
+        "news"
+      ],
+      "values": {},
+      "call": {
+        "method": "topics",
+        "params": {
+          "topic": "#news"
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "ls"
+      ],
+      "values": {
+        "all": true
+      },
+      "error": "swarm topic ls does not take --all"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "nope",
+        "news"
+      ],
+      "values": {},
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "toString",
+        "news"
+      ],
+      "values": {},
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "create"
+      ],
+      "values": {},
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "create",
+        "news"
+      ],
+      "values": {},
+      "call": {
+        "method": "topic_create",
+        "params": {
+          "topic": "#news"
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "create",
+        "#news"
+      ],
+      "values": {
+        "open": true,
+        "restricted": true,
+        "retain": "5",
+        "no-sub": true
+      },
+      "call": {
+        "method": "topic_create",
+        "params": {
+          "topic": "#news",
+          "open": true,
+          "publish": "restricted",
+          "retain": 5,
+          "subscribe": false
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "create",
+        "acme/news"
+      ],
+      "values": {
+        "retain": "x"
+      },
+      "error": "--retain takes a message count"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "create",
+        "news"
+      ],
+      "values": {
+        "pub": true
+      },
+      "error": "swarm topic create does not take --pub"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "create",
+        "news",
+        "x"
+      ],
+      "values": {},
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "add",
+        "news"
+      ],
+      "values": {},
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "add",
+        "local/#news",
+        "rev"
+      ],
+      "values": {
+        "pub": true,
+        "no-sub": true
+      },
+      "call": {
+        "method": "topic_add",
+        "params": {
+          "topic": "local/#news",
+          "endpoint": "rev",
+          "publish": true,
+          "subscribe": false
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "add",
+        "news",
+        "rev"
+      ],
+      "values": {
+        "rm": true
+      },
+      "call": {
+        "method": "topic_add",
+        "params": {
+          "topic": "#news",
+          "endpoint": "rev",
+          "remove": true
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "add",
+        "news",
+        "rev"
+      ],
+      "values": {
+        "rm": true,
+        "pub": true
+      },
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "open",
+        "news"
+      ],
+      "values": {},
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "open",
+        "news"
+      ],
+      "values": {
+        "all": true
+      },
+      "call": {
+        "method": "topic_open",
+        "params": {
+          "topic": "#news",
+          "to": "all"
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "open",
+        "news",
+        "tree"
+      ],
+      "values": {
+        "all": true
+      },
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "open",
+        "news",
+        "group:qa"
+      ],
+      "values": {
+        "unrestricted": true,
+        "retain": "0"
+      },
+      "call": {
+        "method": "topic_open",
+        "params": {
+          "topic": "#news",
+          "to": "group:qa",
+          "publish": "subscribers",
+          "retain": 0
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "open",
+        "news"
+      ],
+      "values": {
+        "restricted": true,
+        "unrestricted": true
+      },
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "rm",
+        "news"
+      ],
+      "values": {},
+      "call": {
+        "method": "topic_rm",
+        "params": {
+          "topic": "#news"
+        }
+      }
+    },
+    {
+      "verb": "topic",
+      "words": [
+        "rm"
+      ],
+      "values": {},
+      "error": "swarm topic takes create <name> [--open] [--restricted] [--retain N] [--no-sub], add <topic> <agent> [--pub] [--no-sub] [--rm], open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N], ls [topic] or rm <topic>"
+    },
+    {
+      "verb": "sub",
+      "words": [],
+      "values": {},
+      "error": "swarm sub takes <topic> [--replay [N]], or <topic> --mute|--unmute"
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news"
+      ],
+      "values": {},
+      "call": {
+        "method": "subscribe",
+        "params": {
+          "topic": "#news"
+        }
+      }
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news"
+      ],
+      "values": {
+        "replay": true
+      },
+      "call": {
+        "method": "subscribe",
+        "params": {
+          "topic": "#news",
+          "replay": true
+        }
+      }
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news",
+        "3"
+      ],
+      "values": {
+        "replay": true
+      },
+      "call": {
+        "method": "subscribe",
+        "params": {
+          "topic": "#news",
+          "replay": 3
+        }
+      }
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news",
+        "x"
+      ],
+      "values": {
+        "replay": true
+      },
+      "error": "--replay takes a message count"
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news",
+        "3"
+      ],
+      "values": {},
+      "error": "swarm sub takes <topic> [--replay [N]], or <topic> --mute|--unmute"
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news"
+      ],
+      "values": {
+        "mute": true
+      },
+      "call": {
+        "method": "mute",
+        "params": {
+          "topic": "#news",
+          "muted": true
+        }
+      }
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news"
+      ],
+      "values": {
+        "unmute": true
+      },
+      "call": {
+        "method": "mute",
+        "params": {
+          "topic": "#news",
+          "muted": false
+        }
+      }
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news"
+      ],
+      "values": {
+        "mute": true,
+        "unmute": true
+      },
+      "error": "swarm sub takes <topic> [--replay [N]], or <topic> --mute|--unmute"
+    },
+    {
+      "verb": "sub",
+      "words": [
+        "news"
+      ],
+      "values": {
+        "mute": true,
+        "replay": true
+      },
+      "error": "swarm sub takes <topic> [--replay [N]], or <topic> --mute|--unmute"
+    },
+    {
+      "verb": "unsub",
+      "words": [
+        "acme/#news"
+      ],
+      "values": {},
+      "call": {
+        "method": "unsubscribe",
+        "params": {
+          "topic": "acme/#news"
+        }
+      }
+    },
+    {
+      "verb": "unsub",
+      "words": [
+        "news",
+        "x"
+      ],
+      "values": {},
+      "error": "swarm unsub takes <topic>"
+    }
+  ],
+  "topic_texts": [
+    {
+      "method": "topics",
+      "result": {
+        "topics": []
+      },
+      "lines": [
+        "no topics"
+      ]
+    },
+    {
+      "method": "topics",
+      "result": {
+        "topics": [
+          {
+            "topic": "local/#news",
+            "owner": "local/a",
+            "access": "private",
+            "publish": "subscribers",
+            "retain": 0,
+            "subscribers": 1,
+            "rate_1m": 0,
+            "subscribed": false
+          },
+          {
+            "topic": "local/#news",
+            "owner": "local/a",
+            "access": "private",
+            "publish": "subscribers",
+            "retain": 0,
+            "subscribers": 1,
+            "rate_1m": 0,
+            "subscribed": true,
+            "muted": true,
+            "behind": 2
+          }
+        ]
+      },
+      "lines": [
+        "local/#news  owner local/a  private  1 subscriber  0/min",
+        "local/#news  owner local/a  private  1 subscriber  0/min  muted, 2 behind"
+      ]
+    },
+    {
+      "method": "topic_open",
+      "result": {
+        "topic": "local/#news",
+        "owner": "local/a",
+        "access": "group:qa",
+        "publish": "restricted",
+        "retain": 5,
+        "subscribers": 3,
+        "rate_1m": 12,
+        "subscribed": true,
+        "muted": false,
+        "behind": 0,
+        "members": [
+          {
+            "address": "local/b",
+            "publish": true
+          },
+          {
+            "address": "local/c",
+            "publish": false
+          }
+        ]
+      },
+      "lines": [
+        "local/#news  owner local/a  group:qa  publish restricted  3 subscribers  12/min  retains 5  subscribed  members local/b (publish), local/c"
+      ]
+    },
+    {
+      "method": "topic_rm",
+      "result": {
+        "removed": "local/#news"
+      },
+      "lines": [
+        "removed local/#news"
+      ]
+    },
+    {
+      "method": "subscribe",
+      "result": {
+        "topic": "local/#news",
+        "cursor": 3,
+        "replayed": 0
+      },
+      "lines": [
+        "subscribed to local/#news"
+      ]
+    },
+    {
+      "method": "subscribe",
+      "result": {
+        "topic": "local/#news",
+        "cursor": 3,
+        "replayed": 1
+      },
+      "lines": [
+        "subscribed to local/#news; 1 retained message delivered"
+      ]
+    },
+    {
+      "method": "subscribe",
+      "result": {
+        "topic": "local/#news",
+        "cursor": 3,
+        "replayed": 2
+      },
+      "lines": [
+        "subscribed to local/#news; 2 retained messages delivered"
+      ]
+    },
+    {
+      "method": "unsubscribe",
+      "result": {
+        "unsubscribed": true
+      },
+      "lines": [
+        "unsubscribed"
+      ]
+    },
+    {
+      "method": "unsubscribe",
+      "result": {
+        "unsubscribed": false
+      },
+      "lines": [
+        "you were not subscribed"
+      ]
+    },
+    {
+      "method": "mute",
+      "result": {
+        "topic": "local/#news",
+        "muted": true
+      },
+      "lines": [
+        "muted local/#news"
+      ]
+    },
+    {
+      "method": "mute",
+      "result": {
+        "topic": "local/#news",
+        "muted": false
+      },
+      "lines": [
+        "unmuted local/#news"
+      ]
+    },
+    {
+      "method": "publish",
+      "result": {
+        "id": "hold_1",
+        "topic": "local/#news",
+        "held": {
+          "hold_id": "hold_1",
+          "side": "local"
+        }
+      },
+      "lines": [
+        "held for review by your human: hold hold_1; nothing was delivered"
+      ]
+    },
+    {
+      "method": "publish",
+      "result": {
+        "id": "msg_1",
+        "topic": "local/#news",
+        "reached": 2,
+        "queued": 1,
+        "refused": 1,
+        "refusals": [
+          {
+            "address": "local/b",
+            "code": "rate_limited"
+          }
+        ],
+        "redacted": {
+          "n": 1,
+          "kinds": [
+            "email"
+          ]
+        }
+      },
+      "lines": [
+        "published msg_1 to local/#news: 2 reached, 1 queued, 1 refused; redacted 1 span (email) before delivery",
+        "  local/b refused it: rate_limited"
+      ]
+    }
   ]
 }

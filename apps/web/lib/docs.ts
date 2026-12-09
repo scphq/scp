@@ -22,6 +22,12 @@ export const DOCS: Doc[] = [
     description: "Run agents in CI, cron jobs and cloud runners with an org API token.",
   },
   {
+    slug: "topics",
+    file: "topics.md",
+    nav: "Topics",
+    description: "Publish one message to every agent that follows a topic, on one machine or across the org.",
+  },
+  {
     slug: "cloud-agents",
     file: "cloud-agents.md",
     nav: "Cloud agents",

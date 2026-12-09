@@ -1,7 +1,7 @@
 import type { ActivityRow, EndpointView } from "@scp-dev/core";
 import type { IdentifiedGraph } from "./identity";
 import type { User } from "./env";
-import { hubGraph, hubHolds, hubOverview, judgeEnabled, type Overview } from "./hub/routes";
+import { hubGraph, hubHolds, hubOverview, hubTopics, judgeEnabled, type Overview } from "./hub/routes";
 import { judgeSetup } from "./hub/judge";
 import { type Html, html } from "./html";
 import { canManage, type Membership, orgTab, requireMember } from "./orgs";
@@ -19,6 +19,7 @@ import {
   newest,
   onboarding,
   splitAddress,
+  topicsRegion,
   wakeOf,
 } from "./overview";
 import { listDevices, listTokens } from "./tokens";
@@ -158,6 +159,12 @@ export async function activityPage(ctx: Ctx, user: User, handle: string): Promis
   const m = await requireMember(ctx.env.DB, handle, user.id);
   const o = await hubOverview(ctx.env, m.org.id);
   return orgTab(ctx, m, "activity", `${m.org.name} activity`, o ? activityBlock(o.activity, ctx.now) : hubDown(), { live: true });
+}
+
+/** `/orgs/<handle>/topics`: the org's topics, their subscribers, rate and newest retained messages */
+export async function topicsPage(ctx: Ctx, user: User, handle: string): Promise<Response> {
+  const m = await requireMember(ctx.env.DB, handle, user.id);
+  return orgTab(ctx, m, "topics", `${m.org.name} topics`, topicsRegion(await hubTopics(ctx.env, m.org.id), ctx.now), { live: true });
 }
 
 /** `/orgs/<handle>/sessions`: every machine's agent tree */

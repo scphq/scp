@@ -8,9 +8,9 @@ use crate::render::{
 };
 use crate::tools::{
     MCP_PROTOCOLS, ToolInputError, ToolResult, ask_text, bool_arg, delivered, get, group_text,
-    held_text, js, js_trim, list_line, one_of, peek_turns, quote, recipients, redacted_text,
-    required, scope_text, seconds, seen_text, selectors, sent_content, shown_rows, status_line,
-    str_arg, text, tool_names, tools_json, truthy,
+    held_text, js, js_trim, list_line, one_of, peek_turns, publish_text, quote, recipients,
+    redacted_text, required, scope_text, seconds, seen_text, selectors, sent_content, shown_rows,
+    status_line, str_arg, text, tool_names, tools_json, topic_text, truthy, whole,
 };
 use crate::{Claim, LocalFuture, Membership};
 use scp_core::protocol::{CLI_NAME, LIMITS, STATUS_STATES};
@@ -1089,6 +1089,88 @@ impl Shim {
                 }
                 let result = self.call("group", Value::Object(params)).await?;
                 Ok(text(&group_text(&result), false))
+            }
+            "relay_publish" => {
+                let mut params = Map::new();
+                params.insert("topic".into(), Value::String(required(args, "topic")?));
+                params.insert("body".into(), Value::String(required(args, "body")?));
+                put(
+                    &mut params,
+                    "thread",
+                    str_arg(args, "thread", false)?.map(Value::String),
+                );
+                if bool_arg(args, "private")? == Some(true) {
+                    params.insert("data_class".into(), "private".into());
+                }
+                params.insert("client_id".into(), Value::String(client_id()));
+                let result = self.call("publish", Value::Object(params)).await?;
+                Ok(text(&publish_text(&result).join("\n"), false))
+            }
+            "relay_subscribe" => {
+                let action = if args.contains_key("action") {
+                    one_of(
+                        args,
+                        "action",
+                        &["subscribe", "unsubscribe", "mute", "unmute"],
+                    )?
+                } else {
+                    "subscribe".into()
+                };
+                let mut params = Map::new();
+                params.insert("topic".into(), Value::String(required(args, "topic")?));
+                let replay = whole(args, "replay")?;
+                if replay.is_some() && action != "subscribe" {
+                    return Err(ToolInputError("replay goes only with subscribe".into()).into());
+                }
+                put(
+                    &mut params,
+                    "replay",
+                    replay.map(|n| if n == 0 { json!(true) } else { json!(n) }),
+                );
+                let method = match action.as_str() {
+                    "mute" | "unmute" => {
+                        params.insert("muted".into(), Value::Bool(action == "mute"));
+                        "mute"
+                    }
+                    other => other,
+                };
+                let result = self.call(method, Value::Object(params)).await?;
+                Ok(text(&topic_text(method, &result).join("\n"), false))
+            }
+            "relay_topics" => {
+                let action = if args.contains_key("action") {
+                    one_of(args, "action", &["list", "create", "add", "open"])?
+                } else {
+                    "list".into()
+                };
+                let topic = str_arg(args, "topic", action != "list")?.map(Value::String);
+                let restricted = bool_arg(args, "restricted")?
+                    .map(|on| Value::from(if on { "restricted" } else { "subscribers" }));
+                let publish = bool_arg(args, "publish")?.map(Value::Bool);
+                let retain = whole(args, "retain")?.map(Value::from);
+                let to = str_arg(args, "to", false)?.map(Value::String);
+                let mut params = Map::new();
+                put(&mut params, "topic", topic);
+                let method = match action.as_str() {
+                    "list" => "topics",
+                    "add" => {
+                        params.insert(
+                            "endpoint".into(),
+                            Value::String(required(args, "endpoint")?),
+                        );
+                        put(&mut params, "publish", publish);
+                        "topic_add"
+                    }
+                    action => {
+                        let create = action == "create";
+                        put(&mut params, if create { "open" } else { "to" }, to);
+                        put(&mut params, "publish", restricted);
+                        put(&mut params, "retain", retain);
+                        if create { "topic_create" } else { "topic_open" }
+                    }
+                };
+                let result = self.call(method, Value::Object(params)).await?;
+                Ok(text(&topic_text(method, &result).join("\n"), false))
             }
             "relay_peers" => {
                 let all = bool_arg(args, "all")? == Some(true);

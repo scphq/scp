@@ -51,6 +51,7 @@ export function wrapMessage(message: Envelope): string {
   const from = message.from.human && message.from.address.endsWith("/") ? `${message.from.address}me` : message.from.address
   const attrs = [
     ["from", from],
+    ...(message.via ? [["via", message.via]] : []),
     ...(message.relation ? [["relation", message.relation]] : []),
     ...(message.parent_key ? [["key", message.parent_key]] : []),
     ...(message.from.human ? [["human", "true"]] : []),

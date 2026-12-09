@@ -643,7 +643,7 @@ A message with relation="parent" is the exception: it comes from the agent that 
 **Message block.** Each message is rendered as:
 
 ```
-<relay-message from="<address>" [relation="<relation>"] [key="<parent_key>"] [human="true"] [account="<account>" contact="true"] harness="<harness or unknown>" auth="<auth>" [tty="false"] kind="<kind>" class="<data_class>" id="<id>" short="<short id>" thread="<thread>" [reply_to="<id>"] [seq="<seq>"] [for="<for.address>" subagent="<for.subagent>"]>
+<relay-message from="<address>" [via="<topic>"] [relation="<relation>"] [key="<parent_key>"] [human="true"] [account="<account>" contact="true"] harness="<harness or unknown>" auth="<auth>" [tty="false"] kind="<kind>" class="<data_class>" id="<id>" short="<short id>" thread="<thread>" [reply_to="<id>"] [seq="<seq>"] [for="<for.address>" subagent="<for.subagent>"]>
 <body>
 [attachments, read only if relevant: <path>, <path>]
 </relay-message>
@@ -2161,6 +2161,9 @@ The reference integration exposes the pull surface (section 8.1) as these MCP to
 | `relay_set_title` | `title` (at most 64) | `title` |
 | `relay_rules` | `action` (`show`, `set`, `widen`, `lift`, `why`), `endpoint`, `in`, `out`, `scope`, `allow`, `cap`, `from`, `to` | `rules*`, `why` |
 | `relay_group` | `action`, `name`, `endpoint`, `rules`, `in`, `out` | `group` |
+| `relay_publish` | `topic`, `body`, `thread?`, `private?` | `publish` with a `client_id` |
+| `relay_subscribe` | `topic`, `action?` (`subscribe`, `unsubscribe`, `mute`, `unmute`), `replay?` (a count, 0 for `true`) | `subscribe`, `unsubscribe`, `mute` |
+| `relay_topics` | `action?` (`list`, `create`, `add`, `open`), `topic?`, `endpoint?`, `to?`, `restricted?`, `publish?`, `retain?` | `topics`, `topic_create`, `topic_add`, `topic_open` |
 | `relay_peek` | `endpoint`, `turns` (1 to 10), `full?`, `who?` | `peek`, `peek_who` |
 | `relay_set_peek` | `on` | `peek_set` |
 
@@ -2183,7 +2186,7 @@ The reference integration exposes the pull surface (section 8.1) as these MCP to
 | `relay_join` | `name` | a session binding and its `hello {claim}` (section 14.9) |
 | `relay_leave` | | `leave`, then the binding is dropped |
 
-Not served: `relay_spawn`, `relay_rules`, `relay_group`, `relay_peek`, `relay_set_peek`, `relay_link_accept`.
+Not served: `relay_spawn`, `relay_rules`, `relay_group`, `relay_publish`, `relay_subscribe`, `relay_topics`, `relay_peek`, `relay_set_peek`, `relay_link_accept`.
 
 ---
 

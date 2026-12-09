@@ -12,6 +12,9 @@ import {
   redactedText,
   scopeText,
   groupText,
+  publishText,
+  topicText,
+  whole,
   seconds,
   recipients,
   seenText,
@@ -40,6 +43,7 @@ import {
   type PeekResult,
   type PeekSeen,
   type PeekState,
+  type PublishResult,
   type SendResult,
   type PeerView,
   PREAMBLE,
@@ -72,6 +76,7 @@ export const INSTRUCTIONS = [
   "Optionally set your title and a one-line now with relay_set_title / relay_set_now so peers can find you; skip it when you only run workers.",
   `To hand work to another agent, call relay_spawn with its harness command (e.g. command ["codex", "exec", "..."], or ${CLI_NAME} spawn codex exec "..." from your shell): it returns at once with the worker's name; its messages and its result reach you by themselves as relay messages, relay_send to its name steers it meanwhile, and relay_status with a message id says when it read it.`,
   "You see and reach only agents in your scope: relay_peers says why each is reachable; relay_rules and relay_group narrow who may message you.",
+  "For news several agents follow, publish to a topic (relay_topics, relay_publish, relay_subscribe) instead of sending it to each.",
   "Never put credentials in a message: send a reference instead.",
 ].join("\n")
 
@@ -639,6 +644,46 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
           out: selectors(args, "out"),
         })
         return text(groupText(result))
+      }
+      case "relay_publish": {
+        const result = await call<PublishResult>("publish", {
+          topic: str(args, "topic", true),
+          body: str(args, "body", true),
+          ...(args.thread !== undefined ? { thread: str(args, "thread") } : {}),
+          ...(bool(args, "private") ? { data_class: "private" } : {}),
+          client_id: clientId(),
+        })
+        return text(publishText(result).join("\n"))
+      }
+      case "relay_subscribe": {
+        const action = args.action === undefined ? "subscribe" : oneOf(args, "action", ["subscribe", "unsubscribe", "mute", "unmute"] as const)
+        const topic = str(args, "topic", true)
+        const replay = whole(args, "replay")
+        if (replay !== undefined && action !== "subscribe") throw new ToolInputError("replay goes only with subscribe")
+        const method = action === "unmute" ? "mute" : action
+        const params = method === "mute" ? { muted: action === "mute" } : replay === undefined ? {} : { replay: replay || true }
+        return text(topicText(method, await call<unknown>(method, { topic, ...params })).join("\n"))
+      }
+      case "relay_topics": {
+        const action = args.action === undefined ? "list" : oneOf(args, "action", ["list", "create", "add", "open"] as const)
+        const topic = action === "list" ? str(args, "topic") : str(args, "topic", true)
+        const restricted = bool(args, "restricted")
+        const publish = bool(args, "publish")
+        const retain = whole(args, "retain")
+        const to = str(args, "to")
+        const opened = {
+          ...(restricted !== undefined ? { publish: restricted ? "restricted" : "subscribers" } : {}),
+          ...(retain !== undefined ? { retain } : {}),
+        }
+        const [method, params] =
+          action === "list"
+            ? ["topics", {}]
+            : action === "create"
+              ? ["topic_create", { ...(to !== undefined ? { open: to } : {}), ...opened }]
+              : action === "add"
+                ? ["topic_add", { endpoint: str(args, "endpoint", true), ...(publish !== undefined ? { publish } : {}) }]
+                : ["topic_open", { ...(to !== undefined ? { to } : {}), ...opened }]
+        return text(topicText(method, await call<unknown>(method, { ...(topic !== undefined ? { topic } : {}), ...params })).join("\n"))
       }
       case "relay_peers": {
         const all = bool(args, "all") === true
