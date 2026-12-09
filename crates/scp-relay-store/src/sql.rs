@@ -368,10 +368,12 @@ impl Transaction {
         }
         let list = serde_json::to_string(ids).map_err(|e| StoreError::Backend(e.to_string()))?;
         let within = match self {
-            Self::Sqlite(_) => "SELECT value FROM json_each($2)",
-            Self::Postgres(_) => "SELECT jsonb_array_elements_text(CAST($2 AS jsonb))",
+            Self::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Self::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
         };
-        self.execute(&format!("DELETE FROM messages WHERE account_id=$1 AND id IN ({within}) AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=messages.id) AND NOT EXISTS (SELECT 1 FROM topic_retained t WHERE t.account_id=$1 AND t.message_id=messages.id)"), args![a, &list]).await?;
+        self.execute(&format!("DELETE FROM messages WHERE account_id=$1 AND id {within} AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=messages.id) AND NOT EXISTS (SELECT 1 FROM topic_retained t WHERE t.account_id=$1 AND t.message_id=messages.id)"), args![a, &list]).await?;
         Ok(())
     }
     /// Insert one message's deliveries in one statement, returning each one's seq in order.
@@ -716,7 +718,7 @@ impl Transaction {
                     "UPDATE topic_subs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND endpoint IN (SELECT value FROM json_each($4))"
                 }
                 Self::Postgres(_) => {
-                    "UPDATE topic_subs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND endpoint IN (SELECT jsonb_array_elements_text(CAST($4 AS jsonb)))"
+                    "UPDATE topic_subs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND endpoint = ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($4 AS jsonb))))"
                 }
             };
             self.execute(sql, args![a, &topic, cursor, &list]).await?;
@@ -1703,11 +1705,13 @@ impl<T: Backend> RelayStore for T {
             return Ok(std::collections::HashMap::new());
         }
         let list = match self.db() {
-            Database::Sqlite(_) => "SELECT value FROM json_each($2)",
-            Database::Postgres(_) => "SELECT jsonb_array_elements_text(CAST($2 AS jsonb))",
+            Database::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Database::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
         };
         let sql = format!(
-            "SELECT endpoint,COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint IN ({list}) AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id)) GROUP BY endpoint"
+            "SELECT endpoint,COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint {list} AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id)) GROUP BY endpoint"
         );
         self.db()
             .rows(&sql, args![a, &json(&endpoints)?, now])
@@ -1831,7 +1835,7 @@ impl<T: Backend> RelayStore for T {
                 "SELECT key,payload FROM hub_state WHERE account_id=$1 AND key IN (SELECT value FROM json_each($2))"
             }
             Database::Postgres(_) => {
-                "SELECT key,payload FROM hub_state WHERE account_id=$1 AND key IN (SELECT jsonb_array_elements_text(CAST($2 AS jsonb)))"
+                "SELECT key,payload FROM hub_state WHERE account_id=$1 AND key = ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
             }
         };
         self.db()

@@ -157,10 +157,12 @@ impl Database {
         now: i64,
     ) -> Result<std::collections::HashMap<String, i64>> {
         let list = match self {
-            Self::Sqlite(_) => "SELECT value FROM json_each($2)",
-            Self::Postgres(_) => "SELECT jsonb_array_elements_text(CAST($2 AS jsonb))",
+            Self::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Self::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
         };
-        self.rows(&format!("SELECT endpoint,COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint IN ({list}) AND acked_at IS NULL AND expires_at>$3 AND NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) GROUP BY endpoint"),args![a,&json(&endpoints)?,now]).await?.iter().map(|r|Ok((r.text("endpoint")?,r.int("n")?))).collect()
+        self.rows(&format!("SELECT endpoint,COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint {list} AND acked_at IS NULL AND expires_at>$3 AND NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) GROUP BY endpoint"),args![a,&json(&endpoints)?,now]).await?.iter().map(|r|Ok((r.text("endpoint")?,r.int("n")?))).collect()
     }
     pub(super) async fn xinsert_many(
         &self,
@@ -183,12 +185,21 @@ impl Database {
         }
         let mut t = self.begin(a).await?;
         let list = match &t {
-            Transaction::Sqlite(_) => "SELECT value FROM json_each($2)",
-            Transaction::Postgres(_) => "SELECT jsonb_array_elements_text(CAST($2 AS jsonb))",
+            Transaction::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Transaction::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
+        };
+        // `IS TRUE` keeps PostgreSQL from joining the list row by row while the table has no statistics: it hashes it.
+        let held = match &t {
+            Transaction::Sqlite(_) => "x.client_id IN (SELECT value FROM json_each($2))",
+            Transaction::Postgres(_) => {
+                "(x.client_id IN (SELECT jsonb_array_elements_text(CAST($2 AS jsonb)))) IS TRUE"
+            }
         };
         let clients: Vec<_> = xs.iter().map(|x| &x.client_id).collect();
         let mut prior = std::collections::HashMap::new();
-        for row in t.rows(&format!("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor,d.acked_at AS delivered FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 AND x.client_id IN ({list}) AND x.from_account=$3"),args![a,&json(&clients)?,&from]).await? {
+        for row in t.rows(&format!("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor,d.acked_at AS delivered FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 AND {held} AND x.from_account=$3"),args![a,&json(&clients)?,&from]).await? {
             let held = inbox_row(&row)?;
             prior.insert(held.client_id.clone(), held);
         }
@@ -213,7 +224,7 @@ impl Database {
             }
             let endpoints: std::collections::BTreeSet<_> =
                 fresh.iter().map(|x| &x.endpoint).collect();
-            let live = t.rows(&format!("SELECT id FROM endpoints WHERE account_id=$1 AND id IN ({list}) AND token_hash IS NULL AND kind!='system'"),args![a,&json(&endpoints)?]).await?;
+            let live = t.rows(&format!("SELECT id FROM endpoints WHERE account_id=$1 AND id {list} AND token_hash IS NULL AND kind!='system'"),args![a,&json(&endpoints)?]).await?;
             if live.len() != endpoints.len() {
                 return Err(StoreError::NotFound);
             }

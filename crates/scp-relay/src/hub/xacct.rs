@@ -1682,6 +1682,7 @@ impl AccountHub {
         let (mut reached, mut queued, mut refused) = (0usize, 0usize, 0usize);
         let mut pending: Vec<Endpoint> = Vec::new();
         let first = envelope_of(&msg.body).to_string().len();
+        let capable = self.topic_capable(&machines).await?;
         let mut mail = self.xmail(from_account, &all).await?;
         let by_id: HashMap<&str, &Endpoint> = rows.iter().map(|e| (e.id.as_str(), e)).collect();
         for id in all.iter().collect::<std::collections::BTreeSet<_>>() {
@@ -1690,8 +1691,7 @@ impl AccountHub {
                 refused += 1;
                 continue;
             };
-            let capable = self.topic_machine(&target.machine, &machines).await?;
-            if !capable
+            if !capable.contains(&target.machine)
                 || !allowlisted(&contact.config.allow, target)
                 || !scope::cross_allowed(target, "in", &contact.peer_handle, &rows)
             {

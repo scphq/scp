@@ -124,7 +124,7 @@ impl AccountHub {
     }
 
     /// The machines whose subscribers topics reach: this hub's clients and every bridge that declared topics.
-    async fn topic_capable(&self, machines: &[Machine]) -> Result<HashSet<String>> {
+    pub(super) async fn topic_capable(&self, machines: &[Machine]) -> Result<HashSet<String>> {
         let keys: Vec<String> = machines
             .iter()
             .filter(|m| m.kind != "client")
