@@ -147,6 +147,126 @@ impl Database {
     pub(super) async fn xinbox(&self, a: &str) -> Result<Vec<XInbox>> {
         self.rows("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor,d.acked_at AS delivered FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 ORDER BY x.seq",args![a]).await?.iter().map(inbox_row).collect()
     }
+    pub(super) async fn xinbox_meta(&self, a: &str) -> Result<Vec<XInbox>> {
+        self.rows("SELECT x.seq,x.id,x.endpoint,x.from_account,x.sender,x.client_id,'{}' AS message,x.thread,x.reply_grant,x.expires_at,x.at,COALESCE(c.acked_seq,0) AS cursor,d.acked_at AS delivered FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 ORDER BY x.seq",args![a]).await?.iter().map(inbox_row).collect()
+    }
+    pub(super) async fn local_unread_counts(
+        &self,
+        a: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        let list = match self {
+            Self::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Self::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
+        };
+        self.rows(&format!("SELECT endpoint,COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint {list} AND acked_at IS NULL AND expires_at>$3 AND NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) GROUP BY endpoint"),args![a,&json(&endpoints)?,now]).await?.iter().map(|r|Ok((r.text("endpoint")?,r.int("n")?))).collect()
+    }
+    pub(super) async fn xinsert_many(
+        &self,
+        a: &str,
+        m: Message,
+        xs: Vec<XInbox>,
+    ) -> Result<Vec<(XInbox, bool)>> {
+        valid(&m.envelope)?;
+        for x in &xs {
+            valid(&x.message)?;
+            if x.id != m.id || x.thread != m.thread || x.expires_at != m.expires_at {
+                return Err(StoreError::Conflict);
+            }
+        }
+        let Some(from) = xs.first().map(|x| x.from_account.clone()) else {
+            return Ok(Vec::new());
+        };
+        if xs.iter().any(|x| x.from_account != from) {
+            return Err(StoreError::Conflict);
+        }
+        let mut t = self.begin(a).await?;
+        let list = match &t {
+            Transaction::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Transaction::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
+        };
+        // `IS TRUE` keeps PostgreSQL from joining the list row by row while the table has no statistics: it hashes it.
+        let held = match &t {
+            Transaction::Sqlite(_) => "x.client_id IN (SELECT value FROM json_each($2))",
+            Transaction::Postgres(_) => {
+                "(x.client_id IN (SELECT jsonb_array_elements_text(CAST($2 AS jsonb)))) IS TRUE"
+            }
+        };
+        let clients: Vec<_> = xs.iter().map(|x| &x.client_id).collect();
+        let mut prior = std::collections::HashMap::new();
+        for row in t.rows(&format!("SELECT x.*,COALESCE(c.acked_seq,0) AS cursor,d.acked_at AS delivered FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint LEFT JOIN deliveries d ON d.account_id=x.account_id AND d.seq=x.seq WHERE x.account_id=$1 AND {held} AND x.from_account=$3"),args![a,&json(&clients)?,&from]).await? {
+            let held = inbox_row(&row)?;
+            prior.insert(held.client_id.clone(), held);
+        }
+        let fresh: Vec<_> = xs
+            .iter()
+            .filter(|x| !prior.contains_key(&x.client_id))
+            .collect();
+        let mut seqs = Vec::new();
+        if !fresh.is_empty() {
+            let held = t
+                .rows(
+                    "SELECT from_ep,to_addr FROM messages WHERE account_id=$1 AND id=$2",
+                    args![a, &m.id],
+                )
+                .await?;
+            if let Some(row) = held.first() {
+                if row.text("from_ep")? != m.from_ep || row.text("to_addr")? != m.to_addr {
+                    return Err(StoreError::Conflict);
+                }
+            } else {
+                t.execute("INSERT INTO messages(account_id,id,thread,reply_to,kind,from_ep,to_addr,created_at,expires_at,payload,envelope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",args![a,&m.id,&m.thread,&m.reply_to,&m.kind,&m.from_ep,&m.to_addr,m.created_at,m.expires_at,&json(&m)?,&m.envelope]).await?;
+            }
+            let endpoints: std::collections::BTreeSet<_> =
+                fresh.iter().map(|x| &x.endpoint).collect();
+            let live = t.rows(&format!("SELECT id FROM endpoints WHERE account_id=$1 AND id {list} AND token_hash IS NULL AND kind!='system'"),args![a,&json(&endpoints)?]).await?;
+            if live.len() != endpoints.len() {
+                return Err(StoreError::NotFound);
+            }
+            let deliveries: Vec<_> = fresh
+                .iter()
+                .map(|x| NewDelivery {
+                    endpoint: x.endpoint.clone(),
+                    expires_at: m.expires_at,
+                    state: "{}".into(),
+                })
+                .collect();
+            seqs = t.insert_deliveries(a, &m.id, &deliveries).await?;
+            let rows: Vec<_> = fresh.iter().zip(&seqs).map(|(x, seq)| serde_json::json!({"q":seq,"e":x.endpoint,"s":x.sender,"c":x.client_id,"m":x.message,"g":x.grant,"t":x.at})).collect();
+            let sql = match &t {
+                Transaction::Sqlite(_) => {
+                    "INSERT INTO xinbox(account_id,seq,id,endpoint,from_account,sender,client_id,message,thread,reply_grant,expires_at,at) SELECT $1,json_extract(value,'$.q'),$3,json_extract(value,'$.e'),$4,json_extract(value,'$.s'),json_extract(value,'$.c'),json_extract(value,'$.m'),$5,json_extract(value,'$.g'),$6,json_extract(value,'$.t') FROM json_each($2)"
+                }
+                Transaction::Postgres(_) => {
+                    "INSERT INTO xinbox(account_id,seq,id,endpoint,from_account,sender,client_id,message,thread,reply_grant,expires_at,at) SELECT $1,(x->>'q')::bigint,$3,x->>'e',$4,x->>'s',x->>'c',x->>'m',$5,x->>'g',$6,(x->>'t')::bigint FROM jsonb_array_elements(CAST($2 AS jsonb)) AS t(x)"
+                }
+            };
+            t.execute(
+                sql,
+                args![a, &json(&rows)?, &m.id, &from, &m.thread, m.expires_at],
+            )
+            .await?;
+        }
+        t.commit().await?;
+        let mut seqs = seqs.into_iter();
+        xs.into_iter()
+            .map(|x| match prior.remove(&x.client_id) {
+                Some(held) => Ok((held, true)),
+                None => Ok((
+                    XInbox {
+                        seq: seqs.next().ok_or(StoreError::NotFound)?,
+                        ..x
+                    },
+                    false,
+                )),
+            })
+            .collect()
+    }
     pub(super) async fn xinsert(&self, a: &str, m: Message, x: XInbox) -> Result<(XInbox, bool)> {
         valid(&x.message)?;
         valid(&m.envelope)?;

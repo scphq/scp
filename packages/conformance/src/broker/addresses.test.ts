@@ -72,7 +72,8 @@ brokerSuite("broker addresses", (start) => {
       expect(await human.request<View>("rules", { endpoint: at("kid2") })).toMatchObject({ address: "local/kid2" });
       await human.request("leave", { endpoint: at("kid2") });
 
-      expect(await refusal(lead.request("send", { to: at("#news"), body: "x" }))).toBe("not_found");
+      const topics = lead.hello.capabilities.includes("topics");
+      expect(await refusal(lead.request("send", { to: at("#news"), body: "x" }))).toBe(topics ? "invalid_params" : "not_found");
     });
   }
 });

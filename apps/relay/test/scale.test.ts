@@ -179,6 +179,59 @@ describe(`the hosted hub in workerd at scale (${MACHINES} machines of ${PER_MACH
   }, 600_000);
 });
 
+const TOPIC_SUBSCRIBERS = Number(process.env.SCALE_TOPIC_SUBSCRIBERS ?? 500);
+
+describe(`the hosted hub in workerd fanning one publish out to ${TOPIC_SUBSCRIBERS} subscribers`, () => {
+  test("every subscriber on five machines gets the message through its bridge", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("topics-owner@example.com");
+    await owner.post("/orgs", { handle: "topicco" });
+    await owner.get("/orgs/topicco");
+    const token = await deviceLogin(owner, "fleet");
+    const origin = await relay.listening();
+    const now = Date.now();
+    const root = (handle: string) => ({
+      ...view("x", 0, now),
+      address: `me/${handle}`,
+      tree: handle,
+      parent_ep: null,
+      depth: 0,
+      presence: "online",
+      wake: null,
+    });
+    const publisher = await Rpc.open(origin, token);
+    await publisher.call("hello", { protocol: PROTOCOL, machine: "pub", bridge: true, topics: true });
+    await publisher.call("mirror", { endpoints: [root("p")], full: true });
+    await publisher.call("subscribe", { after: 0 });
+    await publisher.call("topic_forward", { from: "p", method: "topic_create", params: { topic: "topicco/#all", open: "org", subscribe: false } });
+    const machines = 5;
+    const per = Math.ceil(TOPIC_SUBSCRIBERS / machines);
+    const bridges: Rpc[] = [];
+    for (let m = 0; m < machines; m++) {
+      const bridge = await Rpc.open(origin, token);
+      await bridge.call("hello", { protocol: PROTOCOL, machine: `s${m}`, bridge: true, topics: true });
+      await bridge.call("mirror", { endpoints: Array.from({ length: per }, (_, i) => root(`s${i}`)), full: true });
+      await bridge.call("subscribe", { after: 0 });
+      const subscribes: Promise<unknown>[] = [];
+      for (let i = 0; i < per; i++) subscribes.push(bridge.call("topic_forward", { from: `s${i}`, method: "subscribe", params: { topic: "topicco/#all" } }));
+      await Promise.all(subscribes);
+      bridges.push(bridge);
+    }
+    const started = performance.now();
+    const sent = await publisher.call("topic_forward", { from: "p", method: "publish", params: { topic: "topicco/#all", body: "to everyone" } });
+    const publishMs = Math.round(performance.now() - started);
+    expect(sent.reached + sent.queued).toBe(per * machines);
+    expect(sent.refused).toBe(0);
+    const delivered = () => bridges.reduce((n, b) => n + b.notes.filter((f) => f.method === "deliver" && f.params.message.id === sent.id).length, 0);
+    const deadline = Date.now() + 30_000;
+    while (delivered() < per * machines && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    const allMs = Math.round(performance.now() - started);
+    expect(delivered()).toBe(per * machines);
+    if (process.env.SCALE_REPORT) console.table({ subscribers: per * machines, publishMs, allDeliveredMs: allMs });
+    for (const socket of [publisher, ...bridges]) socket.close();
+  }, 300_000);
+});
+
 const BIG_ROWS = (process.env.SCALE_BIG_ROWS ?? "8000,20000").split(",").map(Number);
 
 describe.each(BIG_ROWS)("the hosted hub in workerd with one machine of %i rows", (rows) => {

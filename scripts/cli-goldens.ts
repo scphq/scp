@@ -20,6 +20,7 @@ import {
   VERBS,
 } from "../packages/cli/src/main";
 import { printTable } from "../packages/cli/src/term";
+import { topicCall, topicLines } from "../packages/cli/src/topics";
 
 const root = join(import.meta.dir, "..");
 const OPTIONS_FILE = join(root, "crates/scp-cli/src/options.json");
@@ -350,6 +351,16 @@ function fleetGoldens(): string {
   }
 }
 
+/** what `topicCall` returns for `words`, or the usage error it throws */
+function topicCase(verb: string, words: string[], values: Values) {
+  try {
+    return { verb, words, values, call: topicCall(verb, values, words) };
+  } catch (error) {
+    if (!(error instanceof RelayUsage)) throw error;
+    return { verb, words, values, error: error.message };
+  }
+}
+
 /** what `holdsArgs` returns for `words`, or the usage error it throws */
 function holdsCase(words: string[], values: Values) {
   try {
@@ -413,7 +424,87 @@ function scopeGoldens(): string {
     [["ls"], { all: true }],
     [[""], {}],
   ].map(([words, values]) => holdsCase(words as string[], values as Values));
-  return `${JSON.stringify({ views, groups, holds }, null, 2)}\n`;
+  const topics = [
+    ["topic", [], {}],
+    ["topic", ["ls", "news"], {}],
+    ["topic", ["ls"], { all: true }],
+    ["topic", ["nope", "news"], {}],
+    ["topic", ["toString", "news"], {}],
+    ["topic", ["create"], {}],
+    ["topic", ["create", "news"], {}],
+    ["topic", ["create", "#news"], { open: true, restricted: true, retain: "5", "no-sub": true }],
+    ["topic", ["create", "acme/news"], { retain: "x" }],
+    ["topic", ["create", "news"], { pub: true }],
+    ["topic", ["create", "news", "x"], {}],
+    ["topic", ["add", "news"], {}],
+    ["topic", ["add", "local/#news", "rev"], { pub: true, "no-sub": true }],
+    ["topic", ["add", "news", "rev"], { rm: true }],
+    ["topic", ["add", "news", "rev"], { rm: true, pub: true }],
+    ["topic", ["open", "news"], {}],
+    ["topic", ["open", "news"], { all: true }],
+    ["topic", ["open", "news", "tree"], { all: true }],
+    ["topic", ["open", "news", "group:qa"], { unrestricted: true, retain: "0" }],
+    ["topic", ["open", "news"], { restricted: true, unrestricted: true }],
+    ["topic", ["rm", "news"], {}],
+    ["topic", ["rm"], {}],
+    ["sub", [], {}],
+    ["sub", ["news"], {}],
+    ["sub", ["news"], { replay: true }],
+    ["sub", ["news", "3"], { replay: true }],
+    ["sub", ["news", "x"], { replay: true }],
+    ["sub", ["news", "3"], {}],
+    ["sub", ["news"], { mute: true }],
+    ["sub", ["news"], { unmute: true }],
+    ["sub", ["news"], { mute: true, unmute: true }],
+    ["sub", ["news"], { mute: true, replay: true }],
+    ["unsub", ["acme/#news"], {}],
+    ["unsub", ["news", "x"], {}],
+  ].map(([verb, words, values]) => topicCase(verb as string, words as string[], values as Values));
+  const topic = { topic: "local/#news", owner: "local/a", access: "private", publish: "subscribers", retain: 0, subscribers: 1, rate_1m: 0, subscribed: false };
+  const topicTexts = [
+    ["topics", { topics: [] }],
+    ["topics", { topics: [topic, { ...topic, subscribed: true, muted: true, behind: 2 }] }],
+    [
+      "topic_open",
+      {
+        ...topic,
+        access: "group:qa",
+        publish: "restricted",
+        retain: 5,
+        subscribers: 3,
+        rate_1m: 12,
+        subscribed: true,
+        muted: false,
+        behind: 0,
+        members: [
+          { address: "local/b", publish: true },
+          { address: "local/c", publish: false },
+        ],
+      },
+    ],
+    ["topic_rm", { removed: "local/#news" }],
+    ["subscribe", { topic: "local/#news", cursor: 3, replayed: 0 }],
+    ["subscribe", { topic: "local/#news", cursor: 3, replayed: 1 }],
+    ["subscribe", { topic: "local/#news", cursor: 3, replayed: 2 }],
+    ["unsubscribe", { unsubscribed: true }],
+    ["unsubscribe", { unsubscribed: false }],
+    ["mute", { topic: "local/#news", muted: true }],
+    ["mute", { topic: "local/#news", muted: false }],
+    ["publish", { id: "hold_1", topic: "local/#news", held: { hold_id: "hold_1", side: "local" } }],
+    [
+      "publish",
+      {
+        id: "msg_1",
+        topic: "local/#news",
+        reached: 2,
+        queued: 1,
+        refused: 1,
+        refusals: [{ address: "local/b", code: "rate_limited" }],
+        redacted: { n: 1, kinds: ["email"] },
+      },
+    ],
+  ].map(([method, result]) => ({ method, result, lines: topicLines(method as string, result) }));
+  return `${JSON.stringify({ views, groups, holds, topics, topic_texts: topicTexts }, null, 2)}\n`;
 }
 
 /** the claude-bg goldens, printed under UTC so `ps` start times read the same on every machine */

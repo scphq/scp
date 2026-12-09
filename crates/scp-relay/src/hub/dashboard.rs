@@ -32,6 +32,16 @@ impl Hub {
         snapshot["machines"] = hub.machines().await.map_err(|e| e.wire())?["machines"].clone();
         Ok(snapshot)
     }
+    /// Read the account's topics with the newest messages each retains as metadata, never a body.
+    pub async fn topic_board(
+        &self,
+        account: &scp_relay_store::Account,
+    ) -> std::result::Result<Value, Value> {
+        let hub = self.account_by_id(&account.id, &account.handle).await;
+        let mut hub = hub.lock().await;
+        hub.initialize().await.map_err(|e| e.wire())?;
+        hub.topic_board().await.map_err(|e| e.wire())
+    }
     /// Read listed endpoints and message pairs over a bounded time window.
     pub async fn graph(
         &self,

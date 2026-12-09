@@ -1,3 +1,4 @@
+import type { TopicBoardRow } from "@scp-dev/core";
 import type { HubGraph } from "@scp-dev/hub";
 import type { DeviceCode, DeviceStatus, Overview, Session, Snapshot } from "./api";
 import { dashboardPage, type DashboardTab, destination, devicePage, errorPage, notFoundPage, route, signInPage } from "./pages";
@@ -75,11 +76,12 @@ function historic(): boolean {
 async function snapshot(tab: DashboardTab): Promise<Snapshot> {
   const live = ["overview", "activity", "sessions", "graph", "graph/full"].includes(tab);
   const graph = ["overview", "graph", "graph/full"].includes(tab);
-  const [overview, g] = await Promise.all([
+  const [overview, g, board] = await Promise.all([
     live ? optional<Overview>("overview") : null,
     graph ? optional<HubGraph>(historic() ? "graph?historic=1" : "graph") : null,
+    tab === "topics" ? optional<{ topics: TopicBoardRow[] }>("topics") : null,
   ]);
-  return { overview, graph: g };
+  return { overview, graph: g, topics: board?.topics ?? null };
 }
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : "The relay could not complete the request.");

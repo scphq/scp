@@ -800,6 +800,17 @@ impl World {
         None
     }
 
+    /// The pattern of the first policy rule that limits whom `id` messages.
+    pub fn send_to_rule(&self, id: &str) -> Option<String> {
+        let subject = self.subject(id)?;
+        let bound = |name: &str| self.bound(name);
+        self.rules().into_iter().find_map(|rule| {
+            let pattern = rule.get("match")?.as_str()?;
+            (rule.get("send_to").is_some() && matches(pattern, subject, None, Some(&bound)))
+                .then(|| pattern.to_owned())
+        })
+    }
+
     pub fn policy_refusal(&self, from: &str, to: &str) -> Option<String> {
         let (a, b) = (self.subject(from)?, self.subject(to)?);
         self.policy_refusal_of(a, b)

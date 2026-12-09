@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "publish",
+  "title": "publish",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "The broker limits UTF-8 bytes to 65536; maxLength is only a character bound."
+        },
+        "kind": {
+          "enum": [
+            "message",
+            "request",
+            "reply",
+            "status"
+          ]
+        },
+        "thread": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "data_class": {
+          "enum": [
+            "public",
+            "private"
+          ]
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "../types.schema.json#/$defs/Attachment"
+          },
+          "maxItems": 16
+        },
+        "client_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "ttl_s": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2592000
+        },
+        "mime": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "topic",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/PublishResult"
+    }
+  }
+}

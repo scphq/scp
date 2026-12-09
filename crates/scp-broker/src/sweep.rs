@@ -63,7 +63,13 @@ impl Core {
             .await?;
         self.store
             .all(
-                "DELETE FROM messages WHERE expires_at <= ? AND id NOT IN (SELECT message_id FROM deliveries)",
+                "DELETE FROM topic_retained WHERE message_id IN (SELECT id FROM messages WHERE expires_at <= ?)",
+                &[SqlValue::Int(now)],
+            )
+            .await?;
+        self.store
+            .all(
+                "DELETE FROM messages WHERE expires_at <= ? AND id NOT IN (SELECT message_id FROM deliveries) AND id NOT IN (SELECT message_id FROM topic_retained)",
                 &[SqlValue::Int(now - purge_ms)],
             )
             .await?;
@@ -112,6 +118,7 @@ impl Core {
                 &[],
             )
             .await?;
+        self.sweep_topics().await?;
         self.store
             .all(
                 "DELETE FROM peek_turns WHERE endpoint NOT IN (SELECT id FROM endpoints WHERE peek IS NOT NULL AND substr(handle, 1, 6) != '_gone_')",

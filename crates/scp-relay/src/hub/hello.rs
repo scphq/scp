@@ -31,6 +31,11 @@ impl AccountHub {
             return Err(invalid("invalid machine name"));
         }
         let mut info = json!({"account":g.account,"capabilities":["inbox.wait","ask","scopes","groups","endpoint_parts"],"server_time":iso(crate::now_ms()),"limits":self.report_limits()});
+        if self.topics
+            && let Some(list) = info["capabilities"].as_array_mut()
+        {
+            list.push(json!("topics"));
+        }
         if !machine.is_empty() {
             info["machine"] = json!(machine);
         }
@@ -215,6 +220,17 @@ impl AccountHub {
                         .push((e.id.clone(), crate::now_ms()));
                     changes.endpoints.push(e.clone());
                 }
+            }
+            changes
+                .states
+                .push(Self::topic_machine_change(machine, p["topics"] == true));
+            if p["topics"] != true {
+                changes.drop_topic_unread.extend(
+                    endpoints
+                        .iter()
+                        .filter(|e| e.machine == machine)
+                        .map(|e| e.id.clone()),
+                );
             }
             changes.events.extend(bind);
             changes.events.push(super::audit(

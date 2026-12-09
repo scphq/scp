@@ -60,6 +60,7 @@ import {
   type Values,
 } from "./common"
 import { SPAWN_HELP } from "./help-spawn"
+import { topicArg, topicCall, topicLines } from "./topics"
 import { shortHostname } from "./identity"
 import { mismatchReport, relinkReport } from "./relink"
 import type { RelayTransport } from "./remote"
@@ -163,6 +164,20 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
   ${CLI_NAME} rules lift <endpoint> <cap>        drop a cap you (or your subtree) set
   ${CLI_NAME} group create|add|rm|rules|ls|show|drop|pin|unpin [name] [endpoint] [--rules S] [--in S] [--out S]
   ${CLI_NAME} admin grant|revoke <endpoint> --tree <root>|--group <name>; admin ls   (the human at a terminal)
+  ${CLI_NAME} topic create <name> [--open] [--restricted] [--retain N] [--no-sub]
+                                                 a topic you publish to once for all its subscribers: yours and your descendants'
+                                                 until opened (--open: every agent); --restricted: only you, your ancestors and
+                                                 members added with --pub post; --retain N keeps the last N messages for late
+                                                 joiners; --no-sub leaves you unsubscribed
+  ${CLI_NAME} topic add <topic> <agent> [--pub] [--no-sub] [--rm]   add and subscribe an agent below you, or drop it (--rm)
+  ${CLI_NAME} topic open <topic> [tree|group:<name>|org|private|--all] [--restricted|--unrestricted] [--retain N]
+  ${CLI_NAME} topic ls [topic] | rm <topic>      the topics you may see; remove one of yours
+  ${CLI_NAME} sub <topic> [--replay [N]]         get a topic's messages in your inbox; --replay first delivers the retained ones you
+        [--mute|--unmute]                        lack (or the last N); --mute keeps the subscription without its messages
+  ${CLI_NAME} unsub <topic>                      drop the subscription
+  ${CLI_NAME} pub <topic> [text|-]               one message to every subscriber; a reply to it goes to its publisher alone
+        [--thread ID] [--private] [--attach PATH]...
+  A <topic> is a name on this machine (news, shown as local/#news) or, on a hub that serves topics, <org>/<name>.
   ${CLI_NAME} spawn-env [--name N] [--title T] [--scope P] [--rules S] [--in S] [--out S] [--allow S]... [--group G]
         [--under EP] [--ttl S] [--peek local]    KEY=value lines for env $(${CLI_NAME} spawn-env ...) cmd: a grant
                                                  that places the spawned agent under you (or EP) with those rules;
@@ -486,6 +501,10 @@ export const VERBS: Record<string, Option[]> = {
   rules: [...IDENTITY, "in", "out", "scope", "allow"],
   group: [...IDENTITY, "rules", "in", "out"],
   admin: [...IDENTITY, "tree", "group"],
+  topic: [...IDENTITY, "open", "restricted", "unrestricted", "retain", "no-sub", "pub", "rm", "all"],
+  sub: [...IDENTITY, "replay", "mute", "unmute"],
+  unsub: IDENTITY,
+  pub: [...IDENTITY, "thread", "private", "attach"],
   "spawn-env": ["as", "harness", "human", "name", "title", "scope", "rules", "in", "out", "allow", "group", "under", "ttl", "peek"],
   spawn: SPAWN_OPTIONS,
   peers: [...IDENTITY, "all", "roots"],
@@ -555,7 +574,7 @@ function printMessage(message: Envelope): void {
   const local = message.from.claims.tty === false ? "human, no terminal" : (message.from.claims.harness ?? "?")
   const harness = message.from.account !== undefined ? `${message.from.human ? "human" : local}, account ${message.from.account}, contact` : local
   out(
-    `#${message.seq} ${message.kind} from ${message.from.address} (${harness}) ${time(message.created_at)}  id ${shortId(message.id)} (${message.id})${message.reply_to ? `  reply to ${message.reply_to}` : ""}`,
+    `#${message.seq} ${message.kind} from ${message.from.address} (${harness}) ${time(message.created_at)}  id ${shortId(message.id)} (${message.id})${message.reply_to ? `  reply to ${message.reply_to}` : ""}${message.via ? `  via ${message.via}` : ""}`,
   )
   if (message.shown_at) out(`(a hook already showed you this at ${time(message.shown_at)}; that copy may reach you after this command)`)
   out(wrapMessage(message))
@@ -756,7 +775,8 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
   }
   if (verb === "join") return (await import("./join")).joinCommand(values, positionals, cwd, out)
   if (verb === "holds") holdsArgs(values, positionals)
-  const bodyFromStdin = (verb === "send" || verb === "ask" || verb === "reply") && (positionals[1] === undefined || positionals[1] === "-")
+  if (verb === "topic" || verb === "sub" || verb === "unsub") topicCall(verb, values, positionals)
+  const bodyFromStdin = (verb === "send" || verb === "ask" || verb === "reply" || verb === "pub") && (positionals[1] === undefined || positionals[1] === "-")
   const humanAdopt = verb === "adopt" && values.parent !== undefined && values.as === undefined && terminalAttached(process, false)
   const opened = humanAdopt ? await openAdoptHuman(cwd, values as Identity) : await open(verb, values as Identity, cwd, bodyFromStdin)
   const { client } = opened
@@ -861,7 +881,7 @@ export function rootReach(error: unknown, me: EndpointView | null | undefined, b
 }
 
 async function runVerb(
-  { client, me, broker, where, bound, harnessPid }: Opened,
+  { client, me, broker, where, bound, harnessPid, capabilities }: Opened,
   verb: string,
   values: Partial<Record<Option, string | boolean | string[]>>,
   positionals: string[],
@@ -952,6 +972,31 @@ async function runVerb(
       const result = await localClient(client, broker, verb).admin({ action, subject, ...(tree ? { tree } : { group: group! }) })
       if (asJson) json(result)
       else out(`${subject}: admin ${action === "grant" ? "granted" : "revoked"} over ${tree ? `tree ${tree}` : `group ${group}`}`)
+      return 0
+    }
+    case "topic":
+    case "sub":
+    case "unsub":
+    case "pub": {
+      const [name, text] = positionals
+      if (verb === "pub" && (!name || positionals.length > 2)) throw new RelayUsage(`${CLI_NAME} pub needs a topic: ${CLI_NAME} pub <topic> [text|-]`)
+      if (!capabilities?.includes("topics")) throw new RelayError("unavailable", `${where} serves no topics: update it`)
+      const call =
+        verb === "pub"
+          ? {
+              method: "publish",
+              params: {
+                topic: topicArg(name!),
+                body: await readBody(text),
+                ...(values.thread ? { thread: values.thread } : {}),
+                ...(values.private ? { data_class: "private" } : {}),
+                ...(attachments.length ? { attachments } : {}),
+              },
+            }
+          : topicCall(verb, values, positionals)
+      const result = await client.request(call.method, call.params)
+      if (asJson) json(result)
+      else for (const line of topicLines(call.method, result)) out(line)
       return 0
     }
     case "spawn-env": {

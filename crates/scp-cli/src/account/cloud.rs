@@ -98,6 +98,7 @@ pub async fn open_hub(hello: Map<String, Value>, hub: Hub, env: &Env) -> Result<
             text(hello.get("account")),
             hub.machine
         )),
+        capabilities: crate::open::capabilities(&hello.to_value()),
     })
 }
 

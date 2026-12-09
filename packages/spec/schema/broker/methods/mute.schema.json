@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mute",
+  "title": "mute",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string"
+        },
+        "muted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "topic",
+        "muted"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string",
+          "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$"
+        },
+        "muted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "topic",
+        "muted"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

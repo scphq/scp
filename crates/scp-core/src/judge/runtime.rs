@@ -179,6 +179,8 @@ pub struct Shadow {
     pub body: String,
     pub from: String,
     pub groups: Vec<(String, Vec<String>)>,
+    /// the topic of a publish
+    pub topic: Option<String>,
 }
 
 #[derive(Default)]

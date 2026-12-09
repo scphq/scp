@@ -460,6 +460,121 @@ pub fn scope_text(view: &Value) -> String {
     lines.join("\n")
 }
 
+fn topic_line(t: &Value) -> String {
+    let subscribers = get(t, "subscribers");
+    let mut parts = vec![
+        js(get(t, "topic")),
+        format!("owner {}", js(get(t, "owner"))),
+        js(get(t, "access")),
+    ];
+    if get(t, "publish").and_then(Value::as_str) == Some("restricted") {
+        parts.push("publish restricted".into());
+    }
+    parts.push(format!(
+        "{} subscriber{}",
+        js(subscribers),
+        if is(subscribers, 1.0) { "" } else { "s" }
+    ));
+    parts.push(format!("{}/min", js(get(t, "rate_1m"))));
+    if truthy(get(t, "retain")) {
+        parts.push(format!("retains {}", js(get(t, "retain"))));
+    }
+    if truthy(get(t, "subscribed")) {
+        let muted = truthy(get(t, "muted"));
+        let behind = get(t, "behind").filter(|n| truthy(Some(n)));
+        parts.push(format!(
+            "{}{}",
+            if muted { "muted" } else { "subscribed" },
+            behind.map_or(String::new(), |n| format!(", {} behind", js(Some(n))))
+        ));
+    }
+    let members: Vec<String> = list_of(get(t, "members"))
+        .iter()
+        .map(|m| {
+            let publish = truthy(get(m, "publish"));
+            format!(
+                "{}{}",
+                js(get(m, "address")),
+                if publish { " (publish)" } else { "" }
+            )
+        })
+        .collect();
+    if !members.is_empty() {
+        parts.push(format!("members {}", members.join(", ")));
+    }
+    parts.join("  ")
+}
+
+/// a topic method's answer, but a publish's, as lines
+pub fn topic_text(method: &str, result: &Value) -> Vec<String> {
+    let topic = || js(get(result, "topic"));
+    vec![match method {
+        "topics" => {
+            let topics = list_of(get(result, "topics"));
+            if !topics.is_empty() {
+                return topics.iter().map(topic_line).collect();
+            }
+            "no topics".into()
+        }
+        "topic_rm" => format!("removed {}", js(get(result, "removed"))),
+        "subscribe" => {
+            let replayed = get(result, "replayed");
+            let delivered = if truthy(replayed) {
+                format!(
+                    "; {} retained message{} delivered",
+                    js(replayed),
+                    if is(replayed, 1.0) { "" } else { "s" }
+                )
+            } else {
+                String::new()
+            };
+            format!("subscribed to {}{delivered}", topic())
+        }
+        "unsubscribe" if truthy(get(result, "unsubscribed")) => "unsubscribed".into(),
+        "unsubscribe" => "you were not subscribed".into(),
+        "mute" if truthy(get(result, "muted")) => format!("muted {}", topic()),
+        "mute" => format!("unmuted {}", topic()),
+        _ => topic_line(result),
+    }]
+}
+
+/// a publish's outcome as lines: held, else how many subscribers it reached, then each refused one the publisher may see
+pub fn publish_text(result: &Value) -> Vec<String> {
+    if let Some(held) = get(result, "held").filter(|h| truthy(Some(h))) {
+        return vec![held_text(held)];
+    }
+    let mut lines = vec![format!(
+        "published {} to {}: {} reached, {} queued, {} refused{}",
+        js(get(result, "id")),
+        js(get(result, "topic")),
+        js(get(result, "reached")),
+        js(get(result, "queued")),
+        js(get(result, "refused")),
+        redacted_text(get(result, "redacted"))
+    )];
+    lines.extend(list_of(get(result, "refusals")).iter().map(|r| {
+        format!(
+            "  {} refused it: {}",
+            js(get(r, "address")),
+            js(get(r, "code"))
+        )
+    }));
+    lines
+}
+
+/// a whole number, 0 or more
+pub fn whole(args: &Map<String, Value>, key: &str) -> Input<Option<u64>> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    match value.as_f64() {
+        Some(n) if n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n) => {
+            Ok(Some(n as u64))
+        }
+        _ => refuse(format!("{key} must be a whole number, 0 or more")),
+    }
+}
+
 pub fn group_text(result: &Value) -> String {
     if let Value::Array(groups) = result {
         if groups.is_empty() {
@@ -643,11 +758,11 @@ mod tests {
 
     #[test]
     fn the_tools_list_keeps_order_and_drops_spawn_without_one() {
-        assert_eq!(tool_names(true).len(), 20);
-        assert_eq!(tool_names(false).len(), 19);
+        assert_eq!(tool_names(true).len(), 23);
+        assert_eq!(tool_names(false).len(), 22);
         assert!(!tool_names(false).iter().any(|n| n == "relay_spawn"));
         let all: Vec<Value> = serde_json::from_str(tools_json(true)).unwrap_or_default();
-        assert_eq!(all.len(), 20);
+        assert_eq!(all.len(), 23);
         assert_eq!(all[0]["name"], "relay_whoami");
         assert!(serde_json::from_str::<Vec<Value>>(tools_json(false)).is_ok());
     }

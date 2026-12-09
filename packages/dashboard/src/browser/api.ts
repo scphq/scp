@@ -1,4 +1,4 @@
-import type { ActivityRow, EndpointView } from "@scp-dev/core";
+import type { ActivityRow, EndpointView, TopicBoardRow } from "@scp-dev/core";
 import type { HubGraph, MachineRow } from "@scp-dev/hub";
 
 export type Session = { signedIn: false; csrf: string } | MemberSession;
@@ -22,6 +22,7 @@ export interface Overview {
 export interface Snapshot {
   overview: Overview | null;
   graph: HubGraph | null;
+  topics?: TopicBoardRow[] | null;
 }
 
 export interface DeviceCode {

@@ -38,6 +38,12 @@ import {
   type SendParams,
   type SendResult,
   SERVER_FIELDS,
+  isTopicAddress,
+  parseTopic,
+  type Published,
+  type PublishResult,
+  type TopicBoardRow,
+  type ScopeActor,
   type Sql,
   SYSTEM_HANDLE,
   sameSecret,
@@ -46,6 +52,10 @@ import {
   type WakeDecline,
   wakeDeclineOf,
   type XContact,
+  parseXTopicDelivery,
+  type XTopicCall,
+  type XTopicDelivered,
+  type XTopicDelivery,
   XCounters,
   type XDelivered,
   type XEnvelopeFrom,
@@ -232,6 +242,8 @@ export interface HubDeps {
   machineWake?: (event: MachineWakeEvent) => Promise<{ ok: boolean; status?: number; declined?: WakeDecline }>
   /** overrides of {@link HUB_WAKE}, how and how often the machine waker is called */
   wake?: Partial<HubWakeOptions>
+  /** whether the hub serves global topics (default true); without them it answers as a hub from before topics */
+  topics?: boolean
 }
 
 /** machine waker options; `Infinity` disables a per-hour cap or makes a decline hold until it clears */
@@ -403,6 +415,22 @@ function rpcError(error: unknown): { code: number; message: string; data?: { cod
   return { code, message: error.message, data: { ...detail, code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) } }
 }
 
+/** a topic is published to, never sent to */
+function noTopic(to: unknown): void {
+  const topic = [to].flat().find(isTopicAddress)
+  if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
+}
+
+const TOPIC_METHODS = new Set(["topic_create", "topic_add", "topic_open", "topic_rm", "topics", "subscribe", "unsubscribe", "mute", "publish"])
+
+/** a publish's wire result: no per-subscriber deliveries; a held one reaches nobody yet */
+function publishWire(result: SendResult | Published, topic: string): PublishResult {
+  if (result.held)
+    return { id: result.id, thread: result.thread, hop: result.hop, topic: topic.trim(), seq: 0, reached: 0, queued: 0, refused: 0, held: result.held }
+  const { deliveries: _, contacts: __, ...rest } = result as Published
+  return rest as PublishResult
+}
+
 function serverFields(params: Params): void {
   for (const field of SERVER_FIELDS) if (field in params) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
 }
@@ -519,6 +547,14 @@ export class RelayHub {
       refusalsPerMinute: this.limits.refusalsPerMinute,
       capEverySender: true,
       xinbox: this.deps.crossAccount !== undefined,
+      ...(this.deps.topics === false
+        ? {}
+        : {
+            topics: {
+              admits: (machine: string | null) => machine === null || this.topicMachine(machine),
+              bridged: (machine: string) => one<{ kind: string }>(this.deps.sql, `SELECT kind FROM machines WHERE name = ?`, machine)?.kind === "bridge",
+            },
+          }),
       endpointRetireS: Number.POSITIVE_INFINITY,
       historicAfterS: this.limits.historicAfterS,
     })
@@ -529,6 +565,7 @@ export class RelayHub {
       if (!columns.includes("actor_id")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN actor_id TEXT`)
       if (!columns.includes("wake_url")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN wake_url TEXT`)
       if (!columns.includes("wake_secret")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN wake_secret TEXT`)
+      if (!columns.includes("topics")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN topics INTEGER`)
       const wakeColumns = this.deps.sql.all<{ name: string }>(`PRAGMA table_info(machine_wakes)`).map((c) => c.name)
       if (!wakeColumns.includes("retry_at")) this.deps.sql.all(`ALTER TABLE machine_wakes ADD COLUMN retry_at INTEGER`)
       core.migrate()
@@ -1205,7 +1242,7 @@ export class RelayHub {
     this.deps.sql.all(`DELETE FROM hub_state WHERE key = 'idle_since'`)
     const info = {
       account: this.account,
-      capabilities: [...CAPABILITIES, "endpoint_parts"],
+      capabilities: [...CAPABILITIES, "endpoint_parts", ...(this.deps.topics === false ? [] : ["topics"])],
       server_time: new Date(this.now()).toISOString(),
       limits: wireLimits({ ...LIMITS, ...this.limits }),
     }
@@ -1261,6 +1298,8 @@ export class RelayHub {
         this.release(other, true)
       }
       core.record("bridge", null, machine, { machine })
+      this.deps.sql.all(`UPDATE machines SET topics = ? WHERE name = ?`, params.topics === true ? 1 : 0, machine)
+      if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
       this.save(socket)
       const views = core.remoteViews({ except: machine, reachable: true })
@@ -1366,13 +1405,18 @@ export class RelayHub {
         conn.watching = true
         this.save(socket)
         return core.snapshot({ activity: 20 })
-      case "log":
+      case "log": {
         // no hosted connection is a verified human at a terminal: judge rows lose their reason and kinds (the dashboard shows them)
+        const audited = core.log({ since: params.since as number | undefined, limit: params.limit as number | undefined })
         return {
-          rows: core
-            .log({ since: params.since as number | undefined, limit: params.limit as number | undefined })
-            .map((row) => (row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row)),
+          rows: (me ? core.topicRowsFor(me, audited) : audited).map((row) =>
+            row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row,
+          ),
         }
+      }
+      case "topics":
+        if (!me && this.deps.topics !== false) return core.topics(null, { topic: params.topic })
+        break
       case "machines":
         return { machines: this.machineList() }
       case "machines_rm":
@@ -1404,6 +1448,7 @@ export class RelayHub {
       case "send":
       case "ask": {
         serverFields(params)
+        noTopic(params.to)
         const send = { ...(params as unknown as SendParams) }
         delete (send as Params).wait_s
         if (method === "ask") send.kind = "request"
@@ -1419,6 +1464,17 @@ export class RelayHub {
         if (typeof params.id !== "string") throw new RelayError("invalid_params", "id is the request's message id")
         return this.awaitReply(socket, me, params.id, this.waitMs(socket, params.wait_s))
       }
+      case "topic_create":
+      case "topic_add":
+      case "topic_open":
+      case "topic_rm":
+      case "topics":
+      case "subscribe":
+      case "unsubscribe":
+      case "mute":
+      case "publish":
+        if (this.deps.topics === false) break
+        return this.topicCall(conn.machine, me, method, params, conn.tty === undefined ? {} : { tty: conn.tty })
       case "inbox": {
         const query = { after: params.after as number | undefined, limit: params.limit as number | undefined }
         const deadline = Date.now() + this.waitMs(socket, params.wait_s)
@@ -1481,6 +1537,7 @@ export class RelayHub {
       case "forward": {
         const sender = core.remoteEndpoint(machine, params.from)
         const send = { ...object(params.params, "params") }
+        noTopic(send.to)
         serverFields(send)
         const asked = params.hop_floor ?? 0
         if (!Number.isInteger(asked) || (asked as number) < 0 || (asked as number) > HOP_FLOOR_MAX)
@@ -1493,6 +1550,19 @@ export class RelayHub {
         const origin = { tty: params.tty === true }
         if (gate) return gate.send(sender, send as unknown as SendParams, { ...origin, machine }, this.deliverJudged)
         return this.deliverOn(machine, sender, send as unknown as SendParams, origin)
+      }
+      case "topic_forward": {
+        if (this.deps.topics === false) break
+        const sender = core.remoteEndpoint(machine, params.from)
+        if (core.whoami(sender).kind === "human" && !fullLogin(conn.grant))
+          throw new RelayError("unauthorized", "a scoped token acts as an agent: its machine's human reaches no topics")
+        if (typeof params.method !== "string" || !TOPIC_METHODS.has(params.method)) throw new RelayError("invalid_params", "method is a topic method")
+        const asked = params.hop_floor ?? 0
+        if (!Number.isInteger(asked) || (asked as number) < 0 || (asked as number) > HOP_FLOOR_MAX)
+          throw new RelayError("invalid_params", "hop_floor is a hop count")
+        const floor = Math.min(asked as number, core.rates.hopMax + 1)
+        if (params.method === "publish" && floor > 0) core.markReceived(sender, floor - 1)
+        return this.topicCall(machine, sender, params.method, object(params.params, "params"), { tty: params.tty === true }, params.narrow === true)
       }
       case "subscribe": {
         const after = params.after ?? 0
@@ -1784,6 +1854,275 @@ export class RelayHub {
     return { id: msg.id, state: pushed ? "delivered" : "queued" }
   }
 
+  /** a subscription call on a topic of a contact account: checked here, then run by that account's hub as this endpoint */
+  private async xtopicCall(me: string, account: string, method: string, params: Params): Promise<unknown> {
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const topic = String(params.topic).trim()
+    const missing = () => new RelayError("not_found", `no topic ${topic}`)
+    if (method !== "subscribe" && method !== "unsubscribe" && method !== "mute") throw missing()
+    if (params.replay !== undefined && params.replay !== false) throw new RelayError("invalid_params", "a topic of another account replays nothing")
+    if (method === "mute" && typeof params.muted !== "boolean") throw new RelayError("invalid_params", "muted is true or false")
+    if (!link?.topic) throw missing()
+    const contact = await link.contactByHandle(account)
+    if (!contact || contact.dir === "out" || contact.peerHandle !== account) throw missing()
+    const sender = core.xsender(me)
+    if (!sender || sender.handle === "" || !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth)) throw missing()
+    if (!core.crossAdmission(me, "in", { account, machine: "*", handle: "*" }).ok) throw missing()
+    return link.topic(contact, {
+      method,
+      topic,
+      address: `${link.self.handle}/${sender.machine}/${sender.handle}`,
+      endpoint: me,
+      ...(method === "mute" ? { muted: params.muted as boolean } : {}),
+    })
+  }
+
+  /** a contact's endpoint calling on one of this account's topics (the host's internal route from that account's hub, never a client) */
+  async xtopic(fromAccountId: string, raw: unknown): Promise<unknown> {
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const call = raw as XTopicCall
+    const topic = typeof call?.topic === "string" ? call.topic : ""
+    const missing = () => new RelayError("not_found", `no topic ${topic}`)
+    if (!link || this.deps.topics === false) throw missing()
+    const contact = await link.contactById(fromAccountId)
+    if (!contact || contact.dir === "in" || contact.peerId !== fromAccountId) throw missing()
+    if (typeof call.address !== "string" || typeof call.endpoint !== "string" || !call.endpoint || call.endpoint.length > 128)
+      throw new RelayError("invalid_params", "the caller is not valid")
+    return core.xtopicSubscription({
+      method: call.method,
+      topic,
+      account: contact.peerHandle,
+      peer: call.endpoint,
+      address: call.address,
+      ...(call.muted !== undefined ? { muted: call.muted } : {}),
+    })
+  }
+
+  /** a publish's contact subscribers, one call per contact account through the link, folded into the publish's counts */
+  private async publishContacts(from: string, result: Published, send: SendParams): Promise<Published> {
+    if (!result.contacts?.length || result.duplicate) return result
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const counts = { reached: result.reached, queued: result.queued, refused: result.refused }
+    const sender = core.xsender(from)
+    const now = this.now()
+    for (const { account, endpoints, muted } of result.contacts) {
+      const refuse = () => (counts.refused += endpoints.length)
+      const contact = link?.deliverTopic ? await link.contactByHandle(account) : null
+      if (!link?.deliverTopic || !contact || contact.dir === "in" || !sender || !this.xcounters || !this.xkey) {
+        refuse()
+        continue
+      }
+      const bytes = new TextEncoder().encode(send.body).length
+      if (
+        !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth) ||
+        bytes > XLIMITS.bodyBytes ||
+        send.data_class === "private" ||
+        result.hop > this.limits.hopMax
+      ) {
+        refuse()
+        continue
+      }
+      const own = `${link.self.handle}/${sender.machine}/${sender.handle || "me"}`
+      const expiresAt = now + (send.ttl_s ?? LIMITS.ttlDefaultS) * 1000
+      const bucket = `${account}|${result.topic}`
+      try {
+        this.xcounters.check(contact, sender.remote, bucket, result.thread)
+      } catch {
+        refuse()
+        continue
+      }
+      const declared = declaredLimits(contact.limits)
+      let message: XTopicDelivery["message"] = {
+        id: result.id,
+        from: {
+          account: link.self.handle,
+          address: own,
+          human: false,
+          auth: "contact",
+          rel: `contact:${link.self.handle}`,
+          machine: sender.machine,
+          harness: sender.harness,
+        },
+        body: send.body,
+        kind: send.kind ?? "message",
+        thread: result.thread,
+        hop: result.hop,
+        client_id: this.deps.hash(`${own}|${result.topic}|${result.id}|${contact.peerId}`),
+        created_at: now,
+        expires_at: expiresAt,
+        grant: replyGrant(this.deps.hash, this.xkey, result.id, from, contact.peerId, expiresAt),
+        ...(declared ? { limits: declared } : {}),
+      }
+      const verdict = await link.gate.egress(
+        { ...message, to: "topic/", reply_to: null },
+        { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: from, topic: true },
+      )
+      if (verdict.verdict === "redact") message = { ...message, body: verdict.body }
+      else if (verdict.verdict !== "pass") {
+        refuse()
+        continue
+      }
+      try {
+        this.xcounters.check(contact, sender.remote, bucket, result.thread)
+      } catch {
+        refuse()
+        continue
+      }
+      const refund = this.xcounters.sent(contact, sender.remote, bucket, result.thread)
+      try {
+        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints, ...(muted?.length ? { probe: muted } : {}), message })
+        counts.reached += delivered.reached
+        counts.queued += delivered.queued
+        counts.refused += delivered.refused
+        if (Array.isArray(delivered.gone))
+          core.dropContactSubscribers(
+            result.topic,
+            account,
+            delivered.gone.filter((id) => endpoints.includes(id) || muted?.includes(id)),
+          )
+      } catch (error) {
+        if (!(error instanceof RelayError) || error.code === "unavailable") refund()
+        refuse()
+      }
+    }
+    const done = { ...result, ...counts }
+    if (typeof send.client_id === "string") core.settlePublish(from, send.client_id, done)
+    return done
+  }
+
+  /** one publish from a contact's topic to subscribers of this account (the host's internal route, never a client) */
+  async xtopicDeliver(fromAccountId: string, raw: unknown): Promise<XTopicDelivered> {
+    const core = this.relay
+    const link = this.deps.crossAccount
+    const delivery = parseXTopicDelivery(raw)
+    const msg = delivery.message
+    const all = new Set(delivery.endpoints)
+    const none = { reached: 0, queued: 0, refused: all.size }
+    if (!link || !this.xcounters || !this.xkey || this.deps.topics === false) return none
+    const contact = await link.contactById(fromAccountId)
+    if (!contact || contact.dir === "out" || contact.peerId !== fromAccountId || msg.from.account !== contact.peerHandle || !honestSender(msg.from)) return none
+    if (!delivery.topic.startsWith(`${contact.peerHandle}/#`)) throw new RelayError("invalid_params", "the topic is not of the sending account")
+    if (new TextEncoder().encode(msg.body).length > XLIMITS.bodyBytes || msg.hop > this.limits.hopMax || msg.expires_at <= this.now() || findSecret(msg.body))
+      return none
+    const parts = msg.from.address.split("/")
+    const peer = { account: contact.peerHandle, machine: parts[1] ?? "me", handle: parts[2] ?? "" }
+    const envelopeFor = (body: string): Envelope => ({
+      id: msg.id,
+      thread: msg.thread,
+      reply_to: null,
+      kind: msg.kind,
+      from: {
+        address: msg.from.address,
+        endpoint: msg.from.address,
+        user: contact.peerHandle,
+        auth: "contact",
+        ...(msg.from.machine ? { machine: msg.from.machine } : {}),
+        claims: { harness: msg.from.harness ?? null, model: null },
+        rel: `contact:${contact.peerHandle}`,
+        account: contact.peerHandle,
+      },
+      to: delivery.topic,
+      body: { text: body, mime: "text/markdown" },
+      data_class: "public",
+      attachments: [],
+      hop: msg.hop,
+      created_at: new Date(msg.created_at).toISOString(),
+      expires_at: new Date(msg.expires_at).toISOString(),
+      via: delivery.topic,
+    })
+    const gone: string[] = []
+    const admitted = (id: string, bytes: number): { target: XEndpoint; clientId: string } | "duplicate" | null => {
+      const target = core.xsender(id)
+      if (!target && !gone.includes(id)) gone.push(id)
+      if (
+        !target ||
+        !core.topicMember(id) ||
+        !allowlisted(contact.allow, target.machine, target.handle, target.depth) ||
+        !core.crossAdmission(id, "in", peer).ok
+      )
+        return null
+      const clientId = this.deps.hash(`${msg.client_id}|${id}`)
+      if (core.xduplicate(fromAccountId, clientId)) return "duplicate"
+      try {
+        this.xadmit(fromAccountId, contact, { ...msg, to: `${target.machine}/${target.handle}`, reply_to: null }, target, bytes)
+      } catch {
+        return null
+      }
+      return { target, clientId }
+    }
+    const counts: XTopicDelivered = { reached: 0, queued: 0, refused: 0 }
+    const pending: string[] = []
+    for (const id of new Set(delivery.probe ?? [])) if (!core.xsender(id) && !gone.includes(id)) gone.push(id)
+    const first = new TextEncoder().encode(JSON.stringify(envelopeFor(msg.body))).length
+    for (const id of all) {
+      const ok = admitted(id, first)
+      if (ok === "duplicate") counts.reached++
+      else if (ok === null) counts.refused++
+      else pending.push(id)
+    }
+    if (!pending.length) return { ...counts, ...(gone.length ? { gone } : {}) }
+    const verdict: GateVerdict = await link.gate.ingress(
+      { ...msg, to: "topic/", reply_to: null },
+      { side: "ingress", account: link.self.handle, peer: contact.peerHandle, peer_id: fromAccountId, topic: true },
+    )
+    if (verdict.verdict !== "pass" && verdict.verdict !== "redact")
+      return { ...counts, refused: counts.refused + pending.length, ...(gone.length ? { gone } : {}) }
+    const body = verdict.verdict === "redact" ? verdict.body : msg.body
+    if (new TextEncoder().encode(body).length > XLIMITS.bodyBytes)
+      return { ...counts, refused: counts.refused + pending.length, ...(gone.length ? { gone } : {}) }
+    const envelope = envelopeFor(body)
+    const message = JSON.stringify(envelope)
+    const stored = new TextEncoder().encode(message).length
+    for (const id of pending) {
+      const ok = admitted(id, stored)
+      if (ok === "duplicate") {
+        counts.reached++
+        continue
+      }
+      if (ok === null) {
+        counts.refused++
+        continue
+      }
+      const seq = core.xinsert({
+        id: msg.id,
+        from_account: fromAccountId,
+        client_id: ok.clientId,
+        endpoint: id,
+        sender: msg.from.address,
+        message,
+        thread: msg.thread,
+        grant: msg.grant ?? null,
+        expires_at: msg.expires_at,
+        at: this.now(),
+      })
+      if (seq === null) {
+        counts.reached++
+        continue
+      }
+      core.observe(id)
+      this.stash(stored)
+      let pushed = false
+      for (const socket of this.deps.sockets()) {
+        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== ok.target.machine || this.gone.has(socket.conn.id)) continue
+        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: ok.target.remote, message: envelope } })
+        pushed = true
+      }
+      if (!pushed && this.wakeOptions.crossAccount) {
+        const call = this.wakeCall(ok.target.machine)
+        this.machineWake(ok.target.machine, id, envelope, fromAccountId)
+        if (this.wakeCall(ok.target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
+      }
+      this.wake(id)
+      if (pushed) counts.reached++
+      else counts.queued++
+    }
+    this.surface()
+    return { ...counts, ...(gone.length ? { gone } : {}) }
+  }
+
   /** this account's endpoints the account `fromAccountId` may reach under its contact's allowlist: address, harness and presence only */
   async xlist(fromAccountId: string): Promise<XListed[]> {
     const link = this.deps.crossAccount
@@ -1911,7 +2250,89 @@ export class RelayHub {
     return result
   }
 
-  private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) => this.deliverOn(machine ?? null, from, send, origin)
+  private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) =>
+    isTopicAddress(send.to)
+      ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send)) as unknown as SendResult)
+      : this.deliverOn(machine ?? null, from, send, origin)
+
+  /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
+  private publishOn(
+    machine: string | null,
+    from: string,
+    send: SendParams,
+    origin: { tty?: boolean; unverified?: boolean },
+    admit?: (to: string) => boolean,
+  ): Published {
+    const core = this.relay
+    const bytes = this.room(from, send.body)
+    const result = core.within(machine, () => core.publish(from, send, origin, admit))
+    if (!result.duplicate) {
+      this.stash(bytes)
+      this.delivered(from, result as unknown as SendResult, send.kind ?? "message")
+    }
+    return result
+  }
+
+  /** whether a machine's endpoints take part in topics: a client machine, or one whose bridge said `topics` */
+  private topicMachine(machine: string): boolean {
+    const row = one<{ kind: string; topics: number | null }>(this.deps.sql, `SELECT kind, topics FROM machines WHERE name = ?`, machine)
+    return row !== undefined && (row.kind === "client" || row.topics === 1)
+  }
+
+  /** a topic method as `me` on `machine`: a client's own call, or one a bridge forwarded for its endpoint */
+  private async topicCall(machine: string | null, me: string, method: string, params: Params, origin: { tty?: boolean }, narrow = false): Promise<unknown> {
+    const core = this.relay
+    const row = core.whoami(me)
+    const actor: ScopeActor =
+      row.kind === "human" ? { kind: "human", tty: origin.tty === true && !narrow } : { kind: "endpoint", id: me, auth: narrow ? "lineage" : "session" }
+    if (!core.topicMember(me)) throw new RelayError("invalid_params", `${row.address} is on a machine whose broker does not serve topics`)
+    const org = typeof params.topic === "string" && isTopicAddress(params.topic) ? parseTopic(params.topic, []).org : null
+    if (org !== null && org !== this.account) return this.xtopicCall(me, org, method, params)
+    switch (method) {
+      case "topic_create":
+        return core.within(machine, () => core.topicCreate(actor, params, me))
+      case "topic_add":
+        return core.within(machine, () => core.topicAdd(actor, params, me))
+      case "topic_open":
+        return core.within(machine, () => core.topicOpen(actor, params, me))
+      case "topic_rm":
+        return core.within(machine, () => core.topicRm(actor, params, me))
+      case "topics":
+        return core.within(machine, () => core.topics(me, { topic: params.topic }))
+      case "subscribe": {
+        const gate = this.judgeGate()
+        const done = core.within(machine, () =>
+          core.subscribe(me, { topic: params.topic, replay: params.replay }, gate ? (from, to) => gate.crosses(from, to) : undefined),
+        )
+        for (const seq of done.seqs) this.route(seq, me)
+        return { topic: done.topic, cursor: done.cursor, replayed: done.replayed }
+      }
+      case "unsubscribe":
+        return core.within(machine, () => core.unsubscribe(me, { topic: params.topic }))
+      case "mute":
+        return core.within(machine, () => core.mute(me, { topic: params.topic, muted: params.muted }))
+      case "publish": {
+        serverFields(params)
+        if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
+        if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is <org>/#<name>")
+        if (params.attachments !== undefined) throw new RelayError("invalid_params", "a global topic takes no attachments")
+        const { topic, ...rest } = params
+        const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic) } as SendParams
+        const at = { ...origin, ...(row.kind === "human" && origin.tty !== true ? { unverified: true } : {}) }
+        const gate = this.judgeGate()
+        if (!gate) return publishWire(await this.publishContacts(me, this.publishOn(machine, me, send, at), send), String(topic))
+        const audience = core.within(machine, () => core.topicAudience(me, topic, at.unverified === true))
+        const judged: Deliver = async (from, sent, at) =>
+          (await this.publishContacts(
+            from,
+            this.publishOn(at.machine ?? null, from, sent, at, (to) => audience.has(to) || !gate.crosses(from, to)),
+            sent,
+          )) as unknown as SendResult
+        return publishWire(await gate.send(me, send, { ...at, machine }, judged), String(topic))
+      }
+    }
+    throw new RelayError("method_not_found", `no method ${method}`)
+  }
 
   // push and wait
 
@@ -2677,6 +3098,11 @@ export class RelayHub {
   overview(activity = 20, options: { historic?: boolean } = {}): { machines: MachineRow[]; endpoints: EndpointView[]; activity: ActivityRow[] } {
     const endpoints = this.relay.list({ historic: options.historic === true })
     return { machines: this.machineList(), endpoints, activity: this.relay.activity({ limit: activity, among: endpoints.map((e) => e.id) }) }
+  }
+
+  /** the account's topics for a dashboard: subscribers, rate and the newest retained messages, never a body */
+  topicBoard(): TopicBoardRow[] {
+    return this.deps.topics === false ? [] : this.relay.topicBoard()
   }
 
   /**

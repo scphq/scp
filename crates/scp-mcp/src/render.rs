@@ -22,6 +22,7 @@ pub static INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
             "To hand work to another agent, call relay_spawn with its harness command (e.g. command [\"codex\", \"exec\", \"...\"], or {CLI_NAME} spawn codex exec \"...\" from your shell): it returns at once with the worker's name; its messages and its result reach you by themselves as relay messages, relay_send to its name steers it meanwhile, and relay_status with a message id says when it read it."
         ),
         "You see and reach only agents in your scope: relay_peers says why each is reachable; relay_rules and relay_group narrow who may message you.".to_string(),
+        "For news several agents follow, publish to a topic (relay_topics, relay_publish, relay_subscribe) instead of sending it to each.".to_string(),
         "Never put credentials in a message: send a reference instead.".to_string(),
     ]
     .join("\n")
@@ -193,6 +194,9 @@ pub fn wrap_message(message: &Value) -> String {
     let target = present(field("for"));
     let id = js(field("id"));
     let mut attrs: Vec<(&str, String)> = vec![("from", from.clone())];
+    if let Some(via) = present(field("via")) {
+        attrs.push(("via", js(Some(via))));
+    }
     if let Some(relation) = present(field("relation")) {
         attrs.push(("relation", js(Some(relation))));
     }

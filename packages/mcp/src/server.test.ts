@@ -201,6 +201,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       "relay_list",
       "relay_peek",
       "relay_peers",
+      "relay_publish",
       "relay_reply",
       "relay_rules",
       "relay_send",
@@ -209,6 +210,8 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       "relay_set_status",
       "relay_set_title",
       "relay_status",
+      "relay_subscribe",
+      "relay_topics",
       "relay_whoami",
     ])
     const spawner = shim(broker, { handle: "init-spawner", spawn: async () => ({ name: "w", pid: 1 }) })
@@ -244,7 +247,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     expect(s.messages().some((m) => (m as { id?: unknown }).id === true)).toBe(false)
     s.close()
     await s.done
-    expect(TOOLS).toHaveLength(20)
+    expect(TOOLS).toHaveLength(23)
   })
 
   // the membership here follows the session marker as it changes; the native server only takes a fixed one
@@ -1196,6 +1199,38 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     } finally {
       a.close()
       await a.done
+    }
+  })
+
+  test("relay_topics, relay_subscribe and relay_publish carry one message to a topic's subscribers", async () => {
+    const T = "Thu-Oct-16-09:00:00-2026"
+    const lead = shim(broker, { handle: "top-lead", claim: { process: `pid:720:${T}`, lineage: [`pid:720:${T}`] } })
+    await lead.call("relay_whoami")
+    const kid = shim(broker, { handle: "top-kid", claim: { process: `pid:730:${T}`, lineage: [`pid:730:${T}`, `pid:720:${T}`] } })
+    try {
+      expect(textOf(await lead.call("relay_topics"))).toBe("no topics")
+      expect(textOf(await lead.call("relay_topics", { action: "create", topic: "local/#mcp", retain: 2 }))).toBe(
+        "local/#mcp  owner local/top-lead  private  1 subscriber  0/min  retains 2  subscribed",
+      )
+      expect(textOf(await lead.call("relay_publish", { topic: "local/#mcp", body: "early" }))).toContain("0 reached, 0 queued, 0 refused")
+      expect(textOf(await kid.call("relay_subscribe", { topic: "local/#mcp", replay: 0 }))).toBe("subscribed to local/#mcp; 1 retained message delivered")
+      expect(textOf(await lead.call("relay_publish", { topic: "local/#mcp", body: "hello topic" }))).toContain("to local/#mcp: 1 reached")
+      expect(textOf(await kid.call("relay_inbox"))).toContain('from="local/top-lead" via="local/#mcp"')
+      expect(textOf(await kid.call("relay_subscribe", { topic: "local/#mcp", action: "mute" }))).toBe("muted local/#mcp")
+      expect(textOf(await lead.call("relay_topics", { action: "open", topic: "local/#mcp", to: "tree", restricted: true }))).toContain(
+        "tree  publish restricted",
+      )
+      expect(textOf(await kid.call("relay_publish", { topic: "local/#mcp", body: "x" }))).toStartWith("scope_refused")
+      expect(textOf(await lead.call("relay_topics", { action: "add", topic: "local/#mcp", endpoint: "top-kid", publish: true }))).toContain(
+        "members local/top-kid (publish)",
+      )
+      expect(textOf(await kid.call("relay_subscribe", { topic: "local/#mcp", action: "unsubscribe" }))).toBe("unsubscribed")
+      expect(textOf(await kid.call("relay_subscribe", { topic: "local/#mcp", action: "mute", replay: 1 }))).toStartWith("invalid_params")
+      expect(textOf(await kid.call("relay_topics", { action: "create" }))).toStartWith("invalid_params")
+    } finally {
+      lead.close()
+      kid.close()
+      await Promise.all([lead.done, kid.done])
     }
   })
 

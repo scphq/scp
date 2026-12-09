@@ -185,6 +185,7 @@ The public data API serves the caller's account and works without the optional d
 | --- | --- | --- |
 | `GET` | `/v1/dashboard/session` | Account, member, members, credential counts and scope |
 | `GET` | `/v1/dashboard/overview?historic=1` | Machines, endpoints and their recent activity |
+| `GET` | `/v1/dashboard/topics` | The account's [topics](/docs/topics): subscribers, rate and the newest retained messages without bodies |
 | `GET` | `/v1/dashboard/graph?minutes=15&historic=1` | Graph nodes, edges and machines; minutes are floored and clamped to 1 through 60, default 15 |
 | `GET` | `/v1/dashboard/events` | WebSocket with an upgrade, otherwise SSE; a hello event first, then live events |
 | `GET`, `POST` | `/v1/dashboard/judge` | Owners and admins: whether the account's [relay judge](#relay-judge) is on and configured; `POST {"enabled": true}` turns it on or off |

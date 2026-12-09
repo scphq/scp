@@ -125,6 +125,7 @@ mod receipts;
 mod scope;
 mod send;
 mod sweep;
+mod topics;
 mod validation;
 mod wake;
 pub use wake::WakeOptions;
@@ -181,6 +182,13 @@ pub struct AccountHub {
     refusals: HashMap<String, limits::Refusals>,
     sockets: Arc<AtomicUsize>,
     revalidation_errors: HashMap<String, i64>,
+    topics: bool,
+    /// a publish's contact deliveries, run once the call that made it returns and the account is released
+    topic_fanout: Option<xacct::Fanout>,
+    /// the contact deliveries of held publishes a maintenance pass released, run once the account is released
+    released_fanouts: Vec<xacct::Fanout>,
+    /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
+    audience: Option<std::collections::HashSet<String>>,
     wake_options: WakeOptions,
     dashboard: tokio::sync::broadcast::Sender<Value>,
     owner: std::sync::Weak<Mutex<AccountHub>>,
@@ -286,12 +294,25 @@ impl AccountHub {
         if conn.role == "bridge" && method == "forward" && self.has_foreign(&p["params"]["to"]) {
             return self.xforward(conn, p).await;
         }
+        if self.topics
+            && let Some(step) = self.topic_step(conn, method, p).await?
+        {
+            return Ok(step);
+        }
+        self.topic_fanout = None;
         let result = if conn.role == "bridge" {
             self.bridge_method(id, conn, method, p).await
         } else {
             self.client_method(id, conn, method, p).await
         };
-        result.map(xacct::Dispatch::Done)
+        let result = result?;
+        Ok(match self.topic_fanout.take() {
+            Some(mut f) => {
+                f.result = result;
+                xacct::Dispatch::Fanout(Box::new(f))
+            }
+            None => xacct::Dispatch::Done(result),
+        })
     }
     /// Applies a write that requires machine bindings: one another relay process released since is
     /// `unauthorized`, and nothing is written.
@@ -400,6 +421,7 @@ pub struct Hub {
     gate: Arc<dyn xacct::Gate>,
     wake_options: WakeOptions,
     judge: Option<Arc<JudgeSetup>>,
+    topics: bool,
 }
 /// Tracks an accepted upgrade until its socket task has finished.
 pub struct SocketLease(Arc<Hub>, Arc<AtomicUsize>);
@@ -441,6 +463,7 @@ impl Hub {
             gate: Arc::new(xacct::PassGate),
             wake_options: WakeOptions::default(),
             judge: None,
+            topics: true,
         }
     }
     /// Closes the sockets whose credential was revoked, by this process or another one writing
@@ -505,9 +528,15 @@ impl Hub {
     pub(crate) fn rebuilt(&self, wake: Option<WakeOptions>) -> Self {
         Self {
             judge: self.judge.clone(),
+            topics: self.topics,
             ..Self::new(self.store.clone(), self.limits.clone())
                 .with_wake(wake.unwrap_or_else(|| self.wake_options.clone()))
         }
+    }
+    /// Whether this relay serves global topics (SPEC section 20); without them it answers as a relay from before topics.
+    pub fn with_topics(mut self, topics: bool) -> Self {
+        self.topics = topics;
+        self
     }
     /// Whether this relay has a judge model and key configured.
     pub fn judge_configured(&self) -> bool {
@@ -568,6 +597,10 @@ impl Hub {
                         sockets: Arc::new(AtomicUsize::new(0)),
                         revalidation_errors: HashMap::new(),
                         wake_options: self.wake_options.clone(),
+                        topics: self.topics,
+                        topic_fanout: None,
+                        released_fanouts: Vec::new(),
+                        audience: None,
                         owner: owner.clone(),
                         dashboard: tokio::sync::broadcast::channel(256).0,
                         judge: judge::gate(&self.limits, self.judge.as_deref()),
@@ -651,6 +684,13 @@ impl Hub {
             };
             if done.is_err() {
                 tracing::warn!("hub sweep unavailable");
+            }
+            let fanouts = std::mem::take(&mut hub.released_fanouts);
+            drop(hub);
+            for fanout in fanouts {
+                if self.fanout(&account, fanout).await.is_err() {
+                    tracing::warn!("a released publish did not settle its contact deliveries");
+                }
             }
         }
         if full { Some(now) } else { swept }

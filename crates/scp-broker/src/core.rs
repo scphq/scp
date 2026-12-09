@@ -35,6 +35,8 @@ pub struct Core {
     pub runners: Arc<crate::runners::Service>,
     pub runner_job: Option<crate::runners::Job>,
     pub hub_job: Option<crate::bridge::HubJob>,
+    /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
+    pub(crate) audience: Option<std::collections::HashSet<String>>,
 }
 
 impl Core {
@@ -104,6 +106,7 @@ impl Core {
             runners,
             runner_job: None,
             hub_job: None,
+            audience: None,
         };
         core.load_policy().await?;
         core.hibernate_held(None).await?;
@@ -272,6 +275,12 @@ impl Core {
             }
             "log" => self.log_for(conn, params).await,
             "send" | "ask" => self.send_rpc(conn, method, params).await,
+            "publish" => self.publish_rpc(conn, params).await,
+            "subscribe" | "unsubscribe" | "mute" => self.subscription(conn, method, params).await,
+            "topics" => self.topics(conn, params).await,
+            "topic_create" | "topic_add" | "topic_open" | "topic_rm" => {
+                self.topic_change(conn, method, params).await
+            }
             "ask_wait" => self.ask_wait(&endpoint, params).await,
             "inbox" if crate::session::flag(params, "offer") => self.offer(&endpoint, params).await,
             "inbox" => self.inbox(&endpoint, params).await,
@@ -637,7 +646,7 @@ impl Core {
 const JUDGE_ROUNDS: usize = 3;
 
 impl Core {
-    /// Dispatches `method`. A send, ask or adopt whose judge must ask the model leaves those calls: they run with the core released, and the
+    /// Dispatches `method`. A send, ask, publish or adopt whose judge must ask the model leaves those calls: they run with the core released, and the
     /// request is dispatched again with their answers, every check and scope read anew, so what commits is judged against the state it
     /// commits to. A send whose targets or policy moved meanwhile asks again; past [`JUDGE_ROUNDS`] it is refused. A shadow judgement
     /// of a delivered send is audited once its answers are in.
@@ -648,12 +657,15 @@ impl Core {
         method: &str,
         params: &Map<String, Value>,
     ) -> (OwnedMutexGuard<Self>, Result<Value, RpcError>) {
-        let defer = matches!(method, "send" | "ask" | "adopt");
+        let defer = matches!(method, "send" | "ask" | "adopt" | "publish");
         let mut round = 0;
         let mut charged = Vec::new();
+        let mut audience = None;
         loop {
             guard.judge.begin_round(defer, std::mem::take(&mut charged));
+            guard.audience = audience.take();
             let result = guard.dispatch(conn, method, params).await;
+            audience = guard.audience.take();
             charged = guard.judge.take_charged();
             let calls = guard.judge.take_pending();
             let shadow = guard.judge.shadow.take();
@@ -831,6 +843,7 @@ impl Core {
             runners: self.runners.clone(),
             runner_job: None,
             hub_job: None,
+            audience: None,
         }))
     }
 }
@@ -838,7 +851,7 @@ impl Core {
 /// read-only listings, served off the core
 const OFF_CORE_METHODS: [&str; 3] = ["list", "peers", "agents"];
 
-const OBSERVER_METHODS: [&str; 8] = [
+const OBSERVER_METHODS: [&str; 9] = [
     "list",
     "snapshot",
     "watch",
@@ -847,8 +860,9 @@ const OBSERVER_METHODS: [&str; 8] = [
     "policy_check",
     "cloud_status",
     "bridge_relink",
+    "topics",
 ];
-const SCOPE_METHODS: [&str; 16] = [
+const SCOPE_METHODS: [&str; 20] = [
     "rules",
     "rules_set",
     "rules_widen",
@@ -865,6 +879,10 @@ const SCOPE_METHODS: [&str; 16] = [
     "peek",
     "peek_set",
     "peek_who",
+    "topic_create",
+    "topic_add",
+    "topic_open",
+    "topic_rm",
 ];
 
 static LAST_TAKEN: std::sync::Mutex<Option<(String, std::time::Instant)>> =

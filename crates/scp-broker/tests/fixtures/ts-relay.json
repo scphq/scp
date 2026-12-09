@@ -1,7 +1,7 @@
 {
   "endpoints": [
     {
-      "id": "ep_0loyw3v28ffb6805c27652540",
+      "id": "ep_0loyw3v287f9242bdda26b5c1",
       "handle": "_relay",
       "kind": "system",
       "harness": "relay",
@@ -25,6 +25,8 @@
       "tree": null,
       "parent_ep": null,
       "parent_addr": null,
+      "link_under": null,
+      "surface": null,
       "depth": null,
       "rules": null,
       "caps": null,
@@ -65,7 +67,7 @@
       "revive": null
     },
     {
-      "id": "ep_0loyw3v2837479cd7d910c6b1",
+      "id": "ep_0loyw3v28afb3cd8067ff88c1",
       "handle": "_human",
       "kind": "human",
       "harness": "human",
@@ -89,6 +91,8 @@
       "tree": null,
       "parent_ep": null,
       "parent_addr": null,
+      "link_under": null,
+      "surface": null,
       "depth": null,
       "rules": null,
       "caps": null,

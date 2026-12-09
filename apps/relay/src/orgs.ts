@@ -215,13 +215,14 @@ export async function removeMember(db: D1Database, m: Membership, actor: User, u
 
 const when = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
-export type OrgTab = "overview" | "activity" | "sessions" | "graph" | "tokens" | "members";
+export type OrgTab = "overview" | "activity" | "sessions" | "topics" | "graph" | "tokens" | "members";
 
 /** each org tab's label and path under `/orgs/<handle>`, in tab bar order */
 export const ORG_TABS: [OrgTab, string, string][] = [
   ["overview", "Overview", ""],
   ["activity", "Activity", "/activity"],
   ["sessions", "Sessions", "/sessions"],
+  ["topics", "Topics", "/topics"],
   ["graph", "Graph", "/graph"],
   ["tokens", "Tokens and devices", "/tokens"],
   ["members", "Members", "/members"],

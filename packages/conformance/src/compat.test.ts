@@ -125,6 +125,24 @@ for (const name of targetNames) {
         }
         await Promise.all([laptop.inbox("ada"), desk.inbox("bob")]);
       }, 60000);
+      const mixed = variant === "old laptop" || variant === "old desk";
+      if (mixed)
+        test("an old broker's agents are never admitted to a topic and get no topic message", async () => {
+          const [fresh, old, sender, oldName] = variant === "old laptop" ? [desk, laptop, "bob", "laptop/ada"] : [laptop, desk, "ada", "desk/bob"];
+          const client = await fresh.claim(sender);
+          const code = (call: Promise<unknown>) =>
+            call.then(
+              () => "ok",
+              (error: { code?: string }) => error.code ?? "error",
+            );
+          await waitFor(async () => (await code(client.request("topic_create", { topic: "acme/#compat", open: "org" }))) === "ok", "topic created");
+          // a fixture on the native broker runs the current one under the pinned CLI, so the hub knows its agents and refuses for want of authority
+          expect(await code(client.request("topic_add", { topic: "acme/#compat", endpoint: oldName }))).toBe(old.native ? "scope_refused" : "not_found");
+          const sent = await client.request<{ id: string; reached: number; refused: number }>("publish", { topic: "acme/#compat", body: "new only" });
+          expect(sent).toMatchObject({ reached: 0, refused: 0 });
+          await Bun.sleep(1000);
+          expect((await old.inbox(oldName.split("/")[1]!, true)).some((m) => m.body.text === "new only")).toBe(false);
+        }, 60000);
       test("hibernate mirrors, queues, invokes the waker and clears on claim", async () => {
         await laptop.json(["hibernate", "--wake", "vm", "--ref", "box-42", "--as", "ada"]);
         await waitFor(

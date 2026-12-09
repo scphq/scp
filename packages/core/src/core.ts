@@ -43,6 +43,11 @@ import {
   type StopNudge,
   type StopWaitResult,
   type ThreadMessage,
+  type Published,
+  type TopicAccess,
+  type TopicBoardRow,
+  type TopicPublish,
+  type TopicView,
   BROKER_WAKES,
   GENERIC_HARNESSES,
   harnessFits,
@@ -88,6 +93,7 @@ import { handbackOutput } from "./handback"
 import { findSecret, redactSecrets } from "./scrub"
 import { one, type Sql, type SqlValue } from "./sql"
 import { utf8Bytes } from "./utf8"
+import { isTopicAddress, narrowsAccess, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
 
 const GENERIC_SQL = `harness IN (${[...GENERIC_HARNESSES].map((h) => `'${h}'`).join(", ")})`
 
@@ -104,6 +110,8 @@ const REFUSAL_DEDUPE_S = 60
 /** the noise rows one sweep deletes at most, so a backlog drains over several sweeps instead of stalling one */
 const NOISE_PRUNE_ROWS = 5000
 const SQL_NOW_MS = `CAST(strftime('%s', 'now') AS INTEGER) * 1000`
+/** how long a retried publish waits for its first try to reach other accounts' subscribers; past it, those it never confirmed count as refused */
+const PUBLISH_SETTLE_MS = 600_000
 const NOISE_SQL = NOISE_EVENTS.map((event) => `'${event}'`).join(", ")
 
 const AUDIT_NO_DELETE = `CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
@@ -232,6 +240,12 @@ const MIGRATION = [
   )`,
   `CREATE TABLE IF NOT EXISTS peek_turns (id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL, at INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS peek_turns_endpoint ON peek_turns (endpoint, id)`,
+  `CREATE TABLE IF NOT EXISTS topics (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, tree TEXT, access TEXT NOT NULL, grp TEXT, publish TEXT NOT NULL, retain INTEGER NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, last_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS topic_members (topic TEXT NOT NULL, endpoint TEXT NOT NULL, publish INTEGER NOT NULL, added_by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint))`,
+  `CREATE TABLE IF NOT EXISTS topic_subs (topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint))`,
+  `CREATE INDEX IF NOT EXISTS topic_subs_endpoint ON topic_subs (endpoint)`,
+  `CREATE TABLE IF NOT EXISTS topic_retained (topic TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (topic, seq))`,
+  `CREATE INDEX IF NOT EXISTS topic_retained_message ON topic_retained (message_id)`,
   `CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END`,
   AUDIT_NO_DELETE,
 ]
@@ -434,6 +448,8 @@ export interface MessageRow {
   sender_tty: number | null
   require_reply: number | null
   link_parent: string | null
+  via?: string | null
+  topic_seq?: number | null
 }
 
 /** the ids a viewer sees, as a set or decided per id */
@@ -555,6 +571,28 @@ interface GroupRow {
 }
 
 /** a group from the table or the policy file, with its rules as entries per direction */
+export interface TopicRow {
+  id: string
+  name: string
+  owner: string
+  tree: string | null
+  access: string
+  grp: string | null
+  publish: string
+  retain: number
+  seq: number
+  created_at: number
+  last_at: number | null
+}
+
+interface TopicSubRow {
+  topic: string
+  endpoint: string
+  cursor: number
+  muted: number
+  at: number
+}
+
 interface Group {
   name: string
   owner: string
@@ -785,6 +823,8 @@ export class RelayCore {
     if (!messageColumns.includes("sender_tty")) this.sql.all(`ALTER TABLE messages ADD COLUMN sender_tty INTEGER`)
     if (!messageColumns.includes("require_reply")) this.sql.all(`ALTER TABLE messages ADD COLUMN require_reply INTEGER`)
     if (!messageColumns.includes("link_parent")) this.sql.all(`ALTER TABLE messages ADD COLUMN link_parent TEXT`)
+    if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
+    if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -2760,6 +2800,7 @@ export class RelayCore {
         this.scopeMemo?.ancestors.clear()
         this.scopeMemo?.limited.clear()
         this.audit("unlink", target.id, null, { ...this.actorDetail(actor, me), target: this.address(target), parent: from })
+        this.pruneTopics()
         return { endpoint: this.whoami(target.id), parent: from }
       }
       const parent = this.byId(target.parent_ep)
@@ -2782,6 +2823,7 @@ export class RelayCore {
       this.scopeMemo?.ancestors.clear()
       this.scopeMemo?.limited.clear()
       this.audit("unlink", target.id, null, { ...this.actorDetail(actor, me), target: this.address(target), parent: from })
+      this.pruneTopics()
       return { endpoint: this.whoami(target.id), parent: from }
     })
   }
@@ -2799,6 +2841,7 @@ export class RelayCore {
       this.scopeMemo?.ancestors.clear()
       this.scopeMemo?.limited.clear()
       this.audit("adopt", row.id, by.request ?? null, { ...by, target: this.address(row), parent: this.address(parent) })
+      this.pruneTopics()
       return
     }
     if (parent.kind !== "agent") throw new RelayError("invalid_params", "the parent is an agent endpoint")
@@ -2828,6 +2871,7 @@ export class RelayCore {
     this.scopeMemo?.ancestors.clear()
     this.scopeMemo?.limited.clear()
     this.audit("adopt", row.id, by.request ?? null, { ...by, target: this.address(row), parent: this.address(parent) })
+    this.pruneTopics()
   }
 
   /** a link of `row`, which already sits under a parent, to another one */
@@ -3472,8 +3516,159 @@ export class RelayCore {
    * `origin.tty` is recorded on messages the human inbox sends: whether its client said a terminal was attached. `origin.unverified`: the human
    * sends without a terminal, so the scopes check it like any unplaced sender
    */
-  send(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self" } = {}): SendResult {
-    if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
+  /** the first per-recipient check a send or publish from `sender` to `recipient` fails: pair pause, burst, pair rates, policy, inbox capacity */
+  private recipientRefusal(
+    sender: EndpointRow,
+    recipient: EndpointRow,
+    kind: MessageKind,
+    parent: MessageRow | undefined,
+    now: number,
+  ): { code: RelayError["code"]; message: string; retry?: number; detail: Record<string, unknown> } | null {
+    const from = sender.id
+    const refused = (code: RelayError["code"], message: string, retry?: number, detail: Record<string, unknown> = {}) => ({
+      code,
+      message,
+      ...(retry !== undefined ? { retry } : {}),
+      detail,
+    })
+    const pair = [this.address(sender), this.address(recipient)] as const
+    const blocked = one<{ until: number }>(this.sql, `SELECT until FROM blocks WHERE pair = ? AND until > ?`, pairKey(from, recipient.id), now)
+    if (blocked) {
+      return refused(
+        "loop_guard",
+        `messages between ${pair[0]} and ${pair[1]} are paused: they went back and forth too often`,
+        Math.ceil((blocked.until - now) / 1000),
+        {
+          to: [pair[1]],
+          until: iso(blocked.until),
+        },
+      )
+    }
+    const retry = (first: number | null, windowS: number) => Math.max(1, Math.ceil(((first ?? now) + windowS * 1000 - now) / 1000))
+    const burst = Number.isFinite(this.rates.pairBurst) ? this.pairBurst(from, recipient.id, now) : { n: 0, first: null }
+    if (burst.n >= this.rates.pairBurst) {
+      const after = retry(burst.first, LIMITS.pairBurstWindowS)
+      return refused(
+        "rate_limited",
+        `${burst.n + 1} messages between ${pair[0]} and ${pair[1]} in ${LIMITS.pairBurstWindowS} s (limit ${this.rates.pairBurst}): pausing this pair; retry after ${after} s`,
+        after,
+        { to: [pair[1]], limit: this.rates.pairBurst, window_s: LIMITS.pairBurstWindowS },
+      )
+    }
+    for (const [limit, windowS] of [
+      [this.rates.pairPerMinute, 60],
+      [this.rates.pairPerHour, 3600],
+    ] as const) {
+      if (!Number.isFinite(limit)) continue
+      const recent = one<{ n: number; first: number | null }>(
+        this.sql,
+        `SELECT COUNT(*) AS n, MIN(at) AS first FROM pair_events WHERE from_ep = ? AND to_ep = ? AND at > ?`,
+        from,
+        recipient.id,
+        now - windowS * 1000,
+      )!
+      if (recent.n >= limit) {
+        const after = retry(recent.first, windowS)
+        return refused(
+          "rate_limited",
+          `${recent.n + 1} messages from ${pair[0]} to ${pair[1]} in ${windowS} s (limit ${limit}): retry after ${after} s`,
+          after,
+          {
+            to: [pair[1]],
+            limit,
+            window_s: windowS,
+          },
+        )
+      }
+    }
+    const refusal = policyRefusal(this.policy, this.subject(sender), this.subject(recipient), this.policyBound)
+    if (refusal) return refused("policy_refused", `${refusal} (${pair[1]})`, undefined, { to: [pair[1]] })
+    const firstReply =
+      kind === "reply" &&
+      parent?.from_ep === recipient.id &&
+      one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, parent.id, from) !== undefined &&
+      one(this.sql, `SELECT 1 FROM messages WHERE reply_to = ? AND from_ep = ? AND kind = 'reply'`, parent.id, from) === undefined
+    if (!firstReply) {
+      const unacked = one<{ n: number }>(
+        this.sql,
+        `SELECT COUNT(*) AS n FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ?`,
+        recipient.id,
+        now,
+      )!.n
+      if (unacked >= LIMITS.inboxMax)
+        return refused("inbox_full", `${pair[1]} has ${unacked} unread messages`, undefined, { to: [pair[1]], limit: LIMITS.inboxMax })
+    }
+    return null
+  }
+
+  /** a send's or publish's thread and causal hop, refused past the hop and thread limits and the daily cap */
+  private chain(
+    sender: EndpointRow,
+    senderTty: number | null,
+    parent: MessageRow | undefined,
+    requestedThread: string | null,
+    now: number,
+    addressed: string[],
+    about: { topic?: string } = {},
+  ): { thread: string; hop: number } {
+    const from = sender.id
+    const thread = parent?.thread ?? requestedThread ?? newId("thr", now)
+    const causal = sender.last_received_at !== null && sender.last_received_at >= now - LIMITS.causalWindowS * 1000 ? (sender.last_received_hop ?? 0) + 1 : 0
+    const hop = senderTty === 1 && !this.capEverySender ? 0 : Math.max(parent ? parent.hop + 1 : 0, causal)
+    if (hop > this.rates.hopMax) {
+      const chain = parent ? `this reply would be hop ${hop} of a reply chain` : `this message would be hop ${hop} of a chain of agent messages`
+      throw this.refuse(
+        from,
+        "loop_guard",
+        `${chain} (limit ${this.rates.hopMax}): agents may be answering each other in a loop; stop and report to your user`,
+        undefined,
+        {
+          to: addressed,
+          ...about,
+          hop,
+          limit: this.rates.hopMax,
+          thread,
+        },
+      )
+    }
+    const inThread = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM messages WHERE thread = ?`, thread)!.n
+    if (inThread > 0 && !parent && !this.member(thread, from)) throw new RelayError("not_found", `no thread ${thread} to continue`)
+    if (inThread >= this.rates.threadMax)
+      throw this.refuse(from, "loop_guard", `thread ${thread} reached ${this.rates.threadMax} messages`, undefined, {
+        to: addressed,
+        ...about,
+        limit: this.rates.threadMax,
+        thread,
+      })
+    const today = !Number.isFinite(this.rates.userPerDay)
+      ? 0
+      : this.capEverySender
+        ? sender.kind === "system"
+          ? 0
+          : one<{ n: number }>(
+              this.sql,
+              `SELECT COUNT(*) AS n FROM messages WHERE created_at >= ? AND from_ep IN (SELECT id FROM endpoints WHERE kind != 'system')`,
+              now - 86_400_000,
+            )!.n
+        : senderTty === 1
+          ? 0
+          : one<{ n: number }>(
+              this.sql,
+              `SELECT COUNT(*) AS n FROM messages WHERE created_at >= ? AND (from_ep IN (SELECT id FROM endpoints WHERE kind = 'agent') OR sender_tty = 0)`,
+              now - 86_400_000,
+            )!.n
+    if (today >= this.rates.userPerDay)
+      throw this.refuse(from, "rate_limited", `${this.rates.userPerDay} messages in the last day`, 3600, {
+        to: addressed,
+        ...about,
+        limit: this.rates.userPerDay,
+        window_s: 86_400,
+      })
+    return { thread, hop }
+  }
+
+  /** the checks every send and publish makes on its own fields, in order, before it resolves any recipient */
+  private sendFields(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean }) {
     const sender = this.mustEndpoint(from)
     const senderTty = sender.kind === "human" ? (origin.tty === true ? 1 : 0) : null
     const unverified = sender.kind === "human" && origin.unverified === true
@@ -3502,6 +3697,12 @@ export class RelayCore {
     }
     const secret = findSecret(params.body) ?? attachments.map((a) => findSecret(a.path)).find(Boolean) ?? null
     if (secret) throw this.refuse(from, "secret_refused", `the message looks like it carries a credential (${secret}); send a reference instead`)
+    return { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments }
+  }
+
+  send(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self" } = {}): SendResult {
+    if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
+    const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
 
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.length < 1 || targets.length > LIMITS.recipients) throw new RelayError("invalid_params", `to takes 1 to ${LIMITS.recipients} addresses`)
@@ -3512,6 +3713,7 @@ export class RelayCore {
     const unjoined = new Map<string, GrantRow>()
     for (const address of targets) {
       const text = typeof address === "string" ? address.trim() : address
+      if (isTopicAddress(text)) throw new RelayError("invalid_params", `${text} is a topic: use publish`)
       if (typeof text === "string" && (text.startsWith("group:") || text === "tree:children")) {
         resolved.push(...this.expand(sender, text, kind === "reply" ? parent : undefined))
         if (text.startsWith("group:")) fanOut.push(text.slice("group:".length))
@@ -3581,127 +3783,11 @@ export class RelayCore {
       }
     }
     const addressed = [...recipients.map((row) => this.address(row)), ...pending.map((p) => p.address)]
-    const thread = parent?.thread ?? requestedThread ?? newId("thr", now)
-    const causal = sender.last_received_at !== null && sender.last_received_at >= now - LIMITS.causalWindowS * 1000 ? (sender.last_received_hop ?? 0) + 1 : 0
-    const hop = senderTty === 1 && !this.capEverySender ? 0 : Math.max(parent ? parent.hop + 1 : 0, causal)
-    if (hop > this.rates.hopMax) {
-      const chain = parent ? `this reply would be hop ${hop} of a reply chain` : `this message would be hop ${hop} of a chain of agent messages`
-      throw this.refuse(
-        from,
-        "loop_guard",
-        `${chain} (limit ${this.rates.hopMax}): agents may be answering each other in a loop; stop and report to your user`,
-        undefined,
-        {
-          to: addressed,
-          hop,
-          limit: this.rates.hopMax,
-          thread,
-        },
-      )
-    }
-    const inThread = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM messages WHERE thread = ?`, thread)!.n
-    if (inThread > 0 && !parent && !this.member(thread, from)) throw new RelayError("not_found", `no thread ${thread} to continue`)
-    if (inThread >= this.rates.threadMax)
-      throw this.refuse(from, "loop_guard", `thread ${thread} reached ${this.rates.threadMax} messages`, undefined, {
-        to: addressed,
-        limit: this.rates.threadMax,
-        thread,
-      })
-    const today = !Number.isFinite(this.rates.userPerDay)
-      ? 0
-      : this.capEverySender
-        ? sender.kind === "system"
-          ? 0
-          : one<{ n: number }>(
-              this.sql,
-              `SELECT COUNT(*) AS n FROM messages WHERE created_at >= ? AND from_ep IN (SELECT id FROM endpoints WHERE kind != 'system')`,
-              now - 86_400_000,
-            )!.n
-        : senderTty === 1
-          ? 0
-          : one<{ n: number }>(
-              this.sql,
-              `SELECT COUNT(*) AS n FROM messages WHERE created_at >= ? AND (from_ep IN (SELECT id FROM endpoints WHERE kind = 'agent') OR sender_tty = 0)`,
-              now - 86_400_000,
-            )!.n
-    if (today >= this.rates.userPerDay)
-      throw this.refuse(from, "rate_limited", `${this.rates.userPerDay} messages in the last day`, 3600, {
-        to: addressed,
-        limit: this.rates.userPerDay,
-        window_s: 86_400,
-      })
+    const { thread, hop } = this.chain(sender, senderTty, parent, requestedThread, now, addressed)
 
     for (const recipient of recipients) {
-      const pair = [this.address(sender), this.address(recipient)] as const
-      const blocked = one<{ until: number }>(this.sql, `SELECT until FROM blocks WHERE pair = ? AND until > ?`, pairKey(from, recipient.id), now)
-      if (blocked) {
-        throw this.refuse(
-          from,
-          "loop_guard",
-          `messages between ${pair[0]} and ${pair[1]} are paused: they went back and forth too often`,
-          Math.ceil((blocked.until - now) / 1000),
-          {
-            to: [pair[1]],
-            until: iso(blocked.until),
-          },
-        )
-      }
-      const retry = (first: number | null, windowS: number) => Math.max(1, Math.ceil(((first ?? now) + windowS * 1000 - now) / 1000))
-      const burst = Number.isFinite(this.rates.pairBurst) ? this.pairBurst(from, recipient.id, now) : { n: 0, first: null }
-      if (burst.n >= this.rates.pairBurst) {
-        const after = retry(burst.first, LIMITS.pairBurstWindowS)
-        throw this.refuse(
-          from,
-          "rate_limited",
-          `${burst.n + 1} messages between ${pair[0]} and ${pair[1]} in ${LIMITS.pairBurstWindowS} s (limit ${this.rates.pairBurst}): pausing this pair; retry after ${after} s`,
-          after,
-          { to: [pair[1]], limit: this.rates.pairBurst, window_s: LIMITS.pairBurstWindowS },
-        )
-      }
-      for (const [limit, windowS] of [
-        [this.rates.pairPerMinute, 60],
-        [this.rates.pairPerHour, 3600],
-      ] as const) {
-        if (!Number.isFinite(limit)) continue
-        const recent = one<{ n: number; first: number | null }>(
-          this.sql,
-          `SELECT COUNT(*) AS n, MIN(at) AS first FROM pair_events WHERE from_ep = ? AND to_ep = ? AND at > ?`,
-          from,
-          recipient.id,
-          now - windowS * 1000,
-        )!
-        if (recent.n >= limit) {
-          const after = retry(recent.first, windowS)
-          throw this.refuse(
-            from,
-            "rate_limited",
-            `${recent.n + 1} messages from ${pair[0]} to ${pair[1]} in ${windowS} s (limit ${limit}): retry after ${after} s`,
-            after,
-            {
-              to: [pair[1]],
-              limit,
-              window_s: windowS,
-            },
-          )
-        }
-      }
-      const refusal = policyRefusal(this.policy, this.subject(sender), this.subject(recipient), this.policyBound)
-      if (refusal) throw this.refuse(from, "policy_refused", `${refusal} (${pair[1]})`, undefined, { to: [pair[1]] })
-      const firstReply =
-        kind === "reply" &&
-        parent?.from_ep === recipient.id &&
-        one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, parent.id, from) !== undefined &&
-        one(this.sql, `SELECT 1 FROM messages WHERE reply_to = ? AND from_ep = ? AND kind = 'reply'`, parent.id, from) === undefined
-      if (!firstReply) {
-        const unacked = one<{ n: number }>(
-          this.sql,
-          `SELECT COUNT(*) AS n FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ?`,
-          recipient.id,
-          now,
-        )!.n
-        if (unacked >= LIMITS.inboxMax)
-          throw this.refuse(from, "inbox_full", `${pair[1]} has ${unacked} unread messages`, undefined, { to: [pair[1]], limit: LIMITS.inboxMax })
-      }
+      const refusal = this.recipientRefusal(sender, recipient, kind, parent, now)
+      if (refusal) throw this.refuse(from, refusal.code, refusal.message, refusal.retry, refusal.detail)
     }
     for (const { key, address } of pending) {
       const unacked = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM deliveries WHERE endpoint = ? AND expires_at > ?`, key, now)!.n
@@ -4099,7 +4185,7 @@ export class RelayCore {
     const rows = this.sql.all<MessageRow & { seq: number }>(
       `SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.endpoint = ? AND d.expires_at > ? AND d.restated_at IS NULL AND (d.acked_at IS NULL OR d.injected_at >= ?)
-       AND m.from_ep IN (SELECT value FROM json_each(?)) ORDER BY d.seq LIMIT ?`,
+       AND m.from_ep IN (SELECT value FROM json_each(?)) AND m.via IS NULL ORDER BY d.seq LIMIT ?`,
       me.id,
       now,
       tool,
@@ -4780,7 +4866,7 @@ export class RelayCore {
       if (Array.isArray(value)) return value.some(hidden)
       return typeof value === "object" && value !== null && Object.values(value).some(hidden)
     }
-    return (forward ? rows : rows.reverse())
+    const listed = (forward ? rows : rows.reverse())
       .map((row) => ({
         id: row.id,
         at: iso(row.at)!,
@@ -4790,7 +4876,8 @@ export class RelayCore {
         detail: JSON.parse(row.detail) as Record<string, unknown>,
       }))
       .filter((row) => !seen || (row.endpoint !== null && seen.has(row.endpoint) && !hidden(row.ref) && !hidden(row.detail)))
-      .map((row) => (seen && row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row))
+    const visible = options.viewer === undefined ? listed : this.topicRowsFor(options.viewer, listed)
+    return visible.map((row) => (seen && row.event.startsWith("judge_") ? { ...row, detail: judgeDetailForAgents(row.detail) } : row))
   }
 
   /** drops what expired: deliveries, message bodies past their grace, old guard state and old audit rows */
@@ -4801,7 +4888,11 @@ export class RelayCore {
       `DELETE FROM deliveries WHERE substr(endpoint, 1, 6) = 'spawn:' AND substr(endpoint, 7) NOT IN (SELECT token_hash FROM grants WHERE used_by IS NULL AND revoked_at IS NULL AND expires_at > ?)`,
       now,
     )
-    this.sql.all(`DELETE FROM messages WHERE expires_at <= ? AND id NOT IN (SELECT message_id FROM deliveries)`, now - LIMITS.purgeAfterS * 1000)
+    this.sql.all(`DELETE FROM topic_retained WHERE message_id IN (SELECT id FROM messages WHERE expires_at <= ?)`, now)
+    this.sql.all(
+      `DELETE FROM messages WHERE expires_at <= ? AND id NOT IN (SELECT message_id FROM deliveries) AND id NOT IN (SELECT message_id FROM topic_retained)`,
+      now - LIMITS.purgeAfterS * 1000,
+    )
     this.sql.all(`DELETE FROM idempotency WHERE created_at <= ?`, now - LIMITS.idempotencyS * 1000)
     this.sql.all(`DELETE FROM pair_events WHERE at <= ?`, now - 3600 * 1000)
     this.sql.all(`DELETE FROM blocks WHERE until <= ?`, now)
@@ -4822,6 +4913,10 @@ export class RelayCore {
     this.sql.all(`DELETE FROM grants WHERE expires_at <= ? AND (used_by IS NULL OR used_by NOT IN (SELECT id FROM endpoints))`, now)
     this.sql.all(`DELETE FROM tree_events WHERE at <= ?`, now - 3600 * 1000)
     this.sql.all(`DELETE FROM group_members WHERE endpoint NOT IN (SELECT id FROM endpoints)`)
+    for (const { id } of this.sql.all<{ id: string }>(`SELECT id FROM topics WHERE owner NOT IN (SELECT id FROM endpoints)`)) this.dropTopic(id)
+    this.pruneTopics()
+    for (const table of ["topic_subs", "topic_members"])
+      this.sql.all(`DELETE FROM ${table} WHERE endpoint NOT IN (SELECT id FROM endpoints WHERE substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}')`)
     this.sql.all(
       `DELETE FROM peek_turns WHERE endpoint NOT IN (SELECT id FROM endpoints WHERE peek IS NOT NULL AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}')`,
     )
@@ -6513,7 +6608,7 @@ export class RelayCore {
   }
 
   /** whether `row` got `message` since its last takeover: a delivery here, or for another machine's row, an address the message was sent to */
-  private got(message: MessageRow, row: EndpointRow): boolean {
+  protected got(message: MessageRow, row: EndpointRow): boolean {
     if (row.reset_at !== null && message.created_at <= row.reset_at) return false
     if (one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, row.id)) return true
     return !this.localRow(row) && message.to_addr.split(",").some((address) => this.lookup(address)?.id === row.id)
@@ -6702,12 +6797,12 @@ export class RelayCore {
   }
 
   /** the human's powers need a terminal: without one, a claim to be the human is any local process's */
-  private needTerminal(actor: ScopeActor, me: EndpointRow, target: unknown): void {
+  private needTerminal(actor: ScopeActor, me: EndpointRow, target: unknown, topic = false): void {
     if (actor.kind !== "human" || actor.tty) return
     throw this.scopeRefused(
       actor,
       me,
-      { target: target === undefined ? null : String(target), reason: "no terminal" },
+      { target: target === undefined ? null : String(target), ...(topic ? { topic: String(target) } : {}), reason: "no terminal" },
       "only the human at a terminal sets caps, grants, groups and admins",
     )
   }
@@ -7136,6 +7231,7 @@ export class RelayCore {
   /** a member leaves, and its allowances into the group's caps, and those its membership gave, go with it */
   private leave(name: string, endpoint: string): void {
     this.sql.all(`DELETE FROM group_members WHERE name = ? AND endpoint = ?`, name, endpoint)
+    this.pruneTopics()
     const row = this.byId(endpoint)
     if (!row?.caps) return
     const caps = this.capsOf(row)
@@ -7173,7 +7269,7 @@ export class RelayCore {
   }
 
   /** the per-tree circuit breaker: a paused tree sends only to the human; past the caps it pauses, and the human and the root are told */
-  private treeGuard(sender: EndpointRow, tree: string, sends: number, now: number, to: string[]): void {
+  private treeGuard(sender: EndpointRow, tree: string, sends: number, now: number, to: string[], about: { topic?: string } = {}): void {
     const pair = `tree:${tree}`
     const root = this.byId(tree)
     const name = root ? this.address(root) : tree
@@ -7186,6 +7282,7 @@ export class RelayCore {
         Math.ceil((blocked.until - now) / 1000),
         {
           to,
+          ...about,
           tree: name,
           until: iso(blocked.until),
         },
@@ -7209,11 +7306,707 @@ export class RelayCore {
       this.rates.treePauseS,
       {
         to,
+        ...about,
         tree: name,
         limit: minute + sends > this.rates.treePerMinute ? this.rates.treePerMinute : this.rates.treePerHour,
         window_s: minute + sends > this.rates.treePerMinute ? 60 : 3600,
       },
     )
+  }
+
+  // topics
+
+  /** the name of the topic `address` names on this core: a local one here, the account's own on a hub */
+  protected topicName(address: unknown): string {
+    const ref = parseTopic(address, ["me", "local", this.user])
+    if (ref.org !== null) throw unreachable(address)
+    return ref.name
+  }
+
+  /** how a topic of this core is addressed */
+  protected topicAddress(name: string): string {
+    return localTopic(name)
+  }
+
+  /** whether `row` is an endpoint a topic of this core can admit: this host's own agents and human */
+  protected topicLocal(row: EndpointRow): boolean {
+    return (row.kind === "agent" || row.kind === "human") && this.localRow(row) && !row.handle.startsWith(GONE_PREFIX)
+  }
+
+  /** whether `topic` admits `row`: its owner, the owner's descendants, its members and, as opened, the owner's tree, a group or every agent */
+  protected topicAdmits(topic: TopicRow, row: EndpointRow): boolean {
+    if (!this.topicLocal(row)) return false
+    if (row.kind === "human" || row.id === topic.owner) return true
+    if (one(this.sql, `SELECT 1 FROM topic_members WHERE topic = ? AND endpoint = ?`, topic.id, row.id)) return true
+    const owner = this.byId(topic.owner)
+    if (owner && this.topicBelow(row, owner)) return true
+    const access = topic.access as TopicAccess
+    if (access === "private") return false
+    if (access === "tree") return owner !== undefined && owner.kind === "agent" && this.topicSameTree(row, owner)
+    if (access.startsWith("group:")) {
+      const group = this.groupByName(access.slice("group:".length))
+      return group !== undefined && this.groupId(group) === topic.grp && this.scopeSubject(row).groups.includes(group.name)
+    }
+    return true
+  }
+
+  /** an agent a topic can admit that `me` finds by address: one it discovers or sits above; else not_found, as for an unknown one */
+  private topicTarget(me: EndpointRow, address: unknown): EndpointRow {
+    const row = this.resolve(address)
+    if (row.kind !== "agent" || !this.topicLocal(row)) throw unreachable(address)
+    if (me.kind === "agent" && row.id !== me.id && !this.discovers(me, row) && !this.topicBelow(row, me)) throw unreachable(address)
+    return row
+  }
+
+  /** whether the endpoint can take part in topics here */
+  topicMember(endpoint: string): boolean {
+    const row = this.byId(endpoint)
+    return row !== undefined && this.topicLocal(row)
+  }
+
+  /** why scope refuses a topic delivery from `sender` to `row`, or null */
+  protected topicScopeRefusal(sender: EndpointRow, row: EndpointRow, unverified: boolean): string | null {
+    return this.scopeRefusal(sender, row, { unverified })
+  }
+
+  /** the actor's row; a human actor acts as its own human endpoint `self` when it names one (another machine's human, on a hub) */
+  private topicActor(actor: ScopeActor, self?: string): EndpointRow {
+    if (actor.kind === "human" && self !== undefined) {
+      const row = this.mustEndpoint(self)
+      if (row.kind === "human") return row
+    }
+    return this.actorRow(actor)
+  }
+
+  /**
+   * the subscribers of other accounts a publish reaches, by account, as a hub keeps them; `refused` counts those `sender`'s scope keeps out.
+   * A broker has none
+   */
+  protected topicContacts(_topic: TopicRow, _sender: EndpointRow): { contacts: NonNullable<Published["contacts"]>; refused: number } {
+    return { contacts: [], refused: 0 }
+  }
+
+  /** subscriptions of other accounts' endpoints a hub keeps: counted toward a topic's cap and shown in its count */
+  protected topicContactCount(_topic: TopicRow): number {
+    return 0
+  }
+
+  /** drops what a hub keeps of other accounts' subscriptions to the topic: all of them, or with `narrowed` only if it is no longer open to all */
+  protected dropTopicContacts(_topic: TopicRow, _narrowed: boolean): void {}
+
+  /** whether `row` is a descendant of `ancestor` */
+  protected topicBelow(row: EndpointRow, ancestor: EndpointRow): boolean {
+    return this.descendantOf(row.id, ancestor.id)
+  }
+
+  /** whether `row` sits in `owner`'s tree as it stands now */
+  protected topicSameTree(row: EndpointRow, owner: EndpointRow): boolean {
+    return (row.tree ?? row.id) === (owner.tree ?? owner.id)
+  }
+
+  /** the owner, an ancestor or tree admin of the owner, or the human */
+  protected topicSteward(me: EndpointRow, topic: TopicRow): boolean {
+    if (me.kind === "human" || me.id === topic.owner) return true
+    const owner = this.byId(topic.owner)
+    if (owner === undefined || owner.kind !== "agent") return false
+    const tree = owner.tree ?? owner.id
+    return this.topicBelow(owner, me) || this.adminRows(me.id).some((row) => row.scope_kind === "tree" && row.scope === tree)
+  }
+
+  /** why the policy keeps `from` from publishing to a topic of the org's hub, or null: a `send_to` rule naming it, which only this broker can apply */
+  sendToLimits(from: string): string | null {
+    const sender = this.subject(this.mustEndpoint(from))
+    const rule = this.policy?.rules.find((r) => r.send_to && matches(r.match, sender, undefined, this.policyBound))
+    return rule ? `the relay policy (${rule.match}, send_to) limits whom this endpoint messages, which a global topic cannot check` : null
+  }
+
+  /** the audit rows but those about a topic `viewer` may not see: a writer records the topic a row is about in `detail.topic` */
+  topicRowsFor<T extends { detail: Record<string, unknown> }>(viewer: string, rows: T[]): T[] {
+    const known = new Map<string, boolean>()
+    return rows.filter(({ detail: { topic } }) => {
+      if (typeof topic !== "string") return true
+      if (!known.has(topic)) known.set(topic, this.topicVisible(viewer, topic))
+      return known.get(topic)!
+    })
+  }
+
+  /** whether `viewer` may see the topic `address` names: admitted or a steward */
+  topicVisible(viewer: string, address: string): boolean {
+    const me = this.byId(viewer)
+    if (!me) return false
+    try {
+      const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE name = ?`, this.topicName(address))
+      return topic !== undefined && (this.topicAdmits(topic, me) || this.topicSteward(me, topic))
+    } catch (error) {
+      if (error instanceof RelayError) return false
+      throw error
+    }
+  }
+
+  private topicPublisher(topic: TopicRow, row: EndpointRow): boolean {
+    if (!this.topicAdmits(topic, row)) return false
+    if (topic.publish !== "restricted" || this.topicSteward(row, topic)) return true
+    return one(this.sql, `SELECT 1 FROM topic_members WHERE topic = ? AND endpoint = ? AND publish = 1`, topic.id, row.id) !== undefined
+  }
+
+  /** the topic `address` names, when `me` may see it (admitted or a steward); else not_found, as for no topic */
+  private seenTopic(me: EndpointRow, address: unknown): TopicRow {
+    const name = this.topicName(address)
+    const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE name = ?`, name)
+    if (!topic || !(this.topicAdmits(topic, me) || this.topicSteward(me, topic))) throw new RelayError("not_found", `no topic ${String(address).trim()}`)
+    return topic
+  }
+
+  private topicGroup(me: EndpointRow, access: TopicAccess): string | null {
+    if (!access.startsWith("group:")) return null
+    const name = access.slice("group:".length)
+    this.needGroups(me, [access])
+    return this.groupId(this.groupByName(name)!)
+  }
+
+  private topicView(topic: TopicRow, viewer: EndpointRow | null): TopicView {
+    const now = this.now()
+    const sub = viewer ? one<TopicSubRow>(this.sql, `SELECT * FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, viewer.id) : undefined
+    const owner = this.byId(topic.owner)
+    const steward = viewer === null || this.topicSteward(viewer, topic)
+    return {
+      topic: this.topicAddress(topic.name),
+      owner: owner ? this.address(owner) : topic.owner,
+      access: topic.access as TopicAccess,
+      publish: topic.publish as TopicPublish,
+      retain: topic.retain,
+      seq: topic.seq,
+      subscribers: one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_subs WHERE topic = ?`, topic.id)!.n + this.topicContactCount(topic),
+      created_at: iso(topic.created_at)!,
+      last_at: iso(topic.last_at),
+      rate_1m: one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM tree_events WHERE tree = ? AND at > ?`, `topic:${topic.id}`, now - 60_000)!.n,
+      subscribed: sub !== undefined,
+      ...(sub ? { muted: sub.muted === 1, cursor: sub.cursor, behind: Math.max(0, topic.seq - sub.cursor) } : {}),
+      may_publish: viewer !== null && this.topicPublisher(topic, viewer),
+      ...(steward
+        ? {
+            members: this.sql
+              .all<{ endpoint: string; publish: number }>(`SELECT endpoint, publish FROM topic_members WHERE topic = ? ORDER BY at`, topic.id)
+              .flatMap((m) => {
+                const row = this.byId(m.endpoint)
+                return row ? [{ address: this.address(row), publish: m.publish === 1 }] : []
+              }),
+          }
+        : {}),
+    }
+  }
+
+  topicCreate(
+    actor: ScopeActor,
+    params: { topic?: unknown; open?: unknown; publish?: unknown; retain?: unknown; subscribe?: unknown },
+    self?: string,
+  ): TopicView {
+    const me = this.topicActor(actor, self)
+    this.needTerminal(actor, me, params.topic, true)
+    const name = this.topicName(params.topic)
+    const access = params.open === undefined || params.open === false ? "private" : params.open === true ? "all" : topicAccess(params.open)
+    const publish = params.publish === undefined ? "subscribers" : topicPublish(params.publish)
+    const retain = this.topicRetain(params.retain ?? 0)
+    if (params.subscribe !== undefined && typeof params.subscribe !== "boolean") throw new RelayError("invalid_params", "subscribe is true or false")
+    if (access !== "private" && this.narrowOnly(actor))
+      throw this.scopeRefused(
+        actor,
+        me,
+        { target: this.topicAddress(name), topic: this.topicAddress(name), reason: "narrow-only" },
+        "a narrow-only actor creates only private topics",
+      )
+    const grp = this.topicGroup(me, access)
+    if (one(this.sql, `SELECT 1 FROM topics WHERE name = ?`, name))
+      throw new RelayError("invalid_params", `topic ${this.topicAddress(name)} exists; pick another name`)
+    const count = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topics`)!.n
+    if (count >= this.rates.topicsMax) throw new RelayError("too_large", `${count} topics exist, the most this relay keeps (topicsMax ${this.rates.topicsMax})`)
+    const now = this.now()
+    return this.tx(() => {
+      const id = newId("top", now)
+      this.sql.all(
+        `INSERT INTO topics (id, name, owner, tree, access, grp, publish, retain, seq, created_at, last_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`,
+        id,
+        name,
+        me.id,
+        me.kind === "agent" ? (me.tree ?? me.id) : null,
+        access,
+        grp,
+        publish,
+        retain,
+        now,
+      )
+      const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE id = ?`, id)!
+      if (params.subscribe !== false) this.sql.all(`INSERT INTO topic_subs (topic, endpoint, cursor, muted, at) VALUES (?, ?, 0, 0, ?)`, id, me.id, now)
+      this.audit("topic_create", me.id, id, { ...this.actorDetail(actor, me), topic: this.topicAddress(name), access, publish, retain })
+      return this.topicView(topic, me)
+    })
+  }
+
+  private topicRetain(value: unknown): number {
+    if (!Number.isInteger(value) || (value as number) < 0) throw new RelayError("invalid_params", "retain is a message count")
+    if ((value as number) > this.rates.topicRetainMax)
+      throw new RelayError("too_large", `retain ${value} is more than a topic keeps (topicRetainMax ${this.rates.topicRetainMax})`)
+    return value as number
+  }
+
+  topicAdd(
+    actor: ScopeActor,
+    params: { topic?: unknown; endpoint?: unknown; publish?: unknown; subscribe?: unknown; remove?: unknown },
+    self?: string,
+  ): TopicView {
+    const me = this.topicActor(actor, self)
+    this.needTerminal(actor, me, params.topic, true)
+    const topic = this.seenTopic(me, params.topic)
+    const target = this.topicTarget(me, params.endpoint)
+    const address = this.topicAddress(topic.name)
+    const steward = this.topicSteward(me, topic)
+    const refused = (reason: string, message: string) =>
+      this.scopeRefused(actor, me, { target: address, topic: address, endpoint: this.address(target), reason }, message)
+    for (const key of ["publish", "subscribe", "remove"] as const)
+      if (params[key] !== undefined && typeof params[key] !== "boolean") throw new RelayError("invalid_params", `${key} is true or false`)
+    const now = this.now()
+    if (params.remove === true) {
+      if (!steward && !this.authority(me, target) && !this.topicBelow(target, me))
+        throw refused("no authority", `only ${address}'s owner, its ancestors or an ancestor of ${this.address(target)} removes it`)
+      return this.tx(() => {
+        this.sql.all(`DELETE FROM topic_members WHERE topic = ? AND endpoint = ?`, topic.id, target.id)
+        if (!this.topicAdmits(topic, target)) this.sql.all(`DELETE FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, target.id)
+        this.audit("topic_add", me.id, topic.id, { ...this.actorDetail(actor, me), topic: address, endpoint: this.address(target), remove: true })
+        return this.topicView(topic, me)
+      })
+    }
+    if (me.kind !== "human" && !this.authority(me, target) && !this.topicBelow(target, me))
+      throw refused("no authority", `${this.address(target)} is not below you: an agent adds only the agents it spawned and their descendants`)
+    const admitted = this.topicAdmits(topic, target)
+    if (!admitted && (!steward || this.narrowOnly(actor)))
+      throw refused("outside access", `${this.address(target)} is outside ${address}'s access: only its owner or the owner's ancestors admit it`)
+    if (params.publish === true && (!steward || this.narrowOnly(actor)))
+      throw refused("not a steward", `only ${address}'s owner or the owner's ancestors let a member publish`)
+    return this.tx(() => {
+      const was = one<{ publish: number }>(this.sql, `SELECT publish FROM topic_members WHERE topic = ? AND endpoint = ?`, topic.id, target.id)
+      const publish = params.publish === undefined ? (was?.publish ?? 0) : params.publish === true ? 1 : 0
+      this.sql.all(
+        `INSERT OR REPLACE INTO topic_members (topic, endpoint, publish, added_by, at) VALUES (?, ?, ?, ?, ?)`,
+        topic.id,
+        target.id,
+        publish,
+        me.id,
+        now,
+      )
+      if (params.subscribe !== false) this.subscribeRow(topic, target, now)
+      this.audit("topic_add", me.id, topic.id, { ...this.actorDetail(actor, me), topic: address, endpoint: this.address(target), publish: publish === 1 })
+      return this.topicView(topic, me)
+    })
+  }
+
+  topicOpen(actor: ScopeActor, params: { topic?: unknown; to?: unknown; publish?: unknown; retain?: unknown }, self?: string): TopicView {
+    const me = this.topicActor(actor, self)
+    this.needTerminal(actor, me, params.topic, true)
+    const topic = this.seenTopic(me, params.topic)
+    const address = this.topicAddress(topic.name)
+    if (!this.topicSteward(me, topic))
+      throw this.scopeRefused(
+        actor,
+        me,
+        { target: address, topic: address, reason: "not a steward" },
+        `only ${address}'s owner, its ancestors or the human change it`,
+      )
+    if (params.to === undefined && params.publish === undefined && params.retain === undefined)
+      throw new RelayError("invalid_params", "topic_open takes to, publish or retain")
+    const access = params.to === undefined ? (topic.access as TopicAccess) : topicAccess(params.to)
+    const publish = params.publish === undefined ? (topic.publish as TopicPublish) : topicPublish(params.publish)
+    const retain = params.retain === undefined ? topic.retain : this.topicRetain(params.retain)
+    const grp = access === topic.access ? topic.grp : this.topicGroup(me, access)
+    const widens = !narrowsAccess(topic.access as TopicAccess, access) || (publish === "subscribers" && topic.publish === "restricted")
+    if (widens && this.narrowOnly(actor))
+      throw this.scopeRefused(actor, me, { target: address, topic: address, reason: "narrow-only" }, "a narrow-only actor only narrows a topic")
+    return this.tx(() => {
+      this.sql.all(`UPDATE topics SET access = ?, grp = ?, publish = ?, retain = ? WHERE id = ?`, access, grp, publish, retain, topic.id)
+      const after = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE id = ?`, topic.id)!
+      for (const { endpoint } of this.sql.all<{ endpoint: string }>(`SELECT endpoint FROM topic_subs WHERE topic = ?`, topic.id)) {
+        const row = this.byId(endpoint)
+        if (!row || !this.topicAdmits(after, row)) this.sql.all(`DELETE FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, endpoint)
+      }
+      this.dropTopicContacts(after, true)
+      this.sql.all(`DELETE FROM topic_retained WHERE topic = ? AND seq <= ?`, topic.id, after.seq - retain)
+      this.audit("topic_open", me.id, topic.id, { ...this.actorDetail(actor, me), topic: address, access, publish, retain })
+      return this.topicView(after, me)
+    })
+  }
+
+  topicRm(actor: ScopeActor, params: { topic?: unknown }, self?: string): { removed: string } {
+    const me = this.topicActor(actor, self)
+    this.needTerminal(actor, me, params.topic, true)
+    const topic = this.seenTopic(me, params.topic)
+    const address = this.topicAddress(topic.name)
+    if (!this.topicSteward(me, topic))
+      throw this.scopeRefused(
+        actor,
+        me,
+        { target: address, topic: address, reason: "not a steward" },
+        `only ${address}'s owner, its ancestors or the human remove it`,
+      )
+    this.tx(() => {
+      this.dropTopic(topic.id)
+      this.audit("topic_rm", me.id, topic.id, { ...this.actorDetail(actor, me), topic: address })
+    })
+    return { removed: address }
+  }
+
+  private dropTopic(id: string): void {
+    const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE id = ?`, id)
+    if (topic) this.dropTopicContacts(topic, false)
+    for (const table of ["topic_subs", "topic_members", "topic_retained"]) this.sql.all(`DELETE FROM ${table} WHERE topic = ?`, id)
+    this.sql.all(`DELETE FROM topics WHERE id = ?`, id)
+  }
+
+  /** the topics `viewer` may see, or with null every topic (an unscoped observer) */
+  topics(viewer: string | null, params: { topic?: unknown } = {}): { topics: TopicView[] } {
+    const me = viewer === null ? null : this.mustEndpoint(viewer)
+    if (params.topic !== undefined) {
+      if (me) return { topics: [this.topicView(this.seenTopic(me, params.topic), me)] }
+      const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE name = ?`, this.topicName(params.topic))
+      if (!topic) throw new RelayError("not_found", `no topic ${String(params.topic).trim()}`)
+      return { topics: [this.topicView(topic, null)] }
+    }
+    const rows = this.sql.all<TopicRow>(`SELECT * FROM topics ORDER BY name`)
+    return {
+      topics: rows.filter((t) => me === null || this.topicAdmits(t, me) || this.topicSteward(me, t)).map((t) => this.topicView(t, me)),
+    }
+  }
+
+  /** every topic with the newest messages it retains as metadata, for a dashboard */
+  topicBoard(): TopicBoardRow[] {
+    return this.sql.all<TopicRow>(`SELECT * FROM topics ORDER BY name`).map((topic) => ({
+      ...this.topicView(topic, null),
+      recent: this.sql
+        .all<{ from_ep: string; kind: MessageKind; bytes: number; created_at: number }>(
+          `SELECT m.from_ep, m.kind, LENGTH(CAST(m.body AS BLOB)) AS bytes, m.created_at FROM topic_retained r JOIN messages m ON m.id = r.message_id WHERE r.topic = ? ORDER BY r.seq DESC LIMIT 5`,
+          topic.id,
+        )
+        .map((m) => ({ from: this.addressOf(m.from_ep), kind: m.kind, bytes: m.bytes, at: iso(m.created_at)! })),
+    }))
+  }
+
+  /** subscribes `row`, refused past the topic's subscriber cap; an existing subscription is kept as it is */
+  private subscribeRow(topic: TopicRow, row: EndpointRow, now: number): { cursor: number; added: boolean } {
+    const had = one<TopicSubRow>(this.sql, `SELECT * FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, row.id)
+    if (had) return { cursor: had.cursor, added: false }
+    this.pruneTopic(topic)
+    const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_subs WHERE topic = ?`, topic.id)!.n + this.topicContactCount(topic)
+    if (n >= this.rates.topicSubscribers)
+      throw new RelayError(
+        "too_large",
+        `${this.topicAddress(topic.name)} has ${n} subscribers, the most a topic takes (topicSubscribers ${this.rates.topicSubscribers})`,
+      )
+    this.sql.all(`INSERT INTO topic_subs (topic, endpoint, cursor, muted, at) VALUES (?, ?, ?, 0, ?)`, topic.id, row.id, topic.seq, now)
+    return { cursor: topic.seq, added: true }
+  }
+
+  /**
+   * subscribes the endpoint; `replay` delivers retained messages. `judged` says whether a judge would have to see a message from one endpoint
+   * to another: a retained message is never replayed across such a boundary, since its publish was judged only for the audience it had then
+   */
+  subscribe(
+    endpoint: string,
+    params: { topic?: unknown; replay?: unknown },
+    judged: (from: string, to: string) => boolean = () => false,
+  ): { topic: string; cursor: number; replayed: number; seqs: number[] } {
+    const me = this.mustEndpoint(endpoint)
+    const topic = this.seenTopic(me, params.topic)
+    if (!this.topicAdmits(topic, me)) throw new RelayError("not_found", `no topic ${String(params.topic).trim()}`)
+    const replay = params.replay
+    if (replay !== undefined && typeof replay !== "boolean" && !(Number.isInteger(replay) && (replay as number) >= 1))
+      throw new RelayError("invalid_params", "replay is true or a message count")
+    const now = this.now()
+    return this.tx(() => {
+      const { cursor, added } = this.subscribeRow(topic, me, now)
+      const from = added ? 0 : cursor
+      const after = replay === undefined || replay === false ? null : replay === true ? from : Math.max(0, topic.seq - (replay as number))
+      const seqs = after === null ? [] : this.replay(topic, me, after, now, judged)
+      if (after !== null) this.sql.all(`UPDATE topic_subs SET cursor = ? WHERE topic = ? AND endpoint = ?`, topic.seq, topic.id, me.id)
+      this.audit("topic_sub", me.id, topic.id, { topic: this.topicAddress(topic.name), replayed: seqs.length })
+      return { topic: this.topicAddress(topic.name), cursor: after === null ? cursor : topic.seq, replayed: seqs.length, seqs }
+    })
+  }
+
+  /** delivers the retained messages past `after` that `row` lacks and their publisher may still reach, as long as its inbox takes them */
+  private replay(topic: TopicRow, row: EndpointRow, after: number, now: number, judged: (from: string, to: string) => boolean): number[] {
+    const seqs: number[] = []
+    for (const message of this.sql.all<MessageRow>(
+      `SELECT m.* FROM topic_retained r JOIN messages m ON m.id = r.message_id WHERE r.topic = ? AND r.seq > ? AND m.expires_at > ? ORDER BY r.seq`,
+      topic.id,
+      after,
+      now,
+    )) {
+      const sender = this.byId(message.from_ep)
+      if (!sender || sender.id === row.id) continue
+      const unverified = sender.kind === "human" && message.sender_tty === 0
+      if (this.topicScopeRefusal(sender, row, unverified) !== null || judged(sender.id, row.id)) continue
+      if (one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, row.id)) continue
+      const refusal = this.recipientRefusal(sender, row, message.kind, undefined, now)
+      if (refusal?.code === "inbox_full") break
+      if (refusal) continue
+      seqs.push(this.insertDelivery(message.id, row.id, message.expires_at))
+      this.sql.all(`INSERT INTO pair_events (from_ep, to_ep, at) VALUES (?, ?, ?)`, sender.id, row.id, now)
+      this.detectPingPong(sender, row)
+    }
+    return seqs
+  }
+
+  unsubscribe(endpoint: string, params: { topic?: unknown }): { unsubscribed: boolean } {
+    const me = this.mustEndpoint(endpoint)
+    const topic = this.seenTopic(me, params.topic)
+    const had = one(this.sql, `SELECT 1 FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, me.id) !== undefined
+    if (had) this.sql.all(`DELETE FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, me.id)
+    return { unsubscribed: had }
+  }
+
+  mute(endpoint: string, params: { topic?: unknown; muted?: unknown }): { topic: string; muted: boolean } {
+    const me = this.mustEndpoint(endpoint)
+    const topic = this.seenTopic(me, params.topic)
+    if (typeof params.muted !== "boolean") throw new RelayError("invalid_params", "muted is true or false")
+    const address = this.topicAddress(topic.name)
+    if (!one(this.sql, `SELECT 1 FROM topic_subs WHERE topic = ? AND endpoint = ?`, topic.id, me.id))
+      throw new RelayError("invalid_params", `you are not subscribed to ${address}`)
+    this.sql.all(`UPDATE topic_subs SET muted = ? WHERE topic = ? AND endpoint = ?`, params.muted ? 1 : 0, topic.id, me.id)
+    return { topic: address, muted: params.muted }
+  }
+
+  /** records a publish's final counts under its client_id, once its hub delivered to contacts, so a repeat answers them */
+  settlePublish(from: string, raw: string, result: Published): void {
+    const clientId = cleanText(raw, "client_id", 128)
+    if (!clientId) return
+    const { deliveries: _, contacts: __, ...counts } = result
+    this.sql.all(
+      `UPDATE idempotency SET result = ? WHERE from_ep = ? AND client_id = ?`,
+      JSON.stringify({ ...counts, deliveries: [], duplicate: undefined }),
+      from,
+      clientId,
+    )
+  }
+
+  /** the ids of the subscribers a publish from `from` would reach now, as a judge sees them */
+  topicAudience(from: string, address: unknown, unverified = false): Set<string> {
+    return new Set(this.topicReach(this.mustEndpoint(from), address, unverified).map((row) => row.id))
+  }
+
+  /** the subscribers a publish from `sender` would reach, as judgeSubjects counts them: admitted, unmuted, in scope */
+  protected topicReach(sender: EndpointRow, address: unknown, unverified = false): EndpointRow[] {
+    const topic = this.seenTopic(sender, address)
+    return this.subscribersOf(topic, sender).filter((row) => this.topicScopeRefusal(sender, row, unverified) === null)
+  }
+
+  /** the unmuted subscribers but `sender`; a subscription the topic no longer admits is dropped */
+  private subscribersOf(topic: TopicRow, sender: EndpointRow): EndpointRow[] {
+    this.pruneTopic(topic)
+    return this.sql
+      .all<{ endpoint: string }>(`SELECT endpoint FROM topic_subs WHERE topic = ? AND muted = 0 AND endpoint != ? ORDER BY at, endpoint`, topic.id, sender.id)
+      .flatMap(({ endpoint }) => {
+        const row = this.byId(endpoint)
+        return row ? [row] : []
+      })
+  }
+
+  /** drops the subscriptions, muted ones too, of endpoints the topic no longer admits */
+  private pruneTopic(topic: TopicRow): void {
+    this.dropTopicContacts(topic, true)
+    const dropped = this.sql
+      .all<{ endpoint: string }>(`SELECT endpoint FROM topic_subs WHERE topic = ?`, topic.id)
+      .filter(({ endpoint }) => {
+        const row = this.byId(endpoint)
+        return !row || !this.topicAdmits(topic, row)
+      })
+      .map(({ endpoint }) => endpoint)
+    if (dropped.length)
+      this.sql.all(`DELETE FROM topic_subs WHERE topic = ? AND endpoint IN (SELECT value FROM json_each(?))`, topic.id, JSON.stringify(dropped))
+  }
+
+  /** {@link pruneTopic} on every topic: after a change of groups or placement that can end an admission */
+  protected pruneTopics(): void {
+    for (const topic of this.sql.all<TopicRow>(`SELECT * FROM topics WHERE id IN (SELECT DISTINCT topic FROM topic_subs)`)) this.pruneTopic(topic)
+  }
+
+  /**
+   * one message to every unmuted subscriber of a topic but the publisher: the send's own checks once, then scope, pair limits, policy and
+   * inbox capacity per subscriber, where a refusal counts for that subscriber alone
+   */
+  publish(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean } = {}, admit: (to: string) => boolean = () => true): Published {
+    if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
+    if (Array.isArray(params.to)) throw new RelayError("invalid_params", "a publish goes to one topic")
+    const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
+    if (params.require_reply !== undefined) throw new RelayError("invalid_params", "a publish requires no reply: ask the agent whose answer you need")
+    if (params.live !== undefined) throw new RelayError("invalid_params", "live goes only on a send")
+    if (kind === "reply" || params.reply_to !== undefined)
+      throw new RelayError("invalid_params", "a publish is not a reply: answer a published message with a reply to its publisher")
+    const topic = this.seenTopic(sender, params.to)
+    const address = this.topicAddress(topic.name)
+    if (!this.topicPublisher(topic, sender)) {
+      if (!this.topicAdmits(topic, sender)) throw new RelayError("not_found", `no topic ${address}`)
+      throw this.refuse(
+        from,
+        "scope_refused",
+        `${address} is publish-restricted: only its owner, the owner's ancestors and members added with publish post to it`,
+        undefined,
+        { topic: address },
+      )
+    }
+    const requestedThread = this.threadRef(from, cleanText(params.thread, "thread", 64))
+    const payloadHash = this.hash(
+      JSON.stringify([`topic:${topic.id}`, params.body, kind, requestedThread, dataClass, attachments.map((a) => a.path).sort(), mime, ttl]),
+    )
+    if (clientId) {
+      const seen = one<{ result: string; payload_hash: string; created_at: number }>(
+        this.sql,
+        `SELECT result, payload_hash, created_at FROM idempotency WHERE from_ep = ? AND client_id = ?`,
+        from,
+        clientId,
+      )
+      if (seen && seen.created_at >= now - LIMITS.idempotencyS * 1000) {
+        if (seen.payload_hash !== payloadHash) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different message`)
+        const stored = JSON.parse(seen.result) as Published & { pending_at?: number; pending_contacts?: number }
+        const { pending_at: pendingAt, pending_contacts: waiting, ...result } = stored
+        if (pendingAt === undefined) return { ...result, duplicate: true }
+        if (pendingAt > now - PUBLISH_SETTLE_MS)
+          throw new RelayError("rate_limited", `the publish under client_id ${clientId} is still reaching subscribers of other accounts`, 1)
+        return { ...result, refused: result.refused + (waiting ?? 0), duplicate: true }
+      }
+    }
+    const { thread, hop } = this.chain(sender, senderTty, undefined, requestedThread, now, [address], { topic: address })
+    const tree = sender.tree ?? sender.id
+    if (sender.kind === "agent") this.treeGuard(sender, tree, 1, now, [address], { topic: address })
+    if (Number.isFinite(this.rates.topicPerMinute)) {
+      const recent = one<{ n: number; first: number | null }>(
+        this.sql,
+        `SELECT COUNT(*) AS n, MIN(at) AS first FROM tree_events WHERE tree = ? AND at > ?`,
+        `topic:${topic.id}`,
+        now - 60_000,
+      )!
+      if (recent.n >= this.rates.topicPerMinute)
+        throw this.refuse(
+          from,
+          "rate_limited",
+          `${this.rates.topicPerMinute} messages to ${address} in 60 s`,
+          Math.max(1, Math.ceil(((recent.first ?? now) + 60_000 - now) / 1000)),
+          { to: [address], topic: address, limit: this.rates.topicPerMinute, window_s: 60 },
+        )
+    }
+    const accepted: EndpointRow[] = []
+    const refusals: { row: EndpointRow; code: RelayError["code"] }[] = []
+    const external = this.topicContacts(topic, sender)
+    for (const row of this.subscribersOf(topic, sender)) {
+      if (this.topicScopeRefusal(sender, row, unverified) !== null) {
+        refusals.push({ row, code: sender.kind === "agent" && this.authority(sender, row) ? "scope_refused" : "not_found" })
+        continue
+      }
+      if (!admit(row.id)) {
+        refusals.push({ row, code: "judge_refused" })
+        continue
+      }
+      const refusal = this.recipientRefusal(sender, row, kind, undefined, now)
+      if (refusal) refusals.push({ row, code: refusal.code })
+      else accepted.push(row)
+    }
+    return this.tx(() => {
+      const id = newId("msg", now)
+      const expires = now + ttl * 1000
+      const seq = topic.seq + 1
+      this.sql.all(
+        `INSERT INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, link_parent, via, topic_seq)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+        id,
+        thread,
+        kind,
+        from,
+        address,
+        params.body,
+        mime,
+        dataClass,
+        JSON.stringify(attachments.map((a) => ({ kind: "path", path: a.path }))),
+        hop,
+        now,
+        expires,
+        senderTty,
+        address,
+        seq,
+      )
+      this.sql.all(`UPDATE topics SET seq = ?, last_at = ? WHERE id = ?`, seq, now, topic.id)
+      const deliveries: SendResult["deliveries"] = []
+      let queued = 0
+      for (const recipient of accepted) {
+        const dseq = this.insertDelivery(id, recipient.id, expires)
+        this.sql.all(`INSERT INTO pair_events (from_ep, to_ep, at) VALUES (?, ?, ?)`, from, recipient.id, now)
+        const view = this.view(recipient)
+        const hibernated = view.presence === "hibernated"
+        const asleep = view.presence === "offline" || hibernated
+        if (asleep) queued++
+        deliveries.push({
+          endpoint: recipient.id,
+          address: view.address,
+          seq: dseq,
+          offline: view.presence === "offline",
+          ...(asleep ? { queued: true } : {}),
+          last_seen: view.last_seen,
+        })
+      }
+      this.sql.all(
+        `UPDATE topic_subs SET cursor = ? WHERE topic = ? AND endpoint IN (SELECT value FROM json_each(?))`,
+        seq,
+        topic.id,
+        JSON.stringify([from, ...accepted.map((r) => r.id)]),
+      )
+      if (sender.kind === "agent") this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, tree, now)
+      this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, `topic:${topic.id}`, now)
+      if (topic.retain > 0) {
+        this.sql.all(`INSERT INTO topic_retained (topic, seq, message_id) VALUES (?, ?, ?)`, topic.id, seq, id)
+        this.sql.all(`DELETE FROM topic_retained WHERE topic = ? AND seq <= ?`, topic.id, seq - topic.retain)
+      }
+      const named = refusals.filter(
+        ({ row }) => (sender.kind === "human" && !unverified) || (sender.kind === "agent" && (this.sees(sender, row) || this.authority(sender, row))),
+      )
+      const result = {
+        id,
+        thread,
+        hop,
+        topic: address,
+        seq,
+        reached: accepted.length - queued,
+        queued,
+        refused: refusals.length + external.refused,
+        ...(named.length ? { refusals: named.map(({ row, code }) => ({ address: this.address(row), code })) } : {}),
+        deliveries,
+        ...(external.contacts.length ? { contacts: external.contacts } : {}),
+      }
+      if (clientId) {
+        this.sql.all(
+          `INSERT OR REPLACE INTO idempotency (from_ep, client_id, payload_hash, result, created_at) VALUES (?, ?, ?, ?, ?)`,
+          from,
+          clientId,
+          payloadHash,
+          JSON.stringify({
+            ...result,
+            deliveries: [],
+            contacts: undefined,
+            ...(external.contacts.length ? { pending_at: now, pending_contacts: external.contacts.reduce((n, c) => n + c.endpoints.length, 0) } : {}),
+          }),
+          now,
+        )
+      }
+      this.audit("publish", from, id, {
+        topic: address,
+        kind,
+        bytes,
+        hop,
+        thread,
+        data_class: dataClass,
+        reached: result.reached,
+        queued,
+        refused: refusals.length + external.refused,
+        ...(refusals.length ? { codes: [...new Set(refusals.map((r) => r.code))] } : {}),
+      })
+      for (const recipient of accepted) this.detectPingPong(sender, recipient)
+      return result
+    })
   }
 
   // internals
@@ -7581,7 +8374,7 @@ export class RelayCore {
       expires_at: iso(row.expires_at)!,
       ...(row.require_reply === 1 ? { require_reply: true as const } : {}),
       ...(row.link_parent ? { link: { parent: row.link_parent } } : {}),
-      ...kin,
+      ...(row.via ? { via: row.via } : kin),
     }
   }
 
@@ -7627,6 +8420,12 @@ export class RelayCore {
 
   // judging
 
+  /** the sender and one recipient as a judge boundary reads them */
+  judgePair(from: string, to: string): { sender: PolicySubject & { address: string }; recipient: PolicySubject & { address: string } } {
+    const named = (row: EndpointRow) => ({ ...this.subject(row), address: this.address(row) })
+    return { sender: named(this.mustEndpoint(from)), recipient: named(this.mustEndpoint(to)) }
+  }
+
   /** the sender, its lineage tree root and the recipients of a send, resolved and scope-checked exactly as send does, so a judge never sees or holds for an endpoint the sender cannot reach */
   judgeSubjects(
     from: string,
@@ -7635,6 +8434,9 @@ export class RelayCore {
   ): { sender: PolicySubject & { address: string }; recipients: (PolicySubject & { address: string })[]; tree: string } {
     const sender = this.mustEndpoint(from)
     const unverified = sender.kind === "human" && origin.unverified === true
+    const named = (row: EndpointRow) => ({ ...this.subject(row), address: this.address(row) })
+    if (isTopicAddress(params.to))
+      return { sender: named(sender), recipients: this.topicReach(sender, params.to, unverified).map(named), tree: sender.tree ?? sender.id }
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.length < 1 || targets.length > LIMITS.recipients) throw new RelayError("invalid_params", `to takes 1 to ${LIMITS.recipients} addresses`)
     const parent = params.reply_to === undefined ? undefined : this.replyParent(from, params.reply_to)
@@ -7662,7 +8464,6 @@ export class RelayCore {
       this.checkScope(sender, row, String(text), replyTo, unverified)
       resolved.push(row)
     }
-    const named = (row: EndpointRow) => ({ ...this.subject(row), address: this.address(row) })
     return {
       sender: named(sender),
       recipients: [...[...new Map(resolved.map((row) => [row.id, row])).values()].map(named), ...pending],

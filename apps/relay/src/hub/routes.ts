@@ -1,4 +1,4 @@
-import type { ActivityRow, EndpointView } from "@scp-dev/core";
+import type { ActivityRow, EndpointView, TopicBoardRow } from "@scp-dev/core";
 import type { HoldView, HubGraph, MachineRow } from "@scp-dev/hub";
 import { authenticate } from "../credentials";
 import type { Env } from "../env";
@@ -59,6 +59,21 @@ export async function hubOverview(env: Env, orgId: string): Promise<Overview | n
     return (await res.json()) as Overview;
   } catch (e) {
     console.error("scp-relay hub overview failed", e);
+    return null;
+  }
+}
+
+/** the org hub's topics for the dashboard; null when the hub does not answer */
+export async function hubTopics(env: Env, orgId: string): Promise<TopicBoardRow[] | null> {
+  try {
+    const res = await hubStub(env, orgId).fetch(`${INTERNAL}/topics`);
+    if (!res.ok) {
+      await res.body?.cancel();
+      return null;
+    }
+    return ((await res.json()) as { topics: TopicBoardRow[] }).topics;
+  } catch (e) {
+    console.error("scp-relay hub topics failed", e);
     return null;
   }
 }

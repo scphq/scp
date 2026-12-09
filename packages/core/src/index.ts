@@ -17,6 +17,7 @@ export {
   type EndpointRow,
   type LocalAgent,
   type MessageRow,
+  type TopicRow,
   type LinkPending,
   type Relinked,
   type Surface,
@@ -165,3 +166,4 @@ export { utf8Bytes } from "./utf8"
 export * from "./mcp-tools"
 
 export * from "./runner"
+export * from "./topics"

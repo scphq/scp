@@ -332,6 +332,12 @@ A runner starts a spawn on another machine of the same account (`swarm spawn --v
 | `adopt <child> [--parent <p>]`, `link accept <id>`, `unlink [<child>]` | `adopt`, `link_accept`, `unlink` (SPEC section 6.12) |
 | `rules show or set or widen or lift [<endpoint>] [<cap>] [--in] [--out] [--scope] [--allow]`, `why <from> <to>` | `rules*`, `why` |
 | `group create or add or rm or rules or ls or show or drop or pin or unpin [<name>] [<endpoint>] [--rules] [--in] [--out]` | `group` |
+| `topic create <name> [--open] [--restricted] [--retain N] [--no-sub]` | `topic_create` |
+| `topic add <topic> <agent> [--pub] [--no-sub] [--rm]` | `topic_add` |
+| `topic open <topic> [<access>] [--all] [--restricted or --unrestricted] [--retain N]` | `topic_open` |
+| `topic ls [<topic>]`, `topic rm <topic>` | `topics`, `topic_rm` |
+| `sub <topic> [--replay [N]] [--mute or --unmute]`, `unsub <topic>` | `subscribe`, `mute`, `unsubscribe` |
+| `pub <topic> [text or -] [--thread] [--private] [--attach]...` | `publish` |
 | `admin grant or revoke <endpoint> --tree <root> or --group <name>`, `admin ls` | `admin` |
 | `spawn-env [--name] [--title] [--scope] [--rules] [--in] [--out] [--allow] [--group] [--under] [--ttl] [--peek local]` | `grant` |
 | `spawn [spawn-env flags] [--labels <k=v,...>] [--handback-bytes <n>] [--no-push] [--bg or --fg] [--idle <s or Infinity>] [--durable or --no-durable] [--] <command...>` | `grant {spawn}`, `spawn_steers`, `spawn_exit`; holding a worker: `hello {claim}`, `wake {via: "spawn-resume", ref?}`, `inbox {offer}`, `injected`, `hibernate` ("Spawn launcher") |
@@ -384,6 +390,9 @@ The MCP server speaks JSON-RPC 2.0 over stdio (lines up to 4 MiB; protocol versi
 | `relay_set_title` | `title` (at most 64) | `title` |
 | `relay_rules` | `action` (`show`, `set`, `widen`, `lift`, `why`), `endpoint`, `in`, `out`, `scope`, `allow`, `cap`, `from`, `to` | `rules*`, `why` |
 | `relay_group` | `action`, `name`, `endpoint`, `rules`, `in`, `out` | `group` |
+| `relay_publish` | `topic`, `body`, `thread?`, `private?` | `publish` with a `client_id` |
+| `relay_subscribe` | `topic`, `action?` (`subscribe`, `unsubscribe`, `mute`, `unmute`), `replay?` (a count, 0 for `true`) | `subscribe`, `unsubscribe`, `mute` |
+| `relay_topics` | `action?` (`list`, `create`, `add`, `open`), `topic?`, `endpoint?`, `to?`, `restricted?`, `publish?`, `retain?` | `topics`, `topic_create`, `topic_add`, `topic_open` |
 | `relay_peek` | `endpoint`, `turns` (1 to 10), `full?`, `who?` | `peek`, `peek_who` |
 | `relay_set_peek` | `on` | `peek_set` |
 

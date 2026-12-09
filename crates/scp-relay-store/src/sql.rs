@@ -92,6 +92,20 @@ fn delivery(r: &DataRow) -> Result<Delivery> {
         state: r.text("state")?,
     })
 }
+fn topic_row(r: &DataRow) -> Result<TopicRecord> {
+    Ok(TopicRecord {
+        id: r.text("id")?,
+        name: r.text("name")?,
+        owner: r.text("owner")?,
+        access: r.text("access")?,
+        publish: r.text("publish")?,
+        retain: r.int("retain")?,
+        seq: r.int("seq")?,
+        created_at: r.int("created_at")?,
+        last_at: r.optional_int("last_at")?,
+        recent: r.text("recent")?,
+    })
+}
 impl DataRow {
     fn text(&self, k: &str) -> Result<String> {
         match self {
@@ -233,6 +247,10 @@ impl Database {
                     "0007_xinbox_endpoint_ids",
                     include_str!("../migrations/sqlite/0007_xinbox_endpoint_ids.sql"),
                 ),
+                (
+                    "0008_topics",
+                    include_str!("../migrations/sqlite/0008_topics.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -262,6 +280,10 @@ impl Database {
                 (
                     "0007_xinbox_endpoint_ids",
                     include_str!("../migrations/postgres/0007_xinbox_endpoint_ids.sql"),
+                ),
+                (
+                    "0008_topics",
+                    include_str!("../migrations/postgres/0008_topics.sql"),
                 ),
             ],
         };
@@ -332,6 +354,74 @@ impl Transaction {
         )
         .await
     }
+    async fn texts(&mut self, sql: &str, args: Vec<Bind>, column: &str) -> Result<Vec<String>> {
+        self.rows(sql, args)
+            .await?
+            .iter()
+            .map(|r| r.text(column))
+            .collect()
+    }
+    /// Delete these messages where no delivery and no topic's retained mail holds them any longer.
+    async fn drop_orphans(&mut self, a: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let list = serde_json::to_string(ids).map_err(|e| StoreError::Backend(e.to_string()))?;
+        let within = match self {
+            Self::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Self::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
+        };
+        self.execute(&format!("DELETE FROM messages WHERE account_id=$1 AND id {within} AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=messages.id) AND NOT EXISTS (SELECT 1 FROM topic_retained t WHERE t.account_id=$1 AND t.message_id=messages.id)"), args![a, &list]).await?;
+        Ok(())
+    }
+    /// Insert one message's deliveries in one statement, returning each one's seq in order.
+    async fn insert_deliveries(
+        &mut self,
+        a: &str,
+        message: &str,
+        ds: &[NewDelivery],
+    ) -> Result<Vec<i64>> {
+        for d in ds {
+            valid(&d.state)?;
+        }
+        let unique = ds
+            .iter()
+            .map(|d| &d.endpoint)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == ds.len();
+        if ds.len() < 2 || !unique {
+            let mut seqs = Vec::with_capacity(ds.len());
+            for d in ds {
+                let rows = self.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5) RETURNING seq",args![a,message,&d.endpoint,d.expires_at,&d.state]).await?;
+                seqs.push(rows.first().ok_or(StoreError::NotFound)?.int("seq")?);
+            }
+            return Ok(seqs);
+        }
+        let list = serde_json::to_string(
+            &ds.iter()
+                .map(|d| serde_json::json!({"e":d.endpoint,"x":d.expires_at,"s":d.state}))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let sql = match self {
+            Self::Sqlite(_) => {
+                "INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) SELECT $1,$2,json_extract(value,'$.e'),json_extract(value,'$.x'),json_extract(value,'$.s') FROM json_each($3) ORDER BY key RETURNING seq,endpoint"
+            }
+            Self::Postgres(_) => {
+                "INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) SELECT $1,$2,x->>'e',(x->>'x')::bigint,x->>'s' FROM jsonb_array_elements(CAST($3 AS jsonb)) WITH ORDINALITY AS t(x,n) ORDER BY n RETURNING seq,endpoint"
+            }
+        };
+        let mut seqs = std::collections::HashMap::new();
+        for row in self.rows(sql, args![a, message, &list]).await? {
+            seqs.insert(row.text("endpoint")?, row.int("seq")?);
+        }
+        ds.iter()
+            .map(|d| seqs.get(&d.endpoint).copied().ok_or(StoreError::NotFound))
+            .collect()
+    }
     async fn hub_write(&mut self, a: &str, changes: HubWrite) -> Result<()> {
         for (name, token) in &changes.require_machines {
             let bound = match token {
@@ -384,7 +474,9 @@ impl Transaction {
             }
         }
         if let Some(now) = changes.sweep_at {
-            self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq)))",args![a,now.saturating_sub(86400000),now]).await?;
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq))", args![a, now.saturating_sub(86400000), now], "id").await?;
+            self.execute("DELETE FROM deliveries WHERE account_id=$1 AND seq IN (SELECT x.seq FROM xinbox x LEFT JOIN xcursor c ON c.account_id=x.account_id AND c.endpoint=x.endpoint WHERE x.account_id=$1 AND x.at<=$2 AND (x.expires_at<=$3 OR (c.at<=$2 AND x.seq<=c.acked_seq) OR (c.old_at<=$2 AND x.seq<=c.old_seq)))",args![a,now.saturating_sub(86400000),now]).await?;
+            self.drop_orphans(a, &ids).await?;
             self.execute(
                 "DELETE FROM messages WHERE account_id=$1 AND expires_at<=$2",
                 args![a, now.saturating_sub(LIMITS.purge_after_s as i64 * 1000)],
@@ -409,12 +501,18 @@ impl Transaction {
             .await?;
             self.execute("DELETE FROM activity WHERE account_id=$1 AND id NOT IN (SELECT id FROM activity WHERE account_id=$1 ORDER BY id DESC LIMIT 5000)",args![a]).await?;
             self.execute("DELETE FROM hub_state WHERE account_id=$1 AND CASE WHEN key LIKE 'pause:%' THEN CAST(payload AS BIGINT) END <= $2",args![a,now]).await?;
+            self.execute("DELETE FROM topic_retained WHERE account_id=$1 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account_id=topic_retained.account_id AND m.id=topic_retained.message_id AND m.expires_at>$2)",args![a,now]).await?;
         }
         if let Some(before) = changes.denied_before {
             self.execute("DELETE FROM hub_state WHERE account_id=$1 AND key LIKE 'denied:%' AND CAST(payload AS BIGINT)<=$2", args![a, before]).await?;
         }
         if changes.purge {
             for table in [
+                "topic_members",
+                "topic_subs",
+                "topic_xsubs",
+                "topic_retained",
+                "topics",
                 "xinbox",
                 "xcursor",
                 "deliveries",
@@ -455,12 +553,13 @@ impl Transaction {
             self.execute(&format!("INSERT INTO {}(account_id,at,kind,endpoint,reference,detail) VALUES($1,$2,$3,$4,$5,$6)",event_table(log)),args![a,e.at,&e.kind,&e.endpoint,&e.reference,&e.detail]).await?;
         }
         for endpoint in changes.clear_inboxes {
-            self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2)",args![a,&endpoint]).await?;
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
             self.execute(
                 "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
                 args![a, &endpoint],
             )
             .await?;
+            self.drop_orphans(a, &ids).await?;
         }
         for endpoint in changes.drop_xinbox {
             self.execute(
@@ -478,16 +577,17 @@ impl Transaction {
             .await?;
             for row in held {
                 let id = row.text("message_id")?;
-                self.execute("DELETE FROM messages WHERE account_id=$1 AND id=$2 AND kind<>'request' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=$2) AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.account_id=$1 AND r.reply_to=$2)",args![a, &id]).await?;
+                self.execute("DELETE FROM messages WHERE account_id=$1 AND id=$2 AND kind<>'request' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=$1 AND d.message_id=$2) AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.account_id=$1 AND r.reply_to=$2) AND NOT EXISTS (SELECT 1 FROM topic_retained t WHERE t.account_id=$1 AND t.message_id=$2)",args![a, &id]).await?;
             }
         }
         for id in changes.remove_endpoints {
-            self.execute("DELETE FROM messages WHERE account_id=$1 AND id IN (SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2)",args![a,&id]).await?;
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &id], "id").await?;
             self.execute(
                 "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
                 args![a, &id],
             )
             .await?;
+            self.drop_orphans(a, &ids).await?;
             self.execute(
                 "DELETE FROM endpoints WHERE account_id=$1 AND id=$2",
                 args![a, &id],
@@ -554,11 +654,148 @@ impl Transaction {
                 self.execute("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5)",args![a,&row.text("message_id")?,&endpoint,row.int("expires_at")?,&row.text("state")?]).await?;
             }
         }
-        for (e, local) in changes.pairs {
+        for local in [false, true] {
+            let events: Vec<_> = changes
+                .pairs
+                .iter()
+                .filter(|(_, l)| *l == local)
+                .map(|(e, _)| e)
+                .collect();
             let table = if local { "local_events" } else { "pair_events" };
+            if events.len() < 2 {
+                for e in events {
+                    self.execute(
+                        &format!(
+                            "INSERT INTO {table}(account_id,from_ep,to_ep,at) VALUES($1,$2,$3,$4)"
+                        ),
+                        args![a, &e.from_ep, &e.to_ep, e.at],
+                    )
+                    .await?;
+                }
+                continue;
+            }
+            let list = serde_json::to_string(
+                &events
+                    .iter()
+                    .map(|e| serde_json::json!([e.from_ep, e.to_ep, e.at]))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let sql = match self {
+                Self::Sqlite(_) => format!(
+                    "INSERT INTO {table}(account_id,from_ep,to_ep,at) SELECT $1,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each($2)"
+                ),
+                Self::Postgres(_) => format!(
+                    "INSERT INTO {table}(account_id,from_ep,to_ep,at) SELECT $1,x->>0,x->>1,(x->>2)::bigint FROM jsonb_array_elements(CAST($2 AS jsonb)) AS t(x)"
+                ),
+            };
+            self.execute(&sql, args![a, &list]).await?;
+        }
+        self.topic_write(a, changes.topics, changes.remove_topics)
+            .await?;
+        for (topic, endpoint, publish) in changes.topic_members {
+            match publish {
+                Some(publish) => self.execute("INSERT INTO topic_members(account_id,topic,endpoint,publish) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,topic,endpoint) DO UPDATE SET publish=excluded.publish",args![a,&topic,&endpoint,i64::from(publish)]).await?,
+                None => self.execute("DELETE FROM topic_members WHERE account_id=$1 AND topic=$2 AND endpoint=$3",args![a,&topic,&endpoint]).await?,
+            };
+        }
+        for (topic, endpoint, sub) in changes.topic_subs {
+            match sub {
+                Some(sub) => self.execute("INSERT INTO topic_subs(account_id,topic,endpoint,cursor,muted,at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,topic,endpoint) DO UPDATE SET cursor=excluded.cursor,muted=excluded.muted,at=excluded.at",args![a,&topic,&endpoint,sub.cursor,i64::from(sub.muted),sub.at]).await?,
+                None => self.execute("DELETE FROM topic_subs WHERE account_id=$1 AND topic=$2 AND endpoint=$3",args![a,&topic,&endpoint]).await?,
+            };
+        }
+        for (topic, peer_account, peer, sub) in changes.topic_xsubs {
+            match sub {
+                Some(sub) => self.execute("INSERT INTO topic_xsubs(account_id,topic,peer_account,peer,address,cursor,muted,at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(account_id,topic,peer_account,peer) DO UPDATE SET address=excluded.address,cursor=excluded.cursor,muted=excluded.muted,at=excluded.at",args![a,&topic,&peer_account,&peer,&sub.address,sub.cursor,i64::from(sub.muted),sub.at]).await?,
+                None => self.execute("DELETE FROM topic_xsubs WHERE account_id=$1 AND topic=$2 AND peer_account=$3 AND peer=$4",args![a,&topic,&peer_account,&peer]).await?,
+            };
+        }
+        for (topic, cursor, endpoints) in changes.topic_cursors {
+            let list = json(&endpoints)?;
+            let sql = match self {
+                Self::Sqlite(_) => {
+                    "UPDATE topic_subs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND endpoint IN (SELECT value FROM json_each($4))"
+                }
+                Self::Postgres(_) => {
+                    "UPDATE topic_subs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND endpoint = ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($4 AS jsonb))))"
+                }
+            };
+            self.execute(sql, args![a, &topic, cursor, &list]).await?;
+        }
+        for (topic, seq, message) in changes.topic_retained {
+            self.execute("INSERT INTO topic_retained(account_id,topic,seq,message_id) VALUES($1,$2,$3,$4) ON CONFLICT(account_id,topic,seq) DO UPDATE SET message_id=excluded.message_id",args![a,&topic,seq,&message]).await?;
+        }
+        for (topic, floor) in changes.topic_retain_floor {
             self.execute(
-                &format!("INSERT INTO {table}(account_id,from_ep,to_ep,at) VALUES($1,$2,$3,$4)"),
-                args![a, &e.from_ep, &e.to_ep, e.at],
+                "DELETE FROM topic_retained WHERE account_id=$1 AND topic=$2 AND seq<=$3",
+                args![a, &topic, floor],
+            )
+            .await?;
+        }
+        for (from, client, result) in changes.idempotency_results {
+            valid(&result)?;
+            let held = self.rows("SELECT payload FROM idempotency WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client]).await?;
+            if let Some(row) = held.first() {
+                let mut stored: Idempotency = row.payload()?;
+                stored.result = result.clone();
+                self.execute("UPDATE idempotency SET result=$4,payload=$5 WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client, &result, &json(&stored)?]).await?;
+            }
+        }
+        for (topic, cursor) in changes.topic_xcursors {
+            self.execute(
+                "UPDATE topic_xsubs SET cursor=$3 WHERE account_id=$1 AND topic=$2 AND muted=0",
+                args![a, &topic, cursor],
+            )
+            .await?;
+        }
+        for endpoint in changes.drop_topic_unread {
+            self.execute(
+                "DELETE FROM topic_subs WHERE account_id=$1 AND endpoint=$2",
+                args![a, &endpoint],
+            )
+            .await?;
+            self.execute("DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE account_id=$1 AND envelope LIKE '%\"via\":%')",args![a,&endpoint]).await?;
+        }
+        Ok(())
+    }
+
+    /// Topic rows: an insert for a new one, an update only while its sequence is the one it was read at; then the removals.
+    async fn topic_write(
+        &mut self,
+        a: &str,
+        topics: Vec<(TopicRecord, Option<i64>)>,
+        remove: Vec<String>,
+    ) -> Result<()> {
+        for (t, expect) in topics {
+            valid(&t.recent)?;
+            match expect {
+                None => {
+                    self.execute("INSERT INTO topics(account_id,id,name,owner,access,publish,retain,seq,created_at,last_at,recent) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",args![a,&t.id,&t.name,&t.owner,&t.access,&t.publish,t.retain,t.seq,t.created_at,t.last_at,&t.recent]).await?;
+                }
+                Some(seq) => {
+                    if self.execute("UPDATE topics SET owner=$3,access=$4,publish=$5,retain=$6,seq=$7,last_at=$8,recent=$9 WHERE account_id=$1 AND id=$2 AND seq=$10",args![a,&t.id,&t.owner,&t.access,&t.publish,t.retain,t.seq,t.last_at,&t.recent,seq]).await? == 0 {
+                        return Err(StoreError::Conflict);
+                    }
+                }
+            }
+        }
+        for id in remove {
+            for table in [
+                "topic_members",
+                "topic_subs",
+                "topic_xsubs",
+                "topic_retained",
+            ] {
+                self.execute(
+                    &format!("DELETE FROM {table} WHERE account_id=$1 AND topic=$2"),
+                    args![a, &id],
+                )
+                .await?;
+            }
+            self.execute(
+                "DELETE FROM topics WHERE account_id=$1 AND id=$2",
+                args![a, &id],
             )
             .await?;
         }
@@ -759,6 +996,25 @@ impl<T: Backend> RelayStore for T {
     }
     async fn xinbox(&self, a: &str) -> Result<Vec<XInbox>> {
         self.db().xinbox(a).await
+    }
+    async fn xinbox_meta(&self, a: &str) -> Result<Vec<XInbox>> {
+        self.db().xinbox_meta(a).await
+    }
+    async fn local_unread_counts(
+        &self,
+        a: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        self.db().local_unread_counts(a, endpoints, now).await
+    }
+    async fn xinsert_many(
+        &self,
+        a: &str,
+        m: Message,
+        xs: Vec<XInbox>,
+    ) -> Result<Vec<(XInbox, bool)>> {
+        self.db().xinsert_many(a, m, xs).await
     }
     async fn xinsert(&self, a: &str, m: Message, x: XInbox) -> Result<(XInbox, bool)> {
         self.db().xinsert(a, m, x).await
@@ -1215,6 +1471,59 @@ impl<T: Backend> RelayStore for T {
     ) -> Result<Vec<Delivery>> {
         self.route_message(a, m, ds, i, HubWrite::default()).await
     }
+    async fn add_deliveries(
+        &self,
+        a: &str,
+        message: &str,
+        ds: Vec<NewDelivery>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>> {
+        let mut t = self.db().begin(a).await?;
+        let seqs = t.insert_deliveries(a, message, &ds).await?;
+        let mut out = Vec::with_capacity(ds.len());
+        for (d, seq) in ds.into_iter().zip(seqs) {
+            out.push(Delivery {
+                seq,
+                message_id: message.to_owned(),
+                endpoint: d.endpoint,
+                expires_at: d.expires_at,
+                acked_at: None,
+                rejected_at: None,
+                rejection: None,
+                state: d.state,
+            });
+        }
+        t.hub_write(a, changes).await?;
+        t.commit().await?;
+        Ok(out)
+    }
+    async fn add_deliveries_many(
+        &self,
+        a: &str,
+        many: Vec<(String, Vec<NewDelivery>)>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>> {
+        let mut t = self.db().begin(a).await?;
+        let mut out = Vec::new();
+        for (message, ds) in many {
+            let seqs = t.insert_deliveries(a, &message, &ds).await?;
+            for (d, seq) in ds.into_iter().zip(seqs) {
+                out.push(Delivery {
+                    seq,
+                    message_id: message.clone(),
+                    endpoint: d.endpoint,
+                    expires_at: d.expires_at,
+                    acked_at: None,
+                    rejected_at: None,
+                    rejection: None,
+                    state: d.state,
+                });
+            }
+        }
+        t.hub_write(a, changes).await?;
+        t.commit().await?;
+        Ok(out)
+    }
     async fn route_message(
         &self,
         a: &str,
@@ -1226,11 +1535,9 @@ impl<T: Backend> RelayStore for T {
         valid(&m.envelope)?;
         let mut t = self.db().begin(a).await?;
         t.execute("INSERT INTO messages(account_id,id,thread,reply_to,kind,from_ep,to_addr,created_at,expires_at,payload,envelope) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",args![a,&m.id,&m.thread,&m.reply_to,&m.kind,&m.from_ep,&m.to_addr,m.created_at,m.expires_at,&json(&m)?,&m.envelope]).await?;
+        let seqs = t.insert_deliveries(a, &m.id, &ds).await?;
         let mut out = Vec::with_capacity(ds.len());
-        for d in ds {
-            valid(&d.state)?;
-            let rows=t.rows("INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state) VALUES($1,$2,$3,$4,$5) RETURNING seq",args![a,&m.id,&d.endpoint,d.expires_at,&d.state]).await?;
-            let seq = rows.first().ok_or(StoreError::NotFound)?.int("seq")?;
+        for (d, seq) in ds.into_iter().zip(seqs) {
             out.push(Delivery {
                 seq,
                 message_id: m.id.clone(),
@@ -1388,6 +1695,31 @@ impl<T: Backend> RelayStore for T {
     ) -> Result<Vec<Delivery>> {
         self.db().rows("SELECT seq,message_id,endpoint,expires_at,acked_at,rejected_at,rejection,state FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND seq>$3 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$4 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id)) ORDER BY seq LIMIT $5", args![a,e,after,now,limit.clamp(1,200) as i64]).await?.iter().map(delivery).collect()
     }
+    async fn open_delivery_counts(
+        &self,
+        a: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        if endpoints.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let list = match self.db() {
+            Database::Sqlite(_) => "IN (SELECT value FROM json_each($2))",
+            Database::Postgres(_) => {
+                "= ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
+        };
+        let sql = format!(
+            "SELECT endpoint,COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint {list} AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id)) GROUP BY endpoint"
+        );
+        self.db()
+            .rows(&sql, args![a, &json(&endpoints)?, now])
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("endpoint")?, r.int("n")?)))
+            .collect()
+    }
     async fn open_delivery_count(&self, a: &str, e: &str, now: i64) -> Result<i64> {
         self.db().rows("SELECT COUNT(*) AS n FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND rejected_at IS NULL AND expires_at>$3 AND (NOT EXISTS (SELECT 1 FROM xinbox x WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq) OR EXISTS (SELECT 1 FROM xinbox x JOIN contacts c ON c.account_id=x.account_id AND c.peer_id=x.from_account JOIN endpoints e ON e.account_id=x.account_id AND e.id=deliveries.endpoint WHERE x.account_id=deliveries.account_id AND x.seq=deliveries.seq AND c.state='active' AND c.dir!='out' AND e.token_hash IS NULL AND x.endpoint=e.id))", args![a,e,now]).await?[0].int("n")
     }
@@ -1423,6 +1755,95 @@ impl<T: Backend> RelayStore for T {
         .await?;
         t.commit().await?;
         Ok(n)
+    }
+    async fn topics(&self, a: &str) -> Result<Vec<TopicRecord>> {
+        self.db()
+            .rows(
+                "SELECT * FROM topics WHERE account_id=$1 ORDER BY name",
+                args![a],
+            )
+            .await?
+            .iter()
+            .map(topic_row)
+            .collect()
+    }
+    async fn topic(&self, a: &str, name: &str) -> Result<Option<TopicRecord>> {
+        self.db()
+            .rows(
+                "SELECT * FROM topics WHERE account_id=$1 AND name=$2",
+                args![a, name],
+            )
+            .await?
+            .first()
+            .map(topic_row)
+            .transpose()
+    }
+    async fn topic_members(&self, a: &str, topic: &str) -> Result<Vec<(String, bool)>> {
+        self.db()
+            .rows("SELECT endpoint,publish FROM topic_members WHERE account_id=$1 AND topic=$2 ORDER BY endpoint", args![a, topic])
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("endpoint")?, r.int("publish")? != 0)))
+            .collect()
+    }
+    async fn topic_subs(&self, a: &str, topic: &str) -> Result<Vec<TopicSub>> {
+        self.db()
+            .rows("SELECT endpoint,cursor,muted,at FROM topic_subs WHERE account_id=$1 AND topic=$2 ORDER BY at,endpoint", args![a, topic])
+            .await?
+            .iter()
+            .map(|r| Ok(TopicSub { endpoint: r.text("endpoint")?, cursor: r.int("cursor")?, muted: r.int("muted")? != 0, at: r.int("at")? }))
+            .collect()
+    }
+    async fn topic_xsubs(&self, a: &str, topic: &str) -> Result<Vec<TopicXSub>> {
+        self.db()
+            .rows(
+                "SELECT * FROM topic_xsubs WHERE account_id=$1 AND topic=$2 ORDER BY at,peer",
+                args![a, topic],
+            )
+            .await?
+            .iter()
+            .map(|r| {
+                Ok(TopicXSub {
+                    peer_account: r.text("peer_account")?,
+                    peer: r.text("peer")?,
+                    address: r.text("address")?,
+                    cursor: r.int("cursor")?,
+                    muted: r.int("muted")? != 0,
+                    at: r.int("at")?,
+                })
+            })
+            .collect()
+    }
+    async fn topic_retained(&self, a: &str, topic: &str) -> Result<Vec<(i64, String)>> {
+        self.db()
+            .rows("SELECT seq,message_id FROM topic_retained WHERE account_id=$1 AND topic=$2 ORDER BY seq", args![a, topic])
+            .await?
+            .iter()
+            .map(|r| Ok((r.int("seq")?, r.text("message_id")?)))
+            .collect()
+    }
+    async fn states(
+        &self,
+        a: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let sql = match self.db() {
+            Database::Sqlite(_) => {
+                "SELECT key,payload FROM hub_state WHERE account_id=$1 AND key IN (SELECT value FROM json_each($2))"
+            }
+            Database::Postgres(_) => {
+                "SELECT key,payload FROM hub_state WHERE account_id=$1 AND key = ANY(ARRAY(SELECT jsonb_array_elements_text(CAST($2 AS jsonb))))"
+            }
+        };
+        self.db()
+            .rows(sql, args![a, &json(&keys)?])
+            .await?
+            .iter()
+            .map(|r| Ok((r.text("key")?, r.text("payload")?)))
+            .collect()
     }
     async fn state(&self, a: &str, k: &str) -> Result<Option<String>> {
         self.db()

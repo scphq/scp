@@ -90,6 +90,42 @@ paths:
       responses:
         "204":
           description: Preflight
+  /v1/dashboard/topics:
+    get:
+      operationId: topics
+      responses:
+        "200":
+          description: Caller account data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Topics"
+        "401":
+          description: Missing or invalid identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: Authentication backend unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Store or hub failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    options:
+      security: []
+      description: Exact configured origins receive allow-origin, allow-headers authorization and content-type,
+        allow-methods GET and OPTIONS, max-age 600 and Vary origin. No credentials. Unknown origins receive no
+        access-control headers.
+      responses:
+        "204":
+          description: Preflight
   /v1/dashboard/graph:
     get:
       operationId: graph
@@ -687,6 +723,34 @@ components:
         - tool
         - summary
         - agent
+    Topics:
+      type: object
+      required: [topics]
+      properties:
+        topics:
+          type: array
+          items:
+            type: object
+            description: A TopicView (SPEC section 20.5) and the newest messages the topic retains, never their bodies
+            required: [topic, owner, access, publish, subscribers, rate_1m, last_at, recent]
+            properties:
+              topic: { type: string }
+              owner: { type: string }
+              access: { type: string }
+              publish: { type: string, enum: [subscribers, restricted] }
+              subscribers: { type: integer }
+              rate_1m: { type: integer }
+              last_at: { type: [string, "null"] }
+              recent:
+                type: array
+                items:
+                  type: object
+                  required: [from, kind, bytes, at]
+                  properties:
+                    from: { type: string }
+                    kind: { type: string }
+                    bytes: { type: integer }
+                    at: { type: string }
     Overview:
       type: object
       properties:

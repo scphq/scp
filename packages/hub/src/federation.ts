@@ -19,6 +19,10 @@ import {
   HUMAN_HANDLE,
   HOP_FLOOR_MAX,
   LIMITS,
+  parseTopic,
+  type Published,
+  type PublishResult,
+  type TopicRow,
   MESSAGE_KINDS,
   type MessageRow,
   newId,
@@ -68,6 +72,9 @@ const AUTHS: readonly RelayAuth[] = ["local-uid", "account", "account+bridge", "
 /** a hibernated agent's shown wake, its provider's hook */
 const HOOK_WAKE = /^hook:[a-z0-9][a-z0-9-]{0,31}$/
 
+/** the topic a delivered message came through: a last segment `#<name>` */
+const TOPIC_VIA = /^[^#]*#[a-z0-9][a-z0-9._-]{0,62}$/
+
 export interface FederatedOptions extends CoreOptions {
   /** this host's own machine name; addresses naming it stay local */
   machine?: string
@@ -81,6 +88,11 @@ export interface FederatedOptions extends CoreOptions {
   refusalsPerMinute?: number
   /** the hosted relay's cross-account tables: messages from other accounts in xinbox, in one seq space with deliveries */
   xinbox?: boolean
+  /**
+   * a hub's global topics `<account>/#<name>`: whether a machine's endpoints may take part (null for the hub's own rows), and whether a
+   * machine is a broker's, whose broker checks scope between its own endpoints
+   */
+  topics?: { admits: (machine: string | null) => boolean; bridged: (machine: string) => boolean }
 }
 
 interface FederatedRow extends EndpointRow {
@@ -295,6 +307,7 @@ export class FederatedCore extends RelayCore {
   private readonly refusalsPerMinute: number | null
   private readonly refusals = new Map<string, { minute: number; written: number; suppressed: number }>()
   private readonly xinbox: boolean
+  private readonly topicMachines: FederatedOptions["topics"] | null
   private xfrom: Set<string> | null = null
   /** per row, the latest activity this relay saw of another machine's endpoint; lost on restart, a full mirror refills it */
   private readonly observed = new Map<string, number>()
@@ -311,6 +324,178 @@ export class FederatedCore extends RelayCore {
     this.endpointCap = options.endpointCap ?? null
     this.refusalsPerMinute = options.refusalsPerMinute ?? null
     this.xinbox = options.xinbox === true
+    this.topicMachines = options.topics ?? null
+  }
+
+  protected override topicName(address: unknown): string {
+    if (!this.topicMachines) return super.topicName(address)
+    const ref = parseTopic(address, [])
+    if (ref.org === null || !(ref.org === this.user || this.aliases.has(ref.org))) throw unreachable(address)
+    return ref.name
+  }
+
+  protected override topicAddress(name: string): string {
+    return this.topicMachines ? `${this.user}/#${name}` : super.topicAddress(name)
+  }
+
+  /** on a hub: the account's own agents and humans, on a machine that takes topics */
+  protected override topicLocal(row: EndpointRow): boolean {
+    if (!this.topicMachines) return super.topicLocal(row)
+    const remote = (row as FederatedRow).remote
+    return (
+      (row.kind === "agent" || row.kind === "human") &&
+      !row.handle.startsWith(GONE_PREFIX) &&
+      !(remote && isForeign(remote)) &&
+      this.topicMachines.admits(remote ? machinePart(remote) : null)
+    )
+  }
+
+  /** a contact's subscription to a topic open to all: one row per contact account and that account's endpoint id */
+  xtopicSubscription(call: { method: string; topic: string; account: string; peer: string; address: string; muted?: boolean }): unknown {
+    const missing = () => new RelayError("not_found", `no topic ${call.topic}`)
+    if (!this.topicMachines) throw missing()
+    const parsed = this.foreignAccount(call.address)
+    if (!parsed || parsed.account !== call.account || parsed.handle === "") throw new RelayError("invalid_params", "the caller is not an agent of the contact")
+    const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE name = ?`, this.topicName(call.topic))
+    if (!topic || topic.access !== "all") throw missing()
+    const address = this.topicAddress(topic.name)
+    const key = [topic.id, call.account, call.peer] as const
+    const had = one<{ cursor: number }>(this.sql, `SELECT cursor FROM topic_xsubs WHERE topic = ? AND account = ? AND peer = ?`, ...key)
+    switch (call.method) {
+      case "subscribe": {
+        if (had) {
+          this.sql.all(`UPDATE topic_xsubs SET address = ? WHERE topic = ? AND account = ? AND peer = ?`, call.address, ...key)
+          return { topic: address, cursor: had.cursor, replayed: 0 }
+        }
+        const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_subs WHERE topic = ?`, topic.id)!.n + this.topicContactCount(topic)
+        if (n >= this.rates.topicSubscribers)
+          throw new RelayError("too_large", `${address} has ${n} subscribers, the most a topic takes (topicSubscribers ${this.rates.topicSubscribers})`)
+        this.sql.all(
+          `INSERT INTO topic_xsubs (topic, account, peer, address, cursor, muted, at) VALUES (?, ?, ?, ?, ?, 0, ?)`,
+          ...key,
+          call.address,
+          topic.seq,
+          this.now(),
+        )
+        this.audit("topic_sub", null, topic.id, { topic: address, contact: call.address })
+        return { topic: address, cursor: topic.seq, replayed: 0 }
+      }
+      case "unsubscribe":
+        if (had) this.sql.all(`DELETE FROM topic_xsubs WHERE topic = ? AND account = ? AND peer = ?`, ...key)
+        return { unsubscribed: had !== undefined }
+      case "mute":
+        if (!had) throw new RelayError("invalid_params", `you are not subscribed to ${address}`)
+        if (typeof call.muted !== "boolean") throw new RelayError("invalid_params", "muted is true or false")
+        this.sql.all(`UPDATE topic_xsubs SET muted = ? WHERE topic = ? AND account = ? AND peer = ?`, call.muted ? 1 : 0, ...key)
+        return { topic: address, muted: call.muted }
+    }
+    throw new RelayError("invalid_params", "method is subscribe, unsubscribe or mute")
+  }
+
+  protected override topicContacts(topic: TopicRow, sender: EndpointRow): { contacts: NonNullable<Published["contacts"]>; refused: number } {
+    if (!this.topicMachines || topic.access !== "all") return { contacts: [], refused: 0 }
+    const byAccount = new Map<string, string[]>()
+    const muted = new Map<string, string[]>()
+    let refused = 0
+    for (const row of this.sql.all<{ account: string; peer: string; address: string; muted: number }>(
+      `SELECT account, peer, address, muted FROM topic_xsubs WHERE topic = ? ORDER BY at, peer`,
+      topic.id,
+    )) {
+      if (row.muted === 1) {
+        muted.set(row.account, [...(muted.get(row.account) ?? []), row.peer])
+        continue
+      }
+      const target = this.foreignAccount(row.address)
+      if (!target || !this.crossAdmission(sender.id, "out", target).ok) {
+        refused++
+        continue
+      }
+      byAccount.set(row.account, [...(byAccount.get(row.account) ?? []), row.peer])
+    }
+    this.sql.all(`UPDATE topic_xsubs SET cursor = ? WHERE topic = ? AND muted = 0`, topic.seq + 1, topic.id)
+    const accounts = [...new Set([...byAccount.keys(), ...muted.keys()])]
+    return {
+      contacts: accounts.map((account) => ({
+        account,
+        endpoints: byAccount.get(account) ?? [],
+        ...(muted.has(account) ? { muted: muted.get(account)! } : {}),
+      })),
+      refused,
+    }
+  }
+
+  /** drops contact subscriptions their own hub reported gone: endpoints it no longer has */
+  dropContactSubscribers(topic: string, account: string, peers: string[]): void {
+    if (!this.topicMachines || !peers.length) return
+    this.sql.all(
+      `DELETE FROM topic_xsubs WHERE topic = (SELECT id FROM topics WHERE name = ?) AND account = ? AND peer IN (SELECT value FROM json_each(?))`,
+      this.topicName(topic),
+      account,
+      JSON.stringify(peers),
+    )
+  }
+
+  protected override topicContactCount(topic: TopicRow): number {
+    return this.topicMachines ? one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM topic_xsubs WHERE topic = ?`, topic.id)!.n : 0
+  }
+
+  protected override dropTopicContacts(topic: TopicRow, narrowed: boolean): void {
+    if (this.topicMachines && (!narrowed || topic.access !== "all")) this.sql.all(`DELETE FROM topic_xsubs WHERE topic = ?`, topic.id)
+  }
+
+  /** on a hub, descent follows parents on one machine and links across machines */
+  protected override topicBelow(row: EndpointRow, ancestor: EndpointRow): boolean {
+    if (!this.topicMachines) return super.topicBelow(row, ancestor)
+    return row.id !== ancestor.id && this.reachesUp(row, new Set([ancestor.id]))
+  }
+
+  protected override topicSameTree(row: EndpointRow, owner: EndpointRow): boolean {
+    if (!this.topicMachines) return super.topicSameTree(row, owner)
+    return this.reachesUp(row, new Set([this.topOf(owner).id]))
+  }
+
+  /**
+   * on a hub, a subscriber on the publisher's own machine is left to that machine's broker, which knows the trees the hub sees only as
+   * mirrored rows and checks scope again when the delivery arrives
+   */
+  protected override topicScopeRefusal(sender: EndpointRow, row: EndpointRow, unverified: boolean): string | null {
+    const [a, b] = [(sender as FederatedRow).remote, (row as FederatedRow).remote]
+    if (this.topicMachines && a && b && !isForeign(a) && !isForeign(b) && machinePart(a) === machinePart(b) && this.topicMachines.bridged(machinePart(a)))
+      return null
+    return super.topicScopeRefusal(sender, row, unverified)
+  }
+
+  /** a machine whose broker stopped serving topics: its endpoints' unread topic mail goes, and so do their subscriptions */
+  dropTopicMail(machine: string): void {
+    const [from, to] = prefixRange(`${machine}/`)
+    this.sql.all(
+      `DELETE FROM deliveries WHERE acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE via IS NOT NULL)
+       AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)`,
+      from,
+      to,
+    )
+    if (this.xinbox) {
+      this.xfloor()
+      this.sql.all(
+        `DELETE FROM xinbox WHERE json_extract(message, '$.via') IS NOT NULL AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)
+         AND seq > COALESCE((SELECT acked_seq FROM xcursor WHERE xcursor.endpoint = xinbox.endpoint), 0)`,
+        from,
+        to,
+      )
+    }
+    this.pruneTopics()
+  }
+
+  /** the topmost row above `row`, following parents on its machine and a link across machines */
+  private topOf(row: EndpointRow): EndpointRow {
+    const seen = new Set<string>()
+    let at = row
+    for (;;) {
+      seen.add(at.id)
+      const up = at.parent_ep ? this.byId(at.parent_ep) : at.parent_addr ? this.byKey(at.parent_addr) : undefined
+      if (!up || seen.has(up.id) || seen.size > LIMITS.depthMax * 4) return at
+      at = up
+    }
   }
 
   protected override migrateSchema(): void {
@@ -327,6 +512,10 @@ export class FederatedCore extends RelayCore {
     this.sql.all(`CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS endpoints_waking ON endpoints (waking_until) WHERE waking_until IS NOT NULL`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS deliveries_unacked ON deliveries (expires_at, endpoint) WHERE acked_at IS NULL`)
+    if (this.topicMachines)
+      this.sql.all(
+        `CREATE TABLE IF NOT EXISTS topic_xsubs (topic TEXT NOT NULL, account TEXT NOT NULL, peer TEXT NOT NULL, address TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, account, peer)) WITHOUT ROWID`,
+      )
     if (this.xinbox) {
       for (const statement of XACCT_MIGRATION) this.sql.all(statement)
       this.migrateXinboxIds()
@@ -833,7 +1022,18 @@ export class FederatedCore extends RelayCore {
    * (a new `incarnation`). A row is written only when something in it changed. `seen` gathers the remotes of a full mirror sent in several
    * frames: each frame adds its own, and the closing `full` one counts every remote in it as listed.
    */
+  /** {@link applyMirror}, then on a hub with topics the subscriptions a change of placement, rules or caps ended are dropped */
   mirror(
+    machine: string,
+    views: unknown,
+    options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
+  ): MirrorChange[] {
+    const changes = this.applyMirror(machine, views, options)
+    if (this.topicMachines && changes.length) this.pruneTopics()
+    return changes
+  }
+
+  private applyMirror(
     machine: string,
     views: unknown,
     options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
@@ -1218,7 +1418,9 @@ export class FederatedCore extends RelayCore {
           id,
         )) {
           this.sql.all(
-            `DELETE FROM messages WHERE id = ? AND kind != 'request' AND NOT EXISTS (SELECT 1 FROM deliveries WHERE message_id = ?) AND NOT EXISTS (SELECT 1 FROM messages WHERE reply_to = ?)`,
+            `DELETE FROM messages WHERE id = ? AND kind != 'request' AND NOT EXISTS (SELECT 1 FROM deliveries WHERE message_id = ?) AND NOT EXISTS (SELECT 1 FROM messages WHERE reply_to = ?)
+             AND NOT EXISTS (SELECT 1 FROM topic_retained WHERE message_id = ?)`,
+            message_id,
             message_id,
             message_id,
             message_id,
@@ -1289,14 +1491,15 @@ export class FederatedCore extends RelayCore {
   inboundRefusal(endpoint: string, message: Envelope): string | null {
     const recipient = this.mustEndpoint(endpoint)
     this.checkEnvelope(message)
-    const sender = this.byId(this.tx(() => this.proxyFor(message.from)))!
+    const sender = this.byId(this.tx(() => this.proxyFor(message.from, message.via !== undefined)))!
     if (sender.kind === "system") return null
     if (!one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, endpoint)) {
       const parent =
         message.kind === "reply" && message.reply_to ? one<MessageRow>(this.sql, `SELECT * FROM messages WHERE id = ?`, message.reply_to) : undefined
       const remote = (sender as FederatedRow).remote
+      const unverified = sender.kind === "human" && !remote && message.from.claims.tty === false
       if (remote && isForeign(remote)) this.checkForeignIn(sender, recipient, parent)
-      else this.checkScope(sender, recipient, this.address(recipient), parent)
+      else this.checkScope(sender, recipient, this.address(recipient), parent, unverified)
     }
     return this.checkPolicy(this.addressOf(sender.id), this.addressOf(endpoint))
   }
@@ -1310,14 +1513,14 @@ export class FederatedCore extends RelayCore {
     this.mustEndpoint(endpoint)
     const checked = this.checkEnvelope(message)
     const stored = this.tx((): { seq: number; duplicate: boolean } | { sender: string; unacked: number } => {
-      const sender = this.proxyFor(message.from)
+      const sender = this.proxyFor(message.from, message.via !== undefined)
       const had = one<{ seq: number }>(this.sql, `SELECT seq FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, endpoint)
       if (had) return { seq: had.seq, duplicate: true }
       const unacked = this.inboxFull(endpoint, sender, message)
       if (unacked !== null) return { sender, unacked }
       this.sql.all(
-        `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, via)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         message.id,
         message.thread,
         message.reply_to,
@@ -1333,6 +1536,7 @@ export class FederatedCore extends RelayCore {
         checked.expiresAt,
         message.from.claims.tty === undefined ? null : message.from.claims.tty ? 1 : 0,
         message.require_reply === true && message.kind === "request" ? 1 : null,
+        message.via ?? null,
       )
       const seq = this.insertDelivery(message.id, endpoint, checked.expiresAt)
       this.audit("inject", endpoint, message.id, { from: message.from.address, hop: message.hop })
@@ -1377,6 +1581,37 @@ export class FederatedCore extends RelayCore {
       this.now(),
     )!.n
     return unacked >= LIMITS.inboxMax ? unacked : null
+  }
+
+  /** a publish the hub accepted for a local endpoint, kept with no deliveries so a subscriber's reply to it is known here */
+  recordPublish(from: string, params: Record<string, unknown>, result: PublishResult): void {
+    if (result.held || typeof result.id !== "string") return
+    const sender = this.mustEndpoint(from)
+    const now = this.now()
+    const ttl = Number.isInteger(params.ttl_s) ? (params.ttl_s as number) : LIMITS.ttlDefaultS
+    this.sql.all(
+      `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, via)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, NULL, ?)`,
+      result.id,
+      result.thread,
+      typeof params.kind === "string" ? params.kind : "message",
+      sender.id,
+      result.topic,
+      typeof params.body === "string" ? params.body : "",
+      typeof params.mime === "string" ? params.mime : "text/markdown",
+      params.data_class === "private" ? "private" : "public",
+      result.hop,
+      now,
+      now + ttl * 1000,
+      result.topic,
+    )
+  }
+
+  /** on a broker, a reply to this endpoint's publish from another machine's endpoint the hub delivered it to: the hub checked it got it */
+  protected override got(message: MessageRow, row: EndpointRow): boolean {
+    const remote = (row as FederatedRow).remote
+    if (!this.topicMachines && message.via && remote && !isForeign(remote)) return true
+    return super.got(message, row)
   }
 
   /** a send the hub accepted for a local endpoint, stored under the hub's id with no deliveries, so replyTo() and a retried client_id work */
@@ -1885,6 +2120,7 @@ export class FederatedCore extends RelayCore {
   /** a message from another account passes the recipient's in lists by `acct:`, or as a reply to the recipient's own message to that sender */
   private checkForeignIn(sender: EndpointRow, recipient: EndpointRow, parent: MessageRow | undefined): void {
     if (parent && parent.from_ep === recipient.id && parent.to_addr.split(",").some((to) => to.trim() === this.address(sender))) return
+    if (parent?.via && parent.from_ep === recipient.id && !this.topicMachines) return
     const admission = this.crossAdmission(recipient.id, "in", this.scopeNode(sender))
     if (admission.ok) return
     this.audit("scope_refused", sender.id, null, { from: this.address(sender), to: this.address(recipient), dir: "in", reason: admission.why })
@@ -1912,7 +2148,8 @@ export class FederatedCore extends RelayCore {
     return id
   }
 
-  private proxyFor(from: Envelope["from"]): string {
+  /** the row a hub delivery's sender is kept as: a proxy of another machine's, or with `topic`, this machine's own endpoint it names */
+  private proxyFor(from: Envelope["from"], topic = false): string {
     if (from.auth === "contact") return this.foreignProxy(from)
     const prefix = `${from.user}/`
     if (!from.address.startsWith(prefix)) throw new RelayError("invalid_params", "the sender's address is not of its user")
@@ -1920,6 +2157,10 @@ export class FederatedCore extends RelayCore {
     const remote = rest.includes("/") ? rest : `${from.user}/${rest}`
     if (!REMOTE.test(remote)) throw new RelayError("invalid_params", `the sender's address ${from.address} is not valid`)
     const handle = handlePart(remote)
+    if (topic && this.machine !== null && machinePart(remote) === this.machine) {
+      const local = handle === "" ? this.byHandle(HUMAN_HANDLE) : validHandle(handle) ? this.byHandle(handle) : undefined
+      if (local && !(local as FederatedRow).remote) return local.id
+    }
     const kind: EndpointKind = handle === "" ? "human" : rest.includes("/") ? "agent" : "system"
     const harness = from.claims.harness && validHarness(from.claims.harness) ? from.claims.harness : null
     const model = cleanText(from.claims.model, "model", 128)
@@ -1950,6 +2191,7 @@ export class FederatedCore extends RelayCore {
     )
       throw bad("attachments")
     if (!Number.isInteger(message.hop) || message.hop < 0) throw bad("hop")
+    if (message.via !== undefined && (typeof message.via !== "string" || message.via.length > 160 || !TOPIC_VIA.test(message.via))) throw bad("via")
     const from = message.from
     if (!from || typeof from.address !== "string" || typeof from.user !== "string" || !from.claims || !AUTHS.includes(from.auth)) throw bad("sender")
     if (from.claims.tty !== undefined && typeof from.claims.tty !== "boolean") throw bad("sender")

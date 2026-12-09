@@ -185,6 +185,11 @@ impl Wakers {
     }
 }
 
+/// whether mail to `row` may start a wake hook run, as [`Core::wakeable`] selects: it is hibernated or has a broker wake
+pub(crate) fn broker_wakes(row: &Row) -> bool {
+    text(row, "hibernate").is_some() || text(row, "wake") == Some("codex-queue")
+}
+
 /// one due wake hook run: the newest unread message's metadata only, never its body
 #[derive(Debug, Clone)]
 pub struct WakeJob {

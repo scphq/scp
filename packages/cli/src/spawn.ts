@@ -199,6 +199,8 @@ export const MESSAGING = [
   "relay_inbox",
   "relay_list",
   "relay_peers",
+  "relay_publish",
+  "relay_subscribe",
   "relay_whoami",
   "relay_set_status",
   "relay_set_now",

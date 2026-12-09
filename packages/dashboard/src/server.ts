@@ -255,7 +255,7 @@ export function createDashboard(options: Options) {
           return error(res, 502, "relay_unavailable");
         }
       }
-      if (get && ["/v1/dashboard/overview", "/v1/dashboard/graph"].includes(path)) {
+      if (get && ["/v1/dashboard/overview", "/v1/dashboard/topics", "/v1/dashboard/graph"].includes(path)) {
         if (!ctx.identity) return json(res, 401, { error: "signed_out" });
         const historic = url.searchParams.get("historic");
         const query = path.endsWith("/graph") ? url.search : historic === null ? "" : `?${new URLSearchParams({ historic })}`;

@@ -61,6 +61,7 @@ enum ContactDirection {
     Both,
 }
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Health {
         #[arg(long, env = "SCP_RELAY_LISTEN", default_value = "127.0.0.1:8787")]
@@ -92,6 +93,9 @@ enum Command {
         trusted_header_map: Option<std::path::PathBuf>,
         #[arg(long = "wake")]
         wake: Vec<String>,
+        /// Serve no global topics, as a relay from before them
+        #[arg(long)]
+        no_topics: bool,
         /// The relay judge's model at its provider; with a key in JUDGE_API_KEY or OPENROUTER_API_KEY,
         /// an account's owners or admins can turn the judge on
         #[arg(long, env = "JUDGE_MODEL")]
@@ -270,6 +274,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             public_url,
             limits,
             cors_origin,
+            no_topics,
             auth,
             trusted_proxy,
             trusted_header_user,
@@ -356,6 +361,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let state = AppState::new(store, public_url.unwrap_or_else(|| url.clone()), configured)
                 .with_wake(waking)
                 .with_judge(judge)
+                .with_topics(!no_topics)
                 .with_auth(chain)
                 .with_cors_origins(cors_origin);
             let hub = state.hub.clone();

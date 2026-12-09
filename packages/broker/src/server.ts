@@ -14,7 +14,12 @@ import {
   type Claim,
   CLI_NAME,
   type EndpointView,
+  isTopicAddress,
   LIMITS,
+  parseTopic,
+  type Published,
+  type PublishResult,
+  type TopicView,
   parsePolicy,
   PREAMBLE,
   type Presence,
@@ -185,7 +190,7 @@ const INSTANCE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 const LISTEN_BACKLOG = 1024
 /** how long a hibernate waits for the hub to take its mirror */
 const HIBERNATE_BARRIER_MS = 10_000
-const OBSERVER_METHODS = new Set(["list", "snapshot", "watch", "log", "policy", "policy_check", "cloud_status", "bridge_relink"])
+const OBSERVER_METHODS = new Set(["list", "snapshot", "watch", "log", "policy", "policy_check", "cloud_status", "bridge_relink", "topics"])
 const SCOPE_METHODS = new Set([
   "rules",
   "rules_set",
@@ -203,7 +208,23 @@ const SCOPE_METHODS = new Set([
   "peek",
   "peek_set",
   "peek_who",
+  "topic_create",
+  "topic_add",
+  "topic_open",
+  "topic_rm",
 ])
+/** a publish's wire result: no per-subscriber deliveries; a held one reaches nobody yet */
+function publishWire(result: SendResult | Published, topic: string): PublishResult {
+  const { deliveries: _, ...rest } = result as Published
+  if (result.held)
+    return { id: result.id, thread: result.thread, hop: result.hop, topic: topic.trim(), seq: 0, reached: 0, queued: 0, refused: 0, held: result.held }
+  return rest as PublishResult
+}
+
+function wireSubscribed(result: { topic: string; cursor: number; replayed: number }): { topic: string; cursor: number; replayed: number } {
+  return { topic: result.topic, cursor: result.cursor, replayed: result.replayed }
+}
+
 const CHANGES_SCOPE = new Set(["rules_set", "rules_widen", "rules_lift", "group"])
 /** how often a waiting ask rechecks whether its recipients ended, since only deliveries to the asker wake it */
 const ASK_RECHECK_MS = 1000
@@ -757,7 +778,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           seen = core.visibleTo(viewer)
           views.set(viewer, seen)
         }
-        const shown = filterEvent(event, seen)
+        const shown = filterEvent(event, seen, viewer)
         if (!shown) continue
         const frame = { jsonrpc: "2.0", method: "fleet", params: { at, ...shown } }
         bytes = encodeLine(s.data.legacy ? legacyAddresses(frame) : frame)
@@ -774,10 +795,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   /** a fleet event cut to what a scoped viewer may see, or null when it may see none of it */
-  function filterEvent(event: Record<string, unknown>, seen: Set<string>): Record<string, unknown> | null {
+  function filterEvent(event: Record<string, unknown>, seen: Set<string>, viewer: string): Record<string, unknown> | null {
     if (event.type === "message") {
       const to = (event.to as string[]).filter((address) => seen.has(address))
-      return seen.has(String(event.from)) && to.length ? { ...event, to } : null
+      if (!seen.has(String(event.from)) || !to.length) return null
+      if (typeof event.via === "string" && !core.topicVisible(viewer, event.via)) {
+        const { via: _, ...rest } = event
+        return { ...rest, to }
+      }
+      return { ...event, to }
     }
     return typeof event.endpoint !== "string" || seen.has(event.endpoint) ? event : null
   }
@@ -1281,6 +1307,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
         const attachments = checkAttachments(params.attachments, s)
+        const topic = [params.to].flat().find(isTopicAddress)
+        if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
         const send: SendParams = { ...(params as unknown as SendParams), ...(attachments ? { attachments } : {}) }
         if (method === "ask") send.kind = "request"
         const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
@@ -1288,6 +1316,42 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (method === "send" || result.held || result.queued) return result
         return awaitReply(s, me, result.id, waitSeconds(params.wait_s), result)
       }
+      case "publish": {
+        for (const field of SERVER_FIELDS) if (field in params) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
+        if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
+        if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is local/#<name> or <org>/#<name>")
+        loadPolicy()
+        if (policyError) throw new RelayError("policy_refused", policyError)
+        if (globalTopic(params.topic)) {
+          const limited = core.sendToLimits(me)
+          if (limited) throw new RelayError("policy_refused", limited)
+          return forwardTopic(s, method, params).then((result) => {
+            core.recordPublish(me, params, result as PublishResult)
+            return result
+          })
+        }
+        const attachments = checkAttachments(params.attachments, s)
+        const { topic, ...rest } = params
+        const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic), ...(attachments ? { attachments } : {}) } as SendParams
+        const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
+        const audience = core.topicAudience(me, topic, s.data.tty !== undefined && !atTerminal(s))
+        const judged: Deliver = async (from, sent, at) => publishNow(from, sent, at, audience) as unknown as SendResult
+        return publishWire(await judge.send(me, send, origin, judged), String(topic))
+      }
+      case "subscribe": {
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        loadPolicy()
+        if (policyError && params.replay !== undefined && params.replay !== false) throw new RelayError("policy_refused", policyError)
+        const subscribed = core.subscribe(me, { topic: params.topic, replay: params.replay }, (from, to) => judge.crosses(from, to))
+        if (subscribed.seqs.length) wake(me)
+        return wireSubscribed(subscribed)
+      }
+      case "unsubscribe":
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        return core.unsubscribe(me, { topic: params.topic })
+      case "mute":
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        return core.mute(me, { topic: params.topic, muted: params.muted })
       case "holds":
         return { holds: judge.holds(optional(reviewer(s, params), "state")) }
       case "hold_show":
@@ -1519,6 +1583,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** a send as `from` to local endpoints or, through the bridge, other machines; wakes the recipients and tells the watchers */
   const deliver: Deliver = async (from, send, origin) => {
+    if (isTopicAddress(send.to)) return publishNow(from, send, origin) as unknown as SendResult
     let result: SendResult
     const remote = remoteSend(core, send.to)
     if (remote) {
@@ -1552,6 +1617,42 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return result
   }
 
+  /** a publish to a local topic: the core fans it out, then each subscriber is woken and the watchers told */
+  /** `audience`, the subscribers the judge saw: another one across a boundary it enforces is refused, as it was never judged for */
+  function publishNow(from: string, send: SendParams, origin: { tty?: boolean; unverified?: boolean }, audience?: Set<string>): Published {
+    const result = core.publish(from, send, origin, audience ? (to) => audience.has(to) || !judge.crosses(from, to) : undefined)
+    if (!result.duplicate) {
+      for (const delivery of result.deliveries) wake(delivery.endpoint)
+      notifyFleet({
+        type: "message",
+        id: result.id,
+        thread: result.thread,
+        kind: send.kind ?? "message",
+        from: core.addressOf(from),
+        to: result.deliveries.map((d) => d.address),
+        hop: result.hop,
+        via: result.topic,
+      })
+    }
+    return result
+  }
+
+  /** whether `address` names a topic of the org's hub, which this broker forwards; refused when it has no hub or the hub serves no topics */
+  function globalTopic(address: unknown): boolean {
+    if (typeof address !== "string" || parseTopic(address, ["me", "local", core.user]).org === null) return false
+    if (!bridge) throw new RelayError("not_found", `no topic ${address.trim()}: this broker is not linked to a hub (${CLI_NAME} cloud enable)`)
+    if (!bridge.topics?.() || !bridge.topicForward)
+      throw new RelayError("unavailable", `the hub does not serve topics, so ${address.trim()} cannot be reached; local topics are local/#<name>`)
+    return true
+  }
+
+  /** a method on a global topic, sent to the hub as the connection's endpoint: a lineage shell only narrows there too */
+  function forwardTopic(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
+    const from = s.data.lineage ?? s.data.endpoint ?? core.humanId()
+    const narrow = s.data.lineage !== undefined && s.data.own !== true
+    return bridge!.topicForward!(from, method, params, { ...(s.data.tty === undefined ? {} : { tty: atTerminal(s) }), ...(narrow ? { narrow } : {}) })
+  }
+
   /** held messages are reviewed only by the human at a terminal: never an agent, a script or a relay message */
   function reviewer(s: Conn<Connection>, params: Record<string, unknown>): Record<string, unknown> {
     if (!atTerminal(s)) throw new RelayError("unauthorized", "only your human at a terminal reviews held messages")
@@ -1573,6 +1674,18 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return runners
           .enrich(core.list({ ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }))
           .then((endpoints) => ({ endpoints }))
+      case "topics": {
+        if (params.topic !== undefined && globalTopic(params.topic)) return forwardTopic(s, method, params)
+        const local = core.topics(viewer ?? null, { topic: params.topic })
+        if (params.topic !== undefined || !bridge?.topics?.() || !bridge.status().connected) return local
+        return forwardTopic(s, method, {}).then(
+          (global) => ({ topics: [...local.topics, ...((global as { topics?: TopicView[] }).topics ?? [])] }),
+          (error) => {
+            if (error instanceof RelayError && error.code === "unavailable") return local
+            throw error
+          },
+        )
+      }
       case "snapshot":
         return {
           ...core.snapshot({
@@ -1649,6 +1762,18 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return core.grant(actor, params as Parameters<FederatedCore["grant"]>[1])
       case "group":
         return core.group(actor, params as Parameters<FederatedCore["group"]>[1])
+      case "topic_create":
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        return core.topicCreate(actor, params)
+      case "topic_add":
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        return core.topicAdd(actor, params)
+      case "topic_open":
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        return core.topicOpen(actor, params)
+      case "topic_rm":
+        if (globalTopic(params.topic)) return forwardTopic(s, method, params)
+        return core.topicRm(actor, params)
       case "admin":
         return core.admin(actor, params as Parameters<FederatedCore["admin"]>[1])
       case "peers":

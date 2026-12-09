@@ -164,6 +164,13 @@ fn fingerprint(p: &Value) -> String {
 fn held_result(id: &str, p: &Value) -> Value {
     json!({"id":id,"thread":p.get("thread").and_then(Value::as_str).unwrap_or(""),"hop":0,"deliveries":[],"held":{"hold_id":id,"side":"local"}})
 }
+/// The topic a publish goes to, recorded in its judge rows so only those who may see it are shown them.
+fn topic_of(p: &Value) -> Option<&str> {
+    p["to"]
+        .as_str()
+        .map(str::trim)
+        .filter(|to| scp_core::topic::is_topic(to))
+}
 fn detail(verdict: &Verdict, body: &str, to: &[String]) -> Value {
     let mut detail = json!({"side":"local","boundary":BOUNDARY,"prompt_version":verdict.prompt_version,"categories":verdict.categories,"sha256":hash(body),"verdict":verdict.verdict,"source":verdict.source,"reason":verdict.reason,"to":to});
     if let Some(model) = &verdict.model {
@@ -183,6 +190,9 @@ fn stored_detail(hold: &Hold) -> Result<Value> {
     let mut detail = json!({"side":"local","boundary":verdict["boundary"],"prompt_version":verdict["prompt_version"],"categories":verdict["categories"],"sha256":params["sha256"].as_str().map(str::to_owned).unwrap_or_else(||hash(params["body"].as_str().unwrap_or(""))),"verdict":verdict["verdict"],"to":verdict["to"]});
     if let Some(model) = verdict.get("model") {
         detail["model"] = model.clone();
+    }
+    if let Some(topic) = topic_of(&params) {
+        detail["topic"] = json!(topic);
     }
     Ok(detail)
 }
@@ -282,7 +292,7 @@ impl AccountHub {
         self.hub_credentials.insert(grant.token_id.clone());
         Ok(())
     }
-    async fn judging(&self) -> Result<bool> {
+    pub(super) async fn judging(&self) -> Result<bool> {
         Ok(self.judge_setup.is_some() && self.store.judge_enabled(&self.account_id).await?)
     }
     async fn judge_audit(
@@ -369,6 +379,10 @@ impl AccountHub {
         }
         let kind = p.get("kind").and_then(Value::as_str).unwrap_or("message");
         let checked = match server_fields(p) {
+            Ok(()) if p["to"].as_str().is_some_and(scp_core::topic::is_topic) => self
+                .topic_audience(&sender, &p["to"], &rows, sender.kind == "human" && c.tty)
+                .await
+                .map(|reach| (None, Vec::new(), self.first_audience(reach))),
             Ok(()) => self.send_targets(c, from, p, kind, &sender, &rows).await,
             Err(e) => Err(e),
         };
@@ -378,6 +392,11 @@ impl AccountHub {
             return self.send_message(c, from, p, floor, false).await;
         };
         if recipients.is_empty() {
+            if let Some(client_id) = client_id.as_str()
+                && let Some(seen) = self.judge_seen(from, client_id, p).await?
+            {
+                return Ok(seen);
+            }
             return self.send_message(c, from, p, floor, false).await;
         }
         let ttl = match p.get("ttl_s") {
@@ -418,6 +437,9 @@ impl AccountHub {
             ));
         }
         let mut detail = detail(&verdict, body, &to);
+        if let Some(topic) = topic_of(p) {
+            detail["topic"] = json!(topic);
+        }
         match verdict.verdict.as_str() {
             "refuse" => {
                 self.judge_audit("judge_refuse", from, None, detail).await?;
@@ -551,7 +573,27 @@ impl AccountHub {
         Ok(None)
     }
 
-    async fn judge_remember(&self, from: &str, p: &Value, result: &Value) -> Result<()> {
+    /// The judged audience of a publish: what its first round read, of which later rounds judge only those still reached.
+    fn first_audience(&mut self, mut reach: Vec<Endpoint>) -> Vec<Endpoint> {
+        let first = self
+            .audience
+            .get_or_insert_with(|| reach.iter().map(|e| e.id.clone()).collect());
+        reach.retain(|e| first.contains(&e.id));
+        reach
+    }
+
+    /// Keeps a judged send's result under its client_id; one whose contact deliveries are still to run keeps it once they settle.
+    async fn judge_remember(&mut self, from: &str, p: &Value, result: &Value) -> Result<()> {
+        if let Some(fanout) = &mut self.topic_fanout
+            && result["duplicate"] != true
+        {
+            fanout.judged = Some(p.clone());
+            return Ok(());
+        }
+        self.judge_keep(from, p, result).await
+    }
+
+    pub(super) async fn judge_keep(&self, from: &str, p: &Value, result: &Value) -> Result<()> {
         if let Some(client_id) = p.get("client_id").and_then(Value::as_str)
             && result["duplicate"] != true
         {
@@ -810,9 +852,16 @@ impl AccountHub {
                 continue;
             };
             let applied = if review.action == "release" {
-                self.hold_release(&hold.id, review.redacted, &review.by)
-                    .await
-                    .map(|_| ())
+                self.topic_fanout = None;
+                let released = self
+                    .hold_release(&hold.id, review.redacted, &review.by)
+                    .await;
+                released.map(|result| {
+                    if let Some(mut fanout) = self.topic_fanout.take() {
+                        fanout.result = result;
+                        self.released_fanouts.push(fanout);
+                    }
+                })
             } else {
                 self.hold_refuse(&hold.id, review.reason.as_deref().unwrap_or(""), &review.by)
                     .await
@@ -877,12 +926,21 @@ impl Hub {
         let mut local = hub.lock().await;
         let result = async {
             local.initialize().await?;
+            local.topic_fanout = None;
             let result = local.hold_release(id, redacted, by).await?;
             local.surface().await?;
-            Ok(result)
+            Ok::<_, Error>((result, local.topic_fanout.take()))
         }
         .await;
-        result.map_err(|e: Error| e.wire())
+        drop(local);
+        match result {
+            Ok((result, Some(mut fanout))) => {
+                fanout.result = result;
+                self.fanout(&hub, fanout).await.map_err(|e| e.wire())
+            }
+            Ok((result, None)) => Ok(result),
+            Err(e) => Err(e.wire()),
+        }
     }
     /// Refuses a held message with the reviewer's reason. This is a host API.
     pub async fn judge_refuse(

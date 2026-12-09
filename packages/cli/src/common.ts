@@ -100,6 +100,16 @@ export const OPTIONS = {
   gone: { type: "boolean" },
   "secret-env": { type: "string" },
   clear: { type: "boolean" },
+  open: { type: "boolean" },
+  restricted: { type: "boolean" },
+  unrestricted: { type: "boolean" },
+  retain: { type: "string" },
+  "no-sub": { type: "boolean" },
+  pub: { type: "boolean" },
+  rm: { type: "boolean" },
+  replay: { type: "boolean" },
+  mute: { type: "boolean" },
+  unmute: { type: "boolean" },
 } as const
 
 export type Option = keyof typeof OPTIONS
@@ -145,6 +155,7 @@ export const OBSERVE = new Set([
   "why",
   "peek",
   "set-peek",
+  "topic",
 ])
 export const CLOUD_OBSERVE = new Set(["list", "status", "watch", "log", "machines"])
 export const GRANT_TOKEN = /^krt_[0-9a-f]{64}$/
@@ -233,6 +244,8 @@ export type Opened = {
   where: string
   bound: Bound | null
   harnessPid?: number | undefined
+  /** what the broker or hub said it serves in `hello` */
+  capabilities?: string[] | undefined
 }
 
 /** an --as handle: a local handle, with a leading `local/` or `me/` dropped */
@@ -390,7 +403,7 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
         )
       }
     }
-    return { client, me: hello.endpoint, broker: hello.broker, where: brokerLine(hello.broker), bound, harnessPid }
+    return { client, me: hello.endpoint, broker: hello.broker, where: brokerLine(hello.broker), bound, harnessPid, capabilities: hello.capabilities }
   } catch (error) {
     client.close()
     if (unread && error instanceof RelayError && error.code === "unauthorized")

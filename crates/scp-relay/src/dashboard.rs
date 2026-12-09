@@ -238,6 +238,18 @@ async fn overview(
             })?,
     ))
 }
+async fn topics(
+    State(s): State<AppState>,
+    RequestAuth(request): RequestAuth,
+) -> ApiResult<Json<Value>> {
+    let i = identity(&s, &request).await?;
+    Ok(Json(s.hub.topic_board(&i.account).await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"server_error"}),
+        )
+    })?))
+}
 async fn graph(
     State(s): State<AppState>,
     RequestAuth(request): RequestAuth,
@@ -397,6 +409,10 @@ pub(crate) fn routes(router: Router<AppState>, state: &AppState) -> Router<AppSt
                 get(overview).options(|| async { StatusCode::NO_CONTENT }),
             )
             .route(
+                "/v1/dashboard/topics",
+                get(topics).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
                 "/v1/dashboard/graph",
                 get(graph).options(|| async { StatusCode::NO_CONTENT }),
             )
@@ -432,7 +448,7 @@ mod tests {
             .filter_map(|part| part.split('"').nth(1))
             .filter(|path| path.starts_with(concat!("/v1/", "dashboard/")))
             .collect();
-        assert_eq!(paths.len(), 7);
+        assert_eq!(paths.len(), 8);
         assert_eq!(yaml.matches("name: historic").count(), 2);
         assert_eq!(yaml.matches("        historic:").count(), 2);
         assert!(yaml.contains("        active_at:"));

@@ -4,6 +4,7 @@ import {
   findSecret,
   HttpJudgeClient,
   JUDGE_PROMPT_VERSION,
+  isTopicAddress,
   type JudgeAuditDetail,
   judgeBoundary,
   type JudgeClient,
@@ -107,6 +108,11 @@ const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOStrin
  * a judge in front of a relay's sends (the broker's policy `judge`, or a hosted hub's) (policy `judge`): shadow judges after delivery and only audits; enforce judges before delivery and passes,
  * redacts, refuses or holds. Holds wait in `judge_holds` for the human at a terminal; their body is purged once resolved or expired
  */
+/** what marks an audit row as about the topic a publish goes to */
+function topicOf(to: unknown): { topic?: string } {
+  return isTopicAddress(to) ? { topic: String(to).trim() } : {}
+}
+
 export class JudgeGate {
   readonly stats = newJudgeStats()
   private policy: JudgePolicy | undefined
@@ -189,7 +195,10 @@ export class JudgeGate {
       return result
     }
     const { groups, tree } = this.boundaries(policy, from, params, origin)
-    if (!groups.size) return deliver(from, params, origin)
+    if (!groups.size) {
+      const before = params.client_id !== undefined && isTopicAddress(params.to) ? this.seen(from, params) : undefined
+      return before ?? deliver(from, params, origin)
+    }
     const ttl = params.ttl_s ?? LIMITS.ttlDefaultS
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > LIMITS.ttlMaxS) throw new RelayError("invalid_params", `ttl_s must be 1 to ${LIMITS.ttlMaxS}`)
     const seen = params.client_id === undefined ? undefined : this.seen(from, params)
@@ -199,7 +208,7 @@ export class JudgeGate {
       throw new RelayError("rate_limited", `${waiting} of your messages wait for review by your human; send more once they released or refused some`, 3600)
     this.spend(policy, from, tree)
     const verdict = await this.judge(policy, from, body, groups)
-    const detail = this.detail(verdict, body, groups)
+    const detail = this.detail(verdict, params, groups)
     switch (verdict.verdict) {
       case "refuse":
         this.o.core.auditJudge("judge_refuse", from, null, detail)
@@ -303,6 +312,14 @@ export class JudgeGate {
   /** how many budgets are tracked (idle ones are evicted by the sweep) */
   budgetKeys(): number {
     return this.spent.size
+  }
+
+  /** whether the judge enforces a boundary between `from` and `to`: a message between them is judged before it is delivered */
+  crosses(from: string, to: string): boolean {
+    const policy = this.policy
+    if (policy?.mode !== "enforce") return false
+    const { sender, recipient } = this.o.core.judgePair(from, to)
+    return judgeBoundary(policy, sender, recipient) !== null
   }
 
   /** the held messages, newest first, without bodies */
@@ -438,7 +455,7 @@ export class JudgeGate {
         this.spend(policy, from, tree)
         const body = params.body
         const verdict = await this.judge(policy, from, body, groups)
-        this.o.core.auditJudge("judge_shadow", from, ref, this.detail(verdict, body, groups))
+        this.o.core.auditJudge("judge_shadow", from, ref, this.detail(verdict, params, groups))
       } catch (error) {
         this.o.log(`relay broker: a shadow judgement failed: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -467,13 +484,14 @@ export class JudgeGate {
     return heldResult(id, params)
   }
 
-  private detail(verdict: Verdict, body: string, groups: Map<string, string[]>): JudgeAuditDetail {
+  private detail(verdict: Verdict, params: SendParams, groups: Map<string, string[]>): JudgeAuditDetail {
     return {
+      ...topicOf(params.to),
       side: "local",
       boundary: [...groups.keys()].join(" | "),
       prompt_version: verdict.prompt_version,
       categories: verdict.categories,
-      sha256: sha256Hex(body),
+      sha256: sha256Hex(params.body),
       verdict: verdict.verdict,
       source: verdict.source,
       reason: verdict.reason,
@@ -484,8 +502,9 @@ export class JudgeGate {
   }
 
   private storedDetail(row: HoldRow, verdict: StoredVerdict): JudgeAuditDetail {
-    const params = JSON.parse(row.params) as { body?: string; sha256?: string }
+    const params = JSON.parse(row.params) as { to?: unknown; body?: string; sha256?: string }
     return {
+      ...topicOf(params.to),
       side: "local",
       boundary: verdict.boundary,
       prompt_version: verdict.prompt_version,

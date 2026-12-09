@@ -3,7 +3,7 @@ import { graphAssets, graphFull, graphTab } from "../../../../apps/relay/src/gra
 import { type Chrome, type Html, html, layout } from "../../../../apps/relay/src/html";
 import { identities, identify } from "../../../../apps/relay/src/identity";
 import { notice, type OrgTab, orgTabChrome } from "../../../../apps/relay/src/orgs";
-import { activityBlock, hubDown, liveRegion } from "../../../../apps/relay/src/overview";
+import { activityBlock, hubDown, liveRegion, topicsRegion } from "../../../../apps/relay/src/overview";
 import type { DeviceCode, MemberSession, Session, Snapshot } from "./api";
 
 export type DashboardTab = OrgTab | "graph/full";
@@ -38,7 +38,7 @@ export function route(pathname: string, s: MemberSession): Route {
   if (!path.startsWith(`${base}/`)) return { page: "not-found" };
   const tab = path.slice(base.length + 1);
   if (Object.hasOwn(aliases, tab)) return { redirect: base + aliases[tab] };
-  if (["activity", "sessions", "graph", "graph/full", "tokens", "members"].includes(tab)) return { tab: tab as DashboardTab };
+  if (["activity", "sessions", "topics", "graph", "graph/full", "tokens", "members"].includes(tab)) return { tab: tab as DashboardTab };
   return { page: "not-found" };
 }
 
@@ -57,6 +57,8 @@ export function tabBody(s: MemberSession, tab: OrgTab, data: Snapshot, now: numb
       return data.overview ? activityBlock(data.overview.activity, now) : hubDown();
     case "sessions":
       return liveRegion(data.overview, s.org.handle, now);
+    case "topics":
+      return topicsRegion(data.topics ?? null, now);
     case "tokens":
       return html`${notice("Tokens and devices are managed with the scp-relay token CLI.")}`;
     case "members":
@@ -75,7 +77,7 @@ export function dashboardPage(s: MemberSession, tab: DashboardTab, data: Snapsho
   }
   const body = tabBody(s, tab, data, now);
   if (tab === "graph") return page(s, { title, nav: "orgs", head: graphAssets() }, body);
-  const live = tab === "overview" || tab === "activity" || tab === "sessions";
+  const live = tab === "overview" || tab === "activity" || tab === "sessions" || tab === "topics";
   const { body: content, ...chrome } = orgTabChrome(m, tab, body, { live });
   return page(s, { ...chrome, title }, content);
 }

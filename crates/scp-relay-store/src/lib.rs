@@ -141,6 +141,38 @@ pub struct Machine {
     pub created_at: i64,
     pub last_seen: Option<i64>,
 }
+/// A topic of an account (SPEC section 20). `recent` is the JSON list of its publish times within the last minute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicRecord {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub access: String,
+    pub publish: String,
+    pub retain: i64,
+    pub seq: i64,
+    pub created_at: i64,
+    pub last_at: Option<i64>,
+    pub recent: String,
+}
+/// One endpoint's subscription to a topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicSub {
+    pub endpoint: String,
+    pub cursor: i64,
+    pub muted: bool,
+    pub at: i64,
+}
+/// A contact account's endpoint's subscription, keyed by that account and the endpoint's id on its own hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicXSub {
+    pub peer_account: String,
+    pub peer: String,
+    pub address: String,
+    pub cursor: i64,
+    pub muted: bool,
+    pub at: i64,
+}
 /// A revoked machine binding that restricts who may reclaim its name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
@@ -300,6 +332,29 @@ pub struct HubWrite {
     pub states: Vec<(String, Option<String>)>,
     /// Events to append, ignoring their input ids.
     pub events: Vec<(EventLog, Event)>,
+    /// Topic rows to write: a new one with None, else an update applied only while the row's sequence is still the given one,
+    /// otherwise the write is a Conflict and changes nothing.
+    pub topics: Vec<(TopicRecord, Option<i64>)>,
+    /// Topics to delete with their members, subscriptions and retained message references.
+    pub remove_topics: Vec<String>,
+    /// Members to upsert, by topic and endpoint, with whether each may publish; None removes one.
+    pub topic_members: Vec<(String, String, Option<bool>)>,
+    /// Subscriptions to upsert by topic; None removes the endpoint's.
+    pub topic_subs: Vec<(String, String, Option<TopicSub>)>,
+    /// Contact subscriptions to upsert by topic, peer account and peer id; None removes one.
+    pub topic_xsubs: Vec<(String, String, String, Option<TopicXSub>)>,
+    /// Cursors to set: topic, cursor, and the subscribed endpoints it moves for.
+    pub topic_cursors: Vec<(String, i64, Vec<String>)>,
+    /// Retained message references to add: topic, sequence, message id.
+    pub topic_retained: Vec<(String, i64, String)>,
+    /// Retained references to drop at or below each topic's sequence floor.
+    pub topic_retain_floor: Vec<(String, i64)>,
+    /// Delete the topic subscriptions of these endpoints and the unacknowledged deliveries of topic messages to them.
+    pub drop_topic_unread: Vec<String>,
+    /// Move every unmuted contact subscription of these topics to this sequence.
+    pub topic_xcursors: Vec<(String, i64)>,
+    /// Replace the stored result of a send keyed by sender and client id, as a publish settles its contact deliveries.
+    pub idempotency_results: Vec<(String, String, String)>,
 }
 
 /// Backend contract for host authentication and per-account hub state.
@@ -384,6 +439,23 @@ pub trait RelayStore: Send + Sync + 'static {
         message: Message,
         inbox: XInbox,
     ) -> Result<(XInbox, bool)>;
+    /// `xinbox` with an empty `message` in each row, as admission reads it.
+    async fn xinbox_meta(&self, account_id: &str) -> Result<Vec<XInbox>>;
+    /// Count each of these endpoints' unread, unexpired deliveries that are not cross-account; missing endpoints have none.
+    async fn local_unread_counts(
+        &self,
+        account_id: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>>;
+    /// `xinsert` of one message for several endpoints, all in ONE transaction, in order, each with whether it is a duplicate. The
+    /// message may be stored already from the same sender to the same address; any other message under its id is a conflict.
+    async fn xinsert_many(
+        &self,
+        account_id: &str,
+        message: Message,
+        inboxes: Vec<XInbox>,
+    ) -> Result<Vec<(XInbox, bool)>>;
     /// Advance each endpoint's cross-account cursor over the leading requested run.
     async fn xack(
         &self,
@@ -519,6 +591,21 @@ pub trait RelayStore: Send + Sync + 'static {
         idempotency: Option<Idempotency>,
         changes: HubWrite,
     ) -> Result<Vec<Delivery>>;
+    /// Add deliveries of a stored message and apply `changes`, all in ONE transaction. Return the deliveries with their sequences.
+    async fn add_deliveries(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        deliveries: Vec<NewDelivery>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>>;
+    /// `add_deliveries` for several stored messages, all in ONE transaction with `changes`.
+    async fn add_deliveries_many(
+        &self,
+        account_id: &str,
+        deliveries: Vec<(String, Vec<NewDelivery>)>,
+        changes: HubWrite,
+    ) -> Result<Vec<Delivery>>;
     /// Read a message by account/id.
     async fn message(&self, account_id: &str, id: &str) -> Result<Option<Message>>;
     /// Count messages created at or after since, excluding the relay's stable
@@ -610,6 +697,13 @@ pub trait RelayStore: Send + Sync + 'static {
     ) -> Result<Vec<Delivery>>;
     /// Count open, unexpired deliveries for one endpoint.
     async fn open_delivery_count(&self, account_id: &str, endpoint: &str, now: i64) -> Result<i64>;
+    /// Count open, unexpired deliveries for each of these endpoints, as `open_delivery_count` does; missing endpoints have none.
+    async fn open_delivery_counts(
+        &self,
+        account_id: &str,
+        endpoints: &[String],
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, i64>>;
     /// First unexpired reply delivery to this request's sender from an addressed
     /// recipient. Include acknowledged replies; requests without deliveries
     /// accept any sender. Missing or foreign requests return None.
@@ -646,6 +740,12 @@ pub trait RelayStore: Send + Sync + 'static {
     // Hub key/value state and event logs.
     /// Read a JSON state value by key.
     async fn state(&self, account_id: &str, key: &str) -> Result<Option<String>>;
+    /// The state values held under any of these keys.
+    async fn states(
+        &self,
+        account_id: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, String>>;
     /// Upsert a JSON state value, or remove it for None (missing is a no-op).
     async fn put_state(&self, account_id: &str, key: &str, value: Option<&str>) -> Result<()>;
     /// Append a local or routed pair event. Duplicate events are allowed.
@@ -724,6 +824,19 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Delete pair events and activity/audit older than before atomically.
     /// Caller enforces retention policy; the backend never reads wall time.
     async fn purge_events(&self, account_id: &str, before: i64) -> Result<()>;
+    // Topics.
+    /// Every topic of the account, by name.
+    async fn topics(&self, account_id: &str) -> Result<Vec<TopicRecord>>;
+    /// The topic of that name.
+    async fn topic(&self, account_id: &str, name: &str) -> Result<Option<TopicRecord>>;
+    /// A topic's members: endpoint and whether it may publish.
+    async fn topic_members(&self, account_id: &str, topic: &str) -> Result<Vec<(String, bool)>>;
+    /// A topic's subscriptions, oldest first.
+    async fn topic_subs(&self, account_id: &str, topic: &str) -> Result<Vec<TopicSub>>;
+    /// A topic's contact subscriptions, oldest first.
+    async fn topic_xsubs(&self, account_id: &str, topic: &str) -> Result<Vec<TopicXSub>>;
+    /// A topic's retained message references, oldest first: sequence and message id.
+    async fn topic_retained(&self, account_id: &str, topic: &str) -> Result<Vec<(i64, String)>>;
 }
 
 #[cfg(any(test, feature = "testsuite"))]

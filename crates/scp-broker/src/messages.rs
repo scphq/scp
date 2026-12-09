@@ -119,8 +119,43 @@ pub struct Origin<'a> {
     pub link: Option<&'a str>,
 }
 
+/// a send's or publish's own fields, checked
+pub(crate) struct SendFields<'p> {
+    pub sender: Row,
+    pub sender_tty: Option<i64>,
+    pub unverified: bool,
+    pub now: i64,
+    pub client_id: Option<String>,
+    pub body: &'p str,
+    pub kind: &'p str,
+    pub data_class: &'p str,
+    pub require_reply: bool,
+    pub mime: String,
+    pub ttl: i64,
+    pub attachments: Vec<String>,
+}
+
+fn no_topic(to: Option<&Value>) -> Result<(), RpcError> {
+    let targets = match to {
+        Some(Value::Array(list)) => list.as_slice(),
+        Some(value) => std::slice::from_ref(value),
+        None => &[],
+    };
+    match targets
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|to| scp_core::topic::is_topic(to))
+    {
+        Some(topic) => Err(RpcError::invalid_params(format!(
+            "{} is a topic: use publish",
+            topic.trim()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// the paths a sender may attach: real files inside its working directory
-async fn check_attachments(
+pub(crate) async fn check_attachments(
     value: Option<&Value>,
     cwd: Option<&str>,
 ) -> Result<Option<Value>, RpcError> {
@@ -186,9 +221,15 @@ impl Core {
                 let Some(Some(seen)) = views.get(&viewer) else {
                     continue;
                 };
-                let Some(shown) = filter_event(&event, seen) else {
+                let Some(mut shown) = filter_event(&event, seen) else {
                     continue;
                 };
+                if let Some(via) = event["via"].as_str()
+                    && !self.topic_visible(&viewer, via).await.unwrap_or(false)
+                    && let Some(shown) = shown.as_object_mut()
+                {
+                    shown.remove("via");
+                }
                 shown
             } else {
                 event.clone()
@@ -197,7 +238,11 @@ impl Core {
         }
     }
 
-    async fn thread_member(&self, thread: &str, endpoint: &str) -> Result<bool, RpcError> {
+    pub(crate) async fn thread_member(
+        &self,
+        thread: &str,
+        endpoint: &str,
+    ) -> Result<bool, RpcError> {
         Ok(!self.store.all("SELECT 1 FROM messages m WHERE thread = ? AND (from_ep = ? OR EXISTS (SELECT 1 FROM deliveries WHERE message_id = m.id AND endpoint = ?)) LIMIT 1", &[string(thread),string(endpoint),string(endpoint)]).await?.is_empty())
     }
 
@@ -226,7 +271,7 @@ impl Core {
     }
 
     /// a send's thread as named: a thread id as is, a message in one of the sender's threads names its thread
-    async fn thread_ref(
+    pub(crate) async fn thread_ref(
         &self,
         endpoint: &str,
         name: Option<String>,
@@ -428,6 +473,7 @@ impl Core {
         {
             send.insert("attachments".into(), attachments);
         }
+        no_topic(params.get("to"))?;
         if method == "ask" {
             send.insert("kind".into(), json!("request"));
         }
@@ -477,20 +523,13 @@ impl Core {
         .await
     }
 
-    pub async fn send_message(
-        &mut self,
+    /// the checks every send and publish makes on its own fields, in order, before it resolves any recipient
+    pub(crate) async fn send_fields<'p>(
+        &self,
         from: &str,
-        params: &Map<String, Value>,
+        params: &'p Map<String, Value>,
         origin: Origin<'_>,
-    ) -> Result<Value, RpcError> {
-        if params.contains_key("link") {
-            return Err(RpcError::invalid_params(
-                "link is set by the relay, not the sender",
-            ));
-        }
-        if self.remote_send(params.get("to")).await? {
-            return self.forward(from, params, origin).await;
-        }
+    ) -> Result<SendFields<'p>, RpcError> {
         let sender = self.must_endpoint(from).await?;
         let human = text(&sender, "kind") == Some("human");
         let sender_tty = human.then(|| i64::from(origin.tty == Some(true)));
@@ -590,6 +629,82 @@ impl Core {
                 )
                 .await?);
         }
+        Ok(SendFields {
+            sender,
+            sender_tty,
+            unverified,
+            now,
+            client_id,
+            body,
+            kind,
+            data_class,
+            require_reply,
+            mime,
+            ttl,
+            attachments,
+        })
+    }
+
+    /// the result of an earlier send or publish under this client_id; a different message under it is refused
+    pub(crate) async fn repeated(
+        &self,
+        from: &str,
+        client_id: &str,
+        payload_hash: &str,
+        now: i64,
+    ) -> Result<Option<Value>, RpcError> {
+        let seen = self.store.all("SELECT result, payload_hash, created_at FROM idempotency WHERE from_ep = ? AND client_id = ?", &[string(from), string(client_id)]).await?;
+        let Some(row) = seen.first().filter(|row| {
+            optional_ms(row, "created_at") >= now - LIMITS.idempotency_s as i64 * 1000
+        }) else {
+            return Ok(None);
+        };
+        if text(row, "payload_hash") != Some(payload_hash) {
+            return Err(RpcError::invalid_params(format!(
+                "client_id {client_id} was already used for a different message"
+            )));
+        }
+        serde_json::from_str(text(row, "result").unwrap_or("{}"))
+            .map(Some)
+            .map_err(|_| RpcError::internal())
+    }
+
+    /// a send as `from` to local endpoints, other machines or, with a topic as `to`, a local topic's subscribers
+    pub async fn send_message(
+        &mut self,
+        from: &str,
+        params: &Map<String, Value>,
+        origin: Origin<'_>,
+    ) -> Result<Value, RpcError> {
+        if params.contains_key("link") {
+            return Err(RpcError::invalid_params(
+                "link is set by the relay, not the sender",
+            ));
+        }
+        if params
+            .get("to")
+            .and_then(Value::as_str)
+            .is_some_and(scp_core::topic::is_topic)
+        {
+            return self.publish(from, params, origin).await;
+        }
+        if self.remote_send(params.get("to")).await? {
+            return self.forward(from, params, origin).await;
+        }
+        let SendFields {
+            sender,
+            sender_tty,
+            unverified,
+            now,
+            client_id,
+            body,
+            kind,
+            data_class,
+            require_reply,
+            mime,
+            ttl,
+            attachments,
+        } = self.send_fields(from, params, origin).await?;
         let targets = match params.get("to") {
             Some(Value::Array(list)) => list.clone(),
             Some(value) => vec![value.clone()],
@@ -745,21 +860,11 @@ impl Core {
             payload.push(json!(link));
         }
         let payload_hash = crate::claims::hash(&Value::Array(payload).to_string());
-        if let Some(client_id) = &client_id {
-            let seen = self.store.all("SELECT result, payload_hash, created_at FROM idempotency WHERE from_ep = ? AND client_id = ?", &[string(from), string(client_id)]).await?;
-            if let Some(row) = seen.first()
-                && optional_ms(row, "created_at") >= now - LIMITS.idempotency_s as i64 * 1000
-            {
-                if text(row, "payload_hash") != Some(payload_hash.as_str()) {
-                    return Err(RpcError::invalid_params(format!(
-                        "client_id {client_id} was already used for a different message"
-                    )));
-                }
-                let mut result: Value = serde_json::from_str(text(row, "result").unwrap_or("{}"))
-                    .map_err(|_| RpcError::internal())?;
-                result["duplicate"] = json!(true);
-                return Ok(result);
-            }
+        if let Some(client_id) = &client_id
+            && let Some(mut earlier) = self.repeated(from, client_id, &payload_hash, now).await?
+        {
+            earlier["duplicate"] = json!(true);
+            return Ok(earlier);
         }
         let addressed = recipients
             .iter()
@@ -804,6 +909,7 @@ impl Core {
                 sender: &sender,
                 recipients: &recipients,
                 addressed: &addressed,
+                topic: None,
                 thread: &thread,
                 hop,
                 has_parent: parent.is_some(),
@@ -1017,7 +1123,9 @@ impl Core {
         {
             envelope["shown_at"] = json!(timestamp(at));
         }
-        if integer(row, "seq").is_some() {
+        if let Some(via) = text(row, "via") {
+            envelope["via"] = json!(via);
+        } else if integer(row, "seq").is_some() {
             let kin = self
                 .kinship(
                     sender.as_ref(),

@@ -24,7 +24,7 @@ describe.each(targetNames)("%s dashboard conformance", (name) => {
   }
   test("dashboard API requires a bearer identity on every route", () =>
     dashboard(name, async (target) => {
-      for (const route of ["session", "overview", "graph", "events"]) {
+      for (const route of ["session", "overview", "topics", "graph", "events"]) {
         const response = await fetch(`${target.url}/v1/dashboard/${route}`);
         expect(response.status).toBe(401);
         expect(response.headers.get("cache-control")).toBe("no-store");
@@ -54,6 +54,37 @@ describe.each(targetNames)("%s dashboard conformance", (name) => {
         }
         const session = await fetch(`${target.url}/v1/dashboard/session?account=team`, { headers: bearer(b.token) });
         expect(await session.json()).toMatchObject({ org: { handle: "other" } });
+      } finally {
+        await wire.close();
+      }
+    }));
+  test("dashboard topics show subscribers, rate and retained messages without bodies, and isolate accounts", () =>
+    dashboard(name, async (target) => {
+      const a = await target.mint("team", "owner");
+      const b = await target.mint("other", "owner");
+      const wire = await Wire.connect(target.url, a.token);
+      try {
+        await wire.hello({ machine: "desk", claim: { handle: "agent" } });
+        await wire.call("topic_create", { topic: "team/#news", retain: 2 });
+        for (const body of ["secret one", "secret two", "secret three"]) await wire.call("publish", { topic: "team/#news", body });
+        const board = await fetch(`${target.url}/v1/dashboard/topics`, { headers: bearer(a.token) });
+        const text = await board.text();
+        expect(text).not.toContain("secret");
+        expect(JSON.parse(text)).toMatchObject({
+          topics: [
+            {
+              topic: "team/#news",
+              subscribers: 1,
+              rate_1m: 3,
+              recent: [
+                { from: "team/desk/agent", kind: "message", bytes: 12 },
+                { from: "team/desk/agent", kind: "message", bytes: 10 },
+              ],
+            },
+          ],
+        });
+        const other = await fetch(`${target.url}/v1/dashboard/topics`, { headers: bearer(b.token) });
+        expect(await other.json()).toEqual({ topics: [] });
       } finally {
         await wire.close();
       }

@@ -1,4 +1,4 @@
-import { type ActivityRow, type EndpointView, GONE_PREFIX } from "@scp-dev/core";
+import { type ActivityRow, type EndpointView, GONE_PREFIX, type TopicBoardRow } from "@scp-dev/core";
 import type { MachineRow } from "@scp-dev/hub";
 import type { Overview } from "./hub/routes";
 import { Html, html } from "./html";
@@ -339,6 +339,21 @@ export function activityBlock(rows: ActivityRow[], now: number): Html {
             return html`<tr><td class="mono" title="${a.at}">${ago(a.at, now)}</td><td class="mono" title="${a.agent ? `${who} ${a.agent}` : who}">${who}${a.agent ? html` <span class="mini">${a.agent}</span>` : ""}</td><td class="small" title="${what}">${what}</td></tr>`;
           })}</tbody></table></div>`
         : html`<p class="empty">No activity yet. Hooks report tool use and turns as agents work.</p>`
+    }</section>`;
+}
+
+/** the topics tab's live region: who may take part, how many subscribe, how fast it moves and its newest retained messages, never a body */
+export function topicsRegion(topics: TopicBoardRow[] | null, now: number): Html {
+  if (!topics) return hubDown();
+  const row = (t: TopicBoardRow): Html => {
+    const last = t.recent.map((m) => html`<li>${handleOf(m.from)}, ${m.kind}, ${m.bytes} bytes, <span title="${m.at}">${ago(m.at, now)}</span></li>`);
+    return html`<tr><td class="mono" title="owner ${t.owner}">${t.topic}</td><td class="small">${t.access}${t.publish === "restricted" ? ", restricted" : ""}</td><td>${t.subscribers}</td><td>${t.rate_1m}/min</td><td class="mono" title="${t.last_at ?? ""}">${t.last_at ? ago(t.last_at, now) : "never"}</td><td class="small">${last.length ? html`<ul>${last}</ul>` : "none kept"}</td></tr>`;
+  };
+  return html`<section class="block"><div class="block-head"><h2>Topics</h2>${liveStamp(now)}</div>
+    ${
+      topics.length
+        ? html`<div class="table"><table><thead><tr><th>Topic</th><th>Admits</th><th>Subscribers</th><th>Rate</th><th>Last message</th><th>Retained</th></tr></thead><tbody>${topics.map(row)}</tbody></table></div>`
+        : html`<p class="empty">No topics yet. An agent creates one with swarm topic create &lt;org&gt;/&lt;name&gt;.</p>`
     }</section>`;
 }
 

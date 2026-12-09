@@ -47,6 +47,23 @@ pub enum HubJob {
         bridge: Arc<Bridge>,
         params: Value,
     },
+    Topic {
+        bridge: Arc<Bridge>,
+        request: Value,
+        then: TopicAnswer,
+    },
+}
+
+/// what becomes of the hub's answer to a method on a global topic
+pub enum TopicAnswer {
+    Plain,
+    /// listed after these local topics, which answer alone while the hub is unavailable
+    Listed(Vec<Value>),
+    /// the publish is kept under the hub's id, so a reply to it is known
+    Published {
+        from: String,
+        params: Map<String, Value>,
+    },
 }
 
 impl HubJob {
@@ -65,8 +82,46 @@ impl HubJob {
                 Ok(result)
             }
             HubJob::MachineWake { bridge, params } => bridge.machine_wake(params).await,
+            HubJob::Topic {
+                bridge,
+                request,
+                then,
+            } => match (topic_call(core, &bridge, request, &then).await, then) {
+                (Ok(answer), TopicAnswer::Plain) => Ok(answer),
+                (Ok(answer), TopicAnswer::Listed(mut topics)) => {
+                    topics.extend(answer["topics"].as_array().into_iter().flatten().cloned());
+                    Ok(json!({"topics": topics}))
+                }
+                (Ok(answer), TopicAnswer::Published { from, params }) => {
+                    core.lock()
+                        .await
+                        .record_publish(&from, &params, &answer)
+                        .await?;
+                    Ok(answer)
+                }
+                (Err(error), TopicAnswer::Listed(topics))
+                    if route::refusal_code(&error) == Some(ErrorCode::Unavailable) =>
+                {
+                    Ok(json!({"topics": topics}))
+                }
+                (Err(error), _) => Err(error),
+            },
         }
     }
+}
+
+/// a topic call once the outbox is sent; a publish takes the hop its sender's mail gives it then
+async fn topic_call(
+    core: &SharedCore,
+    bridge: &Bridge,
+    mut request: Value,
+    then: &TopicAnswer,
+) -> Result<Value, RpcError> {
+    bridge.outbox_flushed().await?;
+    if let TopicAnswer::Published { from, .. } = then {
+        request["hop_floor"] = json!(core.lock().await.causal_hop(from).await?);
+    }
+    bridge.topic_forward(request).await
 }
 
 struct Others {

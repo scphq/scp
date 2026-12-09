@@ -183,6 +183,10 @@
             "subagent"
           ],
           "additionalProperties": false
+        },
+        "via": {
+          "type": "string",
+          "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$"
         }
       },
       "required": [
@@ -2572,6 +2576,34 @@
             "null"
           ],
           "minimum": 1
+        },
+        "topicPerMinute": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "topicSubscribers": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "topicsMax": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "topicRetainMax": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
         }
       },
       "required": [
@@ -2664,6 +2696,199 @@
         "activity",
         "unread",
         "broker"
+      ],
+      "additionalProperties": false
+    },
+    "TopicAccess": {
+      "anyOf": [
+        {
+          "enum": [
+            "private",
+            "tree",
+            "org",
+            "all"
+          ]
+        },
+        {
+          "type": "string",
+          "pattern": "^group:[a-z0-9][a-z0-9._-]{0,62}$"
+        }
+      ]
+    },
+    "TopicPublish": {
+      "enum": [
+        "subscribers",
+        "restricted"
+      ]
+    },
+    "TopicView": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string",
+          "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "access": {
+          "$ref": "#/$defs/TopicAccess"
+        },
+        "publish": {
+          "$ref": "#/$defs/TopicPublish"
+        },
+        "retain": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "subscribers": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "last_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rate_1m": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "subscribed": {
+          "type": "boolean"
+        },
+        "muted": {
+          "type": "boolean"
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "behind": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "may_publish": {
+          "type": "boolean"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "publish": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "address",
+              "publish"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "topic",
+        "owner",
+        "access",
+        "publish",
+        "retain",
+        "seq",
+        "subscribers",
+        "created_at",
+        "last_at",
+        "rate_1m",
+        "subscribed",
+        "may_publish"
+      ],
+      "additionalProperties": false
+    },
+    "PublishResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "thread": {
+          "type": "string"
+        },
+        "hop": {
+          "type": "integer"
+        },
+        "topic": {
+          "type": "string",
+          "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reached": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "queued": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "refused": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "refusals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "code": {
+                "$ref": "frames.schema.json#/$defs/ErrorCode"
+              }
+            },
+            "required": [
+              "address",
+              "code"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "duplicate": {
+          "type": "boolean"
+        },
+        "held": {
+          "$ref": "#/$defs/JudgeHeld"
+        },
+        "redacted": {
+          "$ref": "#/$defs/JudgeRedacted"
+        }
+      },
+      "required": [
+        "id",
+        "thread",
+        "hop",
+        "topic",
+        "seq",
+        "reached",
+        "queued",
+        "refused"
       ],
       "additionalProperties": false
     }

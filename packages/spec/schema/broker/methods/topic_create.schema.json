@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "topic_create",
+  "title": "topic_create",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string"
+        },
+        "open": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "publish": {
+          "$ref": "../types.schema.json#/$defs/TopicPublish"
+        },
+        "retain": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "subscribe": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "topic"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/TopicView"
+    }
+  }
+}

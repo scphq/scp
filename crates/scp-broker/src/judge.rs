@@ -131,7 +131,13 @@ impl Core {
         let mut targets = Vec::new();
         for value in addresses {
             let value = value.trim();
-            let rows = if value.starts_with("group:") || value == "tree:children" {
+            let rows = if scp_core::topic::is_topic(value) {
+                let mut reach = self.topic_reach(sender, value, unverified).await?;
+                if let Some(audience) = &self.audience {
+                    reach.retain(|row| text(row, "id").is_some_and(|id| audience.contains(id)));
+                }
+                reach
+            } else if value.starts_with("group:") || value == "tree:children" {
                 self.expand(sender, value, parent.as_ref()).await?
             } else {
                 let row = self.lookup(value).await?;
@@ -195,6 +201,7 @@ impl Core {
                             body: body.to_owned(),
                             from: address(&sender),
                             groups,
+                            topic: topic_of(params.get("to")),
                         });
                         return Ok(result);
                     }
@@ -206,7 +213,7 @@ impl Core {
                     "judge_shadow",
                     Some(endpoint),
                     result["id"].as_str(),
-                    detail,
+                    about(params, detail),
                 )
                 .await?;
             }
@@ -217,6 +224,11 @@ impl Core {
             .await?;
         let groups = self.judge_boundaries(&policy, &sender, &targets).await?;
         if groups.is_empty() {
+            if topic_of(params.get("to")).is_some()
+                && let Some(result) = self.judge_seen(endpoint, params).await?
+            {
+                return Ok(result);
+            }
             return self.send_message(endpoint, params, origin).await;
         }
         let default_ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
@@ -251,7 +263,7 @@ impl Core {
                 "the relay judge answers once the core is released",
             ));
         }
-        let mut detail = judge_detail(&verdict, body, &groups);
+        let mut detail = about(params, judge_detail(&verdict, body, &groups));
         match verdict.verdict.as_str() {
             "refuse" => {
                 self.audit("judge_refuse", Some(endpoint), None, detail)
@@ -332,12 +344,15 @@ impl Core {
             .await;
         let calls = self.judge.take_pending();
         self.judge.end_round();
-        let detail = if calls.is_empty() {
+        let mut detail = if calls.is_empty() {
             judge_detail(&verdict, &shadow.body, &shadow.groups)
         } else {
             self.judge.abandon(calls);
             json!({"side":"local","boundary":shadow.groups.iter().map(|g|g.0.as_str()).collect::<Vec<_>>().join(" | "),"prompt_version":PROMPT_VERSION,"categories":[],"sha256":hash(&shadow.body),"verdict":"skipped","reason":"policy_changed","to":shadow.groups.iter().flat_map(|g|g.1.clone()).collect::<Vec<_>>()})
         };
+        if let Some(topic) = &shadow.topic {
+            detail["topic"] = json!(topic);
+        }
         self.audit(
             "judge_shadow",
             Some(&shadow.endpoint),
@@ -412,6 +427,19 @@ fn budget_refused(exhausted: runtime::Exhausted) -> RpcError {
 fn no_hold(id: &str) -> RpcError {
     RpcError::new(ErrorCode::NotFound, format!("no held message {id}"))
 }
+/// the topic a publish goes to
+fn topic_of(to: Option<&Value>) -> Option<String> {
+    to.and_then(Value::as_str)
+        .filter(|to| scp_core::topic::is_topic(to))
+        .map(|to| to.trim().to_owned())
+}
+/// a judgement's audit detail, marked with the topic of a publish so only those who may see it are shown the row
+fn about(params: &Map<String, Value>, mut detail: Value) -> Value {
+    if let Some(topic) = topic_of(params.get("to")) {
+        detail["topic"] = json!(topic);
+    }
+    detail
+}
 fn judge_detail(verdict: &Verdict, body: &str, groups: &[(String, Vec<String>)]) -> Value {
     let mut detail = json!({"side":"local","boundary":groups.iter().map(|g|g.0.as_str()).collect::<Vec<_>>().join(" | "),"prompt_version":verdict.prompt_version,"categories":verdict.categories,"sha256":hash(body),"verdict":verdict.verdict,"source":verdict.source,"reason":verdict.reason,"to":groups.iter().flat_map(|g|g.1.clone()).collect::<Vec<_>>()});
     if let Some(model) = &verdict.model {
@@ -428,6 +456,9 @@ fn stored_detail(row: &Row) -> Result<Value, RpcError> {
     let mut detail = json!({"side":"local","boundary":verdict["boundary"],"prompt_version":verdict["prompt_version"],"categories":verdict["categories"],"sha256":params["sha256"].as_str().map(str::to_owned).unwrap_or_else(||hash(params["body"].as_str().unwrap_or(""))),"verdict":verdict["verdict"],"to":verdict["to"]});
     if let Some(model) = verdict.get("model") {
         detail["model"] = model.clone();
+    }
+    if let Some(topic) = topic_of(params.get("to")) {
+        detail["topic"] = json!(topic);
     }
     Ok(detail)
 }

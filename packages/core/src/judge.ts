@@ -455,6 +455,8 @@ export type JudgeAuditEvent = "judge_refuse" | "judge_hold" | "judge_redact" | "
 
 /** what a judge audit row carries: the body's hash, never the body or a quote of it */
 export interface JudgeAuditDetail {
+  /** the topic of a judged publish: the row is shown only to those who may see it */
+  topic?: string
   side: JudgeSide
   boundary: string
   prompt_version: string

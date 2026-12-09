@@ -28,6 +28,9 @@ use crate::store::Row;
 /// the largest message and frame the bridge reads from the hub: above any one frame a hub sends, a hosted hub's 32 MiB platform cap included
 const HUB_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// how often a topic call waiting for the outbox looks again
+const FLUSH_POLL: Duration = Duration::from_millis(20);
+
 fn hub_socket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(HUB_MESSAGE_BYTES))
@@ -421,6 +424,8 @@ struct Link {
     recheck: Option<String>,
     /// the outbox is being sent: forwards join it, so they cannot overtake it
     pub(crate) flushing: bool,
+    /// the hub serves global topics
+    topics: bool,
 }
 
 /// removes a request's waiter however its wait ends, also when the caller drops it
@@ -487,6 +492,7 @@ impl Bridge {
                 told: None,
                 recheck: None,
                 flushing: false,
+                topics: false,
             }),
             config,
             pending: StdMutex::new(HashMap::new()),
@@ -914,6 +920,35 @@ impl Bridge {
                 Err(_) => return Err(self.unavailable()),
             }
         }
+    }
+
+    /// whether the hub serves global topics
+    pub fn topics(&self) -> bool {
+        self.link().topics
+    }
+
+    /// waits until the outbox, which a topic call must not overtake, is sent; never call it holding the core
+    pub async fn outbox_flushed(&self) -> Result<(), RpcError> {
+        loop {
+            let (connected, flushing) = {
+                let link = self.link();
+                (link.connected, link.flushing)
+            };
+            if !connected {
+                return Err(self.unavailable());
+            }
+            if !flushing {
+                return Ok(());
+            }
+            tokio::time::sleep(FLUSH_POLL).await;
+        }
+    }
+
+    /// a method on a global topic; never call it holding the core
+    pub async fn topic_forward(&self, request: Value) -> Result<Value, RpcError> {
+        self.request("topic_forward", request)
+            .await
+            .map_err(|f| f.error)
     }
 
     /// sets or clears the URL the hub calls to wake this machine
@@ -1398,7 +1433,7 @@ impl Bridge {
     }
 
     async fn handshake_steps(&self, core: &SharedCore, generation: u64) -> Result<(), Failure> {
-        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true});
+        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true, "topics": true});
         if self.link().yielding {
             params["yield"] = json!(true);
         }
@@ -1418,6 +1453,9 @@ impl Bridge {
             {
                 let mut link = self.link();
                 link.ready = true;
+                link.topics = hello["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|c| c == "topics"));
                 link.known.clear();
                 link.sent.clear();
             }
@@ -2213,6 +2251,54 @@ mod tests {
         .unwrap();
         core.federation.machine = Some("laptop".into());
         core
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_publish_takes_the_hop_its_sender_has_once_the_outbox_is_sent() {
+        let mut core = core().await;
+        core.store
+            .all("INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('ep', 'ep', 'agent', 0)", &[])
+            .await
+            .unwrap();
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        let (writer, mut sent) = mpsc::unbounded_channel();
+        {
+            let mut link = bridge.link();
+            link.writer = Some(writer);
+            link.connected = true;
+            link.flushing = true;
+        }
+        let core: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
+        let job = crate::bridge::HubJob::Topic {
+            bridge: bridge.clone(),
+            request: json!({"from": "ep", "method": "publish"}),
+            then: crate::bridge::TopicAnswer::Published {
+                from: "ep".into(),
+                params: Map::new(),
+            },
+        };
+        let shared = core.clone();
+        let publishing = tokio::spawn(async move { job.finish(&shared, Value::Null).await });
+        tokio::time::sleep(FLUSH_POLL * 3).await;
+        assert!(sent.try_recv().is_err());
+        core.lock()
+            .await
+            .store
+            .all(
+                "UPDATE endpoints SET last_received_at = ?, last_received_hop = 4 WHERE id = 'ep'",
+                &[crate::store::SqlValue::Int(now_ms())],
+            )
+            .await
+            .unwrap();
+        bridge.link().flushing = false;
+        let frame = sent.recv().await.unwrap();
+        let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(frame["method"], "topic_forward");
+        assert_eq!(frame["params"]["hop_floor"], 5);
+        publishing.abort();
     }
 
     fn agents(range: std::ops::Range<usize>) -> Vec<Value> {

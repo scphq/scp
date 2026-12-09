@@ -1,10 +1,11 @@
-//! Rules, group, admin, spawn-env, holds, peek and set-peek.
+//! Rules, group, admin, spawn-env, holds, peek, set-peek and the topic commands.
 
 pub mod holds;
 pub mod peek;
 pub mod rules;
 pub mod spawn_env;
 pub mod text;
+pub mod topics;
 
 use crate::fleet::json::Json;
 use crate::{Run, Verb};
@@ -37,6 +38,22 @@ pub const VERBS: &[Verb] = &[
     Verb {
         name: "set-peek",
         run: Run::Opened(peek::set_peek),
+    },
+    Verb {
+        name: "topic",
+        run: Run::Parsed(topics::topic),
+    },
+    Verb {
+        name: "sub",
+        run: Run::Parsed(topics::topic),
+    },
+    Verb {
+        name: "unsub",
+        run: Run::Parsed(topics::topic),
+    },
+    Verb {
+        name: "pub",
+        run: Run::Opened(topics::run),
     },
 ];
 

@@ -7,7 +7,7 @@ import { hubRoute } from "./hub/routes";
 import { rolloutAdmin, rolloutStatus } from "./rollout";
 import { adminStats } from "./stats";
 import { CSS, html, layout } from "./html";
-import { activityPage, overviewPage, sessionsPage } from "./dashboard";
+import { activityPage, overviewPage, sessionsPage, topicsPage } from "./dashboard";
 import { acceptPost, invitePage, newOrgPage, orgPage, orgsPage, orgsPost } from "./orgs";
 import { eventsRoute, GRAPH_CSS, graphPage, graphScript, graphTabPage } from "./graph";
 import { APP_JS } from "./overview";
@@ -23,6 +23,7 @@ type OrgPage = (ctx: Ctx, user: NonNullable<Ctx["user"]>, handle: string) => Pro
 const TAB_PAGES: Record<string, OrgPage> = {
   activity: activityPage,
   sessions: sessionsPage,
+  topics: topicsPage,
   graph: graphTabPage,
   tokens: tokensPage,
   members: orgPage,

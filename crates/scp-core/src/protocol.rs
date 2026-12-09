@@ -114,7 +114,7 @@ pub struct ScopeCap {
 }
 
 pub const CAPABILITIES: [&str; 4] = ["inbox.wait", "ask", "scopes", "groups"];
-pub const BROKER_CAPABILITIES: [&str; 7] = [
+pub const BROKER_CAPABILITIES: [&str; 8] = [
     "inbox.wait",
     "ask",
     "scopes",
@@ -122,6 +122,7 @@ pub const BROKER_CAPABILITIES: [&str; 7] = [
     "peek",
     "judge",
     "holds",
+    "topics",
 ];
 
 macro_rules! limits {
@@ -224,6 +225,12 @@ limits!(RateLimits, RATE_LIMITS, Option<u64>, {
     tree_per_hour => "treePerHour" = None,
     tree_pause_s => "treePauseS" = Some(600),
     group_per_minute => "groupPerMinute" = None,
+    /// publishes to one topic per minute
+    topic_per_minute => "topicPerMinute" = None,
+    /// subscribers of one topic, topics of one broker or account, and the most messages a topic retains for late joiners
+    topic_subscribers => "topicSubscribers" = Some(1000),
+    topics_max => "topicsMax" = Some(256),
+    topic_retain_max => "topicRetainMax" = Some(100),
     peek_pair_per_minute => "peekPairPerMinute" = None,
     peek_target_per_hour => "peekTargetPerHour" = None,
     /// loop guards: the longest causal hop chain, the most messages in one thread, the back-and-forth alternations that pause a pair

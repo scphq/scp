@@ -1271,6 +1271,28 @@ describe("swarm, scopes", () => {
     expect((await addresses()).filter((a) => /^local\/(kid2|lead)(-\d+)?$/.test(a)).sort()).toEqual(["local/kid2", "local/lead"])
   })
 
+  test("topic, sub, pub and unsub carry one message to a topic's subscribers", async () => {
+    const run = async (...args: string[]) => {
+      const result = await swarm(args, env)
+      expect([args, result.code, result.stderr]).toEqual([args, 0, ""])
+      return result.stdout.trim()
+    }
+    expect(await run("topic", "create", "cli-news", "--open", "--retain", "2", "--as", "topic-a")).toBe(
+      "local/#cli-news  owner local/topic-a  all  1 subscriber  0/min  retains 2  subscribed",
+    )
+    expect(await run("pub", "cli-news", "early", "--as", "topic-a")).toEndWith("to local/#cli-news: 0 reached, 0 queued, 0 refused")
+    expect(await run("sub", "cli-news", "--replay", "--as", "topic-b")).toBe("subscribed to local/#cli-news; 1 retained message delivered")
+    const sent = JSON.parse(await run("pub", "local/#cli-news", "hello topic", "--json", "--as", "topic-a"))
+    expect(sent.reached + sent.queued).toBe(1)
+    const inbox = await run("inbox", "--as", "topic-b")
+    expect(inbox).toContain("  via local/#cli-news")
+    expect(inbox).toContain("hello topic")
+    expect(await run("sub", "cli-news", "--mute", "--as", "topic-b")).toBe("muted local/#cli-news")
+    expect(await run("topic", "ls", "--as", "topic-b")).toContain("muted")
+    expect(await run("unsub", "cli-news", "--as", "topic-b")).toBe("unsubscribed")
+    expect(await run("topic", "rm", "cli-news", "--as", "topic-a")).toBe("removed local/#cli-news")
+  })
+
   test("scope verbs check their arguments", async () => {
     for (const args of [
       ["admin", "grant", "lead"],
@@ -1283,6 +1305,12 @@ describe("swarm, scopes", () => {
       ["rules", "lift", "kid"],
       ["rules", "set"],
       ["rules", "show", "--in", "x"],
+      ["topic", "bogus"],
+      ["topic", "create"],
+      ["topic", "open", "news"],
+      ["sub"],
+      ["sub", "news", "3"],
+      ["unsub"],
       ["why", "lead"],
       ["spawn-env", "extra"],
       ["spawn-env", "--json"],

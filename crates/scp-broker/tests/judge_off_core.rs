@@ -60,18 +60,20 @@ fn send(
     conn: ConnectionId,
     body: &str,
 ) -> tokio::task::JoinHandle<Result<Value, scp_broker::proto::RpcError>> {
+    call(shared, conn, "send", json!({"to":"recipient","body":body}))
+}
+
+fn call(
+    shared: &SharedCore,
+    conn: ConnectionId,
+    method: &str,
+    given: Value,
+) -> tokio::task::JoinHandle<Result<Value, scp_broker::proto::RpcError>> {
     let shared = shared.clone();
-    let body = body.to_owned();
+    let method = method.to_owned();
     tokio::spawn(async move {
         let guard = shared.clone().lock_owned().await;
-        Core::execute(
-            shared,
-            guard,
-            conn,
-            "send".into(),
-            params(json!({"to":"recipient","body":body})),
-        )
-        .await
+        Core::execute(shared, guard, conn, method, params(given)).await
     })
 }
 
@@ -269,6 +271,59 @@ async fn a_send_judged_again_is_charged_against_the_budget_as_it_stands_at_commi
         .expect("task")
         .expect_err("over the budget now");
     assert_eq!(refused.data.expect("data").code, ErrorCode::RateLimited);
+    assert_eq!(unread(store.as_ref()).await, 1);
+    done(shared, store, dir).await;
+}
+
+#[tokio::test]
+async fn a_publish_is_judged_with_the_core_free_and_refuses_a_late_subscriber_across_a_boundary() {
+    let (mut test, gated) = setup(
+        json!({"rules":[],"judge":{"mode":"enforce","boundaries":[{"to":"ep:recipient"},{"to":"ep:outsider"}]}}),
+    )
+    .await;
+    let [sender, recipient, outsider] =
+        ["sender", "recipient", "outsider"].map(|id| bind(&mut test.core, id));
+    let TestCore { core, store, dir } = test;
+    let shared: SharedCore = Arc::new(Mutex::new(core));
+    let topic = json!({"topic":"local/#news"});
+    call(
+        &shared,
+        sender,
+        "topic_create",
+        json!({"topic":"local/#news","open":"all"}),
+    )
+    .await
+    .expect("task")
+    .expect("created");
+    call(&shared, recipient, "subscribe", topic.clone())
+        .await
+        .expect("task")
+        .expect("subscribed");
+    let publishing = call(
+        &shared,
+        sender,
+        "publish",
+        json!({"topic":"local/#news","body":"please review the build log"}),
+    );
+    gated.entered.notified().await;
+    drop(
+        shared
+            .try_lock()
+            .expect("the core is free while the model judges"),
+    );
+    assert_eq!(unread(store.as_ref()).await, 0);
+    call(&shared, outsider, "subscribe", topic)
+        .await
+        .expect("task")
+        .expect("subscribed");
+    gated.release.add_permits(1);
+    let sent = publishing.await.expect("task").expect("published");
+    assert_eq!(sent["reached"], 1, "{sent}");
+    assert_eq!(
+        sent["refusals"],
+        json!([{"address":"local/outsider","code":"judge_refused"}])
+    );
+    assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
     assert_eq!(unread(store.as_ref()).await, 1);
     done(shared, store, dir).await;
 }

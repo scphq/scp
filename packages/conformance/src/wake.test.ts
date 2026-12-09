@@ -130,6 +130,43 @@ describe.each(targetNames)("%s machine wake conformance", (name) => {
       await http.stop();
     }
   });
+  (name === "hosted" || name === "docker" ? test.skip : test)("crossAccount=true wakes a sleeping contact subscriber for a publish", async () => {
+    const http = receiver();
+    try {
+      await scenario(
+        name,
+        async ({ target, connect }) => {
+          const bridge = async (account: string, machine: string, endpoints: object[]) => {
+            const wire = await connect(account);
+            await wire.hello({ machine, bridge: true, topics: true });
+            await wire.result("mirror", { endpoints, full: true });
+            await wire.result("subscribe", { after: 0 });
+            return wire;
+          };
+          const a = await bridge("a", "alpha", [view("source")]);
+          const b = await bridge("b", "sleeping", [hibernated()]);
+          await b.result("machine_wake", { url: http.url, secret });
+          await target.contact("invite", "a", "b");
+          await target.contact("accept", "b", "a");
+          await a.result("topic_forward", { from: "source", method: "topic_create", params: { topic: "a/#wake", open: "all", subscribe: false } });
+          await b.result("topic_forward", { from: "target", method: "subscribe", params: { topic: "a/#wake" } });
+          await b.close();
+          const sent = await a.result<{ id: string; queued: number }>("topic_forward", {
+            from: "source",
+            method: "publish",
+            params: { topic: "a/#wake", body: "up" },
+          });
+          expect(sent.queued).toBe(1);
+          const call = await waitFor(() => http.calls[0], "contact topic wake", 2000);
+          expect(JSON.parse(call.body)).toMatchObject({ account: "b", machine: "sleeping", from_account: "a", message: { id: sent.id } });
+        },
+        {},
+        { crossAccount: true },
+      );
+    } finally {
+      await http.stop();
+    }
+  });
   (name === "hosted" ? test.skip : test)("crossAccount=true enables one wake for a contact message", async () => {
     const http = receiver();
     try {
