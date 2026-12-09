@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SendResult } from "@scp-dev/core";
 import { COMPAT_FIXTURE, compatProgram, COMPAT_VERSION, PARTS_COMPAT_FIXTURE, PARTS_COMPAT_VERSION } from "./compat";
-import { compatConformance, machineBrokers } from "./environment";
+import { compatConformance } from "./environment";
 import { currentProgram, ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
@@ -126,8 +126,7 @@ for (const name of targetNames) {
         await Promise.all([laptop.inbox("ada"), desk.inbox("bob")]);
       }, 60000);
       const mixed = variant === "old laptop" || variant === "old desk";
-      if (mixed && machineBrokers) test.todo("an old broker's agents are never admitted to a topic, beside a native broker");
-      else if (mixed)
+      if (mixed)
         test("an old broker's agents are never admitted to a topic and get no topic message", async () => {
           const [fresh, old, sender, oldName] = variant === "old laptop" ? [desk, laptop, "bob", "laptop/ada"] : [laptop, desk, "ada", "desk/bob"];
           const client = await fresh.claim(sender);

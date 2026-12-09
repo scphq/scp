@@ -31,6 +31,7 @@ pub mod state;
 pub mod store;
 pub mod sweep;
 pub mod tasks;
+pub mod topics;
 pub mod views;
 pub mod wake;
 pub mod world;

@@ -40,6 +40,14 @@ pub struct SendGuard<'a> {
     pub fan_out: &'a [String],
 }
 
+/// A per-recipient check a message fails.
+pub(crate) struct Refusal {
+    pub code: ErrorCode,
+    pub message: String,
+    pub retry_after: Option<i64>,
+    pub detail: Value,
+}
+
 /// A pair's live loop and rate limits, for `why`.
 pub struct PairState {
     pub held: bool,
@@ -172,10 +180,8 @@ impl Core {
                     .await?);
             }
         }
-        let first = address(guard.sender);
         for recipient in guard.recipients {
             let to = text(recipient, "id").ok_or_else(RpcError::internal)?;
-            let second = address(recipient);
             let blocked = self
                 .store
                 .all(
@@ -183,57 +189,17 @@ impl Core {
                     &[string(pair_key(from, to)), SqlValue::Int(now)],
                 )
                 .await?;
-            if let Some(until) = blocked.first().and_then(|r| integer(r, "until")) {
+            let until = blocked.first().and_then(|r| integer(r, "until"));
+            if let Some(r) = self
+                .pair_refusal(guard.sender, recipient, until, now)
+                .await?
+            {
                 return Err(self
-                    .refuse(
-                        from,
-                        ErrorCode::LoopGuard,
-                        format!("messages between {first} and {second} are paused: they went back and forth too often"),
-                        Some(ceil_s(until - now)),
-                        json!({"to": [second], "until": timestamp(until)}),
-                    )
+                    .refuse(from, r.code, r.message, r.retry_after, r.detail)
                     .await?);
             }
-            if let Some(burst) = self.rate("pairBurst") {
-                let (n, first_at) = self.pair_burst(from, to, now).await?;
-                if n >= burst {
-                    let window = LIMITS.pair_burst_window_s as i64;
-                    let after = retry_after(first_at, window, now);
-                    return Err(self
-                        .refuse(
-                            from,
-                            ErrorCode::RateLimited,
-                            format!("{} messages between {first} and {second} in {window} s (limit {burst}): pausing this pair; retry after {after} s", n + 1),
-                            Some(after),
-                            json!({"to": [second], "limit": burst, "window_s": window}),
-                        )
-                        .await?);
-                }
-            }
-            for (name, window) in [("pairPerMinute", 60), ("pairPerHour", 3600)] {
-                let Some(limit) = self.rate(name) else {
-                    continue;
-                };
-                let (n, first_at) = self
-                    .count_first(
-                        "SELECT COUNT(*) AS n, MIN(at) AS first FROM pair_events WHERE from_ep = ? AND to_ep = ? AND at > ?",
-                        &[string(from), string(to), SqlValue::Int(now - window * 1000)],
-                    )
-                    .await?;
-                if n >= limit {
-                    let after = retry_after(first_at, window, now);
-                    return Err(self
-                        .refuse(
-                            from,
-                            ErrorCode::RateLimited,
-                            format!("{} messages from {first} to {second} in {window} s (limit {limit}): retry after {after} s", n + 1),
-                            Some(after),
-                            json!({"to": [second], "limit": limit, "window_s": window}),
-                        )
-                        .await?);
-                }
-            }
             if let Some(refusal) = self.policy_refusal(guard.sender, recipient).await? {
+                let second = address(recipient);
                 return Err(self
                     .refuse(
                         from,
@@ -282,6 +248,102 @@ impl Core {
         Ok(())
     }
 
+    /// the pair limit a message from `sender` to `recipient` fails: a pause until `paused`, the burst or a pair rate
+    pub(crate) async fn pair_refusal(
+        &self,
+        sender: &Row,
+        recipient: &Row,
+        paused: Option<i64>,
+        now: i64,
+    ) -> Result<Option<Refusal>, RpcError> {
+        let from = text(sender, "id").ok_or_else(RpcError::internal)?;
+        let to = text(recipient, "id").ok_or_else(RpcError::internal)?;
+        if let Some(until) = paused {
+            let (first, second) = (address(sender), address(recipient));
+            return Ok(Some(Refusal {
+                code: ErrorCode::LoopGuard,
+                message: format!(
+                    "messages between {first} and {second} are paused: they went back and forth too often"
+                ),
+                retry_after: Some(ceil_s(until - now)),
+                detail: json!({"to": [second], "until": timestamp(until)}),
+            }));
+        }
+        if let Some(burst) = self.rate("pairBurst") {
+            let (n, first_at) = self.pair_burst(from, to, now).await?;
+            if n >= burst {
+                let (first, second) = (address(sender), address(recipient));
+                let window = LIMITS.pair_burst_window_s as i64;
+                let after = retry_after(first_at, window, now);
+                return Ok(Some(Refusal {
+                    code: ErrorCode::RateLimited,
+                    message: format!(
+                        "{} messages between {first} and {second} in {window} s (limit {burst}): pausing this pair; retry after {after} s",
+                        n + 1
+                    ),
+                    retry_after: Some(after),
+                    detail: json!({"to": [second], "limit": burst, "window_s": window}),
+                }));
+            }
+        }
+        for (name, window) in [("pairPerMinute", 60), ("pairPerHour", 3600)] {
+            let Some(limit) = self.rate(name) else {
+                continue;
+            };
+            let (n, first_at) = self
+                .count_first(
+                    "SELECT COUNT(*) AS n, MIN(at) AS first FROM pair_events WHERE from_ep = ? AND to_ep = ? AND at > ?",
+                    &[string(from), string(to), SqlValue::Int(now - window * 1000)],
+                )
+                .await?;
+            if n >= limit {
+                let (first, second) = (address(sender), address(recipient));
+                let after = retry_after(first_at, window, now);
+                return Ok(Some(Refusal {
+                    code: ErrorCode::RateLimited,
+                    message: format!(
+                        "{} messages from {first} to {second} in {window} s (limit {limit}): retry after {after} s",
+                        n + 1
+                    ),
+                    retry_after: Some(after),
+                    detail: json!({"to": [second], "limit": limit, "window_s": window}),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// refuses a publish past the topic's `topicPerMinute`
+    pub(crate) async fn topic_rate(
+        &self,
+        from: &str,
+        key: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<(), RpcError> {
+        let Some(limit) = self.rate("topicPerMinute") else {
+            return Ok(());
+        };
+        let (n, first_at) = self
+            .count_first(
+                "SELECT COUNT(*) AS n, MIN(at) AS first FROM tree_events WHERE tree = ? AND at > ?",
+                &[string(key), SqlValue::Int(now - 60_000)],
+            )
+            .await?;
+        if n < limit {
+            return Ok(());
+        }
+        Err(self
+            .refuse(
+                from,
+                ErrorCode::RateLimited,
+                format!("{limit} messages to {name} in 60 s"),
+                Some(retry_after(first_at, 60, now)),
+                json!({"to": [name], "limit": limit, "window_s": 60}),
+            )
+            .await?)
+    }
+
     pub fn tree_of(sender: &Row) -> String {
         text(sender, "tree")
             .or_else(|| text(sender, "id"))
@@ -290,7 +352,7 @@ impl Core {
     }
 
     /// the per-tree circuit breaker: a paused tree sends only to the human; past the caps it pauses
-    async fn tree_guard(
+    pub(crate) async fn tree_guard(
         &self,
         sender: &Row,
         sends: i64,

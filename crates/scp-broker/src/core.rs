@@ -119,7 +119,7 @@ impl Core {
     }
 
     pub fn hello_result(&self, endpoint: Value, token: Option<String>) -> Value {
-        let mut result = json!({"endpoint": endpoint, "capabilities": BROKER_CAPABILITIES.iter().filter(|c| **c != "topics").collect::<Vec<_>>(), "server_time": timestamp(now_ms()), "limits": self.limits, "preamble": PREAMBLE, "broker": self.broker_info()});
+        let mut result = json!({"endpoint": endpoint, "capabilities": BROKER_CAPABILITIES, "server_time": timestamp(now_ms()), "limits": self.limits, "preamble": PREAMBLE, "broker": self.broker_info()});
         if let Some(token) = token {
             result["token"] = json!(token);
         }
@@ -272,6 +272,12 @@ impl Core {
             }
             "log" => self.log_for(conn, params).await,
             "send" | "ask" => self.send_rpc(conn, method, params).await,
+            "publish" => self.publish_rpc(conn, params).await,
+            "subscribe" | "unsubscribe" | "mute" => self.subscription(conn, method, params).await,
+            "topics" => self.topics(conn, params).await,
+            "topic_create" | "topic_add" | "topic_open" | "topic_rm" => {
+                self.topic_change(conn, method, params).await
+            }
             "ask_wait" => self.ask_wait(&endpoint, params).await,
             "inbox" if crate::session::flag(params, "offer") => self.offer(&endpoint, params).await,
             "inbox" => self.inbox(&endpoint, params).await,
@@ -637,7 +643,7 @@ impl Core {
 const JUDGE_ROUNDS: usize = 3;
 
 impl Core {
-    /// Dispatches `method`. A send, ask or adopt whose judge must ask the model leaves those calls: they run with the core released, and the
+    /// Dispatches `method`. A send, ask, publish or adopt whose judge must ask the model leaves those calls: they run with the core released, and the
     /// request is dispatched again with their answers, every check and scope read anew, so what commits is judged against the state it
     /// commits to. A send whose targets or policy moved meanwhile asks again; past [`JUDGE_ROUNDS`] it is refused. A shadow judgement
     /// of a delivered send is audited once its answers are in.
@@ -648,7 +654,7 @@ impl Core {
         method: &str,
         params: &Map<String, Value>,
     ) -> (OwnedMutexGuard<Self>, Result<Value, RpcError>) {
-        let defer = matches!(method, "send" | "ask" | "adopt");
+        let defer = matches!(method, "send" | "ask" | "adopt" | "publish");
         let mut round = 0;
         let mut charged = Vec::new();
         loop {
@@ -838,7 +844,7 @@ impl Core {
 /// read-only listings, served off the core
 const OFF_CORE_METHODS: [&str; 3] = ["list", "peers", "agents"];
 
-const OBSERVER_METHODS: [&str; 8] = [
+const OBSERVER_METHODS: [&str; 9] = [
     "list",
     "snapshot",
     "watch",
@@ -847,8 +853,9 @@ const OBSERVER_METHODS: [&str; 8] = [
     "policy_check",
     "cloud_status",
     "bridge_relink",
+    "topics",
 ];
-const SCOPE_METHODS: [&str; 16] = [
+const SCOPE_METHODS: [&str; 20] = [
     "rules",
     "rules_set",
     "rules_widen",
@@ -865,6 +872,10 @@ const SCOPE_METHODS: [&str; 16] = [
     "peek",
     "peek_set",
     "peek_who",
+    "topic_create",
+    "topic_add",
+    "topic_open",
+    "topic_rm",
 ];
 
 static LAST_TAKEN: std::sync::Mutex<Option<(String, std::time::Instant)>> =

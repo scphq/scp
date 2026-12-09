@@ -218,9 +218,9 @@ impl Core {
             let mut detail = by;
             detail["target"] = json!(address(row));
             detail["parent"] = json!(address(parent));
-            return self
-                .audit("adopt", Some(id), request.as_deref(), detail)
-                .await;
+            self.audit("adopt", Some(id), request.as_deref(), detail)
+                .await?;
+            return self.prune_topics().await;
         }
         if text(parent, "kind") != Some("agent") {
             return Err(RpcError::invalid_params("the parent is an agent endpoint"));
@@ -266,7 +266,8 @@ impl Core {
         detail["target"] = json!(address(row));
         detail["parent"] = json!(address(parent));
         self.audit("adopt", Some(id), request.as_deref(), detail)
-            .await
+            .await?;
+        self.prune_topics().await
     }
     /// whether `me`, a root, may link under `parent`: it may message it, or with no scope of its own it may message the tree's root and `parent` admits it
     pub async fn may_link_under(&self, me: &Row, parent: &Row) -> Result<bool, RpcError> {
@@ -830,6 +831,7 @@ impl Core {
             .await?;
         }
         self.audit("unlink", Some(&id), None, detail).await?;
+        self.prune_topics().await?;
         Ok(json!({"endpoint": self.view(&self.must_endpoint(&id).await?).await?, "parent": from}))
     }
     /// the address of the parent `row` sits under, local or on another machine

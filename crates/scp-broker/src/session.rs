@@ -797,7 +797,7 @@ impl Core {
         let mut params = vec![sv(id), SqlValue::Int(now), SqlValue::Int(tool)];
         params.extend(senders.iter().map(sv));
         params.push(SqlValue::Int(self.cap("inboxPage", 100)));
-        let rows = self.store.all(&format!("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.endpoint = ? AND d.expires_at > ? AND d.restated_at IS NULL AND (d.acked_at IS NULL OR d.injected_at >= ?) AND m.from_ep IN ({marks}) ORDER BY d.seq LIMIT ?"), &params).await?;
+        let rows = self.store.all(&format!("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.endpoint = ? AND d.expires_at > ? AND d.restated_at IS NULL AND (d.acked_at IS NULL OR d.injected_at >= ?) AND m.from_ep IN ({marks}) AND m.via IS NULL ORDER BY d.seq LIMIT ?"), &params).await?;
         let mut out = Vec::new();
         for row in rows {
             let sender = self.by_id(text(&row, "from_ep").unwrap_or("")).await?;

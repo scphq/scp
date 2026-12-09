@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { machineBrokers } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
@@ -403,10 +402,6 @@ describe.each(targetNames)("%s hub topic limits", (name) => {
 describe.each(targetNames.filter((name) => name === "ts" || name.startsWith("rust-")))("%s topics between linked brokers", (name) => {
   if (!enabled(name)) {
     test.skip("requires SCP_RELAY_BIN");
-    return;
-  }
-  if (machineBrokers) {
-    test.todo("native brokers forward global topics");
     return;
   }
   const target = new ProcessTarget(name);

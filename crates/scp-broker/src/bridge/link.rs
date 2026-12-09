@@ -28,6 +28,9 @@ use crate::store::Row;
 /// the largest message and frame the bridge reads from the hub: above any one frame a hub sends, a hosted hub's 32 MiB platform cap included
 const HUB_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// how often a topic call waiting for the outbox looks again
+const FLUSH_POLL: Duration = Duration::from_millis(20);
+
 fn hub_socket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(HUB_MESSAGE_BYTES))
@@ -421,6 +424,8 @@ struct Link {
     recheck: Option<String>,
     /// the outbox is being sent: forwards join it, so they cannot overtake it
     pub(crate) flushing: bool,
+    /// the hub serves global topics
+    topics: bool,
 }
 
 /// removes a request's waiter however its wait ends, also when the caller drops it
@@ -487,6 +492,7 @@ impl Bridge {
                 told: None,
                 recheck: None,
                 flushing: false,
+                topics: false,
             }),
             config,
             pending: StdMutex::new(HashMap::new()),
@@ -914,6 +920,31 @@ impl Bridge {
                 Err(_) => return Err(self.unavailable()),
             }
         }
+    }
+
+    /// whether the hub serves global topics
+    pub fn topics(&self) -> bool {
+        self.link().topics
+    }
+
+    /// a method on a global topic, once the outbox it must not overtake is sent; never call it holding the core
+    pub async fn topic_forward(&self, request: Value) -> Result<Value, RpcError> {
+        loop {
+            let (connected, flushing) = {
+                let link = self.link();
+                (link.connected, link.flushing)
+            };
+            if !connected {
+                return Err(self.unavailable());
+            }
+            if !flushing {
+                break;
+            }
+            tokio::time::sleep(FLUSH_POLL).await;
+        }
+        self.request("topic_forward", request)
+            .await
+            .map_err(|f| f.error)
     }
 
     /// sets or clears the URL the hub calls to wake this machine
@@ -1398,7 +1429,7 @@ impl Bridge {
     }
 
     async fn handshake_steps(&self, core: &SharedCore, generation: u64) -> Result<(), Failure> {
-        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true});
+        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true, "topics": true});
         if self.link().yielding {
             params["yield"] = json!(true);
         }
@@ -1418,6 +1449,9 @@ impl Bridge {
             {
                 let mut link = self.link();
                 link.ready = true;
+                link.topics = hello["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|c| c == "topics"));
                 link.known.clear();
                 link.sent.clear();
             }

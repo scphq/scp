@@ -535,6 +535,13 @@ impl Core {
         if !from["claims"]["tty"].is_null() && !from["claims"]["tty"].is_boolean() {
             return Err(bad("sender"));
         }
+        if !message["via"].is_null()
+            && !message["via"]
+                .as_str()
+                .is_some_and(|via| via.len() <= 160 && topic_via(via))
+        {
+            return Err(bad("via"));
+        }
         let (Some(created), Some(expires)) = (
             parse_time(message.get("created_at")),
             parse_time(message.get("expires_at")),
@@ -587,8 +594,8 @@ impl Core {
         Ok(id)
     }
 
-    /// the row standing for a message's sender: its mirrored row, else a proxy made for it
-    async fn proxy_for(&mut self, from: &Value) -> Result<String, RpcError> {
+    /// the row standing for a message's sender: its mirrored row, else a proxy made for it; with `topic`, this machine's own endpoint it names
+    async fn proxy_for(&mut self, from: &Value, topic: bool) -> Result<String, RpcError> {
         let auth = from["auth"].as_str().unwrap_or("account").to_owned();
         let harness = from["claims"]["harness"]
             .as_str()
@@ -656,6 +663,15 @@ impl Core {
                 "the sender's address {address} is not valid"
             )));
         }
+        if topic && Some(super::machine_part(&remote)) == self.federation.machine.as_deref() {
+            let handle = match handle_part(&remote) {
+                "" => crate::world::HUMAN_HANDLE,
+                handle => handle,
+            };
+            if let Some(row) = self.by_handle(handle).await?.filter(Core::is_local_row) {
+                return Ok(text(&row, "id").unwrap_or_default().to_owned());
+            }
+        }
         let kind = if handle_part(&remote).is_empty() {
             "human"
         } else if rest.contains('/') {
@@ -700,7 +716,9 @@ impl Core {
     ) -> Result<Option<String>, RpcError> {
         let recipient = self.must_endpoint(endpoint).await?;
         Self::check_envelope(message)?;
-        let sender_id = self.proxy_for(&message["from"]).await?;
+        let sender_id = self
+            .proxy_for(&message["from"], !message["via"].is_null())
+            .await?;
         let sender = self.must_endpoint(&sender_id).await?;
         if text(&sender, "kind") == Some("system") {
             return Ok(None);
@@ -733,7 +751,9 @@ impl Core {
                     &recipient,
                     &address(&recipient),
                     parent.as_ref(),
-                    false,
+                    text(&sender, "kind") == Some("human")
+                        && text(&sender, "remote").is_none()
+                        && message["from"]["claims"]["tty"] == false,
                 )
                 .await?;
             }
@@ -754,6 +774,11 @@ impl Core {
             text(p, "from_ep") == Some(recipient_id)
                 && text(p, "to_addr").is_some_and(|t| t.split(',').any(|t| t.trim() == from))
         }) {
+            return Ok(());
+        }
+        if parent
+            .is_some_and(|p| text(p, "via").is_some() && text(p, "from_ep") == Some(recipient_id))
+        {
             return Ok(());
         }
         let world = self.world().await?;
@@ -852,7 +877,9 @@ impl Core {
         self.must_endpoint(endpoint).await?;
         let (created, expires) = Self::check_envelope(message)?;
         let id = message["id"].as_str().unwrap_or_default().to_owned();
-        let sender = self.proxy_for(&message["from"]).await?;
+        let sender = self
+            .proxy_for(&message["from"], !message["via"].is_null())
+            .await?;
         let had = !self
             .store
             .all(
@@ -928,7 +955,7 @@ impl Core {
         let opt = |v: &Value| v.as_str().map_or(SqlValue::Null, sv);
         self.store
             .all(
-                "INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     sv(&id),
                     opt(&message["thread"]),
@@ -945,6 +972,7 @@ impl Core {
                     SqlValue::Int(expires),
                     tty,
                     if require { SqlValue::Int(1) } else { SqlValue::Null },
+                    opt(&message["via"]),
                 ],
             )
             .await?;
@@ -1033,6 +1061,12 @@ impl Core {
         .await;
         Ok(Injected::Admitted(endpoint))
     }
+}
+
+/// the topic a delivered message came through: `^[^#]*#<name>$`
+fn topic_via(via: &str) -> bool {
+    via.split_once('#')
+        .is_some_and(|(_, name)| scp_core::topic::valid_name(name))
 }
 
 /// a message to another account: one recipient, a short body, nothing private or attached

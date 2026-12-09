@@ -133,6 +133,12 @@ const MIGRATION: &[&str] = &[
   )"#,
     r#"CREATE TABLE IF NOT EXISTS peek_turns (id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL, at INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL)"#,
     r#"CREATE INDEX IF NOT EXISTS peek_turns_endpoint ON peek_turns (endpoint, id)"#,
+    r#"CREATE TABLE IF NOT EXISTS topics (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, tree TEXT, access TEXT NOT NULL, grp TEXT, publish TEXT NOT NULL, retain INTEGER NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, last_at INTEGER)"#,
+    r#"CREATE TABLE IF NOT EXISTS topic_members (topic TEXT NOT NULL, endpoint TEXT NOT NULL, publish INTEGER NOT NULL, added_by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint))"#,
+    r#"CREATE TABLE IF NOT EXISTS topic_subs (topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint))"#,
+    r#"CREATE INDEX IF NOT EXISTS topic_subs_endpoint ON topic_subs (endpoint)"#,
+    r#"CREATE TABLE IF NOT EXISTS topic_retained (topic TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (topic, seq))"#,
+    r#"CREATE INDEX IF NOT EXISTS topic_retained_message ON topic_retained (message_id)"#,
     r#"CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END"#,
     AUDIT_NO_DELETE,
 ];
@@ -307,6 +313,8 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             ("sender_tty", "INTEGER"),
             ("require_reply", "INTEGER"),
             ("link_parent", "TEXT"),
+            ("via", "TEXT"),
+            ("topic_seq", "INTEGER"),
         ],
         &columns(store, "messages").await?,
     )

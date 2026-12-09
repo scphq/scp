@@ -389,6 +389,10 @@ impl Core {
         if !params.contains_key("since") {
             rows.reverse();
         }
+        let entries = match &seen {
+            Some(_) => self.all_topics().await?,
+            None => Vec::new(),
+        };
         let mut values = Vec::new();
         for row in rows {
             if let Some((world, shown)) = &seen {
@@ -400,6 +404,12 @@ impl Core {
                 if !listed
                     || mentions_hidden(world, shown, &reference)
                     || mentions_hidden(world, shown, &detail)
+                    || crate::topics::names_hidden(
+                        world,
+                        &entries,
+                        viewer.unwrap_or_default(),
+                        &json!([reference, detail]).to_string(),
+                    )
                 {
                     continue;
                 }

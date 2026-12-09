@@ -164,6 +164,7 @@ impl Core {
                 &[s(name), s(endpoint)],
             )
             .await?;
+        self.prune_topics().await?;
         let Some(row) = self.by_id(endpoint).await? else {
             return Ok(());
         };

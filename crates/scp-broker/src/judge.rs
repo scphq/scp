@@ -131,7 +131,9 @@ impl Core {
         let mut targets = Vec::new();
         for value in addresses {
             let value = value.trim();
-            let rows = if value.starts_with("group:") || value == "tree:children" {
+            let rows = if scp_core::topic::is_topic(value) {
+                self.topic_reach(sender, value, unverified).await?
+            } else if value.starts_with("group:") || value == "tree:children" {
                 self.expand(sender, value, parent.as_ref()).await?
             } else {
                 let row = self.lookup(value).await?;

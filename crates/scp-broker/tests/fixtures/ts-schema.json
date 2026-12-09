@@ -235,6 +235,48 @@
   },
   {
     "type": "index",
+    "name": "sqlite_autoindex_topic_members_1",
+    "tbl_name": "topic_members",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_topic_retained_1",
+    "tbl_name": "topic_retained",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_topic_subs_1",
+    "tbl_name": "topic_subs",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_topics_1",
+    "tbl_name": "topics",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_topics_2",
+    "tbl_name": "topics",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "topic_retained_message",
+    "tbl_name": "topic_retained",
+    "sql": "CREATE INDEX topic_retained_message ON topic_retained (message_id)"
+  },
+  {
+    "type": "index",
+    "name": "topic_subs_endpoint",
+    "tbl_name": "topic_subs",
+    "sql": "CREATE INDEX topic_subs_endpoint ON topic_subs (endpoint)"
+  },
+  {
+    "type": "index",
     "name": "tree_events_tree",
     "tbl_name": "tree_events",
     "sql": "CREATE INDEX tree_events_tree ON tree_events (tree, at)"
@@ -273,7 +315,7 @@
     "type": "table",
     "name": "endpoints",
     "tbl_name": "endpoints",
-    "sql": "CREATE TABLE endpoints (\n    id TEXT PRIMARY KEY,\n    handle TEXT NOT NULL UNIQUE,\n    kind TEXT NOT NULL,\n    harness TEXT,\n    model TEXT,\n    cwd TEXT,\n    parent TEXT,\n    labels TEXT NOT NULL DEFAULT '{}',\n    status_state TEXT,\n    status_note TEXT,\n    token_hash TEXT,\n    connections INTEGER NOT NULL DEFAULT 0,\n    last_seen INTEGER,\n    last_received_at INTEGER,\n    last_received_hop INTEGER,\n    created_at INTEGER NOT NULL,\n    session TEXT,\n    hook_seen INTEGER,\n    hook_ended INTEGER,\n    process TEXT,\n    stop_blocks INTEGER\n  , tree TEXT, parent_ep TEXT, parent_addr TEXT, depth INTEGER, rules TEXT, caps TEXT, title TEXT, reset_at INTEGER, spawned_at INTEGER, peek TEXT, pushes INTEGER, prompts INTEGER, briefed INTEGER, introduced INTEGER, directive_holds INTEGER, harness_session TEXT, harness_origin TEXT, harness_transcript TEXT, title_auto TEXT, title_turn INTEGER, tldr_turn INTEGER, named INTEGER, linked INTEGER, wake TEXT, wakers INTEGER NOT NULL DEFAULT 0, waker_left INTEGER, hibernate TEXT, wake_ref TEXT, hibernated_at INTEGER, wake_tried INTEGER, wake_fails INTEGER NOT NULL DEFAULT 0, wake_note TEXT, wake_eta INTEGER, wake_declined TEXT, declined_message TEXT, declined_from TEXT, hold_ref TEXT, wake_ticket TEXT, wake_tickets TEXT, mail_at INTEGER, revive TEXT)"
+    "sql": "CREATE TABLE endpoints (\n    id TEXT PRIMARY KEY,\n    handle TEXT NOT NULL UNIQUE,\n    kind TEXT NOT NULL,\n    harness TEXT,\n    model TEXT,\n    cwd TEXT,\n    parent TEXT,\n    labels TEXT NOT NULL DEFAULT '{}',\n    status_state TEXT,\n    status_note TEXT,\n    token_hash TEXT,\n    connections INTEGER NOT NULL DEFAULT 0,\n    last_seen INTEGER,\n    last_received_at INTEGER,\n    last_received_hop INTEGER,\n    created_at INTEGER NOT NULL,\n    session TEXT,\n    hook_seen INTEGER,\n    hook_ended INTEGER,\n    process TEXT,\n    stop_blocks INTEGER\n  , tree TEXT, parent_ep TEXT, parent_addr TEXT, link_under TEXT, surface TEXT, depth INTEGER, rules TEXT, caps TEXT, title TEXT, reset_at INTEGER, spawned_at INTEGER, peek TEXT, pushes INTEGER, prompts INTEGER, briefed INTEGER, introduced INTEGER, directive_holds INTEGER, harness_session TEXT, harness_origin TEXT, harness_transcript TEXT, title_auto TEXT, title_turn INTEGER, tldr_turn INTEGER, named INTEGER, linked INTEGER, wake TEXT, wakers INTEGER NOT NULL DEFAULT 0, waker_left INTEGER, hibernate TEXT, wake_ref TEXT, hibernated_at INTEGER, wake_tried INTEGER, wake_fails INTEGER NOT NULL DEFAULT 0, wake_note TEXT, wake_eta INTEGER, wake_declined TEXT, declined_message TEXT, declined_from TEXT, hold_ref TEXT, wake_ticket TEXT, wake_tickets TEXT, mail_at INTEGER, revive TEXT)"
   },
   {
     "type": "table",
@@ -303,7 +345,7 @@
     "type": "table",
     "name": "messages",
     "tbl_name": "messages",
-    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT)"
+    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT, via TEXT, topic_seq INTEGER)"
   },
   {
     "type": "table",
@@ -346,6 +388,30 @@
     "name": "sqlite_sequence",
     "tbl_name": "sqlite_sequence",
     "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+  },
+  {
+    "type": "table",
+    "name": "topic_members",
+    "tbl_name": "topic_members",
+    "sql": "CREATE TABLE topic_members (topic TEXT NOT NULL, endpoint TEXT NOT NULL, publish INTEGER NOT NULL, added_by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint))"
+  },
+  {
+    "type": "table",
+    "name": "topic_retained",
+    "tbl_name": "topic_retained",
+    "sql": "CREATE TABLE topic_retained (topic TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (topic, seq))"
+  },
+  {
+    "type": "table",
+    "name": "topic_subs",
+    "tbl_name": "topic_subs",
+    "sql": "CREATE TABLE topic_subs (topic TEXT NOT NULL, endpoint TEXT NOT NULL, cursor INTEGER NOT NULL, muted INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (topic, endpoint))"
+  },
+  {
+    "type": "table",
+    "name": "topics",
+    "tbl_name": "topics",
+    "sql": "CREATE TABLE topics (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, tree TEXT, access TEXT NOT NULL, grp TEXT, publish TEXT NOT NULL, retain INTEGER NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, last_at INTEGER)"
   },
   {
     "type": "table",
