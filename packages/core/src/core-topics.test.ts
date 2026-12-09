@@ -22,3 +22,26 @@ test("a publish refuses a subscriber its judge did not admit and delivers to the
   expect(relay.inbox(b).map((m) => m.body.text)).toEqual(["judged"])
   expect(relay.inbox(c)).toEqual([])
 })
+
+test("a subscribe whose replay fails part way leaves no subscription and no delivery", () => {
+  const db = new Database(":memory:")
+  let left = Infinity
+  const sql = {
+    all: <T>(query: string, ...params: (string | number | null)[]) => {
+      if (query.startsWith("INSERT INTO deliveries") && left-- <= 0) throw new Error("disk full")
+      return db.query(query).all(...params) as T[]
+    },
+  }
+  const relay = new RelayCore(sql, { hash: (v) => v, transaction: (fn) => db.transaction(fn)() })
+  relay.migrate()
+  const a = relay.claim({ handle: "a" }).endpoint.id
+  const b = relay.claim({ handle: "b" }).endpoint.id
+  relay.topicCreate({ kind: "endpoint", id: a, auth: "session" }, { topic: "local/#t", open: "org", retain: 2 })
+  for (const body of ["one", "two"]) relay.publish(a, { to: "local/#t", body })
+  left = 1
+  expect(() => relay.subscribe(b, { topic: "local/#t", replay: true })).toThrow("disk full")
+  expect(relay.topics(b).topics).toMatchObject([{ subscribers: 1, subscribed: false }])
+  expect(relay.inbox(b)).toEqual([])
+  left = Infinity
+  expect(relay.subscribe(b, { topic: "local/#t", replay: true })).toMatchObject({ replayed: 2 })
+})

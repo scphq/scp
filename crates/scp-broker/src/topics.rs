@@ -20,6 +20,8 @@ use crate::world::{World, is_gone};
 
 /// rows one batched statement names, well under the engines' bound-parameter cap
 const BATCH: usize = 200;
+/// how old an endpoint's mail watermark may get before a publish moves it: each move re-reads the endpoint's cached row
+const MAILED_MS: i64 = 1000;
 
 fn s(value: impl Into<String>) -> SqlValue {
     SqlValue::Text(value.into())
@@ -1280,21 +1282,30 @@ impl Core {
             .collect();
         let mut full = HashSet::new();
         for rows in recipients.chunks(BATCH) {
-            let mut values: Vec<SqlValue> = rows.iter().map(|row| s(row_id(row))).collect();
-            values.push(SqlValue::Int(now));
+            let ids: Vec<SqlValue> = rows.iter().map(|row| s(row_id(row))).collect();
             for row in self
                 .store
                 .all(
                     &format!(
-                        "SELECT endpoint, COUNT(*) AS n FROM deliveries WHERE endpoint IN ({}) AND acked_at IS NULL AND expires_at > ? GROUP BY endpoint",
-                        marks(rows.len(), "?")
+                        "SELECT endpoint, COUNT(*) AS n FROM deliveries WHERE endpoint IN ({}) AND acked_at IS NULL GROUP BY endpoint",
+                        marks(ids.len(), "?")
                     ),
-                    &values,
+                    &ids,
                 )
                 .await?
             {
-                if integer(&row, "n").unwrap_or(0) >= LIMITS.inbox_max as i64 {
-                    full.insert(text(&row, "endpoint").unwrap_or_default().to_owned());
+                let max = LIMITS.inbox_max as i64;
+                let id = text(&row, "endpoint").unwrap_or_default();
+                if integer(&row, "n").unwrap_or(0) >= max
+                    && self
+                        .count(
+                            "SELECT COUNT(*) AS n FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ?",
+                            &[s(id), SqlValue::Int(now)],
+                        )
+                        .await?
+                        >= max
+                {
+                    full.insert(id.to_owned());
                 }
             }
         }
@@ -1311,7 +1322,7 @@ impl Core {
         Ok(refusals)
     }
 
-    /// one delivery per recipient, in their order, with the seq of each
+    /// one delivery per recipient, in their order, with the seq of each; pair events only while a pair limit reads them
     async fn insert_deliveries(
         &self,
         message: &str,
@@ -1320,6 +1331,14 @@ impl Core {
         expires: i64,
         now: i64,
     ) -> Result<HashMap<String, i64>, RpcError> {
+        let paired = [
+            "pairBurst",
+            "pairPerMinute",
+            "pairPerHour",
+            "pingPongAlternations",
+        ]
+        .iter()
+        .any(|limit| self.rate(limit).is_some());
         let mut seqs = HashMap::new();
         for rows in recipients.chunks(BATCH) {
             let ids: Vec<SqlValue> = rows.iter().map(|row| s(row_id(row))).collect();
@@ -1342,23 +1361,31 @@ impl Core {
                     integer(&row, "seq").unwrap_or(0),
                 );
             }
-            self.store
-                .all(
-                    &format!("INSERT INTO pair_events (from_ep, to_ep, at) VALUES {values}"),
-                    &each(s(from), now),
-                )
-                .await?;
+            if paired {
+                self.store
+                    .all(
+                        &format!("INSERT INTO pair_events (from_ep, to_ep, at) VALUES {values}"),
+                        &each(s(from), now),
+                    )
+                    .await?;
+            }
             let mut mailed = vec![SqlValue::Int(now)];
-            mailed.extend(ids);
-            self.store
-                .all(
-                    &format!(
-                        "UPDATE endpoints SET mail_at = ? WHERE id IN ({})",
-                        marks(rows.len(), "?")
-                    ),
-                    &mailed,
-                )
-                .await?;
+            mailed.extend(
+                rows.iter()
+                    .filter(|row| integer(row, "mail_at").is_none_or(|at| at <= now - MAILED_MS))
+                    .map(|row| s(row_id(row))),
+            );
+            if mailed.len() > 1 {
+                self.store
+                    .all(
+                        &format!(
+                            "UPDATE endpoints SET mail_at = ? WHERE id IN ({})",
+                            marks(mailed.len() - 1, "?")
+                        ),
+                        &mailed,
+                    )
+                    .await?;
+            }
         }
         Ok(seqs)
     }
@@ -1418,8 +1445,17 @@ impl Core {
             _ => Origin::default(),
         };
         let sender = self.must_endpoint(&from).await?;
-        let reach = self.topic_reach(&sender, named, origin.unverified).await?;
-        if self.audience.is_none() {
+        let world = self.world().await?;
+        self.seen_topic(&world, &sender, params.get("topic"))
+            .await?;
+        if self.audience.is_none()
+            && self
+                .judge
+                .policy
+                .as_ref()
+                .is_some_and(|p| p["mode"] != "off")
+        {
+            let reach = self.topic_reach(&sender, named, origin.unverified).await?;
             self.audience = Some(reach.iter().map(|row| row_id(row).to_owned()).collect());
         }
         let result = self.judged_send(&from, &send, origin).await?;
@@ -1721,7 +1757,13 @@ impl Core {
         })
         .await?;
         for row in &accepted {
-            self.delivered(row_id(row)).await;
+            let id = row_id(row);
+            self.state.wake(id);
+            if text(row, "status_state") == Some("done") {
+                self.delivered(id).await;
+            } else if crate::wake::broker_wakes(row) {
+                self.wakers.kick(id);
+            }
         }
         let to: Vec<String> = accepted.iter().map(|row| address(row)).collect();
         self.notify_watchers(json!({"type": "message", "id": result["id"], "thread": result["thread"], "kind": kind, "from": address(&sender), "to": to, "hop": hop, "via": named}))

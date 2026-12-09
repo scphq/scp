@@ -265,6 +265,33 @@ describe.each(targetNames)("%s hub topics", (name) => {
     });
   });
 
+  test("a subscriber moved out of the owner's tree and back stays unsubscribed", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const child = { tree: "boss", parent_ep: "boss", depth: 1 };
+      const a = await bridge("a", [view("boss"), view("w", child)]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#tree`, open: "tree" });
+      await topic(a, "w", "subscribe", { topic: `${account}/#tree` });
+      await a.result("mirror", { endpoints: [view("w")], full: false });
+      await a.result("mirror", { endpoints: [view("w", child)], full: false });
+      expect((await topic(a, "boss", "topics", { topic: `${account}/#tree` })).topics).toMatchObject([{ subscribers: 1 }]);
+    });
+  });
+
+  test("a verified human's retained publish replays to an endpoint whose rules leave out everyone but the human", async () => {
+    await fixture(target, async ({ account, token, bridge }) => {
+      const a = await bridge("a", [view("w", { rules: { in: ["ep:nobody"] } })]);
+      const human = await Wire.connect(target.url, token);
+      try {
+        await human.hello({ machine: "desk", human: true, tty: true });
+        await human.result("topic_create", { topic: `${account}/#orders`, open: "org", retain: 2 });
+        await human.result("publish", { topic: `${account}/#orders`, body: "go" });
+        expect(await topic(a, "w", "subscribe", { topic: `${account}/#orders`, replay: true })).toMatchObject({ replayed: 1 });
+      } finally {
+        await human.close();
+      }
+    });
+  });
+
   test("a topic delivery carries no relation, and an agent client's log shows no topic it may not see", async () => {
     await fixture(target, async ({ account, token, bridge }) => {
       const a = await bridge("a", [view("boss"), view("w", { tree: "boss", parent_ep: "boss", depth: 1 })]);

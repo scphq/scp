@@ -16,6 +16,9 @@ impl AccountHub {
                 if result.is_ok() && self.mirrored_full {
                     self.handshakes.remove(id);
                 }
+                if result.is_ok() && self.topics {
+                    self.topics_prune().await?;
+                }
                 result
             }
             "topic_forward" if self.topics => {

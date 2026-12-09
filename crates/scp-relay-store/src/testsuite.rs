@@ -2348,6 +2348,22 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
         BTreeSet::from(["s1", "s2", "s3"])
     );
     assert_eq!(s.xinbox_meta(a).await.unwrap(), held);
+    let half = |endpoint: &str| XInbox {
+        id: "x9".into(),
+        client_id: format!("half-{endpoint}"),
+        ..inbox(endpoint)
+    };
+    let lost = Message {
+        id: "x9".into(),
+        ..cross.clone()
+    };
+    assert!(
+        s.xinsert_many(a, lost, vec![half("s1"), half("nobody")])
+            .await
+            .is_err()
+    );
+    assert!(s.message(a, "x9").await.unwrap().is_none());
+    assert_eq!(s.xinbox(a).await.unwrap(), held);
     assert_eq!(
         s.local_unread_counts(a, &["s1".into(), "s2".into()], 0)
             .await

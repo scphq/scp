@@ -297,6 +297,27 @@ impl AccountHub {
         view
     }
 
+    /// Drops the subscriptions of every topic that a mirror's change of placement ended.
+    pub(super) async fn topics_prune(&self) -> Result<()> {
+        let topics = self.store.topics(&self.account_id).await?;
+        if topics.is_empty() {
+            return Ok(());
+        }
+        let rows = self.endpoints().await?;
+        let machines = self.store.machines(&self.account_id).await?;
+        let mut changes = HubWrite::default();
+        for topic in topics {
+            if let Some(mut t) = self.topic_load(&topic.name).await? {
+                self.topic_prune(&mut t, &rows, &machines, &mut changes)
+                    .await?;
+            }
+        }
+        if !changes.topic_subs.is_empty() {
+            self.store.hub_write(&self.account_id, changes).await?;
+        }
+        Ok(())
+    }
+
     /// The subscriptions the topic no longer admits, muted ones too: removed from `t` and added to `changes`.
     async fn topic_prune(
         &self,
@@ -820,7 +841,10 @@ impl AccountHub {
             let Some(sender) = rows.iter().find(|r| r.id == message.from_ep) else {
                 continue;
             };
-            if !topic_scope(sender, row, rows, false, &bridges) {
+            let verified = sender.kind == "human"
+                && serde_json::from_str::<Value>(&message.envelope)
+                    .is_ok_and(|e| e["from"]["claims"]["tty"] == true);
+            if !topic_scope(sender, row, rows, verified, &bridges) {
                 continue;
             }
             if self
@@ -1095,10 +1119,12 @@ impl AccountHub {
             let Some(row) = by_id.get(sub.endpoint.as_str()).copied() else {
                 continue;
             };
-            if topic_scope(&sender, row, &rows, verified, &bridges) {
-                reachable.push(row);
-            } else {
+            if !topic_scope(&sender, row, &rows, verified, &bridges) {
                 refusals.push((row.clone(), "not_found".to_owned()));
+            } else if self.audience.as_ref().is_some_and(|a| !a.contains(&row.id)) {
+                refusals.push((row.clone(), "judge_refused".to_owned()));
+            } else {
+                reachable.push(row);
             }
         }
         let verdicts = self
@@ -1270,6 +1296,9 @@ impl AccountHub {
         method: &str,
         p: &Value,
     ) -> Result<Option<xacct::Dispatch>> {
+        if method != "topic_forward" && !topic_method(method) {
+            return Ok(None);
+        }
         let rows = self.endpoints().await?;
         let (sender, method, params) = if conn.role == "bridge" && method == "topic_forward" {
             let from = string(p, "from");
@@ -1312,7 +1341,6 @@ impl AccountHub {
         self.xtopic_step(&sender, &method, &params).await
     }
 
-    /// `topics` for the hub's observers: every topic, as the human sees them.
     /// Every topic with its newest retained messages' sender, kind, size and time, for a dashboard.
     pub(super) async fn topic_board(&self) -> Result<Value> {
         if !self.topics {
@@ -1346,6 +1374,7 @@ impl AccountHub {
         }
         Ok(json!({"topics":topics}))
     }
+    /// `topics` for the hub's observers: every topic, as the human sees them.
     pub(super) async fn topics_observed(&self, p: &Value) -> Result<Value> {
         let rows = self.endpoints().await?;
         let now = crate::now_ms();

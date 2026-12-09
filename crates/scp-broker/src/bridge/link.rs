@@ -2253,6 +2253,54 @@ mod tests {
         core
     }
 
+    #[tokio::test]
+    async fn a_forwarded_publish_takes_the_hop_its_sender_has_once_the_outbox_is_sent() {
+        let mut core = core().await;
+        core.store
+            .all("INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('ep', 'ep', 'agent', 0)", &[])
+            .await
+            .unwrap();
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        let (writer, mut sent) = mpsc::unbounded_channel();
+        {
+            let mut link = bridge.link();
+            link.writer = Some(writer);
+            link.connected = true;
+            link.flushing = true;
+        }
+        let core: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
+        let job = crate::bridge::HubJob::Topic {
+            bridge: bridge.clone(),
+            request: json!({"from": "ep", "method": "publish"}),
+            then: crate::bridge::TopicAnswer::Published {
+                from: "ep".into(),
+                params: Map::new(),
+            },
+        };
+        let shared = core.clone();
+        let publishing = tokio::spawn(async move { job.finish(&shared, Value::Null).await });
+        tokio::time::sleep(FLUSH_POLL * 3).await;
+        assert!(sent.try_recv().is_err());
+        core.lock()
+            .await
+            .store
+            .all(
+                "UPDATE endpoints SET last_received_at = ?, last_received_hop = 4 WHERE id = 'ep'",
+                &[crate::store::SqlValue::Int(now_ms())],
+            )
+            .await
+            .unwrap();
+        bridge.link().flushing = false;
+        let frame = sent.recv().await.unwrap();
+        let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(frame["method"], "topic_forward");
+        assert_eq!(frame["params"]["hop_floor"], 5);
+        publishing.abort();
+    }
+
     fn agents(range: std::ops::Range<usize>) -> Vec<Value> {
         range
             .map(|i| json!({"address": format!("local/a{i}"), "kind": "agent", "harness": "cli", "presence": "online", "tree": format!("a{i}"), "parent_ep": null, "depth": 0}))

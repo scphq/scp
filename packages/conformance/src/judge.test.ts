@@ -24,6 +24,7 @@ function judgeModel() {
         await Bun.sleep(15000);
         return content("hold", ["private"]);
       }
+      if (body.includes("STUB-PAUSE")) await Bun.sleep(1500);
       if (body.includes("STUB-BROKEN")) return new Response("unavailable", { status: 503 });
       if (body.includes("STUB-MALFORMED")) return Response.json({ choices: [{ message: { content: "no verdict in here" } }] });
       if (body.includes("STUB-HOLD")) return content("hold", ["private"]);
@@ -131,6 +132,52 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
       await waitFor(() => bodies(peer).includes("to all STUB-HOLD"), "the contact subscriber's delivery");
     });
   });
+
+  (name === "hosted" ? test.skip : test)(
+    "a judged publish refuses a late subscriber, repeats its settled counts, and its judge rows follow the topic",
+    async () => {
+      await judged(name, async ({ target, connect, model }) => {
+        const bridge = async (account: string, machine: string, handles: string[]) => {
+          const wire = await connect(account);
+          await wire.hello({ machine, bridge: true, topics: true });
+          await wire.result("mirror", { endpoints: handles.map((handle) => view(handle)), full: true });
+          await wire.result("subscribe", { after: 0 });
+          return wire;
+        };
+        const source = await bridge("acme", "gamma", ["source"]);
+        const local = await bridge("acme", "delta", ["local", "late"]);
+        const peer = await bridge("peer", "far", ["reader"]);
+        await target.contact("invite", "acme", "peer");
+        await target.contact("accept", "peer", "acme");
+        type Result = SendResult & { reached: number; refused: number };
+        const call = (wire: Wire, from: string, method: string, params: object) => wire.result<Result>("topic_forward", { from, method, params });
+        await call(source, "source", "topic_create", { topic: "acme/#open", open: "all", subscribe: false });
+        await call(local, "local", "subscribe", { topic: "acme/#open" });
+        await call(peer, "reader", "subscribe", { topic: "acme/#open" });
+        await target.judge("acme", true);
+        const counted = { topic: "acme/#open", body: "counted", client_id: "c1" };
+        const first = await call(source, "source", "publish", counted);
+        expect(first).toMatchObject({ reached: 2, refused: 0 });
+        expect(await call(source, "source", "publish", counted)).toMatchObject({ id: first.id, reached: 2, refused: 0, duplicate: true });
+        const publishing = call(source, "source", "publish", { topic: "acme/#open", body: "slowly STUB-PAUSE" });
+        await waitFor(() => model.seen.some((s) => s.body.includes("STUB-PAUSE")), "the judge to be asked");
+        await call(local, "late", "subscribe", { topic: "acme/#open" });
+        expect(await publishing).toMatchObject({ reached: 2, refused: 1 });
+        await call(source, "source", "topic_create", { topic: "acme/#hush", subscribe: false });
+        await call(source, "source", "topic_add", { topic: "acme/#hush", endpoint: "delta/local" }).catch(() => {});
+        const human = await connect("acme");
+        await human.hello({ machine: "desk", human: true, tty: true });
+        await human.result("topic_add", { topic: "acme/#hush", endpoint: "delta/local" });
+        const held = await call(source, "source", "publish", { topic: "acme/#hush", body: "quiet STUB-HOLD" });
+        await target.review("acme", "release", held.held!.hold_id);
+        await call(source, "source", "publish", { topic: "acme/#open", body: "loud STUB-HOLD" });
+        const agent = await connect("acme");
+        await agent.hello({ machine: "lap", claim: { handle: "cli", harness: "cli" } });
+        expect((await judgeRows(agent)).map((row) => row.detail.topic)).toEqual(["acme/#open"]);
+      });
+    },
+    60000,
+  );
 
   test("a refused hold is never delivered and its sender hears the reason", async () => {
     await judged(name, async ({ target, model, alpha, beta }) => {

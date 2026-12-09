@@ -185,6 +185,8 @@ pub struct AccountHub {
     topics: bool,
     /// a publish's contact deliveries, run once the call that made it returns and the account is released
     topic_fanout: Option<xacct::Fanout>,
+    /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
+    audience: Option<std::collections::HashSet<String>>,
     wake_options: WakeOptions,
     dashboard: tokio::sync::broadcast::Sender<Value>,
     owner: std::sync::Weak<Mutex<AccountHub>>,
@@ -595,6 +597,7 @@ impl Hub {
                         wake_options: self.wake_options.clone(),
                         topics: self.topics,
                         topic_fanout: None,
+                        audience: None,
                         owner: owner.clone(),
                         dashboard: tokio::sync::broadcast::channel(256).0,
                         judge: judge::gate(&self.limits, self.judge.as_deref()),

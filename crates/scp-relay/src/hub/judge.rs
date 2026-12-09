@@ -164,6 +164,13 @@ fn fingerprint(p: &Value) -> String {
 fn held_result(id: &str, p: &Value) -> Value {
     json!({"id":id,"thread":p.get("thread").and_then(Value::as_str).unwrap_or(""),"hop":0,"deliveries":[],"held":{"hold_id":id,"side":"local"}})
 }
+/// The topic a publish goes to, recorded in its judge rows so only those who may see it are shown them.
+fn topic_of(p: &Value) -> Option<&str> {
+    p["to"]
+        .as_str()
+        .map(str::trim)
+        .filter(|to| scp_core::topic::is_topic(to))
+}
 fn detail(verdict: &Verdict, body: &str, to: &[String]) -> Value {
     let mut detail = json!({"side":"local","boundary":BOUNDARY,"prompt_version":verdict.prompt_version,"categories":verdict.categories,"sha256":hash(body),"verdict":verdict.verdict,"source":verdict.source,"reason":verdict.reason,"to":to});
     if let Some(model) = &verdict.model {
@@ -183,6 +190,9 @@ fn stored_detail(hold: &Hold) -> Result<Value> {
     let mut detail = json!({"side":"local","boundary":verdict["boundary"],"prompt_version":verdict["prompt_version"],"categories":verdict["categories"],"sha256":params["sha256"].as_str().map(str::to_owned).unwrap_or_else(||hash(params["body"].as_str().unwrap_or(""))),"verdict":verdict["verdict"],"to":verdict["to"]});
     if let Some(model) = verdict.get("model") {
         detail["model"] = model.clone();
+    }
+    if let Some(topic) = topic_of(&params) {
+        detail["topic"] = json!(topic);
     }
     Ok(detail)
 }
@@ -372,7 +382,7 @@ impl AccountHub {
             Ok(()) if p["to"].as_str().is_some_and(scp_core::topic::is_topic) => self
                 .topic_audience(&sender, &p["to"], &rows, sender.kind == "human" && c.tty)
                 .await
-                .map(|audience| (None, Vec::new(), audience)),
+                .map(|reach| (None, Vec::new(), self.first_audience(reach))),
             Ok(()) => self.send_targets(c, from, p, kind, &sender, &rows).await,
             Err(e) => Err(e),
         };
@@ -422,6 +432,9 @@ impl AccountHub {
             ));
         }
         let mut detail = detail(&verdict, body, &to);
+        if let Some(topic) = topic_of(p) {
+            detail["topic"] = json!(topic);
+        }
         match verdict.verdict.as_str() {
             "refuse" => {
                 self.judge_audit("judge_refuse", from, None, detail).await?;
@@ -555,7 +568,27 @@ impl AccountHub {
         Ok(None)
     }
 
-    async fn judge_remember(&self, from: &str, p: &Value, result: &Value) -> Result<()> {
+    /// The judged audience of a publish: what its first round read, of which later rounds judge only those still reached.
+    fn first_audience(&mut self, mut reach: Vec<Endpoint>) -> Vec<Endpoint> {
+        let first = self
+            .audience
+            .get_or_insert_with(|| reach.iter().map(|e| e.id.clone()).collect());
+        reach.retain(|e| first.contains(&e.id));
+        reach
+    }
+
+    /// Keeps a judged send's result under its client_id; one whose contact deliveries are still to run keeps it once they settle.
+    async fn judge_remember(&mut self, from: &str, p: &Value, result: &Value) -> Result<()> {
+        if let Some(fanout) = &mut self.topic_fanout
+            && result["duplicate"] != true
+        {
+            fanout.judged = Some(p.clone());
+            return Ok(());
+        }
+        self.judge_keep(from, p, result).await
+    }
+
+    pub(super) async fn judge_keep(&self, from: &str, p: &Value, result: &Value) -> Result<()> {
         if let Some(client_id) = p.get("client_id").and_then(Value::as_str)
             && result["duplicate"] != true
         {
