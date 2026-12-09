@@ -158,6 +158,8 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("tree", "TEXT"),
     ("parent_ep", "TEXT"),
     ("parent_addr", "TEXT"),
+    ("link_under", "TEXT"),
+    ("surface", "TEXT"),
     ("depth", "INTEGER"),
     ("rules", "TEXT"),
     ("caps", "TEXT"),
@@ -204,8 +206,6 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("mirrored_presence", "TEXT"),
     ("waking_until", "INTEGER"),
     ("mirrored_active", "INTEGER"),
-    ("link_under", "TEXT"),
-    ("surface", "TEXT"),
 ];
 
 fn error(message: impl std::fmt::Display) -> StoreError {
