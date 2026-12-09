@@ -134,6 +134,27 @@ pub(super) struct Pending {
     machine: String,
     redacted: Option<Redacted>,
 }
+/// Cross-account mail by endpoint, with what admission counts for one sending account.
+#[derive(Default)]
+struct XMail {
+    peer: String,
+    rows: HashMap<String, Vec<XInbox>>,
+    seqs: std::collections::HashSet<i64>,
+    clients: std::collections::HashSet<String>,
+    times: Vec<i64>,
+    local: HashMap<String, i64>,
+    stored: u64,
+}
+impl XMail {
+    fn add(&mut self, x: XInbox) {
+        self.seqs.insert(x.seq);
+        if x.from_account == self.peer {
+            self.times.push(x.at);
+            self.clients.insert(x.client_id.clone());
+        }
+        self.rows.entry(x.endpoint.clone()).or_default().push(x);
+    }
+}
 struct Target {
     account: String,
     machine: String,
@@ -833,18 +854,25 @@ impl AccountHub {
         target: &Endpoint,
         bytes: usize,
     ) -> Result<()> {
-        let inbox = self.store.xinbox(&self.account_id).await?;
-        let stored = self.store.stored_bytes(&self.account_id).await?;
-        self.xadmit_in(&inbox, stored, peer, c, msg, target, bytes)
-            .await
+        let mut mail = self.xmail(peer).await?;
+        self.xadmit_in(&mut mail, c, msg, target, bytes).await
     }
-    /// `xadmit` against an inbox and a stored size already read, as one topic delivery reads them once for all its subscribers.
-    #[allow(clippy::too_many_arguments)]
+    /// The account's cross-account mail as admission reads it, for messages from `peer`.
+    async fn xmail(&self, peer: &str) -> Result<XMail> {
+        let mut mail = XMail {
+            peer: peer.into(),
+            stored: self.store.stored_bytes(&self.account_id).await?,
+            ..XMail::default()
+        };
+        for x in self.store.xinbox(&self.account_id).await? {
+            mail.add(x);
+        }
+        Ok(mail)
+    }
+    /// `xadmit` against mail already read, as one topic delivery reads it once for all its subscribers.
     async fn xadmit_in(
         &self,
-        inbox: &[XInbox],
-        stored: u64,
-        peer: &str,
+        mail: &mut XMail,
         c: &Contact,
         msg: &XMessage,
         target: &Endpoint,
@@ -854,6 +882,7 @@ impl AccountHub {
         let (minute, hour, day) =
             xcounters::caps(&self.limits, c.config.limits.as_ref(), msg.limits.as_ref());
         let to = &target.id;
+        let inbox = mail.rows.get(to).map_or(&[][..], Vec::as_slice);
         for (cap, ms, unit) in [(minute, 60_000, "minute"), (hour, 3_600_000, "hour")] {
             if cap == i64::MAX {
                 continue;
@@ -861,10 +890,7 @@ impl AccountHub {
             let times: Vec<_> = inbox
                 .iter()
                 .filter(|x| {
-                    x.from_account == peer
-                        && x.sender == msg.from.address
-                        && x.endpoint == *to
-                        && x.at > now - ms
+                    x.from_account == mail.peer && x.sender == msg.from.address && x.at > now - ms
                 })
                 .map(|x| x.at)
                 .collect();
@@ -879,9 +905,10 @@ impl AccountHub {
             }
         }
         if day != i64::MAX
-            && inbox
+            && mail
+                .times
                 .iter()
-                .filter(|x| x.from_account == peer && x.at >= xcounters::day_start(now))
+                .filter(|at| **at >= xcounters::day_start(now))
                 .count() as i64
                 >= day
         {
@@ -891,11 +918,7 @@ impl AccountHub {
             ));
         }
         if let Some(limit) = self.limits.cap("threadMax")
-            && inbox
-                .iter()
-                .filter(|x| x.endpoint == *to && x.thread == msg.thread)
-                .count() as u64
-                >= limit
+            && inbox.iter().filter(|x| x.thread == msg.thread).count() as u64 >= limit
         {
             return Err(Error::new(
                 "loop_guard",
@@ -906,7 +929,7 @@ impl AccountHub {
             ));
         }
         let cap = self.limits.cap("storedBytes").unwrap_or(u64::MAX);
-        if stored.saturating_add(bytes as u64) > cap {
+        if mail.stored.saturating_add(bytes as u64) > cap {
             return Err(Error::new(
                 "inbox_full",
                 &format!("the receiving account's relay holds its cap of {cap} bytes of messages"),
@@ -915,16 +938,23 @@ impl AccountHub {
         // Include retained unread receipts even when a contact was just revoked.
         let cross = inbox
             .iter()
-            .filter(|x| x.endpoint == *to && !x.acked && x.expires_at > now)
+            .filter(|x| !x.acked && x.expires_at > now)
             .count() as i64;
-        let seqs: std::collections::HashSet<i64> = inbox.iter().map(|x| x.seq).collect();
-        let local = self
-            .store
-            .deliveries(&self.account_id, &target.id, 0)
-            .await?
-            .iter()
-            .filter(|d| d.acked_at.is_none() && d.expires_at > now && !seqs.contains(&d.seq))
-            .count() as i64;
+        let local = if let Some(n) = mail.local.get(to) {
+            *n
+        } else {
+            let n = self
+                .store
+                .deliveries(&self.account_id, to, 0)
+                .await?
+                .iter()
+                .filter(|d| {
+                    d.acked_at.is_none() && d.expires_at > now && !mail.seqs.contains(&d.seq)
+                })
+                .count() as i64;
+            mail.local.insert(to.clone(), n);
+            n
+        };
         if local + cross >= 1000 {
             return Err(Error::new(
                 "inbox_full",
@@ -1654,21 +1684,20 @@ impl AccountHub {
             .filter(|id| !rows.iter().any(|e| &e.id == *id && mirrored(e)))
             .cloned()
             .collect();
-        let envelope_of = |body: &str, address: &str| {
+        let envelope_of = |body: &str| {
             let mut from = json!({"address":msg.from.address,"endpoint":msg.from.address,"user":contact.peer_handle,"auth":"contact","claims":{"harness":msg.from.harness,"model":null},"rel":format!("contact:{}",contact.peer_handle),"account":contact.peer_handle});
             if let Some(m) = &msg.from.machine {
                 from["machine"] = json!(m);
             }
-            let _ = address;
             json!({"id":msg.id,"thread":msg.thread,"reply_to":null,"kind":msg.kind,"from":from,"to":topic,"body":{"text":body,"mime":"text/markdown"},"data_class":"public","attachments":[],"hop":msg.hop,"created_at":iso(msg.created_at),"expires_at":iso(msg.expires_at),"via":topic})
         };
         let (mut reached, mut queued, mut refused) = (0usize, 0usize, 0usize);
         let mut pending: Vec<Endpoint> = Vec::new();
-        let first = envelope_of(&msg.body, "").to_string().len();
-        let mut inbox = self.store.xinbox(&self.account_id).await?;
-        let mut stored = self.store.stored_bytes(&self.account_id).await?;
+        let first = envelope_of(&msg.body).to_string().len();
+        let mut mail = self.xmail(from_account).await?;
+        let by_id: HashMap<&str, &Endpoint> = rows.iter().map(|e| (e.id.as_str(), e)).collect();
         for id in all.iter().collect::<std::collections::BTreeSet<_>>() {
-            let Some(target) = rows.iter().find(|e| &e.id == id && mirrored(e)) else {
+            let Some(target) = by_id.get(id.as_str()).copied().filter(|e| mirrored(e)) else {
                 gone.push(id.clone());
                 refused += 1;
                 continue;
@@ -1682,10 +1711,7 @@ impl AccountHub {
                 continue;
             }
             let client = crate::hash(&format!("{}|{id}", msg.client_id));
-            if inbox
-                .iter()
-                .any(|x| x.from_account == from_account && x.client_id == client)
-            {
+            if mail.clients.contains(&client) {
                 reached += 1;
                 continue;
             }
@@ -1694,15 +1720,7 @@ impl AccountHub {
                 ..msg.clone()
             };
             if self
-                .xadmit_in(
-                    &inbox,
-                    stored,
-                    from_account,
-                    &contact,
-                    &routed,
-                    target,
-                    first,
-                )
+                .xadmit_in(&mut mail, &contact, &routed, target, first)
                 .await
                 .is_err()
             {
@@ -1740,7 +1758,7 @@ impl AccountHub {
             GateVerdict::Redact { body, .. } if body.len() <= 16384 => body,
             _ => return Ok(done(reached, queued, refused + pending.len(), &gone)),
         };
-        let envelope = envelope_of(&body, "");
+        let envelope = envelope_of(&body);
         let encoded = envelope.to_string();
         let now = crate::now_ms();
         let mut landed: Vec<(Endpoint, i64)> = Vec::new();
@@ -1751,15 +1769,7 @@ impl AccountHub {
                 ..msg.clone()
             };
             if self
-                .xadmit_in(
-                    &inbox,
-                    stored,
-                    from_account,
-                    &contact,
-                    &routed,
-                    &target,
-                    encoded.len(),
-                )
+                .xadmit_in(&mut mail, &contact, &routed, &target, encoded.len())
                 .await
                 .is_err()
             {
@@ -1802,9 +1812,9 @@ impl AccountHub {
                 continue;
             }
             self.observe(&target.id, now);
-            stored = stored.saturating_add(encoded.len() as u64);
-            inbox.push(x.clone());
+            mail.stored = mail.stored.saturating_add(encoded.len() as u64);
             landed.push((target, x.seq));
+            mail.add(x);
         }
         let mut batches: std::collections::BTreeMap<
             String,

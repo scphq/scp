@@ -198,11 +198,9 @@ impl AccountHub {
                     .and_then(|v| serde_json::from_str(&v).ok())
                     .unwrap_or_default();
                 let since = now - seconds * 1000;
-                let fanned: usize = published
-                    .iter()
-                    .filter(|(at, _)| *at > since)
-                    .map(|(_, n)| n.saturating_sub(1))
-                    .sum();
+                let recent = published.iter().filter(|(at, _)| *at > since);
+                let publishes = recent.clone().count();
+                let fanned: usize = recent.map(|(_, n)| n).sum();
                 let count = all
                     .iter()
                     .filter(|p| {
@@ -211,7 +209,8 @@ impl AccountHub {
                             && rows.iter().any(|e| e.id == p.to_ep && e.kind != "human")
                     })
                     .count()
-                    .saturating_sub(fanned);
+                    .saturating_sub(fanned)
+                    + publishes;
                 if (count + sends) as u64 > limit {
                     let pause = self.limits.duration("treePauseS", 600);
                     let change = HubWrite {
@@ -372,7 +371,10 @@ impl AccountHub {
         n: usize,
         now: i64,
     ) -> Result<Option<(String, Option<String>)>> {
-        if sender.kind != "agent" || n < 2 {
+        if sender.kind != "agent"
+            || (self.limits.cap("treePerMinute").is_none()
+                && self.limits.cap("treePerHour").is_none())
+        {
             return Ok(None);
         }
         let key = published_key(&tree_key(sender));

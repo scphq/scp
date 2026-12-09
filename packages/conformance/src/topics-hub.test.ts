@@ -378,6 +378,16 @@ describe.each(targetNames)("%s hub topic limits", (name) => {
     });
   }, 30000);
 
+  test("a publish that reaches no one still counts toward its tree's rate", async () => {
+    await limited({ treePerMinute: 2 }, async ({ account, bridge }) => {
+      const a = await bridge("a", [view("boss")]);
+      await topic(a, "boss", "topic_create", { topic: `${account}/#empty`, subscribe: false });
+      for (let i = 0; i < 2; i++) expect(await topic(a, "boss", "publish", { topic: `${account}/#empty`, body: `p${i}` })).toMatchObject({ reached: 0 });
+      const refused = await a.call("topic_forward", { from: "boss", method: "publish", params: { topic: `${account}/#empty`, body: "past" } });
+      expect(refused.error?.data?.code).toBe("loop_guard");
+    });
+  }, 30000);
+
   test("a publish is refused once the account holds its cap of stored bytes", async () => {
     await limited({ storedBytes: 1500 }, async ({ account, bridge }) => {
       const a = await bridge("a", [view("boss")]);

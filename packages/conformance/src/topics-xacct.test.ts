@@ -127,6 +127,33 @@ describe.each(targetNames)("%s topics across accounts", (name) => {
     });
   });
 
+  test("one publish to 100 contact subscribers of one machine arrives whole and keeps its bridge", async () => {
+    await scenario(name, async ({ target, connect }) => {
+      const bridge = async (account: string, machine: string, endpoints: object[]) => {
+        const wire = await connect(account);
+        await wire.hello({ machine, bridge: true, topics: true });
+        await wire.result("mirror", { endpoints, full: true });
+        await wire.result("subscribe", { after: 0 });
+        return wire;
+      };
+      const handles = Array.from({ length: 100 }, (_, i) => `t${i}`);
+      const a = await bridge("a", "alpha", [view("source")]);
+      const b = await bridge(
+        "b",
+        "beta",
+        handles.map((h) => view(h)),
+      );
+      await target.contact("invite", "a", "b");
+      await target.contact("accept", "b", "a");
+      await ok(a, "source", "topic_create", { topic: "a/#burst", open: "all", subscribe: false });
+      for (const h of handles) await ok(b, h, "subscribe", { topic: "a/#burst" });
+      const sent = await ok<Published>(a, "source", "publish", { topic: "a/#burst", body: "burst" });
+      expect(sent).toMatchObject({ reached: 100, queued: 0, refused: 0 });
+      await waitFor(() => (b.notifications("deliver") as Delivered[]).filter((d) => d.message.id === sent.id).length === 100, "every delivery");
+      expect((await b.call("subscribe", { after: 0 })).error).toBeUndefined();
+    });
+  }, 60000);
+
   test("a contact subscription follows the subscriber's id through a rename, and a new agent on the old handle has its own", async () => {
     await scenario(name, async ({ target, connect }) => {
       const bridge = async (account: string, machine: string, endpoints: object[], topics = true) => {

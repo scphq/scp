@@ -2108,6 +2108,11 @@ export class RelayHub {
         this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: ok.target.remote, message: envelope } })
         pushed = true
       }
+      if (!pushed && this.wakeOptions.crossAccount) {
+        const call = this.wakeCall(ok.target.machine)
+        this.machineWake(ok.target.machine, id, envelope, fromAccountId)
+        if (this.wakeCall(ok.target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
+      }
       this.wake(id)
       if (pushed) counts.reached++
       else counts.queued++

@@ -1,6 +1,6 @@
 /**
  * Topic fan-out bench: one hub target, a topic with N subscribers spread over five bridges, then sequential publishes and publishes
- * from concurrent publishers. Reports publish latency, the time until every bridge has every delivery, and refused publishes.
+ * from concurrent publishers. With --contacts the subscribers belong to a contact account. Reports publish latency, the time until every bridge has every delivery, and refused publishes.
  *
  *   SCP_RELAY_BIN=crates/target/release/scp-relay bun packages/conformance/src/bench/topic-fanout.ts --target rust-sqlite
  *   SCP_CONFORMANCE_PG=postgres://... bun packages/conformance/src/bench/topic-fanout.ts --target rust-pg --subscribers 1000
@@ -16,6 +16,7 @@ const { values: opts } = parseArgs({
     publishes: { type: "string", default: "10" },
     publishers: { type: "string", default: "4" },
     rounds: { type: "string", default: "10" },
+    contacts: { type: "boolean", default: false },
   },
 });
 const subscribers = Number(opts.subscribers);
@@ -53,26 +54,36 @@ await target.start({ topicSubscribers: Math.max(1000, subscribers) });
 try {
   const account = `bench-${crypto.randomUUID().slice(0, 8)}`;
   const { token } = await target.mint(account, "member", { device: true });
-  const bridge = async (machine: string, handles: string[]) => {
-    const wire = await Wire.connect(target.url, token);
+  const reader = opts.contacts ? `${account}-peer` : account;
+  const readerToken = opts.contacts ? (await target.mint(reader, "member", { device: true })).token : token;
+  if (opts.contacts) {
+    await target.contact("invite", account, reader);
+    await target.contact("accept", reader, account);
+  }
+  const bridge = async (machine: string, handles: string[], as = token) => {
+    const wire = await Wire.connect(target.url, as);
     await wire.hello({ machine, bridge: true, topics: true });
     for (let i = 0; i < handles.length; i += 500) await wire.result("mirror", { endpoints: handles.slice(i, i + 500).map(view), full: false });
     await wire.result("subscribe", { after: 0 });
     return wire;
   };
   const writers = Number(opts.publishers);
-  const pub = await bridge("pub", Array.from({ length: writers }, (_, i) => `p${i}`));
+  const pub = await bridge(
+    "pub",
+    Array.from({ length: writers }, (_, i) => `p${i}`),
+  );
   const call = (wire: Wire, from: string, method: string, params: object) => wire.call("topic_forward", { from, method, params }, 60_000);
   const topic = `${account}/#bench`;
-  await call(pub, "p0", "topic_create", { topic, open: "org", subscribe: false });
+  await call(pub, "p0", "topic_create", { topic, open: opts.contacts ? "all" : "org", subscribe: false });
   const bridges: Wire[] = [];
   for (let m = 0; m < machines; m++) {
     const handles = Array.from({ length: per }, (_, i) => `s${m}x${i}`);
-    const wire = await bridge(`sub${m}`, handles);
+    const wire = await bridge(`sub${m}`, handles, readerToken);
     for (let i = 0; i < handles.length; i += 50) await Promise.all(handles.slice(i, i + 50).map((h) => call(wire, h, "subscribe", { topic })));
     bridges.push(wire);
   }
-  const delivered = (id: string) => bridges.reduce((n, b) => n + b.frames.filter((f) => f.method === "deliver" && (f.params as { message: { id: string } }).message.id === id).length, 0);
+  const delivered = (id: string) =>
+    bridges.reduce((n, b) => n + b.frames.filter((f) => f.method === "deliver" && (f.params as { message: { id: string } }).message.id === id).length, 0);
   const until = async (id: string, started: number) => {
     const deadline = Date.now() + 60_000;
     while (delivered(id) < per * machines && Date.now() < deadline) await Bun.sleep(5);
@@ -118,6 +129,7 @@ try {
   const wall = performance.now() - startedAll;
   const report = {
     target: opts.target,
+    contacts: opts.contacts,
     subscribers: per * machines,
     publish_ms: { p50: pct(sequential, 50), p95: pct(sequential, 95) },
     all_delivered_ms: { p50: pct(landed, 50), p95: pct(landed, 95) },

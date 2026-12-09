@@ -989,3 +989,91 @@ async fn cross_account_hop_and_thread_guards_are_opt_in() {
         .await;
     assert_eq!(refused["error"]["data"]["code"], "loop_guard");
 }
+
+#[tokio::test]
+async fn a_publish_retry_waits_for_its_contact_deliveries() {
+    let l = linked(None).await;
+    for (account, machine) in [(&l.a, "laptop"), (&l.b, "desk")] {
+        let account = account.lock().await;
+        account
+            .store
+            .put_state(
+                &account.account_id,
+                &format!("topic_machine:{machine}"),
+                Some("true"),
+            )
+            .await
+            .unwrap();
+    }
+    let forward =
+        |method: &str, params: Value| json!({"from":"root","method":method,"params":params});
+    let create = forward(
+        "topic_create",
+        json!({"topic":"acme/#p","open":"all","subscribe":false}),
+    );
+    let r = l
+        .hub
+        .call(&l.a, &l.ai, request(8, "topic_forward", create), false)
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let subscribe = forward("subscribe", json!({"topic":"acme/#p"}));
+    let r = l
+        .hub
+        .call(&l.b, &l.bi, request(8, "topic_forward", subscribe), false)
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let publish = |id: &str| {
+        forward(
+            "publish",
+            json!({"topic":"acme/#p","body":"x","client_id":id}),
+        )
+    };
+    for id in ["settles", "lost"] {
+        let step =
+            l.a.lock()
+                .await
+                .dispatch(&l.ai, "topic_forward", &publish(id), true)
+                .await;
+        let Ok(crate::hub::xacct::Dispatch::Fanout(fanout)) = step else {
+            panic!("the publish has contact deliveries to make");
+        };
+        let retry = l
+            .hub
+            .call(&l.a, &l.ai, request(9, "topic_forward", publish(id)), false)
+            .await;
+        assert_eq!(retry["error"]["data"]["code"], "rate_limited", "{retry}");
+        if id == "settles" {
+            l.hub.fanout(&l.a, *fanout).await.unwrap();
+        } else {
+            let account = l.a.lock().await;
+            let root = account.endpoints().await.unwrap();
+            let root = root.iter().find(|e| e.handle == "root").unwrap();
+            let held = account
+                .store
+                .idempotency(&account.account_id, &root.id, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut result: Value = serde_json::from_str(&held.result).unwrap();
+            result["pending_at"] = json!(crate::now_ms() - 600_001);
+            let changes = HubWrite {
+                idempotency_results: vec![(root.id.clone(), id.into(), result.to_string())],
+                ..HubWrite::default()
+            };
+            account
+                .store
+                .hub_write(&account.account_id, changes)
+                .await
+                .unwrap();
+        }
+        let retry = l
+            .hub
+            .call(&l.a, &l.ai, request(9, "topic_forward", publish(id)), false)
+            .await;
+        let (reached, refused) = if id == "settles" { (1, 0) } else { (0, 1) };
+        assert_eq!(retry["result"]["reached"], reached, "{retry}");
+        assert_eq!(retry["result"]["refused"], refused, "{retry}");
+        assert_eq!(retry["result"]["duplicate"], true, "{retry}");
+        assert!(retry["result"].get("pending_at").is_none(), "{retry}");
+    }
+}

@@ -105,6 +105,33 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
       }
     });
   }, 60000);
+  (name === "hosted" ? test.skip : test)("a released publish reaches the topic's contact subscribers", async () => {
+    await judged(name, async ({ target, connect }) => {
+      const bridge = async (account: string, machine: string, handle: string) => {
+        const wire = await connect(account);
+        await wire.hello({ machine, bridge: true, topics: true });
+        await wire.result("mirror", { endpoints: [view(handle)], full: true });
+        await wire.result("subscribe", { after: 0 });
+        return wire;
+      };
+      const source = await bridge("acme", "gamma", "source");
+      const local = await bridge("acme", "delta", "local");
+      const peer = await bridge("peer", "far", "reader");
+      await target.contact("invite", "acme", "peer");
+      await target.contact("accept", "peer", "acme");
+      const call = (wire: Wire, from: string, method: string, params: object) => wire.result<SendResult>("topic_forward", { from, method, params });
+      await call(source, "source", "topic_create", { topic: "acme/#held", open: "all", subscribe: false });
+      await call(local, "local", "subscribe", { topic: "acme/#held" });
+      await call(peer, "reader", "subscribe", { topic: "acme/#held" });
+      await target.judge("acme", true);
+      const held = await call(source, "source", "publish", { topic: "acme/#held", body: "to all STUB-HOLD" });
+      expect(held.held).toBeDefined();
+      expect((await target.review("acme", "release", held.held!.hold_id)).status).toBe(200);
+      await waitFor(() => bodies(local).includes("to all STUB-HOLD"), "the local subscriber's delivery");
+      await waitFor(() => bodies(peer).includes("to all STUB-HOLD"), "the contact subscriber's delivery");
+    });
+  });
+
   test("a refused hold is never delivered and its sender hears the reason", async () => {
     await judged(name, async ({ target, model, alpha, beta }) => {
       await target.judge("acme", true);
