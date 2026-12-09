@@ -29,6 +29,19 @@ async function fleet(broker: BrokerFixture) {
 }
 
 brokerSuite("broker topics", (start) => {
+  test("a connection without local_addresses reads a topic's endpoints as me/, and the topic as local/# everywhere", async () => {
+    const broker = await start();
+    const legacy = await broker.wire();
+    await legacy.request("hello", { protocol: "scp/1", capabilities: [], claim: { handle: "old", harness: "codex" } });
+    const fresh = await broker.agent("fresh");
+    expect(await legacy.request("topic_create", { topic: "me/#mixed", open: "all" })).toMatchObject({ topic: "local/#mixed", owner: "me/old" });
+    await fresh.request("subscribe", { topic: "local/#mixed" });
+    expect((await fresh.request<{ topics: object[] }>("topics")).topics).toMatchObject([{ topic: "local/#mixed", owner: "local/old" }]);
+    await fresh.request("publish", { topic: "local/#mixed", body: "hi" });
+    const { messages } = await legacy.request<{ messages: object[] }>("inbox");
+    expect(messages).toMatchObject([{ from: { address: "me/fresh" }, to: "local/#mixed", via: "local/#mixed" }]);
+  });
+
   test("hello advertises topics and a send to a topic address is refused", async () => {
     const broker = await start();
     const a = await broker.agent("a");
@@ -51,7 +64,7 @@ brokerSuite("broker topics", (start) => {
     expect(await texts(la)).toEqual([]);
     for (const wire of [main, wa]) {
       const [message] = await inbox(wire);
-      expect(message).toMatchObject({ id: sent.id, via: "local/#news", from: { address: "me/la" }, to: "local/#news", body: { text: "hello all" } });
+      expect(message).toMatchObject({ id: sent.id, via: "local/#news", from: { address: "local/la" }, to: "local/#news", body: { text: "hello all" } });
       expect(message).not.toHaveProperty("relation");
     }
     const [got] = await inbox(wa);
@@ -151,7 +164,7 @@ brokerSuite("broker topics", (start) => {
     const { main, other } = await fleet(broker);
     await main.request("topic_create", { topic: "local/#keep", open: "org" });
     await other.request("subscribe", { topic: "local/#keep" });
-    expect(await other.request("rename", { handle: "renamed" })).toMatchObject({ address: "me/renamed" });
+    expect(await other.request("rename", { handle: "renamed" })).toMatchObject({ address: "local/renamed" });
     await broker.restart();
     const renamed = await placed(broker, "renamed", 900);
     expect(renamed.id).toBe(other.id);
@@ -169,7 +182,7 @@ brokerSuite("broker topics", (start) => {
     expect(await publish(wa, "local/#q", "x")).toMatchObject({ reached: 2, refused: 0 });
     await la.request("rules_set", { in: ["ep:main"] });
     const refused = await publish(wa, "local/#q", "y");
-    expect(refused).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "me/la", code: "not_found" }] });
+    expect(refused).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "local/la", code: "not_found" }] });
     expect(await texts(main)).toEqual(["x", "y"]);
     expect(await texts(la)).toEqual(["x"]);
   });
@@ -185,7 +198,7 @@ brokerSuite("broker topics", (start) => {
     expect(hidden).not.toHaveProperty("refusals");
     await wa.request("subscribe", { topic: "local/#h" });
     const policed = await publish(main, "local/#h", "y");
-    expect(policed).toMatchObject({ reached: 2, refused: 1, refusals: [{ address: "me/la", code: "policy_refused" }] });
+    expect(policed).toMatchObject({ reached: 2, refused: 1, refusals: [{ address: "local/la", code: "policy_refused" }] });
     expect(await texts(wa)).toEqual(["y"]);
     expect(await texts(other)).toEqual(["y"]);
   });
@@ -327,7 +340,7 @@ brokerSuite("broker topics", (start) => {
     expect(await publish(main, "local/#pp", "1")).toMatchObject({ reached: 1 });
     expect(await publish(la, "local/#pp", "2")).toMatchObject({ reached: 1 });
     expect(await publish(main, "local/#pp", "3")).toMatchObject({ reached: 1 });
-    expect(await publish(la, "local/#pp", "4")).toMatchObject({ reached: 0, refused: 1, refusals: [{ address: "me/main", code: "loop_guard" }] });
+    expect(await publish(la, "local/#pp", "4")).toMatchObject({ reached: 0, refused: 1, refusals: [{ address: "local/main", code: "loop_guard" }] });
   });
 
   test("replay is refused while the policy fails to load", async () => {
@@ -384,7 +397,7 @@ brokerSuite("broker topics", (start) => {
     await wa.request("subscribe", { topic: "local/#s" });
     await main.request("send", { to: "la", body: "direct" });
     const sent = await publish(main, "local/#s", "fan", { client_id: "c1" });
-    expect(sent).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "me/la", code: "rate_limited" }] });
+    expect(sent).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "local/la", code: "rate_limited" }] });
     expect(await texts(wa)).toEqual(["fan"]);
     expect(await publish(main, "local/#s", "fan", { client_id: "c1" })).toMatchObject({ id: sent.id, duplicate: true });
     expect(await refusal(publish(main, "local/#s", "other", { client_id: "c1" }))).toBe("invalid_params");
@@ -444,7 +457,7 @@ brokerSuite(
       expect(sent).toMatchObject({ reached: 0, queued: 1, refused: 0 });
       const path = join(broker.target.home, "wake.json");
       await waitFor(() => existsSync(path) && readFileSync(path, "utf8").length > 0, "subscriber woken", 3000);
-      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ endpoint: "me/la", message: { id: sent.id } });
+      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ endpoint: "local/la", message: { id: sent.id } });
     });
   },
   { referenceWakers: true },

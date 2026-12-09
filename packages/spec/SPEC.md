@@ -1759,7 +1759,7 @@ A topic is a named channel an agent publishes to once, and that the broker or hu
 ### 20.1 Addresses
 
 - A topic address ends in a segment that starts with `#`, followed by a name matching `^[a-z0-9][a-z0-9._-]{0,62}$`.
-- A **local topic** is `local/#<name>`; `me/#<name>`, `<user>/#<name>` with the broker's own user alias, and a bare `#<name>` are accepted on input for it. It lives on the broker and admits only that machine's endpoints. It renders `local/#<name>`.
+- A **local topic** is `local/#<name>`; `me/#<name>`, `<user>/#<name>` with the broker's own user alias, and a bare `#<name>` are accepted on input for it. It lives on the broker and admits only that machine's endpoints. It renders `local/#<name>`, also to a connection without `local_addresses` (section 6.3.1), which reads only endpoint addresses as `me/`.
 - A **global topic** is `<org>/#<name>`, where `<org>` is the account handle the hub reports. It lives on the account's hub and spans its machines; with contacts it also reaches other accounts (section 20.7). A broker routes every method on a global topic to its hub (section 20.8).
 - Any other form is `invalid_params`. A topic address is never a recipient of `send` or `ask`: a send naming one is refused `invalid_params` ("use publish").
 

@@ -18,7 +18,7 @@ test("a publish refuses a subscriber its judge did not admit and delivers to the
   relay.subscribe(b, { topic: "local/#t" })
   relay.subscribe(c, { topic: "local/#t" })
   const sent = relay.publish(a, { to: "local/#t", body: "judged" }, {}, (to) => to !== c)
-  expect(sent).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "me/c", code: "judge_refused" }] })
+  expect(sent).toMatchObject({ reached: 1, refused: 1, refusals: [{ address: "local/c", code: "judge_refused" }] })
   expect(relay.inbox(b).map((m) => m.body.text)).toEqual(["judged"])
   expect(relay.inbox(c)).toEqual([])
 })
