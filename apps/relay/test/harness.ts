@@ -56,6 +56,8 @@ export interface RelayOptions {
   outbound?: (request: Request) => Promise<Response>;
   /** a test Worker module in place of `src/index.ts`, exporting the same handler and `OrgHub` */
   entry?: string;
+  /** a static assets directory, bound as ASSETS the way wrangler.jsonc binds it: the Worker runs first */
+  assets?: string;
 }
 
 export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
@@ -80,6 +82,9 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
       ...opts.bindings,
     },
     ...(opts.outbound ? { outboundService: opts.outbound as never } : {}),
+    ...(opts.assets
+      ? { assets: { directory: opts.assets, binding: "ASSETS", routerConfig: { has_user_worker: true, invoke_user_worker_ahead_of_assets: true } } }
+      : {}),
     handleRuntimeStdio(stdout: Readable, stderr: Readable) {
       stdout.on("data", (chunk: Buffer) => {
         buffered += chunk.toString();

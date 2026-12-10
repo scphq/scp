@@ -17,6 +17,9 @@
       "migrations_dir": "migrations"
     }
   ],
+  // the objectives app, built before every dev and deploy and served by the Worker from this binding
+  "assets": { "directory": "../objectives/dist", "binding": "ASSETS", "run_worker_first": true },
+  "build": { "command": "bun run --cwd ../objectives build" },
   "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "OrgHub" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OrgHub"] }],
   "send_email": [{ "name": "EMAIL" }],

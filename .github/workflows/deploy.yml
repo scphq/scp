@@ -39,6 +39,7 @@ jobs:
               - 'packages/spec/**'
             relay:
               - 'apps/relay/**'
+              - 'apps/objectives/**'
               - 'packages/core/**'
               - 'packages/hub/**'
 

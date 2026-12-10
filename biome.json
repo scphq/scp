@@ -18,6 +18,14 @@
     }
   },
   "overrides": [
+    {
+      "includes": ["apps/objectives/src/**"],
+      "linter": {
+        "rules": {
+          "a11y": { "useSemanticElements": "off", "useKeyWithClickEvents": "off", "noStaticElementInteractions": "off", "useFocusableInteractive": "off" }
+        }
+      }
+    },
     { "includes": ["packages/core/**", "packages/hub/**", "packages/broker/**", "packages/mcp/**", "packages/cli/**", "packages/pi/**", "packages/mesh/**"], "javascript": { "formatter": { "semicolons": "asNeeded" } } },
     {
       "includes": ["packages/core/src/**", "packages/hub/src/**", "!**/*.test.ts"],

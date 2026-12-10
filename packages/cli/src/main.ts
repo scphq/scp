@@ -830,6 +830,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
   }
   if (verb === "mesh") return (await import("./mesh")).meshCommand(rest)
   if (verb === "obj-chat") return (await import("./obj-chat")).objChatCommand()
+  if (verb === "dashboard") return (await import("./dashboard")).dashboardCommand(rest)
   if (verb === "spawn-wake") return (await import("./hold")).spawnWakeCommand(rest)
   if (verb === "codex-wake") return (await import("./codex-queue")).codexWakeCommand()
   if (verb === "claude-wake") return (await import("./claude-bg")).claudeWakeCommand()

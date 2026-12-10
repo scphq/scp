@@ -7,7 +7,7 @@ import { json } from "../util";
 import { DASH_HEADER, GRANT_HEADER, hubGrant, ORG_HEADER } from "./grant";
 import { JUDGE_HEADER } from "./judge";
 
-const INTERNAL = "https://hub.internal";
+export const INTERNAL = "https://hub.internal";
 
 export const hubStub = (env: Env, orgId: string): DurableObjectStub => env.HUB.get(env.HUB.idFromName(`hub:${orgId}`));
 
@@ -95,8 +95,10 @@ export async function hubGraph(env: Env, orgId: string, minutes?: number): Promi
 }
 
 /** a member's read-only event stream from the org hub: presence, endpoint and message metadata, never a body */
-export function hubEvents(env: Env, orgId: string, userId: string): Promise<Response> {
-  return hubStub(env, orgId).fetch(`${INTERNAL}/dash`, { headers: { upgrade: "websocket", [DASH_HEADER]: userId } });
+export function hubEvents(env: Env, orgId: string, userId: string, obj?: { caller: string; org: string }): Promise<Response> {
+  return hubStub(env, orgId).fetch(`${INTERNAL}/dash${obj ? "?obj=1" : ""}`, {
+    headers: { upgrade: "websocket", [DASH_HEADER]: userId, ...(obj ? { "x-scp-obj-caller": obj.caller, [ORG_HEADER]: obj.org } : {}) },
+  });
 }
 
 /** whether the org's owner turned the relay judge on; off when the column is missing too */

@@ -13,6 +13,8 @@ export interface Env {
   /** the bearer secret of `POST /v1/admin/rollout`; without it that path is not found and every status is `done` */
   ROLLOUT_SECRET?: string;
   CF_VERSION_METADATA?: WorkerVersionMetadata;
+  /** the objectives app's built files (apps/objectives/dist) */
+  ASSETS?: Fetcher;
   EMAIL?: SendEmail;
   /** `cloudflare` (default), `resend` or `log` */
   MAILER?: string;

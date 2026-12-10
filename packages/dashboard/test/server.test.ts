@@ -39,6 +39,9 @@ async function setup(options: Partial<Options> = {}) {
       )
         return Response.json({ error: "invalid_token", detail: token }, { status: 401 });
       if (path === "/v1/dashboard/session") return Response.json({ ...info, access_token: token });
+      if (path === "/v1/obj/bootstrap")
+        return Response.json({ me: { id: "mb_m1", kind: "member", address: null, name: "owner" }, spaces: [], views: [], unread: 0, limits: {} });
+      if (path === "/v1/obj/rpc") return Response.json({ jsonrpc: "2.0", id: 1, result: { echoed: calls.at(-1)!.body } });
       if (path === "/v1/dashboard/events") {
         if (server.upgrade(req)) return;
         return new Response("upgrade required", { status: 400 });
@@ -350,4 +353,49 @@ test("SSO events inject only the configured identity headers", async () => {
   expect(call?.headers.has("x-ignore")).toBe(false);
   expect(call?.headers.has("cookie")).toBe(false);
   ws.close();
+});
+
+test("the objectives app is served under its org path and proxies its routes", async () => {
+  const d = await setup();
+  const session = await d.login();
+  const page = await d.request("/orgs/demo/objectives/decisions");
+  expect(page.status).toBe(200);
+  expect(page.text).toContain('data-base="auto"');
+  expect(page.text).toContain('data-session="/v1/dashboard/session"');
+  expect(page.headers.get("content-security-policy")).toContain("script-src 'self'");
+  const js = /src="(\/objectives\/objectives\.[a-z0-9]+\.js)"/.exec(page.text)![1]!;
+  const asset = await d.request(js);
+  expect([asset.status, asset.headers.get("content-type"), asset.headers.get("cache-control")]).toEqual([
+    200,
+    "text/javascript; charset=utf-8",
+    "public, max-age=31536000, immutable",
+  ]);
+  expect((await d.request("/objectives/../index.html")).status).not.toBe(200);
+  const boot = await d.request("/v1/obj/bootstrap");
+  expect(boot.data.me.id).toBe("mb_m1");
+  expect(d.calls.at(-1)!.headers.get("authorization")).toBe(`Bearer ${token}`);
+  const rpc = { jsonrpc: "2.0", id: 1, method: "obj_items", params: { limit: 5 } };
+  expect((await d.request("/v1/obj/rpc", rpc)).status).toBe(403);
+  const ok = await d.request("/v1/obj/rpc", rpc, { "x-csrf-token": session.csrf });
+  expect(ok.status).toBe(200);
+  expect(ok.data.result.echoed).toEqual(rpc);
+  expect((await d.request("/v1/obj/rpc", [rpc, rpc], { "x-csrf-token": session.csrf, origin: "https://evil.example" })).status).toBe(403);
+});
+
+test("the objectives routes need a session", async () => {
+  const d = await setup();
+  const pre = await d.request("/v1/dashboard/session");
+  expect((await d.request("/v1/obj/bootstrap")).status).toBe(401);
+  expect((await d.request("/v1/obj/rpc", { jsonrpc: "2.0", id: 1, method: "obj_items", params: {} }, { "x-csrf-token": pre.data.csrf })).status).toBe(401);
+});
+
+test("the event stream passes obj=1 through to the relay, and only that", async () => {
+  const d = await setup();
+  await d.login();
+  const ws = await openSocket(d.base, d.cookie(), "/orgs/demo/events?obj=1&x=evil");
+  expect(d.calls.some((c) => c.path === "/v1/dashboard/events?obj=1")).toBe(true);
+  ws.close();
+  const plain = await openSocket(d.base, d.cookie());
+  expect(d.calls.filter((c) => c.path.startsWith("/v1/dashboard/events")).at(-1)!.path).toBe("/v1/dashboard/events");
+  plain.close();
 });

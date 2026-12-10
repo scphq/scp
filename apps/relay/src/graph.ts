@@ -1,4 +1,5 @@
 import type { User } from "./env";
+import { memberCaller } from "./obj";
 import { hubEvents, hubGraph } from "./hub/routes";
 import { Html, html, stamp } from "./html";
 import type { IdentifiedGraph } from "./identity";
@@ -128,7 +129,8 @@ export async function eventsRoute(ctx: Ctx, user: User, handle: string): Promise
   if (ctx.req.headers.get("upgrade")?.toLowerCase() !== "websocket") throw new HttpError(426, "upgrade_required", "The event stream is a WebSocket.");
   checkOrigin(ctx);
   const m = await requireMember(ctx.env.DB, handle, user.id);
-  return hubEvents(ctx.env, m.org.id, user.id);
+  const obj = ctx.url.searchParams.get("obj") === "1" ? { caller: JSON.stringify(memberCaller(user, m.role)), org: m.org.handle } : undefined;
+  return hubEvents(ctx.env, m.org.id, user.id, obj);
 }
 
 export const GRAPH_CSS = `

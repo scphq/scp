@@ -11,6 +11,7 @@ import { activityPage, overviewPage, sessionsPage, topicsPage } from "./dashboar
 import { acceptPost, invitePage, newOrgPage, orgPage, orgsPage, orgsPost } from "./orgs";
 import { eventsRoute, GRAPH_CSS, graphPage, graphScript, graphTabPage } from "./graph";
 import { APP_JS } from "./overview";
+import { objApi, objAsset, objPage } from "./obj";
 import { tokensPage, tokensPost } from "./tokens";
 import { DAY, HttpError, json } from "./util";
 import { back, type Ctx, loadCtx, toSignIn } from "./web";
@@ -72,6 +73,7 @@ async function pages(ctx: Ctx): Promise<Response> {
     if (handle === "new" && !tab) return newOrgPage(ctx);
     if (!tab) return overviewPage(ctx, user, handle);
     if (tab === "graph" && sub === "full" && rest.length === 3) return graphPage(ctx, user, handle);
+    if (tab === "objectives") return objPage(ctx, user, handle);
     if (rest.length === 2 && Object.hasOwn(TAB_PAGES, tab)) return TAB_PAGES[tab]!(ctx, user, handle);
     if (rest.length === 2 && Object.hasOwn(TAB_ALIASES, tab)) return back(ctx, `/orgs/${handle}${TAB_ALIASES[tab]}`);
     throw new HttpError(404, "not_found", "Not found.");
@@ -115,6 +117,8 @@ const handler = {
       if (url.pathname === "/v1/device/token" && req.method === "POST") return await deviceToken(req, env.DB, url.origin, Date.now());
       if (url.pathname === "/v1/relay/ws") return await hubRoute(req, env, "ws");
       if (url.pathname === "/v1/relay/rpc") return await hubRoute(req, env, "rpc");
+      if (url.pathname.startsWith("/v1/obj/")) return await objApi(req, env, url);
+      if (url.pathname.startsWith("/objectives/")) return await objAsset(req, env, url);
       if (url.pathname.startsWith("/v1/")) return await api(req, env, url);
       return await pages(await loadCtx(req, env));
     } catch (e) {
