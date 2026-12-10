@@ -208,6 +208,8 @@ export interface ItemView {
   relations_count: number;
   comments_count: number;
   links_count: number;
+  /** its entries in external trackers, by system name; `key` is the import key (SPEC 21.12) */
+  external?: Record<string, { id: string; url?: string; synced_version?: string; synced_at?: string }>;
   creator: string;
   created_at: string;
   updated_at: string;

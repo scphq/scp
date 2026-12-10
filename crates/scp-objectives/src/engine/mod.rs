@@ -1,6 +1,7 @@
 //! The default objectives engine (SPEC 21): one home's spaces, items and records over an async SQL store.
 mod decisions;
 mod events;
+mod external;
 pub mod host;
 mod items;
 pub mod query;
@@ -580,12 +581,13 @@ fn is_id(s: &str, prefix: &str) -> bool {
 }
 
 /// Fields that hold what a person wrote, never a reference the engine resolves.
-const FREE_TEXT: [&str; 18] = [
+const FREE_TEXT: [&str; 19] = [
     "answer",
     "body",
     "children",
     "columns",
     "description",
+    "external",
     "fields",
     "filter",
     "message",
@@ -921,7 +923,16 @@ impl Objectives {
     }
 
     /// A mutating method under its caller's `client_id`: a repeat within a day answers the first result.
-    async fn idempotent(&self, ctx: &mut Ctx, method: &str, mut params: Params) -> Res<Value> {
+    fn idempotent<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        method: &'b str,
+        params: Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.idempotent_now(ctx, method, params))
+    }
+
+    async fn idempotent_now(&self, ctx: &mut Ctx, method: &str, mut params: Params) -> Res<Value> {
         let Some(client_id) = params.get("client_id").cloned() else {
             return self.dispatch(ctx, method, params).await;
         };
@@ -1036,7 +1047,16 @@ impl Objectives {
 
     /// The spaces of every item, space, chat, comment, relation, link, notification and record a value names by id: what a
     /// cached result depends on.
-    pub(crate) async fn spaces_named(
+    pub(crate) fn spaces_named<'b>(
+        &'b self,
+        reader: Option<&'b ObjCaller>,
+        v: &'b Value,
+        out: &'b mut IndexSet<String>,
+    ) -> BoxFuture<'b, Res<()>> {
+        Box::pin(self.spaces_named_now(reader, v, out))
+    }
+
+    async fn spaces_named_now(
         &self,
         reader: Option<&ObjCaller>,
         v: &Value,
@@ -1170,7 +1190,15 @@ impl Objectives {
     }
 
     /// The spaces a call's own references name: its space, item, parent and chat. A reference that does not resolve names none.
-    async fn named_spaces(&self, ctx: &mut Ctx, p: &Params) -> Res<Vec<String>> {
+    fn named_spaces<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Vec<String>>> {
+        Box::pin(self.named_spaces_now(ctx, p))
+    }
+
+    async fn named_spaces_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Vec<String>> {
         let mut out = Vec::new();
         fn keep(r: Res<Option<String>>, out: &mut Vec<String>) -> Res<()> {
             match r {
@@ -1360,7 +1388,11 @@ impl Objectives {
         Ok(json!({ "ok": true }))
     }
 
-    async fn grant_map(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    fn grant_map<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.grant_map_now(ctx, p))
+    }
+
+    async fn grant_map_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         if ctx.caller.principal != "system" {
             return Err(err(ErrorCode::Unauthorized, "obj_grant_map is the host's"));
         }

@@ -4,8 +4,8 @@ use scp_objectives::{
     ObjTransport, ObjectivesClient,
     client::*,
     types::{
-        ObjAccess, ObjCategory, ObjDecisionReason, ObjEventType, ObjFilter, ObjKind, ObjOp,
-        ObjRecordType, ObjSort, ObjSortDir,
+        ObjAccess, ObjCategory, ObjDecisionReason, ObjEventType, ObjExternal, ObjFilter, ObjKind,
+        ObjOp, ObjRecordType, ObjSort, ObjSortDir,
     },
 };
 use serde_json::{Map, Value, json};
@@ -95,6 +95,15 @@ async fn every_method_decodes_the_reference_engine_answers() {
     create.fields.priority = Some(ObjPriority::Name(ObjPriorityName::High));
     create.fields.estimate = Some(Some(3.0));
     create.fields.due = Some(None);
+    create.fields.external = Some(std::collections::BTreeMap::from([(
+        "tracker".to_owned(),
+        Some(ObjExternal {
+            id: "T-9".into(),
+            url: Some("https://tracker.example/T-9".into()),
+            synced_version: None,
+            synced_at: Some("2026-12-09T12:00:00Z".into()),
+        }),
+    )]));
     create.space = Some("local/scp".into());
     let item = c.create(&create).await.unwrap();
     assert_eq!(
@@ -102,8 +111,12 @@ async fn every_method_decodes_the_reference_engine_answers() {
         ("SCP-3", 2, ObjCategory::Backlog)
     );
     assert_eq!(
+        item.external["tracker"].synced_at.as_deref(),
+        Some("2026-12-09T12:00:00.000Z")
+    );
+    assert_eq!(
         f.last().1,
-        json!({"kind": "issue", "title": "Port the engine", "priority": "high", "estimate": 3.0, "due": null, "space": "local/scp"})
+        json!({"kind": "issue", "title": "Port the engine", "priority": "high", "estimate": 3.0, "due": null, "external": {"tracker": {"id": "T-9", "url": "https://tracker.example/T-9", "synced_at": "2026-12-09T12:00:00Z"}}, "space": "local/scp"})
     );
 
     let set = ObjItemFields {

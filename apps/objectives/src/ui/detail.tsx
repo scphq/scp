@@ -1,7 +1,7 @@
 import { type ReactNode, useRef, useState } from "react";
 import { categoryOf, type Index, PRIORITY_NAMES, relationsOf, stateOf } from "../data/query";
 import { useDetail, useIndex, useStore } from "../data/store";
-import type { ActivityEntry, Actor, Comment, Issue, Link } from "../data/types";
+import type { ActivityEntry, Actor, Comment, ExternalRef, Issue, Link } from "../data/types";
 import { AgentBar } from "./agent";
 import { setUi, toast } from "./app-state";
 import { I, PriorityIcon, StatusIcon } from "./icons";
@@ -300,6 +300,7 @@ function Props({ issue, ix, compact }: { issue: Issue; ix: Index; compact?: bool
         {issue.subscribers}
         <span style={{ color: "var(--dim)" }}>{issue.subscribed ? "· subscribed" : "· subscribe"}</span>
       </Prop>
+      {!!issue.external?.length && <External refs={issue.external} />}
       {!compact && (
         <>
           <div className="aside-sep" />
@@ -319,6 +320,33 @@ function Props({ issue, ix, compact }: { issue: Issue; ix: Index; compact?: bool
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+/** the item's entries in external trackers: the system, and the id linked to its url */
+function External({ refs }: { refs: ExternalRef[] }) {
+  return (
+    <div className="external" style={{ gridColumn: "1 / -1", display: "grid", gap: 4, fontSize: 12 }}>
+      <div className="aside-sep" />
+      <div className="aside-label">External</div>
+      {refs.map((e) => {
+        const href = e.url ? safeUrl(e.url) : undefined;
+        return (
+          <div key={e.system} className="external-ref" style={{ display: "flex", gap: 8, minWidth: 0 }}>
+            <span style={{ color: "var(--dim)" }}>{e.system}</span>
+            {href ? (
+              <a className="mono" href={href} target="_blank" rel="noreferrer noopener" style={{ overflowWrap: "anywhere" }}>
+                {e.id}
+              </a>
+            ) : (
+              <span className="mono" style={{ overflowWrap: "anywhere" }}>
+                {e.id}
+              </span>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }

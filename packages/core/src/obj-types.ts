@@ -30,6 +30,7 @@ export type ObjEventType =
   | "answered"
   | "woke"
   | "chat"
+  | "external"
 
 export interface ObjPrincipalView {
   id: string
@@ -52,6 +53,29 @@ export interface ObjState {
   position: number
   needs_human: boolean
   description?: string
+  /** in views: its entries in external systems (SPEC 21.12) */
+  external?: ObjExternalMap
+}
+
+/** an item's or record's entry in one external system (SPEC 21.12) */
+export interface ObjExternal {
+  id: string
+  url?: string
+  synced_version?: string
+  synced_at?: string
+}
+
+/** entries by system name; `key` is the item's `ext_key` */
+export type ObjExternalMap = Record<string, ObjExternal>
+
+/** which side owns a field of a mirrored item */
+export type ObjMirrorOwner = "scp" | "external"
+
+/** a space's mirror of one external system (SPEC 21.12) */
+export interface ObjMirrorSettings {
+  enabled: boolean
+  direction: "in" | "out" | "both"
+  owns?: Record<string, ObjMirrorOwner>
 }
 
 export interface ObjCycleSettings {
@@ -72,6 +96,8 @@ export interface ObjSpaceSettings {
   chat_retention_days: number
   /** where the fleet reads a space's pull requests: `gh` with each person's own gh, or null for nowhere */
   pr_source: "gh" | null
+  /** the space's mirrors, by system name (SPEC 21.12) */
+  mirrors: Record<string, ObjMirrorSettings>
 }
 
 export interface ObjMember {
@@ -105,6 +131,7 @@ export interface ObjLabel {
   created_at: string
   updated_at: string
   archived_at: string | null
+  external?: ObjExternalMap
 }
 
 export interface ObjCycleView {
@@ -121,6 +148,7 @@ export interface ObjCycleView {
   created_at: string
   updated_at: string
   archived_at: string | null
+  external?: ObjExternalMap
 }
 
 export interface ObjSpaceView {
@@ -180,6 +208,7 @@ export interface ObjItemView {
   projects_truncated?: true
   rank: string
   ext_key: string | null
+  external: ObjExternalMap
   last_agent: string | null
   health: ObjHealth | null
   health_at: string | null

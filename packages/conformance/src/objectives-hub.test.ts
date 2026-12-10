@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { enabled, ProcessTarget, type Target, targetNames } from "./targets";
+import { externalCases } from "./objectives/external-cases";
 import { Wire } from "./wire";
 
 /** the hubs that serve objectives */
@@ -103,6 +104,17 @@ describe.each(targetNames)("%s hub objectives", (name) => {
         error?: { data?: { code?: string } };
       };
       expect(refused.error?.data?.code).toBe("scope_refused");
+    });
+  });
+
+  test("external entries and mirror settings answer alike on every hub and store", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const a = await bridge("a", [human]);
+      await obj(a, "", "obj_space_create", { slug: "ext", key: "EXT" });
+      await externalCases(async (method, params) => {
+        const frame = (await a.call("obj_forward", { from: "", method, params })) as { result?: unknown; error?: { data?: { code?: string } } };
+        return frame.error ? { code: frame.error.data?.code ?? "unknown" } : { result: frame.result };
+      }, `${account}/ext`);
     });
   });
 });

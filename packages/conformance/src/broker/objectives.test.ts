@@ -1,8 +1,9 @@
 import { expect } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { waitFor } from "../targets";
+import { externalCases } from "../objectives/external-cases";
 import { type BrokerFixture, brokerSuite, test } from "./suite";
-import { type BrokerWire, refusal } from "./wire";
+import { type BrokerWire, refusal, WireError } from "./wire";
 
 const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`;
 const placed = (broker: BrokerFixture, handle: string, pid: number, parents: number[] = [], extra: Record<string, unknown> = {}) =>
@@ -52,6 +53,22 @@ brokerSuite("broker objectives", (start) => {
     expect((await human.request<Item>("obj_get", { item: "me/scp/SCP-2" })).id).toBe(issue.id);
     expect(await refusal(human.request("obj_space_create", { slug: "scp", key: "XYZ" }))).toBe("invalid_params");
     expect(await refusal(human.request("obj_space_create", { slug: "two", key: "SCP" }))).toBe("invalid_params");
+  });
+
+  test("external entries and mirror settings answer alike on every engine and store", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    await externalCases(
+      (method, params) =>
+        human.request(method, params).then(
+          (result) => ({ result }),
+          (error) => {
+            if (error instanceof WireError) return { code: String(error.code) };
+            throw error;
+          },
+        ),
+      "local/scp",
+    );
   });
 
   test("a private space is not_found to an agent outside it, and a tree member's spawned workers inherit its role", async () => {

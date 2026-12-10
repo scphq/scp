@@ -269,6 +269,9 @@
             }
           ]
         },
+        "external": {
+          "$ref": "../types.schema.json#/$defs/ObjExternalMap"
+        },
         "last_agent": {
           "anyOf": [
             {

@@ -1,0 +1,4 @@
+# Test threads get the stack the shipped binaries give their runtimes (16 MiB in the broker and the relay): the engine's
+# call futures run deep, and a debug build of a PostgreSQL store overflows the 2 MiB default.
+[env]
+RUST_MIN_STACK = "8388608"

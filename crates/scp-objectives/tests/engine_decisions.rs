@@ -2778,3 +2778,53 @@ async fn a_chat_seed_keeps_a_question_whose_id_a_later_records_id_only_contains(
         json!({"text": "A or B?", "comment": question_id}),
     );
 }
+
+#[tokio::test]
+async fn a_chat_seed_as_of_an_event_shows_the_items_external_entries_then_never_a_records() {
+    let (w, _, item) = lane().await;
+    let h = human();
+    w.ok(
+        &h,
+        "obj_update",
+        json!({"item": item["id"], "set": {"ext_key": "imp:1", "external": {"tracker": {"id": "A-1"}}}}),
+    )
+    .await;
+    let at = item_events(&w, &item).await.last().unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let c = w
+        .ok(
+            &h,
+            "obj_put",
+            json!({"type": "comment", "item": item["id"], "body": "x"}),
+        )
+        .await;
+    w.ok(
+        &h,
+        "obj_put",
+        json!({"type": "comment", "id": c["id"], "external": {"tracker": {"id": "C-1"}}}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_update",
+        json!({"item": item["id"], "set": {"ext_key": null, "external": {"tracker": {"id": "A-2"}, "desk": {"id": "D-1"}}}}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_bob", "role": "member"}),
+    )
+    .await;
+    w.ok(
+        &bob(),
+        "obj_chat_start",
+        json!({"item": item["id"], "at": at}),
+    )
+    .await;
+    assert_eq!(
+        last_seed(&w)["context"]["item"]["external"],
+        json!({"key": {"id": "imp:1"}, "tracker": {"id": "A-1"}})
+    );
+}

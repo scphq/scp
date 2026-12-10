@@ -731,7 +731,15 @@ impl Objectives {
         }))
     }
 
-    pub(crate) async fn records(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn records<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.records_now(ctx, p))
+    }
+
+    async fn records_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let kind = record_type(p)?;
         let max = self.limits.obj_page_max;
         let limit = match p.get("limit") {
@@ -782,7 +790,12 @@ impl Objectives {
                 self.maintain(ctx, &space).await?;
                 let mut st = space.st.clone();
                 st.sort_by(|a, b| a.position.total_cmp(&b.position));
-                return Ok(json!({ "records": st, "cursor": null, "principals": {} }));
+                let st = st
+                    .iter()
+                    .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
+                    .collect();
+                let records = self.with_external(st, "state", Some(&space.row.id)).await?;
+                return Ok(json!({ "records": records, "cursor": null, "principals": {} }));
             }
             ObjRecordType::Comment | ObjRecordType::Relation | ObjRecordType::Link => {
                 let found = self.item(ctx, arg(p, "item"), "item").await?;
@@ -871,6 +884,7 @@ impl Objectives {
                         }
                     }
                 }
+                let records = self.with_external(records, kind.as_str(), None).await?;
                 let principals = self.principal_map(principals).await?;
                 return Ok(
                     json!({ "records": records, "cursor": cursor, "principals": principals }),
@@ -951,6 +965,9 @@ impl Objectives {
             let cursor = list.last().map_or(Value::Null, |l| {
                 cursor_of(more, js_number(l.position), &l.id)
             });
+            if kind != ObjRecordType::View {
+                records = self.with_external(records, kind.as_str(), None).await?;
+            }
             let principals = self.principal_map(principals).await?;
             return Ok(json!({ "records": records, "cursor": cursor, "principals": principals }));
         };
@@ -969,12 +986,293 @@ impl Objectives {
         let cursor = list
             .last()
             .map_or(Value::Null, |l| cursor_of(more, l.created_at.into(), &l.id));
+        let records = self.with_external(records, kind.as_str(), None).await?;
         let principals = self.principal_map(principals).await?;
         Ok(json!({ "records": records, "cursor": cursor, "principals": principals }))
     }
 
-    pub(crate) async fn put(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
-        match record_type(p)? {
+    pub(crate) fn put<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.put_now(ctx, p))
+    }
+
+    async fn put_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+        use super::external::carries_external;
+        let kind = record_type(p)?;
+        if p.contains_key("external") {
+            return Box::pin(self.put_external(ctx, kind, p)).await;
+        }
+        let out = match kind {
+            ObjRecordType::State => {
+                serde_json::to_value(self.put_state(ctx, p).await?).unwrap_or(Value::Null)
+            }
+            ObjRecordType::Comment => self.put_comment(ctx, p).await?,
+            ObjRecordType::Relation if p.contains_key("id") => {
+                self.put_by_id(ctx, ObjRecordType::Relation, p).await?
+            }
+            ObjRecordType::Link if p.contains_key("id") => {
+                self.put_by_id(ctx, ObjRecordType::Link, p).await?
+            }
+            ObjRecordType::Relation => self.put_relation(ctx, p).await?,
+            ObjRecordType::Link => self.put_link(ctx, p).await?,
+            kind => self.put_record(ctx, kind, p).await?,
+        };
+        if !carries_external(kind) {
+            return Ok(out);
+        }
+        let space = if kind == ObjRecordType::State {
+            Some(self.space(ctx, arg(p, "space")).await?.0.row.id)
+        } else {
+            None
+        };
+        self.one_with_external(out, kind.as_str(), space.as_deref())
+            .await
+    }
+
+    /// `obj_put` with `external`: the record's put, or only a check of the right to put it, then its entries.
+    async fn put_external(&self, ctx: &mut Ctx, kind: ObjRecordType, p: &Params) -> Res<Value> {
+        use super::external::{carries_external, external_input};
+        let raw = arg(p, "external");
+        if !carries_external(kind) {
+            return Err(invalid(format!("a {kind} carries no external")));
+        }
+        let input = external_input(raw, false)?;
+        let mut rest = p.clone();
+        rest.shift_remove("external");
+        let only = rest.contains_key("id")
+            && rest
+                .keys()
+                .all(|k| matches!(k.as_str(), "type" | "id" | "space" | "client_id"));
+        let view = if only {
+            Box::pin(self.external_target(ctx, kind, &rest)).await?
+        } else {
+            Box::pin(self.put_typed(ctx, kind, &rest)).await?
+        };
+        let id = view
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let (space, item) = Box::pin(self.external_home(ctx, kind, &id, &rest)).await?;
+        let plan = self
+            .plan_external(&space, kind.as_str(), &id, &input, 0)
+            .await?;
+        Box::pin(self.apply_external(&plan)).await?;
+        if let Some(changes) = plan.changes {
+            let fresh = self.space_fresh(&space.row.id).await?;
+            Box::pin(self.external_event(
+                ctx,
+                &fresh,
+                item.as_ref(),
+                changes,
+                record(kind.as_str(), &id),
+                None,
+            ))
+            .await?;
+        }
+        let state = (kind == ObjRecordType::State).then(|| space.row.id.clone());
+        self.one_with_external(view, kind.as_str(), state.as_deref())
+            .await
+    }
+
+    /// A record changed only in its external entries: whoever may put it, and its view.
+    async fn external_target(&self, ctx: &mut Ctx, kind: ObjRecordType, p: &Params) -> Res<Value> {
+        let Some(Value::String(id)) = p.get("id") else {
+            return Err(invalid(format!("id is a {kind} id")));
+        };
+        match kind {
+            ObjRecordType::State => {
+                let (space, role) = self.space(ctx, arg(p, "space")).await?;
+                self.must_admin(ctx, role, "change workflow states")?;
+                let Some(st) = space.st.iter().find(|s| s.id == *id) else {
+                    return Err(err(ErrorCode::NotFound, format!("no state {id}")));
+                };
+                Ok(serde_json::to_value(st).unwrap_or(Value::Null))
+            }
+            ObjRecordType::Comment => {
+                let Some(row) = sql::one(
+                    self.sql(),
+                    "SELECT * FROM obj_comments WHERE id = ?",
+                    &sql_args![id],
+                )
+                .await?
+                else {
+                    return Err(err(ErrorCode::NotFound, format!("no comment {id}")));
+                };
+                let c = CommentRow::from_row(&row)?;
+                let found = hidden(
+                    "comment",
+                    id,
+                    self.item(ctx, &Value::from(c.item.as_str()), "item").await,
+                )?;
+                if c.author != ctx.caller.principal && found.role != ObjRole::Admin {
+                    return Err(err(
+                        ErrorCode::ScopeRefused,
+                        "only its author or a space admin edits a comment",
+                    ));
+                }
+                Ok(self.comment_view(&c))
+            }
+            ObjRecordType::Relation => {
+                let Some(row) = sql::one(
+                    self.sql(),
+                    "SELECT * FROM obj_relations WHERE id = ?",
+                    &sql_args![id],
+                )
+                .await?
+                else {
+                    return Err(err(ErrorCode::NotFound, format!("no relation {id}")));
+                };
+                let r = RelationRow::from_row(&row)?;
+                let a = hidden(
+                    "relation",
+                    id,
+                    self.item(ctx, &Value::from(r.src.as_str()), "item").await,
+                )?;
+                let b = hidden(
+                    "relation",
+                    id,
+                    self.item(ctx, &Value::from(r.dst.as_str()), "item").await,
+                )?;
+                if !self.can_edit(ctx, a.role, &a.space, &a.item).await?
+                    && !self.can_edit(ctx, b.role, &b.space, &b.item).await?
+                {
+                    return Err(err(
+                        ErrorCode::ScopeRefused,
+                        "relating items needs edit rights on one of them",
+                    ));
+                }
+                self.relation_view(&r, None).await
+            }
+            ObjRecordType::Link => {
+                let Some(row) = sql::one(
+                    self.sql(),
+                    "SELECT * FROM obj_links WHERE id = ?",
+                    &sql_args![id],
+                )
+                .await?
+                else {
+                    return Err(err(ErrorCode::NotFound, format!("no link {id}")));
+                };
+                let l = LinkRow::from_row(&row)?;
+                let found = hidden(
+                    "link",
+                    id,
+                    self.item(ctx, &Value::from(l.item.as_str()), "item").await,
+                )?;
+                self.must_edit(ctx, found.role, &found.space, &found.item)
+                    .await?;
+                self.link_view(&l)
+            }
+            _ => {
+                let row = self
+                    .record_row(ctx, kind, &Value::from(id.as_str()))
+                    .await?;
+                if let Some(item) = &row.item {
+                    let found = self.item(ctx, &Value::from(item.as_str()), "item").await?;
+                    self.must_edit(ctx, found.role, &found.space, &found.item)
+                        .await?;
+                    if kind == ObjRecordType::Update
+                        && row.created_by != ctx.caller.principal
+                        && found.role != ObjRole::Admin
+                    {
+                        return Err(err(
+                            ErrorCode::ScopeRefused,
+                            "only its author or a space admin edits a status update",
+                        ));
+                    }
+                } else {
+                    let space = self
+                        .space_of(row.space.as_deref().unwrap_or_default())
+                        .await?;
+                    let role = self
+                        .role_of(&ctx.caller, &space)
+                        .await?
+                        .ok_or_else(|| err(ErrorCode::NotFound, format!("no {kind} {id}")))?;
+                    if kind == ObjRecordType::Cycle {
+                        self.must_admin(ctx, role, "change cycles")?;
+                    }
+                    if role == ObjRole::Guest || ctx.caller.kind == ObjCallerKind::Agent {
+                        return Err(err(
+                            ErrorCode::ScopeRefused,
+                            format!("only space members who are human, or admins, change {kind}s"),
+                        ));
+                    }
+                }
+                self.record_view(&row).await
+            }
+        }
+    }
+
+    /// The space whose external ids a record's entries count in, and the item its events go on.
+    async fn external_home(
+        &self,
+        ctx: &mut Ctx,
+        kind: ObjRecordType,
+        id: &str,
+        p: &Params,
+    ) -> Res<(Space, Option<ItemRow>)> {
+        let at = |space: String, item: Option<String>| async move {
+            let space = self.space_of(&space).await?;
+            let item = match item {
+                Some(i) => Some(self.item_of(&i).await?),
+                None => None,
+            };
+            Ok::<_, RelayError>((space, item))
+        };
+        match kind {
+            ObjRecordType::State => Ok((self.space(ctx, arg(p, "space")).await?.0, None)),
+            ObjRecordType::Comment | ObjRecordType::Link => {
+                let table = if kind == ObjRecordType::Comment {
+                    "obj_comments"
+                } else {
+                    "obj_links"
+                };
+                let r = sql::one(
+                    self.sql(),
+                    &format!("SELECT space, item FROM {table} WHERE id = ?"),
+                    &sql_args![id],
+                )
+                .await?
+                .ok_or_else(|| sql::storage(format!("{kind} {id} is missing")))?;
+                at(r.str("space")?, Some(r.str("item")?)).await
+            }
+            ObjRecordType::Relation => {
+                let r = sql::one(
+                    self.sql(),
+                    "SELECT src FROM obj_relations WHERE id = ?",
+                    &sql_args![id],
+                )
+                .await?
+                .ok_or_else(|| sql::storage(format!("relation {id} is missing")))?;
+                let src = self.item_of(&r.str("src")?).await?;
+                at(src.space.clone(), Some(src.id)).await
+            }
+            _ => {
+                let r = sql::one(
+                    self.sql(),
+                    "SELECT space, item FROM obj_records WHERE id = ?",
+                    &sql_args![id],
+                )
+                .await?
+                .ok_or_else(|| sql::storage(format!("{kind} {id} is missing")))?;
+                match r.opt_str("item")? {
+                    Some(item) => {
+                        let row = self.item_of(&item).await?;
+                        at(row.space, Some(item)).await
+                    }
+                    None => {
+                        let space = r
+                            .opt_str("space")?
+                            .ok_or_else(|| sql::storage(format!("{kind} {id} has no space")))?;
+                        at(space, None).await
+                    }
+                }
+            }
+        }
+    }
+
+    async fn put_typed(&self, ctx: &mut Ctx, kind: ObjRecordType, p: &Params) -> Res<Value> {
+        match kind {
             ObjRecordType::State => {
                 Ok(serde_json::to_value(self.put_state(ctx, p).await?).unwrap_or(Value::Null))
             }
@@ -991,7 +1289,11 @@ impl Objectives {
         }
     }
 
-    async fn put_state(&self, ctx: &mut Ctx, p: &Params) -> Res<ObjState> {
+    fn put_state<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<ObjState>> {
+        Box::pin(self.put_state_now(ctx, p))
+    }
+
+    async fn put_state_now(&self, ctx: &mut Ctx, p: &Params) -> Res<ObjState> {
         let (space, role) = self.space(ctx, arg(p, "space")).await?;
         self.must_admin(ctx, role, "change workflow states")?;
         let states = &space.st;
@@ -1111,7 +1413,11 @@ impl Objectives {
         Ok(next)
     }
 
-    async fn rm_state(&self, ctx: &mut Ctx, p: &Params) -> Res<()> {
+    fn rm_state<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<()>> {
+        Box::pin(self.rm_state_now(ctx, p))
+    }
+
+    async fn rm_state_now(&self, ctx: &mut Ctx, p: &Params) -> Res<()> {
         let (space, role) = self.space(ctx, arg(p, "space")).await?;
         self.must_admin(ctx, role, "change workflow states")?;
         let Some(st) = space
@@ -1187,6 +1493,12 @@ impl Objectives {
                 &sql_args![js_json(&json!(left)), &space.row.id],
             )
             .await?;
+        self.sql
+            .all(
+                "DELETE FROM obj_external WHERE space = ? AND target = ? AND kind = 'state'",
+                &sql_args![&space.row.id, &st.id],
+            )
+            .await?;
         let fresh = self.space_of(&space.row.id).await?;
         self.event(
             ctx,
@@ -1202,7 +1514,11 @@ impl Objectives {
         .await
     }
 
-    async fn put_comment(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    fn put_comment<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.put_comment_now(ctx, p))
+    }
+
+    async fn put_comment_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let now = self.host.now();
         if let Some(id) = p.get("id") {
             let id = js_string(id);
@@ -1373,7 +1689,11 @@ impl Objectives {
         Ok(out.into_iter().collect())
     }
 
-    async fn put_relation(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    fn put_relation<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.put_relation_now(ctx, p))
+    }
+
+    async fn put_relation_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let asked = match p.get("relation") {
             Some(Value::String(a)) if RELATION_TYPES.contains(&a.as_str()) || a == "blocked_by" => {
                 a.as_str()
@@ -1537,7 +1857,11 @@ impl Objectives {
         }
     }
 
-    async fn put_link(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    fn put_link<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.put_link_now(ctx, p))
+    }
+
+    async fn put_link_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let out = self.put_link_record(ctx, p).await?;
         if let Some(signal) = ctx.signal.take() {
             let row = self.item_of(&signal).await?;
@@ -1547,7 +1871,11 @@ impl Objectives {
         Ok(out)
     }
 
-    async fn put_link_record(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    fn put_link_record<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.put_link_record_now(ctx, p))
+    }
+
+    async fn put_link_record_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Found { item, space, role } = self.item(ctx, arg(p, "item"), "item").await?;
         self.must_edit(ctx, role, &space, &item).await?;
         let url = str_param(p.get("url"), "url", 2048, false)?;
@@ -1682,7 +2010,16 @@ impl Objectives {
         })
     }
 
-    async fn put_record(&self, ctx: &mut Ctx, kind: ObjRecordType, p: &Params) -> Res<Value> {
+    fn put_record<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        kind: ObjRecordType,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.put_record_now(ctx, kind, p))
+    }
+
+    async fn put_record_now(&self, ctx: &mut Ctx, kind: ObjRecordType, p: &Params) -> Res<Value> {
         use ObjRecordType as T;
         let now = self.host.now();
         let mut existing = match p.get("id") {
@@ -2197,6 +2534,11 @@ impl Objectives {
                             "fields is an item create without space, kind and parent",
                         ));
                     }
+                    if obj(&f).is_some_and(|m| m.contains_key("external")) {
+                        return Err(invalid(
+                            "a template carries no external entries: they name one item",
+                        ));
+                    }
                     data.insert("fields".into(), f);
                 }
                 if pick("children") {
@@ -2214,6 +2556,14 @@ impl Objectives {
                     });
                     if !ok {
                         return Err(invalid("children is a list of at most 50 item creates"));
+                    }
+                    if c.as_array().is_some_and(|a| {
+                        a.iter()
+                            .any(|x| obj(x).is_some_and(|m| m.contains_key("external")))
+                    }) {
+                        return Err(invalid(
+                            "a template carries no external entries: they name one item",
+                        ));
                     }
                     data.insert("children".into(), c);
                 }
@@ -2454,7 +2804,16 @@ impl Objectives {
 
     /// A relation or link put by its id, as other records are: `archived: true` archives it as `obj_rm` does, otherwise it is
     /// put again.
-    async fn put_by_id(&self, ctx: &mut Ctx, kind: ObjRecordType, p: &Params) -> Res<Value> {
+    fn put_by_id<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        kind: ObjRecordType,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.put_by_id_now(ctx, kind, p))
+    }
+
+    async fn put_by_id_now(&self, ctx: &mut Ctx, kind: ObjRecordType, p: &Params) -> Res<Value> {
         let Some(Value::String(id)) = p.get("id") else {
             return Err(invalid(format!("id is a {kind} id")));
         };
@@ -2529,7 +2888,11 @@ impl Objectives {
         self.put_link(ctx, &again).await
     }
 
-    pub(crate) async fn rm(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn rm<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.rm_now(ctx, p))
+    }
+
+    async fn rm_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let kind = record_type(p)?;
         let now = self.host.now();
         let removed = json!({ "removed": true });

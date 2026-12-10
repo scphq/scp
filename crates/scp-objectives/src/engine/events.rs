@@ -151,7 +151,15 @@ fn topic_parts(name: &str) -> Option<(&str, Option<&str>)> {
 }
 
 impl Objectives {
-    pub(crate) async fn subscribe(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn subscribe<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.subscribe_now(ctx, p))
+    }
+
+    async fn subscribe_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Some(Value::String(topic)) = p.get("topic") else {
             return self.subscribe_to(ctx, p).await;
         };
@@ -436,7 +444,15 @@ impl Objectives {
         })
     }
 
-    pub(crate) async fn events_list(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn events_list<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.events_list_now(ctx, p))
+    }
+
+    async fn events_list_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let (space, _) = self
             .space(ctx, p.get("space").unwrap_or(&Value::Null))
             .await?;
@@ -489,7 +505,25 @@ impl Objectives {
 
     /// Appends an event, notifies its audience and queues its live emission and messages.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn event(
+    pub(crate) fn event<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        space: &'b Space,
+        item: Option<&'b ItemRow>,
+        kind: ObjEventType,
+        changes: Option<Map<String, Value>>,
+        record: Option<Value>,
+        summary: &'b str,
+        actor: Option<&'b str>,
+        mentioned: &'b [String],
+    ) -> BoxFuture<'b, Res<()>> {
+        Box::pin(self.event_now(
+            ctx, space, item, kind, changes, record, summary, actor, mentioned,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn event_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -552,7 +586,7 @@ impl Objectives {
             event,
             item: item.map(|i| i.id.clone()),
         });
-        let Some(item) = item else {
+        let Some(item) = item.filter(|_| kind != ObjEventType::External) else {
             return Ok(());
         };
         let audience = self

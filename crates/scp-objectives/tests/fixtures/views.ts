@@ -66,6 +66,7 @@ out.obj_create = call(human, "obj_create", {
   labels: ["rust"],
   agent: "ep_lane",
   due: "2026-12-20",
+  external: { tracker: { id: "T-9", url: "https://tracker.example/T-9", synced_at: "2026-12-09T12:00:00Z" } },
 });
 const issue = out.obj_create as { id: string; short_id: string; version: number };
 const blocker = call(human, "obj_create", { parent: project.short_id, kind: "issue", title: "Blocker" });

@@ -115,6 +115,7 @@ fn settings_of(
                     _ => return Err(invalid("pr_source is gh or none")),
                 }
             }
+            "mirrors" => out.mirrors = super::external::mirrors_of(v)?,
             "fleet" => {
                 let Value::Bool(b) = v else {
                     return Err(invalid("fleet is a boolean"));
@@ -231,7 +232,15 @@ impl Objectives {
     }
 
     /// A space by id, address or slug, visible to the caller.
-    pub(crate) async fn space(&self, ctx: &mut Ctx, reference: &Value) -> Res<(Space, ObjRole)> {
+    pub(crate) fn space<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        reference: &'b Value,
+    ) -> BoxFuture<'b, Res<(Space, ObjRole)>> {
+        Box::pin(self.space_now(ctx, reference))
+    }
+
+    async fn space_now(&self, ctx: &mut Ctx, reference: &Value) -> Res<(Space, ObjRole)> {
         let text = match reference {
             Value::String(s) if !js_trim(s).is_empty() => js_trim(s).to_owned(),
             _ => {
@@ -650,7 +659,15 @@ impl Objectives {
         Ok(())
     }
 
-    pub(crate) async fn space_update(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn space_update<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.space_update_now(ctx, p))
+    }
+
+    async fn space_update_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let (space, role) = self
             .space(ctx, p.get("space").unwrap_or(&Value::Null))
             .await?;

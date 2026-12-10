@@ -3044,6 +3044,9 @@
         },
         "description": {
           "type": "string"
+        },
+        "external": {
+          "$ref": "#/$defs/ObjExternalMap"
         }
       },
       "required": [
@@ -3171,6 +3174,12 @@
               "type": "null"
             }
           ]
+        },
+        "mirrors": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ObjMirrorSettings"
+          }
         }
       },
       "required": [
@@ -3182,7 +3191,82 @@
         "repo",
         "fleet",
         "chat_retention_days",
-        "pr_source"
+        "pr_source",
+        "mirrors"
+      ],
+      "additionalProperties": false
+    },
+    "ObjExternal": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "synced_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "synced_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "ObjExternalMap": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ObjExternal"
+      }
+    },
+    "ObjExternalInput": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ObjExternal"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "ObjMirrorSettings": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "direction": {
+          "enum": [
+            "in",
+            "out",
+            "both"
+          ]
+        },
+        "owns": {
+          "type": "object",
+          "additionalProperties": {
+            "enum": [
+              "scp",
+              "external"
+            ]
+          }
+        }
+      },
+      "required": [
+        "enabled",
+        "direction"
       ],
       "additionalProperties": false
     },
@@ -3246,6 +3330,15 @@
             }
           ]
         },
+        "created_by": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
         "archived_at": {
           "anyOf": [
             {
@@ -3255,6 +3348,9 @@
               "type": "null"
             }
           ]
+        },
+        "external": {
+          "$ref": "#/$defs/ObjExternalMap"
         }
       },
       "required": [
@@ -3263,6 +3359,9 @@
         "name",
         "color",
         "parent",
+        "created_by",
+        "created_at",
+        "updated_at",
         "archived_at"
       ],
       "additionalProperties": false
@@ -3390,6 +3489,9 @@
               "type": "null"
             }
           ]
+        },
+        "external": {
+          "$ref": "#/$defs/ObjExternalMap"
         }
       },
       "required": [
@@ -3785,6 +3887,9 @@
             }
           ]
         },
+        "external": {
+          "$ref": "#/$defs/ObjExternalMap"
+        },
         "last_agent": {
           "anyOf": [
             {
@@ -3940,6 +4045,7 @@
         "milestone",
         "rank",
         "ext_key",
+        "external",
         "last_agent",
         "health",
         "health_at",
@@ -4013,7 +4119,8 @@
             "asked",
             "answered",
             "woke",
-            "chat"
+            "chat",
+            "external"
           ]
         },
         "changes": {

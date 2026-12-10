@@ -45,7 +45,14 @@ pub const OBJ_FIELDS: &[&str] = &[
     "archived",
     "needs_human",
     "ext_key",
+    "external",
 ];
+
+/// A text-grammar value that names an external entry: `<system>:<id>`.
+fn external_pair(v: &str) -> bool {
+    v.split_once(':')
+        .is_some_and(|(system, id)| super::external::system_ok(system) && !id.is_empty())
+}
 
 const FLAGS: &[&str] = &[
     "blocked",
@@ -471,7 +478,19 @@ pub fn parse_obj_query(text: &str) -> Result<ObjQuery, RelayError> {
                 return Err(invalid(format!("{head}: needs a value")));
             }
             let set = field == "labels" || field == "members";
-            if typed.len() > 1 {
+            let pairs: Vec<Value> = typed
+                .iter()
+                .filter(|v| v.as_str().is_some_and(external_pair))
+                .cloned()
+                .collect();
+            if head == "ext" && op == ObjOp::Eq && !pairs.is_empty() {
+                let mut values: Vec<Value> = typed
+                    .iter()
+                    .map(|v| Value::from(format!("key:{}", super::js_string(v))))
+                    .collect();
+                values.extend(pairs);
+                cond("external", ObjOp::In, Some(Value::Array(values)))
+            } else if typed.len() > 1 {
                 if op != ObjOp::Eq {
                     return Err(invalid(format!(
                         "{head}:{rest}: a comparison takes one value"

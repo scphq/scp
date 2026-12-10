@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use scp_core::protocol::{ErrorCode, RelayError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(feature = "http")]
 use std::{
@@ -268,6 +269,9 @@ pub struct ObjItemFields {
         deserialize_with = "nullable"
     )]
     pub ext_key: Option<Option<String>>,
+    /// entries by system: an entry replaces that system's, `None` removes it, other systems stay (SPEC 21.12)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<BTreeMap<String, Option<ObjExternal>>>,
 }
 
 /// A priority on input: 0 to 4, or a name.
