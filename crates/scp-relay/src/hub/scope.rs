@@ -277,7 +277,9 @@ pub(super) fn matches(sel: &str, x: &Endpoint, e: &Endpoint, all: &[Endpoint]) -
     }
 }
 fn lists(e: &Endpoint, dir: &str) -> Vec<Vec<Value>> {
-    let f = fields(e);
+    parsed_lists(&fields(e), dir)
+}
+fn parsed_lists(f: &Value, dir: &str) -> Vec<Vec<Value>> {
     let mut out = Vec::new();
     if let Some(a) = f["rules"][dir].as_array() {
         out.push(a.iter().map(|s| json!({"sel":s})).collect());
@@ -539,9 +541,10 @@ impl AccountHub {
     }
 }
 
-pub(super) fn preset(e: &Endpoint) -> &'static str {
-    let ins = lists(e, "in");
-    let outs = lists(e, "out");
+/// the scope preset of an endpoint whose fields are `f`
+pub(super) fn preset(f: &Value) -> &'static str {
+    let ins = parsed_lists(f, "in");
+    let outs = parsed_lists(f, "out");
     if ins.is_empty() && outs.is_empty() {
         return "open";
     }

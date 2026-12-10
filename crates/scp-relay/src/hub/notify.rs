@@ -250,8 +250,9 @@ impl AccountHub {
         let mut view = json!({"id":e.id,"address":self.address(e),"machine":e.machine,"kind":e.kind,"harness":f["harness"],"model":f["model"],"cwd":f["cwd"],"labels":f.get("labels").cloned().unwrap_or_else(||json!({})),"status":f["status"],"presence":f.get("presence").cloned().unwrap_or(json!("offline")),"last_seen":e.last_seen.map(iso),"title":f["title"]});
         if e.kind == "agent" {
             let now = crate::now_ms();
-            view["active_at"] = json!(iso(self.active_at(e, now)));
-            if self.historic(e, now) {
+            let seen = self.observed_activity.get(&e.id).copied();
+            view["active_at"] = json!(iso(Self::active_at_parsed(e, &f, now, seen)));
+            if self.historic_parsed(e, &f, now, seen) {
                 view["historic"] = json!(true);
             }
             for key in [
@@ -275,7 +276,7 @@ impl AccountHub {
                 });
             view["parent"] = json!(parent);
             view["wake"] = f["wake"].clone();
-            view["scope"] = json!(scope::preset(e));
+            view["scope"] = json!(scope::preset(&f));
         }
         if e.token_hash.is_none()
             && f["presence"] == "hibernated"
@@ -300,7 +301,7 @@ impl AccountHub {
             && f["wake"]
                 .as_str()
                 .is_none_or(|wake| wake == "none" || wake.starts_with("hook:"))
-            && self.historic_seen(e, now, seen)
+            && self.historic_parsed(e, &f, now, seen)
     }
     /// the other bridges learn the mirrored agents that activity seen here made reachable since the last call, which hello and
     /// full announcements left out until then: by machine, each after its parents on that machine; kept for the next call on failure
