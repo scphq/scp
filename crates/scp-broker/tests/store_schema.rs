@@ -60,7 +60,7 @@ fn expected_schema() -> Value {
 /// the schema as the engine under test keeps it: Turso stores its own normalised DDL and sequence tables, so it is compared by object
 fn engine_schema(rows: Value) -> Value {
     if support::engine() == Engine::Sqlite {
-        return rows;
+        return objectives_flat(rows);
     }
     Value::Array(
         rows.as_array()
@@ -80,6 +80,19 @@ fn engine_schema(rows: Value) -> Value {
             })
             .collect(),
     )
+}
+
+/// the objectives tables' DDL on one line: the engine writes it as the reference does, but without its line breaks
+fn objectives_flat(mut rows: Value) -> Value {
+    for row in rows.as_array_mut().expect("schema rows") {
+        let objectives = row["tbl_name"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("obj_"));
+        if let (true, Some(sql)) = (objectives, row["sql"].as_str()) {
+            row["sql"] = json!(sql.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    rows
 }
 
 /// DDL text, without the spacing and `IF NOT EXISTS` Turso adds when it is the engine under test

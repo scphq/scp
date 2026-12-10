@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_chat_messages",
+  "title": "obj_chat_messages",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wait_s": {
+          "type": "number"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "chat"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer"
+              },
+              "from": {
+                "enum": [
+                  "human",
+                  "chat"
+                ]
+              },
+              "by": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "at": {
+                "$ref": "../types.schema.json#/$defs/Timestamp"
+              }
+            },
+            "required": [
+              "seq",
+              "from",
+              "by",
+              "text",
+              "at"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "next": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "messages",
+        "next",
+        "state"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_records",
+  "title": "obj_records",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "state",
+            "label",
+            "cycle",
+            "milestone",
+            "view",
+            "template",
+            "comment",
+            "relation",
+            "link",
+            "update"
+          ]
+        },
+        "space": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "item": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "../types.schema.json#/$defs/ObjRecord"
+          }
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "principals": {
+          "$ref": "../types.schema.json#/$defs/ObjPrincipals"
+        }
+      },
+      "required": [
+        "records",
+        "cursor",
+        "principals"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -22,3 +22,11 @@ export const machineBrokers = process.env.SCP_MACHINE_BROKERS;
 export const machineProgram = process.env.SCP_MACHINE_PROGRAM;
 /** where the routed CLI logs each routing decision */
 export const routeLog = process.env.SCP_ROUTE_LOG;
+/** the portable objectives suite's targets, and its url and provider-url bindings */
+export const objTargets = process.env.SCP_OBJ_TARGETS;
+export const objUrl = process.env.SCP_OBJ_URL;
+export const objToken = process.env.SCP_OBJ_TOKEN;
+export const objProviderUrl = process.env.SCP_OBJ_PROVIDER_URL;
+export const objProviderSecret = process.env.SCP_OBJ_PROVIDER_SECRET;
+/** the broker engines the objectives provider binding runs against, broker target names */
+export const objBrokers = process.env.SCP_OBJ_BROKERS;

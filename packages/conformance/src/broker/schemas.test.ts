@@ -94,6 +94,10 @@ describe("broker wire schemas", () => {
     expect(validateSchema(schema, "2026-02-30T00:00:00Z", "methods/hello.schema.json").length).toBeGreaterThan(0);
   });
 
+  test("a chat reply takes a client_id", () => {
+    expect(validate("methods/obj_chat_reply.schema.json#/$defs/Params", { chat: "chat_1", text: "because", client_id: "chat_1:msg_1" })).toEqual([]);
+  });
+
   test("optional grant conveyance and informative policy files remain open", () => {
     expect(validate("methods/grant.schema.json#/$defs/Result", { token: "token" })).toEqual([]);
     for (const file of [undefined, null, 42, { path: "policy" }]) {

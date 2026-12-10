@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_release",
+  "title": "obj_release",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "moved": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "moved"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

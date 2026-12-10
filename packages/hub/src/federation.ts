@@ -1,5 +1,6 @@
 import { PART_VIEWS } from "./parts"
 import {
+  type ObjPrincipalView,
   type Admission,
   ACCOUNT_HANDLE,
   admits,
@@ -93,6 +94,8 @@ export interface FederatedOptions extends CoreOptions {
    * machine is a broker's, whose broker checks scope between its own endpoints
    */
   topics?: { admits: (machine: string | null) => boolean; bridged: (machine: string) => boolean }
+  /** a hub's objectives: org spaces at `<account>/<space>`, with the account's members as principals `mb_<id>` (SPEC 21.1) */
+  objectivesHub?: boolean
 }
 
 interface FederatedRow extends EndpointRow {
@@ -325,6 +328,75 @@ export class FederatedCore extends RelayCore {
     this.refusalsPerMinute = options.refusalsPerMinute ?? null
     this.xinbox = options.xinbox === true
     this.topicMachines = options.topics ?? null
+    this.objHub = options.objectivesHub === true
+  }
+
+  private readonly objHub: boolean
+
+  protected override objHome(): string {
+    return this.objHub ? this.user : super.objHome()
+  }
+
+  protected override objIsHome(segment: string): boolean {
+    return this.objHub ? segment === this.user || segment === "local" || segment === "me" : super.objIsHome(segment)
+  }
+
+  /** the members the hub has seen, as objectives principals: their names and roles come with their calls */
+  noteMember(member: { id: string; name: string; role: string | null }): void {
+    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_member_names (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT, at INTEGER NOT NULL)`)
+    this.sql.all(
+      `INSERT INTO obj_member_names (id, name, role, at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, role = excluded.role, at = excluded.at`,
+      member.id,
+      member.name.slice(0, 128),
+      member.role,
+      this.now(),
+    )
+  }
+
+  /** a member's role as last seen, null when it had none, undefined when the hub never saw it */
+  memberRole(id: string): string | null | undefined {
+    const row = this.memberRow(id)
+    return row ? row.role : undefined
+  }
+
+  private memberRow(id: string): { id: string; name: string; role: string | null } | undefined {
+    try {
+      return one<{ id: string; name: string; role: string | null }>(this.sql, `SELECT id, name, role FROM obj_member_names WHERE id = ?`, id)
+    } catch {
+      return undefined
+    }
+  }
+
+  override objPrincipal(id: string): ObjPrincipalView | null {
+    if (id.startsWith("mb_")) {
+      const row = this.memberRow(id)
+      return row ? { id, kind: "member", address: null, name: row.name } : null
+    }
+    return super.objPrincipal(id)
+  }
+
+  protected override objResolve(input: string): string | null {
+    if (input.startsWith("member:")) {
+      try {
+        return one<{ id: string }>(this.sql, `SELECT id FROM obj_member_names WHERE name = ?`, input.slice("member:".length))?.id ?? null
+      } catch {
+        return null
+      }
+    }
+    if (input.startsWith("mb_")) return this.memberRow(input)?.id ?? null
+    return super.objResolve(input)
+  }
+
+  protected override objSteward(principal: string): boolean {
+    if (principal.startsWith("mb_")) {
+      const role = this.memberRow(principal)?.role
+      return role === "owner" || role === "admin"
+    }
+    return this.objHub ? false : super.objSteward(principal)
+  }
+
+  protected override objMachineOf(row: EndpointRow): string | null {
+    return this.machineOf(row.id) ?? super.objMachineOf(row)
   }
 
   protected override topicName(address: unknown): string {
@@ -357,7 +429,7 @@ export class FederatedCore extends RelayCore {
     const parsed = this.foreignAccount(call.address)
     if (!parsed || parsed.account !== call.account || parsed.handle === "") throw new RelayError("invalid_params", "the caller is not an agent of the contact")
     const topic = one<TopicRow>(this.sql, `SELECT * FROM topics WHERE name = ?`, this.topicName(call.topic))
-    if (!topic || topic.access !== "all") throw missing()
+    if (topic?.access !== "all") throw missing()
     const address = this.topicAddress(topic.name)
     const key = [topic.id, call.account, call.peer] as const
     const had = one<{ cursor: number }>(this.sql, `SELECT cursor FROM topic_xsubs WHERE topic = ? AND account = ? AND peer = ?`, ...key)

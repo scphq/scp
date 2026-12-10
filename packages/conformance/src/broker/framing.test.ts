@@ -24,9 +24,9 @@ brokerSuite("broker framing and hello", (start) => {
   test("hello advertises every local capability, the clock, limits and the preamble", async () => {
     const broker = await start();
     const { hello } = await broker.agent("a");
-    expect([...new Set(hello.capabilities.filter((capability) => capability !== "hook" && capability !== "topics"))].sort()).toEqual(
-      ["inbox.wait", "ask", "scopes", "groups", "peek", "judge", "holds"].sort(),
-    );
+    expect(
+      [...new Set(hello.capabilities.filter((capability) => capability !== "hook" && capability !== "topics" && !capability.startsWith("objectives")))].sort(),
+    ).toEqual(["inbox.wait", "ask", "scopes", "groups", "peek", "judge", "holds"].sort());
     expect(Math.abs(Date.parse(hello.server_time) - Date.now())).toBeLessThan(60_000);
     expect(hello.limits).toMatchObject({
       bodyBytes: 65536,
@@ -162,6 +162,27 @@ brokerSuite("broker framing and hello", (start) => {
     expect(wire.frames[1]!.id).toBeNull();
     const hello = await wire.hello({ observe: true });
     expect(hello.endpoint).toBeNull();
+    expect(wire.closed).toBe(false);
+  });
+
+  test("a request nested past 127 deep or holding a number past the double range is invalid_params under its id", async () => {
+    const broker = await start();
+    const wire = await broker.wire();
+    const nested = (levels: number, id: number) =>
+      `{"jsonrpc":"2.0","id":${id},"method":"whoami","params":{"x":${"[".repeat(levels - 2)}1${"]".repeat(levels - 2)}}}\n`;
+    wire.raw(nested(128, 9));
+    wire.raw(`{"jsonrpc":"2.0","id":"n","method":"whoami","params":{"estimate":1e309}}\n`);
+    wire.raw(`{"jsonrpc":"2.0","method":"whoami","params":{"estimate":-1e400},"id":4}\n`);
+    wire.raw(nested(127, 10));
+    const answer = (id: number | string) => waitFor(() => wire.frames.find((frame) => frame.id === id), `the answer to ${id}`);
+    for (const [id, message] of [
+      [9, "a request nests at most 127 deep"],
+      ["n", "a number is out of range"],
+      [4, "a number is out of range"],
+    ] as const) {
+      expect((await answer(id)).error).toEqual({ code: -32602, message, data: { code: "invalid_params" } });
+    }
+    expect((await answer(10)).error?.data?.code).toBe("unauthorized");
     expect(wire.closed).toBe(false);
   });
 

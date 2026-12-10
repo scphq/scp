@@ -302,6 +302,10 @@ enum Command {
 enum Inbound {
     Endpoints(Map<String, Value>),
     Fleet(Map<String, Value>),
+    /// the hub asks this machine to start a side chat of one of its endpoints (SPEC 21.10)
+    ObjChat(Map<String, Value>),
+    /// a hub chat that ended: its launcher stops
+    ObjChatEnd(Map<String, Value>),
 }
 
 /// a frame's place in a list sent in several frames (`part` of `parts` under one `id`), None for a list of one frame
@@ -426,6 +430,8 @@ struct Link {
     pub(crate) flushing: bool,
     /// the hub serves global topics
     topics: bool,
+    /// the hub serves objectives
+    objectives: bool,
 }
 
 /// removes a request's waiter however its wait ends, also when the caller drops it
@@ -493,6 +499,7 @@ impl Bridge {
                 recheck: None,
                 flushing: false,
                 topics: false,
+                objectives: false,
             }),
             config,
             pending: StdMutex::new(HashMap::new()),
@@ -925,6 +932,18 @@ impl Bridge {
     /// whether the hub serves global topics
     pub fn topics(&self) -> bool {
         self.link().topics
+    }
+
+    /// whether the hub serves objectives
+    pub fn objectives(&self) -> bool {
+        self.link().objectives
+    }
+
+    /// an `obj_*` call on the org's spaces; never call it holding the core
+    pub async fn obj_forward(&self, request: Value) -> Result<Value, RpcError> {
+        self.request("obj_forward", request)
+            .await
+            .map_err(|f| f.error)
     }
 
     /// waits until the outbox, which a topic call must not overtake, is sent; never call it holding the core
@@ -1360,6 +1379,12 @@ impl Bridge {
                 "fleet" => {
                     let _ = inbound.send(Inbound::Fleet(params));
                 }
+                "obj_chat" => {
+                    let _ = inbound.send(Inbound::ObjChat(params));
+                }
+                "obj_chat_end" => {
+                    let _ = inbound.send(Inbound::ObjChatEnd(params));
+                }
                 "revoked" => {
                     self.link().revoked_reason = params
                         .get("reason")
@@ -1433,7 +1458,7 @@ impl Bridge {
     }
 
     async fn handshake_steps(&self, core: &SharedCore, generation: u64) -> Result<(), Failure> {
-        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true, "topics": true});
+        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true, "topics": true, "objectives": true});
         if self.link().yielding {
             params["yield"] = json!(true);
         }
@@ -1456,6 +1481,9 @@ impl Bridge {
                 link.topics = hello["capabilities"]
                     .as_array()
                     .is_some_and(|caps| caps.iter().any(|c| c == "topics"));
+                link.objectives = hello["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|c| c == "objectives"));
                 link.known.clear();
                 link.sent.clear();
             }
@@ -1995,8 +2023,71 @@ impl Bridge {
                     }
                 }
                 Inbound::Fleet(event) => self.remote_fleet(&guard, event).await,
+                Inbound::ObjChat(params) => self.obj_chat(&guard, params).await,
+                Inbound::ObjChatEnd(params) => {
+                    if let Some(chat) = params.get("chat").and_then(Value::as_str) {
+                        guard.obj_chat_stop(chat, params.get("endpoint").and_then(Value::as_str));
+                    }
+                }
             }
         }
+    }
+
+    /// a side chat the hub starts on this machine; a failure is reported to the hub with the chat's launch token
+    async fn obj_chat(self: &Arc<Self>, core: &Core, params: Map<String, Value>) {
+        let (Some(chat), Some(token)) = (
+            params.get("chat").and_then(Value::as_str),
+            params.get("token").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        let source = match params.get("endpoint").and_then(Value::as_str) {
+            Some(endpoint) => core.obj_local_source(endpoint).await.ok().flatten(),
+            None => None,
+        };
+        let (bridge, id, key) = (self.clone(), chat.to_owned(), token.to_owned());
+        let report: crate::objectives::Report = Arc::new(move |reason: String, clean: bool| {
+            let mut state = json!({"chat": id, "state": "failed", "reason": reason, "token": key});
+            if clean {
+                state["clean"] = json!(true);
+            }
+            let bridge = bridge.clone();
+            tokio::spawn(async move {
+                let _ = bridge
+                    .obj_forward(json!({"from": "", "method": "obj_chat_state", "params": state}))
+                    .await;
+            });
+        });
+        let Some((source, state)) = source else {
+            report("the agent is not on this machine".into(), false);
+            return;
+        };
+        let text = |key: &str, default: &str| {
+            params
+                .get(key)
+                .filter(|v| !v.is_null())
+                .map_or_else(|| default.to_owned(), scp_objectives::engine::js_string)
+        };
+        core.obj_chat_start(
+            scp_objectives::engine::ObjChatLaunch {
+                chat: chat.to_owned(),
+                source,
+                endpoint: text("chat_endpoint", ""),
+                mode: text("mode", "seeded"),
+                seed: text("seed", ""),
+                item: text("item", ""),
+                at_seq: params
+                    .get("at_seq")
+                    .and_then(Value::as_f64)
+                    .map_or(0, |n| n as i64),
+                token: token.to_owned(),
+                harness: state.harness,
+                session: state.session,
+                transcript: state.transcript,
+                cwd: state.cwd,
+            },
+            Some(report),
+        );
     }
 
     async fn remote_fleet(&self, core: &Core, event: Map<String, Value>) {

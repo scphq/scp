@@ -1859,6 +1859,25 @@ export function mcpLine(mounts: MountEngine[]): string | undefined {
   return words.length ? `mcp: ${words.join(", ")}` : undefined
 }
 
+/**
+ * an external objectives provider from the environment: `SCP_OBJECTIVES_URL`, with its secret read from the file `SCP_OBJECTIVES_SECRET_FILE`
+ * or the variable `SCP_OBJECTIVES_SECRET_ENV` names; the secret is never printed
+ */
+async function objectivesProviderOf(env: NodeJS.ProcessEnv): Promise<{ objectivesProvider?: import("@scp-dev/core").ObjectivesProvider }> {
+  const url = env.SCP_OBJECTIVES_URL
+  if (!url) return {}
+  const { HttpObjectivesProvider } = await import("@scp-dev/core")
+  const file = env.SCP_OBJECTIVES_SECRET_FILE
+  const variable = env.SCP_OBJECTIVES_SECRET_ENV
+  if (!file && !variable) throw new Error(`SCP_OBJECTIVES_URL needs SCP_OBJECTIVES_SECRET_FILE or SCP_OBJECTIVES_SECRET_ENV for the provider's secret`)
+  const secret = () => {
+    const value = file ? readFileSync(file, "utf8").trim() : (env[variable!] ?? "").trim()
+    if (!value) throw new Error("the objectives provider's secret is empty")
+    return value
+  }
+  return { objectivesProvider: new HttpObjectivesProvider({ url, secret, log: (line) => console.error(line) }) }
+}
+
 async function daemon(idle: string | undefined, policyFile: string | undefined): Promise<number> {
   const { nativeBroker, nativeDaemon } = await import("./native")
   const native = nativeBroker()
@@ -1886,6 +1905,8 @@ async function daemon(idle: string | undefined, policyFile: string | undefined):
         "codex-queue": { command: [...SELF, "codex-wake"], timeout_s: CODEX_WAKE_TIMEOUT_S },
         [CLAUDE_BG_PROVIDER]: { command: [...SELF, "claude-wake"], timeout_s: CLAUDE_WAKE_TIMEOUT_S },
       },
+      objChatCommand: [...SELF, "obj-chat"],
+      ...(await objectivesProviderOf(process.env)),
       tasks: [claudeBgTask()],
       ...(historic !== undefined ? { historicAfterS: historic } : {}),
     })

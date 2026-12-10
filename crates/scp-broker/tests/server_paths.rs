@@ -113,6 +113,46 @@ fn framing_errors_keep_the_reference_integer_codes() {
 }
 
 #[test]
+fn deep_nesting_and_an_overflowing_number_are_refused_as_invalid_params() {
+    let nested = |levels: usize| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"whoami","params":{{"x":{}1{}}}}}"#,
+            "[".repeat(levels - 2),
+            "]".repeat(levels - 2)
+        )
+    };
+    assert!(parse_request(&nested(127)).is_ok());
+    for (input, id, message) in [
+        (nested(128), json!(9), "a request nests at most 127 deep"),
+        (
+            r#"{"jsonrpc":"2.0","id":"n","method":"whoami","params":{"estimate":1e309}}"#.into(),
+            json!("n"),
+            "a number is out of range",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","method":"whoami","params":{"estimate":-1e400},"id":4}"#.into(),
+            json!(4),
+            "a number is out of range",
+        ),
+        (
+            r#"[{"jsonrpc":"2.0","id":1,"params":[1e309]}]"#.into(),
+            json!(null),
+            "a number is out of range",
+        ),
+    ] {
+        let frame = parse_request(&input).err().expect("refused");
+        assert_eq!(frame["id"], id, "{input}");
+        assert_eq!(frame["error"]["code"], -32602, "{input}");
+        assert_eq!(frame["error"]["data"]["code"], "invalid_params", "{input}");
+        assert_eq!(frame["error"]["message"], message, "{input}");
+    }
+    let frame = parse_request(r#"{"id":1,"params":[1e309"#)
+        .err()
+        .expect("parse error");
+    assert_eq!(frame["error"]["code"], -32700);
+}
+
+#[test]
 fn paths_normalize_dot_segments_before_applying_socket_limit() {
     assert_eq!(
         socket_path(Path::new("/tmp/a/../b//.")),

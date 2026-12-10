@@ -215,7 +215,11 @@ pub fn advertise(result: &mut Value) {
     if let Some(capabilities) = result.get_mut("capabilities").and_then(Value::as_array_mut)
         && !capabilities.iter().any(|c| c == "hook")
     {
-        capabilities.push(json!("hook"));
+        let at = capabilities
+            .iter()
+            .position(|c| c.as_str().is_some_and(|c| c.starts_with("objectives")))
+            .unwrap_or(capabilities.len());
+        capabilities.insert(at, json!("hook"));
     }
 }
 

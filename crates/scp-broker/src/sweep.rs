@@ -94,6 +94,8 @@ impl Core {
         self.settle_offline_at(now).await?;
         self.settle_revived(now, None).await?;
         self.retire_endpoints(now).await?;
+        Box::pin(self.obj_sweep()).await;
+        Box::pin(self.obj_flush()).await;
         self.prune_handle_bound(now).await?;
         crate::store::schema::prune_audit(
             self.store.as_ref(),
@@ -278,7 +280,11 @@ impl Core {
             }
             let store = self.store.clone();
             let chunked = ids.clone();
+            let this = &*self;
             crate::store::transaction(store.clone(), async move {
+                for id in &chunked {
+                    Box::pin(this.obj_release(id)).await?;
+                }
                 for chunk in chunked.chunks(50) {
                     let marks = vec!["?"; chunk.len()].join(", ");
                     let values: Vec<SqlValue> = chunk.iter().map(|id| s(id)).collect();

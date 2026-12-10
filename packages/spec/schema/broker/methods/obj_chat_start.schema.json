@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_chat_start",
+  "title": "obj_chat_start",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "at": {
+          "type": "integer"
+        },
+        "mode": {
+          "enum": [
+            "fork",
+            "seeded"
+          ]
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/ObjRecord"
+    }
+  }
+}

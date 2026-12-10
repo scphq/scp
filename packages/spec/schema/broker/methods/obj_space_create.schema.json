@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_space_create",
+  "title": "obj_space_create",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "access": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "cycles": {
+          "anyOf": [
+            {
+              "$ref": "../types.schema.json#/$defs/ObjCycleSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings": {
+          "type": "object"
+        },
+        "org": {
+          "type": "boolean"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "slug",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/ObjSpaceView"
+    }
+  }
+}

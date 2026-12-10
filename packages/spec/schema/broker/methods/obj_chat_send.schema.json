@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_chat_send",
+  "title": "obj_chat_send",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "chat",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "seq"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

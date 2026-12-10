@@ -133,6 +133,7 @@ impl Core {
             Some(_) => return Err(RpcError::invalid_params("prompt is a string")),
         };
         let prompt = prompt.filter(|_| peek.is_some()).and_then(prompt_digest);
+        let objective = Core::objective_param(params.get("objective"))?;
         let actor = self.actor_of(conn)?;
         let (caps, groups) = self.grant_scope(&actor, &me, params).await?;
         let caps = caps.as_array().cloned().unwrap_or_default();
@@ -141,7 +142,7 @@ impl Core {
         let steer = spawn.then(steer_key);
         let now = now_ms();
         let expires = now + ttl * 1000;
-        self.store.all("INSERT INTO grants (token_hash,issuer,under,name,labels,title,caps,groups,created_at,expires_at,bound_process,peek,spawn,no_push,prompt,steer) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",&[opt(Some(&hash(&value))),opt(text(&me,"id")),opt(text(&under,"id")),opt(name.as_deref()),opt(Some(&labels.to_string())),opt(title.as_deref()),opt(Some(&json!(caps).to_string())),opt(Some(&json!(groups).to_string())),SqlValue::Int(now),SqlValue::Int(expires),opt(bound.as_deref()),opt(peek),if spawn {SqlValue::Int(1)} else {SqlValue::Null},if no_push {SqlValue::Int(1)} else {SqlValue::Null},opt(prompt.as_deref()),opt(steer.as_deref())]).await?;
+        self.store.all("INSERT INTO grants (token_hash,issuer,under,name,labels,title,caps,groups,created_at,expires_at,bound_process,peek,spawn,no_push,prompt,steer,objective) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",&[opt(Some(&hash(&value))),opt(text(&me,"id")),opt(text(&under,"id")),opt(name.as_deref()),opt(Some(&labels.to_string())),opt(title.as_deref()),opt(Some(&json!(caps).to_string())),opt(Some(&json!(groups).to_string())),SqlValue::Int(now),SqlValue::Int(expires),opt(bound.as_deref()),opt(peek),if spawn {SqlValue::Int(1)} else {SqlValue::Null},if no_push {SqlValue::Int(1)} else {SqlValue::Null},opt(prompt.as_deref()),opt(steer.as_deref()),opt(objective.as_deref())]).await?;
         let mut detail = json!({
             "by": address(&me),
             "auth": actor.auth(),
@@ -364,6 +365,7 @@ impl Core {
             return self.place(row, scope, fields).await;
         }
         self.spend(&grant, id, fields.cwd.as_deref()).await?;
+        Box::pin(self.obj_map_grant(&grant, id)).await?;
         let mut caps = json_column(row, "caps", json!({"caps": [], "allow": {}}));
         let base = |cap: &Value| {
             let mut sels: Vec<String> = cap["sels"]

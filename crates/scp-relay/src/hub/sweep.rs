@@ -119,9 +119,11 @@ impl AccountHub {
             self.announce(&tomb.name, vec![], true, true).await?;
         }
         self.buckets.retain(|_, b| !b.full(now));
+        self.obj_sweep().await;
         let mut idle = !self.connections.values().any(|c| c.socket.is_some())
             && self.store.machines(&self.account_id).await?.is_empty()
-            && self.store.tombstones(&self.account_id).await?.is_empty();
+            && self.store.tombstones(&self.account_id).await?.is_empty()
+            && !self.obj_holds().await?;
         if idle {
             for endpoint in self.endpoints().await? {
                 if !self.pending(&endpoint.id, 0).await?.is_empty() {

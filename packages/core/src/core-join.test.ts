@@ -189,6 +189,18 @@ describe("a resumed harness session", () => {
     expect(failure(() => hook(12, { harness_session: "bad id" })).code).toBe("invalid_params")
   })
 
+  test("a takeover hands the retired endpoint's open objectives to its spawn parent", () => {
+    const { core, hook, root, boss } = away()
+    core.objCall(HUMAN, "obj_space_create", { slug: "scp", key: "SCP" })
+    core.objCall(HUMAN, "obj_space_member", { space: "scp", principal: "local/boss", role: "member", tree: true })
+    const issue = core.objCall(HUMAN, "obj_create", { space: "scp", kind: "issue", title: "work", agent: "local/lead" }) as { id: string; agent: string }
+    expect(issue.agent).toBe(root.id)
+    const stranded = hook(10, { handle: "claude-other" }).endpoint
+    core.event(stranded.id, { kind: "tool", tool: "Bash", session_id: S }, { transient: true, process: key(10) })
+    core.rename(self(stranded.id), { handle: "lead" })
+    expect(core.objCall(HUMAN, "obj_get", { item: issue.id })).toMatchObject({ agent: boss.id, last_agent: root.id })
+  })
+
   test("a session stranded on a new endpoint renames onto its offline one: that one is retired, its worker, link and mail move over", () => {
     const { core, hook, root, worker } = away()
     const stranded = hook(10, { handle: "claude-other" }).endpoint

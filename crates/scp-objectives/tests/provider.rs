@@ -1,0 +1,481 @@
+#![cfg(feature = "http")]
+use axum::{Router, body::Bytes, extract::Request, http::StatusCode, response::IntoResponse};
+use scp_core::protocol::ErrorCode;
+use scp_objectives::{
+    CursorStore, HttpClientOptions, HttpObjectivesProvider, HttpProviderOptions, ObjProviderCaller,
+    ObjProviderFrame, ObjectivesClient, ObjectivesProvider, ProviderSecret, types::ObjCallerKind,
+};
+use serde_json::{Map, Value, json};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+type Answer = Pin<Box<dyn Future<Output = (u16, String)> + Send>>;
+type Handler = Arc<dyn Fn(Seen) -> Answer + Send + Sync>;
+
+#[derive(Clone, Debug)]
+struct Seen {
+    path: String,
+    query: String,
+    auth: Option<String>,
+    caller: Option<String>,
+    body: Value,
+}
+
+fn header(req: &Request, name: &str) -> Option<String> {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// A provider on a loopback port: `/capabilities` answers itself, every other request goes to `answer`.
+async fn serve(answer: Handler) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let seen = Arc::new(Mutex::new(Vec::<Seen>::new()));
+    let log = seen.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let answer = answer.clone();
+        let log = log.clone();
+        async move {
+            let (auth, caller) = (header(&req, "authorization"), header(&req, "x-scp-obj-caller"));
+            let path = req.uri().path().to_owned();
+            let query = req.uri().query().unwrap_or("").to_owned();
+            let bytes: Bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
+            let seen = Seen { path: path.clone(), query, auth, caller, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null) };
+            log.lock().unwrap().push(seen.clone());
+            let (status, body) = if path == "/capabilities" {
+                (200, json!({"capabilities": ["objectives.views"], "limits": {"objPageMax": 50, "bad": "x"}}).to_string())
+            } else {
+                answer(seen).await
+            };
+            (StatusCode::from_u16(status).unwrap(), [("content-type", "application/json")], body).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, seen)
+}
+
+fn handler<F, Fut>(f: F) -> Handler
+where
+    F: Fn(Seen) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = (u16, String)> + Send + 'static,
+{
+    Arc::new(move |s| Box::pin(f(s)))
+}
+
+fn reply(seen: &Seen, extra: Value) -> (u16, String) {
+    let mut body = json!({"jsonrpc": "2.0", "id": seen.body["id"].clone()});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    (200, body.to_string())
+}
+
+fn caller() -> ObjProviderCaller {
+    ObjProviderCaller {
+        principal: "ep_h".into(),
+        kind: ObjCallerKind::Human,
+        name: "h".into(),
+        steward: true,
+        read_only: false,
+    }
+}
+
+fn provider(url: &str, timeout: Option<Duration>) -> HttpObjectivesProvider {
+    HttpObjectivesProvider::new(HttpProviderOptions {
+        url: url.into(),
+        secret: ProviderSecret::Value("s3cret".into()),
+        timeout,
+    })
+    .unwrap()
+}
+
+async fn code(p: &HttpObjectivesProvider, method: &str, params: Value) -> String {
+    match p
+        .call(
+            &caller(),
+            method,
+            params.as_object().cloned().unwrap_or_default(),
+        )
+        .await
+    {
+        Ok(_) => "ok".into(),
+        Err(e) => e.code.as_str().into(),
+    }
+}
+
+#[test]
+fn a_provider_is_reached_over_https_or_http_on_this_machine_only() {
+    let make = |url: &str| {
+        HttpObjectivesProvider::new(HttpProviderOptions {
+            url: url.into(),
+            secret: ProviderSecret::Value("s".into()),
+            timeout: None,
+        })
+    };
+    assert!(make("http://tracker.example.com").is_err());
+    assert!(make("https://tracker.example.com").is_ok());
+    assert!(make("http://localhost:8080").is_ok());
+    assert!(make("http://127.0.0.1:9").is_ok());
+    assert!(make("http://[::1]:9").is_ok());
+    assert!(make("ftp://127.0.0.1").is_err());
+    assert_eq!(
+        make("https://tracker.example.com/x/").unwrap().name(),
+        "http https://tracker.example.com"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_json_rpc_or_names_an_unknown_code_is_unavailable_and_a_known_code_keeps_its_details()
+ {
+    let cases: Vec<(Handler, &str)> = vec![
+        (
+            handler(|_| async { (200, json!({"hello": 1}).to_string()) }),
+            "unavailable",
+        ),
+        (
+            handler(|_| async { (200, "[1]".to_owned()) }),
+            "unavailable",
+        ),
+        (
+            handler(|_| async { (200, "not json".to_owned()) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move {
+                reply(
+                    &s,
+                    json!({"error": {"message": "x", "data": {"code": "made_up"}}}),
+                )
+            }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move {
+                reply(
+                    &s,
+                    json!({"error": {"message": "x", "data": {"code": "superseded"}}}),
+                )
+            }),
+            "unavailable",
+        ),
+        (
+            handler(|_| async { (200, json!({"result": {"ok": true}}).to_string()) }),
+            "unavailable",
+        ),
+        (
+            handler(|_| async {
+                (
+                    200,
+                    json!({"jsonrpc": "2.0", "id": 999, "result": {"ok": true}}).to_string(),
+                )
+            }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move {
+                (
+                    200,
+                    json!({"jsonrpc": "2.0", "id": s.body["id"].to_string(), "result": 1})
+                        .to_string(),
+                )
+            }),
+            "unavailable",
+        ),
+        (
+            handler(|_| async {
+                (
+                    200,
+                    json!({"jsonrpc": "1.0", "id": 1, "result": 1}).to_string(),
+                )
+            }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move {
+                reply(
+                    &s,
+                    json!({"result": 1, "error": {"message": "x", "data": {"code": "conflict"}}}),
+                )
+            }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"error": null})) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"error": false})) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"error": 0})) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"error": ""})) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"error": []})) }),
+            "unavailable",
+        ),
+        (handler(|_| async { (500, String::new()) }), "unavailable"),
+        (
+            handler(|s| async move { (403, reply(&s, json!({"result": 1})).1) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { (401, reply(&s, json!({"result": 1})).1) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move {
+                (
+                    400,
+                    reply(
+                        &s,
+                        json!({"error": {"message": "bad", "data": {"code": "invalid_params"}}}),
+                    )
+                    .1,
+                )
+            }),
+            "invalid_params",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"result": {"ok": true}})) }),
+            "ok",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"result": null})) }),
+            "ok",
+        ),
+    ];
+    for (i, (answer, want)) in cases.into_iter().enumerate() {
+        let (url, _) = serve(answer).await;
+        assert_eq!(
+            code(&provider(&url, None), "obj_get", json!({})).await,
+            want,
+            "case {i}"
+        );
+    }
+
+    let (url, seen) = serve(handler(|s| async move { reply(&s, json!({"error": {"message": "stale", "data": {"code": "conflict", "version": 4, "retry_after": 2}}})) })).await;
+    let p = provider(&url, None);
+    let error = p
+        .call(&caller(), "obj_update", Map::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.retry_after_s, Some(2));
+    assert_eq!(
+        error.detail.unwrap(),
+        json!({"version": 4}).as_object().unwrap().clone()
+    );
+    let seen = seen.lock().unwrap().clone();
+    let rpc = seen.iter().find(|s| s.path == "/rpc").unwrap();
+    assert_eq!(rpc.auth.as_deref(), Some("Bearer s3cret"));
+    let header: Value = serde_json::from_str(rpc.caller.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        header,
+        json!({"principal": "ep_h", "kind": "human", "name": "h", "steward": true, "read_only": false})
+    );
+    assert_eq!(rpc.body["method"], "obj_update");
+    assert_eq!(rpc.body["jsonrpc"], "2.0");
+    assert_eq!(p.capabilities(), vec!["objectives.views"]);
+    assert_eq!(
+        p.limits(),
+        json!({"objPageMax": 50}).as_object().unwrap().clone()
+    );
+}
+
+#[tokio::test]
+async fn a_long_message_is_cut_and_a_missing_one_gets_a_default() {
+    let long = "x".repeat(900);
+    let (url, _) = serve(handler(move |s| {
+        let long = long.clone();
+        async move {
+            reply(
+                &s,
+                json!({"error": {"message": long, "data": {"code": "not_found"}}}),
+            )
+        }
+    }))
+    .await;
+    let error = provider(&url, None)
+        .call(&caller(), "obj_get", Map::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.message.len(), 500);
+    let (url, _) = serve(handler(|s| async move {
+        reply(&s, json!({"error": {"data": {"code": "not_found"}}}))
+    }))
+    .await;
+    let error = provider(&url, None)
+        .call(&caller(), "obj_get", Map::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "the objectives provider refused the call");
+}
+
+#[tokio::test]
+async fn a_call_that_waits_gets_that_much_longer_than_the_usual_timeout() {
+    let slow = || {
+        handler(|s| async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            reply(&s, json!({"result": {"ok": true}}))
+        })
+    };
+    let (url, _) = serve(slow()).await;
+    let p = provider(&url, Some(Duration::from_millis(150)));
+    p.start().await.unwrap();
+    assert_eq!(code(&p, "obj_events", json!({})).await, "unavailable");
+    let (url, _) = serve(slow()).await;
+    let p = provider(&url, Some(Duration::from_millis(150)));
+    p.start().await.unwrap();
+    assert_eq!(code(&p, "obj_events", json!({"wait_s": 1})).await, "ok");
+}
+
+#[tokio::test]
+async fn an_unreachable_provider_is_unavailable_with_a_retry_and_start_is_tried_again() {
+    let p = provider("http://127.0.0.1:9", Some(Duration::from_millis(500)));
+    let error = p.call(&caller(), "obj_get", Map::new()).await.unwrap_err();
+    assert_eq!(
+        (error.code, error.retry_after_s),
+        (ErrorCode::Unavailable, Some(5))
+    );
+    assert!(p.capabilities().is_empty());
+}
+
+struct Cursor(Mutex<Option<String>>);
+impl CursorStore for Cursor {
+    fn get(&self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+    fn set(&self, cursor: &str) {
+        *self.0.lock().unwrap() = Some(cursor.to_owned());
+    }
+}
+
+#[tokio::test]
+async fn the_event_stream_resumes_from_the_stored_cursor_and_stores_the_next_one_after_handing_its_frames_over()
+ {
+    let (url, seen) = serve(handler(|s| async move {
+        if s.path != "/events" {
+            return (200, json!({"result": null}).to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        (200, json!({"frames": [{"type": "message", "id": "m1"}, {"type": "made_up"}, 7], "cursor": "c 2"}).to_string())
+    }))
+    .await;
+    let p = provider(&url, None);
+    let store = Arc::new(Cursor(Mutex::new(Some("c1".into()))));
+    let frames = Arc::new(Mutex::new(Vec::<ObjProviderFrame>::new()));
+    let sink = frames.clone();
+    let sub = p
+        .subscribe(
+            Arc::new(move |f| sink.lock().unwrap().push(f)),
+            Some(store.clone()),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sub.stop();
+    let afters: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.path == "/events")
+        .map(|s| s.query.clone())
+        .collect();
+    assert_eq!(afters[0], "after=c1&wait_s=25");
+    assert_eq!(afters[1], "after=c%202&wait_s=25");
+    assert_eq!(store.get().as_deref(), Some("c 2"));
+    let frames = frames.lock().unwrap();
+    assert!(!frames.is_empty());
+    assert!(
+        frames
+            .iter()
+            .all(|f| matches!(f, ObjProviderFrame::Message(m) if m.id.as_deref() == Some("m1")))
+    );
+}
+
+#[tokio::test]
+async fn principals_are_posted_and_a_refusal_is_unavailable() {
+    let (url, seen) = serve(handler(|s| async move {
+        if s.path == "/principals" {
+            (204, String::new())
+        } else {
+            (500, String::new())
+        }
+    }))
+    .await;
+    let p = provider(&url, None);
+    let mut record = Map::new();
+    record.insert("id".into(), "ep_a".into());
+    p.sync_principals(vec![record]).await.unwrap();
+    let posted = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.path == "/principals")
+        .cloned()
+        .unwrap();
+    assert_eq!(posted.body, json!({"principals": [{"id": "ep_a"}]}));
+    let (url, _) = serve(handler(|_| async { (503, String::new()) })).await;
+    assert_eq!(
+        provider(&url, None)
+            .sync_principals(vec![])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn the_typed_client_keeps_an_errors_details_and_sends_its_bearer() {
+    let (url, seen) = serve(handler(|_| async { (200, json!({"error": {"message": "stale", "data": {"code": "conflict", "version": 7, "op": 1}}}).to_string()) })).await;
+    let client = ObjectivesClient::http(HttpClientOptions {
+        base: format!("{url}/"),
+        token: Some("t".into()),
+        ..Default::default()
+    });
+    let error = client.get("x", &[]).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        error.detail.unwrap(),
+        json!({"version": 7, "op": 1}).as_object().unwrap().clone()
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0].path, "/v1/obj/rpc");
+    assert_eq!(seen[0].auth.as_deref(), Some("Bearer t"));
+    assert_eq!(seen[0].body["params"], json!({"item": "x"}));
+
+    let (url, _) = serve(handler(|_| async { (401, String::new()) })).await;
+    let client = ObjectivesClient::http(HttpClientOptions {
+        base: url,
+        ..Default::default()
+    });
+    assert_eq!(
+        client.get("x", &[]).await.unwrap_err().code,
+        ErrorCode::Unauthorized
+    );
+    let (url, _) = serve(handler(|_| async {
+        (200, json!({"error": "boom"}).to_string())
+    }))
+    .await;
+    let client = ObjectivesClient::http(HttpClientOptions {
+        base: url,
+        ..Default::default()
+    });
+    let error = client.call_raw("obj_get", Map::new()).await.unwrap_err();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (ErrorCode::Unavailable, "refused")
+    );
+}

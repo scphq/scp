@@ -54,6 +54,7 @@ self::string_enum!(ErrorCode, ERROR_CODES {
     JudgeRefused = "judge_refused",
     NotLive = "not_live",
     Superseded = "superseded",
+    Conflict = "conflict",
 });
 
 /// A refusal with its wire code; `detail` holds structured fields a client may show, never a message body.

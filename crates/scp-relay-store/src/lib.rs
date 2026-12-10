@@ -723,6 +723,9 @@ pub trait RelayStore: Send + Sync + 'static {
         from_ep: &str,
         client_id: &str,
     ) -> Result<Option<Idempotency>>;
+    /// Delete every message of a thread and their deliveries together, as a purged side chat's are. Return the deleted message
+    /// count.
+    async fn delete_thread(&self, account_id: &str, thread: &str) -> Result<u64>;
     /// Delete messages expired at now, their deliveries, and idempotency rows
     /// created before idempotency_before together. Return deleted message count.
     async fn purge_messages(

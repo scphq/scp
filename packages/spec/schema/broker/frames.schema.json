@@ -84,6 +84,12 @@
         },
         {
           "$ref": "#/$defs/SupersededNotification"
+        },
+        {
+          "$ref": "#/$defs/ObjNotification"
+        },
+        {
+          "$ref": "#/$defs/ObjChatNotification"
         }
       ]
     },
@@ -425,8 +431,82 @@
         "unavailable",
         "judge_refused",
         "not_live",
-        "superseded"
+        "superseded",
+        "conflict"
       ]
+    },
+    "ObjNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "obj"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "space": {
+              "type": "string"
+            },
+            "seq": {
+              "type": "integer"
+            },
+            "event": {
+              "$ref": "types.schema.json#/$defs/ObjEvent"
+            },
+            "item": {
+              "$ref": "types.schema.json#/$defs/ObjItemView"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "event"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "ObjChatNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "obj_chat"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "chat": {
+              "type": "string"
+            },
+            "message": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "chat",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
     }
   }
 }

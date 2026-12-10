@@ -187,6 +187,9 @@ impl Core {
             }
             view["runner"] = runner;
         }
+        if let Some(objective) = Box::pin(self.obj_objective_view(row)).await? {
+            view["objective"] = objective;
+        }
         Ok(view)
     }
     pub async fn ancestors(&self, row: &Row) -> Result<Vec<String>, RpcError> {

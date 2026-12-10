@@ -22,6 +22,7 @@ regex = "=1.13.1"
 reqwest = { workspace = true, features = ["rustls-tls"] }
 scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=0.7.0", features = ["judge"] }
 scp-mcp = { path = "../scp-mcp" }
+scp-objectives = { path = "../scp-objectives" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

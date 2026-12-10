@@ -7,7 +7,7 @@ pub(super) struct Error {
     pub(super) code: String,
     pub(super) message: String,
     pub(super) retry: Option<i64>,
-    pub(super) details: Option<Value>,
+    pub(super) details: Option<Box<Value>>,
 }
 impl Error {
     pub fn new(code: &str, message: &str) -> Self {

@@ -537,3 +537,135 @@ async fn historic_dashboard_query_includes_flagged_agents() {
         }
     }
 }
+#[tokio::test]
+async fn objectives_over_http_and_an_unpaired_surrogate_on_every_path() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let (token, _) = s.mint("team", true).await;
+    let boot: Value = client
+        .get(format!("{}/v1/obj/bootstrap", s.url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot["member"]["role"], "owner");
+    assert!(
+        boot["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("objectives"))
+    );
+    let lone =
+        r#"{"jsonrpc":"2.0","id":5,"method":"obj_space_create","params":{"slug":"a\ud800"}}"#;
+    for path in ["/v1/obj/rpc", "/obj/rpc", "/v1/relay/rpc"] {
+        let answer: Value = client
+            .post(format!("{}{path}", s.url))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body(lone)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer["id"], 5, "{path}: {answer}");
+        assert_eq!(answer["error"]["data"]["code"], "invalid_params", "{path}");
+    }
+    let created: Value = client
+        .post(format!("{}/v1/obj/rpc", s.url))
+        .bearer_auth(&token)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"obj_space_create","params":{"slug":"scp","key":"SCP"}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["result"]["address"], "team/scp", "{created}");
+    let mut request = format!("{}/v1/relay/ws", s.url.replace("http", "ws"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut ws, _) = connect_async(request).await.unwrap();
+    ws.send(Message::Text(lone.into())).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v.get("id").is_some() {
+                    return v;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer["id"], 5);
+    assert_eq!(answer["error"]["data"]["code"], "invalid_params");
+}
+
+#[tokio::test]
+async fn deep_json_and_an_overflowing_number_are_invalid_params_on_every_path() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let (token, _) = s.mint("team", true).await;
+    let deep = format!(
+        r#"{{"jsonrpc":"2.0","id":6,"method":"obj_space_create","params":{{"slug":{}"scp"{}}}}}"#,
+        "[".repeat(126),
+        "]".repeat(126)
+    );
+    let huge = r#"{"jsonrpc":"2.0","id":7,"method":"obj_space_create","params":{"slug":"scp","key":1e309}}"#;
+    let cases = [
+        (deep.as_str(), 6, "a request nests at most 127 deep"),
+        (huge, 7, "a number is out of range"),
+    ];
+    for (body, id, message) in cases {
+        for path in ["/v1/obj/rpc", "/obj/rpc", "/v1/relay/rpc"] {
+            let response = client
+                .post(format!("{}{path}", s.url))
+                .bearer_auth(&token)
+                .header("content-type", "application/json")
+                .body(body.to_owned())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            let answer: Value = response.json().await.unwrap();
+            assert_eq!(answer["id"], id, "{path}: {answer}");
+            assert_eq!(answer["error"]["code"], -32602, "{path}: {answer}");
+            assert_eq!(answer["error"]["data"]["code"], "invalid_params", "{path}");
+            assert_eq!(answer["error"]["message"], message, "{path}");
+        }
+    }
+    let mut request = format!("{}/v1/relay/ws", s.url.replace("http", "ws"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut ws, _) = connect_async(request).await.unwrap();
+    for (body, id, message) in cases {
+        ws.send(Message::Text(body.into())).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    if v.get("id").is_some() {
+                        return v;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer["id"], id, "{answer}");
+        assert_eq!(answer["error"]["data"]["code"], "invalid_params");
+        assert_eq!(answer["error"]["message"], message);
+    }
+}

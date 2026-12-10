@@ -38,6 +38,8 @@ export type BrokerFiles = {
   policy?: unknown;
   /** written relative to the isolated home */
   files?: Record<string, string>;
+  /** set in the broker's environment */
+  env?: Record<string, string>;
 };
 
 /**
@@ -72,6 +74,7 @@ export class BrokerTarget {
     else this.env.SCP_NATIVE = "0";
     if (name === "rust-turso") this.env.SCP_STORE = "turso";
     if (files.limits !== undefined) this.env.SCP_LIMITS = JSON.stringify(files.limits);
+    if (files.env) Object.assign(this.env, files.env);
     if (files.policy !== undefined) this.write(this.policyPath, typeof files.policy === "string" ? files.policy : JSON.stringify(files.policy));
     for (const [path, text] of Object.entries(files.files ?? {})) this.write(join(this.home, path), text);
   }

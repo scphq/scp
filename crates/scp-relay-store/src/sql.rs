@@ -1740,6 +1740,18 @@ impl<T: Backend> RelayStore for T {
     async fn idempotency(&self, a: &str, f: &str, c: &str) -> Result<Option<Idempotency>> {
         self.db().one("SELECT payload FROM idempotency WHERE account_id=$1 AND from_ep=$2 AND client_id=$3",args![a,f,c]).await
     }
+    async fn delete_thread(&self, a: &str, thread: &str) -> Result<u64> {
+        let mut t = self.db().begin(a).await?;
+        t.execute("DELETE FROM deliveries WHERE account_id=$1 AND message_id IN (SELECT id FROM messages WHERE account_id=$1 AND thread=$2)",args![a, thread]).await?;
+        let n = t
+            .execute(
+                "DELETE FROM messages WHERE account_id=$1 AND thread=$2",
+                args![a, thread],
+            )
+            .await?;
+        t.commit().await?;
+        Ok(n)
+    }
     async fn purge_messages(&self, a: &str, now: i64, before: i64) -> Result<u64> {
         let mut t = self.db().begin(a).await?;
         let n = t

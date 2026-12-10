@@ -274,12 +274,53 @@ async fn graph(
             })?,
     ))
 }
+/// What a dashboard stream sends for one hub frame: an objectives frame only to a member who may see it (with `?obj=1`), and after an
+/// event the member's unread count when it changed.
+struct ObjStream {
+    member: Option<String>,
+    unread: i64,
+}
+impl ObjStream {
+    async fn frames(&mut self, s: &AppState, i: &Identity, mut value: Value) -> Vec<Value> {
+        let Some(audience) = value
+            .as_object_mut()
+            .and_then(|m| m.remove(crate::hub::OBJ_AUDIENCE))
+        else {
+            return vec![value];
+        };
+        let Some(member) = &self.member else {
+            return Vec::new();
+        };
+        if !audience
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m.as_str() == Some(member)))
+        {
+            return Vec::new();
+        }
+        let obj = value["type"] == "obj";
+        let mut out = vec![value];
+        if obj
+            && let Some(unread) = s.hub.obj_unread(&i.account, member).await
+            && unread != self.unread
+        {
+            self.unread = unread;
+            out.push(json!({"type":"obj_inbox","at":iso(now_ms()),"unread":unread}));
+        }
+        out
+    }
+}
 async fn events(
     State(s): State<AppState>,
     RequestAuth(request): RequestAuth,
+    Query(query): Query<HashMap<String, String>>,
     upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
     let i = identity(&s, &request).await?;
+    let mut obj = ObjStream {
+        member: (query.get("obj").is_some_and(|v| v == "1") && s.hub.objectives_served())
+            .then(|| format!("mb_{}", i.member.name)),
+        unread: -1,
+    };
     let mut receiver = s.hub.dashboard_events(&i.account).await;
     let mut shutdown = s.hub.dashboard_shutdown();
     let period = Duration::from_millis(s.limits.duration("revalidateMs", 300000).max(1));
@@ -295,9 +336,12 @@ async fn events(
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"})))?;
         return Ok(upgrade.max_message_size(4096).max_frame_size(4096).on_upgrade(move |socket| async move {
             let (mut sink, mut stream) = socket.split();
-            let mut outgoing = Some(Message::Text(hello.to_string().into()));
+            let mut outgoing = std::collections::VecDeque::from([Message::Text(hello.to_string().into())]);
             loop {
-                if let Some(message) = outgoing.take() && !matches!(tokio::time::timeout(Duration::from_secs(2), sink.send(message)).await, Ok(Ok(()))) { break; }
+                if let Some(message) = outgoing.pop_front() {
+                    if !matches!(tokio::time::timeout(Duration::from_secs(2), sink.send(message)).await, Ok(Ok(()))) { break; }
+                    continue;
+                }
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     _ = revalidate.tick() => if matches!(valid(&s, &request, &i).await, Validation::Invalid) {
@@ -305,12 +349,12 @@ async fn events(
                         break;
                     },
                     value = receiver.recv() => match value {
-                        Ok(value) => outgoing = Some(Message::Text(value.to_string().into())),
+                        Ok(value) => outgoing.extend(obj.frames(&s, &i, value).await.into_iter().map(|v| Message::Text(v.to_string().into()))),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                         Err(_) => break,
                     },
                     value = stream.next() => match value {
-                        Some(Ok(Message::Text(text))) if text == "ping" => outgoing = Some(Message::Text("pong".into())),
+                        Some(Ok(Message::Text(text))) if text == "ping" => outgoing.push_back(Message::Text("pong".into())),
                         None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
                         _ => {},
                     }
@@ -319,26 +363,34 @@ async fn events(
         }));
     }
     let events = stream::unfold(
-        (s, request, i, receiver, shutdown, revalidate, Some(hello)),
-        |(s, request, i, mut receiver, mut shutdown, mut revalidate, mut hello)| async move {
-            let value = if let Some(hello) = hello.take() {
-                hello
-            } else {
-                loop {
-                    tokio::select! {
-                        _ = shutdown.changed() => return None,
-                        _ = revalidate.tick() => if matches!(valid(&s, &request, &i).await, Validation::Invalid) { return None; },
-                        value = receiver.recv() => match value {
-                            Ok(value) => break value,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
-                            Err(_) => return None,
-                        }
+        (
+            s,
+            request,
+            i,
+            receiver,
+            shutdown,
+            revalidate,
+            std::collections::VecDeque::from([hello]),
+            obj,
+        ),
+        |(s, request, i, mut receiver, mut shutdown, mut revalidate, mut queue, mut obj)| async move {
+            let value = loop {
+                if let Some(value) = queue.pop_front() {
+                    break value;
+                }
+                tokio::select! {
+                    _ = shutdown.changed() => return None,
+                    _ = revalidate.tick() => if matches!(valid(&s, &request, &i).await, Validation::Invalid) { return None; },
+                    value = receiver.recv() => match value {
+                        Ok(value) => queue.extend(obj.frames(&s, &i, value).await),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(_) => return None,
                     }
                 }
             };
             Some((
                 Ok::<_, Infallible>(Event::default().data(value.to_string())),
-                (s, request, i, receiver, shutdown, revalidate, hello),
+                (s, request, i, receiver, shutdown, revalidate, queue, obj),
             ))
         },
     );
@@ -349,6 +401,52 @@ async fn events(
                 .text("heartbeat"),
         )
         .into_response())
+}
+/// The member a signed-in request acts as in objectives.
+fn obj_member(i: &Identity) -> crate::hub::ObjMember {
+    crate::hub::ObjMember {
+        name: i.member.name.clone(),
+        role: i.member.role,
+        scoped: i.scoped,
+    }
+}
+fn no_objectives() -> ApiError {
+    ApiError(
+        StatusCode::NOT_FOUND,
+        json!({"error":"not_found","message":"this relay serves no objectives"}),
+    )
+}
+/// `POST /v1/obj/rpc`: objectives methods for a signed-in member (SPEC 21.11).
+async fn obj_rpc(
+    State(s): State<AppState>,
+    RequestAuth(request): RequestAuth,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    let i = identity(&s, &request).await?;
+    if !s.hub.objectives_served() {
+        return Err(no_objectives());
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return Ok(Json(crate::hub::unparsable(&String::from_utf8_lossy(
+            &body,
+        ))));
+    };
+    Ok(Json(s.hub.obj_rpc(&i.account, &obj_member(&i), body).await))
+}
+/// `GET /v1/obj/bootstrap`: what the objectives app paints first.
+async fn obj_bootstrap(
+    State(s): State<AppState>,
+    RequestAuth(request): RequestAuth,
+) -> ApiResult<Json<Value>> {
+    let i = identity(&s, &request).await?;
+    if !s.hub.objectives_served() {
+        return Err(no_objectives());
+    }
+    s.hub
+        .obj_bootstrap(&i.account, &obj_member(&i))
+        .await
+        .map(Json)
+        .map_err(hub_error)
 }
 async fn headers(
     State(s): State<AppState>,
@@ -366,9 +464,14 @@ async fn headers(
             })
         })
         .cloned();
-    let methods = if ["/v1/dashboard/judge", "/v1/dashboard/holds/"]
-        .iter()
-        .any(|path| request.uri().path().starts_with(path))
+    let methods = if [
+        "/v1/dashboard/judge",
+        "/v1/dashboard/holds/",
+        "/v1/obj/rpc",
+        "/obj/rpc",
+    ]
+    .iter()
+    .any(|path| request.uri().path().starts_with(path))
     {
         "GET, POST, OPTIONS"
     } else {
@@ -433,6 +536,22 @@ pub(crate) fn routes(router: Router<AppState>, state: &AppState) -> Router<AppSt
             .route(
                 "/v1/dashboard/holds/{action}",
                 post(hold_review).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/v1/obj/rpc",
+                post(obj_rpc).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/v1/obj/bootstrap",
+                get(obj_bootstrap).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/obj/rpc",
+                post(obj_rpc).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/obj/bootstrap",
+                get(obj_bootstrap).options(|| async { StatusCode::NO_CONTENT }),
             )
             .layer(middleware::from_fn_with_state(state.clone(), headers)),
     )

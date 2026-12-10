@@ -147,6 +147,7 @@ export type ErrorCode =
   | "judge_refused"
   | "not_live"
   | "superseded"
+  | "conflict"
 
 export class RelayError extends Error {
   constructor(
@@ -158,6 +159,102 @@ export class RelayError extends Error {
   ) {
     super(message)
   }
+}
+
+/** how deep a request's JSON may nest, each array or object one level (SPEC 5.2) */
+export const JSON_DEPTH_MAX = 127
+
+export type FrameRefusal = {
+  jsonrpc: "2.0"
+  id: string | number | null
+  error: { code: number; message: string; data?: { code: ErrorCode } }
+}
+
+/**
+ * one received JSON-RPC text, parsed, or the answer to it when it cannot be. Nesting past {@link JSON_DEPTH_MAX} or a number past the
+ * double range makes a request no call may carry, refused `invalid_params` under its own id, the first fault in the text deciding the
+ * message; anything else that is not JSON is a parse error. A text too deep for the runtime's parser is read with its deepest parts cut
+ * off, for its id
+ */
+export function parseFrame(text: string): { value: unknown } | { refusal: FrameRefusal } {
+  const parseError: FrameRefusal = { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }
+  let value: unknown
+  let cut = false
+  try {
+    value = JSON.parse(text)
+  } catch (error) {
+    if (!(error instanceof RangeError)) return { refusal: parseError }
+    try {
+      value = JSON.parse(shallowJson(text))
+      cut = true
+    } catch {
+      return { refusal: parseError }
+    }
+  }
+  const fault = jsonFault(text)
+  if (fault === null) return cut ? { refusal: parseError } : { value }
+  const head = value && typeof value === "object" && !Array.isArray(value) ? (value as { id?: unknown }).id : null
+  const id = typeof head === "string" || typeof head === "number" ? head : null
+  return { refusal: { jsonrpc: "2.0", id, error: { code: -32602, message: fault, data: { code: "invalid_params" } } } }
+}
+
+const isNumberStart = (c: number) => c === 0x2d || (c >= 0x30 && c <= 0x39)
+const isNumberPart = (c: number) => isNumberStart(c) || c === 0x2b || c === 0x2e || c === 0x45 || c === 0x65
+
+/** the index just past the string token opening at `at` */
+function stringEnd(text: string, at: number): number {
+  let i = at + 1
+  while (i < text.length && text.charCodeAt(i) !== 0x22) i += text.charCodeAt(i) === 0x5c ? 2 : 1
+  return i + 1
+}
+
+/** the first nesting or number fault of a JSON text, in text order, or null */
+function jsonFault(text: string): string | null {
+  let depth = 0
+  for (let i = 0; i < text.length; ) {
+    const c = text.charCodeAt(i)
+    if (c === 0x22) {
+      i = stringEnd(text, i)
+      continue
+    }
+    if (c === 0x5b || c === 0x7b) {
+      if (++depth > JSON_DEPTH_MAX) return `a request nests at most ${JSON_DEPTH_MAX} deep`
+    } else if (c === 0x5d || c === 0x7d) {
+      depth--
+    } else if (isNumberStart(c)) {
+      let end = i + 1
+      while (end < text.length && isNumberPart(text.charCodeAt(end))) end++
+      if (!Number.isFinite(Number(text.slice(i, end)))) return "a number is out of range"
+      i = end
+      continue
+    }
+    i++
+  }
+  return null
+}
+
+/** `text` with every array or object past {@link JSON_DEPTH_MAX} levels replaced by `0` */
+function shallowJson(text: string): string {
+  let out = ""
+  let from = 0
+  let depth = 0
+  let cut = -1
+  for (let i = 0; i < text.length; ) {
+    const c = text.charCodeAt(i)
+    if (c === 0x22) {
+      i = stringEnd(text, i)
+      continue
+    }
+    if (c === 0x5b || c === 0x7b) {
+      if (++depth > JSON_DEPTH_MAX && cut < 0) cut = i
+    } else if ((c === 0x5d || c === 0x7d) && --depth === JSON_DEPTH_MAX && cut >= 0) {
+      out += `${text.slice(from, cut)}0`
+      from = i + 1
+      cut = -1
+    }
+    i++
+  }
+  return out + text.slice(from)
 }
 
 export type EndpointKind = "agent" | "human" | "system"
@@ -532,6 +629,8 @@ export interface EndpointView {
   active_at?: string | null
   /** an agent with no activity for `LIMITS.historicAfterS`; derived, it clears with the next activity */
   historic?: true
+  /** the objectives item a spawn grant mapped this agent to */
+  objective?: { item: string; short_id: string; address: string }
 }
 
 export type PeekLevel = "local"
@@ -629,6 +728,8 @@ export interface Envelope {
   for?: { address: string; subagent: string }
   /** the topic a published message came through, `local/#<name>` or `<org>/#<name>`; `from` is the publisher */
   via?: string
+  /** an objectives event this message tells of: its space, item, the space's event seq and the event type */
+  obj?: { space: string; item: string; seq: number; type: string }
 }
 
 /** a message in a thread the caller sent or got a message in, as `message` with `member` finds it: enough to reply to it, never its body */

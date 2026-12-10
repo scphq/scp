@@ -50,6 +50,8 @@ export interface JudgeGateOptions {
   keyFile?: ((path: string) => (() => Promise<string>) | null) | undefined
   /** overrides of {@link JUDGE_LIMITS}; `Infinity` disables a cap */
   limits?: Partial<JudgeLimits> | undefined
+  /** a hold expired unreviewed */
+  expired?: ((id: string) => void) | undefined
 }
 
 /** judged sends per sender and lineage tree, and a sender's waiting holds */
@@ -409,6 +411,7 @@ export class JudgeGate {
       this.resolve(row, "expired", null)
       this.o.core.auditJudge("judge_expire", row.from_ep, row.id, this.storedDetail(row, verdict))
       this.tell(row.from_ep, `relay: your message held for review as ${row.id} expired without review and was not delivered`)
+      this.o.expired?.(row.id)
     }
   }
 

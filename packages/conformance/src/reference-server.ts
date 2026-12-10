@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import {
   type CrossAccountLink,
   newId,
+  parseFrame,
   PASS_GATE,
   RelayError,
   RESERVED_ACCOUNTS,
@@ -233,6 +234,7 @@ function account(name: string): Account {
     save: () => {},
     limits,
     instance,
+    ...(env.SCP_TEST_HOOKS === "1" && env.SCP_TEST_HOST_WRITE_FAILS ? { hostWriteFails: env.SCP_TEST_HOST_WRITE_FAILS } : {}),
     crossAccount: linkOf(name),
     fetch: globalThis.fetch,
     ...(values["no-topics"] ? { topics: false } : {}),
@@ -638,13 +640,9 @@ const server = Bun.serve<Data>({
       return Response.json({ error: "upgrade_required", message: "The hub is a WebSocket." }, { status: 426 });
     }
     if (request.method !== "POST") return Response.json({ error: "method_not_allowed", message: "POST a JSON-RPC request." }, { status: 405 });
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
-    }
-    return Response.json(await state.hub.batch(grant(token), body));
+    const parsed = parseFrame(await request.text());
+    if ("refusal" in parsed) return Response.json(parsed.refusal);
+    return Response.json(await state.hub.batch(grant(token), parsed.value));
   },
   websocket: {
     maxPayloadLength: Number.isFinite(frameBytes) && frameBytes > 0 ? frameBytes + (1 << 20) : 2 ** 31 - 1,

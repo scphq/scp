@@ -1,6 +1,10 @@
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 export interface Env {
   SCP_LIMITS?: string;
+  /** conformance only: a change whose result holds this text fails in the hub's own write */
+  /** conformance only: `1` lets the test hooks below take effect */
+  SCP_TEST_HOOKS?: string;
+  SCP_TEST_HOST_WRITE_FAILS?: string;
   DB: D1Database;
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;

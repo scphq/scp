@@ -1,0 +1,1882 @@
+import { Database } from "bun:sqlite"
+import { expect, spyOn, test } from "bun:test"
+import type { ObjCaller, ObjItemView, ObjPrincipalView } from "./obj-types"
+import { cut, encodeCursor, parseObjQuery, rankAfter, rankBetween } from "./obj-query"
+import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
+import { RelayError } from "./protocol"
+
+interface World {
+  obj: Objectives
+  clock: { now: number }
+  delivered: Parameters<ObjHost["deliver"]>[0][]
+  emitted: number
+  human: ObjCaller
+  agent: (id: string) => ObjCaller
+  principals: Map<string, ObjPrincipalView>
+  parents: Map<string, string>
+  admins: Set<string>
+  endpoints: Map<string, ObjEndpointState>
+  requests: Parameters<ObjHost["request"]>[0][]
+  chatsStarted: Parameters<ObjHost["startChat"]>[0][]
+  purged: string[]
+  chatsEnded: string[]
+  chatMessages: Parameters<ObjHost["chatMessage"]>[0][]
+  // biome-ignore lint/suspicious/noExplicitAny: results are read loosely in tests
+  call: (caller: ObjCaller, method: string, params: Record<string, unknown>) => any
+}
+
+function world(): World {
+  const db = new Database(":memory:")
+  const clock = { now: Date.parse("2026-12-09T12:00:00Z") }
+  const principals = new Map<string, ObjPrincipalView>([
+    ["ep_human", { id: "ep_human", kind: "human", address: "local/", name: "human" }],
+    ["ep_bob", { id: "ep_bob", kind: "human", address: "local/bob", name: "bob" }],
+  ])
+  const parents = new Map<string, string>()
+  const admins = new Set<string>()
+  const endpoints = new Map<string, ObjEndpointState>()
+  const requests: Parameters<ObjHost["request"]>[0][] = []
+  const chatsStarted: Parameters<ObjHost["startChat"]>[0][] = []
+  const purged: string[] = []
+  const chatsEnded: string[] = []
+  const chatMessages: Parameters<ObjHost["chatMessage"]>[0][] = []
+  const delivered: Parameters<ObjHost["deliver"]>[0][] = []
+  let emitted = 0
+  const host: ObjHost = {
+    home: () => "local",
+    isHome: (s) => s === "local" || s === "me",
+    now: () => clock.now,
+    hash: (v) => v,
+    principal: (id) => principals.get(id) ?? null,
+    resolve: (input) => {
+      const handle = input.replace(/^local\//, "")
+      for (const p of principals.values()) if (p.name === handle) return p.id
+      return null
+    },
+    ancestors: (ep) => {
+      const out: string[] = []
+      let cur = parents.get(ep)
+      while (cur) {
+        out.push(cur)
+        cur = parents.get(cur)
+      }
+      return out
+    },
+    authority: (a, b) => {
+      let cur = parents.get(b)
+      while (cur) {
+        if (cur === a) return true
+        cur = parents.get(cur)
+      }
+      return admins.has(`${a}>${b}`)
+    },
+    steward: (id) => id === "ep_human",
+    myAgents: () => "all",
+    endpoint: (id) => endpoints.get(id) ?? null,
+    request: (d) => {
+      if (d.to === "ep_down") throw new RelayError("unavailable", "the host store failed")
+      if (!endpoints.has(d.to)) throw new RelayError("not_found", `no endpoint ${d.to}`)
+      requests.push(d)
+      return { id: `msg_${requests.length}` }
+    },
+    redact: (t) => t,
+    startChat: (c) => chatsStarted.push(c),
+    endChat: (c) => chatsEnded.push(c.chat),
+    chatMessage: (m) => chatMessages.push(m),
+    purgeThread: (t) => purged.push(t),
+    secret: (t) => (t.includes("scp_t_secret") ? "scp_t_secret" : null),
+    deliver: (d) => {
+      if (d.text.includes("undeliverable")) throw new Error("the host store failed")
+      delivered.push(d)
+    },
+    emit: () => {
+      emitted++
+    },
+  }
+  const obj = new Objectives({ all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] }, (fn) => db.transaction(fn)(), host)
+  obj.migrate()
+  const agent = (id: string): ObjCaller => {
+    if (!principals.has(id)) principals.set(id, { id, kind: "agent", address: `local/${id.slice(3)}`, name: id.slice(3) })
+    return { principal: id, kind: "agent", steward: false }
+  }
+  return {
+    obj,
+    clock,
+    delivered,
+    get emitted() {
+      return emitted
+    },
+    human: { principal: "ep_human", kind: "human", steward: true },
+    agent,
+    principals,
+    parents,
+    admins,
+    endpoints,
+    requests,
+    chatsStarted,
+    purged,
+    chatsEnded,
+    chatMessages,
+    call: (caller, method, params) => obj.call(caller, method, params),
+  }
+}
+
+const err = (fn: () => unknown): string => {
+  try {
+    fn()
+  } catch (e) {
+    return (e as { code: string }).code
+  }
+  return "ok"
+}
+
+function seeded() {
+  const w = world()
+  const space = w.call(w.human, "obj_space_create", { slug: "scp", key: "SCP", name: "SCP" })
+  return { w, space }
+}
+
+test("spaces get keys and items get short ids and addresses", () => {
+  const { w, space } = seeded()
+  expect(space).toMatchObject({ address: "local/scp", key: "SCP", role: "admin", access: "private" })
+  const p = w.call(w.human, "obj_create", { space: "local/scp", kind: "project", title: "Objectives core" })
+  const i = w.call(w.human, "obj_create", { parent: p.short_id, kind: "issue", title: "Write the contract" })
+  expect(p).toMatchObject({ short_id: "SCP-1", address: "local/scp/SCP-1", slug: "objectives-core", owner: "ep_human" })
+  expect(i).toMatchObject({ short_id: "SCP-2", project: p.id, parent: p.id, state: "backlog", state_category: "backlog" })
+  expect(w.call(w.human, "obj_get", { item: "local/scp/objectives-core" }).id).toBe(p.id)
+  expect(w.call(w.human, "obj_get", { item: "SCP-2" }).id).toBe(i.id)
+  expect(err(() => w.call(w.human, "obj_space_create", { slug: "scp", key: "OTHER" }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_space_create", { slug: "inbox", key: "INB" }))).toBe("invalid_params")
+})
+
+test("a private space is not_found to an agent that is not a member, and tree membership reaches its workers", () => {
+  const { w } = seeded()
+  const lead = w.agent("ep_lead")
+  const worker = w.agent("ep_worker")
+  w.parents.set("ep_worker", "ep_lead")
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "secret" })
+  expect(err(() => w.call(lead, "obj_get", { item: "SCP-1" }))).toBe("not_found")
+  expect(err(() => w.call(lead, "obj_get", { item: "SCP-99" }))).toBe("not_found")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_lead", role: "member", tree: true })
+  expect(w.call(worker, "obj_get", { item: "SCP-1" }).title).toBe("secret")
+  expect(w.call(worker, "obj_spaces", {}).spaces.map((s: { slug: string }) => s.slug)).toEqual(["scp"])
+})
+
+test("an agent edits only items its tree works on or that it created, and never sets an owner", () => {
+  const { w } = seeded()
+  const lead = w.agent("ep_lead")
+  const worker = w.agent("ep_worker")
+  const other = w.agent("ep_other")
+  w.parents.set("ep_worker", "ep_lead")
+  for (const a of ["ep_lead", "ep_other"]) w.call(w.human, "obj_space_member", { space: "scp", principal: a, role: "member", tree: true })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "lane", agent: "ep_lead" })
+  const i = w.call(w.human, "obj_create", { parent: p.id, kind: "issue", title: "task" })
+  expect(w.call(worker, "obj_update", { item: i.id, set: { state: "in_progress" } }).state).toBe("in_progress")
+  expect(err(() => w.call(other, "obj_update", { item: i.id, set: { state: "done" } }))).toBe("scope_refused")
+  expect(err(() => w.call(worker, "obj_update", { item: i.id, set: { owner: "ep_bob" } }))).toBe("scope_refused")
+  const mine = w.call(other, "obj_create", { space: "scp", kind: "issue", title: "own" })
+  expect(mine.owner).toBeNull()
+  expect(w.call(other, "obj_update", { item: mine.id, set: { priority: "high" } }).priority).toBe(2)
+  expect(err(() => w.call(other, "obj_create", { space: "scp", kind: "project", title: "nope" }))).toBe("scope_refused")
+  expect(w.call(other, "obj_claim", { item: mine.id }).agent).toBe("ep_other")
+  expect(err(() => w.call(lead, "obj_claim", { item: mine.id }))).toBe("scope_refused")
+})
+
+test("rollups follow state, estimate, moves and archives along the ancestor chain", () => {
+  const { w } = seeded()
+  const top = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "top" })
+  const sub = w.call(w.human, "obj_create", { parent: top.id, kind: "project", title: "sub" })
+  const a = w.call(w.human, "obj_create", { parent: sub.id, kind: "issue", title: "a", estimate: 3 })
+  const b = w.call(w.human, "obj_create", { parent: sub.id, kind: "issue", title: "b" })
+  w.call(w.human, "obj_create", { parent: b.id, kind: "issue", title: "b.1", state: "canceled" })
+  w.call(w.human, "obj_update", { item: a.id, set: { state: "done" } })
+  const r = () => w.call(w.human, "obj_get", { item: top.id }).rollup
+  expect(r()).toMatchObject({ issues: 3, completed: 1, canceled: 1, points: 5, points_completed: 3, progress: 0.75 })
+  w.call(w.human, "obj_update", { item: b.id, set: { parent: null } })
+  expect(r()).toMatchObject({ issues: 1, points: 3, progress: 1 })
+  expect(w.call(w.human, "obj_get", { item: b.id }).rollup).toMatchObject({ issues: 1, canceled: 1 })
+  w.call(w.human, "obj_update", { item: b.id, set: { parent: top.id } })
+  expect(r()).toMatchObject({ issues: 3, points: 5 })
+  w.call(w.human, "obj_update", { item: a.id, set: { archived: true } })
+  expect(r()).toMatchObject({ issues: 2, completed: 0 })
+  expect(err(() => w.call(w.human, "obj_update", { item: top.id, set: { parent: sub.id } }))).toBe("invalid_params")
+})
+
+test("filters in both grammars, search ranking and stable cursors", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_put", { type: "label", space: "scp", name: "bug", color: "#ff0000" })
+  const made: ObjItemView[] = []
+  for (let n = 0; n < 30; n++) {
+    w.clock.now += 1000
+    made.push(
+      w.call(w.human, "obj_create", {
+        space: "scp",
+        kind: "issue",
+        title: n === 7 ? "rate limit on publish" : `task ${n}`,
+        body: n === 9 ? "the rate limit again" : "",
+        priority: n % 5,
+        labels: n % 3 === 0 ? ["bug"] : [],
+        ext_key: `ledger:${n}`,
+      }),
+    )
+  }
+  const page = (params: Record<string, unknown>) => w.call(w.human, "obj_items", { space: "scp", ...params })
+  expect(page({ filter: "label:bug" }).items.length).toBe(10)
+  expect(page({ filter: { field: "priority", op: "lte", value: "high" }, count: true }).total).toBe(12)
+  expect(page({ filter: "priority:<=high -label:bug" }).items.every((i: ObjItemView) => i.priority >= 1 && i.priority <= 2)).toBe(true)
+  expect(page({ filter: "ext:ledger:4" }).items.map((i: ObjItemView) => i.short_id)).toEqual(["SCP-5"])
+  const hits = page({ q: "rate lim" }).items.map((i: ObjItemView) => i.short_id)
+  expect(hits).toEqual(["SCP-8", "SCP-10"])
+  expect(page({ q: "SCP-3" }).items[0].short_id).toBe("SCP-3")
+  const seen: string[] = []
+  let cursor: string | null = null
+  do {
+    const r = page({ limit: 7, sort: [{ field: "priority", dir: "asc" }], ...(cursor ? { cursor } : {}) })
+    seen.push(...r.items.map((i: ObjItemView) => i.id))
+    cursor = r.cursor
+  } while (cursor)
+  expect(new Set(seen).size).toBe(30)
+  expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "dup", ext_key: "ledger:4" }))).toBe("invalid_params")
+  expect(parseObjQuery('state:todo,in_progress -label:x "free text" word')).toEqual({
+    filter: {
+      and: [{ field: "state", op: "in", value: ["todo", "in_progress"] }, { not: { field: "labels", op: "has", value: "x" } }],
+    },
+    q: "free text word",
+  })
+})
+
+test("events notify the owner, the agent and subscribers, and loud events reach agents as messages", () => {
+  const { w } = seeded()
+  const lead = w.agent("ep_lead")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_lead", role: "member" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "work", agent: "ep_lead" })
+  expect(w.delivered.at(-1)).toMatchObject({ to: ["ep_lead"], via: "local/#obj.scp.1" })
+  w.delivered.length = 0
+  w.call(lead, "obj_update", { item: i.id, set: { priority: 1 } })
+  expect(w.delivered).toEqual([])
+  w.call(lead, "obj_update", { item: i.id, set: { state: "in_review" } })
+  const inbox = w.call(w.human, "obj_inbox", {})
+  expect(inbox.notifications[0]).toMatchObject({ reason: "review", actor: "ep_lead" })
+  w.call(w.human, "obj_put", { type: "comment", item: i.id, body: "looks good @bob" })
+  expect(w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_inbox", {}).notifications[0].reason).toBe("mention")
+  expect(w.delivered.at(-1)).toMatchObject({ to: ["ep_lead"] })
+  const ev = w.call(w.human, "obj_events", { space: "scp" })
+  expect(ev.events.map((e: { type: string }) => e.type)).toEqual(["space", "space", "space", "created", "assigned", "updated", "state", "commented"])
+  expect(w.call(w.human, "obj_items", { view: "decisions" }).items).toEqual([expect.objectContaining({ id: i.id, decision_reason: "review" })])
+})
+
+test("relations: blocked_by swaps ends, duplicate cancels, and blocked shows", () => {
+  const { w } = seeded()
+  const a = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a" })
+  const b = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "b" })
+  const c = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "c" })
+  const rel = w.call(w.human, "obj_put", { type: "relation", item: a.id, relation: "blocked_by", to: b.id })
+  expect(rel).toMatchObject({ relation: "blocks", from: b.id, to: a.id })
+  expect(w.call(w.human, "obj_get", { item: a.id }).blocked).toBe(true)
+  expect(w.call(w.human, "obj_records", { type: "relation", item: a.id }).records[0].relation).toBe("blocked_by")
+  w.call(w.human, "obj_put", { type: "relation", item: c.id, relation: "duplicate", to: a.id })
+  expect(w.call(w.human, "obj_get", { item: c.id }).state).toBe("canceled")
+  w.call(w.human, "obj_update", { item: b.id, set: { state: "done" } })
+  expect(w.call(w.human, "obj_get", { item: a.id }).blocked).toBe(false)
+})
+
+test("cycles are created ahead, roll unfinished issues over and keep history", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_space_update", { space: "scp", set: { cycles: { weeks: 1, starts_on: "2026-12-07" } } })
+  const cycles = w.call(w.human, "obj_records", { type: "cycle", space: "scp" }).records
+  expect(cycles.map((c: { status: string }) => c.status)).toEqual(["current", "upcoming", "upcoming"])
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", cycle: cycles[0].id, estimate: 2 })
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "y", cycle: cycles[0].id, state: "done" })
+  expect(w.call(w.human, "obj_items", { space: "scp", filter: "cycle:current" }).items.length).toBe(2)
+  w.clock.now += 7 * 86_400_000
+  expect(w.call(w.human, "obj_get", { item: i.id }).cycle).toBe(cycles[1].id)
+  const past = w.call(w.human, "obj_records", { type: "cycle", space: "scp" }).records[0]
+  expect(past).toMatchObject({ status: "past" })
+  expect(past.rollup.history.length).toBeGreaterThan(0)
+})
+
+test("idempotent calls, version conflicts, batches and credential refusal", () => {
+  const { w } = seeded()
+  const a = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a", client_id: "c1" })
+  expect(w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a", client_id: "c1" }).id).toBe(a.id)
+  expect(err(() => w.call(w.human, "obj_update", { item: a.id, if_version: 7, set: { title: "b" } }))).toBe("conflict")
+  const r = w.call(w.human, "obj_batch", {
+    ops: [
+      { method: "obj_create", params: { space: "scp", kind: "project", title: "p" } },
+      { method: "obj_create", params: { parent: "$0", kind: "issue", title: "child" } },
+    ],
+  })
+  expect(r.results[1].parent).toBe(r.results[0].id)
+  const before = w.call(w.human, "obj_items", { space: "scp", count: true }).total
+  expect(
+    err(() =>
+      w.call(w.human, "obj_batch", {
+        ops: [
+          { method: "obj_create", params: { space: "scp", kind: "issue", title: "rolled back" } },
+          { method: "obj_create", params: { space: "scp", kind: "nope", title: "x" } },
+        ],
+      }),
+    ),
+  ).toBe("invalid_params")
+  expect(w.call(w.human, "obj_items", { space: "scp", count: true }).total).toBe(before)
+  expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "key scp_t_secret" }))).toBe("secret_refused")
+})
+
+test("release hands open items to the spawn parent and keeps the owner", () => {
+  const { w } = seeded()
+  w.agent("ep_lead")
+  w.agent("ep_worker")
+  w.parents.set("ep_worker", "ep_lead")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_lead", role: "member", tree: true })
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "w", agent: "ep_worker" })
+  expect(w.obj.release("ep_worker")).toBe(1)
+  expect(w.call(w.human, "obj_get", { item: i.id })).toMatchObject({ agent: "ep_lead", owner: "ep_human" })
+})
+
+test("appended ranks stay short and sorted, and a rank fits between any two", () => {
+  let last: string | null = null
+  const appended: string[] = []
+  for (let n = 0; n < 20000; n++) {
+    last = rankAfter(last)
+    appended.push(last)
+  }
+  expect([...appended].sort()).toEqual(appended)
+  expect(appended.at(-1)!.length).toBe(5)
+
+  let lo: string | null = null
+  const ranks: string[] = []
+  for (let n = 0; n < 50; n++) {
+    lo = rankBetween(lo, null)
+    ranks.push(lo)
+  }
+  expect([...ranks].sort()).toEqual(ranks)
+  const mid = rankBetween("a", "b")
+  expect(mid > "a" && mid < "b").toBe(true)
+})
+
+test("a removed member hears nothing more of the space, and loses its subscriptions", () => {
+  const { w } = seeded()
+  w.agent("ep_a")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_a", role: "member" })
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", agent: "ep_a" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_a", remove: true })
+  w.delivered.length = 0
+  w.call(w.human, "obj_put", { type: "comment", item: i.id, body: "secret plans" })
+  expect(w.delivered).toEqual([])
+  expect(w.call(w.agent("ep_a"), "obj_inbox", {}).notifications).toEqual([])
+})
+
+test("an agent admin still never configures the space or sets an owner", () => {
+  const { w } = seeded()
+  const a = w.agent("ep_a")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_a", role: "admin" })
+  expect(err(() => w.call(a, "obj_space_update", { space: "scp", set: { access: "org_write" } }))).toBe("scope_refused")
+  expect(err(() => w.call(a, "obj_space_member", { space: "scp", principal: "ep_bob", role: "admin" }))).toBe("scope_refused")
+  const i = w.call(a, "obj_create", { space: "scp", kind: "issue", title: "x" })
+  expect(err(() => w.call(a, "obj_update", { item: i.id, set: { owner: "ep_human" } }))).toBe("scope_refused")
+  expect(err(() => w.call(a, "obj_put", { type: "label", space: "scp", name: "l" }))).toBe("scope_refused")
+})
+
+test("a guest files to triage and sets no state, owner or agent", () => {
+  const { w } = seeded()
+  w.agent("ep_g")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "guest" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  expect(w.call(bob, "obj_create", { space: "scp", kind: "issue", title: "report" }).state).toBe("triage")
+  expect(err(() => w.call(bob, "obj_create", { space: "scp", kind: "issue", title: "x", state: "done" }))).toBe("scope_refused")
+  expect(err(() => w.call(bob, "obj_create", { space: "scp", kind: "issue", title: "x", owner: "ep_human" }))).toBe("scope_refused")
+})
+
+test("a move that also changes state and estimate keeps both rollups right", () => {
+  const { w } = seeded()
+  const p1 = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p1" })
+  const p2 = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p2" })
+  const i = w.call(w.human, "obj_create", { parent: p1.id, kind: "issue", title: "i" })
+  w.call(w.human, "obj_update", { item: i.id, set: { parent: p2.id, estimate: 5, state: "done" } })
+  expect(w.call(w.human, "obj_get", { item: p1.id }).rollup).toMatchObject({ issues: 0, points: 0 })
+  expect(w.call(w.human, "obj_get", { item: p2.id }).rollup).toMatchObject({ issues: 1, points: 5, points_completed: 5 })
+})
+
+test("a moved project beside a namesake gets a free slug", () => {
+  const { w } = seeded()
+  const a = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "a" })
+  w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "core" })
+  const inner = w.call(w.human, "obj_create", { parent: a.id, kind: "project", title: "core" })
+  expect(w.call(w.human, "obj_update", { item: inner.id, set: { parent: null } }).slug).toBe("core-2")
+  expect(w.call(w.human, "obj_get", { item: "local/scp/core-2" }).id).toBe(inner.id)
+})
+
+test("release hands only to an agent, and authority by an admin grant counts like ancestry", () => {
+  const { w } = seeded()
+  const boss = w.agent("ep_boss")
+  w.agent("ep_w")
+  for (const a of ["ep_boss", "ep_w"]) w.call(w.human, "obj_space_member", { space: "scp", principal: a, role: "member" })
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", agent: "ep_w" })
+  expect(err(() => w.call(w.human, "obj_release", { agent: "ep_w", to: "ep_human" }))).toBe("invalid_params")
+  expect(err(() => w.call(boss, "obj_update", { item: i.id, set: { priority: 1 } }))).toBe("scope_refused")
+  w.admins.add("ep_boss>ep_w")
+  expect(w.call(boss, "obj_update", { item: i.id, set: { priority: 1 } }).priority).toBe(1)
+})
+
+test("the steward may be named owner in a private space it never joined", () => {
+  const { w } = seeded()
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", owner: null })
+  expect(w.call(w.human, "obj_update", { item: i.id, set: { owner: "me" } }).owner).toBe("ep_human")
+})
+
+test("a past cycle keeps its numbers, history repeats quiet days and scope_added counts additions", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_space_update", { space: "scp", set: { cycles: { weeks: 1, starts_on: "2026-12-07" } } })
+  const [cur] = w.call(w.human, "obj_records", { type: "cycle", space: "scp" }).records
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "done", cycle: cur.id, state: "done" })
+  const open = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "open", cycle: cur.id, estimate: 4 })
+  w.call(w.human, "obj_update", { item: open.id, set: { estimate: 1 } })
+  w.clock.now += 2 * 86_400_000
+  w.call(w.human, "obj_get", { item: open.id })
+  w.clock.now += 5 * 86_400_000
+  w.call(w.human, "obj_get", { item: open.id })
+  const past = w.call(w.human, "obj_records", { type: "cycle", space: "scp" }).records[0]
+  expect(past.rollup).toMatchObject({ issues: 2, completed: 1, scope_added: 5 })
+  const dates = past.rollup.history.map((h: { date: string }) => h.date)
+  expect(dates).toEqual(["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13"])
+})
+
+test("relations page past hidden ones, records answer hidden like missing, and links and relations archive", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV" })
+  const a = w.agent("ep_a")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_a", role: "member" })
+  const x = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x" })
+  const hiddenItem = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "h" })
+  const y = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "y" })
+  w.call(w.human, "obj_put", { type: "relation", item: x.id, relation: "related", to: hiddenItem.id })
+  w.clock.now += 1
+  w.call(w.human, "obj_put", { type: "relation", item: x.id, relation: "blocks", to: y.id })
+  const page = w.call(a, "obj_records", { type: "relation", item: x.id, limit: 1 })
+  expect(page.records.map((r: { to: string }) => r.to)).toEqual([y.id])
+  const c = w.call(w.human, "obj_put", { type: "comment", item: hiddenItem.id, body: "c" })
+  expect(() => w.call(a, "obj_rm", { type: "comment", id: c.id })).toThrow(`no comment ${c.id}`)
+  expect(() => w.call(a, "obj_rm", { type: "comment", id: "cmt_nope" })).toThrow("no comment cmt_nope")
+  const link = w.call(w.human, "obj_put", { type: "link", item: x.id, url: "https://example.com/pr/1", kind: "pr" })
+  w.call(w.human, "obj_rm", { type: "link", id: link.id })
+  expect(w.call(w.human, "obj_get", { item: x.id }).links_count).toBe(0)
+  expect(w.call(w.human, "obj_put", { type: "link", item: x.id, url: "https://example.com/pr/1" }).id).toBe(link.id)
+})
+
+test("the relation cap holds on both ends", () => {
+  const w = world()
+  const obj = new Objectives(
+    { all: <T>(q: string, ...p: (string | number | null)[]) => (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => T[] } }).sql.all(q, ...p) },
+    (fn) => fn(),
+    (w.obj as unknown as { host: ObjHost }).host,
+    { objRelationsMax: 2 },
+  )
+  obj.call(w.human, "obj_space_create", { slug: "scp", key: "SCP" })
+  const target = obj.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "t" }) as ObjItemView
+  for (let n = 0; n < 2; n++) {
+    const src = obj.call(w.human, "obj_create", { space: "scp", kind: "issue", title: `s${n}` }) as ObjItemView
+    obj.call(w.human, "obj_put", { type: "relation", item: src.id, relation: "blocks", to: target.id })
+  }
+  const third = obj.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "s2" }) as ObjItemView
+  expect(err(() => obj.call(w.human, "obj_put", { type: "relation", item: third.id, relation: "blocks", to: target.id }))).toBe("too_large")
+})
+
+test("batched creates keep their client_id idempotency", () => {
+  const { w } = seeded()
+  const op = { method: "obj_create", params: { space: "scp", kind: "issue", title: "once", client_id: "b1" } }
+  const first = w.call(w.human, "obj_batch", { ops: [op] }).results[0]
+  expect(w.call(w.human, "obj_batch", { ops: [op] }).results[0].id).toBe(first.id)
+})
+
+test("editing a status update changes health with an event and a new version", () => {
+  const { w } = seeded()
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p" })
+  const u = w.call(w.human, "obj_put", { type: "update", item: p.id, health: "on_track", body: "fine" })
+  const v = w.call(w.human, "obj_get", { item: p.id }).version
+  w.call(w.human, "obj_put", { type: "update", id: u.id, health: "off_track" })
+  const after = w.call(w.human, "obj_get", { item: p.id })
+  expect(after).toMatchObject({ health: "off_track" })
+  expect(after.version).toBe(v + 1)
+  expect(w.call(w.human, "obj_events", { space: "scp" }).events.at(-1)).toMatchObject({ type: "updated", record: { type: "update" } })
+})
+
+test("a saved text view keeps its search words, ranking puts all-title matches first, and state sorts by position", () => {
+  const { w } = seeded()
+  const old = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "rate limit", state: "todo" })
+  w.clock.now += 1000
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "rate", body: "limit", state: "todo" })
+  w.clock.now += 1000
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "other", body: "rate limit", state: "todo" })
+  const view = w.call(w.human, "obj_put", { type: "view", space: "scp", name: "v", filter: 'state:todo "rate limit"' })
+  expect(w.call(w.human, "obj_items", { view: view.id }).items.map((i: ObjItemView) => i.title)).toEqual(["rate limit", "other", "rate"])
+  expect(w.call(w.human, "obj_items", { space: "scp", q: "rate limit" }).items[0].id).toBe(old.id)
+  w.call(w.human, "obj_put", { type: "state", space: "scp", name: "Aardvark", category: "unstarted", position: 99 })
+  const st = w.call(w.human, "obj_records", { type: "state", space: "scp" }).records.find((x: { name: string }) => x.name === "Aardvark")
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "late", state: st.id })
+  const sorted = w.call(w.human, "obj_items", { space: "scp", filter: "state_category:unstarted", sort: [{ field: "state", dir: "asc" }] }).items
+  expect(sorted.at(-1).title).toBe("late")
+})
+
+test("an initiative counts every linked project beyond the listed page", () => {
+  const { w } = seeded()
+  const ini = w.call(w.human, "obj_create", { space: "scp", kind: "initiative", title: "goal" })
+  for (let n = 0; n < 3; n++) {
+    const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: `p${n}`, initiatives: [ini.id] })
+    w.call(w.human, "obj_create", { parent: p.id, kind: "issue", title: "i", state: n ? "todo" : "done" })
+  }
+  expect(w.call(w.human, "obj_get", { item: ini.id })).toMatchObject({ rollup: { issues: 3, completed: 1 }, hidden_projects: 0 })
+  expect(w.call(w.human, "obj_get", { item: ini.id }).projects.length).toBe(3)
+})
+
+test("watchers get an item as they may see it, not as its writer sees it", () => {
+  const { w } = seeded()
+  const view = w.obj.itemFor(
+    { principal: "ep_nobody", kind: "agent", steward: false },
+    w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x" }).id,
+  )
+  expect(view).toBeNull()
+})
+
+const lastEvent = (w: World) => {
+  const seq = w.call(w.human, "obj_spaces", { space: "scp" }).spaces[0].seq
+  return w.call(w.human, "obj_events", { space: "scp", after: seq - 1 }).events[0]
+}
+
+const ep = (over: Partial<ObjEndpointState> = {}): ObjEndpointState => ({
+  presence: "online",
+  status: null,
+  status_at: null,
+  revivable: false,
+  wake: null,
+  waking: false,
+  declined: null,
+  retired: false,
+  stale: false,
+  title: null,
+  machine: null,
+  harness: "claude-code",
+  session: "sess-1",
+  transcript: "/t/sess-1.jsonl",
+  cwd: "/work",
+  ...over,
+})
+
+function lane() {
+  const { w } = seeded()
+  const lead = w.agent("ep_lead")
+  const worker = w.agent("ep_w")
+  w.parents.set("ep_w", "ep_lead")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_lead", role: "member", tree: true })
+  w.endpoints.set("ep_lead", ep())
+  w.endpoints.set("ep_w", ep({ presence: "hibernated", revivable: true }))
+  const item = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "decide", agent: "ep_w" })
+  return { w, lead, worker, item }
+}
+
+test("a released item keeps its lane as last_agent and wakes it, not the parent", () => {
+  const { w, item } = lane()
+  w.obj.release("ep_w")
+  expect(w.call(w.human, "obj_get", { item: item.id })).toMatchObject({ agent: "ep_lead", last_agent: "ep_w" })
+  expect(w.obj.wakeTarget({ agent: "ep_lead", last_agent: "ep_w" })).toBe("ep_w")
+  w.requests.length = 0
+  expect(w.call(w.human, "obj_wake", { item: item.id, note: "look again" })).toMatchObject({ outcome: "waking", target: "ep_w" })
+  expect(w.requests[0]).toMatchObject({ to: "ep_w", kind: "request", via: "local/#obj.scp.1", obj: { type: "woke" } })
+  expect(err(() => w.call(w.human, "obj_wake", { item: item.id }))).toBe("rate_limited")
+})
+
+test("an unwakeable lane gets a fresh lane from the nearest live ancestor agent", () => {
+  const { w } = lane()
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "lane", agent: "ep_lead" })
+  const i = w.call(w.human, "obj_create", { parent: p.id, kind: "issue", title: "x", agent: "ep_w" })
+  w.endpoints.set("ep_w", ep({ presence: "offline", retired: true }))
+  w.requests.length = 0
+  expect(w.call(w.human, "obj_wake", { item: i.id })).toMatchObject({ outcome: "fresh", to: "ep_lead" })
+  expect(w.requests[0]!.text).toContain("needs a fresh lane")
+})
+
+test("implicit wakes: a send back, a comment that mentions the agent, and a PR signal; guests may not wake", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "in_review" } })
+  w.requests.length = 0
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "todo" } })
+  expect(w.requests.map((r) => r.text)).toEqual([expect.stringContaining("sent back")])
+  w.clock.now += 61_000
+  w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "@w please redo" })
+  expect(w.requests.length).toBe(2)
+  w.clock.now += 61_000
+  w.call(w.human, "obj_put", { type: "link", item: item.id, url: "https://example.com/pr/9", kind: "pr", meta: { checks: "fail" }, signal: "check_failed" })
+  expect(w.requests.length).toBe(3)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "guest" })
+  expect(err(() => w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_wake", { item: item.id }))).toBe("scope_refused")
+})
+
+test("the decision context gathers the open question, the last hand-back, PRs, activity and related items", () => {
+  const { w, worker, item } = lane()
+  const blocker = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "blocker" })
+  w.call(w.human, "obj_put", { type: "relation", item: blocker.id, relation: "blocks", to: item.id })
+  w.call(worker, "obj_put", { type: "comment", item: item.id, kind: "handback", body: "did half" })
+  w.call(worker, "obj_put", { type: "comment", item: item.id, kind: "question", body: "A or B?" })
+  w.call(worker, "obj_put", { type: "link", item: item.id, url: "https://example.com/pr/1", kind: "pr", meta: { checks: "fail", review: "pending" } })
+  const ctx = w.call(w.human, "obj_get", { item: item.id, view: "decision" })
+  expect(ctx).toMatchObject({
+    question: { text: "A or B?", kind: "question", by: "ep_w" },
+    last_update: { kind: "handback", text: "did half" },
+    checks_failing: 1,
+    review_pending: 1,
+    agent: { wakeable: "sleeping", hibernated: true },
+  })
+  expect(ctx.related.map((r: { relation: string }) => r.relation)).toEqual(["blocked_by"])
+  w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "B" })
+  expect(w.call(w.human, "obj_context", { item: item.id }).question).toBeNull()
+})
+
+test("an ask is a comment the host sends; the agent's reply is stored as its answer, and a refused send stays on the comment", () => {
+  const { w, item } = lane()
+  const r = w.call(w.human, "obj_ask", { item: item.id, text: "status?" })
+  expect(r).toMatchObject({ ask: { kind: "ask", body: "status?" }, pending: true, send: { to: "ep_w", thread: `obj:${item.id}` } })
+  w.obj.askSent(r.ask.id, { message: "msg_1" })
+  expect(w.obj.answered("msg_1", "ep_lead", "not me")).toBe(false)
+  expect(w.obj.answered("msg_1", "ep_w", "halfway")).toBe(true)
+  expect(w.obj.askAnswer(w.human, r.ask.id)).toMatchObject({ kind: "answer", body: "halfway", author: "ep_w", reply_to: r.ask.id })
+  expect(w.obj.askAnswer({ principal: "ep_x", kind: "human", steward: false }, r.ask.id)).toBeNull()
+  expect(w.call(w.human, "obj_events", { space: "scp" }).events.map((e: { type: string }) => e.type)).toContain("answered")
+  const refused = w.call(w.human, "obj_ask", { item: item.id, text: "again?" })
+  w.obj.askSent(refused.ask.id, { error: "inbox_full" })
+  expect(w.call(w.human, "obj_records", { type: "comment", item: item.id }).records.find((c: { id: string }) => c.id === refused.ask.id)).toMatchObject({
+    error: "inbox_full",
+  })
+})
+
+test("a side chat forks the lane's session for its human owner only, and its messages expire with the space's retention", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  expect(err(() => w.call(w.agent("ep_lead"), "obj_chat_start", { item: item.id }))).toBe("scope_refused")
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  const handle: string = chat.endpoint
+  expect(handle.startsWith("chat-")).toBe(true)
+  expect(chat).toMatchObject({ state: "starting", mode: "fork", harness: "claude-code" })
+  expect(w.chatsStarted[0]).toMatchObject({ chat: chat.id, session: "sess-1", mode: "fork" })
+  w.endpoints.set("ep_w", ep({ harness: "codex" }))
+  expect(err(() => w.call(bob, "obj_chat_start", { item: item.id, mode: "fork" }))).toBe("invalid_params")
+  w.endpoints.set(`ep_${handle}`, ep())
+  w.agent(`ep_${handle}`)
+  const launcher = { principal: `ep_${handle}`, kind: "agent" as const, steward: false }
+  expect(err(() => w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: "forged" }))).toBe("not_found")
+  w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted[0]!.token })
+  w.obj.chatSent(chat.id, w.call(bob, "obj_chat_send", { chat: chat.id, text: "why B?" }).seq)
+  w.call(launcher, "obj_chat_reply", { chat: chat.id, text: "because" })
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id }).messages.map((m: { from: string }) => m.from)).toEqual(["human", "chat"])
+  expect(err(() => w.call(w.agent("ep_lead"), "obj_chat_messages", { chat: chat.id }))).toBe("not_found")
+  expect(w.call(w.agent("ep_lead"), "obj_chats", { item: item.id }).chats[0]).not.toHaveProperty("endpoint")
+  const ended = w.call(bob, "obj_chat_end", { chat: chat.id, post: { kind: "decision", text: "go with B" } })
+  expect(ended).toMatchObject({ state: "ended", posted: { kind: "decision" } })
+  w.clock.now += 31 * 86_400_000
+  w.obj.sweepChats()
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id }).messages).toEqual([])
+})
+
+test("a removed link restored past the cap is refused, and an older store gains the new columns", () => {
+  const db = new Database(":memory:")
+  db.run(`CREATE TABLE obj_links (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, url TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+    meta TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
+  migrateObjectives({ all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] })
+  expect((db.query(`PRAGMA table_info(obj_links)`).all() as { name: string }[]).map((c) => c.name)).toContain("removed_at")
+})
+
+test("a throttled implicit wake holds back the event's message too, and counts against the caller's hourly wakes", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "@w first" })
+  const before = w.requests.length
+  w.delivered.length = 0
+  w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "@w second" })
+  expect(w.requests.length).toBe(before)
+  expect(w.delivered.flatMap((d) => d.to)).not.toContain("ep_w")
+  expect(lastEvent(w)).toMatchObject({ type: "woke", changes: { wake: { to: { outcome: "throttled" } } } })
+  for (let n = 0; n < 61; n++) {
+    const it = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: `x${n}`, agent: "ep_w" })
+    w.call(w.human, "obj_update", { item: it.id, set: { state: "in_review" } })
+    w.call(w.human, "obj_update", { item: it.id, set: { state: "todo" } })
+  }
+  expect(lastEvent(w)).toMatchObject({ type: "woke", changes: { wake: { to: { outcome: "throttled" } } } })
+})
+
+test("a PR signal reaches an online agent, and a gone lane gets a fresh lane", () => {
+  const { w, item } = lane()
+  w.endpoints.set("ep_w", ep({ presence: "online" }))
+  const n = w.requests.length
+  w.call(w.human, "obj_put", { type: "link", item: item.id, url: "https://example.com/pr/2", kind: "pr", signal: "review" })
+  expect(w.requests.length).toBe(n + 1)
+  expect(w.obj.wakeTarget({ agent: "ep_lead", last_agent: "ep_deleted" })).toBe("ep_lead")
+  w.agent("ep_deleted")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_deleted", role: "member" })
+  const gone = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "gone lane", agent: "ep_deleted" }) as { id: string }
+  w.obj.release("ep_deleted", "ep_lead")
+  w.principals.set("ep_deleted", { id: "ep_deleted", kind: "agent", address: null, name: "deleted" })
+  expect(w.call(w.human, "obj_get", { item: gone.id })).toMatchObject({ agent: "ep_lead", last_agent: "ep_deleted" })
+  expect(w.obj.wakeTarget({ id: gone.id, agent: "ep_lead", last_agent: "ep_deleted" })).toBe("ep_deleted")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_update", { item: gone.id, set: { owner: "ep_bob" } })
+  expect(w.obj.wakeTarget({ id: gone.id, agent: "ep_lead", last_agent: "ep_deleted" })).toBe("ep_deleted")
+})
+
+test("the decision context finds an old open question past many comments, reflects cycle upkeep, and a chat seed stops at its event", () => {
+  const { w, worker, item } = lane()
+  w.clock.now += 1000
+  w.call(worker, "obj_put", { type: "comment", item: item.id, kind: "question", body: "old question" })
+  for (let n = 0; n < 205; n++) w.call(worker, "obj_put", { type: "comment", item: item.id, body: `note ${n}` })
+  expect(w.call(w.human, "obj_context", { item: item.id }).question).toMatchObject({ text: "old question" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  expect(err(() => w.call(bob, "obj_chat_start", { item: item.id, at: 99999 }))).toBe("invalid_params")
+  const first = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events[0].seq
+  w.call(w.human, "obj_update", { item: item.id, set: { title: "renamed", priority: "urgent" } })
+  w.call(bob, "obj_chat_start", { item: item.id, at: first })
+  const seed = JSON.parse(w.chatsStarted.at(-1)!.seed)
+  expect(seed.context.activity.every((e: { seq: number }) => e.seq <= first)).toBe(true)
+  expect(seed.context.question).toBeNull()
+  expect(seed.context.item).toMatchObject({ title: "decide", priority: 0 })
+  expect(seed.context.related).toEqual([])
+  expect(seed.context.item).not.toHaveProperty("comments_count")
+  expect(seed.context.item).not.toHaveProperty("version")
+  expect(seed.context).toMatchObject({ reason: null, chats: [] })
+  expect(seed.context.agent === null || !("presence" in seed.context.agent)).toBe(true)
+})
+
+test("chat readers lose access with membership, idle chats are stopped, launcher exits end or fail chats, and retention purges message copies", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  expect(w.obj.chatReader(bob, chat.id)).toBe(true)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  expect(w.obj.chatReader(bob, chat.id)).toBe(false)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.obj.chatFailed(chat.id, "the launcher exited 1")
+  expect(w.call(bob, "obj_chats", { item: item.id }).chats[0]).toMatchObject({ state: "failed" })
+  const idle = w.call(bob, "obj_chat_start", { item: item.id })
+  w.clock.now += 7 * 3_600_000
+  w.obj.sweepChats()
+  expect(w.chatsEnded).toContain(idle.id)
+  w.call(w.human, "obj_space_update", { space: "scp", set: { settings: { chat_retention_days: 1 } } })
+  w.clock.now += 2 * 86_400_000
+  w.obj.sweepChats()
+  expect(w.purged).toContain(`chat:${idle.id}`)
+})
+
+test("the host's report methods are the host's alone and never batched, and an item subscription replays its recent events", () => {
+  const { w, item } = lane()
+  expect(err(() => w.call(w.human, "obj_ask_sent", { comment: "c", message: "m" }))).toBe("unauthorized")
+  expect(err(() => w.call(w.human, "obj_batch", { ops: [{ method: "obj_answered", params: { message: "m", from: "x" } }] }))).toBe("invalid_params")
+  const sub = w.call(w.human, "obj_subscribe", { topic: `local/#obj.scp.${item.short_id.split("-")[1]}`, replay: 3 })
+  expect(sub.subscribed).toBe(true)
+  expect(sub.events.length).toBeGreaterThan(0)
+})
+
+test("a retried ask returns its first result marked duplicate, and an ask cannot run in a batch", () => {
+  const { w, item } = lane()
+  w.endpoints.set("ep_w", ep({ presence: "online" }))
+  const first = w.call(w.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })
+  expect(first.send).toBeDefined()
+  w.obj.askSent(first.ask.id, { message: "msg_1" })
+  w.obj.idemStore("ep_human", "ask-1", { ask: first.ask, message: "msg_1", pending: true })
+  expect(w.call(w.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })).toMatchObject({ duplicate: true, message: "msg_1" })
+  expect(err(() => w.call(w.human, "obj_batch", { ops: [{ method: "obj_ask", params: { item: item.id, text: "x" } }] }))).toBe("invalid_params")
+})
+
+test("a repeated client_id answers nothing once its caller no longer sees the space", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const made = w.call(bob, "obj_create", { space: "scp", kind: "issue", title: "secret", body: "hidden", client_id: "k-rev" })
+  expect(w.call(bob, "obj_create", { space: "scp", kind: "issue", title: "secret", body: "hidden", client_id: "k-rev" }).id).toBe(made.id)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_create", { space: "scp", kind: "issue", title: "secret", body: "hidden", client_id: "k-rev" }))).toBe("not_found")
+})
+
+test("the broker that launched a chat reports its running launcher's exit with the launch token, and a forgotten turn can be sent again", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  const launcher = w.agent(`ep_${chat.endpoint}`)
+  w.endpoints.set(`ep_${chat.endpoint}`, ep())
+  const token = w.chatsStarted[0]!.token
+  w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token })
+  const turn = w.call(bob, "obj_chat_send", { chat: chat.id, text: "why?", client_id: "t1" })
+  w.obj.chatUnsend(chat.id, turn.seq)
+  w.obj.idemStore("ep_bob", "t1", null)
+  expect(w.call(bob, "obj_chat_send", { chat: chat.id, text: "why?", client_id: "t1" })).not.toHaveProperty("duplicate")
+  expect(err(() => w.call(w.human, "obj_chat_state", { chat: chat.id, state: "failed", token: "forged", clean: true }))).toBe("not_found")
+  w.call(w.human, "obj_chat_state", { chat: chat.id, state: "failed", reason: "the launcher exited", token, clean: true })
+  expect(w.call(bob, "obj_chats", { item: item.id }).chats[0]).toMatchObject({ id: chat.id, state: "ended" })
+})
+
+test("a space reads its pull requests from gh only when its pr_source says so", () => {
+  const { w } = seeded()
+  expect(w.call(w.human, "obj_spaces", { space: "scp" }).spaces[0].settings.pr_source).toBeNull()
+  w.call(w.human, "obj_space_update", { space: "scp", set: { settings: { pr_source: "gh" } } })
+  expect(w.call(w.human, "obj_spaces", { space: "scp" }).spaces[0].settings.pr_source).toBe("gh")
+  w.call(w.human, "obj_space_update", { space: "scp", set: { settings: { pr_source: null } } })
+  expect(w.call(w.human, "obj_spaces", { space: "scp" }).spaces[0].settings.pr_source).toBeNull()
+  expect(err(() => w.call(w.human, "obj_space_update", { space: "scp", set: { settings: { pr_source: "gitlab" } } }))).toBe("invalid_params")
+})
+
+test("a no-op update and a chat turn under a client_id answer nothing once the caller lost the space", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const short = w.call(w.human, "obj_get", { item: item.id }).short_id
+  w.call(bob, "obj_update", { item: short, set: {}, client_id: "noop" })
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  w.endpoints.set(`ep_${chat.endpoint}`, ep())
+  w.call(w.agent(`ep_${chat.endpoint}`), "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted.at(-1)!.token })
+  w.call(bob, "obj_chat_send", { chat: chat.id, text: "hi", client_id: "turn" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_update", { item: short, set: {}, client_id: "noop" }))).toBe("not_found")
+  expect(err(() => w.call(bob, "obj_chat_send", { chat: chat.id, text: "hi", client_id: "turn" }))).toBe("not_found")
+})
+
+test("a chat seed as of an earlier event has that event's state category and no later question or lifecycle times", () => {
+  const { w, item } = lane()
+  const first = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events[0].seq
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "in_review" } })
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "done" } })
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "in_review" } })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: item.id, at: first })
+  const seed = JSON.parse(w.chatsStarted.at(-1)!.seed).context
+  expect(seed.item.state_category).not.toBe("started")
+  expect(seed.item).not.toHaveProperty("completed_at")
+  expect(seed.question).toBeNull()
+})
+
+test("a batch of no-op updates and a topic subscription under a client_id answer nothing once the caller lost the space", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const batch = { ops: [{ method: "obj_update", params: { item: item.id, set: {} } }], client_id: "b-noop" }
+  w.call(bob, "obj_batch", batch)
+  const sub = { topic: "local/#obj.scp", on: true, replay: true, client_id: "sub" }
+  w.call(bob, "obj_subscribe", sub)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_batch", batch))).toBe("not_found")
+  expect(err(() => w.call(bob, "obj_subscribe", sub))).toBe("not_found")
+})
+
+test("a chat seed as of an earlier event names the agent of that time, and no category for a state since removed", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_put", { type: "state", space: "scp", name: "Parked", category: "started", position: 99 })
+  const parked = w.call(w.human, "obj_records", { type: "state", space: "scp" }).records.find((x: { name: string }) => x.name === "Parked")
+  w.call(w.human, "obj_update", { item: item.id, set: { state: parked.id } })
+  const at = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events.at(-1).seq
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "todo", agent: "ep_lead" } })
+  w.call(w.human, "obj_rm", { type: "state", space: "scp", id: parked.id, move_to: "todo" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_update", { item: item.id, set: { agent: "ep_w" } })
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: item.id, at })
+  const seed = JSON.parse(w.chatsStarted.at(-1)!.seed).context
+  expect(seed.item.state).toBe(parked.id)
+  expect(seed.item).not.toHaveProperty("state_category")
+  expect(Object.keys(seed.principals)).not.toContain("ep_lead")
+})
+
+test("a grok lane's side chat runs seeded, and a bound launcher reads the chat's state from its report", () => {
+  const { w, item } = lane()
+  w.endpoints.set("ep_w", ep({ harness: "grok" }))
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  expect(err(() => w.call(bob, "obj_chat_start", { item: item.id, mode: "fork" }))).toBe("invalid_params")
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  expect(chat).toMatchObject({ mode: "seeded" })
+  const launcher = w.agent(`ep_${chat.endpoint}`)
+  w.endpoints.set(`ep_${chat.endpoint}`, ep())
+  const token = w.chatsStarted.at(-1)!.token
+  expect(w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token })).toEqual({ state: "ready" })
+  w.call(bob, "obj_chat_end", { chat: chat.id })
+  expect(w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token })).toEqual({ state: "ended" })
+})
+
+test("a chat seed at a hand-back keeps the lane that handed back and its open question", () => {
+  const { w, worker, item } = lane()
+  w.call(worker, "obj_put", { type: "comment", item: item.id, kind: "question", body: "A or B?" })
+  w.obj.release("ep_w")
+  const at = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events.at(-1).seq
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: item.id, at })
+  const seed = JSON.parse(w.chatsStarted.at(-1)!.seed).context
+  expect(seed.question).toMatchObject({ text: "A or B?", by: "ep_w" })
+})
+
+test("a batch that repeats an op's own client_id keeps that op's spaces, so the batch answers nothing once the caller lost them", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const op = { method: "obj_update", params: { item: item.id, set: {}, client_id: "inner" } }
+  w.call(bob, "obj_batch", { ops: [op] })
+  w.call(bob, "obj_batch", { ops: [op], client_id: "outer" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_batch", { ops: [op], client_id: "outer" }))).toBe("not_found")
+})
+
+test("a launcher's retried reply under its client_id answers the first seq and is stored once", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  const launcher = w.agent(`ep_${chat.endpoint}`)
+  w.endpoints.set(`ep_${chat.endpoint}`, ep())
+  w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted.at(-1)!.token })
+  const first = w.call(launcher, "obj_chat_reply", { chat: chat.id, text: "because", client_id: `${chat.id}:msg_1` })
+  expect(w.call(launcher, "obj_chat_reply", { chat: chat.id, text: "because", client_id: `${chat.id}:msg_1` })).toEqual(first)
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id }).messages).toHaveLength(1)
+})
+
+test("a batch ending a chat answers nothing once the caller lost the space, with or without an inner client_id", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  w.call(bob, "obj_chat_end", { chat: chat.id })
+  const plain = { ops: [{ method: "obj_chat_end", params: { chat: chat.id } }], client_id: "outer-plain" }
+  const fresh = { ops: [{ method: "obj_chat_end", params: { chat: chat.id, client_id: "inner-fresh" } }], client_id: "outer-fresh" }
+  const cachedOp = { method: "obj_chat_end", params: { chat: chat.id, client_id: "inner-cached" } }
+  w.call(bob, "obj_batch", { ops: [cachedOp] })
+  const cached = { ops: [cachedOp], client_id: "outer-cached" }
+  for (const b of [plain, fresh, cached]) w.call(bob, "obj_batch", b)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  for (const b of [plain, fresh, cached]) expect(err(() => w.call(bob, "obj_batch", b))).toBe("not_found")
+})
+
+test("an unsent turn keeps its seq, so a repeated unsend never takes a later turn", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  const launcher = w.agent(`ep_${chat.endpoint}`)
+  w.endpoints.set(`ep_${chat.endpoint}`, ep())
+  w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted.at(-1)!.token })
+  const system = { principal: "system", kind: "human" as const, steward: true }
+  const first = w.call(bob, "obj_chat_send", { chat: chat.id, text: "one" })
+  w.call(system, "obj_chat_unsend", { chat: chat.id, seq: String(first.seq) })
+  const second = w.call(bob, "obj_chat_send", { chat: chat.id, text: "two" })
+  expect(second.seq).toBe(2)
+  w.obj.chatSent(chat.id, second.seq)
+  w.obj.chatUnsend(chat.id, first.seq)
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id, after: 1 })).toMatchObject({ messages: [{ seq: 2, text: "two" }], next: 2 })
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id }).messages).toHaveLength(1)
+})
+
+test("a repeated ask_sent report never reopens an answered ask, and an expired ask takes no answer", () => {
+  const { w, item } = lane()
+  const r = w.call(w.human, "obj_ask", { item: item.id, text: "status?" })
+  w.obj.askSent(r.ask.id, { message: "msg_1" })
+  expect(w.obj.answered("msg_1", "ep_w", "first")).toBe(true)
+  w.obj.askSent(r.ask.id, { message: "msg_1" })
+  expect(w.obj.answered("msg_1", "ep_w", "second")).toBe(false)
+  const late = w.call(w.human, "obj_ask", { item: item.id, text: "again?" })
+  w.obj.askSent(late.ask.id, { message: "msg_2" })
+  w.clock.now += 7 * 86_400_000 + 1
+  expect(w.obj.answered("msg_2", "ep_w", "too late")).toBe(false)
+  const answers = w.call(w.human, "obj_records", { type: "comment", item: item.id }).records.filter((c: { kind: string }) => c.kind === "answer")
+  expect(answers).toHaveLength(1)
+})
+
+test("ask text is at most 16384 bytes", () => {
+  const { w, item } = lane()
+  const ask = (text: string) => err(() => w.call(w.human, "obj_ask", { item: item.id, text }))
+  expect(ask("a".repeat(16_384))).toBe("ok")
+  w.clock.now += 61_000
+  expect(ask("€".repeat(5461))).toBe("ok")
+  expect(ask("€".repeat(5462))).toBe("too_large")
+  expect(ask("\u{1F600}".repeat(4096))).toBe("ok")
+  expect(ask("\u{1F600}".repeat(8000))).toBe("too_large")
+})
+
+test("a hidden item reached twice counts once", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "private" })
+  const hidden = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "hidden" })
+  for (const relation of ["blocks", "related"]) w.call(w.human, "obj_put", { type: "relation", item: hidden.id, relation, to: item.id })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  expect(w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_context", { item: item.id }).related_hidden).toBe(1)
+})
+
+test("an invalid context limit runs no upkeep", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_space_update", { space: "scp", set: { cycles: { weeks: 1, starts_on: "2026-12-07" } } })
+  const cycles = w.call(w.human, "obj_records", { type: "cycle", space: "scp" }).records
+  w.call(w.human, "obj_update", { item: item.id, set: { cycle: cycles[0].id } })
+  w.clock.now += 7 * 86_400_000
+  const newest = () => w.call(w.human, "obj_events", { space: "scp", item: item.id }).events.at(-1).seq
+  const before = newest()
+  expect(err(() => w.call(w.human, "obj_context", { item: item.id, events: 0 }))).toBe("invalid_params")
+  expect(newest()).toBe(before)
+  const emitted = w.emitted
+  w.call(w.human, "obj_context", { item: item.id })
+  expect(w.emitted).toBeGreaterThan(emitted)
+})
+
+test("a chat seed leaves out a question asked after its event in the same millisecond", () => {
+  const { w, worker, item } = lane()
+  const at = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events.at(-1).seq
+  w.call(worker, "obj_put", { type: "comment", item: item.id, kind: "question", body: "later" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: item.id, at })
+  expect(JSON.parse(w.chatsStarted.at(-1)!.seed).context.question).toBeNull()
+})
+
+test("a human comment in the same millisecond before a question does not answer it", () => {
+  const { w, worker, item } = lane()
+  w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "earlier" })
+  w.call(worker, "obj_put", { type: "comment", item: item.id, kind: "question", body: "A or B?" })
+  expect(w.call(w.human, "obj_context", { item: item.id }).question).toMatchObject({ text: "A or B?" })
+})
+
+test("a chat seed shows principals without their live presence", () => {
+  const { w, item } = lane()
+  w.principals.set("ep_w", { ...w.principals.get("ep_w")!, presence: "online" })
+  const at = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events.at(-1).seq
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: item.id, at })
+  const seed = JSON.parse(w.chatsStarted.at(-1)!.seed).context
+  expect(seed.principals.ep_w).not.toHaveProperty("presence")
+  expect(seed.agent.principal).not.toHaveProperty("presence")
+})
+
+test("a chat seed before a deleted lane's release and a later assignment still names that lane", () => {
+  const { w } = lane()
+  w.agent("ep_gone")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_gone", role: "member" })
+  const gone = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "gone", agent: "ep_gone" })
+  w.obj.release("ep_gone", "ep_lead")
+  w.principals.set("ep_gone", { id: "ep_gone", kind: "agent", address: null, name: "gone" })
+  const at = w.call(w.human, "obj_events", { space: "scp", item: gone.id }).events.at(-1).seq
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_update", { item: gone.id, set: { agent: "ep_w" } })
+  w.call(w.human, "obj_update", { item: gone.id, set: { agent: "ep_lead" } })
+  w.endpoints.set("ep_gone", ep())
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: gone.id, at })
+  expect(JSON.parse(w.chatsStarted.at(-1)!.seed).context.agent.principal).toMatchObject({ id: "ep_gone" })
+})
+
+test("a grant maps with the granter's own rights, never as a steward", () => {
+  const w = world()
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "P", access: "private" })
+  w.agent("ep_new")
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_new", role: "member" })
+  const item = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "secret" })
+  const system = { principal: "system", kind: "human" as const, steward: true }
+  expect(w.call(system, "obj_grant_map", { granter: "ep_bob", endpoint: "ep_new", objective: { item: item.id } })).toBeNull()
+  expect(w.call(system, "obj_grant_map", { granter: "ep_human", endpoint: "ep_new", objective: { item: item.id } }).item).toBe(item.id)
+})
+
+test("a replayed space change shows the member list only to a caller still admin", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "admin" })
+  const p = { space: "scp", set: { name: "Renamed" }, client_id: "k-roster" }
+  expect(w.call(bob, "obj_space_update", p).members).toBeArray()
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  expect(w.call(bob, "obj_space_update", p)).not.toHaveProperty("members")
+})
+
+test("a project links the initiatives its references resolve to, once each", () => {
+  const { w } = seeded()
+  const ini = w.call(w.human, "obj_create", { space: "scp", kind: "initiative", title: "goal" })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p", initiatives: [`${ini.id} `, " SCP-1 ", ini.id] })
+  expect(w.call(w.human, "obj_get", { item: ini.id }).projects).toHaveLength(1)
+  expect(w.call(w.human, "obj_get", { item: p.id }).initiatives).toEqual([ini.id])
+})
+
+test("saved views: a replayed edit needs the space, shared views need a human member, and cycle names are scanned", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const view = w.call(bob, "obj_put", { type: "view", space: "scp", name: "mine", shared: true })
+  const edit = { type: "view", id: view.id, name: "renamed", client_id: "k-view" }
+  expect(w.call(bob, "obj_put", edit).name).toBe("renamed")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "guest" })
+  expect(err(() => w.call(bob, "obj_put", { type: "view", id: view.id, name: "again" }))).toBe("scope_refused")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_put", edit))).toBe("not_found")
+  const admin = w.agent("ep_admin")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_admin", role: "admin" })
+  expect(err(() => w.call(admin, "obj_put", { type: "view", id: view.id, name: "taken" }))).toBe("scope_refused")
+  expect(err(() => w.call(w.human, "obj_put", { type: "cycle", space: "scp", name: "scp_t_secret", starts_on: "2027-03-01", ends_on: "2027-03-07" }))).toBe(
+    "secret_refused",
+  )
+})
+
+test("a topic subscription follows its topic even beside an item, so a replay needs the topic's space", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "P", access: "private" })
+  for (const space of ["scp", "priv"]) w.call(w.human, "obj_space_member", { space, principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "hidden" })
+  const open = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "open" })
+  const sub = { topic: "local/#obj.priv", item: open.id, replay: true, client_id: "k-mixed" }
+  expect(w.call(bob, "obj_subscribe", sub).events.length).toBeGreaterThan(0)
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_subscribe", sub))).toBe("not_found")
+})
+
+test("a label name two groups share resolves to the first by position", () => {
+  const { w } = seeded()
+  const g1 = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "g1" })
+  const g2 = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "g2" })
+  w.call(w.human, "obj_put", { type: "label", space: "scp", name: "x", parent: g2.id, position: 5 })
+  const first = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "x", parent: g1.id, position: 1 })
+  expect(w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "t", labels: ["x"] }).labels).toEqual([first.id])
+})
+
+test("a move takes a milestone and a slug of its destination", () => {
+  const { w } = seeded()
+  const p1 = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "one" })
+  const p2 = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "two" })
+  const m2 = w.call(w.human, "obj_put", { type: "milestone", item: p2.id, name: "m2" })
+  const issue = w.call(w.human, "obj_create", { parent: p1.id, kind: "issue", title: "i" })
+  expect(w.call(w.human, "obj_update", { item: issue.id, set: { parent: p2.id, milestone: m2.id } }).milestone).toBe(m2.id)
+  const sub = w.call(w.human, "obj_create", { parent: p1.id, kind: "project", title: "sub" })
+  w.call(w.human, "obj_create", { parent: p1.id, kind: "project", title: "taken", slug: "taken" })
+  const moved = w.call(w.human, "obj_update", { item: sub.id, set: { slug: "taken", parent: null } })
+  expect(moved.slug).toBe("taken")
+})
+
+test("upkeep a failing read committed still reaches live watchers", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_space_update", { space: "scp", set: { cycles: { weeks: 1, starts_on: "2026-12-07" } } })
+  const cycles = w.call(w.human, "obj_records", { type: "cycle", space: "scp" }).records
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", cycle: cycles[0].id })
+  w.clock.now += 7 * 86_400_000
+  const before = w.emitted
+  expect(err(() => w.call(w.human, "obj_get", { item: i.id, include: ["nothing"] }))).toBe("invalid_params")
+  expect(w.emitted).toBeGreaterThan(before)
+})
+
+test("an initiative takes its projects' health when its own report is not newer", () => {
+  const { w } = seeded()
+  const ini = w.call(w.human, "obj_create", { space: "scp", kind: "initiative", title: "goal" })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p", initiatives: [ini.id] })
+  w.call(w.human, "obj_put", { type: "update", item: ini.id, health: "on_track", body: "fine" })
+  w.call(w.human, "obj_put", { type: "update", item: p.id, health: "off_track", body: "late" })
+  expect(w.call(w.human, "obj_get", { item: ini.id }).health).toBe("off_track")
+})
+
+test("filter edges: empty sets, needs_human false over items without a state, and archived only by its field", () => {
+  const { w } = seeded()
+  const issue = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "i" })
+  const project = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p" })
+  const ids = (filter: unknown) =>
+    w
+      .call(w.human, "obj_items", { space: "scp", filter })
+      .items.map((x: { id: string }) => x.id)
+      .sort()
+  const all = [issue.id, project.id].sort()
+  expect(ids({ field: "labels", op: "has_all", value: [] })).toEqual(all)
+  expect(ids({ field: "members", op: "has_any", value: [] })).toEqual([])
+  expect(ids({ field: "members", op: "nin", value: [] })).toEqual(all)
+  expect(ids({ field: "members", op: "has_all", value: [] })).toEqual(all)
+  expect(ids({ field: "needs_human", op: "eq", value: false })).toEqual(all)
+  const gone = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "gone", ext_key: "archived" })
+  w.call(w.human, "obj_update", { item: gone.id, set: { archived: true } })
+  expect(ids({ field: "ext_key", op: "eq", value: "archived" })).toEqual([])
+})
+
+test("link meta is at most 2048 bytes, not characters", () => {
+  const { w } = seeded()
+  const item = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x" })
+  expect(err(() => w.call(w.human, "obj_put", { type: "link", item: item.id, url: "https://example.com/a", meta: { t: "é".repeat(1100) } }))).toBe(
+    "invalid_params",
+  )
+})
+
+test("labels: no group under itself or under another group, the cap counts a label brought back, and a reused name never blocks archiving", () => {
+  const w = world()
+  w.call(w.human, "obj_space_create", { slug: "scp", key: "SCP", name: "SCP" })
+  const g1 = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "g1" })
+  const g2 = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "g2" })
+  w.call(w.human, "obj_put", { type: "label", space: "scp", name: "child", parent: g1.id })
+  expect(err(() => w.call(w.human, "obj_put", { type: "label", id: g2.id, parent: g2.id }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_put", { type: "label", id: g1.id, parent: g2.id }))).toBe("invalid_params")
+  const old = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "old" })
+  w.call(w.human, "obj_rm", { type: "label", id: old.id })
+  w.call(w.human, "obj_put", { type: "label", space: "scp", name: "old" })
+  expect(w.call(w.human, "obj_rm", { type: "label", id: old.id })).toBeTruthy()
+})
+
+test("the last state of a category keeps its category", () => {
+  const { w } = seeded()
+  expect(err(() => w.call(w.human, "obj_put", { type: "state", space: "scp", id: "canceled", category: "completed" }))).toBe("invalid_params")
+})
+
+test("a record cursor of the wrong types is refused before any statement binds it", () => {
+  const { w } = seeded()
+  for (const cursor of [encodeCursor([true, "x"]), encodeCursor([[1], "x"]), encodeCursor([1, 2])])
+    expect(err(() => w.call(w.human, "obj_records", { type: "label", space: "scp", cursor }))).toBe("invalid_params")
+})
+
+test("a link signal is only for a pr link", () => {
+  const { w } = seeded()
+  const item = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x" })
+  for (const kind of [undefined, "doc"])
+    expect(err(() => w.call(w.human, "obj_put", { type: "link", item: item.id, url: "https://example.com/d", kind, signal: "review" }))).toBe("invalid_params")
+})
+
+test("a string holding U+0000 or an unpaired surrogate is refused, keys and nested values too", () => {
+  const { w } = seeded()
+  for (const title of ["a\u0000b", "a\ud800b", "a\udc00"])
+    expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", filter: { field: "title", op: "contains", value: "\u0000" } }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", ext: { "k\u0000": 1 } }))).toBe("invalid_params")
+  expect(w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "ok 😀" }).title).toBe("ok 😀")
+})
+
+test("a timestamp parameter needs an RFC 3339 offset", () => {
+  const { w } = seeded()
+  for (const created_at of ["2026-12-01T10:00:00", "2026-12-01", "Dec 1 2026"])
+    expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "i", ext_key: "gh:1", created_at }))).toBe("invalid_params")
+  const made = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "i", ext_key: "gh:1", created_at: "2026-12-01T11:00:00+01:00" })
+  expect(made.created_at).toBe("2026-12-01T10:00:00.000Z")
+  expect(err(() => w.call(w.human, "obj_inbox_mark", { all: true, snooze_until: "2099-01-01T00:00:00" }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", filter: { field: "created_at", op: "gt", value: "2026-12-01T00:00:00" } }))).toBe(
+    "invalid_params",
+  )
+  expect(w.call(w.human, "obj_items", { space: "scp", filter: { field: "created_at", op: "gt", value: "2026-11-30T00:00:00Z" } }).items.length).toBe(1)
+})
+
+test("events and views never disclose an item outside the reader's read scope", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.agent("ep_lane")
+  w.endpoints.set("ep_lane", { presence: "online" } as never)
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "P", access: "private" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_lane", role: "member" })
+  const a = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a", agent: "ep_lane" })
+  w.call(bob, "obj_subscribe", { item: a.id })
+  const b = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "b" })
+  const rel = w.call(w.human, "obj_put", { type: "relation", item: a.id, relation: "blocks", to: b.id })
+  const related = (caller: ObjCaller) => w.call(caller, "obj_events", { space: "scp", item: a.id }).events.find((e: { type: string }) => e.type === "related")
+  expect(related(bob)).toMatchObject({ changes: { relation: { to: { type: "blocks", to: { hidden: true } } } }, summary: "blocks an item you can't see" })
+  expect(related(w.human)).toMatchObject({ changes: { relation: { to: { to: b.id } } }, summary: "blocks PRV-1" })
+  expect(JSON.stringify(w.call(bob, "obj_events", { space: "scp" }))).not.toContain(b.id)
+  expect(w.call(bob, "obj_inbox", {}).notifications[0].summary).toBe("blocks an item you can't see")
+  expect(w.delivered.at(-1)!.text).toBe("SCP-1 blocks an item you can't see")
+  expect(JSON.stringify(w.call(bob, "obj_subscribe", { topic: "local/#obj.scp", replay: true }))).not.toContain("PRV-1")
+  expect(w.obj.eventFor(bob, related(w.human)).summary).toBe("blocks an item you can't see")
+  w.call(w.human, "obj_rm", { type: "relation", id: rel.id })
+  const gone = w.call(bob, "obj_events", { space: "scp", item: a.id }).events.find((e: { type: string }) => e.type === "unrelated")
+  expect(gone).toMatchObject({ changes: { relation: { from: { to: { hidden: true } } } }, summary: "no longer blocks an item you can't see" })
+  const ini = w.call(w.human, "obj_create", { space: "priv", kind: "initiative", title: "goal" })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p" })
+  w.call(w.human, "obj_update", { item: p.id, set: { initiatives: ["PRV-2"] } })
+  expect(w.call(bob, "obj_get", { item: p.id }).initiatives).toEqual([])
+  expect(w.call(w.human, "obj_get", { item: p.id }).initiatives).toEqual([ini.id])
+  const linked = w.call(bob, "obj_events", { space: "scp", item: p.id }).events.at(-1)
+  expect(linked.changes.initiatives.to).toEqual([{ hidden: true }])
+})
+
+test("upkeep that rolls back publishes nothing, a replay without recorded spaces is refused, and a cycle start is a real date", () => {
+  const { w } = seeded()
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => unknown[] } }).sql
+  w.call(w.human, "obj_space_update", { space: "scp", set: { cycles: { weeks: 1, starts_on: "2026-12-07" } } })
+  const cycles = w.call(w.human, "obj_records", { type: "cycle", space: "scp" }).records
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", cycle: cycles[0].id })
+  w.clock.now += 7 * 86_400_000
+  sql.all(`CREATE TRIGGER fail_upkeep BEFORE UPDATE OF checked_on ON obj_spaces BEGIN SELECT RAISE(ABORT, 'disk gone'); END`)
+  const before = w.emitted
+  expect(() => w.call(w.human, "obj_spaces", { space: "scp" })).toThrow()
+  expect(w.emitted).toBe(before)
+  sql.all(`DROP TRIGGER fail_upkeep`)
+  w.call(w.human, "obj_spaces", { space: "scp" })
+  expect(w.emitted).toBeGreaterThan(before)
+  expect(err(() => w.call(w.human, "obj_space_update", { space: "scp", set: { cycles: { weeks: 1, starts_on: "2000-99-99" } } }))).toBe("invalid_params")
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const p = { space: "scp", kind: "issue", title: "y", client_id: "k-null" }
+  w.call(bob, "obj_create", p)
+  sql.all(`UPDATE obj_idem SET spaces = NULL WHERE client_id = 'k-null'`)
+  expect(err(() => w.call(bob, "obj_create", p))).toBe("not_found")
+})
+
+test("a topic retry depends only on the topic's space", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_create", { slug: "other", key: "OTH", name: "O" })
+  for (const space of ["scp", "other"]) w.call(w.human, "obj_space_member", { space, principal: "ep_bob", role: "member" })
+  const sub = { topic: "local/#obj.scp", space: "other", client_id: "k-topic" }
+  w.call(bob, "obj_subscribe", sub)
+  w.call(w.human, "obj_space_member", { space: "other", principal: "ep_bob", remove: true })
+  expect(w.call(bob, "obj_subscribe", sub).subscribed).toBe(true)
+})
+
+test("a lane no longer in the space is never woken implicitly, and a removed member's unread count leaves the space out", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "in_review" } })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_lead", remove: true })
+  w.requests.length = 0
+  w.call(w.human, "obj_update", { item: item.id, set: { state: "todo" } })
+  expect(w.requests).toEqual([])
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(bob, "obj_subscribe", { item: item.id })
+  w.call(w.human, "obj_update", { item: item.id, set: { title: "changed" } })
+  expect(w.call(bob, "obj_inbox", {}).unread).toBe(1)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", remove: true })
+  expect(w.call(bob, "obj_inbox", {})).toMatchObject({ notifications: [], unread: 0 })
+  expect(w.obj.unread("ep_bob")).toBe(0)
+})
+
+test("a new state goes after every existing one", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_put", { type: "state", space: "scp", id: "todo", position: 50 })
+  const made = w.call(w.human, "obj_put", { type: "state", space: "scp", name: "Later" })
+  expect(made.position).toBe(51)
+})
+
+test("a replayed chat end needs the chat rights it needed the first time", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "admin" })
+  const chat = w.call(w.human, "obj_chat_start", { item: item.id })
+  const end = { chat: chat.id, client_id: "k-end" }
+  w.call(bob, "obj_chat_end", end)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  expect(err(() => w.call(bob, "obj_chat_end", end))).toBe("not_found")
+})
+
+test("a move that clears a descendant's milestone bumps its version and records the change", () => {
+  const { w } = seeded()
+  const p1 = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "one" })
+  const p2 = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "two" })
+  const m1 = w.call(w.human, "obj_put", { type: "milestone", item: p1.id, name: "m1" })
+  const top = w.call(w.human, "obj_create", { parent: p1.id, kind: "issue", title: "top" })
+  const sub = w.call(w.human, "obj_create", { parent: top.id, kind: "issue", title: "sub", milestone: m1.id })
+  w.call(w.human, "obj_update", { item: top.id, set: { parent: p2.id } })
+  const after = w.call(w.human, "obj_get", { item: sub.id })
+  expect(after).toMatchObject({ milestone: null, version: sub.version + 1 })
+  const last = w.call(w.human, "obj_events", { space: "scp", item: sub.id }).events.at(-1)
+  expect(last).toMatchObject({ type: "updated", changes: { milestone: { from: m1.id, to: null } } })
+})
+
+test("a failed native grant mapping rolls back alone, inside the host's transaction, and the claim goes on", () => {
+  const { w } = seeded()
+  const engine = w.obj as unknown as { tx: <T>(fn: () => T) => T; sql: { all: (q: string, ...p: unknown[]) => unknown[] } }
+  w.agent("ep_new")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_new", role: "member" })
+  const item = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x" })
+  engine.sql.all(`CREATE TRIGGER fail_map BEFORE UPDATE OF agent ON obj_items BEGIN SELECT RAISE(ABORT, 'disk gone'); END`)
+  const claimed = engine.tx(() => {
+    const mapped = w.obj.mapObjective(w.human, "ep_new", { item: item.id }, "w", null)
+    engine.sql.all(`UPDATE obj_spaces SET name = 'claimed' WHERE slug = 'scp'`)
+    return mapped
+  })
+  expect(claimed).toBeNull()
+  engine.sql.all(`DROP TRIGGER fail_map`)
+  expect(w.call(w.human, "obj_get", { item: item.id }).agent).toBeNull()
+  expect(w.call(w.human, "obj_spaces", { space: "scp" }).spaces[0].name).toBe("claimed")
+})
+
+test("contract answers: archived snooze, view sort over ranking, plain progress, record fields, shared view events, links and relations by id, overflowing numbers", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const watched = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "watched" })
+  w.call(bob, "obj_subscribe", { item: watched.id })
+  w.call(w.human, "obj_update", { item: watched.id, set: { title: "watched again" } })
+  const note = w.call(bob, "obj_inbox", {}).notifications[0]
+  w.call(bob, "obj_inbox_mark", { ids: [note.id], archived: true })
+  expect(err(() => w.call(bob, "obj_inbox_mark", { ids: [note.id], snooze_until: "2099-01-01T00:00:00Z" }))).toBe("invalid_params")
+  expect(w.call(bob, "obj_inbox_mark", { all: true, snooze_until: "2099-01-01T00:00:00Z" }).updated).toBe(0)
+
+  const titled = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "zzz needle" })
+  const bodied = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "aaa", body: "needle" })
+  const view = w.call(w.human, "obj_put", { type: "view", space: "scp", name: "by title", sort: [{ field: "title", dir: "asc" }] })
+  expect(w.call(w.human, "obj_items", { space: "scp", q: "needle" }).items.map((i: { id: string }) => i.id)).toEqual([titled.id, bodied.id])
+  expect(w.call(w.human, "obj_items", { space: "scp", q: "needle", view: view.id }).items.map((i: { id: string }) => i.id)).toEqual([bodied.id, titled.id])
+
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p" })
+  for (const state of ["done", "todo", "todo"]) w.call(w.human, "obj_create", { parent: p.id, kind: "issue", title: "i", state })
+  expect(w.call(w.human, "obj_get", { item: p.id }).rollup.progress).toBe(1 / 3)
+
+  const label = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "bug" })
+  expect(label).toMatchObject({ created_by: "ep_human", created_at: expect.any(String), updated_at: expect.any(String), archived_at: null })
+  const cycle = w.call(w.human, "obj_put", { type: "cycle", space: "scp", starts_on: "2026-12-07", ends_on: "2026-12-13" })
+  expect(cycle).toMatchObject({ created_by: "ep_human", archived_at: null })
+  expect(cycle.rollup.history.map((h: { date: string }) => h.date)).toEqual(["2026-12-07", "2026-12-08", "2026-12-09"])
+
+  const shared = w.call(w.human, "obj_put", { type: "view", space: "scp", name: "team", shared: true })
+  w.call(w.human, "obj_rm", { type: "view", id: shared.id })
+  const summaries = w.call(bob, "obj_events", { space: "scp" }).events.map((e: { summary: string }) => e.summary)
+  expect(summaries).toContain("shared view team")
+  expect(summaries).toContain("archived view team")
+  expect(summaries).not.toContain("shared view by title")
+
+  const link = w.call(w.human, "obj_put", { type: "link", item: watched.id, url: "https://example.com/a" })
+  expect(w.call(w.human, "obj_put", { type: "link", id: link.id, title: "renamed" }).title).toBe("renamed")
+  expect(err(() => w.call(w.human, "obj_put", { type: "link", id: link.id, url: "https://example.com/b" }))).toBe("invalid_params")
+  w.call(w.human, "obj_put", { type: "link", id: link.id, archived: true })
+  expect(w.call(w.human, "obj_get", { item: watched.id }).links_count).toBe(0)
+  const rel = w.call(w.human, "obj_put", { type: "relation", item: titled.id, relation: "related", to: bodied.id })
+  w.call(w.human, "obj_put", { type: "relation", id: rel.id, archived: true })
+  expect(w.call(w.human, "obj_records", { type: "relation", item: titled.id }).records).toEqual([])
+  w.call(w.human, "obj_put", { type: "relation", id: rel.id })
+  expect(w.call(w.human, "obj_records", { type: "relation", item: titled.id }).records.length).toBe(1)
+
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", filter: `estimate:${"9".repeat(400)}` }))).toBe("invalid_params")
+})
+
+test("round three: replays check every named space, hidden records by id, view and label edges, cursors, recent events, roles, slugs and the inbox", () => {
+  const { w } = seeded()
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => unknown[] } }).sql
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "P", access: "private" })
+  for (const space of ["scp", "priv"]) w.call(w.human, "obj_space_member", { space, principal: "ep_bob", role: "member" })
+  const ini = w.call(w.human, "obj_create", { space: "priv", kind: "initiative", title: "goal" })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p", initiatives: [ini.id] })
+  const noop = { item: p.id, set: {}, client_id: "k-noop" }
+  expect(w.call(bob, "obj_update", noop).initiatives).toEqual([ini.id])
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_update", noop))).toBe("not_found")
+  const legacy = { space: "scp", kind: "issue", title: "x", client_id: "k-legacy" }
+  w.call(bob, "obj_create", legacy)
+  sql.all(`UPDATE obj_idem SET spaces = '[]' WHERE client_id = 'k-legacy'`)
+  expect(err(() => w.call(bob, "obj_create", legacy))).toBe("not_found")
+
+  const a = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a" })
+  const b = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "b" })
+  const rel = w.call(w.human, "obj_put", { type: "relation", item: a.id, relation: "blocks", to: b.id })
+  const message = (fn: () => unknown) => {
+    try {
+      fn()
+    } catch (e) {
+      return (e as Error).message
+    }
+    return "ok"
+  }
+  expect(message(() => w.call(bob, "obj_put", { type: "relation", id: rel.id }))).toBe(`no relation ${rel.id}`)
+  const link = w.call(w.human, "obj_put", { type: "link", item: b.id, url: "https://example.com/p" })
+  expect(message(() => w.call(bob, "obj_put", { type: "link", id: link.id, url: "https://example.com/o" }))).toBe(`no link ${link.id}`)
+
+  const view = w.call(w.human, "obj_put", { type: "view", space: "scp", name: "team", shared: true })
+  w.call(w.human, "obj_put", { type: "view", id: view.id, name: "my secret plan", shared: false })
+  const history = JSON.stringify(w.call(w.human, "obj_events", { space: "scp" }))
+  expect(history).toContain("stopped sharing view team")
+  expect(history).not.toContain("my secret plan")
+  const g1 = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "g1" })
+  const g2 = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "g2" })
+  const child = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "c", parent: g1.id })
+  w.call(w.human, "obj_rm", { type: "label", id: child.id })
+  w.call(w.human, "obj_put", { type: "label", id: g1.id, parent: g2.id })
+  expect(err(() => w.call(w.human, "obj_put", { type: "label", id: child.id, archived: false }))).toBe("invalid_params")
+
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", sort: [{ field: "title" }], cursor: encodeCursor(["a\u0000b", "obj_x"]) }))).toBe(
+    "invalid_params",
+  )
+  expect(err(() => w.call(w.human, "obj_inbox", { cursor: encodeCursor([true, 1, "ntf_x"]) }))).toBe("invalid_params")
+  const privId = w.call(w.human, "obj_spaces", { space: "priv" }).spaces[0].id
+  expect(err(() => w.obj.recentEvents(bob, { space: privId }, 5))).toBe("not_found")
+
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "admin" })
+  const demoted = w.call(bob, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  expect(demoted.role).toBe("member")
+  expect(demoted).not.toHaveProperty("members")
+  const core = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "Core", slug: "core" })
+  expect(w.call(w.human, "obj_update", { item: core.id, set: { slug: "core" } }).slug).toBe("core")
+})
+
+test("an inbox page holds visible notifications, and a snoozed archived one stays hidden", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "P", access: "private" })
+  for (const space of ["scp", "priv"]) w.call(w.human, "obj_space_member", { space, principal: "ep_bob", role: "member" })
+  const seen = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "seen" })
+  const hidden = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "hidden" })
+  for (const item of [seen, hidden]) w.call(bob, "obj_subscribe", { item: item.id })
+  w.call(w.human, "obj_update", { item: seen.id, set: { title: "seen 2" } })
+  w.clock.now += 1
+  w.call(w.human, "obj_update", { item: hidden.id, set: { title: "hidden 2" } })
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", remove: true })
+  const page = w.call(bob, "obj_inbox", { limit: 1 })
+  expect(page.notifications.length).toBe(1)
+  const note = page.notifications[0].id
+  w.call(bob, "obj_inbox_mark", { ids: [note], snooze_until: "2099-01-01T00:00:00Z" })
+  w.call(bob, "obj_inbox_mark", { ids: [note], archived: true })
+  expect(w.call(bob, "obj_inbox", { archived: true }).notifications).toEqual([])
+})
+
+test("the first sent report of an ask wins, and a report past its window never reopens it", () => {
+  const { w, item } = lane()
+  const first = w.call(w.human, "obj_ask", { item: item.id, text: "A or B?" }).ask.id
+  w.obj.askSent(first, { message: "msg_1" })
+  w.obj.askSent(first, { message: "msg_2" })
+  w.obj.askSent(first, { error: "late failure" })
+  expect(w.obj.answered("msg_2", "ep_w", "B")).toBe(false)
+  expect(JSON.stringify(w.call(w.human, "obj_records", { type: "comment", item: item.id }))).not.toContain("late failure")
+  expect(w.obj.answered("msg_1", "ep_w", "A")).toBe(true)
+  const second = w.call(w.human, "obj_ask", { item: item.id, text: "still there?" }).ask.id
+  w.clock.now += 8 * 86_400_000
+  w.obj.askSent(second, { message: "msg_3" })
+  expect(w.obj.answered("msg_3", "ep_w", "yes")).toBe(false)
+})
+
+test("a replay re-applies what its caller may read now: a batch's roster, an unshared view", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "admin" })
+  const batch = { ops: [{ method: "obj_space_update", params: { space: "scp", set: { description: "d" } } }], client_id: "k-batch" }
+  expect(w.call(bob, "obj_batch", batch).results[0].members).toBeDefined()
+  const view = w.call(w.human, "obj_put", { type: "view", space: "scp", name: "team", shared: true })
+  const unshare = { type: "view", id: view.id, shared: false, client_id: "k-unshare" }
+  w.call(bob, "obj_put", unshare)
+  expect(err(() => w.call(bob, "obj_put", unshare))).toBe("not_found")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  expect(w.call(bob, "obj_batch", batch).results[0].members).toBeUndefined()
+})
+
+test("text that looks like an id is no dependency of a replay", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "Private" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", role: "member" })
+  const hidden = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "p" })
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a" })
+  const comment = { type: "comment", item: i.id, body: hidden.id, client_id: "k-text" }
+  w.call(bob, "obj_put", comment)
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_put", comment))).toBe("ok")
+})
+
+test("only a stored true shares a view, and sharing and archiving at once keeps the private name out of the space", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => unknown[] } }).sql
+  for (const [name, flag] of [
+    ["text", `"true"`],
+    ["one", "1"],
+    ["word", `"false"`],
+  ] as const) {
+    const view = w.call(w.human, "obj_put", { type: "view", space: "scp", name })
+    sql.all(`UPDATE obj_records SET data = ? WHERE id = ?`, `{"owner":"ep_human","name":"${name}","shared":${flag}}`, view.id)
+    expect(err(() => w.call(bob, "obj_put", { type: "view", id: view.id, name: "x" }))).toBe("not_found")
+  }
+  expect(w.call(bob, "obj_records", { type: "view", space: "scp" }).records).toEqual([])
+  const secret = w.call(w.human, "obj_put", { type: "view", space: "scp", name: "my secret plan" })
+  w.call(w.human, "obj_put", { type: "view", id: secret.id, name: "roadmap", shared: true, archived: true })
+  const text = JSON.stringify(w.call(w.human, "obj_events", { space: "scp" }))
+  expect(text).not.toContain("my secret plan")
+  expect(text).toContain("archived view roadmap")
+})
+
+test("a chat seed from an earlier event lists only the initiatives its caller can read", () => {
+  const { w } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "Private" })
+  const ini = w.call(w.human, "obj_create", { space: "priv", kind: "initiative", title: "goal" })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p", agent: "ep_w", initiatives: [ini.id] })
+  const at = w.call(w.human, "obj_events", { space: "scp", item: p.id }).events.at(-1).seq
+  w.call(w.human, "obj_update", { item: p.id, set: { initiatives: [] } })
+  w.call(bob, "obj_chat_start", { item: p.id, at })
+  expect(JSON.stringify(w.chatsStarted)).not.toContain(ini.id)
+})
+
+test("a human chat turn shows, and reaches its watchers, only once the host sent it", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  const launcher = w.agent(`ep_${chat.endpoint}`)
+  w.endpoints.set(`ep_${chat.endpoint}`, ep())
+  w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted.at(-1)!.token })
+  const system = { principal: "system", kind: "human" as const, steward: true }
+  const failed = w.call(bob, "obj_chat_send", { chat: chat.id, text: "never sent" })
+  expect(w.chatMessages).toEqual([])
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id }).messages).toEqual([])
+  w.call(system, "obj_chat_unsend", { chat: chat.id, seq: failed.seq })
+  w.call(system, "obj_chat_sent", { chat: chat.id, seq: failed.seq })
+  expect(w.chatMessages).toEqual([])
+  const sent = w.call(bob, "obj_chat_send", { chat: chat.id, text: "sent" })
+  w.call(system, "obj_chat_sent", { chat: chat.id, seq: sent.seq })
+  w.call(system, "obj_chat_sent", { chat: chat.id, seq: sent.seq })
+  expect(w.chatMessages.map((m) => m.message)).toMatchObject([{ seq: 2, from: "human", text: "sent" }])
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id }).messages).toMatchObject([{ seq: 2, from: "human", text: "sent" }])
+  expect(err(() => w.call(bob, "obj_chat_sent", { chat: chat.id, seq: sent.seq }))).toBe("unauthorized")
+})
+
+test("archived items are never open, a sort names each field once, and a cursor past 4 KiB is refused", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_update", { item: item.id, set: { due: "2020-01-01" } })
+  w.call(w.human, "obj_update", { item: item.id, set: { archived: true } })
+  expect(w.obj.objectiveOpen(item.id, "ep_w")).toBe(false)
+  expect(w.call(w.human, "obj_get", { item: item.id }).overdue).toBe(false)
+  expect(w.obj.release("ep_w")).toBe(0)
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", sort: [{ field: "title" }, { field: "title", dir: "desc" }] }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", cursor: "A".repeat(4097) }))).toBe("invalid_params")
+})
+
+test("started_at is set on the first start, kept through completion, and cleared on a move back", () => {
+  const { w } = seeded()
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "s" })
+  const started = w.call(w.human, "obj_update", { item: i.id, set: { state: "in_progress" } }).started_at
+  expect(started).not.toBeNull()
+  w.clock.now += 1000
+  expect(w.call(w.human, "obj_update", { item: i.id, set: { state: "done" } }).started_at).toBe(started)
+  expect(w.call(w.human, "obj_update", { item: i.id, set: { state: "todo" } }).started_at).toBeNull()
+})
+
+test("a comment deleted at the epoch stays deleted", () => {
+  const { w } = seeded()
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a" })
+  const c = w.call(w.human, "obj_put", { type: "comment", item: i.id, body: "secret" })
+  w.clock.now = 0
+  w.call(w.human, "obj_rm", { type: "comment", id: c.id })
+  const before = w.call(w.human, "obj_events", { space: "scp", item: i.id }).events.length
+  w.call(w.human, "obj_rm", { type: "comment", id: c.id })
+  expect(w.call(w.human, "obj_events", { space: "scp", item: i.id }).events.length).toBe(before)
+  expect(JSON.stringify(w.call(w.human, "obj_records", { type: "comment", item: i.id }))).not.toContain("secret")
+  expect(err(() => w.call(w.human, "obj_put", { type: "comment", id: c.id, body: "again" }))).toBe("invalid_params")
+})
+
+test("a replayed inbox mark depends on its notifications' spaces", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "Private" })
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", role: "member" })
+  const hidden = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "p" })
+  w.call(bob, "obj_subscribe", { item: hidden.id })
+  w.call(w.human, "obj_update", { item: hidden.id, set: { title: "p 2" } })
+  const note = w.call(bob, "obj_inbox", {}).notifications[0].id
+  const mark = { ids: [note], read: true, client_id: "k-mark" }
+  expect(w.call(bob, "obj_inbox_mark", mark).updated).toBe(1)
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_inbox_mark", mark))).toBe("not_found")
+})
+
+test("a saved view's owner matches only as text", () => {
+  const { w } = seeded()
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => unknown[] } }).sql
+  const view = w.call(w.human, "obj_put", { type: "view", name: "n" })
+  sql.all(`UPDATE obj_records SET data = '{"owner":42,"name":"n"}' WHERE id = ?`, view.id)
+  expect(w.call({ principal: "42", kind: "human", steward: false }, "obj_records", { type: "view" }).records).toEqual([])
+})
+
+test("a record's archived is a boolean", () => {
+  const { w } = seeded()
+  const label = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "l", archived: true })
+  expect(err(() => w.call(w.human, "obj_put", { type: "label", id: label.id, archived: "no" }))).toBe("invalid_params")
+  expect(w.call(w.human, "obj_records", { type: "label", space: "scp" }).records[0].archived_at).not.toBeNull()
+})
+
+test("a cycle cadence that starts later makes only its upcoming cycles, and a manual future cycle leaves today's gap filled", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_space_create", { slug: "later", key: "LTR", name: "Later", cycles: { weeks: 1, starts_on: "2099-01-01", upcoming: 0 } })
+  expect(w.call(w.human, "obj_records", { type: "cycle", space: "later" }).records).toEqual([])
+  w.call(w.human, "obj_space_create", { slug: "two", key: "TWO", name: "Two", cycles: { weeks: 1, starts_on: "2099-01-01", upcoming: 2 } })
+  expect(w.call(w.human, "obj_records", { type: "cycle", space: "two" }).records.length).toBe(2)
+  w.call(w.human, "obj_space_create", { slug: "now", key: "NOW", name: "Now", cycles: { weeks: 1, starts_on: "2026-11-30", upcoming: 0 } })
+  w.call(w.human, "obj_put", { type: "cycle", space: "now", starts_on: "2027-03-01", ends_on: "2027-03-07" })
+  w.clock.now += 3 * 86_400_000
+  const cycles = w.call(w.human, "obj_records", { type: "cycle", space: "now" }).records as { status: string }[]
+  expect(cycles.some((c) => c.status === "current")).toBe(true)
+})
+
+test("a wake withholds only its own mutation's messages, and a sent-back item with no lane tells its owner", () => {
+  const { w, item } = lane()
+  w.delivered.length = 0
+  w.call(w.human, "obj_batch", {
+    ops: [
+      { method: "obj_put", params: { type: "comment", item: item.id, body: "a plain note" } },
+      { method: "obj_put", params: { type: "comment", item: item.id, body: "@w please look" } },
+    ],
+  })
+  expect(w.delivered.filter((d) => d.to.includes("ep_w")).length).toBeGreaterThan(0)
+  const lone = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "lone", state: "done" })
+  w.call(w.human, "obj_update", { item: lone.id, set: { state: "todo" } })
+  const notes = w.call(w.human, "obj_inbox", {}).notifications as { item: { id: string }; reason: string; summary: string }[]
+  expect(notes.some((n) => n.item.id === lone.id && n.reason === "review" && n.summary === "needs a fresh lane")).toBe(true)
+})
+
+test("an active label's group is an active top-level label, named or not", () => {
+  const { w } = seeded()
+  const group = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "g" })
+  const child = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "c", parent: group.id })
+  w.call(w.human, "obj_rm", { type: "label", id: child.id })
+  w.call(w.human, "obj_rm", { type: "label", id: group.id })
+  expect(err(() => w.call(w.human, "obj_put", { type: "label", id: child.id, archived: false, parent: group.id }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_put", { type: "label", space: "scp", name: "d", parent: group.id }))).toBe("invalid_params")
+})
+
+test("a saved text filter is held to the filter limits when it is saved", () => {
+  const { w } = seeded()
+  const text = Array.from({ length: 70 }, () => "state:todo").join(" ")
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", filter: text }))).toBe("too_large")
+  expect(err(() => w.call(w.human, "obj_put", { type: "view", space: "scp", name: "big", filter: text }))).toBe("too_large")
+})
+
+test("opaque view columns are no replay dependency, a legacy cache row is not_found before any hash check, and redaction leaves opaque data alone", () => {
+  const { w } = seeded()
+  const put = { type: "view", space: "scp", name: "cols", columns: ["chat_0000000000000000000000000"], client_id: "k-cols" }
+  w.call(w.human, "obj_put", put)
+  expect(err(() => w.call(w.human, "obj_put", put))).toBe("ok")
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => unknown[] } }).sql
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", client_id: "k-legacy" })
+  sql.all(`UPDATE obj_idem SET spaces = '[]' WHERE client_id = 'k-legacy'`)
+  expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "other", client_id: "k-legacy" }))).toBe("not_found")
+})
+
+test("an inbox cursor holds a time, a seq and an id, nothing else", () => {
+  const { w } = seeded()
+  const bad = encodeCursor(["2026-01-01", 1, "ntf_x"])
+  expect(err(() => w.call(w.human, "obj_inbox", { cursor: bad }))).toBe("invalid_params")
+})
+
+test("any record read or edit by id can be the day's first access and runs the upkeep", () => {
+  const { w } = seeded()
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => { checked_on: string }[] } }).sql
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a" })
+  const label = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "l" })
+  const day = () => new Date(w.clock.now).toISOString().slice(0, 10)
+  const checked = () => sql.all(`SELECT checked_on FROM obj_spaces WHERE slug = 'scp'`)[0]!.checked_on
+  w.clock.now += 86_400_000
+  w.call(w.human, "obj_records", { type: "comment", item: i.id })
+  expect(checked()).toBe(day())
+  w.clock.now += 86_400_000
+  w.call(w.human, "obj_put", { type: "label", id: label.id, color: "#000000" })
+  expect(checked()).toBe(day())
+})
+
+test("a chat's next stays below its lowest pending turn, so polling from it still reads that turn once sent", () => {
+  const { w, item } = lane()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const chat = w.call(bob, "obj_chat_start", { item: item.id })
+  const launcher = w.agent(`ep_${chat.endpoint}`)
+  w.endpoints.set(`ep_${chat.endpoint}`, ep())
+  w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted.at(-1)!.token })
+  const turn = w.call(bob, "obj_chat_send", { chat: chat.id, text: "pending" })
+  w.call(launcher, "obj_chat_reply", { chat: chat.id, text: "reply" })
+  const first = w.call(bob, "obj_chat_messages", { chat: chat.id })
+  expect(first.next).toBe(0)
+  w.obj.chatSent(chat.id, turn.seq)
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id, after: first.next }).messages.map((m: { text: string }) => m.text)).toEqual(["pending", "reply"])
+})
+
+test("removing a record names it", () => {
+  const { w } = seeded()
+  expect(() => w.call(w.human, "obj_rm", { type: "view" })).toThrow("id names the record to remove")
+})
+
+test("a fresh-lane request the host cannot store fails the wake instead of asking the next agent", () => {
+  const { w } = lane()
+  w.agent("ep_down")
+  w.endpoints.set("ep_down", ep())
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_down", role: "member" })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p", agent: "ep_lead" })
+  const mid = w.call(w.human, "obj_create", { parent: p.id, kind: "issue", title: "mid", agent: "ep_down" })
+  const leaf = w.call(w.human, "obj_create", { parent: mid.id, kind: "issue", title: "leaf", agent: "ep_w" })
+  w.requests.length = 0
+  expect(err(() => w.call(w.human, "obj_wake", { item: leaf.id, fresh: true }))).toBe("unavailable")
+  expect(w.requests).toEqual([])
+})
+
+test("a large membership filter binds one parameter per list, so a saved view and a call filter together stay within the store's limits", () => {
+  const { w } = seeded()
+  const tree = { and: Array.from({ length: 60 }, (_, i) => ({ field: "members", op: "in", value: Array.from({ length: 500 }, (_, j) => `ep_${i}_${j}`) })) }
+  const view = w.call(w.human, "obj_put", { type: "view", space: "scp", name: "big", filter: tree })
+  expect(w.call(w.human, "obj_items", { space: "scp", view: view.id, filter: tree }).items).toEqual([])
+})
+
+test("an item cursor holds a number for a number key and text for a text key", () => {
+  const { w } = seeded()
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", cursor: encodeCursor(["2026-01-01", "obj_x"]) }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", cursor: encodeCursor([1, 2]) }))).toBe("invalid_params")
+})
+
+test("an unreadable stored record fails the read rather than answering it empty", () => {
+  const { w } = seeded()
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => unknown[] } }).sql
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p" })
+  const m = w.call(w.human, "obj_put", { type: "milestone", item: p.id, name: "m1" })
+  w.call(w.human, "obj_put", { type: "label", space: "scp", name: "l" })
+  sql.all(`UPDATE obj_records SET data = '{broken' WHERE id = ?`, m.id)
+  expect(err(() => w.call(w.human, "obj_records", { type: "milestone", item: p.id }))).toBe("unavailable")
+  sql.all(`UPDATE obj_records SET data = '{broken' WHERE type = 'label'`)
+  expect(err(() => w.call(w.human, "obj_items", { space: "scp", filter: "label:l" }))).toBe("unavailable")
+})
+
+test("an initiative's replay depends on a linked project past the 1000-id cap", () => {
+  const { w } = seeded()
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "Private" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", role: "member" })
+  const ini = w.call(w.human, "obj_create", { space: "scp", kind: "initiative", title: "goal" })
+  for (let b = 0; b < 20; b++)
+    w.call(w.human, "obj_batch", {
+      ops: Array.from({ length: 50 }, (_, i) => ({
+        method: "obj_create",
+        params: { space: "scp", kind: "project", title: `p${b}-${i}`, initiatives: [ini.id] },
+      })),
+    })
+  w.clock.now += 1000
+  w.call(w.human, "obj_create", { space: "priv", kind: "project", title: "late", initiatives: [ini.id] })
+  const noop = { item: ini.id, set: {}, client_id: "k-ini" }
+  w.call(bob, "obj_update", noop)
+  w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", remove: true })
+  expect(err(() => w.call(bob, "obj_update", noop))).toBe("not_found")
+})
+
+test("a message the host cannot enlist fails the change as unavailable", () => {
+  const { w, item } = lane()
+  expect(err(() => w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "undeliverable" }))).toBe("unavailable")
+  expect(w.call(w.human, "obj_records", { type: "comment", item: item.id }).records).toEqual([])
+})
+
+test("a chat seed keeps a question whose id a later record's id only contains", () => {
+  const { w, worker, item } = lane()
+  const sql = (w.obj as unknown as { sql: { all: (q: string, ...p: unknown[]) => unknown[] } }).sql
+  const question = w.call(worker, "obj_put", { type: "comment", item: item.id, kind: "question", body: "A or B?" })
+  const at = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events.at(-1).seq
+  const later = w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "later" })
+  sql.all("UPDATE obj_comments SET id = ? WHERE id = ?", `${question.id}x`, later.id)
+  sql.all("UPDATE obj_events SET record = replace(record, ?, ?) WHERE item = ?", later.id, `${question.id}x`, item.id)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: item.id, at })
+  expect(JSON.parse(w.chatsStarted.at(-1)!.seed).context.question).toMatchObject({ text: "A or B?", comment: question.id })
+})
+
+test("every relative condition of a filter measures from one instant", () => {
+  const { w } = seeded()
+  const created = w.clock.now
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "an hour ago" })
+  let reads = 0
+  const now = spyOn(Date, "now").mockImplementation(() => created + 3_600_000 + 7_200_000 * reads++)
+  try {
+    const page = w.call(w.human, "obj_items", {
+      space: "scp",
+      filter: {
+        and: [
+          { field: "created_at", op: "gte", value: "-1h" },
+          { field: "created_at", op: "lt", value: "-1h" },
+        ],
+      },
+    })
+    expect(page.items).toEqual([])
+  } finally {
+    now.mockRestore()
+  }
+})
+
+test("an excerpt cut inside a supplementary character ends before it, never on half a surrogate pair", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "cut", body: `${"a".repeat(199)}\u{1F600}z` })
+  const items = w.call(w.human, "obj_items", { view: "my" }).items
+  expect(items[0].excerpt).toBe("a".repeat(199))
+  expect(cut("ab\u{1F600}c", 3)).toBe("ab")
+  expect(cut("ab\u{1F600}c", 4)).toBe("ab\u{1F600}")
+})

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_chat_reply",
+  "title": "obj_chat_reply",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "client_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "chat",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,1987 @@
+//! Objectives (SPEC 21) on the relay: each account's org spaces in an engine of its own, with the account's members and endpoints as
+//! principals. Owners and admins are stewards; a scoped session only reads. Asks and chat turns go out through the hub's own send
+//! path, objectives messages reach only bridges that serve objectives, and dashboards of members who may see them hear the events.
+use super::obj_host::{Outbox, Queued, RelayHost};
+use super::*;
+use scp_core::protocol::{ErrorCode, LIMITS, RelayError};
+use scp_objectives::engine::{AskSent, ObjSql, Objectives};
+use scp_objectives::store::{PostgresObjStore, SqliteObjStore};
+use scp_objectives::types::{ObjCaller, ObjCallerKind};
+use scp_relay_store::{Delivery, Machine, Message as StoredMessage, NewDelivery, PairEvent};
+use std::path::PathBuf;
+
+/// Where each account's objectives live: beside the relay's own database, one store per account, since an engine keeps one home.
+#[derive(Clone, Debug)]
+pub enum ObjBackend {
+    /// no objectives: the relay answers as one from before them
+    Off,
+    /// an in-memory SQLite database per account, for tests and in-memory relays
+    Memory,
+    /// a SQLite file per account in this directory
+    Sqlite(PathBuf),
+    /// a schema per account in this PostgreSQL database
+    Postgres(String),
+}
+
+impl ObjBackend {
+    /// The backend beside a relay store URL: a `<file>.obj` directory next to a SQLite file, memory for an in-memory store, and
+    /// the same database for PostgreSQL.
+    pub fn beside(store: &str) -> Self {
+        if matches!(store, "sqlite::memory:" | "sqlite://:memory:") {
+            return Self::Memory;
+        }
+        if let Some(path) = store
+            .strip_prefix("sqlite://")
+            .or_else(|| store.strip_prefix("sqlite:"))
+        {
+            let path = path.split('?').next().unwrap_or(path);
+            if path.is_empty() || path == ":memory:" {
+                return Self::Memory;
+            }
+            return Self::Sqlite(PathBuf::from(format!("{path}.obj")));
+        }
+        if store.starts_with("postgres://") || store.starts_with("postgresql://") {
+            return Self::Postgres(store.to_owned());
+        }
+        Self::Off
+    }
+}
+
+/// The backend and, for PostgreSQL, the pool that creates each account's schema.
+pub(super) struct ObjStores {
+    backend: ObjBackend,
+    admin: tokio::sync::OnceCell<sqlx::PgPool>,
+}
+
+/// The name an account's store goes by: its id when that is a plain name, else a digest of it.
+fn store_name(account_id: &str) -> String {
+    if !account_id.is_empty()
+        && account_id.len() <= 48
+        && account_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        account_id.to_ascii_lowercase()
+    } else {
+        crate::hash(account_id)[..32].to_owned()
+    }
+}
+
+fn storage(detail: impl std::fmt::Display) -> RelayError {
+    tracing::warn!("objectives store: {detail}");
+    RelayError::new(ErrorCode::Unavailable, "the objectives store failed").with_retry(1)
+}
+
+impl ObjStores {
+    pub fn new(backend: ObjBackend) -> Self {
+        Self {
+            backend,
+            admin: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub fn served(&self) -> bool {
+        !matches!(self.backend, ObjBackend::Off)
+    }
+
+    async fn admin(&self, url: &str) -> std::result::Result<&sqlx::PgPool, RelayError> {
+        self.admin
+            .get_or_try_init(|| async {
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect(url)
+                    .await
+                    .map_err(storage)
+            })
+            .await
+    }
+
+    fn schema(account_id: &str) -> String {
+        format!("obj_{}", store_name(account_id))
+    }
+
+    /// Whether an account ever kept objectives, without creating its store.
+    pub async fn exists(&self, account_id: &str) -> std::result::Result<bool, RelayError> {
+        match &self.backend {
+            ObjBackend::Off | ObjBackend::Memory => Ok(false),
+            ObjBackend::Sqlite(dir) => {
+                Ok(dir.join(format!("{}.db", store_name(account_id))).exists())
+            }
+            ObjBackend::Postgres(url) => {
+                let found: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
+                )
+                .bind(Self::schema(account_id))
+                .fetch_optional(self.admin(url).await?)
+                .await
+                .map_err(storage)?;
+                Ok(found.is_some())
+            }
+        }
+    }
+
+    /// An account's store, created on first use.
+    pub async fn open(
+        &self,
+        account_id: &str,
+    ) -> std::result::Result<Option<Arc<dyn ObjSql>>, RelayError> {
+        Ok(Some(match &self.backend {
+            ObjBackend::Off => return Ok(None),
+            ObjBackend::Memory => Arc::new(SqliteObjStore::open(":memory:").await?),
+            ObjBackend::Sqlite(dir) => {
+                std::fs::create_dir_all(dir).map_err(storage)?;
+                let path = dir.join(format!("{}.db", store_name(account_id)));
+                Arc::new(SqliteObjStore::open(&path.to_string_lossy()).await?)
+            }
+            ObjBackend::Postgres(url) => {
+                let schema = Self::schema(account_id);
+                sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
+                    .execute(self.admin(url).await?)
+                    .await
+                    .map_err(storage)?;
+                let options =
+                    <sqlx::postgres::PgConnectOptions as std::str::FromStr>::from_str(url)
+                        .map_err(storage)?
+                        .options([("search_path", schema.as_str())]);
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .min_connections(0)
+                    .idle_timeout(Duration::from_secs(60))
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect_lazy_with(options);
+                let digest = crate::hash(&schema);
+                let key = i64::from_str_radix(&digest[..15], 16).unwrap_or(0);
+                Arc::new(PostgresObjStore::from_pool(pool).with_lock_key(key))
+            }
+        }))
+    }
+}
+
+/// The objectives store as the engine sees it: a change fails, and rolls back, when the hub could not stage its work in it. With
+/// the test hook `SCP_TEST_HOST_WRITE_FAILS=<marker>`, read only while `SCP_TEST_HOOKS=1`, the hub's own write also fails after
+/// the engine's work for any change whose result holds the marker.
+struct HostSql {
+    inner: Arc<dyn ObjSql>,
+    marker: Option<String>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ObjSql for HostSql {
+    fn dialect(&self) -> scp_objectives::engine::Dialect {
+        self.inner.dialect()
+    }
+
+    async fn all(
+        &self,
+        query: &str,
+        params: &[scp_objectives::engine::SqlValue],
+    ) -> std::result::Result<Vec<scp_objectives::engine::Row>, RelayError> {
+        self.inner.all(query, params).await
+    }
+
+    async fn transaction<'a>(
+        &'a self,
+        work: scp_objectives::engine::sql::TxWork<'a>,
+    ) -> std::result::Result<Value, RelayError> {
+        let marker = self.marker.as_deref();
+        let failed = &self.failed;
+        self.inner
+            .transaction(Box::pin(async move {
+                let out = work.await;
+                let unstaged = failed.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let out = out?;
+                if unstaged || marker.is_some_and(|m| out.to_string().contains(m)) {
+                    return Err(RelayError::new(
+                        ErrorCode::Unavailable,
+                        "the host's write failed",
+                    ));
+                }
+                Ok(out)
+            }))
+            .await
+    }
+
+    async fn read<'a>(
+        &'a self,
+        work: scp_objectives::engine::sql::TxWork<'a>,
+    ) -> std::result::Result<Value, RelayError> {
+        self.inner.read(work).await
+    }
+
+    fn snapshots(&self) -> bool {
+        self.inner.snapshots()
+    }
+}
+
+/// An account's engine and the host it runs against.
+pub(super) struct ObjHome {
+    pub engine: Arc<Objectives>,
+    pub host: Arc<RelayHost>,
+}
+
+/// A wait an `obj_ask` or `obj_chat_messages` asked for, run with the account released.
+pub(super) struct ObjWait {
+    engine: Arc<Objectives>,
+    store: Arc<dyn RelayStore>,
+    account_id: String,
+    caller: ObjCaller,
+    method: String,
+    params: Value,
+    result: Value,
+    until: tokio::time::Instant,
+}
+
+impl ObjWait {
+    pub(super) async fn run(self) -> Result<Value> {
+        let mut result = self.result.clone();
+        let mut caller = self.caller.clone();
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= self.until {
+                break;
+            }
+            tokio::time::sleep((self.until - now).min(Duration::from_millis(250))).await;
+            if tokio::time::Instant::now() >= self.until {
+                break;
+            }
+            caller = self.reauthorized(caller).await?;
+            if self.method == "obj_ask" {
+                let ask = result["ask"]["id"].as_str().unwrap_or_default().to_owned();
+                if let Some(answer) = self
+                    .engine
+                    .ask_answer(&caller, &ask)
+                    .await
+                    .map_err(relay_error)?
+                {
+                    result["answer"] = answer;
+                    result["pending"] = json!(false);
+                    return Ok(result);
+                }
+            } else {
+                let again = self
+                    .engine
+                    .call(&caller, &self.method, self.params.clone())
+                    .await
+                    .map_err(relay_error)?;
+                if again["messages"].as_array().is_some_and(|m| !m.is_empty())
+                    || matches!(again["state"].as_str(), Some("ended" | "failed"))
+                {
+                    return Ok(again);
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl ObjWait {
+    #[cfg(test)]
+    pub(super) fn for_test(
+        engine: Arc<Objectives>,
+        store: Arc<dyn RelayStore>,
+        account_id: &str,
+        principal: &str,
+    ) -> Self {
+        Self {
+            engine,
+            store,
+            account_id: account_id.into(),
+            caller: ObjCaller {
+                principal: principal.into(),
+                kind: ObjCallerKind::Member,
+                steward: false,
+                read_only: false,
+            },
+            method: "obj_ask".into(),
+            params: Value::Null,
+            result: Value::Null,
+            until: tokio::time::Instant::now(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_deadline(&mut self, until: tokio::time::Instant) {
+        self.until = until;
+        self.result = json!({"pending":true,"ask":{"id":"cmt_none"}});
+    }
+
+    /// The caller as it stands now: a member's role read again, and a caller that is gone ends the wait.
+    pub(super) async fn reauthorized(&self, mut caller: ObjCaller) -> Result<ObjCaller> {
+        match caller.kind {
+            ObjCallerKind::Member => {
+                let name = caller.principal.strip_prefix("mb_").unwrap_or_default();
+                let member = self
+                    .store
+                    .members(&self.account_id)
+                    .await?
+                    .into_iter()
+                    .find(|m| m.name == name);
+                match member {
+                    Some(m) => caller.steward = matches!(m.role, Role::Owner | Role::Admin),
+                    None if name == "0" => {}
+                    None => {
+                        return Err(Error::new(
+                            "unauthorized",
+                            "the member is no longer in the account",
+                        ));
+                    }
+                }
+            }
+            _ => {
+                let live = self
+                    .store
+                    .endpoints(&self.account_id, None)
+                    .await?
+                    .into_iter()
+                    .any(|e| e.id == caller.principal && !retired(&e));
+                if !live {
+                    return Err(Error::new("unauthorized", "endpoint released"));
+                }
+            }
+        }
+        Ok(caller)
+    }
+}
+
+/// An engine refusal as the hub answers it: a conflict, or a refusal naming its batch op, keeps its version and op.
+pub(super) fn relay_error(e: RelayError) -> Error {
+    let mut out = Error::new(e.code.as_str(), &e.message);
+    out.retry = e
+        .retry_after_s
+        .filter(|s| *s > 0)
+        .map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+    let detail = e.detail.unwrap_or_default();
+    out.details = if e.code == ErrorCode::JudgeRefused {
+        Some(Box::new(Value::Object(detail)))
+    } else if e.code == ErrorCode::Conflict || detail.contains_key("op") {
+        let mut kept = serde_json::Map::new();
+        for key in ["version", "op"] {
+            if let Some(v) = detail.get(key) {
+                kept.insert(key.into(), v.clone());
+            }
+        }
+        Some(Box::new(Value::Object(kept)))
+    } else {
+        None
+    };
+    out
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Admin => "admin",
+        Role::Member => "member",
+    }
+}
+
+fn steward_role(role: Option<&str>) -> bool {
+    matches!(role, Some("owner" | "admin"))
+}
+
+/// A dashboard member as the caller objectives checks what it sees with.
+fn dash_caller(member: &str, role: Option<&str>) -> ObjCaller {
+    ObjCaller {
+        principal: member.to_owned(),
+        kind: ObjCallerKind::Member,
+        steward: steward_role(role),
+        read_only: false,
+    }
+}
+
+/// Seconds an objectives call asks to wait, as a number or a numeric string, capped at 25.
+pub(super) fn wait_ms(wait: Option<&Value>) -> u64 {
+    let n = wait.map_or(0.0, scp_objectives::engine::js_to_number);
+    if n > 0.0 {
+        (n.min(25.0) * 1000.0) as u64
+    } else {
+        0
+    }
+}
+
+/// The methods `POST /v1/obj/rpc` refuses: a bridge's, a watch, and the launcher's and grant mapping's.
+const NOT_OVER_HTTP: &[&str] = &[
+    "obj_forward",
+    "obj_watch",
+    "obj_chat_state",
+    "obj_chat_reply",
+    "obj_grant_map",
+];
+
+/// The member a signed-in HTTP request acts as.
+#[derive(Clone, Debug)]
+pub struct ObjMember {
+    /// its name, which its principal `mb_<name>` carries
+    pub name: String,
+    pub role: Role,
+    pub scoped: bool,
+}
+
+impl AccountHub {
+    pub(super) fn obj_served(&self) -> bool {
+        self.obj_stores.served()
+    }
+
+    /// The account's engine, opened and migrated on first use.
+    pub(super) async fn obj_home(&mut self) -> Result<Arc<ObjHome>> {
+        if let Some(home) = &self.obj {
+            return Ok(home.clone());
+        }
+        let sql = self
+            .obj_stores
+            .open(&self.account_id)
+            .await
+            .map_err(relay_error)?
+            .ok_or_else(|| Error::new("method_not_found", "this relay serves no objectives"))?;
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host = Arc::new(RelayHost {
+            account_id: self.account_id.clone(),
+            handle: self.handle.clone(),
+            store: self.store.clone(),
+            limits: self.limits.clone(),
+            sql: sql.clone(),
+            rows: std::sync::Mutex::default(),
+            out: std::sync::Mutex::default(),
+            failed: failed.clone(),
+            skew: std::sync::atomic::AtomicI64::new(0),
+        });
+        let engine_sql: Arc<dyn ObjSql> = Arc::new(HostSql {
+            inner: sql.clone(),
+            marker: std::env::var("SCP_TEST_HOOKS")
+                .is_ok_and(|v| v == "1")
+                .then(|| std::env::var("SCP_TEST_HOST_WRITE_FAILS").ok())
+                .flatten()
+                .filter(|m| !m.is_empty()),
+            failed,
+        });
+        let engine = Arc::new(Objectives::new(engine_sql, host.clone(), None));
+        engine.migrate().await.map_err(relay_error)?;
+        let (big, serial) = match sql.dialect() {
+            scp_objectives::engine::Dialect::Sqlite => {
+                ("INTEGER", "INTEGER PRIMARY KEY AUTOINCREMENT")
+            }
+            scp_objectives::engine::Dialect::Postgres => ("BIGINT", "BIGSERIAL PRIMARY KEY"),
+        };
+        for statement in [
+            format!(
+                "CREATE TABLE IF NOT EXISTS obj_member_names (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT, at {big} NOT NULL)"
+            ),
+            "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                .to_owned(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS obj_host_outbox (id {serial}, kind TEXT NOT NULL, payload TEXT NOT NULL)"
+            ),
+        ] {
+            sql.all(&statement, &[]).await.map_err(relay_error)?;
+        }
+        let home = Arc::new(ObjHome { engine, host });
+        self.obj = Some(home.clone());
+        Ok(home)
+    }
+
+    /// Whether the account keeps objectives spaces, which are its records and never idle.
+    pub(super) async fn obj_holds(&mut self) -> Result<bool> {
+        if !self.obj_served() {
+            return Ok(false);
+        }
+        if self.obj.is_none()
+            && !self
+                .obj_stores
+                .exists(&self.account_id)
+                .await
+                .map_err(relay_error)?
+        {
+            return Ok(false);
+        }
+        let home = self.obj_home().await?;
+        let held = home
+            .engine
+            .sql()
+            .all("SELECT id FROM obj_spaces LIMIT 1", &[])
+            .await
+            .map_err(relay_error)?;
+        Ok(!held.is_empty())
+    }
+
+    /// Whether a machine serves objectives: a client machine, or one whose bridge said `objectives`.
+    async fn obj_machine(&self, machine: &str, machines: &[Machine]) -> Result<bool> {
+        if machine.is_empty() {
+            return Ok(false);
+        }
+        if machines
+            .iter()
+            .any(|m| m.name == machine && m.kind == "client")
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .state(&self.account_id, &obj_machine_key(machine))
+            .await?
+            .is_some())
+    }
+
+    pub(super) fn obj_machine_change(machine: &str, objectives: bool) -> (String, Option<String>) {
+        (
+            obj_machine_key(machine),
+            objectives.then(|| "true".to_owned()),
+        )
+    }
+
+    /// An account member as an objectives caller (SPEC 21.1): owners and admins are stewards; a scoped session only reads. The hub
+    /// notes the member's name and role as the call carries them.
+    pub(super) async fn obj_member_caller(
+        &mut self,
+        actor: Option<&str>,
+        role: Option<Role>,
+        read_only: bool,
+        name: Option<&str>,
+    ) -> Result<ObjCaller> {
+        let home = self.obj_home().await?;
+        let principal = format!("mb_{}", actor.unwrap_or("0"));
+        let known = home.host.member(&principal).await;
+        let role = role.map(role_name);
+        let effective: Option<String> = match (role, &known) {
+            (Some(role), _) => Some(role.to_owned()),
+            (None, None) => actor.is_none().then(|| "owner".to_owned()),
+            (None, Some(known)) => known.role.clone(),
+        };
+        if name.is_some_and(|n| known.as_ref().is_none_or(|k| k.name != n))
+            || known.is_none()
+            || role.is_some_and(|r| known.as_ref().and_then(|k| k.role.as_deref()) != Some(r))
+        {
+            let name = name
+                .map(str::to_owned)
+                .or_else(|| known.as_ref().map(|k| k.name.clone()))
+                .unwrap_or_else(|| principal.clone());
+            home.host
+                .note_member(&principal, &name, effective.as_deref())
+                .await
+                .map_err(relay_error)?;
+        }
+        Ok(ObjCaller {
+            principal,
+            kind: ObjCallerKind::Member,
+            steward: steward_role(effective.as_deref()),
+            read_only,
+        })
+    }
+
+    /// One engine call with the account's endpoints as it sees them; what a call that fails queued is taken back.
+    pub(super) async fn obj_engine(
+        &mut self,
+        caller: &ObjCaller,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let home = self.obj_home().await?;
+        home.host.refresh(self.all_endpoints().await?);
+        match Box::pin(home.engine.call(caller, method, params)).await {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                self.obj_flush().await;
+                Err(relay_error(e))
+            }
+        }
+    }
+
+    /// An `obj_*` call from a hub client: its human acts as the member of its grant, its agent as itself.
+    pub(super) async fn obj_client(
+        &mut self,
+        id: &str,
+        conn: &Connection,
+        method: &str,
+        p: &Value,
+    ) -> Result<xacct::Dispatch> {
+        if method == "obj_watch" {
+            return Err(Error::new(
+                "method_not_found",
+                "a hub client follows objectives on the dashboard event stream",
+            ));
+        }
+        let g = conn
+            .grant
+            .clone()
+            .ok_or_else(|| Error::new("unauthorized", "missing grant"))?;
+        let rows = self.endpoints().await?;
+        let me = if conn.endpoint.is_empty() {
+            None
+        } else {
+            Some(
+                rows.iter()
+                    .find(|e| e.id == conn.endpoint)
+                    .cloned()
+                    .ok_or_else(|| Error::new("unauthorized", "endpoint released"))?,
+            )
+        };
+        let caller = match &me {
+            Some(e) if e.kind != "human" => ObjCaller {
+                principal: e.id.clone(),
+                kind: ObjCallerKind::Agent,
+                steward: false,
+                read_only: false,
+            },
+            _ => {
+                let actor = self.obj_member_name(&g.actor_id).await?;
+                self.obj_member_caller(
+                    actor.as_deref(),
+                    Some(g.role),
+                    me.is_none() || g.scoped,
+                    actor.as_deref(),
+                )
+                .await?
+            }
+        };
+        let from = match &me {
+            Some(e) => e.id.clone(),
+            None => self.obj_human().await?,
+        };
+        self.obj_call(id, conn.clone(), caller, method, p, &from)
+            .await
+    }
+
+    /// `obj_forward` from a bridge: its machine's human acts as the member who bound the machine, an agent as itself; `narrow`
+    /// only reads.
+    pub(super) async fn obj_forward(
+        &mut self,
+        id: &str,
+        c: &Connection,
+        p: &Value,
+    ) -> Result<xacct::Dispatch> {
+        let from = p["from"]
+            .as_str()
+            .filter(|s| !s.contains('/'))
+            .ok_or_else(|| invalid("from is a handle on the bridge's own machine"))?;
+        let rows = self.endpoints().await?;
+        let sender = rows
+            .iter()
+            .find(|e| e.machine == c.machine && e.handle == from && e.token_hash.is_none())
+            .cloned()
+            .ok_or_else(|| Error::new("not_found", &format!("no endpoint {}/{from}", c.machine)))?;
+        let method = p["method"]
+            .as_str()
+            .filter(|m| m.starts_with("obj_") && !matches!(*m, "obj_forward" | "obj_watch"))
+            .ok_or_else(|| invalid("method is an objectives method"))?
+            .to_owned();
+        let narrow = p["narrow"] == true;
+        let caller = if sender.kind == "human" {
+            let bound = self
+                .store
+                .machines(&self.account_id)
+                .await?
+                .into_iter()
+                .find(|m| m.name == c.machine)
+                .map(|m| m.actor_id)
+                .unwrap_or_default();
+            let actor = self.obj_member_name(&bound).await?;
+            let full = c.grant.as_ref().is_some_and(|g| !g.scoped);
+            self.obj_member_caller(actor.as_deref(), None, !full || narrow, actor.as_deref())
+                .await?
+        } else {
+            ObjCaller {
+                principal: sender.id.clone(),
+                kind: ObjCallerKind::Agent,
+                steward: false,
+                read_only: narrow,
+            }
+        };
+        let params = match p.get("params") {
+            None => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => return Err(invalid("params must be an object")),
+        };
+        let origin = Connection {
+            machine: c.machine.clone(),
+            ..Connection::default()
+        };
+        self.obj_call(id, origin, caller, &method, &params, &sender.id)
+            .await
+    }
+
+    /// A member's name, which its principal `mb_<name>` carries: names are unique in an account and never change.
+    async fn obj_member_name(&self, member: &str) -> Result<Option<String>> {
+        if member.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .store
+            .members(&self.account_id)
+            .await?
+            .into_iter()
+            .find(|m| m.id == member)
+            .map(|m| m.name))
+    }
+
+    /// The state change that hands a reply on an ask's thread to objectives, written with the reply itself so the handoff is
+    /// never lost: the answer is taken from it until it is recorded.
+    pub(super) async fn obj_answer_handoff(
+        &self,
+        message: &str,
+        from: &str,
+        body: &str,
+    ) -> Result<(String, Option<String>)> {
+        let mut pending: Vec<Value> = self
+            .store
+            .state(&self.account_id, OBJ_ANSWERS)
+            .await?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        pending.push(json!({"message":message,"from":from,"body":body}));
+        Ok((
+            OBJ_ANSWERS.to_owned(),
+            Some(Value::Array(pending).to_string()),
+        ))
+    }
+
+    /// Records the answers replies handed over, keeping those that could not be recorded yet.
+    pub(super) async fn obj_answers(&mut self) {
+        let Ok(Some(raw)) = self.store.state(&self.account_id, OBJ_ANSWERS).await else {
+            return;
+        };
+        let pending: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let Ok(home) = self.obj_home().await else {
+            tracing::warn!(
+                "objectives: replies wait to answer their asks: the store is unavailable"
+            );
+            return;
+        };
+        let mut kept = Vec::new();
+        for answer in pending {
+            let done = home
+                .engine
+                .host_answered(
+                    answer["message"].as_str().unwrap_or_default(),
+                    answer["from"].as_str().unwrap_or_default(),
+                    answer["body"].as_str().unwrap_or_default(),
+                )
+                .await;
+            if let Err(e) = done {
+                tracing::warn!(error = %e, "objectives: a reply waits to answer its ask");
+                kept.push(answer);
+            }
+        }
+        let value = (!kept.is_empty()).then(|| Value::Array(kept).to_string());
+        if self
+            .store
+            .put_state(&self.account_id, OBJ_ANSWERS, value.as_deref())
+            .await
+            .is_err()
+        {
+            tracing::warn!("objectives: recorded answers stay handed over until the next flush");
+        }
+        self.obj_flush().await;
+    }
+
+    /// A request its judge's rounds gave up on: its committed ask or turn is no longer being sent.
+    pub(super) fn obj_abandon(&mut self, connection: &str) {
+        if let Some((_, Some(key))) = self.obj_kept.remove(connection) {
+            self.obj_sending.remove(&key);
+        }
+    }
+
+    /// The account's own human endpoint, which a member's asks come from.
+    async fn obj_human(&self) -> Result<String> {
+        self.endpoints()
+            .await?
+            .into_iter()
+            .find(|e| e.kind == "human" && e.machine.is_empty())
+            .map(|e| e.id)
+            .ok_or_else(|| Error::new("unavailable", "the account has no human endpoint"))
+    }
+
+    /// One `obj_*` call as a caller the hub authenticated. An ask or a chat turn then goes out through the hub's send path from
+    /// `from`, and its deliveries, events and chats go out once it committed.
+    pub(super) async fn obj_call(
+        &mut self,
+        id: &str,
+        origin: Connection,
+        caller: ObjCaller,
+        method: &str,
+        params: &Value,
+        from: &str,
+    ) -> Result<xacct::Dispatch> {
+        let mut local = params.as_object().cloned().unwrap_or_default();
+        local.remove("home");
+        let wait = local.remove("wait_s");
+        let local = Value::Object(local);
+        let sends = matches!(method, "obj_ask" | "obj_chat_send");
+        let client_id = params["client_id"].as_str().map(str::to_owned);
+        let sending = client_id
+            .as_ref()
+            .filter(|_| sends)
+            .map(|key| format!("{}\u{0}{key}", caller.principal));
+        let kept = if sends && self.obj_retry {
+            self.obj_kept.remove(id).map(|(kept, _)| kept)
+        } else {
+            None
+        };
+        let busy = || {
+            let mut busy = Error::new(
+                "unavailable",
+                "a call with this client_id is still being sent: retry",
+            );
+            busy.retry = Some(1);
+            busy
+        };
+        if kept.is_none()
+            && let (Some(key), Some(client)) = (&sending, &client_id)
+            && let Some(unsettled) = self.obj_unsettled.get(key).cloned()
+        {
+            let home = self.obj_home().await?;
+            if home
+                .engine
+                .host_idem_store(&caller.principal, client, unsettled.clone())
+                .await
+                .is_err()
+            {
+                return Err(busy());
+            }
+            self.obj_unsettled.remove(key);
+            self.obj_sending.remove(key);
+            if !unsettled.is_null() {
+                return Ok(xacct::Dispatch::Done(unsettled));
+            }
+        }
+        if kept.is_none()
+            && let Some(key) = &sending
+            && self.obj_sending.contains(key)
+        {
+            return Err(busy());
+        }
+        let mut result = match kept {
+            Some(kept) => kept,
+            None => self.obj_engine(&caller, method, local.clone()).await?,
+        };
+        let home = self.obj_home().await?;
+        if sends {
+            if result["duplicate"] == true {
+                if let Some(map) = result.as_object_mut() {
+                    map.remove("duplicate");
+                    map.remove("send");
+                }
+            } else {
+                if let Some(key) = &sending {
+                    self.obj_sending.insert(key.clone());
+                }
+                let sent = self
+                    .obj_send(&origin, method, result.clone(), from, &params["chat"])
+                    .await;
+                let pending = sent.is_err() && self.judge.has_pending();
+                let settled = match (&sent, &client_id) {
+                    (_, None) => true,
+                    _ if pending => true,
+                    (Ok(sent), Some(client)) => home
+                        .engine
+                        .host_idem_store(&caller.principal, client, sent.clone())
+                        .await
+                        .is_ok(),
+                    (Err(_), Some(client)) => home
+                        .engine
+                        .host_idem_store(&caller.principal, client, Value::Null)
+                        .await
+                        .is_ok(),
+                };
+                if let Some(key) = &sending
+                    && !pending
+                {
+                    if settled {
+                        self.obj_sending.remove(key);
+                    } else {
+                        tracing::warn!("objectives: a send's final result waits to be recorded");
+                        let last = sent.as_ref().map_or(Value::Null, Clone::clone);
+                        self.obj_unsettled.insert(key.clone(), last);
+                    }
+                }
+                match sent {
+                    Ok(sent) => {
+                        result = sent;
+                    }
+                    Err(error) if self.judge.has_pending() => {
+                        self.obj_kept.insert(id.to_owned(), (result, sending));
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        self.obj_flush().await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        self.obj_flush().await;
+        let wait = wait_ms(wait.as_ref());
+        let waits = wait > 0
+            && ((method == "obj_ask" && result["pending"] == true)
+                || (method == "obj_chat_messages"
+                    && result["messages"].as_array().is_some_and(Vec::is_empty)));
+        if waits {
+            return Ok(xacct::Dispatch::ObjWait(Box::new(ObjWait {
+                engine: home.engine.clone(),
+                store: self.store.clone(),
+                account_id: self.account_id.clone(),
+                caller,
+                method: method.to_owned(),
+                params: local,
+                result,
+                until: tokio::time::Instant::now() + Duration::from_millis(wait),
+            })));
+        }
+        Ok(xacct::Dispatch::Done(result))
+    }
+
+    /// Sends what an ask or a chat turn asked for. A chat turn that is refused takes its turn back and fails; an ask that is refused
+    /// answers with the refusal's code, and one the judge holds is sent once it is released.
+    async fn obj_send(
+        &mut self,
+        origin: &Connection,
+        method: &str,
+        result: Value,
+        from: &str,
+        chat: &Value,
+    ) -> Result<Value> {
+        let home = self.obj_home().await?;
+        let mut out = result.as_object().cloned().unwrap_or_default();
+        let spec = out.remove("send").unwrap_or(Value::Null);
+        let address = spec["address"].as_str().map(str::to_owned);
+        let mut send = json!({"to":address.clone().unwrap_or_default(),"body":spec["text"],"thread":spec["thread"]});
+        if method == "obj_ask" {
+            send["kind"] = json!("request");
+        }
+        let machine = self
+            .all_endpoints()
+            .await?
+            .into_iter()
+            .find(|e| e.id == from)
+            .map(|e| e.machine)
+            .unwrap_or_default();
+        let conn = Connection {
+            machine,
+            tty: origin.tty,
+            ..Connection::default()
+        };
+        if method == "obj_chat_send" {
+            let sent = match &address {
+                None => Err(Error::new("not_found", "the chat's endpoint is gone")),
+                Some(_) => self.judged_send(&conn, from, &send, 0).await,
+            };
+            let chat_id = match chat {
+                Value::String(s) => s.clone(),
+                other => scp_objectives::engine::js_string(other),
+            };
+            let seq = out.get("seq").and_then(Value::as_f64).unwrap_or(f64::NAN);
+            return match sent {
+                Ok(sent) => {
+                    let turn = json!({"chat":chat_id,"seq":seq});
+                    if let Some(hold) = sent["held"]["hold_id"].as_str() {
+                        home.host
+                            .set_state(&format!("hold:{hold}"), Some(&turn.to_string()))
+                            .await
+                            .map_err(relay_error)?;
+                    } else {
+                        self.obj_turn_sent(&home, &turn).await;
+                    }
+                    out.insert("id".into(), sent["id"].clone());
+                    Ok(Value::Object(out))
+                }
+                Err(error) => {
+                    if !self.judge.has_pending() {
+                        home.host.drop_turn(&chat_id, seq);
+                        if let Err(e) = home.engine.host_chat_unsend(&chat_id, seq).await {
+                            tracing::warn!(error = %e, "objectives: a refused chat turn was not taken back");
+                        }
+                    }
+                    Err(error)
+                }
+            };
+        }
+        let comment = spec["comment"].as_str().unwrap_or_default().to_owned();
+        let to = spec["to"].as_str().map(str::to_owned);
+        self.obj_tag = Some((spec["via"].clone(), spec["obj"].clone()));
+        let sent = match &address {
+            None => Err(Error::new("not_found", "the item's agent is gone")),
+            Some(_) => self.judged_send(&conn, from, &send, 0).await,
+        };
+        self.obj_tag = None;
+        match sent {
+            Ok(sent) if sent["held"].is_object() => {
+                home.engine
+                    .host_ask_sent(
+                        &comment,
+                        AskSent::Failed {
+                            error: "held".into(),
+                        },
+                    )
+                    .await
+                    .map_err(relay_error)?;
+                let hold = sent["held"]["hold_id"].as_str().unwrap_or_default();
+                let kept = json!({"comment":comment,"to":to,"via":spec["via"],"obj":spec["obj"]});
+                home.host
+                    .set_state(&format!("hold:{hold}"), Some(&kept.to_string()))
+                    .await
+                    .map_err(relay_error)?;
+                out.insert("message".into(), Value::Null);
+                out.insert("pending".into(), json!(false));
+                out.insert("held".into(), json!(true));
+            }
+            Ok(sent) => {
+                let message = sent["id"].as_str().unwrap_or_default().to_owned();
+                home.engine
+                    .host_ask_sent(
+                        &comment,
+                        AskSent::Sent {
+                            message: message.clone(),
+                            to,
+                        },
+                    )
+                    .await
+                    .map_err(relay_error)?;
+                out.insert("message".into(), json!(message));
+            }
+            Err(error) if self.judge.has_pending() => return Err(error),
+            Err(error) => {
+                home.engine
+                    .host_ask_sent(
+                        &comment,
+                        AskSent::Failed {
+                            error: error.code.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(relay_error)?;
+                out.insert("message".into(), Value::Null);
+                out.insert("pending".into(), json!(false));
+                out.insert("error".into(), json!(error.code));
+            }
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// A human chat turn went out: the engine shows it once the confirmation, staged first, is carried out.
+    async fn obj_turn_sent(&mut self, home: &ObjHome, turn: &Value) {
+        if let Err(e) = home.host.stage("chat_sent", turn).await {
+            tracing::warn!(error = %e, "objectives: a sent chat turn is confirmed without staging");
+            if let Err(e) = home
+                .engine
+                .host_chat_sent(
+                    turn["chat"].as_str().unwrap_or_default(),
+                    turn["seq"].as_f64().unwrap_or(f64::NAN),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "objectives: a sent chat turn stays pending");
+            }
+        }
+    }
+
+    /// A held message was refused or expired unreviewed: a chat turn it carried is taken back, and the hold is forgotten. An
+    /// ask it carried was recorded as held when it was sent, so it keeps that record.
+    pub(super) async fn obj_hold_refused(&mut self, hold: &str) {
+        let Some(kept) = self.obj_held(hold).await else {
+            return;
+        };
+        self.obj_tag = None;
+        let Ok(home) = self.obj_home().await else {
+            return;
+        };
+        let done = async {
+            if let Some(chat) = kept["chat"].as_str() {
+                home.engine
+                    .host_chat_unsend(chat, kept["seq"].as_f64().unwrap_or(f64::NAN))
+                    .await?;
+            }
+            home.host.set_state(&format!("hold:{hold}"), None).await
+        }
+        .await;
+        if let Err(e) = done {
+            tracing::warn!(error = %e, "objectives: a refused or expired hold's chat turn was not taken back");
+        }
+        self.obj_flush().await;
+    }
+
+    /// The ask a held message carried, if it was one: its item topic and event go on the message the release sends.
+    pub(super) async fn obj_held(&mut self, hold: &str) -> Option<Value> {
+        if !self.obj_served() {
+            return None;
+        }
+        if self.obj.is_none()
+            && !self
+                .obj_stores
+                .exists(&self.account_id)
+                .await
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        let home = self.obj_home().await.ok()?;
+        let kept = home.host.state(&format!("hold:{hold}")).await.ok()??;
+        let kept: Value = serde_json::from_str(&kept).ok()?;
+        self.obj_tag = Some((kept["via"].clone(), kept["obj"].clone()));
+        Some(kept)
+    }
+
+    /// A held ask or chat turn was released and sent as `message`.
+    pub(super) async fn obj_held_sent(&mut self, hold: &str, kept: &Value, message: &str) {
+        let Ok(home) = self.obj_home().await else {
+            return;
+        };
+        if kept["chat"].is_string() {
+            self.obj_turn_sent(&home, kept).await;
+            if let Err(e) = home.host.set_state(&format!("hold:{hold}"), None).await {
+                tracing::warn!(error = %e, "objectives: a released chat turn's hold stays recorded");
+            }
+            self.obj_flush().await;
+            return;
+        }
+        let done = async {
+            home.engine
+                .host_ask_sent(
+                    kept["comment"].as_str().unwrap_or_default(),
+                    AskSent::Sent {
+                        message: message.to_owned(),
+                        to: kept["to"].as_str().map(str::to_owned),
+                    },
+                )
+                .await?;
+            home.host.set_state(&format!("hold:{hold}"), None).await
+        }
+        .await;
+        if let Err(e) = done {
+            tracing::warn!(error = %e, "objectives: a released ask was not recorded");
+        }
+        self.obj_flush().await;
+    }
+
+    /// Side chats that ended or went idle, and asks that expired.
+    pub(super) async fn obj_sweep(&mut self) {
+        if self.obj.is_none()
+            && !self
+                .obj_stores
+                .exists(&self.account_id)
+                .await
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let Ok(home) = self.obj_home().await else {
+            tracing::warn!("objectives store unavailable for its sweep");
+            return;
+        };
+        self.obj_answers().await;
+        home.host
+            .refresh(self.all_endpoints().await.unwrap_or_default());
+        if let Err(e) = home.engine.sweep_chats().await {
+            tracing::warn!(error = %e, "objectives chat sweep failed");
+        }
+        self.obj_flush().await;
+    }
+
+    /// Publishes what committed changes made: the live frames and notices first, then the staged messages, wakes and chat
+    /// lifecycle work in the order they were staged, each unstaged once it was carried out. Work that fails stays staged for the
+    /// next flush.
+    pub(super) async fn obj_flush(&mut self) {
+        let Some(home) = self.obj.clone() else {
+            return;
+        };
+        for _ in 0..4 {
+            let out = home.host.take();
+            let live = !out.is_empty();
+            if live && let Err(e) = self.obj_live(&home, out).await {
+                tracing::warn!(code = %e.code, "objectives: live frames were not all published");
+            }
+            match self.obj_drain(&home).await {
+                Ok(drained) if !drained && !live => return,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(code = %e.code, "objectives: staged work waits for the next flush");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Carries out staged work, oldest first, stopping at the first failure; whether there was any.
+    async fn obj_drain(&mut self, home: &ObjHome) -> Result<bool> {
+        let mut any = false;
+        loop {
+            let page = home.host.staged(100).await.map_err(relay_error)?;
+            if page.is_empty() {
+                return Ok(any);
+            }
+            any = true;
+            for staged in page {
+                self.obj_carry(home, &staged.kind, &staged.payload).await?;
+                home.host.unstage(staged.id).await.map_err(relay_error)?;
+            }
+        }
+    }
+
+    /// Carries out one piece of staged work. A message is written under the id it was staged with, so writing it again is a no-op.
+    async fn obj_carry(&mut self, home: &ObjHome, kind: &str, payload: &Value) -> Result<()> {
+        let rows = self.all_endpoints().await?;
+        let machines = self.store.machines(&self.account_id).await?;
+        let find = |id: &Value| {
+            id.as_str()
+                .and_then(|id| rows.iter().find(|e| e.id == id))
+                .cloned()
+        };
+        let now = crate::now_ms();
+        let routed = match kind {
+            "request" => {
+                let request: scp_objectives::engine::ObjRequest =
+                    match serde_json::from_value(payload["request"].clone()) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            tracing::warn!("objectives: an unreadable staged request is dropped");
+                            return Ok(());
+                        }
+                    };
+                let sender = find(&payload["sender"])
+                    .or_else(|| {
+                        rows.iter()
+                            .find(|e| e.kind == "human" && e.machine.is_empty())
+                            .cloned()
+                    })
+                    .ok_or_else(|| {
+                        Error::new("unavailable", "the account has no human endpoint")
+                    })?;
+                let to = find(&payload["to"]).unwrap_or_else(|| Endpoint {
+                    id: payload["to"].as_str().unwrap_or_default().to_owned(),
+                    machine: String::new(),
+                    handle: String::new(),
+                    kind: "gone".into(),
+                    token_hash: None,
+                    last_seen: None,
+                    created_at: now,
+                    fields: "{}".into(),
+                });
+                let id = payload["id"].as_str().unwrap_or_default().to_owned();
+                self.obj_write_request(
+                    Queued {
+                        id,
+                        sender,
+                        to,
+                        request,
+                    },
+                    now,
+                )
+                .await?
+            }
+            "deliver" => {
+                let d: scp_objectives::engine::ObjDelivery =
+                    match serde_json::from_value(payload["delivery"].clone()) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            tracing::warn!("objectives: an unreadable staged delivery is dropped");
+                            return Ok(());
+                        }
+                    };
+                let id = payload["id"].as_str().unwrap_or_default().to_owned();
+                self.obj_write_delivery(home, &rows, id, &d, now).await?
+            }
+            "start" => {
+                let chat: scp_objectives::engine::ObjChatLaunch =
+                    match serde_json::from_value(payload.clone()) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            tracing::warn!(
+                                "objectives: an unreadable staged chat start is dropped"
+                            );
+                            return Ok(());
+                        }
+                    };
+                let source = rows.iter().find(|e| e.id == chat.source).cloned();
+                let machine = source
+                    .as_ref()
+                    .map(|e| e.machine.clone())
+                    .unwrap_or_default();
+                let bridge = if self.obj_machine(&machine, &machines).await? {
+                    self.obj_bridge(&machine)
+                } else {
+                    None
+                };
+                match (bridge, source) {
+                    (Some(socket), Some(source)) => {
+                        socket.send(json!({"jsonrpc":"2.0","method":"obj_chat","params":{"chat":chat.chat,"chat_endpoint":chat.endpoint,"endpoint":self.address(&source),"mode":chat.mode,"seed":chat.seed,"item":chat.item,"at_seq":chat.at_seq,"token":chat.token}}).to_string());
+                    }
+                    _ => {
+                        let reason = if machine.is_empty() {
+                            "the agent runs on no bridged machine"
+                        } else {
+                            "the agent's machine is not linked or serves no objectives"
+                        };
+                        home.engine
+                            .host_chat_failed(&chat.chat, reason, false)
+                            .await
+                            .map_err(relay_error)?;
+                    }
+                }
+                Vec::new()
+            }
+            "end" => {
+                let stop: scp_objectives::engine::ObjChatStop =
+                    match serde_json::from_value(payload.clone()) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            tracing::warn!("objectives: an unreadable staged chat stop is dropped");
+                            return Ok(());
+                        }
+                    };
+                let machine = stop.machine.clone().unwrap_or_default();
+                if self.obj_machine(&machine, &machines).await?
+                    && let Some(socket) = self.obj_bridge(&machine)
+                {
+                    socket.send(json!({"jsonrpc":"2.0","method":"obj_chat_end","params":{"chat":stop.chat,"endpoint":stop.endpoint}}).to_string());
+                }
+                Vec::new()
+            }
+            "answered" => {
+                home.engine
+                    .host_answered(
+                        payload["message"].as_str().unwrap_or_default(),
+                        payload["from"].as_str().unwrap_or_default(),
+                        payload["body"].as_str().unwrap_or_default(),
+                    )
+                    .await
+                    .map_err(relay_error)?;
+                Vec::new()
+            }
+            "chat_sent" => {
+                home.engine
+                    .host_chat_sent(
+                        payload["chat"].as_str().unwrap_or_default(),
+                        payload["seq"].as_f64().unwrap_or(f64::NAN),
+                    )
+                    .await
+                    .map_err(relay_error)?;
+                Vec::new()
+            }
+            #[cfg(test)]
+            "fail" => return Err(Error::new("unavailable", "a test's failing work")),
+            "purge" => {
+                if let Some(thread) = payload["thread"]
+                    .as_str()
+                    .filter(|t| t.starts_with("chat:"))
+                {
+                    self.store.delete_thread(&self.account_id, thread).await?;
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        let mut pushed = Vec::new();
+        for d in routed {
+            let machine = rows
+                .iter()
+                .find(|e| e.id == d.endpoint)
+                .map(|e| e.machine.clone())
+                .unwrap_or_default();
+            if self.obj_machine(&machine, &machines).await? {
+                pushed.push(d);
+            }
+        }
+        if !pushed.is_empty() {
+            self.push(&pushed).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes a loud event's message to each agent that passes the per-recipient checks, under its staged id.
+    async fn obj_write_delivery(
+        &mut self,
+        home: &ObjHome,
+        rows: &[Endpoint],
+        id: String,
+        d: &scp_objectives::engine::ObjDelivery,
+        now: i64,
+    ) -> Result<Vec<Delivery>> {
+        let Some(sender) = rows
+            .iter()
+            .find(|e| e.id == d.actor)
+            .or_else(|| {
+                rows.iter()
+                    .find(|e| e.kind == "human" && e.machine.is_empty())
+            })
+            .cloned()
+        else {
+            return Ok(Vec::new());
+        };
+        if let Some(sent) = self.obj_written(&id).await? {
+            return Ok(sent);
+        }
+        let short = d.text.split(' ').next().unwrap_or_default().to_owned();
+        let mut texts: Vec<(String, Vec<Endpoint>)> = Vec::new();
+        for to in &d.to {
+            let Some(row) = rows.iter().find(|e| &e.id == to) else {
+                continue;
+            };
+            if row.kind != "agent" || retired(row) || row.id == sender.id {
+                continue;
+            }
+            if guards::obj_refusal(
+                self.store.as_ref(),
+                &self.account_id,
+                &self.handle,
+                &self.limits,
+                &sender,
+                row,
+                rows,
+                now,
+                false,
+                &[],
+            )
+            .await?
+            .is_some()
+            {
+                continue;
+            }
+            let Some(summary) = self.obj_loud_summary(home, row, d).await? else {
+                continue;
+            };
+            let text = format!("{short} {summary}");
+            match texts.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, to)) => to.push(row.clone()),
+                None => texts.push((text, vec![row.clone()])),
+            }
+        }
+        let expires = now + LIMITS.ttl_default_s as i64 * 1000;
+        let obj = serde_json::to_value(&d.obj).unwrap_or(Value::Null);
+        let thread = format!("obj:{}", d.obj.item);
+        let mut routed = Vec::new();
+        for (n, (text, accepted)) in texts.into_iter().enumerate() {
+            let id = if n == 0 {
+                id.clone()
+            } else {
+                format!("{id}_{n}")
+            };
+            if let Some(sent) = self.obj_written(&id).await? {
+                routed.extend(sent);
+                continue;
+            }
+            let envelope = self.obj_envelope(
+                &id,
+                &thread,
+                "status",
+                &sender,
+                &d.via,
+                &text,
+                Some(&d.via),
+                Some(&obj),
+                now,
+                expires,
+            );
+            routed.extend(
+                self.store
+                    .route_message(
+                        &self.account_id,
+                        StoredMessage {
+                            id,
+                            thread: thread.clone(),
+                            reply_to: None,
+                            kind: "status".into(),
+                            from_ep: sender.id.clone(),
+                            to_addr: d.via.clone(),
+                            created_at: now,
+                            expires_at: expires,
+                            envelope: envelope.to_string(),
+                        },
+                        accepted
+                            .iter()
+                            .map(|e| NewDelivery {
+                                endpoint: e.id.clone(),
+                                expires_at: expires,
+                                state: "{}".into(),
+                            })
+                            .collect(),
+                        None,
+                        HubWrite::default(),
+                    )
+                    .await?,
+            );
+        }
+        Ok(routed)
+    }
+
+    /// The event of a loud message as `agent` may read it now: `None` when it may no longer read the event, so a revoked reader
+    /// never hears of it. A store failure is an error, which keeps the work staged.
+    async fn obj_loud_summary(
+        &self,
+        home: &ObjHome,
+        agent: &Endpoint,
+        d: &scp_objectives::engine::ObjDelivery,
+    ) -> Result<Option<String>> {
+        let caller = ObjCaller {
+            principal: agent.id.clone(),
+            kind: ObjCallerKind::Agent,
+            steward: false,
+            read_only: true,
+        };
+        let params = json!({"space":d.obj.space,"item":d.obj.item,"after":(d.obj.seq - 1).to_string(),"limit":1});
+        match Box::pin(home.engine.call(&caller, "obj_events", params)).await {
+            Ok(page) => Ok(page["events"]
+                .as_array()
+                .and_then(|events| events.first())
+                .filter(|e| {
+                    e["seq"].as_i64() == Some(d.obj.seq)
+                        || e["seq"].as_u64() == Some(d.obj.seq as u64)
+                })
+                .and_then(|e| e["summary"].as_str().map(str::to_owned))),
+            Err(e) if scp_objectives::engine::sql::is_storage(&e) => Err(relay_error(e)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The deliveries still open of a message written before under this id, to route again; `None` when it was never written.
+    async fn obj_written(&self, id: &str) -> Result<Option<Vec<Delivery>>> {
+        if self.store.message(&self.account_id, id).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.store
+                .message_deliveries(&self.account_id, id)
+                .await?
+                .into_iter()
+                .filter(|d| d.acked_at.is_none())
+                .collect(),
+        ))
+    }
+
+    /// Live frames of committed changes: events rendered for each member who may see them, chat turns to their readers, the
+    /// notices of paused trees, and lifecycle work a store failure kept in memory.
+    async fn obj_live(&mut self, home: &ObjHome, out: Outbox) -> Result<()> {
+        let mut rest = out;
+        let done = self.obj_live_each(home, &mut rest).await;
+        if done.is_err() {
+            home.host.requeue(rest);
+        }
+        done
+    }
+
+    /// Publishes live work from the front of `rest`, removing each piece only once it went out; on a failure the rest stays.
+    async fn obj_live_each(&mut self, home: &ObjHome, rest: &mut Outbox) -> Result<()> {
+        while let Some((root, text)) = rest.notices.first().cloned() {
+            self.post_notice(root.as_ref(), true, &text, HubWrite::default())
+                .await?;
+            rest.notices.remove(0);
+        }
+        while let Some((kind, payload)) = rest.unstaged.first().cloned() {
+            self.obj_carry(home, &kind, &payload).await?;
+            rest.unstaged.remove(0);
+        }
+        if self.dashboard.receiver_count() == 0 {
+            rest.events.clear();
+            rest.messages.clear();
+            return Ok(());
+        }
+        let now = crate::now_ms();
+        let mut members: Option<Vec<(String, Option<String>)>> = None;
+        while let Some(e) = rest.events.first().cloned() {
+            let members = self.obj_dash_members(&mut members).await?;
+            let mut rendered: Vec<(Value, Vec<String>)> = Vec::new();
+            for (member, role) in members {
+                let caller = dash_caller(member, role.as_deref());
+                let Some(event) = event_for(&home.engine, &caller, &e.space, &e.event)
+                    .await
+                    .map_err(relay_error)?
+                else {
+                    continue;
+                };
+                match rendered.iter_mut().find(|(v, _)| *v == event) {
+                    Some((_, seen)) => seen.push(member.clone()),
+                    None => rendered.push((event, vec![member.clone()])),
+                }
+            }
+            for (event, seen) in rendered {
+                let mut frame = json!({"type":"obj","at":iso(now),"space":e.event.space,"seq":e.seq,"event":event});
+                frame[OBJ_AUDIENCE] = json!(seen);
+                let _ = self.dashboard.send(frame);
+            }
+            rest.events.remove(0);
+        }
+        while let Some(m) = rest.messages.first().cloned() {
+            let members = self.obj_dash_members(&mut members).await?;
+            let mut seen = Vec::new();
+            for (member, role) in members {
+                if home
+                    .engine
+                    .chat_reader(&dash_caller(member, role.as_deref()), &m.chat)
+                    .await
+                    .map_err(relay_error)?
+                {
+                    seen.push(member.clone());
+                }
+            }
+            let mut frame = json!({"type":"obj_chat","chat":m.chat,"message":m.message});
+            frame[OBJ_AUDIENCE] = json!(seen);
+            let _ = self.dashboard.send(frame);
+            rest.messages.remove(0);
+        }
+        Ok(())
+    }
+
+    async fn obj_dash_members<'a>(
+        &self,
+        cache: &'a mut Option<Vec<(String, Option<String>)>>,
+    ) -> Result<&'a Vec<(String, Option<String>)>> {
+        if cache.is_none() {
+            *cache = Some(
+                self.store
+                    .members(&self.account_id)
+                    .await?
+                    .into_iter()
+                    .map(|m| (format!("mb_{}", m.name), Some(role_name(m.role).to_owned())))
+                    .collect(),
+            );
+        }
+        Ok(cache.as_ref().expect("filled above"))
+    }
+
+    /// The socket of a machine's bridge.
+    fn obj_bridge(&self, machine: &str) -> Option<SocketHandle> {
+        self.connections
+            .values()
+            .find(|c| c.role == "bridge" && c.machine == machine && c.socket.is_some())
+            .and_then(|c| c.socket.clone())
+    }
+
+    /// Writes an ask, a wake or a chat turn objectives checked when it asked for it.
+    async fn obj_write_request(&mut self, q: Queued, now: i64) -> Result<Vec<Delivery>> {
+        let Queued {
+            id,
+            sender,
+            to,
+            request,
+        } = q;
+        if let Some(sent) = self.obj_written(&id).await? {
+            return Ok(sent);
+        }
+        let gone = to.kind == "gone";
+        let expires = now + LIMITS.ttl_default_s as i64 * 1000;
+        let to_addr = request.via.clone().unwrap_or_else(|| self.address(&to));
+        let obj = request
+            .obj
+            .as_ref()
+            .and_then(|o| serde_json::to_value(o).ok());
+        let envelope = self.obj_envelope(
+            &id,
+            &request.thread,
+            &request.kind,
+            &sender,
+            &to_addr,
+            &request.text,
+            request.via.as_deref(),
+            obj.as_ref(),
+            now,
+            expires,
+        );
+        Ok(self
+            .store
+            .route_message(
+                &self.account_id,
+                StoredMessage {
+                    id,
+                    thread: request.thread.clone(),
+                    reply_to: None,
+                    kind: request.kind.clone(),
+                    from_ep: sender.id.clone(),
+                    to_addr,
+                    created_at: now,
+                    expires_at: expires,
+                    envelope: envelope.to_string(),
+                },
+                if gone {
+                    Vec::new()
+                } else {
+                    vec![NewDelivery {
+                        endpoint: to.id.clone(),
+                        expires_at: expires,
+                        state: "{}".into(),
+                    }]
+                },
+                None,
+                HubWrite {
+                    pairs: if gone {
+                        Vec::new()
+                    } else {
+                        vec![(
+                            PairEvent {
+                                from_ep: sender.id.clone(),
+                                to_ep: to.id.clone(),
+                                at: now,
+                            },
+                            false,
+                        )]
+                    },
+                    ..HubWrite::default()
+                },
+            )
+            .await?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn obj_envelope(
+        &self,
+        id: &str,
+        thread: &str,
+        kind: &str,
+        sender: &Endpoint,
+        to: &str,
+        text: &str,
+        via: Option<&str>,
+        obj: Option<&Value>,
+        now: i64,
+        expires: i64,
+    ) -> Value {
+        let f = fields(sender);
+        let mut claims = json!({"harness":f["harness"],"model":f["model"]});
+        if sender.kind == "human" {
+            claims["tty"] = json!(false);
+        }
+        let mut envelope = json!({"id":id,"thread":thread,"reply_to":null,"kind":kind,"from":{"address":self.address(sender),"endpoint":sender.id,"user":self.account_name(),"auth":"account","claims":claims,"machine":sender.machine},"to":to,"body":{"text":text,"mime":"text/plain"},"data_class":"public","attachments":[],"hop":0,"created_at":iso(now),"expires_at":iso(expires)});
+        if sender.machine.is_empty()
+            && let Some(from) = envelope["from"].as_object_mut()
+        {
+            from.remove("machine");
+        }
+        if let Some(via) = via {
+            envelope["via"] = json!(via);
+        }
+        if let Some(obj) = obj.filter(|o| !o.is_null()) {
+            envelope["obj"] = obj.clone();
+        }
+        envelope
+    }
+
+    /// `POST /v1/obj/rpc` for one request of a signed-in member.
+    pub(super) async fn obj_member_request(
+        &mut self,
+        id: &str,
+        member: &ObjMember,
+        method: &str,
+        params: &Value,
+    ) -> Result<xacct::Dispatch> {
+        if !method.starts_with("obj_") || NOT_OVER_HTTP.contains(&method) {
+            return Err(Error::new("method_not_found", "an objectives method"));
+        }
+        let params = match params {
+            Value::Null => json!({}),
+            v if v.is_object() => v.clone(),
+            _ => return Err(invalid("params must be an object")),
+        };
+        let caller = self
+            .obj_member_caller(
+                Some(member.name.as_str()).filter(|a| !a.is_empty()),
+                Some(member.role),
+                member.scoped,
+                Some(&member.name),
+            )
+            .await?;
+        let from = self.obj_human().await?;
+        let origin = Connection {
+            tty: true,
+            ..Connection::default()
+        };
+        self.obj_call(id, origin, caller, method, &params, &from)
+            .await
+    }
+
+    /// `GET /v1/obj/bootstrap`: what the app paints first, for a member.
+    pub(super) async fn obj_bootstrap(&mut self, member: &ObjMember) -> Result<Value> {
+        let caller = self
+            .obj_member_caller(
+                Some(member.name.as_str()).filter(|a| !a.is_empty()),
+                Some(member.role),
+                member.scoped,
+                Some(&member.name),
+            )
+            .await?;
+        let spaces = self.obj_engine(&caller, "obj_spaces", json!({})).await?;
+        let views = self
+            .obj_engine(
+                &caller,
+                "obj_records",
+                json!({"type":"view","space":null,"limit":200}),
+            )
+            .await?;
+        let inbox = self
+            .obj_engine(&caller, "obj_inbox", json!({"limit":1}))
+            .await?;
+        let home = self.obj_home().await?;
+        let me =
+            scp_objectives::engine::ObjHost::principal(home.host.as_ref(), &caller.principal).await;
+        let mut capabilities = vec![json!("objectives")];
+        capabilities.extend(scp_objectives::OBJ_PARTS.iter().map(|p| json!(p)));
+        Ok(json!({
+            "me": me,
+            "member": {"id": caller.principal, "name": member.name, "role": role_name(member.role)},
+            "spaces": spaces["spaces"],
+            "views": views["records"],
+            "unread": inbox["unread"],
+            "limits": home.engine.limits,
+            "capabilities": capabilities,
+            "principals": spaces["principals"],
+        }))
+    }
+}
+
+/// An event as a reader may see it, read in one engine read: `None` when it may not see the space at all, an error when the
+/// store failed.
+async fn event_for(
+    engine: &Objectives,
+    caller: &ObjCaller,
+    space: &str,
+    event: &scp_objectives::types::ObjEvent,
+) -> std::result::Result<Option<Value>, RelayError> {
+    let out = engine
+        .exclusive(
+            false,
+            Box::pin(async {
+                if !engine.sees(caller, space).await? {
+                    return Ok(Value::Null);
+                }
+                let event = engine.event_for(caller, event).await?;
+                serde_json::to_value(event).map_err(scp_objectives::engine::sql::storage)
+            }),
+        )
+        .await?;
+    Ok(Some(out).filter(|v| !v.is_null()))
+}
+
+/// The hub state holding the replies handed to objectives as answers and not yet recorded.
+const OBJ_ANSWERS: &str = "obj_answers";
+
+/// The internal key of a dashboard frame that names the members who may see it; the stream strips it.
+pub(crate) const OBJ_AUDIENCE: &str = "_obj_audience";
+
+fn obj_machine_key(machine: &str) -> String {
+    format!("obj_machine:{machine}")
+}
+
+impl Hub {
+    /// Whether this relay serves objectives.
+    pub fn objectives_served(&self) -> bool {
+        self.objectives.served()
+    }
+
+    /// `POST /v1/obj/rpc`: one JSON-RPC request naming an `obj_*` method, or a batch of at most 20, answered in kind.
+    pub async fn obj_rpc(
+        &self,
+        account: &scp_relay_store::Account,
+        member: &ObjMember,
+        body: Value,
+    ) -> Value {
+        let hub = self.account_by_id(&account.id, &account.handle).await;
+        let one = |request: Value| {
+            let hub = hub.clone();
+            async move {
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let params = request.get("params").cloned().unwrap_or(Value::Null);
+                match self.obj_execute(&hub, member, &method, &params).await {
+                    Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                    Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e.wire()}),
+                }
+            }
+        };
+        match body {
+            Value::Array(batch) => {
+                if batch.len() > 20 {
+                    return json!({"jsonrpc":"2.0","id":null,"error":Error::new("too_large", "a batch has at most 20 requests").wire()});
+                }
+                let mut out = Vec::new();
+                for request in batch {
+                    out.push(one(request).await);
+                }
+                Value::Array(out)
+            }
+            request => one(request).await,
+        }
+    }
+
+    /// One member request with the judge's rounds, as a send runs them.
+    async fn obj_execute(
+        &self,
+        account: &Arc<Mutex<AccountHub>>,
+        member: &ObjMember,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value> {
+        let id = crate::random("obj_");
+        let mut hub = account.lock().await;
+        hub.initialize().await?;
+        let mut charged = Vec::new();
+        let mut round = 0;
+        loop {
+            hub.judge.begin_round(true, std::mem::take(&mut charged));
+            hub.obj_retry = round > 0;
+            let step = hub.obj_member_request(&id, member, method, params).await;
+            hub.obj_retry = false;
+            charged = hub.judge.take_charged();
+            let calls = hub.judge.take_pending();
+            hub.judge.end_round();
+            if calls.is_empty() {
+                hub.obj_abandon(&id);
+                drop(hub);
+                return self.complete(account, step?).await;
+            }
+            if round + 1 >= 3 {
+                hub.obj_abandon(&id);
+                hub.judge.abandon(calls);
+                hub.judge.refund(charged);
+                return Err(Error::new(
+                    "unavailable",
+                    "the recipients kept changing while the relay judge ran: send again",
+                ));
+            }
+            drop(hub);
+            let answers = futures_util::future::join_all(calls.iter().map(|call| call.ask())).await;
+            hub = account.lock().await;
+            hub.judge.deposit(calls, answers);
+            round += 1;
+        }
+    }
+
+    /// `GET /v1/obj/bootstrap` for a member.
+    pub async fn obj_bootstrap(
+        &self,
+        account: &scp_relay_store::Account,
+        member: &ObjMember,
+    ) -> std::result::Result<Value, Value> {
+        let hub = self.account_by_id(&account.id, &account.handle).await;
+        let mut hub = hub.lock().await;
+        let result = async {
+            hub.initialize().await?;
+            hub.obj_bootstrap(member).await
+        }
+        .await;
+        result.map_err(|e| e.wire())
+    }
+
+    /// A member's unread objectives notifications, for the dashboard's `obj_inbox` frame.
+    pub async fn obj_unread(
+        &self,
+        account: &scp_relay_store::Account,
+        member: &str,
+    ) -> Option<i64> {
+        let hub = self.account_by_id(&account.id, &account.handle).await;
+        let engine = {
+            let mut hub = hub.lock().await;
+            hub.obj_home().await.ok()?.engine.clone()
+        };
+        let out = engine
+            .exclusive(
+                false,
+                Box::pin(async { engine.unread(member).await.map(Value::from) }),
+            )
+            .await
+            .ok()?;
+        out.as_i64()
+    }
+}

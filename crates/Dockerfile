@@ -4,6 +4,7 @@ RUN apk add --no-cache musl-dev build-base perl pkgconf
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY scp-core ./scp-core
+COPY scp-objectives ./scp-objectives
 COPY scp-relay-store ./scp-relay-store
 COPY scp-relay ./scp-relay
 COPY scp-hook ./scp-hook

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_chat_end",
+  "title": "obj_chat_end",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string"
+        },
+        "post": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "comment",
+                "decision"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "chat"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/ObjRecord"
+    }
+  }
+}

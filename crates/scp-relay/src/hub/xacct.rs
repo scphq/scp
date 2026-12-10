@@ -126,6 +126,8 @@ pub(super) enum Dispatch {
     XTopic(Box<(Contact, Value)>),
     /// a publish whose contact subscribers are reached with the account released
     Fanout(Box<Fanout>),
+    /// an objectives call that waits for its answer or chat messages with the account released
+    ObjWait(Box<super::obj::ObjWait>),
 }
 pub(super) struct Pending {
     contact: Contact,
@@ -254,7 +256,7 @@ fn refusal(code: String, categories: Vec<String>, retry: Option<i64>, side: &str
         &format!("the {account} account's {what} refused this message{suffix}"),
     );
     if code == "judge_refused" {
-        e.details = Some(json!({"side":side,"categories":categories}));
+        e.details = Some(Box::new(json!({"side":side,"categories":categories})));
     } else {
         e.retry = retry.filter(|v| *v > 0);
     }
@@ -1096,10 +1098,12 @@ impl Hub {
             let calls = hub.judge.take_pending();
             hub.judge.end_round();
             if calls.is_empty() {
+                hub.obj_abandon(connection);
                 drop(hub);
                 return self.complete(account, step?).await;
             }
             if round + 1 >= 3 {
+                hub.obj_abandon(connection);
                 hub.judge.abandon(calls);
                 hub.judge.refund(charged);
                 return Err(Error::new(
@@ -1124,9 +1128,14 @@ impl Hub {
         let step = account.lock().await.poll(connection, method, p).await?;
         self.complete(account, step).await
     }
-    async fn complete(&self, account: &Arc<Mutex<AccountHub>>, step: Dispatch) -> Result<Value> {
+    pub(super) async fn complete(
+        &self,
+        account: &Arc<Mutex<AccountHub>>,
+        step: Dispatch,
+    ) -> Result<Value> {
         match step {
             Dispatch::Done(v) => Ok(v),
+            Dispatch::ObjWait(wait) => wait.run().await,
             Dispatch::XTopic(call) => {
                 let (contact, call) = *call;
                 let own = account.lock().await.account_id.clone();

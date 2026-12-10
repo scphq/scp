@@ -40,6 +40,12 @@
         "replayed": {
           "type": "integer",
           "minimum": 0
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "../types.schema.json#/$defs/ObjEvent"
+          }
         }
       },
       "required": [

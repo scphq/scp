@@ -35,6 +35,10 @@ export interface BridgeHooks {
   fleet(event: Record<string, unknown>): void
   /** loads the local policy; a reason when it is unusable */
   policyError(): string | null
+  /** the hub asks this machine to start a side chat of one of its endpoints (SPEC 21.10) */
+  objChat?(params: Record<string, unknown>): void
+  /** a hub chat that ended: its launcher stops */
+  objChatEnd?(params: Record<string, unknown>): void
   log?(line: string): void
 }
 
@@ -118,6 +122,10 @@ export interface Bridge {
   topics?(): boolean
   /** a method on a global topic, on behalf of the local endpoint `from` */
   topicForward?(from: string, method: string, params: Record<string, unknown>, origin?: { tty?: boolean; narrow?: boolean }): Promise<unknown>
+  /** whether the hub serves objectives */
+  objectives?(): boolean
+  /** an `obj_*` call on the org's spaces, sent to the hub as `from` */
+  objForward?(from: string, method: string, params: Record<string, unknown>, origin?: { tty?: boolean; narrow?: boolean }): Promise<unknown>
   /** sets (or with a null url clears) the URL the hub calls to wake this machine; the secret signs those calls and is never shown again */
   machineWake?(params: { url: string | null; secret?: string }): Promise<{ set: boolean }>
   status(): BridgeStatus
@@ -211,6 +219,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   let attempt = 0
   let account: string | null = null
   let hubTopics = false
+  let hubObjectives = false
   let revokedReason: string | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let nextId = 1
@@ -417,10 +426,12 @@ export function startBridge(options: BridgeOptions): Bridge {
       bridge: true,
       parts: true,
       topics: true,
+      objectives: true,
       ...(yielding ? { yield: true } : {}),
     })
     account = hello.account
     hubTopics = Array.isArray(hello.capabilities) && hello.capabilities.includes("topics")
+    hubObjectives = Array.isArray(hello.capabilities) && hello.capabilities.includes("objectives")
     core.setAliases([account])
     core.setOthers(account, Array.isArray(hello.others) ? hello.others.filter((name): name is string => typeof name === "string") : [])
     ready = true
@@ -739,6 +750,12 @@ export function startBridge(options: BridgeOptions): Bridge {
       }
       case "fleet":
         return remoteFleet(params)
+      case "obj_chat_end":
+        hooks.objChatEnd?.(params)
+        return
+      case "obj_chat":
+        hooks.objChat?.(params)
+        return
       case "revoked":
         revokedReason = typeof params.reason === "string" ? params.reason : null
         return
@@ -1240,6 +1257,24 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
   }
 
+  async function objForward(from: string, method: string, params: Record<string, unknown>, origin: { tty?: boolean; narrow?: boolean } = {}): Promise<unknown> {
+    const handle = handleOf(from)
+    if (handle === null)
+      throw new RelayError(
+        "policy_refused",
+        `${core.addressOf(from)} is not mirrored to the hub (the bridge's mirror selectors), so it can't reach the org's objectives`,
+      )
+    if (!connected) throw unavailable()
+    if (flushing) await flushing
+    return request("obj_forward", {
+      from: handle,
+      method,
+      params,
+      ...(origin.tty === undefined ? {} : { tty: origin.tty }),
+      ...(origin.narrow ? { narrow: true } : {}),
+    })
+  }
+
   return {
     forward,
     changed,
@@ -1255,6 +1290,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     stop,
     topics: () => hubTopics,
     topicForward,
+    objectives: () => hubObjectives,
+    objForward,
   }
 }
 

@@ -1,0 +1,362 @@
+/** a broker in front of the reference objectives provider, in process (SPEC Appendix I): the host calls, frames and waits */
+import { Database } from "bun:sqlite";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type BrokerOptions, RelayClient, startBroker } from "@scp-dev/broker";
+import { FakeJudgeClient, HttpObjectivesProvider, RelayError } from "@scp-dev/core";
+import { waitFor } from "../targets";
+import { startReferenceProvider } from "./reference-provider";
+
+setDefaultTimeout(30_000);
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+type Item = { id: string; short_id: string };
+
+async function setup(extra: Partial<BrokerOptions> & { policy?: unknown } = {}, limits?: Record<string, number>) {
+  const root = mkdtempSync(join(tmpdir(), "obj-provider-broker-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const clock = { now: Date.now() };
+  const provider = startReferenceProvider({ secret: `ref-${crypto.randomUUID()}`, now: () => clock.now, ...(limits ? { limits } : {}) });
+  cleanups.push(() => provider.stop());
+  const { policy, ...brokerExtra } = extra;
+  if (policy !== undefined) writeFileSync(join(root, "policy.json"), JSON.stringify(policy));
+  const broker = await startBroker({
+    dir: join(root, "state"),
+    policyPath: join(root, "policy.json"),
+    idleMs: 0,
+    objectivesProvider: new HttpObjectivesProvider({ url: provider.url, secret: async () => provider.secret }),
+    objectivesRetryMs: 100,
+    ...brokerExtra,
+  });
+  cleanups.push(() => broker.stop());
+  const connect = async (hello: Parameters<RelayClient["hello"]>[0]) => {
+    const client = await RelayClient.connect(broker.socket);
+    cleanups.push(() => client.close());
+    const result = await client.hello(hello);
+    return { client, id: result.endpoint?.id ?? "", hello: result };
+  };
+  const human = await connect({ human: true, tty: true });
+  const call = <T = Record<string, unknown>>(c: { client: RelayClient }, method: string, params: Record<string, unknown> = {}) =>
+    c.client.request<T>(method, params);
+  return { root, provider, broker, connect, human, call, clock };
+}
+
+async function code(p: Promise<unknown>): Promise<string> {
+  try {
+    await p;
+    return "ok";
+  } catch (error) {
+    if (error instanceof RelayError) return error.code;
+    throw error;
+  }
+}
+
+async function lane(s: Awaited<ReturnType<typeof setup>>, session?: string) {
+  const lead = await s.connect({ claim: { handle: "lead", harness: "codex" } });
+  if (session) {
+    const db = new Database(join(s.root, "state", "relay.db"));
+    db.query("UPDATE endpoints SET harness_session = ? WHERE id = ?").run(session, lead.id);
+    db.close();
+    await s.connect({ claim: { handle: "bump", harness: "codex" } });
+  }
+  await s.call(s.human, "obj_space_create", { slug: "scp", key: "SCP" });
+  await s.call(s.human, "obj_space_member", { space: "local/scp", principal: "local/lead", role: "member", tree: true });
+  const item = await s.call<Item>(s.human, "obj_create", { space: "local/scp", kind: "project", title: "lane", agent: "local/lead" });
+  return { lead, item };
+}
+
+test("a provider that has not taken this machine's principals answers unavailable until it does", async () => {
+  const s = await setup();
+  await lane(s);
+  s.provider.failPrincipals = true;
+  await s.connect({ claim: { handle: "late", harness: "codex" } });
+  expect(await code(s.call(s.human, "obj_create", { space: "local/scp", kind: "issue", title: "x" }))).toBe("unavailable");
+  s.provider.failPrincipals = false;
+  expect(await code(s.call(s.human, "obj_create", { space: "local/scp", kind: "issue", title: "x" }))).toBe("ok");
+});
+
+test("a spawn grant's objective maps once the provider knows the worker, and a mapping retried after an outage still becomes its objective", async () => {
+  const s = await setup();
+  const { lead, item } = await lane(s);
+  const grant = async (name: string) => (await s.call<{ token: string }>(lead, "grant", { name, objective: { item: item.short_id, kind: "issue" } })).token;
+  const objective = async (handle: string) =>
+    (await s.call<{ endpoints: { address: string; objective?: { item: string } }[] }>(s.human, "list", { all: true })).endpoints.find(
+      (e) => e.address === `local/${handle}`,
+    )?.objective;
+  const w1 = await grant("w1");
+  await s.connect({ claim: { handle: "w1", harness: "codex", grant: w1 } as never });
+  await waitFor(async () => !!(await objective("w1")), "w1's objective");
+  s.provider.failPrincipals = true;
+  const w2 = await grant("w2");
+  await s.connect({ claim: { handle: "w2", harness: "codex", grant: w2 } as never });
+  await Bun.sleep(300);
+  expect(await objective("w2")).toBeUndefined();
+  s.provider.failPrincipals = false;
+  await waitFor(async () => !!(await objective("w2")), "w2's objective after the retry");
+  const items = await s.call<{ items: { title: string }[] }>(s.human, "obj_items", { space: "local/scp" });
+  expect(items.items.filter((i) => i.title === "w2")).toHaveLength(1);
+});
+
+test("a provider's side chat starts its launcher for the agent the provider names, and ending it stops the launcher", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "obj-chat-launch-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const s = await setup({ objChatCommand: ["sh", "-c", `echo $$ > '${dir}/pid'; cat > '${dir}/in'; sleep 60`] });
+  const { item } = await lane(s, "sess-1");
+  const chat = await s.call<{ id: string }>(s.human, "obj_chat_start", { item: item.id });
+  await waitFor(async () => existsSync(join(dir, "in")) && readFileSync(join(dir, "in"), "utf8").includes(chat.id), "the launcher's request");
+  const pid = Number(readFileSync(join(dir, "pid"), "utf8").trim());
+  await s.call(s.human, "obj_chat_end", { chat: chat.id });
+  await waitFor(async () => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }, "the launcher to stop");
+});
+
+test("a provider ask waits for its answer at the host, and a retried client_id gets the sent message's id", async () => {
+  const s = await setup();
+  const { lead, item } = await lane(s);
+  const answering = (async () => {
+    for (let i = 0; i < 100; i++) {
+      const { messages } = await s.call<{ messages: { id: string; kind: string; body: { text: string } }[] }>(lead, "inbox");
+      const asked = messages.find((m) => m.kind === "request" && m.body.text.includes("A or B?"));
+      if (asked) return s.call(lead, "send", { to: "local/", reply_to: asked.id, body: "B", kind: "reply" });
+      await Bun.sleep(100);
+    }
+  })();
+  const first = await s.call<{ message: string; answer: { body: string } | null; pending: boolean }>(s.human, "obj_ask", {
+    item: item.id,
+    text: "A or B?",
+    client_id: "ask-1",
+    wait_s: 10,
+  });
+  await answering;
+  expect(first).toMatchObject({ pending: false, answer: { body: "B" } });
+  await waitFor(
+    async () =>
+      (await s.call<{ message: string | null }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })).message === first.message,
+    "the retried ask's message id",
+  );
+});
+
+test("a provider's event that closes an item clears the objective of the endpoint working on it", async () => {
+  const s = await setup();
+  const { lead, item } = await lane(s);
+  const { token } = await s.call<{ token: string }>(lead, "grant", { name: "w1", objective: { item: item.short_id, kind: "issue" } });
+  await s.connect({ claim: { handle: "w1", harness: "codex", grant: token } as never });
+  const objective = async () =>
+    (await s.call<{ endpoints: { address: string; objective?: { item: string } }[] }>(s.human, "list", { all: true })).endpoints.find(
+      (e) => e.address === "local/w1",
+    )?.objective;
+  await waitFor(async () => !!(await objective()), "w1's objective");
+  const mapped = (await objective())!;
+  await s.call(s.human, "obj_update", { item: mapped.item, set: { state: "done" } });
+  await waitFor(async () => !(await objective()), "the objective to clear");
+});
+
+test("the reference provider ends an idle chat by its own upkeep, which stops the launcher, and purges an ended chat's thread", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "obj-chat-idle-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const s = await setup({ objChatCommand: ["sh", "-c", `echo $$ > '${dir}/pid'; cat > /dev/null; sleep 60`] });
+  const { item } = await lane(s, "sess-1");
+  const chat = await s.call<{ id: string }>(s.human, "obj_chat_start", { item: item.id });
+  await waitFor(async () => existsSync(join(dir, "pid")) && readFileSync(join(dir, "pid"), "utf8").trim() !== "", "the launcher");
+  const pid = Number(readFileSync(join(dir, "pid"), "utf8").trim());
+  s.clock.now += 7 * 3_600_000;
+  s.provider.sweep();
+  await waitFor(
+    async () => (await s.call<{ chats: { id: string; state: string }[] }>(s.human, "obj_chats", { item: item.id })).chats[0]?.state === "ended",
+    "the idle end",
+  );
+  await waitFor(async () => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }, "the launcher to stop");
+  s.clock.now += 31 * 86_400_000;
+  s.provider.sweep();
+  const events = (await (await fetch(`${s.provider.url}/events?after=0`, { headers: { authorization: `Bearer ${s.provider.secret}` } })).json()) as {
+    frames: { type: string; thread?: string }[];
+  };
+  expect(events.frames).toContainEqual({ type: "purge", thread: `chat:${chat.id}` });
+});
+
+async function answerAsk(s: Awaited<ReturnType<typeof setup>>, lead: { client: RelayClient }, text: string) {
+  for (let i = 0; i < 100; i++) {
+    const { messages } = await s.call<{ messages: { id: string; kind: string; body: { text: string } }[] }>(lead, "inbox");
+    const asked = messages.find((m) => m.kind === "request" && m.body.text.includes(text));
+    if (asked) return s.call(lead, "send", { to: "local/", reply_to: asked.id, body: "B", kind: "reply" });
+    await Bun.sleep(100);
+  }
+  throw new Error("no ask arrived");
+}
+
+test("a retried ask answers the sent message's id from the host's copy while the provider cannot take it", async () => {
+  const s = await setup();
+  const { item } = await lane(s);
+  s.provider.failHostCalls = true;
+  const first = await s.call<{ message: string }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-out" });
+  expect(first.message).toEqual(expect.any(String));
+  const again = await s.call<{ message: string }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-out" });
+  expect(again.message).toBe(first.message);
+});
+
+test("a host waits on an ask's answer with pages the provider allows, past a page of comments", async () => {
+  const s = await setup({}, { objPageMax: 20 });
+  const { lead, item } = await lane(s);
+  for (let n = 0; n < 25; n++) await s.call(s.human, "obj_put", { type: "comment", item: item.id, body: `note ${n}` });
+  const waiting = s.call<{ answer: { body: string } | null }>(s.human, "obj_ask", { item: item.id, text: "C or D?", wait_s: 10 });
+  await answerAsk(s, lead, "C or D?");
+  expect((await waiting).answer).toMatchObject({ body: "B" });
+});
+
+test("a grant mapping whose answer was lost, retried after its item closed, leaves the endpoint without that objective", async () => {
+  const s = await setup();
+  const { lead } = await lane(s);
+  const target = await s.call<Item>(s.human, "obj_create", { space: "local/scp", kind: "issue", title: "existing", agent: "local/lead" });
+  const { token } = await s.call<{ token: string }>(lead, "grant", { name: "w3", objective: { item: target.short_id } });
+  s.provider.dropHostAnswers = true;
+  const w3 = await s.connect({ claim: { handle: "w3", harness: "codex", grant: token } as never });
+  await waitFor(async () => (await s.call<{ agent: string | null }>(s.human, "obj_get", { item: target.id })).agent === w3.id, "the mapping at the provider");
+  await s.call(s.human, "obj_update", { item: target.id, set: { state: "done" } });
+  await Bun.sleep(300);
+  s.provider.dropHostAnswers = false;
+  await Bun.sleep(1000);
+  const view = (await s.call<{ endpoints: { address: string; objective?: unknown }[] }>(s.human, "list", { all: true })).endpoints.find(
+    (e) => e.address === "local/w3",
+  );
+  expect(view?.objective).toBeUndefined();
+});
+
+test("a provider's chat messages reach the steward who started the chat", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "obj-chat-msg-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const s = await setup({ objChatCommand: ["sh", "-c", `cat > '${dir}/in'; sleep 30`] });
+  const { item } = await lane(s, "sess-1");
+  const chat = await s.call<{ id: string; endpoint: string }>(s.human, "obj_chat_start", { item: item.id });
+  await waitFor(async () => existsSync(join(dir, "in")) && readFileSync(join(dir, "in"), "utf8").includes("token"), "the launcher's request");
+  const { token } = JSON.parse(readFileSync(join(dir, "in"), "utf8")) as { token: string };
+  const launcher = await s.connect({ claim: { handle: `chat-${chat.id.slice(-6)}`, harness: "obj-chat", exact: true } as never });
+  await s.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token });
+  await s.call(s.human, "obj_chat_send", { chat: chat.id, text: "why?" });
+  const events = (await (await fetch(`${s.provider.url}/events?after=0`, { headers: { authorization: `Bearer ${s.provider.secret}` } })).json()) as {
+    frames: { type: string; chat?: string; readers?: string[] }[];
+  };
+  const message = events.frames.find((f) => f.type === "chat_message" && f.chat === chat.id);
+  expect(message?.readers).toContain(s.human.id);
+});
+
+test("a retry that overlaps the first call with its client_id waits for that call instead of answering the provider's unsent result", async () => {
+  const pass = JSON.stringify({ verdict: "pass", categories: [], reason: "fine", redactions: [] });
+  const s = await setup({
+    policy: { rules: [], judge: { mode: "enforce", model: { id: "openai/test-judge", key_env: "JUDGE_TEST_KEY" }, boundaries: [{}] } },
+    env: { JUDGE_TEST_KEY: "k-test" },
+    judgeClient: () => new FakeJudgeClient([pass, pass, pass, pass], { delayMs: 800 }),
+  });
+  const { item } = await lane(s);
+  const first = s.call<{ message: string }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "overlap" });
+  await Bun.sleep(300);
+  const second = await s
+    .call<{ message?: string }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "overlap" })
+    .then((r) => ({ ok: r }))
+    .catch((error) => ({ error }));
+  const done = await first;
+  if ("ok" in second) expect(second.ok.message).toBe(done.message);
+  else expect((second.error as RelayError).code).toBe("unavailable");
+});
+
+test("a repeated ask goes to the provider: a caller who lost the space gets nothing, a changed ask under the same key is refused, and a wait still waits", async () => {
+  const s = await setup();
+  const { lead, item } = await lane(s);
+  const w = await s.connect({ claim: { handle: "w", harness: "codex" } });
+  s.broker.core.adopt({ kind: "human", tty: true }, { endpoint: "w", parent: "lead" });
+  const task = await s.call<Item>(lead, "obj_create", { space: "local/scp", kind: "issue", title: "task", parent: item.id, agent: "local/w" });
+  const first = await s.call<{ message: string }>(lead, "obj_ask", { item: task.id, text: "A or B?", client_id: "k1" });
+  expect(await code(s.call(lead, "obj_ask", { item: task.id, text: "C or D?", client_id: "k1" }))).toBe("invalid_params");
+  await answerAsk(s, w, "A or B?");
+  const again = await s.call<{ message: string; answer: { body: string } | null }>(lead, "obj_ask", {
+    item: task.id,
+    text: "A or B?",
+    client_id: "k1",
+    wait_s: 10,
+  });
+  expect(again).toMatchObject({ message: first.message, answer: { body: "B" } });
+  await s.call(s.human, "obj_space_member", { space: "local/scp", principal: "local/lead", remove: true });
+  expect(await code(s.call(lead, "obj_ask", { item: task.id, text: "A or B?", client_id: "k1" }))).toBe("not_found");
+});
+
+test("a grant mapping that the provider confirms becomes the objective even while the event stream lags behind it", async () => {
+  const s = await setup();
+  const { lead, item } = await lane(s);
+  await s.call(s.human, "obj_update", { item: item.id, set: { agent: null } });
+  await s.call(s.human, "obj_update", { item: item.id, set: { agent: "local/lead" } });
+  await Bun.sleep(800);
+  s.provider.holdFrames = true;
+  const { token } = await s.call<{ token: string }>(lead, "grant", { name: "w4", objective: { item: item.short_id } });
+  await s.connect({ claim: { handle: "w4", harness: "codex", grant: token } as never });
+  await waitFor(
+    async () =>
+      !!(await s.call<{ endpoints: { address: string; objective?: unknown }[] }>(s.human, "list", { all: true })).endpoints.find(
+        (e) => e.address === "local/w4",
+      )?.objective,
+    "w4's objective",
+  );
+});
+
+test("a broker lists objectives in hello only while its provider answers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "obj-provider-down-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const provider = startReferenceProvider({ secret: `ref-${crypto.randomUUID()}` });
+  const url = provider.url;
+  provider.stop();
+  const broker = await startBroker({
+    dir: join(root, "state"),
+    policyPath: join(root, "policy.json"),
+    idleMs: 0,
+    objectivesProvider: new HttpObjectivesProvider({ url, secret: async () => "x" }),
+    objectivesRetryMs: 100,
+  });
+  cleanups.push(() => broker.stop());
+  const client = await RelayClient.connect(broker.socket);
+  cleanups.push(() => client.close());
+  const hello = await client.hello({ human: true, tty: true });
+  expect(hello.capabilities.filter((c) => c.startsWith("objectives"))).toEqual([]);
+  expect(await code(client.request("obj_spaces", {}))).toBe("unavailable");
+});
+
+test("a wait that polls the provider syncs changed principals first: while the provider cannot take them, the wait fails unavailable", async () => {
+  const s = await setup();
+  const { item } = await lane(s);
+  const waiting = code(s.call(s.human, "obj_ask", { item: item.id, text: "E or F?", wait_s: 10 }));
+  await Bun.sleep(300);
+  s.provider.failPrincipals = true;
+  await s.connect({ claim: { handle: "newcomer", harness: "codex" } });
+  expect(await waiting).toBe("unavailable");
+});
+
+test("a retry the provider refuses keeps the generation of the stored result still queued for the provider", async () => {
+  const s = await setup();
+  const { item } = await lane(s);
+  s.provider.failHostCalls = true;
+  await s.call<{ message: string }>(s.human, "obj_ask", { item: item.id, text: "G or H?", client_id: "kept-gen" });
+  const queued = () =>
+    s.broker.core.objJobsDue(100).find((j) => j.kind === "obj_idem_store" && (j.payload as { key?: string }).key === "kept-gen")?.payload as
+      | { caller: string; key: string; gen: string }
+      | undefined;
+  await waitFor(async () => queued() !== undefined, "the queued store");
+  expect(await code(s.call(s.human, "obj_ask", { item: item.id, text: "a different ask", client_id: "kept-gen" }))).toBe("invalid_params");
+  const job = queued();
+  expect(job).toBeDefined();
+  expect(s.broker.core.objIdemGen(job!.caller, job!.key)).toBe(job!.gen);
+});

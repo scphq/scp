@@ -493,7 +493,14 @@ pub fn parse_labels(value: Option<&str>) -> Map<String, Value> {
             labels.insert(key.into(), Value::String(js_trim(&pair[eq + 1..]).into()));
         }
     }
-    labels
+    sorted(labels)
+}
+
+/// A map in key order, however the build orders `serde_json::Map`.
+fn sorted(map: Map<String, Value>) -> Map<String, Value> {
+    let mut entries: Vec<_> = map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.into_iter().collect()
 }
 
 fn system_hostname() -> String {
@@ -542,7 +549,7 @@ pub fn labels_for(env: &Env, host: &dyn Fn() -> String) -> Map<String, Value> {
     if !labels.contains_key("machine") {
         labels.insert("machine".into(), Value::String(host()));
     }
-    labels
+    sorted(labels)
 }
 
 /// `env:<$SCP_SESSION>`, never shaped like a process key, else the process key

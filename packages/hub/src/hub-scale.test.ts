@@ -138,7 +138,7 @@ async function scaleOrg() {
   db.transaction(() => {
     db.run(
       `INSERT INTO messages SELECT m.id || '~' || n.i, m.thread || '~' || n.i, NULL, m.kind, m.from_ep, m.to_addr, m.body, m.mime, m.data_class, m.attachments, m.hop,
-         m.created_at, m.expires_at, m.sender_tty, m.require_reply, m.link_parent, m.via, m.topic_seq
+         m.created_at, m.expires_at, m.sender_tty, m.require_reply, m.link_parent, m.via, m.topic_seq, m.obj
        FROM messages m, (WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?) SELECT i FROM c) n`,
       [Math.ceil(MESSAGES / 200) - 1],
     )

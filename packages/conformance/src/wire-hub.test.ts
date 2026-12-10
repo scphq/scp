@@ -146,6 +146,39 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
       });
     }, 60000);
 
+  test("a request nested past 127 deep or holding a number past the double range is invalid_params under its id, over HTTP and the socket", async () => {
+    await fixture(target, async ({ token, connect }) => {
+      const nested = (levels: number, id: number) =>
+        `{"jsonrpc":"2.0","id":${id},"method":"whoami","params":{"x":${"[".repeat(levels - 2)}1${"]".repeat(levels - 2)}}}`;
+      const refused = [
+        [nested(128, 9), 9, "a request nests at most 127 deep"],
+        [`{"jsonrpc":"2.0","id":"n","method":"whoami","params":{"estimate":1e309}}`, "n", "a number is out of range"],
+        [`{"jsonrpc":"2.0","method":"whoami","params":{"estimate":-1e400},"id":4}`, 4, "a number is out of range"],
+      ] as const;
+      const post = async (body: string) => {
+        const response = await fetch(`${target.url}/v1/relay/rpc`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body,
+        });
+        expect(response.status).toBe(200);
+        return (await response.json()) as Frame & { id: unknown };
+      };
+      for (const [body, id, message] of refused) {
+        expect(await post(body)).toMatchObject({ id, error: { code: -32602, message, data: { code: "invalid_params" } } });
+      }
+      expect((await post(nested(127, 10))).error?.data?.code).toBe("unauthorized");
+      const wire = await connect();
+      for (const [body] of refused) wire.ws.send(body);
+      wire.ws.send(nested(127, 10));
+      const answer = (id: unknown) => waitFor(() => wire.frames.find((frame) => (frame.id as unknown) === id), `the answer to ${id}`);
+      for (const [, id, message] of refused) {
+        expect((await answer(id)).error).toMatchObject({ code: -32602, message, data: { code: "invalid_params" } });
+      }
+      expect((await answer(10)).error?.data?.code).toBe("unauthorized");
+    });
+  });
+
   test("full and delta mirrors announce fields, ownership and omitted rows offline", async () => {
     await fixture(target, async ({ account, bridge }) => {
       const a = await bridge("alpha");

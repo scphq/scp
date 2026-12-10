@@ -754,6 +754,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
         assert_eq!(s.pairs("b", None, None, 0, local).await.unwrap().len(), 1);
     }
     reply_suite(s.clone()).await;
+    thread_suite(s.clone()).await;
     drop_unread_suite(s.clone()).await;
     require_suite(s.clone()).await;
     hub_suite(s.clone()).await;
@@ -1513,6 +1514,48 @@ fn device(id: &str) -> DeviceCode {
         credential_id: None,
     }
 }
+async fn thread_suite(s: Arc<dyn RelayStore>) {
+    let chat = |id: &str, thread: &str| Message {
+        id: id.into(),
+        thread: thread.into(),
+        created_at: 5_000,
+        expires_at: 900_000,
+        ..message(id)
+    };
+    let to = |endpoint: &str| NewDelivery {
+        endpoint: endpoint.into(),
+        expires_at: 900_000,
+        state: "{}".into(),
+    };
+    for (account, id, thread) in [
+        ("a", "chat-turn-1", "chat:c1"),
+        ("a", "chat-turn-2", "chat:c1"),
+        ("a", "chat-other", "chat:c2"),
+        ("b", "chat-elsewhere", "chat:c1"),
+    ] {
+        s.store_message(account, chat(id, thread), vec![to("chatter")], None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.delete_thread("a", "chat:c1").await.unwrap(), 2);
+    assert!(s.message("a", "chat-turn-1").await.unwrap().is_none());
+    assert!(s.message("a", "chat-turn-2").await.unwrap().is_none());
+    assert!(s.message("a", "chat-other").await.unwrap().is_some());
+    assert!(s.message("b", "chat-elsewhere").await.unwrap().is_some());
+    let left: Vec<_> = s
+        .deliveries("a", "chatter", 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.message_id)
+        .collect();
+    assert_eq!(left, vec!["chat-other".to_owned()]);
+    assert_eq!(s.delete_thread("a", "chat:c1").await.unwrap(), 0);
+    assert_eq!(s.delete_thread("a", "chat:c2").await.unwrap(), 1);
+    assert_eq!(s.deliveries("b", "chatter", 0).await.unwrap().len(), 1);
+    assert_eq!(s.delete_thread("b", "chat:c1").await.unwrap(), 1);
+}
+
 fn message(id: &str) -> Message {
     Message {
         id: id.into(),

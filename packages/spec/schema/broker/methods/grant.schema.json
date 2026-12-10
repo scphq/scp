@@ -67,6 +67,31 @@
         },
         "prompt": {
           "type": "string"
+        },
+        "objective": {
+          "anyOf": [
+            {
+              "const": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "item": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "issue",
+                    "project"
+                  ]
+                },
+                "brief": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
         }
       },
       "additionalProperties": false

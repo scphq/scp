@@ -1,5 +1,5 @@
 [workspace]
-members = ["scp-core", "scp-relay-store", "scp-relay", "scp-hook", "scp-broker", "scp-mcp", "scp-cli", "swarm"]
+members = ["scp-core", "scp-objectives", "scp-relay-store", "scp-relay", "scp-hook", "scp-broker", "scp-mcp", "scp-cli", "swarm"]
 resolver = "3"
 
 [workspace.package]

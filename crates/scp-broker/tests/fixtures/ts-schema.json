@@ -145,6 +145,210 @@
   },
   {
     "type": "index",
+    "name": "obj_chats_item",
+    "tbl_name": "obj_chats",
+    "sql": "CREATE INDEX obj_chats_item ON obj_chats (item, created_at)"
+  },
+  {
+    "type": "index",
+    "name": "obj_chats_owner",
+    "tbl_name": "obj_chats",
+    "sql": "CREATE INDEX obj_chats_owner ON obj_chats (started_by, state)"
+  },
+  {
+    "type": "index",
+    "name": "obj_comments_item",
+    "tbl_name": "obj_comments",
+    "sql": "CREATE INDEX obj_comments_item ON obj_comments (item, created_at, id)"
+  },
+  {
+    "type": "index",
+    "name": "obj_events_item",
+    "tbl_name": "obj_events",
+    "sql": "CREATE INDEX obj_events_item ON obj_events (item, seq)"
+  },
+  {
+    "type": "index",
+    "name": "obj_initiative_projects_project",
+    "tbl_name": "obj_initiative_projects",
+    "sql": "CREATE INDEX obj_initiative_projects_project ON obj_initiative_projects (project)"
+  },
+  {
+    "type": "index",
+    "name": "obj_item_labels_label",
+    "tbl_name": "obj_item_labels",
+    "sql": "CREATE INDEX obj_item_labels_label ON obj_item_labels (space, label, item)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_agent",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_agent ON obj_items (space, agent, state_cat)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_agent_only",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_agent_only ON obj_items (agent)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_cycle",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_cycle ON obj_items (space, cycle)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_due",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_due ON obj_items (space, due)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_due_order",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_due_order ON obj_items (space, (due IS NULL), IFNULL(due, ''), id)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_ext",
+    "tbl_name": "obj_items",
+    "sql": "CREATE UNIQUE INDEX obj_items_ext ON obj_items (space, ext_key) WHERE ext_key IS NOT NULL"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_milestone",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_milestone ON obj_items (space, milestone)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_number",
+    "tbl_name": "obj_items",
+    "sql": "CREATE UNIQUE INDEX obj_items_number ON obj_items (space, number)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_owner",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_owner ON obj_items (space, owner, state_cat)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_owner_only",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_owner_only ON obj_items (owner)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_parent",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_parent ON obj_items (space, parent, rank)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_path",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_path ON obj_items (space, path)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_priority",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_priority ON obj_items (space, prio_rank, id)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_rank",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_rank ON obj_items (space, rank, id)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_space_updated",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_space_updated ON obj_items (space, updated_at, id)"
+  },
+  {
+    "type": "index",
+    "name": "obj_items_updated",
+    "tbl_name": "obj_items",
+    "sql": "CREATE INDEX obj_items_updated ON obj_items (space, archived_at, state_cat, updated_at, id)"
+  },
+  {
+    "type": "index",
+    "name": "obj_links_url",
+    "tbl_name": "obj_links",
+    "sql": "CREATE UNIQUE INDEX obj_links_url ON obj_links (item, url)"
+  },
+  {
+    "type": "index",
+    "name": "obj_members_principal",
+    "tbl_name": "obj_members",
+    "sql": "CREATE INDEX obj_members_principal ON obj_members (principal)"
+  },
+  {
+    "type": "index",
+    "name": "obj_notifs_principal",
+    "tbl_name": "obj_notifs",
+    "sql": "CREATE INDEX obj_notifs_principal ON obj_notifs (principal, archived_at, created_at, id)"
+  },
+  {
+    "type": "index",
+    "name": "obj_notifs_read",
+    "tbl_name": "obj_notifs",
+    "sql": "CREATE INDEX obj_notifs_read ON obj_notifs (principal, read_at)"
+  },
+  {
+    "type": "index",
+    "name": "obj_records_item",
+    "tbl_name": "obj_records",
+    "sql": "CREATE INDEX obj_records_item ON obj_records (item, type, created_at)"
+  },
+  {
+    "type": "index",
+    "name": "obj_records_space",
+    "tbl_name": "obj_records",
+    "sql": "CREATE INDEX obj_records_space ON obj_records (space, type, position)"
+  },
+  {
+    "type": "index",
+    "name": "obj_relations_dst",
+    "tbl_name": "obj_relations",
+    "sql": "CREATE INDEX obj_relations_dst ON obj_relations (dst, type)"
+  },
+  {
+    "type": "index",
+    "name": "obj_relations_pair",
+    "tbl_name": "obj_relations",
+    "sql": "CREATE UNIQUE INDEX obj_relations_pair ON obj_relations (type, src, dst)"
+  },
+  {
+    "type": "index",
+    "name": "obj_subs_principal",
+    "tbl_name": "obj_subs",
+    "sql": "CREATE INDEX obj_subs_principal ON obj_subs (principal)"
+  },
+  {
+    "type": "index",
+    "name": "obj_terms_item",
+    "tbl_name": "obj_terms",
+    "sql": "CREATE INDEX obj_terms_item ON obj_terms (item)"
+  },
+  {
+    "type": "index",
+    "name": "obj_wakes_by",
+    "tbl_name": "obj_wakes",
+    "sql": "CREATE INDEX obj_wakes_by ON obj_wakes (by, at)"
+  },
+  {
+    "type": "index",
+    "name": "obj_wakes_item",
+    "tbl_name": "obj_wakes",
+    "sql": "CREATE INDEX obj_wakes_item ON obj_wakes (item, at)"
+  },
+  {
+    "type": "index",
     "name": "pair_events_pair",
     "tbl_name": "pair_events",
     "sql": "CREATE INDEX pair_events_pair ON pair_events (from_ep, to_ep, at)"
@@ -207,6 +411,126 @@
     "type": "index",
     "name": "sqlite_autoindex_messages_1",
     "tbl_name": "messages",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_asks_1",
+    "tbl_name": "obj_asks",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_chat_messages_1",
+    "tbl_name": "obj_chat_messages",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_chats_1",
+    "tbl_name": "obj_chats",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_comments_1",
+    "tbl_name": "obj_comments",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_cycle_days_1",
+    "tbl_name": "obj_cycle_days",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_events_1",
+    "tbl_name": "obj_events",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_idem_1",
+    "tbl_name": "obj_idem",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_initiative_projects_1",
+    "tbl_name": "obj_initiative_projects",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_item_labels_1",
+    "tbl_name": "obj_item_labels",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_items_1",
+    "tbl_name": "obj_items",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_links_1",
+    "tbl_name": "obj_links",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_members_1",
+    "tbl_name": "obj_members",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_notifs_1",
+    "tbl_name": "obj_notifs",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_records_1",
+    "tbl_name": "obj_records",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_relations_1",
+    "tbl_name": "obj_relations",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_spaces_1",
+    "tbl_name": "obj_spaces",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_spaces_2",
+    "tbl_name": "obj_spaces",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_spaces_3",
+    "tbl_name": "obj_spaces",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_subs_1",
+    "tbl_name": "obj_subs",
+    "sql": null
+  },
+  {
+    "type": "index",
+    "name": "sqlite_autoindex_obj_terms_1",
+    "tbl_name": "obj_terms",
     "sql": null
   },
   {
@@ -315,13 +639,13 @@
     "type": "table",
     "name": "endpoints",
     "tbl_name": "endpoints",
-    "sql": "CREATE TABLE endpoints (\n    id TEXT PRIMARY KEY,\n    handle TEXT NOT NULL UNIQUE,\n    kind TEXT NOT NULL,\n    harness TEXT,\n    model TEXT,\n    cwd TEXT,\n    parent TEXT,\n    labels TEXT NOT NULL DEFAULT '{}',\n    status_state TEXT,\n    status_note TEXT,\n    token_hash TEXT,\n    connections INTEGER NOT NULL DEFAULT 0,\n    last_seen INTEGER,\n    last_received_at INTEGER,\n    last_received_hop INTEGER,\n    created_at INTEGER NOT NULL,\n    session TEXT,\n    hook_seen INTEGER,\n    hook_ended INTEGER,\n    process TEXT,\n    stop_blocks INTEGER\n  , tree TEXT, parent_ep TEXT, parent_addr TEXT, link_under TEXT, surface TEXT, depth INTEGER, rules TEXT, caps TEXT, title TEXT, reset_at INTEGER, spawned_at INTEGER, peek TEXT, pushes INTEGER, prompts INTEGER, briefed INTEGER, introduced INTEGER, directive_holds INTEGER, harness_session TEXT, harness_origin TEXT, harness_transcript TEXT, title_auto TEXT, title_turn INTEGER, tldr_turn INTEGER, named INTEGER, linked INTEGER, wake TEXT, wakers INTEGER NOT NULL DEFAULT 0, waker_left INTEGER, hibernate TEXT, wake_ref TEXT, hibernated_at INTEGER, wake_tried INTEGER, wake_fails INTEGER NOT NULL DEFAULT 0, wake_note TEXT, wake_eta INTEGER, wake_declined TEXT, declined_message TEXT, declined_from TEXT, hold_ref TEXT, wake_ticket TEXT, wake_tickets TEXT, mail_at INTEGER, revive TEXT)"
+    "sql": "CREATE TABLE endpoints (\n    id TEXT PRIMARY KEY,\n    handle TEXT NOT NULL UNIQUE,\n    kind TEXT NOT NULL,\n    harness TEXT,\n    model TEXT,\n    cwd TEXT,\n    parent TEXT,\n    labels TEXT NOT NULL DEFAULT '{}',\n    status_state TEXT,\n    status_note TEXT,\n    token_hash TEXT,\n    connections INTEGER NOT NULL DEFAULT 0,\n    last_seen INTEGER,\n    last_received_at INTEGER,\n    last_received_hop INTEGER,\n    created_at INTEGER NOT NULL,\n    session TEXT,\n    hook_seen INTEGER,\n    hook_ended INTEGER,\n    process TEXT,\n    stop_blocks INTEGER\n  , tree TEXT, parent_ep TEXT, parent_addr TEXT, link_under TEXT, surface TEXT, depth INTEGER, rules TEXT, caps TEXT, title TEXT, reset_at INTEGER, spawned_at INTEGER, peek TEXT, pushes INTEGER, prompts INTEGER, briefed INTEGER, introduced INTEGER, directive_holds INTEGER, harness_session TEXT, harness_origin TEXT, harness_transcript TEXT, title_auto TEXT, title_turn INTEGER, tldr_turn INTEGER, named INTEGER, linked INTEGER, wake TEXT, wakers INTEGER NOT NULL DEFAULT 0, waker_left INTEGER, hibernate TEXT, wake_ref TEXT, hibernated_at INTEGER, wake_tried INTEGER, wake_fails INTEGER NOT NULL DEFAULT 0, wake_note TEXT, wake_eta INTEGER, wake_declined TEXT, declined_message TEXT, declined_from TEXT, hold_ref TEXT, wake_ticket TEXT, wake_tickets TEXT, mail_at INTEGER, revive TEXT, objective TEXT)"
   },
   {
     "type": "table",
     "name": "grants",
     "tbl_name": "grants",
-    "sql": "CREATE TABLE grants (\n    token_hash TEXT PRIMARY KEY,\n    issuer TEXT NOT NULL,\n    under TEXT NOT NULL,\n    name TEXT,\n    labels TEXT,\n    caps TEXT,\n    groups TEXT,\n    used_by TEXT,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    revoked_at INTEGER,\n    spent_cwd TEXT,\n    title TEXT,\n    bound_process TEXT\n  , peek TEXT, prompt TEXT, spawn INTEGER, no_push INTEGER, handback TEXT, pushed_at INTEGER, steer TEXT, run INTEGER, ended_at INTEGER)"
+    "sql": "CREATE TABLE grants (\n    token_hash TEXT PRIMARY KEY,\n    issuer TEXT NOT NULL,\n    under TEXT NOT NULL,\n    name TEXT,\n    labels TEXT,\n    caps TEXT,\n    groups TEXT,\n    used_by TEXT,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    revoked_at INTEGER,\n    spent_cwd TEXT,\n    title TEXT,\n    bound_process TEXT\n  , peek TEXT, prompt TEXT, spawn INTEGER, no_push INTEGER, handback TEXT, pushed_at INTEGER, steer TEXT, objective TEXT, run INTEGER, ended_at INTEGER)"
   },
   {
     "type": "table",
@@ -345,7 +669,121 @@
     "type": "table",
     "name": "messages",
     "tbl_name": "messages",
-    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT, via TEXT, topic_seq INTEGER)"
+    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT, via TEXT, topic_seq INTEGER, obj TEXT)"
+  },
+  {
+    "type": "table",
+    "name": "obj_asks",
+    "tbl_name": "obj_asks",
+    "sql": "CREATE TABLE obj_asks (message TEXT PRIMARY KEY, item TEXT NOT NULL, comment TEXT NOT NULL, asker TEXT NOT NULL, target TEXT NOT NULL,\n    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)"
+  },
+  {
+    "type": "table",
+    "name": "obj_chat_messages",
+    "tbl_name": "obj_chat_messages",
+    "sql": "CREATE TABLE obj_chat_messages (chat TEXT NOT NULL, seq INTEGER NOT NULL, from_kind TEXT NOT NULL, by TEXT NOT NULL, text TEXT NOT NULL,\n    at INTEGER NOT NULL, PRIMARY KEY (chat, seq))"
+  },
+  {
+    "type": "table",
+    "name": "obj_chats",
+    "tbl_name": "obj_chats",
+    "sql": "CREATE TABLE obj_chats (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, started_by TEXT NOT NULL, harness TEXT, mode TEXT NOT NULL,\n    machine TEXT, source TEXT NOT NULL, endpoint TEXT NOT NULL, endpoint_id TEXT, launch_hash TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, at_seq INTEGER NOT NULL, created_at INTEGER NOT NULL,\n    last_at INTEGER NOT NULL, ended_at INTEGER, purged_at INTEGER)"
+  },
+  {
+    "type": "table",
+    "name": "obj_comments",
+    "tbl_name": "obj_comments",
+    "sql": "CREATE TABLE obj_comments (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,\n    reply_to TEXT, created_at INTEGER NOT NULL, edited_at INTEGER, deleted_at INTEGER, kind TEXT NOT NULL DEFAULT 'comment', error TEXT)"
+  },
+  {
+    "type": "table",
+    "name": "obj_cycle_days",
+    "tbl_name": "obj_cycle_days",
+    "sql": "CREATE TABLE obj_cycle_days (cycle TEXT NOT NULL, date TEXT NOT NULL, points REAL NOT NULL, completed REAL NOT NULL, started REAL NOT NULL,\n    PRIMARY KEY (cycle, date))"
+  },
+  {
+    "type": "table",
+    "name": "obj_events",
+    "tbl_name": "obj_events",
+    "sql": "CREATE TABLE obj_events (space TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, actor TEXT NOT NULL, item TEXT,\n    type TEXT NOT NULL, changes TEXT, record TEXT, summary TEXT NOT NULL, PRIMARY KEY (space, seq))"
+  },
+  {
+    "type": "table",
+    "name": "obj_idem",
+    "tbl_name": "obj_idem",
+    "sql": "CREATE TABLE obj_idem (caller TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL,\n    created_at INTEGER NOT NULL, spaces TEXT, PRIMARY KEY (caller, client_id))"
+  },
+  {
+    "type": "table",
+    "name": "obj_initiative_projects",
+    "tbl_name": "obj_initiative_projects",
+    "sql": "CREATE TABLE obj_initiative_projects (initiative TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (initiative, project))"
+  },
+  {
+    "type": "table",
+    "name": "obj_item_labels",
+    "tbl_name": "obj_item_labels",
+    "sql": "CREATE TABLE obj_item_labels (item TEXT NOT NULL, label TEXT NOT NULL, space TEXT NOT NULL, PRIMARY KEY (item, label))"
+  },
+  {
+    "type": "table",
+    "name": "obj_items",
+    "tbl_name": "obj_items",
+    "sql": "CREATE TABLE obj_items (id TEXT PRIMARY KEY, space TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT, title TEXT NOT NULL,\n    body TEXT NOT NULL, state TEXT, status TEXT, state_cat TEXT NOT NULL, priority INTEGER NOT NULL, prio_rank INTEGER NOT NULL, estimate REAL, due TEXT,\n    start_on TEXT, target_on TEXT, owner TEXT, agent TEXT, creator TEXT NOT NULL, parent TEXT, project TEXT, path TEXT NOT NULL, depth INTEGER NOT NULL,\n    cycle TEXT, milestone TEXT, members TEXT, rank TEXT NOT NULL, ext_key TEXT, last_agent TEXT, health TEXT, health_at INTEGER,\n    r_issues INTEGER NOT NULL DEFAULT 0, r_completed INTEGER NOT NULL DEFAULT 0, r_started INTEGER NOT NULL DEFAULT 0, r_canceled INTEGER NOT NULL DEFAULT 0,\n    p_total REAL NOT NULL DEFAULT 0, p_completed REAL NOT NULL DEFAULT 0, p_started REAL NOT NULL DEFAULT 0, p_canceled REAL NOT NULL DEFAULT 0,\n    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, canceled_at INTEGER, archived_at INTEGER,\n    version INTEGER NOT NULL)"
+  },
+  {
+    "type": "table",
+    "name": "obj_links",
+    "tbl_name": "obj_links",
+    "sql": "CREATE TABLE obj_links (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, url TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,\n    meta TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, removed_at INTEGER)"
+  },
+  {
+    "type": "table",
+    "name": "obj_members",
+    "tbl_name": "obj_members",
+    "sql": "CREATE TABLE obj_members (space TEXT NOT NULL, principal TEXT NOT NULL, role TEXT NOT NULL, tree INTEGER NOT NULL, added_by TEXT NOT NULL,\n    added_at INTEGER NOT NULL, PRIMARY KEY (space, principal))"
+  },
+  {
+    "type": "table",
+    "name": "obj_notifs",
+    "tbl_name": "obj_notifs",
+    "sql": "CREATE TABLE obj_notifs (id TEXT PRIMARY KEY, principal TEXT NOT NULL, space TEXT NOT NULL, item TEXT NOT NULL, event TEXT NOT NULL,\n    seq INTEGER NOT NULL, reason TEXT NOT NULL, actor TEXT NOT NULL, summary TEXT NOT NULL, created_at INTEGER NOT NULL, read_at INTEGER,\n    snoozed_until INTEGER, archived_at INTEGER)"
+  },
+  {
+    "type": "table",
+    "name": "obj_records",
+    "tbl_name": "obj_records",
+    "sql": "CREATE TABLE obj_records (id TEXT PRIMARY KEY, space TEXT, item TEXT, type TEXT NOT NULL, position REAL NOT NULL, data TEXT NOT NULL,\n    created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER)"
+  },
+  {
+    "type": "table",
+    "name": "obj_relations",
+    "tbl_name": "obj_relations",
+    "sql": "CREATE TABLE obj_relations (id TEXT PRIMARY KEY, space TEXT NOT NULL, type TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL,\n    created_by TEXT NOT NULL, created_at INTEGER NOT NULL, removed_at INTEGER)"
+  },
+  {
+    "type": "table",
+    "name": "obj_spaces",
+    "tbl_name": "obj_spaces",
+    "sql": "CREATE TABLE obj_spaces (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL,\n    access TEXT NOT NULL, timezone TEXT NOT NULL, cycles TEXT, settings TEXT NOT NULL, states TEXT NOT NULL, next_number INTEGER NOT NULL, seq INTEGER NOT NULL,\n    checked_on TEXT, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, archived_at INTEGER)"
+  },
+  {
+    "type": "table",
+    "name": "obj_subs",
+    "tbl_name": "obj_subs",
+    "sql": "CREATE TABLE obj_subs (target TEXT NOT NULL, principal TEXT NOT NULL, space TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (target, principal))"
+  },
+  {
+    "type": "table",
+    "name": "obj_terms",
+    "tbl_name": "obj_terms",
+    "sql": "CREATE TABLE obj_terms (space TEXT NOT NULL, term TEXT NOT NULL, item TEXT NOT NULL, title INTEGER NOT NULL, PRIMARY KEY (space, term, item))"
+  },
+  {
+    "type": "table",
+    "name": "obj_wakes",
+    "tbl_name": "obj_wakes",
+    "sql": "CREATE TABLE obj_wakes (item TEXT NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL, reason TEXT NOT NULL, outcome TEXT NOT NULL)"
   },
   {
     "type": "table",

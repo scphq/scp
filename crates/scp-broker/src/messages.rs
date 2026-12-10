@@ -976,6 +976,12 @@ impl Core {
             if let Some(parent_id) = parent.as_ref().and_then(|p| text(p, "id")) {
                 self.store.all("UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL", &[SqlValue::Int(now), string(parent_id), string(from)]).await?;
             }
+            if let Some(parent) = parent.as_ref().filter(|p| {
+                kind == "reply" && text(p, "thread").is_some_and(|t| t.starts_with("obj:"))
+            }) {
+                Box::pin(self.obj_answered(text(parent, "id").unwrap_or_default(), from, body))
+                    .await?;
+            }
             let mut deliveries = Vec::new();
             for recipient in &recipients {
                 let endpoint = text(recipient, "id").ok_or_else(RpcError::internal)?;
@@ -1136,6 +1142,9 @@ impl Core {
             if let Some(object) = envelope.as_object_mut() {
                 object.extend(kin);
             }
+        }
+        if let Some(obj) = text(row, "obj").and_then(|o| serde_json::from_str::<Value>(o).ok()) {
+            envelope["obj"] = obj;
         }
         Ok(envelope)
     }
