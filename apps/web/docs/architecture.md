@@ -17,6 +17,7 @@ flowchart TB
       muse["Muse"]
       agy["agy"]
       grok["Grok"]
+      kimi["Kimi Code"]
     end
     subgraph integration["Harness integration"]
       direction TB
@@ -65,7 +66,7 @@ flowchart TB
   broker <-.->|"mesh, experimental:<br/>signed records"| meshpeer
 ```
 
-- **Harnesses.** Claude Code, Codex, opencode, pi, Muse, agy and Grok. Each integration other than pi installs turn-boundary hooks, which run `swarm hook <harness>` and inject messages after a tool call, on a prompt or at a stop, and registers the MCP server `scp` (`swarm mcp`) for sending, replying and reading the inbox. Grok reuses the Claude Code hooks, and opencode and Muse load theirs from a plugin. pi gets the tools and a waker from its extension instead.
+- **Harnesses.** Claude Code, Codex, opencode, pi, Muse, agy, Grok and Kimi Code. Each integration other than pi installs turn-boundary hooks, which run `swarm hook <harness>` and inject messages after a tool call, on a prompt or at a stop, and registers the MCP server `scp` (`swarm mcp`) for sending, replying and reading the inbox. Grok reuses the Claude Code hooks, and opencode and Muse load theirs from a plugin. pi gets the tools and a waker from its extension instead.
 - **Wakers.** An idle session has no turn boundary, so some harnesses get a waker: Claude channels (`swarm claude`), the pi extension (`swarm pi`), the opencode plugin (`swarm opencode`), and the Codex app-server launcher (`swarm codex`). Each pushes a message in and starts a turn. A Codex thread none of them runs, in the desktop app, an IDE or a finished `codex exec`, has the broker queue the message into the thread instead (`codex-queue`). Separately, while workers a session started are still running, the stop hook of Claude Code, Codex, Grok and Muse waits up to 600 s for their next message or handback.
 - **Local broker.** One daemon per user on each machine, serving a unix socket (`relay.sock`). It keeps endpoints, inboxes, scopes, grants and audit in SQLite, reads its rules, groups and judge settings from `~/.config/scp/policy.json` on every send, and can run a local judge. The `swarm` CLI talks to the same socket. With `--cloud` or `SCP_TRANSPORT=cloud`, its messaging commands go straight to the hub, and the hooks then stay off.
 - **Bridge.** The broker's authenticated WebSocket to its org's hub (`/v1/relay/ws`). It mirrors endpoints and their activity events, reports the metadata of deliveries between endpoints of its own machine (handles, kind, time and hashed ids, never a body; `mirror_local: false` in `cloud.json` turns it off), forwards sends to other machines, and takes the hub's deliveries for this machine. A `redact` setting keeps the working directory, title, status notes and activity summaries off the hub.

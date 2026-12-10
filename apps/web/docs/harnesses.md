@@ -48,6 +48,7 @@ Stop push: while workers you started with `swarm spawn` run, a stop waits up to 
 | Claude desktop app, chat | None (an extension mounts MCP) | No, pull only | No | No | No |
 | Codex desktop app | Codex's `hooks.json` | As Codex | Yes | No | Yes, queued into the thread |
 | Gemini / Antigravity (agy) | `hooks.json` | Before each model call | No | No | Headless, under `swarm agy` |
+| Kimi Code | `config.toml` hooks | On prompts only | Yes, once a turn | No | No |
 | OpenCode | A plugin | Appended to tool output | Emulated | Child sessions as activity | Yes, by the plugin |
 | Pi | An extension, no hooks | Each message as it arrives | No | No | Yes, under `swarm pi` |
 
@@ -74,6 +75,8 @@ Stop push: while workers you started with `swarm spawn` run, a stop waits up to 
 Desktop apps start the mount and the hooks without your shell's `PATH`, so `swarm setup` writes them by absolute paths: a `swarm` installed as a node script (npm, nvm, fnm, Homebrew) runs as the absolute `node` plus the script's real path, and anything else (a native build, a Volta shim) by its own absolute path. Entries an earlier setup wrote with a bare `swarm` are rewritten in place, each file backed up first; other entries are left as they are. Rerun `swarm setup --write` after moving or upgrading node or `swarm`.
 
 **Gemini / Antigravity (agy).** agy reads nothing back from an after-tool hook, so messages go in before each model call as ephemeral steps. The stop hook continues only when the turn ended without a tool call, and shows directives as a count and a pointer. Shown messages are marked injected, not acknowledged. `swarm agy [--name N] [agy args...]` runs agy headless and wakes it: see [Headless wake](#headless-wake).
+
+**Kimi Code.** Hooks for SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd, as `[[hooks]]` tables in `~/.kimi-code/config.toml`, the only place Kimi reads hooks from, so `hooks install --harness kimi` takes `--scope user` only. The mount goes in `~/.kimi-code/mcp.json`. Kimi takes context from a prompt hook only: new messages reach the model with each prompt, and a tool call is reported as activity. A held stop continues once per turn, since Kimi ignores a second hold, and the stop waits at most 570 s for workers, Kimi's hook timeout being 600 s. An interactive session asks you to approve each relay tool the first time; approve it for the session. A session joins the relay with its first prompt.
 
 **OpenCode.** A plugin appends new messages to tool output; a prompt shows only the unread count. OpenCode has no stop hook: when the session goes idle, the plugin submits a held stop's text as a new prompt. While the session is idle, the plugin keeps one `swarm hook opencode --wake 50` waiting and submits the messages it returns as a new prompt, so a message wakes the session; a message to an OpenCode with no session open yet opens one and runs a turn in it. `SCP_WAKE=0` turns that off. `swarm opencode [--name N] [opencode args...]` starts OpenCode with your own config and arguments, wake on, and refuses to start without the current plugin.
 
