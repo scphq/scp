@@ -149,12 +149,8 @@ impl AccountHub {
         }
         self.observed_activity.insert(id.into(), now);
     }
-    pub(super) fn active_at(&self, e: &Endpoint, now: i64) -> i64 {
-        self.active_at_seen(e, now, self.observed_activity.get(&e.id).copied())
-    }
-    /// the activity of `e` had this hub seen it only up to `seen`
-    pub(super) fn active_at_seen(&self, e: &Endpoint, now: i64, seen: Option<i64>) -> i64 {
-        let f = fields(e);
+    /// the activity of `e`, whose fields are `f`, had this hub seen it only up to `seen`
+    pub(super) fn active_at_parsed(e: &Endpoint, f: &Value, now: i64, seen: Option<i64>) -> i64 {
         let mirrored = f["active_at"]
             .as_str()
             .and_then(validation::timestamp)
@@ -170,10 +166,19 @@ impl AccountHub {
         self.historic_seen(e, now, self.observed_activity.get(&e.id).copied())
     }
     pub(super) fn historic_seen(&self, e: &Endpoint, now: i64, seen: Option<i64>) -> bool {
-        e.kind == "agent"
-            && self.limits.cap("historicAfterS").is_some_and(|s| {
-                now.saturating_sub(self.active_at_seen(e, now, seen))
-                    >= i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX)
-            })
+        e.kind == "agent" && self.historic_parsed(e, &fields(e), now, seen)
+    }
+    /// `historic_seen` of an agent, with its fields already parsed
+    pub(super) fn historic_parsed(
+        &self,
+        e: &Endpoint,
+        f: &Value,
+        now: i64,
+        seen: Option<i64>,
+    ) -> bool {
+        self.limits.cap("historicAfterS").is_some_and(|s| {
+            now.saturating_sub(Self::active_at_parsed(e, f, now, seen))
+                >= i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX)
+        })
     }
 }

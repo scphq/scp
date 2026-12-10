@@ -8,7 +8,7 @@ use scp_broker::{
 };
 
 const DAY: i64 = 86_400_000;
-const DEAD: &str = "pid:999999:Thu-Oct-15-10:00:00-2026";
+const DEAD: &str = "pid:4194304:Thu-Oct-15-10:00:00-2026";
 
 async fn fixture() -> (Core, std::path::PathBuf) {
     fixture_with(Limits::default()).await

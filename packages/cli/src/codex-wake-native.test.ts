@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { afterEach, describe, expect, test } from "bun:test"
 import { startBroker } from "@scp-dev/broker"
+import { deadPid } from "@scp-dev/broker/testing"
 import { codexLockPath } from "./codex-queue"
 import { swarmBinary } from "./test-setup"
 
@@ -47,9 +48,9 @@ async function setup() {
   }
   const broker = await startBroker({ dir: join(root, "state"), policyPath: join(root, "policy.json"), idleMs: 0 })
   cleanups.push(() => broker.stop())
-  const lane = broker.core.claim({ handle: "lane", harness: "codex", session: "s1", process: "pid:4242" }, { transient: true }).endpoint
-  broker.core.event(lane.id, { kind: "stop", session_id: THREAD }, { transient: true, process: "pid:4242" })
-  broker.core.setWake(lane.id, "codex-queue", { transient: true, process: "pid:4242" })
+  const lane = broker.core.claim({ handle: "lane", harness: "codex", session: "s1", process: `pid:${deadPid()}` }, { transient: true }).endpoint
+  broker.core.event(lane.id, { kind: "stop", session_id: THREAD }, { transient: true, process: `pid:${deadPid()}` })
+  broker.core.setWake(lane.id, "codex-queue", { transient: true, process: `pid:${deadPid()}` })
   const peer = broker.core.claim({ handle: "peer", harness: "test" }).endpoint
   const log = join(root, "calls.jsonl")
   const env: Record<string, string> = {
@@ -166,7 +167,7 @@ describe.skipIf(!swarmBinary)("codex-wake: the native swarm", () => {
     broker.core.send(peer.id, { to: "lane", body: "hi" })
     const bad = await wake({}, `${THREAD}; open -a Calculator`)
     expect([bad.code, bad.stdout, bad.calls]).toEqual([77, `${JSON.stringify({ declined: "unresumable" })}\n`, []])
-    broker.core.setWake(lane.id, "codex-queue", { transient: true, process: "pid:4242" })
+    broker.core.setWake(lane.id, "codex-queue", { transient: true, process: `pid:${deadPid()}` })
     const bare = await wake({}, THREAD, false)
     expect([bare.code, bare.stdout, bare.stderr, bare.calls]).toEqual([
       1,

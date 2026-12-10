@@ -323,7 +323,12 @@ async fn mirrored_activity_is_clamped_to_now() {
     let h = account.lock().await;
     let rows = h.endpoints().await.unwrap();
     let e = rows.iter().find(|e| e.handle == "future").unwrap();
-    let accepted = h.active_at(e, now + 86_400_000);
+    let accepted = AccountHub::active_at_parsed(
+        e,
+        &validation::fields(e),
+        now + 86_400_000,
+        h.observed_activity.get(&e.id).copied(),
+    );
     assert!(accepted >= now && accepted <= crate::now_ms());
     assert!(!h.historic(e, accepted));
     assert!(h.historic(e, accepted + 1000));

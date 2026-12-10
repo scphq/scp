@@ -46,13 +46,20 @@ impl AccountHub {
                 let unset = json!({});
                 let p = if method == "watch" { &unset } else { p };
                 let rows = self.endpoints().await?;
+                let ids: Vec<String> = rows
+                    .iter()
+                    .filter(|e| e.kind != "system")
+                    .map(|e| e.id.clone())
+                    .collect();
+                let counts = self
+                    .store
+                    .open_delivery_counts(&self.account_id, &ids, crate::now_ms())
+                    .await?;
                 let mut unread = json!({});
                 for e in rows.iter().filter(|e| e.kind != "system") {
-                    let count = self
-                        .store
-                        .open_delivery_count(&self.account_id, &e.id, crate::now_ms())
-                        .await?;
-                    if count > 0 {
+                    if let Some(&count) = counts.get(&e.id)
+                        && count > 0
+                    {
                         unread[self.address(e)] = json!(count);
                     }
                 }

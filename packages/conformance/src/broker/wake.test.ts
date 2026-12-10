@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { deadPid } from "@scp-dev/broker/testing";
 import { waitFor } from "../targets";
 import { brokerSuite } from "./suite";
 import { refusal } from "./wire";
@@ -320,7 +321,7 @@ await wire.close();
       const hook = await broker.hook({
         handle: "lane",
         harness: "codex",
-        process: "pid:999999:conformance",
+        process: `pid:${deadPid()}:conformance`,
         session: "broker-wake",
         harness_session: "thread-1",
       });

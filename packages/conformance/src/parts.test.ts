@@ -10,6 +10,8 @@ import { Wire } from "./wire";
 const PART_VIEWS = 4096;
 const PART_BYTES = 261120;
 const SYNC_ENDPOINTS = 65536;
+/** a broker that links while big holds 6030 rows takes them all in first */
+const LINK_MS = 60000;
 
 type Announcement = { machine: string; endpoints: { address: string; presence: string }[]; full: boolean; sync?: { id: string; part: number; parts: number } };
 type Delivery = { seq: number; endpoint: string; message: { id: string; body: { text: string } } };
@@ -96,7 +98,7 @@ describe.each(targetNames)("%s endpoint lists past one part", (name) => {
     await big.result("subscribe", { after: 0 });
     const fresh = new Machine("fresh", target, token);
     machines.push(fresh);
-    await fresh.start();
+    await fresh.start({ linkMs: LINK_MS });
     const ada = await fresh.claim("ada");
     const seen = await waitFor(
       async () => {
@@ -247,7 +249,7 @@ describe.each(targetNames)(`%s CLI ${PARTS_COMPAT_VERSION} broker and endpoint l
     expect(shown.filter((row) => row.presence === "online")).toHaveLength(30);
     const fresh = new Machine("fresh", target, token, program);
     machines.push(fresh);
-    await fresh.start();
+    await fresh.start({ linkMs: LINK_MS });
     const other = await fresh.claim("other");
     await waitFor(async () => (await peers(other)).some((row) => row.address === "me/linked/probe"), "the small machine on the fresh old broker");
     expect((await peers(other)).filter((row) => row.address.startsWith("me/big/"))).toEqual([]);

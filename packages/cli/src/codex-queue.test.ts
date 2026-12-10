@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { Readable } from "node:stream"
 import { afterEach, describe, expect, test } from "bun:test"
 import { RelayClient, startBroker } from "@scp-dev/broker"
+import { deadPid } from "@scp-dev/broker/testing"
 import { codexLaunch } from "./codex"
 import { codexLockPath, codexOwner, codexThread, codexWakeCommand, ownerOf, type Run } from "./codex-queue"
 import { runHook, subagentIntro } from "./hooks"
@@ -140,9 +141,9 @@ async function wakeSetup() {
   const root = temp()
   const broker = await startBroker({ dir: join(root, "state"), policyPath: join(root, "policy.json"), idleMs: 0 })
   cleanups.push(() => broker.stop())
-  const lane = broker.core.claim({ handle: "lane", harness: "codex", session: "s1", process: "pid:4242" }, { transient: true }).endpoint
-  broker.core.event(lane.id, { kind: "stop", session_id: THREAD }, { transient: true, process: "pid:4242" })
-  broker.core.setWake(lane.id, "codex-queue", { transient: true, process: "pid:4242" })
+  const lane = broker.core.claim({ handle: "lane", harness: "codex", session: "s1", process: `pid:${deadPid()}` }, { transient: true }).endpoint
+  broker.core.event(lane.id, { kind: "stop", session_id: THREAD }, { transient: true, process: `pid:${deadPid()}` })
+  broker.core.setWake(lane.id, "codex-queue", { transient: true, process: `pid:${deadPid()}` })
   const peer = broker.core.claim({ handle: "peer", harness: "test" }).endpoint
   const env: Record<string, string> = { SCP_DIR: join(root, "state"), CODEX_HOME: join(root, "codex") }
   const wake = async (deps: { run: Run; table?: () => PsCommTable | undefined }, ref: string = THREAD) => {
@@ -228,7 +229,7 @@ describe("codex-wake", () => {
     expect(broker.core.whoami(lane.id).wake_failed).toBeUndefined()
     broker.core.send(peer.id, { to: "lane", body: "still too early" })
     expect(broker.core.wakeDue(lane.id, Date.now())).toBeNull()
-    expect(broker.core.setWake(lane.id, "codex-queue", { transient: true, process: "pid:4242" })).toBe(true)
+    expect(broker.core.setWake(lane.id, "codex-queue", { transient: true, process: `pid:${deadPid()}` })).toBe(true)
     expect(broker.core.whoami(lane.id).wake_declined).toBeUndefined()
     expect(broker.core.wakeDue(lane.id, Date.now())).not.toBeNull()
   })
@@ -238,13 +239,13 @@ describe("codex-wake", () => {
     broker.core.send(peer.id, { to: "lane", body: "once" })
     const first = fakeRun()
     await wake({ run: first.run })
-    expect(broker.core.inject(lane.id, { transient: true, process: "pid:4242" }).offered).toEqual([])
+    expect(broker.core.inject(lane.id, { transient: true, process: `pid:${deadPid()}` }).offered).toEqual([])
     broker.core.send(peer.id, { to: "lane", body: "shown by a hook" })
-    const shown = broker.core.inject(lane.id, { transient: true, process: "pid:4242" })
+    const shown = broker.core.inject(lane.id, { transient: true, process: `pid:${deadPid()}` })
     expect(shown.offered).toHaveLength(1)
     broker.core.injected(shown.offered, shown.hold, { endpoint: lane.id, read: shown.offered })
     broker.core.send(peer.id, { to: "lane", body: "held by a hook" })
-    broker.core.inject(lane.id, { transient: true, process: "pid:4242" })
+    broker.core.inject(lane.id, { transient: true, process: `pid:${deadPid()}` })
     const second = fakeRun()
     await wake({ run: second.run })
     expect(second.calls.some((call) => call.bin === "codex")).toBe(false)
@@ -265,9 +266,9 @@ describe("codex-wake", () => {
     const { broker, lane, peer } = await wakeSetup()
     broker.core.send(peer.id, { to: "lane", body: "mid-run" })
     const job = broker.core.wakeDue(lane.id, Date.now())!
-    broker.core.prompted(lane.id, { transient: true, process: "pid:4242" })
+    broker.core.prompted(lane.id, { transient: true, process: `pid:${deadPid()}` })
     expect(broker.core.whoami(lane.id).wake).toBeNull()
-    broker.core.setWake(lane.id, "codex-queue", { transient: true, process: "pid:4242" })
+    broker.core.setWake(lane.id, "codex-queue", { transient: true, process: `pid:${deadPid()}` })
     expect(broker.core.wakeTicketHolder(job.ticket)).toBe(lane.id)
     broker.core.wakeResult(lane.id, { ok: true, ms: 1 })
     expect(broker.core.wakeTicketHolder(job.ticket)).toBeNull()
@@ -279,7 +280,7 @@ describe("codex-wake", () => {
     const { run, calls } = fakeRun()
     expect(await wake({ run }, `${THREAD}; open -a Calculator`)).toEqual({ code: 77, printed: [`${JSON.stringify({ declined: "unresumable" })}\n`] })
     expect(calls).toEqual([])
-    broker.core.setWake(lane.id, "codex-queue", { transient: true, process: "pid:4242" })
+    broker.core.setWake(lane.id, "codex-queue", { transient: true, process: `pid:${deadPid()}` })
     const job = broker.core.wakeDue(lane.id, Date.now())!
     const client = await RelayClient.connect(broker.socket)
     cleanups.push(() => client.close())

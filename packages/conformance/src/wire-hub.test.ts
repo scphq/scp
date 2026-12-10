@@ -844,6 +844,19 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
       const listed = (await observer.result<{ endpoints: Row[] }>("list")).endpoints.map((row) => row.address);
       expect(listed).toContain(`${account}/beta/`);
     });
+  }, 60000);
+
+  test("snapshot counts each endpoint's unread mail by address and leaves out the ones with none", async () => {
+    await fixture(target, async ({ account, connect, bridge }) => {
+      await bridge("beta", [view("one"), view("two"), view("three")]);
+      const client = await connect();
+      await client.hello({ machine: "cloud", claim: { handle: "client", harness: "cli" } });
+      for (const to of ["beta/one", "beta/one", "beta/two"]) await client.result("send", { to, body: "unread" });
+      const observer = await connect();
+      await observer.hello({ observe: true });
+      const { unread } = await observer.result<{ unread: Record<string, number> }>("snapshot", {});
+      expect(unread).toEqual({ [`${account}/beta/one`]: 2, [`${account}/beta/two`]: 1 });
+    });
   });
 
   test("observer can discover machines and list filters but cannot send", async () => {

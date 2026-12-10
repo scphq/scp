@@ -14,11 +14,14 @@ import {
 } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
 import { join, resolve } from "node:path"
+import { deadPid } from "@scp-dev/broker/testing"
 import { swarmBinary } from "./test-setup"
 
 // Runs each scenario on the TypeScript CLI and on the native swarm with a fake claude and ps on PATH and a fake broker on the socket, and
 // compares what each printed, ran, asked the broker and left on disk.
 
+/** the pid of a claude session that is not running: no process can hold it */
+const DEAD = deadPid()
 const ID = "1a2b3c4d"
 const SESSION = `${ID}-0000-4000-8000-000000000001`
 const ID2 = "2b3c4d5e"
@@ -58,12 +61,12 @@ if (command === "stop") {
   entries = entries.filter((e) => e.id !== id);
   console.log("removed " + id);
 } else if (command === "respawn") {
-  Object.assign(entry, { pid: 4242, state: "working", status: "idle" });
+  Object.assign(entry, { pid: ${DEAD}, state: "working", status: "idle" });
   console.log("respawned " + id);
 } else if (command === "--bg") {
   const sessionId = existsSync(root + "/fork") ? readFileSync(root + "/fork", "utf8").trim() : argv[argv.indexOf("--resume") + 1];
   const short = sessionId.slice(0, 8);
-  entries.push({ id: short, sessionId, kind: "background", cwd: process.cwd(), name: "lane", pid: 4242, state: "working", status: "idle" });
+  entries.push({ id: short, sessionId, kind: "background", cwd: process.cwd(), name: "lane", pid: ${DEAD}, state: "working", status: "idle" });
   console.log("backgrounded · " + short);
 } else process.exit(2);
 writeFileSync(file, JSON.stringify(entries));
@@ -106,7 +109,7 @@ const entry = (overrides: Json = {}): Json => ({
   kind: "background",
   name: "lane",
   state: "working",
-  pid: 4242,
+  pid: DEAD,
   status: "idle",
   extra: { kept: [1, 2] },
   ...overrides,
@@ -326,15 +329,15 @@ const session = { sessionId: SESSION, cwd: "<root>/work", name: "lane", handle: 
 const unit = { entries: [entry()], agents: [lead(), agent()], records: { [ID]: mcpConfig() } }
 const stoppedUnit = { ...unit, entries: [stopped()] }
 const longAgo = 1_700_000_000_000
-const helpers = "  4200     1 claude bg-pty-host\n  4242  4200 claude bg-spare\n  4300  4242 node /opt/scp/cli.js mcp\n"
-const bashTool = `${helpers}  4400  4242 /bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1-a.sh 2>/dev/null || true && eval 'bash suite.sh' < /dev/null && pwd -P >| /tmp/c-cwd\n  4401  4400 bash suite.sh\n`
+const helpers = `  4200     1 claude bg-pty-host\n  ${DEAD}  4200 claude bg-spare\n  4300  ${DEAD} node /opt/scp/cli.js mcp\n`
+const bashTool = `${helpers}  4400  ${DEAD} /bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1-a.sh 2>/dev/null || true && eval 'bash suite.sh' < /dev/null && pwd -P >| /tmp/c-cwd\n  4401  4400 bash suite.sh\n`
 const lstart = (ms: number) => {
   const [day, month, date, year, time] = new Date(ms).toString().split(" ")
   return `${day} ${month} ${String(Number(date)).padStart(2)} ${time} ${year}`
 }
 const loop = `while true; do out=$(swarm inbox --wait 50 2>&1); echo "$out"; done`
 const polling = () =>
-  `${helpers}  4500  4242 ${lstart(Date.now() - 1_800_000)}     /bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1-a.sh && eval '${loop}' < /dev/null && pwd -P >| /tmp/claude-ab12-cwd\n  4501  4500 ${lstart(Date.now() - 1000)} node /opt/scp/bin/swarm inbox --wait 50\n`
+  `${helpers}  4500  ${DEAD} ${lstart(Date.now() - 1_800_000)}     /bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1-a.sh && eval '${loop}' < /dev/null && pwd -P >| /tmp/claude-ab12-cwd\n  4501  4500 ${lstart(Date.now() - 1000)} node /opt/scp/bin/swarm inbox --wait 50\n`
 const prune = (...flags: string[]): Step => ({ argv: ["claude", "prune", ...flags] })
 const ls = (...flags: string[]): Step => ({ argv: ["claude", "ls", ...flags] })
 const task: Step = { argv: ["claude-bg-task"] }

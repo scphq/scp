@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -20,6 +20,26 @@ import {
   transcriptTail,
   turnReply,
 } from "./obj-chat"
+
+/** whether a process is gone within a few seconds: no such pid, or a zombie its new parent has not reaped yet */
+async function gone(pid: number): Promise<boolean> {
+  for (let i = 0; i < 150; i++) {
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return true
+    }
+    if (
+      spawnSync("ps", ["-o", "stat=", "-p", String(pid)])
+        .stdout.toString()
+        .trim()
+        .startsWith("Z")
+    )
+      return true
+    await Bun.sleep(20)
+  }
+  return false
+}
 
 const line = (fields: Record<string, unknown>) =>
   JSON.stringify({ scp: 1, event: "chat", chat: "chat_0123456789abcdef", endpoint: "chat-abcdef", token: "tok", ...fields })
@@ -328,7 +348,7 @@ describe("the side-chat launcher's lifetime", () => {
     )
     expect(exit).toBe("broker_lost")
     expect(Date.now() - started).toBeLessThan(15_000)
-    for (const name of ["pid", "stubborn"]) expect(() => process.kill(Number(readFileSync(join(dir, name), "utf8")), 0)).toThrow()
+    for (const name of ["pid", "stubborn"]) expect(await gone(Number(readFileSync(join(dir, name), "utf8")))).toBe(true)
   }, 20_000)
 
   test("stopping a turn kills its whole process group, a descendant that ignores SIGTERM included, after the leader is gone", async () => {
@@ -345,7 +365,6 @@ describe("the side-chat launcher's lifetime", () => {
     for (let i = 0; i < 100 && !existsSync(pidFile); i++) await Bun.sleep(20)
     const pid = Number(readFileSync(pidFile, "utf8"))
     await stopTurn(child, 300)
-    await Bun.sleep(200)
-    expect(() => process.kill(pid, 0)).toThrow()
+    expect(await gone(pid)).toBe(true)
   })
 })

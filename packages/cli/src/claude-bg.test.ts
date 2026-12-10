@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { type BrokerTaskContext, RelayClient, relayDir, startBroker } from "@scp-dev/broker"
+import { deadPid } from "@scp-dev/broker/testing"
 import type { LocalAgent } from "@scp-dev/core"
 import { bgDir } from "./claude"
 import { SELF } from "./term"
@@ -44,6 +45,8 @@ test("SCP_CLAUDE_BG_EVERY_S sets the task's interval in seconds or a duration, e
   for (const bad of ["0", "-1", "soon", "30d"]) expect(claudeBgEveryMs({ SCP_CLAUDE_BG_EVERY_S: bad })).toBe(120_000)
 })
 
+/** the pid of a claude session that is not running: no process can hold it */
+const DEAD = deadPid()
 const id = "1a2b3c4d"
 const sessionId = `${id}-0000-4000-8000-000000000001`
 const now = Date.parse("2030-01-02T00:00:00Z")
@@ -51,16 +54,16 @@ const cleanups: (() => void | Promise<void>)[] = []
 /** a session's process tree with only its helpers: the pty host above it, MCP servers, a hook, and another session's Bash tool shell */
 const helpers = [
   "  4200     1 claude bg-pty-host --bg-pty-host /tmp/d/a.pty.sock 200 50 -- /opt/claude --bg-spare /tmp/d/a.claim",
-  "  4242  4200 claude bg-spare --bg-spare /tmp/d/a.claim.sock",
-  "  4300  4242 node /opt/scp/cli.js mcp --harness claude --channels",
-  "  4301  4242 bun packages/notes/mcp/src/index.ts",
-  "  4302  4242 caffeinate -i -t 300",
-  "  4303  4242 /bin/sh -c /opt/hooks/on-stop.sh",
+  `  ${DEAD}  4200 claude bg-spare --bg-spare /tmp/d/a.claim.sock`,
+  `  4300  ${DEAD} node /opt/scp/cli.js mcp --harness claude --channels`,
+  `  4301  ${DEAD} bun packages/notes/mcp/src/index.ts`,
+  `  4302  ${DEAD} caffeinate -i -t 300`,
+  `  4303  ${DEAD} /bin/sh -c /opt/hooks/on-stop.sh`,
   "  5000  4999 /bin/zsh -c source /home/u/.claude/shell-snapshots/snapshot-zsh-9-b.sh 2>/dev/null || true && eval 'sleep 600'",
   "",
 ].join("\n")
 /** the same tree with a Bash tool command still running under the session */
-const running = `${helpers}  4400  4242 /bin/zsh -c source /home/u/.claude/shell-snapshots/snapshot-zsh-1-a.sh 2>/dev/null || true && eval 'bash suite.sh' < /dev/null && pwd -P >| /tmp/c-cwd
+const running = `${helpers}  4400  ${DEAD} /bin/zsh -c source /home/u/.claude/shell-snapshots/snapshot-zsh-1-a.sh 2>/dev/null || true && eval 'bash suite.sh' < /dev/null && pwd -P >| /tmp/c-cwd
   4401  4400 bash suite.sh
 `
 const loop = `while true; do out=$(swarm inbox --wait 50 2>&1); if echo "$out" | grep -q "relay-message"; then echo "$out"; break; fi; echo "$out" | grep -q "no unread messages" || sleep 10; done`
@@ -72,7 +75,7 @@ const lstart = (ms: number) => {
   return `${day} ${month} ${String(Number(date)).padStart(2)} ${time} ${year}`
 }
 /** the tree with only an inbox poll loop running under the session, waiting on the inbox, started `started` ms ago */
-const pollingSince = (started: number) => `${helpers}  4500  4242 ${lstart(now - started)}     ${shell(loop)}
+const pollingSince = (started: number) => `${helpers}  4500  ${DEAD} ${lstart(now - started)}     ${shell(loop)}
   4501  4500 ${lstart(now - 1000)} node /opt/scp/bin/swarm inbox --wait 50
 `
 /** a loop the turn started after the endpoint's last hook (`agent()` worked an hour ago) */
@@ -120,7 +123,7 @@ const entry = (overrides: Partial<ClaudeEntry> = {}): ClaudeEntry => ({
   kind: "background",
   name: "lane",
   state: "working",
-  pid: 4242,
+  pid: DEAD,
   status: "idle",
   ...overrides,
 })
@@ -191,12 +194,12 @@ if (command === "stop") {
     console.error("cannot respawn " + id);
     process.exit(1);
   }
-  Object.assign(entry, { pid: 4242, state: "working", status: "idle" });
+  Object.assign(entry, { pid: ${DEAD}, state: "working", status: "idle" });
   console.log("respawned " + id);
 } else if (command === "--bg") {
   const sessionId = existsSync(root + "/fork") ? readFileSync(root + "/fork", "utf8").trim() : argv[argv.indexOf("--resume") + 1];
   const id = sessionId.slice(0, 8);
-  entries.push({ id, sessionId, kind: "background", cwd: process.cwd(), name: argv[argv.indexOf("--name") + 1], pid: 4242, state: "working", status: "idle" });
+  entries.push({ id, sessionId, kind: "background", cwd: process.cwd(), name: argv[argv.indexOf("--name") + 1], pid: ${DEAD}, state: "working", status: "idle" });
   console.log("backgrounded · " + id);
 } else process.exit(2);
 writeFileSync(file, JSON.stringify(entries));
@@ -304,11 +307,14 @@ describe("planning", () => {
     ["attached", { attached: new Set([id]) }],
     ["attached", { attached: new Set(["lane"]) }],
     ["the caller's own session", { self: new Set([sessionId]) }],
-    ["the caller's own session", { selfPids: new Set([1, 4242]) }],
+    ["the caller's own session", { selfPids: new Set([1, DEAD]) }],
     ["running a background command", { processes: running }],
     ["running a background command", { processes: running, agents: [agent({ historic: true })] }],
     ["ps failed, so running commands are unknown", { processes: null }],
-    ["running a background command", { processes: `${polling}  4400  4242 /bin/zsh -c source /s/shell-snapshots/snapshot-zsh-2-b.sh && eval 'sleep 900'\n` }],
+    [
+      "running a background command",
+      { processes: `${polling}  4400  ${DEAD} /bin/zsh -c source /s/shell-snapshots/snapshot-zsh-2-b.sh && eval 'sleep 900'\n` },
+    ],
     ["busy", { entries: [entry({ status: "busy" })], processes: running.replace("bash suite.sh' <", `${loop}' <`) }],
     ["polling its inbox, which has unread mail", { agents: [agent({ unread: true, unread_at: new Date(now - 1000).toISOString() })], processes: polling }],
     ["polling its inbox, which has unread mail", { entries: [entry({ status: "busy" })], agents: [agent({ unread: true })], processes: polling }],
@@ -491,11 +497,11 @@ describe("planning", () => {
 })
 
 test("finds a Bash tool command at any depth under a session, never in its helpers or another session", () => {
-  expect(runsCommand(helpers, 4242)).toBe(false)
-  expect(runsCommand(running, 4242)).toBe(true)
-  expect(runsCommand(running.replace("4400  4242", "4400  4301"), 4242)).toBe(true)
+  expect(runsCommand(helpers, DEAD)).toBe(false)
+  expect(runsCommand(running, DEAD)).toBe(true)
+  expect(runsCommand(running.replace(`4400  ${DEAD}`, "4400  4301"), DEAD)).toBe(true)
   expect(runsCommand(running, 4300)).toBe(false)
-  expect(runsCommand("bad line\n4400 4242\n", 4242)).toBe(false)
+  expect(runsCommand(`bad line\n4400 ${DEAD}\n`, DEAD)).toBe(false)
 })
 
 test("tells an inbox poll loop from any command that watches more than mail", () => {
@@ -524,27 +530,27 @@ test("tells an inbox poll loop from any command that watches more than mail", ()
 })
 
 test("finds a session that only polls its inbox, and keeps every other command", () => {
-  const ci = `${helpers}  4400  4242 ${shell("while gh run view 7 | grep -q in_progress; do sleep 60; done")}\n  4401  4400 sleep 60\n`
-  const script = `${helpers}  4400  4242 ${shell("~/tmp/inbox_wait.sh")}\n  4401  4400 /bin/bash /home/u/tmp/inbox_wait.sh\n  4402  4401 node /opt/scp/bin/swarm inbox --wait 50\n`
+  const ci = `${helpers}  4400  ${DEAD} ${shell("while gh run view 7 | grep -q in_progress; do sleep 60; done")}\n  4401  4400 sleep 60\n`
+  const script = `${helpers}  4400  ${DEAD} ${shell("~/tmp/inbox_wait.sh")}\n  4401  4400 /bin/bash /home/u/tmp/inbox_wait.sh\n  4402  4401 node /opt/scp/bin/swarm inbox --wait 50\n`
   const subshell = polling.replace("  4501  4500", `  4502  4500 ${shell(loop)}\n  4501  4502`)
-  expect(onlyPollsInbox(polling, 4242)).toBe(true)
-  expect(onlyPollsInbox(subshell, 4242)).toBe(true)
-  expect(onlyPollsInbox(polling.replace("swarm inbox --wait 50\n", "python3 -c pass\n"), 4242)).toBe(false)
-  expect(onlyPollsInbox(`${polling}  4400  4242 ${shell("bun test")}\n`, 4242)).toBe(false)
-  expect(onlyPollsInbox(ci, 4242)).toBe(false)
-  expect(onlyPollsInbox(script, 4242)).toBe(false)
-  expect(onlyPollsInbox(helpers, 4242)).toBe(false)
-  expect(runsCommand(`${helpers}  4400  4242 /bin/zsh -c -l setopt X && eval 'sleep 9' < /dev/null && pwd -P >| /tmp/claude-e367-cwd\n`, 4242)).toBe(true)
+  expect(onlyPollsInbox(polling, DEAD)).toBe(true)
+  expect(onlyPollsInbox(subshell, DEAD)).toBe(true)
+  expect(onlyPollsInbox(polling.replace("swarm inbox --wait 50\n", "python3 -c pass\n"), DEAD)).toBe(false)
+  expect(onlyPollsInbox(`${polling}  4400  ${DEAD} ${shell("bun test")}\n`, DEAD)).toBe(false)
+  expect(onlyPollsInbox(ci, DEAD)).toBe(false)
+  expect(onlyPollsInbox(script, DEAD)).toBe(false)
+  expect(onlyPollsInbox(helpers, DEAD)).toBe(false)
+  expect(runsCommand(`${helpers}  4400  ${DEAD} /bin/zsh -c -l setopt X && eval 'sleep 9' < /dev/null && pwd -P >| /tmp/claude-e367-cwd\n`, DEAD)).toBe(true)
   expect(plan(input({ processes: polling }))).toMatchObject([{ kind: "stop", id }])
   expect(plan(input({ processes: polling, entries: [entry({ status: "busy" })] }))).toMatchObject([{ kind: "stop", id }])
   expect(plan(input({ processes: polling, agents: [agent({ unread: true })] }))).toMatchObject([{ kind: "keep" }])
   const beside = pollingSince(7_200_000)
-  expect(onlyPollsInbox(beside, 4242)).toBe(true)
+  expect(onlyPollsInbox(beside, DEAD)).toBe(true)
   expect(plan(input({ processes: beside }))).toMatchObject([{ kind: "stop", id }])
   expect(plan(input({ processes: beside, entries: [entry({ status: "busy" })] }))).toMatchObject([{ kind: "keep", reason: "busy" }])
-  expect(plan(input({ processes: polling.replace(/^( {2}4500 {2}4242) .{24}/m, "$1"), entries: [entry({ status: "busy" })] }))).toMatchObject([
-    { kind: "keep", reason: "busy" },
-  ])
+  expect(
+    plan(input({ processes: polling.replace(new RegExp(`^( {2}4500 {2}${DEAD}) .{24}`, "m"), "$1"), entries: [entry({ status: "busy" })] })),
+  ).toMatchObject([{ kind: "keep", reason: "busy" }])
   expect(plan(input({ processes: ci, entries: [entry({ status: "busy" })] }))).toMatchObject([{ kind: "keep", reason: "busy" }])
   expect(plan(input({ processes: ci }))).toMatchObject([{ kind: "keep", reason: "running a background command" }])
 })
@@ -888,7 +894,7 @@ describe("removing on stop in the background task", () => {
     })
     expect(JSON.parse(readFileSync(record, "utf8")).mcpServers.scp.env.SCP_WAKE_TICKET).toBe(ticket)
     expect(readState(f.env, id)?.removedAt).toBeUndefined()
-    expect(JSON.parse(readFileSync(join(f.home, "claude-state.json"), "utf8"))).toMatchObject([{ id, sessionId, name: "lane", cwd: f.home, pid: 4242 }])
+    expect(JSON.parse(readFileSync(join(f.home, "claude-state.json"), "utf8"))).toMatchObject([{ id, sessionId, name: "lane", cwd: f.home, pid: DEAD }])
     f.facts = { ...f.facts, presence: "online", connections: 1, worked_at: new Date(now).toISOString(), mail_at: new Date(now).toISOString() }
     await task.run(f.context)
     expect(f.events.at(-1)).toEqual(["unhibernate", "worker-id"])
@@ -1545,7 +1551,7 @@ describe("broker commands", () => {
     const straySession = `${strayId}-0000-4000-8000-000000000001`
     const stray = await f.connect({
       transient: true,
-      claim: { handle: "w2", harness: "claude-code", session: "s-w2", process: "pid:999998:x" },
+      claim: { handle: "w2", harness: "claude-code", session: "s-w2", process: `pid:${DEAD}:x` },
     })
     await stray.client.request("event", { kind: "stop", session_id: straySession })
     f.save([entry({ cwd: f.home }), entry({ id: strayId, sessionId: straySession, name: "stray", cwd: f.home })])
