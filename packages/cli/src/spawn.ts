@@ -1,6 +1,6 @@
 import { privateDir, relayDir } from "@scp-dev/broker"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import {
   closeSync,
   existsSync,
@@ -28,6 +28,7 @@ import {
   handbackOutput,
   keepLast,
   LIMITS,
+  ObjectivesClient,
   redactSecrets,
   steerNote,
   stripControl,
@@ -68,6 +69,7 @@ import {
   wokeBy,
 } from "./hold"
 import { steerPrompt } from "./hooks"
+import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
@@ -1064,11 +1066,14 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
   const own = processKey(process.pid)
   const bound = own.startsWith(`pid:${process.pid}:`) ? own : undefined
   const prompt = values.peek === undefined ? undefined : spawnPrompt(command)?.slice(0, PEEK.rawChars)
+  let objective: SpawnObjective | undefined
   const walk = runner === undefined ? walkNow() : (JSON.parse(runner) as Walk)
   let grant: Record<string, string>
   let steer: { key?: unknown; parent?: unknown } | undefined
   try {
+    objective = spawnObjective(values, spawnPrompt(command), "issue", process.env)
     const opened = await open("spawn", values as Identity, cwd, false, walk)
+    if (!opened.capabilities?.includes("objectives")) objective = undefined
     if (!opened.bound && walk.unread) {
       opened.client.close()
       throw new RelayUsage(`${CLI_NAME} spawn: ${PS_UNREAD}, or pass --as HANDLE or --human`)
@@ -1076,7 +1081,14 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
     const client = localClient(opened.client, opened.broker, "spawn")
     try {
       values = spawnDefaults(values, command)
-      const params = { ttl_s: SPAWN_GRANT_TTL_S, ...grantParams(values), ...(bound ? { bind_process: bound } : {}), spawn: true, ...(prompt ? { prompt } : {}) }
+      const params = {
+        ttl_s: SPAWN_GRANT_TTL_S,
+        ...grantParams(values),
+        ...(bound ? { bind_process: bound } : {}),
+        spawn: true,
+        ...(prompt ? { prompt } : {}),
+        ...(objective !== undefined ? { objective } : {}),
+      }
       const granted = await client.grant(params)
       grant = granted.env
       steer = granted.steer
@@ -1410,7 +1422,7 @@ async function spawnExit(
     const opened = await open("spawn", values as Identity, cwd, false, walk)
     const client = localClient(opened.client, opened.broker, "spawn")
     try {
-      await client.spawnExit({
+      const exited = await client.spawnExit({
         ...later,
         grant: token,
         code: Math.min(code, 255),
@@ -1420,6 +1432,17 @@ async function spawnExit(
         ...(exits.length ? { exits } : {}),
         ...(started ? {} : { started: false }),
       })
+      if (started && opened.capabilities?.includes("objectives") && values["no-obj"] !== true && process.env.SCP_OBJECTIVES_FLEET !== "0")
+        await fleetHandback(
+          new ObjectivesClient((method, params) => opened.client.request(method, params)),
+          exited,
+          code,
+          output,
+          randomUUID,
+          handedTo.get(token),
+        )
+          .then((item) => item && handedTo.set(token, item))
+          .catch((error) => note(`${CLI_NAME} spawn: could not hand ${name} back onto its item: ${error instanceof Error ? error.message : String(error)}`))
     } finally {
       client.close()
     }
@@ -1429,3 +1452,6 @@ async function spawnExit(
 }
 
 const SPAWN_GRANT_TTL_S = 3600
+
+/** the item each spawn grant's worker was handed back onto, for the hand-backs of its later runs */
+const handedTo = new Map<string, string>()

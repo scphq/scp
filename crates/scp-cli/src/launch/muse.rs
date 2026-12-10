@@ -803,6 +803,7 @@ async fn launch(call: &Call<'_>, args: &[String], env: &Env, cwd: &str, parsed: 
         under: parsed.under.as_deref(),
         resume: parsed.resume.is_some(),
         dir: Some(&dir),
+        objective: None,
     };
     let attribution = attribute("muse", placement, call.env, cwd, &warn).await?;
     let launch = match &attribution {

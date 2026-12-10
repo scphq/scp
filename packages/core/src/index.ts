@@ -165,6 +165,7 @@ export { DO_SQL_LIMITS, doSql, type SqlStats } from "./do-sql"
 export { utf8Bytes } from "./utf8"
 
 export * from "./mcp-tools"
+export * from "./obj-text"
 
 export * from "./runner"
 export * from "./topics"

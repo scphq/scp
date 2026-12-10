@@ -838,6 +838,9 @@ pub fn run(origin: u64, argv: &[String], caller: Caller) -> io::Result<()> {
     if args.iter().any(|a| a == "--cowork-only") && !cowork_live(&env) {
         return Ok(());
     }
+    if env.get("SCP_OBJ_CHAT").is_some_and(|chat| !chat.is_empty()) {
+        return Ok(());
+    }
     let agy = args.first().is_some_and(|a| a == "agy");
     let ends = deadline_override(&env).map_or_else(
         || hook_ends(agy, origin, now()),

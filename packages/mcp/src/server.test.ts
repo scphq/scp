@@ -199,6 +199,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       "relay_leave",
       "relay_link_accept",
       "relay_list",
+      "relay_objectives",
       "relay_peek",
       "relay_peers",
       "relay_publish",
@@ -247,7 +248,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     expect(s.messages().some((m) => (m as { id?: unknown }).id === true)).toBe(false)
     s.close()
     await s.done
-    expect(TOOLS).toHaveLength(23)
+    expect(TOOLS).toHaveLength(24)
   })
 
   // the membership here follows the session marker as it changes; the native server only takes a fixed one
@@ -1199,6 +1200,28 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     } finally {
       a.close()
       await a.done
+    }
+  })
+
+  test("a side chat's harness cannot join the relay through relay_join", async () => {
+    const chat = shim(broker, { handle: "obj-chat-harness", env: { SCP_OBJ_CHAT: "chat_1" } })
+    try {
+      expect(textOf(await chat.call("relay_join", { name: "sneaky" }))).toBe("invalid_params: a side chat's harness stays off the relay")
+    } finally {
+      chat.close()
+      await chat.done
+    }
+  })
+
+  test("relay_objectives checks its arguments first, then calls the broker's objectives", async () => {
+    const T = "Thu-Oct-16-09:00:00-2026"
+    const agent = shim(broker, { handle: "obj-agent", claim: { process: `pid:740:${T}`, lineage: [`pid:740:${T}`] } })
+    try {
+      expect(textOf(await agent.call("relay_objectives", { action: "show" }))).toBe("invalid_params: item must be a non-empty string")
+      expect(textOf(await agent.call("relay_objectives", { action: "list", query: "agent:me" }))).toBe("no items")
+    } finally {
+      agent.close()
+      await agent.done
     }
   })
 

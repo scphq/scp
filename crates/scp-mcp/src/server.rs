@@ -328,6 +328,8 @@ struct Shim {
     connecting: RefCell<Option<Opening>>,
     token: RefCell<Option<String>>,
     me: RefCell<Option<Value>>,
+    /// what the broker said it serves in its last hello
+    served: RefCell<Vec<String>>,
     announced: Cell<bool>,
     initialized: Cell<bool>,
     channel_client: Cell<bool>,
@@ -545,6 +547,15 @@ impl Shim {
                 *self.token.borrow_mut() = Some(js(Some(token)));
             }
             *self.me.borrow_mut() = get(&hello, "endpoint").filter(|e| !e.is_null()).cloned();
+            *self.served.borrow_mut() = get(&hello, "capabilities")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             if !self.announced.get() {
                 next.request("status", json!({ "state": "working" }))
                     .await?;
@@ -980,6 +991,16 @@ impl Shim {
                 Ok(text(&status_text(&view), false))
             }
             "relay_join" => {
+                if self
+                    .options
+                    .env
+                    .get("SCP_OBJ_CHAT")
+                    .is_some_and(|chat| !chat.is_empty())
+                {
+                    return Err(
+                        ToolInputError("a side chat's harness stays off the relay".into()).into(),
+                    );
+                }
                 let name = str_arg(args, "name", false)?.filter(|n| !n.is_empty());
                 let under = str_arg(args, "under", false)?.filter(|u| !u.is_empty());
                 let current = self
@@ -1089,6 +1110,26 @@ impl Shim {
                 }
                 let result = self.call("group", Value::Object(params)).await?;
                 Ok(text(&group_text(&result), false))
+            }
+            "relay_objectives" => {
+                let (method, params) = crate::objectives::obj_tool_call(args, &mut client_id)?;
+                self.ensure().await?;
+                if !self.served.borrow().iter().any(|c| c == "objectives") {
+                    return Err(CallError::relay(
+                        "unavailable",
+                        "the relay broker serves no objectives: update it",
+                    )
+                    .into());
+                }
+                let result = crate::obj_client::with_objectives(
+                    |method, params| async move { self.call(&method, params).await },
+                    |client| async move { client.call_raw(method, params).await },
+                )
+                .await
+                .map_err(crate::obj_client::call_error)?;
+                let lines = crate::objectives::obj_lines(method, &result);
+                let structured = Value::Object(result.as_object().cloned().unwrap_or_default());
+                Ok(text(&lines.join("\n"), false).with(structured))
             }
             "relay_publish" => {
                 let mut params = Map::new();
@@ -1684,6 +1725,7 @@ where
         connecting: RefCell::new(None),
         token: RefCell::new(None),
         me: RefCell::new(None),
+        served: RefCell::new(Vec::new()),
         announced: Cell::new(false),
         initialized: Cell::new(false),
         channel_client: Cell::new(false),
@@ -1939,7 +1981,7 @@ mod tests {
         ));
         assert_eq!(out[0]["result"]["protocolVersion"], MCP_PROTOCOLS[0]);
         assert_eq!(out[0]["result"]["instructions"], INSTRUCTIONS.as_str());
-        assert_eq!(out[1]["result"]["tools"].as_array().map(Vec::len), Some(22));
+        assert_eq!(out[1]["result"]["tools"].as_array().map(Vec::len), Some(23));
         assert_eq!(out[2]["error"]["message"], "unknown tool \"relay_spawn\"");
         let by_id = |id: i64| {
             out.iter()

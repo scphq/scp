@@ -1101,6 +1101,7 @@ async fn launch(
         under: parsed.under.as_deref(),
         resume,
         dir: None,
+        objective: None,
     };
     let warn = |line: &str| term::err(line);
     let attribution = attribute("codex", placement, call.env, cwd, &warn).await?;

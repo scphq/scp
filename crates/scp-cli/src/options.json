@@ -248,6 +248,154 @@
     },
     "unmute": {
       "type": "boolean"
+    },
+    "obj": {
+      "type": "string"
+    },
+    "obj-kind": {
+      "type": "string"
+    },
+    "no-obj": {
+      "type": "boolean"
+    },
+    "roster": {
+      "type": "string"
+    },
+    "roster-space": {
+      "type": "string"
+    },
+    "repo": {
+      "type": "string",
+      "multiple": true
+    },
+    "apply": {
+      "type": "boolean"
+    },
+    "fresh": {
+      "type": "boolean"
+    },
+    "pr-source": {
+      "type": "string"
+    },
+    "once": {
+      "type": "boolean"
+    },
+    "interval": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string"
+    },
+    "space": {
+      "type": "string"
+    },
+    "state": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "prio": {
+      "type": "string"
+    },
+    "estimate": {
+      "type": "string"
+    },
+    "due": {
+      "type": "string"
+    },
+    "start": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "owner": {
+      "type": "string"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "cycle": {
+      "type": "string"
+    },
+    "body": {
+      "type": "string"
+    },
+    "view": {
+      "type": "string"
+    },
+    "cursor": {
+      "type": "string"
+    },
+    "release": {
+      "type": "boolean"
+    },
+    "steal": {
+      "type": "boolean"
+    },
+    "if-version": {
+      "type": "string"
+    },
+    "comments": {
+      "type": "boolean"
+    },
+    "links": {
+      "type": "boolean"
+    },
+    "events": {
+      "type": "boolean"
+    },
+    "children": {
+      "type": "boolean"
+    },
+    "canceled": {
+      "type": "boolean"
+    },
+    "comment": {
+      "type": "string"
+    },
+    "blocks": {
+      "type": "string"
+    },
+    "blocked-by": {
+      "type": "string"
+    },
+    "related": {
+      "type": "string"
+    },
+    "duplicate": {
+      "type": "string"
+    },
+    "health": {
+      "type": "string"
+    },
+    "off": {
+      "type": "boolean"
+    },
+    "unread": {
+      "type": "boolean"
+    },
+    "read": {
+      "type": "string"
+    },
+    "read-all": {
+      "type": "boolean"
+    },
+    "access": {
+      "type": "string"
+    },
+    "timezone": {
+      "type": "string"
+    },
+    "org": {
+      "type": "boolean"
+    },
+    "archived": {
+      "type": "boolean"
+    },
+    "role": {
+      "type": "string"
     }
   },
   "verb_options": {
@@ -600,6 +748,262 @@
       "cloud",
       "machine"
     ],
+    "obj": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "kind",
+      "space",
+      "state",
+      "status",
+      "prio",
+      "estimate",
+      "due",
+      "start",
+      "target",
+      "owner",
+      "agent",
+      "parent",
+      "cycle",
+      "label",
+      "body",
+      "view",
+      "cursor",
+      "release",
+      "steal",
+      "if-version",
+      "comments",
+      "links",
+      "events",
+      "children",
+      "canceled",
+      "comment",
+      "blocks",
+      "blocked-by",
+      "related",
+      "duplicate",
+      "health",
+      "off",
+      "unread",
+      "read",
+      "read-all",
+      "access",
+      "timezone",
+      "org",
+      "archived",
+      "role",
+      "roster",
+      "roster-space",
+      "repo",
+      "apply",
+      "fresh",
+      "pr-source",
+      "once",
+      "interval",
+      "name",
+      "title",
+      "limit",
+      "all",
+      "rm",
+      "reply-to",
+      "tree",
+      "label"
+    ],
+    "space": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "kind",
+      "space",
+      "state",
+      "status",
+      "prio",
+      "estimate",
+      "due",
+      "start",
+      "target",
+      "owner",
+      "agent",
+      "parent",
+      "cycle",
+      "label",
+      "body",
+      "view",
+      "cursor",
+      "release",
+      "steal",
+      "if-version",
+      "comments",
+      "links",
+      "events",
+      "children",
+      "canceled",
+      "comment",
+      "blocks",
+      "blocked-by",
+      "related",
+      "duplicate",
+      "health",
+      "off",
+      "unread",
+      "read",
+      "read-all",
+      "access",
+      "timezone",
+      "org",
+      "archived",
+      "role",
+      "roster",
+      "roster-space",
+      "repo",
+      "apply",
+      "fresh",
+      "pr-source",
+      "once",
+      "interval",
+      "name",
+      "title",
+      "limit",
+      "all",
+      "rm",
+      "reply-to",
+      "tree",
+      "label"
+    ],
+    "initiative": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "kind",
+      "space",
+      "state",
+      "status",
+      "prio",
+      "estimate",
+      "due",
+      "start",
+      "target",
+      "owner",
+      "agent",
+      "parent",
+      "cycle",
+      "label",
+      "body",
+      "view",
+      "cursor",
+      "release",
+      "steal",
+      "if-version",
+      "comments",
+      "links",
+      "events",
+      "children",
+      "canceled",
+      "comment",
+      "blocks",
+      "blocked-by",
+      "related",
+      "duplicate",
+      "health",
+      "off",
+      "unread",
+      "read",
+      "read-all",
+      "access",
+      "timezone",
+      "org",
+      "archived",
+      "role",
+      "roster",
+      "roster-space",
+      "repo",
+      "apply",
+      "fresh",
+      "pr-source",
+      "once",
+      "interval",
+      "name",
+      "title",
+      "limit",
+      "all",
+      "rm",
+      "reply-to",
+      "tree",
+      "label"
+    ],
+    "cycle": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "kind",
+      "space",
+      "state",
+      "status",
+      "prio",
+      "estimate",
+      "due",
+      "start",
+      "target",
+      "owner",
+      "agent",
+      "parent",
+      "cycle",
+      "label",
+      "body",
+      "view",
+      "cursor",
+      "release",
+      "steal",
+      "if-version",
+      "comments",
+      "links",
+      "events",
+      "children",
+      "canceled",
+      "comment",
+      "blocks",
+      "blocked-by",
+      "related",
+      "duplicate",
+      "health",
+      "off",
+      "unread",
+      "read",
+      "read-all",
+      "access",
+      "timezone",
+      "org",
+      "archived",
+      "role",
+      "roster",
+      "roster-space",
+      "repo",
+      "apply",
+      "fresh",
+      "pr-source",
+      "once",
+      "interval",
+      "name",
+      "title",
+      "limit",
+      "all",
+      "rm",
+      "reply-to",
+      "tree",
+      "label"
+    ],
     "pub": [
       "as",
       "harness",
@@ -650,7 +1054,10 @@
       "via",
       "idle",
       "durable",
-      "no-durable"
+      "no-durable",
+      "obj",
+      "obj-kind",
+      "no-obj"
     ],
     "peers": [
       "as",

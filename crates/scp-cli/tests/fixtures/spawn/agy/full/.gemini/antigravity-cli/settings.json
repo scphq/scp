@@ -21,6 +21,7 @@
       "mcp(scp/relay_publish)",
       "mcp(scp/relay_subscribe)",
       "mcp(scp/relay_topics)",
+      "mcp(scp/relay_objectives)",
       "mcp(scp/relay_peers)",
       "mcp(scp/relay_peek)",
       "mcp(scp/relay_set_peek)",

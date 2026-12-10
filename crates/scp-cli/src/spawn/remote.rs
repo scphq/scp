@@ -35,7 +35,7 @@ const VIA_FLAGS: [&str; 8] = [
     "as", "harness", "name", "title", "labels", "bg", "json", "via",
 ];
 /// the flags of a grant, which a worker linked under an agent on another machine runs without
-const GRANT_FLAGS: [&str; 15] = [
+const GRANT_FLAGS: [&str; 17] = [
     "scope",
     "rules",
     "in",
@@ -51,6 +51,8 @@ const GRANT_FLAGS: [&str; 15] = [
     "as",
     "human",
     "harness",
+    "obj",
+    "obj-kind",
 ];
 
 /// `$SCP_RUNNERS_FILE`, else runners.json beside the policy file

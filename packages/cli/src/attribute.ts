@@ -2,6 +2,7 @@ import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@s
 import { CLI_NAME, isLocalUser, RelayError, validHandle, withoutLocal } from "@scp-dev/core"
 import { RelayUsage, spawnEnvironment, startDaemon, terminalAttached, type Walk, walkNow } from "./common"
 import { CODEX_THREAD, codexShell } from "./identity"
+import type { SpawnObjective } from "./obj-fleet"
 
 type Env = Record<string, string | undefined>
 
@@ -46,7 +47,15 @@ const ROOT: Attribution = { env: {} }
  */
 export async function attribute(
   launcher: string,
-  opts: { name?: string | undefined; root?: boolean | undefined; under?: string | undefined; resume?: boolean | undefined; dir?: string | undefined },
+  opts: {
+    name?: string | undefined
+    root?: boolean | undefined
+    under?: string | undefined
+    resume?: boolean | undefined
+    dir?: string | undefined
+    /** the item a background lane's grant maps it to, as `spawnObjective` makes it */
+    objective?: SpawnObjective | undefined
+  },
   env: Env,
   cwd: string,
   warn: (line: string) => void,
@@ -156,7 +165,8 @@ export async function attribute(
       caller = undefined
       return undefined
     }
-    const { env: granted } = await client.grant(opts.name !== undefined ? { name: opts.name } : {})
+    const objective = opts.objective !== undefined && bound.capabilities?.includes("objectives") ? { objective: opts.objective } : {}
+    const { env: granted } = await client.grant({ ...(opts.name !== undefined ? { name: opts.name } : {}), ...objective })
     return { env: granted, parent: caller }
   }
   try {

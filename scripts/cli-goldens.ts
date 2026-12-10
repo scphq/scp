@@ -2,6 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseArgs } from "node:util";
 import { OPTIONS, RelayUsage, type Values } from "../packages/cli/src/common";
 import { hookClient } from "../packages/cli/src/hooks";
 import {
@@ -19,6 +20,13 @@ import {
   VERB_OPTIONS,
   VERBS,
 } from "../packages/cli/src/main";
+import { ObjectivesClient } from "../packages/core/src/obj-client";
+import { objContextText, objEventLine, objLines } from "../packages/core/src/obj-text";
+import { handbackLinks, handbackOps, spawnObjective } from "../packages/cli/src/obj-fleet";
+import { applyImport, planImport, planLines } from "../packages/cli/src/obj-import";
+import { type GhPr, prMeta, prSignal } from "../packages/cli/src/obj-prs";
+import { ObjMock } from "./obj-golden-home";
+import { objCall, type ObjVerb, resolveObjCall } from "../packages/cli/src/objectives";
 import { printTable } from "../packages/cli/src/term";
 import { topicCall, topicLines } from "../packages/cli/src/topics";
 
@@ -28,6 +36,7 @@ const PARSE_FILE = join(root, "crates/scp-cli/tests/fixtures/parse.json");
 const FLEET_FILE = join(root, "crates/scp-cli/tests/fixtures/fleet.json");
 const CLAUDE_BG_FILE = join(root, "crates/scp-cli/tests/fixtures/claude-bg.json");
 const SCOPE_FILE = join(root, "crates/scp-cli/tests/fixtures/scope.json");
+const OBJ_FILE = join(root, "crates/scp-cli/tests/fixtures/obj.json");
 
 /** whole command lines after `swarm`; each runs through hoisting, util.parseArgs under Node and the verb's allowed flags */
 const CASES: string[][] = [
@@ -105,6 +114,15 @@ const CASES: string[][] = [
   ["set-peek", "on", "--all"],
   ["spawn-env", "--json"],
   ["spawn-env", "--title", "a b", "--scope", "tree", "--group", "g", "--ttl", "1h", "--under", "local/x"],
+  ["obj", "new", "fix it", "--space", "local/scp", "--prio", "high", "--label", "a,b", "--json"],
+  ["obj", "ls", "state:todo", "agent:me", "--view", "my", "--limit", "5"],
+  ["obj", "set", "SCP-1", "--if-version", "3", "--as", "w"],
+  ["obj", "close", "SCP-1", "--canceled", "--comment", "dup"],
+  ["obj", "inbox", "--read-all", "--unread"],
+  ["obj", "new", "x", "--bogus"],
+  ["space", "member", "local/scp", "local/w", "--role", "guest", "--tree"],
+  ["initiative", "link", "SCP-1", "SCP-2", "--rm"],
+  ["cycle", "new", "local/scp", "2026-12-14", "2026-12-27", "--name", "c1"],
 ];
 
 const NODE_PARSE = `
@@ -518,6 +536,487 @@ function claudeBgGoldens(): string {
   return run.stdout;
 }
 
+/** argv after swarm for the objectives goldens: each is parsed as the CLI parses it, then built by `objCall` */
+const OBJ_CASES: string[][] = [
+  ["obj"],
+  ["obj", "ls", "state:todo,in_progress", "agent:me", "--view", "decisions", "--limit", "20", "--cursor", "c", "--all"],
+  ["obj", "ls", "--limit", "x"],
+  [
+    "obj",
+    "new",
+    "fix the parser",
+    "--space",
+    "local/scp",
+    "--prio",
+    "High",
+    "--label",
+    " bug , cli,",
+    "--due",
+    "2026-12-24",
+    "--estimate",
+    "1.50",
+    "--owner",
+    "me",
+    "--state",
+    "todo",
+  ],
+  ["obj", "new", "child", "--parent", "SCP-1", "--kind", "project", "--status", "planned", "--start", "none", "--target", "2027-01-01"],
+  ["obj", "new", "x", "--parent", "SCP-1", "--status", "planned"],
+  ["obj", "new", "x"],
+  ["obj", "new", "x", "--space", ""],
+  ["obj", "new", "x", "--parent", "SCP-1", "--kind", "initiative"],
+  ["obj", "new", "x", "--space", "s", "--kind", "epic"],
+  ["obj", "new", "x", "--space", "s", "--prio", "constructor"],
+  ["obj", "new", "x", "--space", "s", "--prio", "5"],
+  ["obj", "new", "x", "--space", "s", "--due", "2026-1-1"],
+  ["obj", "new", "x", "--space", "s", "--estimate", "1234567"],
+  ["obj", "new", "x", "--space", "s", "--estimate", "none", "--label", "none", "--agent", "none", "--cycle", "current"],
+  ["obj", "new", "x", "--space", "s", "--health", "on_track"],
+  ["obj", "new", "x", "y", "--space", "s"],
+  ["obj", "show", "SCP-1", "--links", "--comments", "--events", "--children"],
+  ["obj", "show"],
+  ["obj", "claim", "SCP-1", "--release"],
+  ["obj", "claim", "SCP-1", "--steal"],
+  ["obj", "claim", "SCP-1", "--release", "--steal"],
+  ["obj", "set", "SCP-1", "--prio", "0", "--title", "", "--if-version", "4"],
+  ["obj", "set", "SCP-1"],
+  ["obj", "set", "SCP-1", "--if-version=-1", "--state", "todo"],
+  ["obj", "mv", "SCP-1", "in_review"],
+  ["obj", "mv", "SCP-1"],
+  ["obj", "close", "SCP-1"],
+  ["obj", "close", "SCP-1", "--comment", "shipped in v1.2"],
+  ["obj", "comment", "SCP-1", "done in #12", "--reply-to", "cmt_1"],
+  ["obj", "comment", "SCP-1", "x", "--reply-to", ""],
+  ["obj", "link", "SCP-1", "https://github.com/a/b/pull/7"],
+  ["obj", "link", "SCP-1", "https://github.com/a/b/commit/abcdef0123"],
+  ["obj", "link", "SCP-1", "https://github.com/a/b/releases/tag/v1.0.0", "--title", "v1"],
+  ["obj", "link", "SCP-1", "https://github.com/a/b/commit/abc"],
+  ["obj", "link", "SCP-1", "scp:branch/main", "--kind", "doc"],
+  ["obj", "link", "SCP-1", "ftp://x"],
+  ["obj", "link", "SCP-1", "https://a b"],
+  ["obj", "link", "SCP-1", "https://x", "--kind", "video"],
+  ["obj", "link", "SCP-1", "--blocks", "SCP-2"],
+  ["obj", "link", "SCP-1", "--blocked-by", "SCP-2"],
+  ["obj", "link", "SCP-1", "--duplicate", "SCP-2", "--related", "SCP-3"],
+  ["obj", "link", "SCP-1", "--related", "SCP-2", "--title", "t"],
+  ["obj", "unlink", "lnk_1"],
+  ["obj", "unlink", "rel_1"],
+  ["obj", "unlink", "SCP-1"],
+  ["obj", "update", "SCP-2", "slipping", "--health", "at_risk"],
+  ["obj", "update", "SCP-2", "x"],
+  ["obj", "update", "SCP-2", "x", "--health", "great"],
+  ["obj", "watch"],
+  ["obj", "watch", "local/scp"],
+  ["obj", "watch", "scp"],
+  ["obj", "watch", "SCP-3"],
+  ["obj", "watch", "local/scp/core"],
+  ["obj", "sub", "SCP-3", "--off"],
+  ["obj", "sub", "acme/scp"],
+  ["obj", "inbox"],
+  ["obj", "inbox", "--unread", "--limit", "5"],
+  ["obj", "inbox", "--read", "ntf_1,,ntf_2"],
+  ["obj", "inbox", "--read", "ntf_1", "--read-all"],
+  ["obj", "inbox", "--read-all"],
+  ["obj", "frobnicate"],
+  ["space"],
+  ["space", "ls", "--all"],
+  ["space", "show", "local/scp"],
+  ["space", "new", "scp", "SCP", "--name", "SCP", "--access", "org_read", "--timezone", "Europe/Berlin", "--body", "d", "--org"],
+  ["space", "new", "Scp", "SCP"],
+  ["space", "new", "scp", "Scp"],
+  ["space", "new", "scp", "ABCDEFGHIJK"],
+  ["space", "new", "scp", "SCP", "--access", "public"],
+  ["space", "set", "local/scp", "--archived"],
+  ["space", "set", "local/scp"],
+  ["space", "member", "local/scp", "local/w"],
+  ["space", "member", "local/scp", "local/w", "--rm"],
+  ["space", "member", "local/scp", "local/w", "--rm", "--tree"],
+  ["space", "member", "local/scp", "local/w", "--role", "owner"],
+  ["initiative", "ls", "status:in_progress", "--space", "local/scp"],
+  ["initiative", "new", "Rust port", "--space", "local/scp", "--target", "2027-01-31", "--status", "in_progress"],
+  ["initiative", "new", "Rust port"],
+  ["initiative", "show", "SCP-1"],
+  ["initiative", "set", "SCP-1", "--prio", "urgent"],
+  ["initiative", "set", "SCP-1"],
+  ["initiative", "link", "SCP-1", "SCP-4"],
+  ["initiative", "link", "SCP-1", "SCP-4", "--rm"],
+  ["initiative", "new", "x", "--space", "s", "--state", "todo"],
+  ["cycle", "ls", "local/scp"],
+  ["cycle", "ls"],
+  ["cycle", "new", "local/scp", "2026-12-14", "2026-12-27"],
+  ["cycle", "new", "local/scp", "2026-12-14", "soon"],
+  ["cycle", "add", "SCP-9", "current"],
+  ["cycle", "add", "SCP-9", "none"],
+  ["cycle", "show", "cyc_1"],
+  ["obj", "set", "SCP-1", "--cycle", "next"],
+  ["obj", "show", "SCP-1", "--links"],
+  ["obj", "wake", "SCP-7"],
+  ["obj", "wake", "SCP-7", "the review asked for a test", "--fresh"],
+  ["obj", "wake"],
+  ["obj", "wake", "SCP-7", "a", "b"],
+  ["obj", "new", "x", "--space", "s", "--fresh"],
+];
+
+/** calls that read before they send: the scripted answers each read gets, in order */
+const OBJ_RESOLVE_CASES: { argv: string[]; answers: unknown[] }[] = [
+  { argv: ["initiative", "link", "SCP-1", "SCP-4"], answers: [{ id: "obj_p", initiatives: ["obj_x"], version: 7 }, { id: "obj_i" }] },
+  { argv: ["initiative", "link", "SCP-1", "SCP-4", "--rm"], answers: [{ id: "obj_p", initiatives: ["obj_x", "obj_i"], version: 2 }, { id: "obj_i" }] },
+  { argv: ["initiative", "link", "SCP-1", "SCP-4"], answers: [{ id: "obj_p" }, {}] },
+  { argv: ["obj", "close", "SCP-2"], answers: [{ kind: "project" }] },
+  { argv: ["obj", "close", "SCP-2", "--canceled", "--comment", "dropped"], answers: [{ kind: "initiative" }] },
+  { argv: ["obj", "close", "SCP-3"], answers: [{ kind: "issue" }] },
+  {
+    argv: ["cycle", "add", "SCP-9", "current"],
+    answers: [
+      { space: "local/scp" },
+      {
+        records: [
+          { id: "cyc_1", status: "past" },
+          { id: "cyc_2", status: "current" },
+        ],
+      },
+    ],
+  },
+  {
+    argv: ["obj", "set", "SCP-9", "--cycle", "next"],
+    answers: [
+      { space: "local/scp" },
+      {
+        records: [
+          { id: "cyc_4", status: "upcoming", starts_on: "2027-01-11" },
+          { id: "cyc_3", status: "upcoming", starts_on: "2026-12-28" },
+        ],
+      },
+    ],
+  },
+  { argv: ["obj", "new", "x", "--space", "local/scp", "--cycle", "current"], answers: [{ records: [{ id: "cyc_2", status: "current" }] }] },
+  { argv: ["obj", "new", "x", "--parent", "SCP-1", "--cycle", "next"], answers: [{ space: "local/scp" }, { records: [] }] },
+  {
+    argv: ["cycle", "add", "SCP-9", "current"],
+    answers: [
+      { space: "local/scp" },
+      { records: [{ id: "cyc_1", status: "past" }], cursor: "p2" },
+      { records: [{ id: "cyc_2", status: "current" }], cursor: "p3" },
+    ],
+  },
+  {
+    argv: ["cycle", "add", "SCP-9", "next"],
+    answers: [
+      { space: "local/scp" },
+      { records: [{ id: "cyc_5", status: "upcoming", starts_on: "2027-02-01" }], cursor: "p2" },
+      { records: [{ id: "cyc_4", status: "upcoming", starts_on: "2027-01-18" }], cursor: null },
+    ],
+  },
+];
+
+/** what a spawn's grant asks for and what its hand-back writes, for the native spawn */
+function objFleetGoldens() {
+  const objectives = [
+    { values: {}, prompt: "fix the parser\nthen test", kind: "issue", env: {} },
+    { values: {}, prompt: "   ", kind: "issue", env: {} },
+    { values: {}, prompt: `use ghp_${"A1b2C3d4".repeat(5)} to push`, kind: "issue", env: {} },
+    { values: {}, kind: "project", env: {} },
+    { values: { obj: "SCP-4" }, prompt: "p", kind: "issue", env: {} },
+    { values: { obj: "SCP-4", "obj-kind": "project" }, prompt: "p", kind: "issue", env: {} },
+    { values: { obj: "SCP-4", "obj-kind": "assign" }, prompt: "p", kind: "issue", env: {} },
+    { values: { "obj-kind": "assign" }, kind: "issue", env: {} },
+    { values: { "obj-kind": "epic" }, kind: "issue", env: {} },
+    { values: { obj: "" }, kind: "issue", env: {} },
+    { values: { "no-obj": true }, kind: "issue", env: {} },
+    { values: { "no-obj": true, obj: "SCP-1" }, kind: "issue", env: {} },
+    { values: {}, prompt: "p", kind: "issue", env: { SCP_OBJECTIVES_FLEET: "0" } },
+    { values: { "no-obj": true }, kind: "issue", env: { SCP_OBJECTIVES_FLEET: "0" } },
+  ].map((input) => {
+    try {
+      return { input, objective: spawnObjective(input.values as Values, input.prompt, input.kind as "issue" | "project", input.env) ?? null };
+    } catch (error) {
+      if (!(error instanceof RelayUsage)) throw error;
+      return { input, error: error.message };
+    }
+  });
+  const output = [
+    "opened https://github.com/acme/scp/pull/412 and https://github.com/acme/scp/pull/412.",
+    "commit https://github.com/acme/scp/commit/abcdef0123456789abcdef0123456789abcdef0123 and https://github.com/acme/scp/commit/abc12",
+    "released https://github.com/acme/scp/releases/tag/v1.2.0-rc.1+b, see https://github.com/acme/scp/issues/9",
+    "https://github.com//x/pull/1 https://github.com/a/b/pull/ https://github.com/a.b/c_d-e/pull/77)",
+  ].join("\n");
+  const links = [output, "", Array.from({ length: 20 }, (_, n) => `https://github.com/a/b/pull/${n}`).join(" ")].map((text) => ({
+    text,
+    links: handbackLinks(text),
+  }));
+  const worker = { id: "ep_w", address: "local/worker" };
+  const handbacks = [
+    { item: { id: "obj_1", kind: "issue", state_category: "started" }, code: 0, output },
+    { item: { id: "obj_1", kind: "issue", state_category: "started" }, code: 3, output: "tests failed" },
+    { item: { id: "obj_1", kind: "issue" }, code: 0, output: "did a thing\n\n  BLOCKED: need the token  \n\n" },
+    { item: { id: "obj_1", kind: "issue" }, code: 0, output: "blockedness is fine" },
+    { item: { id: "obj_1", kind: "issue", state_category: "completed" }, code: 0, output: "" },
+    { item: { id: "obj_2", kind: "project", state_category: "started" }, code: 0, output: "lane done\nall merged" },
+    { item: { id: "obj_2", kind: "project" }, code: 1, output: "" },
+    { item: { id: "obj_2", kind: "project", state_category: "canceled" }, code: 1, output: "x" },
+  ].map((input) => ({ input, ops: handbackOps(input.item, worker, input.code, input.output) }));
+  return { objectives, links, worker, handbacks };
+}
+
+/** PR metas from gh's fields, and the signal between two of them */
+function prGoldens() {
+  const base: GhPr = {
+    number: 7,
+    state: "OPEN",
+    isDraft: false,
+    reviewDecision: "REVIEW_REQUIRED",
+    statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+    comments: [],
+    reviews: [],
+    headRefOid: "abc1234",
+    updatedAt: "2026-12-09T10:00:00Z",
+  };
+  const prs: GhPr[] = [
+    base,
+    { ...base, isDraft: true, statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: null }] },
+    { ...base, state: "MERGED", statusCheckRollup: [{ state: "FAILURE" }, { conclusion: "SUCCESS" }] },
+    { state: "CLOSED", statusCheckRollup: null },
+    { ...base, statusCheckRollup: [{ status: "COMPLETED", conclusion: null }, { state: "pending" }] },
+    { ...base, statusCheckRollup: [], reviewDecision: "APPROVED", comments: [{}], reviews: [{}, {}] },
+    { ...base, reviewDecision: "CHANGES_REQUESTED", headRefOid: "def5678" },
+    { ...base, statusCheckRollup: [{ conclusion: "TIMED_OUT" }], headRefOid: "def5678" },
+    { number: 3, state: "weird", reviewDecision: null },
+  ];
+  const metas = prs.map((pr) => ({ pr, meta: prMeta(pr) }));
+  const signals = [];
+  for (const old of [undefined, ...metas.map((m) => m.meta)])
+    for (const { meta } of metas) signals.push({ old: old ?? null, now: meta, signal: prSignal(old, meta) ?? null });
+  return { metas, signals };
+}
+
+/** the importer's plan for the fixture ledger and roster, and what three runs of it ask and get from an objectives home */
+async function importGoldens() {
+  const fixtures = join(root, "packages/cli/src/testing/fixtures");
+  const ledger = { text: readFileSync(join(fixtures, "ledger.md"), "utf8"), source: "ledger.md" };
+  const roster = { text: readFileSync(join(fixtures, "roster.md"), "utf8"), source: "roster.md" };
+  const opts = { space: "local/platform", rosterSpace: "local/scp", repos: { platform: "example/platform", scp: "example/scp" } };
+  const plan = planImport(ledger, roster, opts);
+  const home = new ObjMock();
+  const runs = [];
+  const edited = {
+    ...ledger,
+    text: ledger.text.replace("the TypeScript and Python SDKs are out", "both SDKs are out").replace("💡 **Revenue page**", "🛠 **Revenue page**"),
+  };
+  const fixed = { ...roster, text: roster.text.replace("BROKEN confirmed; fix PR #307", "running; fix PR #307") };
+  const relinked = { ...opts, repos: { ...opts.repos, scp: "example/scp2" } };
+  for (const [name, source] of [
+    ["first", ledger],
+    ["again", ledger],
+    ["edited", edited],
+    ["relinked", ledger],
+  ] as const) {
+    if (name === "edited") {
+      const shipped = home.items.find((row) => row.title === "SDKs shipped");
+      if (shipped) shipped.title = "SDKs shipped, renamed by a person";
+    }
+    const transcript: { method: string; params: unknown; answer?: unknown; error?: { code: string; message: string } }[] = [];
+    let n = 0;
+    const report = await applyImport(
+      planImport(source, name === "edited" ? undefined : name === "relinked" ? fixed : roster, name === "relinked" ? relinked : opts),
+      new ObjectivesClient(async (method, params) => {
+        const asked = structuredClone(params);
+        try {
+          const answer = await home.ask(method, params);
+          transcript.push({ method, params: asked, answer: structuredClone(answer) });
+          return answer;
+        } catch (error) {
+          const failed = error as Error & { code: string };
+          transcript.push({ method, params: asked, error: { code: failed.code, message: failed.message } });
+          throw error;
+        }
+      }),
+      () => `c${++n}`,
+    );
+    runs.push({
+      name,
+      ledger: source === ledger ? "ledger" : "edited",
+      roster: name === "edited" ? null : name === "relinked" ? "fixed" : "roster",
+      transcript,
+      report,
+    });
+  }
+  return { opts, relinked, plan: plan.items, skipped: plan.skipped, lines: planLines(plan), edited: edited.text, fixed: fixed.text, runs };
+}
+
+async function objGoldens(): Promise<string> {
+  const calls = OBJ_CASES.map((argv) => {
+    const [verb, ...rest] = hoistIdentity(argv);
+    let n = 0;
+    try {
+      const { values, positionals } = parseArgs({ args: rest, options: { ...OPTIONS, ...VERB_OPTIONS[verb!] }, allowPositionals: true, strict: true });
+      return { argv, call: objCall(verb as ObjVerb, values as Values, positionals, () => `c${++n}`) };
+    } catch (error) {
+      if (!(error instanceof RelayUsage)) throw error;
+      return { argv, error: error.message };
+    }
+  });
+  const resolves: unknown[] = [];
+  for (const { argv, answers } of OBJ_RESOLVE_CASES) {
+    const [verb, ...rest] = hoistIdentity(argv);
+    const { values, positionals } = parseArgs({ args: rest, options: { ...OPTIONS, ...VERB_OPTIONS[verb!] }, allowPositionals: true, strict: true });
+    let n = 0;
+    const call = objCall(verb as ObjVerb, values as Values, positionals, () => `c${++n}`);
+    const asks: unknown[] = [];
+    let at = 0;
+    try {
+      await resolveObjCall(
+        call,
+        new ObjectivesClient(async (method, params) => {
+          asks.push([method, structuredClone(params)]);
+          return answers[at++];
+        }),
+      );
+      resolves.push({ argv, answers, asks, call });
+    } catch (error) {
+      if (!(error instanceof RelayUsage)) throw error;
+      resolves.push({ argv, answers, asks, error: error.message });
+    }
+  }
+  const principals = { ep_1: { address: "local/worker", name: "worker" }, ep_2: { address: null, name: "gone" } };
+  const results: [string, unknown][] = [
+    ["obj_items", { items: [], cursor: null }],
+    [
+      "obj_items",
+      {
+        items: [
+          { short_id: "SCP-1", kind: "issue", state: "todo", priority: 2, title: "a", agent: "ep_1" },
+          { short_id: "SCP-2", kind: "project", status: "in_progress", priority: 0, title: "b", agent: "ep_2" },
+          { short_id: "SCP-3", kind: "issue", state: "done", title: "c", agent: null },
+          { kind: "initiative", priority: 7, agent: "ep_9" },
+        ],
+        cursor: "k1",
+        principals,
+      },
+    ],
+    [
+      "obj_get",
+      {
+        short_id: "SCP-1",
+        kind: "issue",
+        state: "in_review",
+        priority: 1,
+        title: "a",
+        agent: "ep_1",
+        owner: "ep_2",
+        address: "local/scp/SCP-1",
+        body: "brief\nline 2",
+        principals,
+      },
+    ],
+    ["obj_get", { short_id: "SCP-1", kind: "issue", state: "todo", title: "a", owner: null, body: "" }],
+    [
+      "obj_get",
+      {
+        id: "obj_1",
+        short_id: "SCP-1",
+        kind: "project",
+        status: "in_progress",
+        title: "p",
+        owner: "ep_2",
+        principals,
+        children: [{ short_id: "SCP-5", kind: "issue", state: "todo", title: "kid", agent: "ep_1" }],
+        comments: { comments: [{ id: "cmt_1", author: "ep_1", created_at: "t1", body: "first\nsecond" }], cursor: null },
+        links: { items: [{ id: "lnk_1", kind: "pr", url: "https://github.com/a/b/pull/7", title: "" }], cursor: "x" },
+        relations: [
+          { id: "rel_1", relation: "blocks", from: "obj_1", to: "obj_2", from_short_id: "SCP-1", to_short_id: "SCP-2" },
+          { id: "rel_2", relation: "blocked_by", from: "obj_3", to: "obj_1", from_short_id: "SCP-3", to_short_id: "SCP-1" },
+        ],
+        updates: { records: [] },
+        events: [{ at: "t2", type: "state", summary: "todo -> in_progress" }, { type: "created" }],
+      },
+    ],
+    ["obj_create", { short_id: "SCP-4", kind: "issue", state: "backlog", priority: 4, title: "new" }],
+    ["obj_spaces", { spaces: [] }],
+    [
+      "obj_spaces",
+      {
+        spaces: [
+          { key: "SCP", address: "local/scp", name: "SCP", counts: { open: 3, items: 9 } },
+          { key: "KY", address: "acme/ky" },
+        ],
+      },
+    ],
+    ["obj_space_create", { key: "SCP", address: "local/scp" }],
+    ["obj_release", { moved: 2 }],
+    ["obj_release", {}],
+    [
+      "obj_inbox",
+      {
+        unread: 1,
+        notifications: [
+          { id: "ntf_1", item: { short_id: "SCP-1" }, reason: "assigned", summary: "you are the agent", read_at: null },
+          { id: "ntf_2", reason: "mention", read_at: "t" },
+        ],
+      },
+    ],
+    ["obj_inbox_mark", { updated: 3 }],
+    ["obj_watch", { watching: ["local/scp", "local/ky"] }],
+    ["obj_watch", { watching: [] }],
+    ["obj_subscribe", { subscribed: true }],
+    ["obj_subscribe", { subscribed: false }],
+    ["obj_rm", { removed: true }],
+    ["obj_records", { records: [] }],
+    ["obj_records", { records: [{ id: "cyc_1", name: null, starts_on: "2026-12-14", ends_on: "2026-12-27", status: "current" }] }],
+    ["obj_put", { id: "cmt_1" }],
+    ["obj_put", {}],
+    ["obj_batch", { results: [{}, {}] }],
+    ["obj_wake", { outcome: "waking", target: "ep_1", principals }],
+    ["obj_wake", { outcome: "fresh", target: null }],
+    ["obj_unknown", { a: 1 }],
+  ];
+  const lines = results.map(([method, result]) => ({ method, result, lines: objLines(method, result) }));
+  const events = [
+    { space: "local/scp", seq: 4, event: { at: "2026-12-09T10:00:00Z", type: "state", item: "obj_1", summary: "todo -> done" }, item: { short_id: "SCP-1" } },
+    { space: "local/scp", seq: 5, event: { at: "2026-12-09T10:01:00Z", type: "space", item: null, summary: "" } },
+    {},
+  ].map((params) => ({ params, line: objEventLine(params) }));
+  const contexts = [
+    {},
+    { item: null, question: null, last_update: null, prs: [], activity: [] },
+    {
+      item: {
+        short_id: "SCP-7",
+        title: "pick a token",
+        kind: "issue",
+        state: "blocked",
+        address: "local/scp/SCP-7",
+        owner: "ep_2",
+        agent: "ep_1",
+        body: "  brief\n",
+      },
+      reason: "blocked",
+      question: { text: "which token?", kind: "question", by: "ep_1" },
+      last_update: { kind: "handback", text: "blocked: no token", by: "ep_1", at: "2026-12-09T10:00:00Z" },
+      prs: [
+        { url: "https://github.com/a/b/pull/9", meta: { state: "open", checks: "fail", review: "pending" } },
+        { url: "https://github.com/a/b/pull/10", meta: {} },
+        { url: "https://github.com/a/b/pull/11", meta: null },
+        {},
+      ],
+      activity: [
+        { at: "2026-12-09T10:01:00Z", type: "woke", actor: "ep_2", summary: "woke the lane" },
+        { type: "state", summary: "" },
+        { at: "", actor: "ep_9" },
+      ],
+      principals,
+    },
+    {
+      item: { short_id: "SCP-8", title: "lane", kind: "project", status: "paused", body: "   " },
+      question: { text: "x", by: null },
+      last_update: { text: "é".repeat(2100), at: null },
+      prs: Array.from({ length: 20 }, (_, i) => ({ url: `https://github.com/a/b/pull/${i}` })),
+      activity: Array.from({ length: 12 }, (_, i) => ({ type: `t${i}` })),
+    },
+    { item: { short_id: "SCP-9", kind: "issue", state: null, title: 5, body: `${"a".repeat(4095)}é tail` }, reason: "" },
+  ].map((context) => ({ context, text: objContextText(context) }));
+  return `${JSON.stringify({ calls, resolves, lines, events, contexts, fleet: objFleetGoldens(), import: await importGoldens(), prs: prGoldens() }, null, 2)}\n`;
+}
+
 const check = process.argv.includes("--check");
 let drifted = false;
 for (const [file, text] of [
@@ -526,6 +1025,7 @@ for (const [file, text] of [
   [FLEET_FILE, fleetGoldens()],
   [CLAUDE_BG_FILE, claudeBgGoldens()],
   [SCOPE_FILE, scopeGoldens()],
+  [OBJ_FILE, await objGoldens()],
 ] as const) {
   if (!check) writeFileSync(file, text);
   else if (readFileSync(file, "utf8") !== text) {
