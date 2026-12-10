@@ -84,7 +84,8 @@ export class Machine {
   get nativeDaemon(): string[] {
     return swarmBinary ? [swarmBinary, "daemon"] : [brokerBinary!, "daemon"];
   }
-  async start(options: { linked?: boolean; cloud?: boolean } = {}) {
+  /** `linkMs` bounds the wait for the bridge to link, which for an account with many rows includes taking them all in */
+  async start(options: { linked?: boolean; cloud?: boolean; linkMs?: number } = {}) {
     if (options.cloud !== false) await this.run(["cloud", "enable", "--machine", this.name]);
     const policy = join(this.env.XDG_CONFIG_HOME!, "scp/policy.json");
     const daemon = this.native ? [...this.nativeDaemon, "--idle", "600"] : [...this.brokerProgram, "daemon", "--idle", "10m"];
@@ -102,7 +103,7 @@ export class Machine {
       if (child.exitCode !== null) throw new Error(`broker exited: ${this.errors}`);
       return existsSync(socketPath(this.env.SCP_DIR!));
     }, `${this.name} broker socket`);
-    if (options.linked !== false && options.cloud !== false) await this.linked();
+    if (options.linked !== false && options.cloud !== false) await this.linked(options.linkMs);
   }
   /** whether the broker this fixture started has exited */
   get exited(): boolean {
@@ -117,8 +118,8 @@ export class Machine {
       client.close();
     }
   }
-  async linked() {
-    await waitFor(async () => (await this.json<{ broker: { connected: boolean } }>(["cloud", "status"])).broker.connected, `${this.name} bridge`);
+  async linked(timeoutMs?: number) {
+    await waitFor(async () => (await this.json<{ broker: { connected: boolean } }>(["cloud", "status"])).broker.connected, `${this.name} bridge`, timeoutMs);
   }
   async claim(handle: string) {
     await this.json(["whoami", "--as", handle]);

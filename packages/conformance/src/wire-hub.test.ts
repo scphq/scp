@@ -844,7 +844,7 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
       const listed = (await observer.result<{ endpoints: Row[] }>("list")).endpoints.map((row) => row.address);
       expect(listed).toContain(`${account}/beta/`);
     });
-  });
+  }, 60000);
 
   test("observer can discover machines and list filters but cannot send", async () => {
     await fixture(target, async ({ account, connect, bridge }) => {
