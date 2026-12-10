@@ -9,7 +9,7 @@ setDefaultTimeout(180_000)
 const entry = join(import.meta.dir, "cli.ts")
 const fake = join(import.meta.dir, "setup-fake-harness.ts")
 const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_|SCP_)/
-const HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy"]
+const HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"]
 const root = mkdtempSync(join(process.env.HOME!, "setup-native-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
@@ -196,6 +196,16 @@ function lived(dir: string) {
     '{\n    "model": "opus",\n    "n": 1e3,\n    "hooks": {"Notification": [{"hooks": [{"type": "command", "command": "notify"}]}]}\n}',
   )
   put(join(dir, ".codex", "hooks.json"), '{"hooks": {"Stop": [{"hooks": [{"command": "swarm hook codex --block-stop-on-unread"}]}]}}')
+  put(
+    join(dir, ".kimi-code", "mcp.json"),
+    JSON.stringify({ mcpServers: { other: { url: "https://x" }, scp: { command: "swarm", args: ["mcp"], enabled: false, startupTimeoutMs: 5000, env: { A: "b" } } } }),
+    0o600,
+  )
+  put(
+    join(dir, ".kimi-code", "config.toml"),
+    'default_model = "k" # mine\n\n[[hooks]]\nevent = "Stop"\ncommand = "swarm hook kimi --block-stop-on-unread --push-wait 5"\n\n# keep me\n[[hooks]]\nevent = "Notification"\nmatcher = "task"\ncommand = "notify"\n\n[mcp]\ndefault_deferred = true\n',
+    0o600,
+  )
 }
 
 const noBinary = !swarmBinary

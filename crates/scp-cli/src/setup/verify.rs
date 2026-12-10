@@ -17,7 +17,7 @@ pub type Check = (bool, String);
 fn listing(harness: &str) -> Option<&'static [&'static str]> {
     match harness {
         "claude" => Some(&["mcp", "get", SERVER]),
-        "muse" => None,
+        "muse" | "kimi" => None,
         _ => Some(&["mcp", "list"]),
     }
 }
