@@ -487,6 +487,18 @@ fn reply_shapes_per_harness() {
         r#"{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"a\"b\n"}}"#
     );
     assert!(hook_reply("muse", "prompt", "x", 0, true).contains("UserPromptSubmit"));
+    assert_eq!(
+        hook_reply("kimi", "stop", "x", 0, true),
+        r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"x"}}"#
+    );
+    assert!(injects_at("kimi", "prompt") && !injects_at("kimi", "tool"));
+    assert_eq!(
+        prompt_text(Some(
+            &json!([{"type": "text", "text": " a"}, {"type": "image"}, {"text": "b "}])
+        ))
+        .as_deref(),
+        Some("a\nb")
+    );
 }
 
 fn reply(body: &str, id: &str) -> Value {

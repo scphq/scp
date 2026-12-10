@@ -1096,6 +1096,11 @@ mod tests {
             )),
             Some("codex")
         );
+        assert_eq!(harness_of(Some("kimi-code")), Some("kimi"));
+        assert_eq!(
+            harness_of(Some("node /opt/homebrew/bin/kimi -p x")),
+            Some("kimi")
+        );
         assert_eq!(harness_of(Some("node /x/pi")), None);
         assert_eq!(harness_of(Some("bash -c x")), None);
         assert_eq!(harness_of(Some("-zsh")), None);
