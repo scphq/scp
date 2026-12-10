@@ -362,7 +362,15 @@ impl Objectives {
         }
     }
 
-    pub(crate) async fn context(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn context<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.context_now(ctx, p))
+    }
+
+    async fn context_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         self.context_as_of(ctx, p, None).await
     }
 
@@ -417,7 +425,7 @@ impl Objectives {
                 let page = self
                     .sql
                     .all(
-                        "SELECT seq, changes FROM obj_events WHERE item = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 5000",
+                        "SELECT seq, changes, record FROM obj_events WHERE item = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 5000",
                         &sql_args![&item.id, seq, before],
                     )
                     .await?;
@@ -436,7 +444,16 @@ impl Objectives {
                 else {
                     continue;
                 };
+                let of_record = e.opt_str("record")?.is_some();
                 for (field, change) in changes {
+                    if field == "external" {
+                        if of_record {
+                            continue;
+                        }
+                        let current = view.get("external").cloned().unwrap_or(json!({}));
+                        view.insert(field, super::external::rewound(&current, &change));
+                        continue;
+                    }
                     if field == "id" || !view.contains_key(&field) {
                         continue;
                     }
@@ -450,6 +467,15 @@ impl Objectives {
                     }
                 }
             }
+            let key = view
+                .get("ext_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let current = view.get("external").cloned().unwrap_or(json!({}));
+            view.insert(
+                "external".into(),
+                super::external::with_key(&current, key.as_deref()),
+            );
             for field in AS_OF_DERIVED {
                 view.shift_remove(*field);
             }
@@ -710,6 +736,7 @@ impl Objectives {
             .iter()
             .map(|l| self.link_view(&LinkRow::from_row(l)?))
             .collect::<Res<_>>()?;
+        let prs = self.with_external(prs, "link", None).await?;
         let mut activity = Vec::new();
         for e in self
             .sql
@@ -973,7 +1000,11 @@ impl Objectives {
 
     /// Stores an ask's comment and answers what the host sends: the host passes the message through its ordinary send path (every
     /// send check and the judge) and reports it with `obj_ask_sent`.
-    pub(crate) async fn ask(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn ask<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.ask_now(ctx, p))
+    }
+
+    async fn ask_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Found { item, space, role } = self.item(ctx, param(p, "item"), "item").await?;
         let target = self.wake_target_row(&item).await?;
         if !self.may_reach(ctx, role, &item, target.as_deref()).await {
@@ -1046,8 +1077,15 @@ impl Objectives {
             self.name_of(&ctx.caller.principal).await,
             body
         );
+        let ask = self
+            .one_with_external(
+                self.comment_view(&CommentRow::from_row(&comment)?),
+                "comment",
+                None,
+            )
+            .await?;
         Ok(json!({
-            "ask": self.comment_view(&CommentRow::from_row(&comment)?),
+            "ask": ask,
             "answer": null,
             "pending": true,
             "send": {
@@ -1278,7 +1316,14 @@ impl Objectives {
         if self.role_of(caller, &space).await?.is_none() {
             return Ok(None);
         }
-        Ok(Some(self.comment_view(&CommentRow::from_row(&row)?)))
+        Ok(Some(
+            self.one_with_external(
+                self.comment_view(&CommentRow::from_row(&row)?),
+                "comment",
+                None,
+            )
+            .await?,
+        ))
     }
 
     /// The answer to an ask, once it came, for a caller who may still see its item.
@@ -1335,7 +1380,15 @@ impl Objectives {
         Ok(row)
     }
 
-    pub(crate) async fn wake_call(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn wake_call<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.wake_call_now(ctx, p))
+    }
+
+    async fn wake_call_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Found { item, space, role } = self.item(ctx, param(p, "item"), "item").await?;
         let target = self.wake_target_row(&item).await?;
         if !self.may_reach(ctx, role, &item, target.as_deref()).await {
@@ -1364,7 +1417,21 @@ impl Objectives {
     /// Wakes an item's lane: a request to its wake target through the existing wake paths, or a fresh lane asked of the nearest
     /// live ancestor agent when the target cannot be woken; rate-limited per item and caller.
     #[allow(clippy::too_many_arguments)]
-    async fn wake(
+    fn wake<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        space: &'b Space,
+        item: &'b ItemRow,
+        reason: &'b str,
+        note: &'b str,
+        fresh: bool,
+        explicit: bool,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.wake_now(ctx, space, item, reason, note, fresh, explicit))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wake_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -1711,7 +1778,17 @@ impl Objectives {
     }
 
     /// An implicit wake after a change; fails only on a storage failure.
-    pub(crate) async fn implicit_wake(
+    pub(crate) fn implicit_wake<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        space: &'b Space,
+        item: &'b ItemRow,
+        reason: &'b str,
+    ) -> BoxFuture<'b, Res<()>> {
+        Box::pin(self.implicit_wake_now(ctx, space, item, reason))
+    }
+
+    async fn implicit_wake_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -1824,7 +1901,15 @@ impl Objectives {
         Ok(out)
     }
 
-    pub(crate) async fn chat_start(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn chat_start<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.chat_start_now(ctx, p))
+    }
+
+    async fn chat_start_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Found { item, space, role } = self.item(ctx, param(p, "item"), "item").await?;
         if ctx.caller.kind == ObjCallerKind::Agent || role == ObjRole::Guest || ctx.caller.read_only
         {
@@ -2185,7 +2270,13 @@ impl Objectives {
                     now,
                 )
                 .await?;
-            let view = self.comment_view(&CommentRow::from_row(&row)?);
+            let view = self
+                .one_with_external(
+                    self.comment_view(&CommentRow::from_row(&row)?),
+                    "comment",
+                    None,
+                )
+                .await?;
             let verb = if kind == "decision" {
                 "decided"
             } else {
@@ -2638,7 +2729,15 @@ impl Objectives {
     }
 
     /// Creates upcoming cycles, rolls over ended ones and records today's cycle history; once a day per space.
-    pub(crate) async fn maintain(&self, ctx: &mut Ctx, space: &Space) -> Res<()> {
+    pub(crate) fn maintain<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        space: &'b Space,
+    ) -> BoxFuture<'b, Res<()>> {
+        Box::pin(self.maintain_now(ctx, space))
+    }
+
+    async fn maintain_now(&self, ctx: &mut Ctx, space: &Space) -> Res<()> {
         let today = today_in(&space.row.timezone, self.host.now())?;
         if space.row.checked_on.as_deref() == Some(today.as_str()) {
             return Ok(());

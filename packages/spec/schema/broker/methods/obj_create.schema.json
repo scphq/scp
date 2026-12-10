@@ -167,6 +167,9 @@
             }
           ]
         },
+        "external": {
+          "$ref": "../types.schema.json#/$defs/ObjExternalInput"
+        },
         "space": {
           "type": "string"
         },

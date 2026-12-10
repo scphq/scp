@@ -78,6 +78,7 @@ pub fn default_settings() -> ObjSpaceSettings {
         fleet: true,
         chat_retention_days: 30,
         pr_source: None,
+        mirrors: Default::default(),
     }
 }
 

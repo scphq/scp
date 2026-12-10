@@ -31,6 +31,9 @@
             "local",
             "org"
           ]
+        },
+        "external": {
+          "$ref": "../types.schema.json#/$defs/ObjExternalInput"
         }
       },
       "required": [

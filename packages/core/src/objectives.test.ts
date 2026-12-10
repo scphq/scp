@@ -1880,3 +1880,211 @@ test("an excerpt cut inside a supplementary character ends before it, never on h
   expect(cut("ab\u{1F600}c", 3)).toBe("ab")
   expect(cut("ab\u{1F600}c", 4)).toBe("ab\u{1F600}")
 })
+
+test("external entries: ext_key is the key entry, others are unique per space and system, writes check if_version", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_space_create", { slug: "kyo", key: "KYO" })
+  const a = w.call(w.human, "obj_create", {
+    space: "scp",
+    kind: "issue",
+    title: "a",
+    ext_key: "ledger:1",
+    external: { tracker: { id: "LIN-1", url: "https://tracker.example/issue/LIN-1", synced_at: "2026-12-09T13:00:00+01:00" } },
+  })
+  expect(a.external).toEqual({
+    key: { id: "ledger:1" },
+    tracker: { id: "LIN-1", url: "https://tracker.example/issue/LIN-1", synced_at: "2026-12-09T12:00:00.000Z" },
+  })
+  expect(Object.keys(a.external)).toEqual(["key", "tracker"])
+  const b = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "b", external: { key: { id: "ledger:2" } } })
+  expect(b.ext_key).toBe("ledger:2")
+  expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "c", external: { tracker: { id: "LIN-1" } } }))).toBe("invalid_params")
+  expect(w.call(w.human, "obj_create", { space: "kyo", kind: "issue", title: "c", external: { tracker: { id: "LIN-1" } } }).external.tracker.id).toBe("LIN-1")
+  expect(err(() => w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "c", external: { key: { id: "ledger:1" } } }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_update", { item: b.id, set: { ext_key: "x", external: { key: { id: "y" } } } }))).toBe("invalid_params")
+  for (const bad of [
+    { Tracker: { id: "1" } },
+    { tracker: { id: "" } },
+    { tracker: { id: "x".repeat(257) } },
+    { tracker: { id: "1", extra: true } },
+    { tracker: { id: "1", url: "ftp://x" } },
+    { tracker: { id: "1", synced_at: "2026-12-09T12:00:00" } },
+    { tracker: { id: "1", synced_version: 3 } },
+    { key: { id: "k", url: "https://x" } },
+  ])
+    expect(err(() => w.call(w.human, "obj_update", { item: b.id, set: { external: bad } }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_update", { item: b.id, set: { external: { tracker: { id: "1", url: "https://x.test/?t=scp_t_secret" } } } }))).toBe(
+    "secret_refused",
+  )
+  for (const bad of [Object.fromEntries(Array.from({ length: 17 }, (_, n) => [`s${n}`, { id: "1" }]))])
+    expect(err(() => w.call(w.human, "obj_update", { item: b.id, set: { external: bad } }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_update", { item: b.id, set: { external: { tracker: { id: "LIN-2" } } }, if_version: b.version + 1 }))).toBe("conflict")
+  const b2 = w.call(w.human, "obj_update", { item: b.id, set: { external: { tracker: { id: "LIN-2", synced_version: "v7" } } }, if_version: b.version })
+  expect(b2.version).toBe(b.version + 1)
+  expect(b2.external).toEqual({ key: { id: "ledger:2" }, tracker: { id: "LIN-2", synced_version: "v7" } })
+  expect(w.call(w.human, "obj_update", { item: b.id, set: { external: { tracker: { id: "LIN-2", synced_version: "v7" } } } }).version).toBe(b2.version)
+  const b3 = w.call(w.human, "obj_update", { item: b.id, set: { external: { tracker: null, key: null } } })
+  expect(b3.external).toEqual({})
+  expect(b3.ext_key).toBeNull()
+  const events = w.call(w.human, "obj_events", { space: "scp", item: b.id }).events
+  const ext = events.filter((e: { type: string }) => e.type === "external")
+  expect(ext.map((e: { changes: unknown }) => e.changes)).toEqual([
+    { external: { from: {}, to: { tracker: { id: "LIN-2", synced_version: "v7" } } } },
+    { external: { from: { tracker: { id: "LIN-2", synced_version: "v7" } }, to: {} } },
+  ])
+  expect(events.at(-2)).toMatchObject({ type: "updated", changes: { ext_key: { from: "ledger:2", to: null } } })
+  w.agent("ep_worker")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_worker", role: "member" })
+  w.call(w.human, "obj_update", { item: a.id, set: { agent: "ep_worker" } })
+  const inbox = w.call(w.agent("ep_worker"), "obj_inbox", {}).notifications.length
+  const sent = w.delivered.length
+  w.call(w.human, "obj_update", { item: a.id, set: { external: { tracker: { id: "LIN-1", synced_version: "v2" } } } })
+  expect(w.call(w.agent("ep_worker"), "obj_inbox", {}).notifications.length).toBe(inbox)
+  expect(w.delivered.length).toBe(sent)
+})
+
+test("external filters, the text grammar and ext_key's old meaning", () => {
+  const { w } = seeded()
+  const a = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a", ext_key: "ledger:4" })
+  const b = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "b", external: { ledger: { id: "4" } } })
+  const c = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "c", external: { gh: { id: "12" } } })
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "d" })
+  const ids = (filter: unknown) =>
+    w.call(w.human, "obj_items", { space: "scp", filter, sort: [{ field: "number", dir: "asc" }] }).items.map((i: ObjItemView) => i.id)
+  expect(ids("ext:ledger:4")).toEqual([a.id, b.id])
+  expect(ids({ field: "ext_key", op: "eq", value: "ledger:4" })).toEqual([a.id])
+  expect(ids({ field: "external", op: "eq", value: "ledger:4" })).toEqual([b.id])
+  expect(ids({ field: "external", op: "eq", value: "key:ledger:4" })).toEqual([a.id])
+  expect(ids({ field: "external", op: "in", value: ["ledger:4", "gh:12"] })).toEqual([b.id, c.id])
+  expect(ids({ field: "external", op: "has", value: "gh" })).toEqual([c.id])
+  expect(ids({ field: "external", op: "has", value: "key" })).toEqual([a.id])
+  expect(ids({ field: "external", op: "not_null" })).toEqual([a.id, b.id, c.id])
+  expect(ids("-ext:gh:12 has:external")).toEqual([a.id, b.id])
+  expect(err(() => ids({ field: "external", op: "eq", value: "nocolon" }))).toBe("invalid_params")
+  expect(err(() => ids({ field: "external", op: "lt", value: "gh:1" }))).toBe("invalid_params")
+  expect(parseObjQuery("ext:abc").filter).toEqual({ field: "ext_key", op: "eq", value: "abc" })
+  expect(parseObjQuery("ext:tracker:A-1,gh:2").filter).toEqual({
+    field: "external",
+    op: "in",
+    value: ["key:tracker:A-1", "key:gh:2", "tracker:A-1", "gh:2"],
+  })
+  expect(ids("-ext:ledger:4")).toEqual([c.id, w.call(w.human, "obj_get", { item: "SCP-4" }).id])
+})
+
+test("external on records: put with the record or alone, by whoever may put it, never on views", () => {
+  const { w } = seeded()
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "i" })
+  const c = w.call(w.human, "obj_put", { type: "comment", item: i.id, body: "hi", external: { tracker: { id: "c-1" } } })
+  expect(c.external).toEqual({ tracker: { id: "c-1" } })
+  const l = w.call(w.human, "obj_put", { type: "link", item: i.id, url: "https://x.test/1" })
+  expect(l.external).toEqual({})
+  const l2 = w.call(w.human, "obj_put", { type: "link", id: l.id, external: { tracker: { id: "att-1", synced_version: "1" } } })
+  expect(l2).toMatchObject({ id: l.id, url: "https://x.test/1", external: { tracker: { id: "att-1", synced_version: "1" } } })
+  const st = w.call(w.human, "obj_put", { type: "state", space: "scp", id: "todo", external: { tracker: { id: "state-todo" } } })
+  expect(st).toMatchObject({ id: "todo", name: "Todo", external: { tracker: { id: "state-todo" } } })
+  const lbl = w.call(w.human, "obj_put", { type: "label", space: "scp", name: "bug", external: { tracker: { id: "lbl-1" } } })
+  expect(err(() => w.call(w.human, "obj_put", { type: "label", space: "scp", name: "feat", external: { tracker: { id: "lbl-1" } } }))).toBe("invalid_params")
+  const x = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "x", external: { tracker: { id: "lbl-1" } } })
+  expect(x.external.tracker.id).toBe("lbl-1")
+  expect(err(() => w.call(w.human, "obj_put", { type: "comment", id: c.id, external: { key: { id: "k" } } }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_put", { type: "view", space: "scp", name: "v", external: { tracker: { id: "v" } } }))).toBe("invalid_params")
+  const other = w.agent("ep_other")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_other", role: "member" })
+  expect(err(() => w.call(other, "obj_put", { type: "comment", id: c.id, external: { tracker: null } }))).toBe("scope_refused")
+  expect(err(() => w.call(other, "obj_put", { type: "label", id: lbl.id, external: { tracker: null } }))).toBe("scope_refused")
+  expect(w.call(w.human, "obj_records", { type: "comment", item: i.id }).records[0].external).toEqual({ tracker: { id: "c-1" } })
+  expect(w.call(w.human, "obj_records", { type: "state", space: "scp" }).records.find((s: { id: string }) => s.id === "todo").external).toEqual({
+    tracker: { id: "state-todo" },
+  })
+  expect(w.call(w.human, "obj_get", { item: i.id, include: ["links"] }).links.records[0].external.tracker.id).toBe("att-1")
+  const ev = w.call(w.human, "obj_events", { space: "scp" }).events.filter((e: { type: string }) => e.type === "external")
+  expect(ev.map((e: { record: unknown; item: unknown }) => [e.record, e.item])).toEqual([
+    [{ type: "comment", id: c.id }, i.id],
+    [{ type: "link", id: l.id }, i.id],
+    [{ type: "state", id: "todo" }, null],
+    [{ type: "label", id: lbl.id }, null],
+    [null, x.id],
+  ])
+})
+
+test("space settings name mirrors: known fields only", () => {
+  const { w } = seeded()
+  const set = (mirrors: unknown) => w.call(w.human, "obj_space_update", { space: "scp", set: { settings: { mirrors } } })
+  expect(w.call(w.human, "obj_spaces", { space: "scp" }).spaces[0].settings.mirrors).toEqual({})
+  const ok = {
+    tracker: { enabled: true, direction: "both", owns: { title: "external", state: "scp", comment: "external" } },
+    gh: { enabled: false, direction: "in" },
+  }
+  expect(set(ok).settings.mirrors).toEqual(ok)
+  expect(Object.keys(set(ok).settings.mirrors)).toEqual(["gh", "tracker"])
+  expect(Object.keys(set(ok).settings.mirrors.tracker.owns)).toEqual(["comment", "state", "title"])
+  for (const bad of [
+    { tracker: { enabled: true } },
+    { tracker: { enabled: "yes", direction: "in" } },
+    { tracker: { enabled: true, direction: "sideways" } },
+    { tracker: { enabled: true, direction: "in", extra: 1 } },
+    { tracker: { enabled: true, direction: "in", owns: { nonsense: "scp" } } },
+    { tracker: { enabled: true, direction: "in", owns: { title: "both" } } },
+    { key: { enabled: true, direction: "in" } },
+    { "Not Valid": { enabled: true, direction: "in" } },
+    [],
+  ])
+    expect(err(() => set(bad))).toBe("invalid_params")
+})
+
+test("a chat seed as of an event shows the item's external entries then, never a record's", () => {
+  const { w, item } = lane()
+  w.call(w.human, "obj_update", { item: item.id, set: { ext_key: "imp:1", external: { tracker: { id: "A-1" } } } })
+  const at = w.call(w.human, "obj_events", { space: "scp", item: item.id }).events.at(-1).seq
+  const c = w.call(w.human, "obj_put", { type: "comment", item: item.id, body: "x" })
+  w.call(w.human, "obj_put", { type: "comment", id: c.id, external: { tracker: { id: "C-1" } } })
+  w.call(w.human, "obj_update", { item: item.id, set: { ext_key: null, external: { tracker: { id: "A-2" }, desk: { id: "D-1" } } } })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  w.call({ principal: "ep_bob", kind: "human", steward: false }, "obj_chat_start", { item: item.id, at })
+  expect(JSON.parse(w.chatsStarted.at(-1)!.seed).context.item.external).toEqual({ key: { id: "imp:1" }, tracker: { id: "A-1" } })
+})
+
+test("external entries: ids are unique per kind, a status update's entries are its author's, a removed state frees its ids, ext_key counts", () => {
+  const { w } = seeded()
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "i", external: { tracker: { id: "100" } } })
+  expect(w.call(w.human, "obj_put", { type: "comment", item: i.id, body: "c", external: { tracker: { id: "100" } } }).external).toEqual({
+    tracker: { id: "100" },
+  })
+  const p = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p" })
+  const up = w.call(w.human, "obj_put", { type: "update", item: p.id, health: "on_track", body: "fine" })
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
+  const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
+  expect(err(() => w.call(bob, "obj_put", { type: "update", id: up.id, external: { tracker: { id: "u" } } }))).toBe("scope_refused")
+  const st = w.call(w.human, "obj_put", { type: "state", space: "scp", name: "QA", category: "started", external: { tracker: { id: "st-1" } } })
+  w.call(w.human, "obj_rm", { type: "state", space: "scp", id: st.id })
+  expect(w.call(w.human, "obj_put", { type: "state", space: "scp", name: "QA2", category: "started", external: { tracker: { id: "st-1" } } }).external).toEqual(
+    { tracker: { id: "st-1" } },
+  )
+  const full = w.call(w.human, "obj_create", {
+    space: "scp",
+    kind: "issue",
+    title: "full",
+    external: Object.fromEntries(Array.from({ length: 16 }, (_, n) => [`s${n}`, { id: "1" }])),
+  })
+  expect(err(() => w.call(w.human, "obj_update", { item: full.id, set: { ext_key: "k" } }))).toBe("invalid_params")
+  const ids = (filter: unknown) =>
+    w.call(w.human, "obj_items", { space: "scp", filter, sort: [{ field: "number", dir: "asc" }] }).items.map((x: ObjItemView) => x.id)
+  expect(ids({ field: "external", op: "null" })).toEqual([p.id])
+  expect(ids({ field: "external", op: "neq", value: "tracker:100" })).toEqual([p.id, full.id])
+  expect(ids({ field: "external", op: "nin", value: ["tracker:100", "s3:1"] })).toEqual([p.id])
+  const evs = w.call(w.human, "obj_events", { space: "scp", item: i.id }).events
+  w.call(w.human, "obj_update", { item: i.id, set: { external: { zeta: { id: "z" }, alpha: { id: "a" } } } })
+  const last = w.call(w.human, "obj_events", { space: "scp", item: i.id }).events.at(-1)
+  expect(evs.length).toBeGreaterThan(0)
+  expect(Object.keys(last.changes.external.to)).toEqual(["alpha", "zeta"])
+})
+
+test("a template carries no external entries, in its fields or its children", () => {
+  const { w } = seeded()
+  const put = (extra: Record<string, unknown>) => () =>
+    w.call(w.human, "obj_put", { type: "template", space: "scp", kind: "issue", name: "t", fields: { title: "x" }, ...extra })
+  expect(err(put({ fields: { title: "x", external: { tracker: { id: "1" } } } }))).toBe("invalid_params")
+  expect(err(put({ children: [{ kind: "issue", title: "c", external: { tracker: { id: "2" } } }] }))).toBe("invalid_params")
+  const ok = put({})() as { id: string }
+  expect(err(() => w.call(w.human, "obj_put", { type: "template", id: ok.id, fields: { external: { tracker: { id: "1" } } } }))).toBe("invalid_params")
+})

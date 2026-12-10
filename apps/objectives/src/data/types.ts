@@ -83,12 +83,20 @@ export interface Issue {
   commentsCount: number;
   linksCount: number;
   relationsCount: number;
+  /** its entries in external trackers, sorted by system */
+  external?: ExternalRef[];
   rank: string;
   version: number;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
   decisionReason?: DecisionReason;
+}
+
+export interface ExternalRef {
+  system: string;
+  id: string;
+  url?: string;
 }
 
 export interface Project {

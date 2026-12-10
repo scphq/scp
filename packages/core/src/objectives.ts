@@ -6,6 +6,7 @@ import {
   DATE,
   dateValue,
   decodeCursor,
+  EXTERNAL_VALUE,
   encodeCursor,
   parseObjQuery,
   prefixEnd,
@@ -29,12 +30,15 @@ import {
   type ObjCycleView,
   type ObjEvent,
   type ObjEventType,
+  type ObjExternal,
+  type ObjExternalMap,
   type ObjFilter,
   type ObjHealth,
   type ObjItemView,
   type ObjKind,
   type ObjLabel,
   type ObjLimits,
+  type ObjMirrorSettings,
   type ObjNotification,
   type ObjPrincipals,
   type ObjPrincipalView,
@@ -197,6 +201,10 @@ export const OBJ_SCHEMA: readonly string[] = [
     at INTEGER NOT NULL, PRIMARY KEY (chat, seq))`,
   `CREATE TABLE IF NOT EXISTS obj_cycle_days (cycle TEXT NOT NULL, date TEXT NOT NULL, points REAL NOT NULL, completed REAL NOT NULL, started REAL NOT NULL,
     PRIMARY KEY (cycle, date))`,
+  `CREATE TABLE IF NOT EXISTS obj_external (space TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, system TEXT NOT NULL, ext_id TEXT NOT NULL,
+    url TEXT, synced_version TEXT, synced_at INTEGER, PRIMARY KEY (space, target, system))`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS obj_external_id ON obj_external (system, ext_id, space, kind)`,
+  `CREATE INDEX IF NOT EXISTS obj_external_target ON obj_external (target, kind)`,
 ]
 
 /** columns added after a table's first release: added to an older table on migration */
@@ -292,6 +300,38 @@ export const OBJ_MUTATING: ReadonlySet<string> = new Set([
 export const SPACE_SLUG = /^[a-z0-9][a-z0-9-]{0,31}$/
 export const SPACE_KEY = /^[A-Z][A-Z0-9]{0,9}$/
 const EXT_KEY = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/
+const SYSTEM = /^[a-z0-9-]{1,32}$/
+const EXTERNAL_MAX = 16
+const EXT_ID_CHARS = 256
+const EXT_FIELDS = new Set(["id", "url", "synced_version", "synced_at"])
+const EXTERNAL_KINDS = new Set<string>(["state", "label", "cycle", "milestone", "template", "comment", "relation", "link", "update"])
+const MIRROR_KEYS = new Set(["enabled", "direction", "owns"])
+const MIRROR_FIELDS = new Set([
+  "title",
+  "body",
+  "state",
+  "status",
+  "priority",
+  "estimate",
+  "due",
+  "start_on",
+  "target_on",
+  "labels",
+  "owner",
+  "agent",
+  "parent",
+  "cycle",
+  "milestone",
+  "members",
+  "initiatives",
+  "archived",
+  "label",
+  "template",
+  "comment",
+  "relation",
+  "link",
+  "update",
+])
 const PROJECT_SLUG = /^[a-z0-9][a-z0-9-]{0,47}$/
 const SHORT_ID = /^([A-Z][A-Z0-9]{0,9})-(\d{1,9})$/
 const RESERVED_SLUGS = new Set(["local", "me", "relay", "inbox", "views", "all"])
@@ -396,6 +436,7 @@ const DEFAULT_SETTINGS: ObjSpaceSettings = {
   fleet: true,
   chat_retention_days: 30,
   pr_source: null,
+  mirrors: {},
 }
 
 interface SpaceRow {
@@ -1137,6 +1178,8 @@ export class Objectives {
       } else if (k === "pr_source") {
         if (v !== null && v !== "gh" && v !== "none") throw new RelayError("invalid_params", "pr_source is gh or none")
         out.pr_source = v === "gh" ? "gh" : null
+      } else if (k === "mirrors") {
+        out.mirrors = mirrorsOf(v)
       } else if (k === "fleet") {
         if (typeof v !== "boolean") throw new RelayError("invalid_params", "fleet is a boolean")
         out.fleet = v
@@ -1544,7 +1587,8 @@ export class Objectives {
     )
     base.rank = rankAfter(last?.rank ?? null)
     if (kind === "project") base.slug = this.freeSlug(space.id, base.parent, fields.slug ?? title, fields.slug !== undefined)
-    const { slug: _s, kind: _k, space: _sp, parent: _p, title: _t, body: _b, template: _tp, subscribe: _sub, created_at: createdAt, ...settable } = fields
+    const { slug: _s, kind: _k, space: _sp, parent: _p, title: _t, body: _b, template: _tp, subscribe: _sub, created_at: createdAt, ...given } = fields
+    const { set: settable, external } = this.itemExternal(given)
     if (createdAt !== undefined) {
       if (role !== "admin" || settable.ext_key === undefined || settable.ext_key === null)
         throw new RelayError(role === "admin" ? "invalid_params" : "scope_refused", "only a space admin sets created_at, and only with an ext_key")
@@ -1553,10 +1597,12 @@ export class Objectives {
       base.created_at = at
     }
     const after = this.applyFields(ctx, space, role, base, settable, true)
+    const ext = external ? this.planExternal(space, "item", after.id, external, after.ext_key === null ? 0 : 1) : null
     this.sql.all(`UPDATE obj_spaces SET next_number = next_number + 1 WHERE id = ?`, space.id)
     const cols = Object.keys(after) as (keyof ItemRow)[]
     this.sql.all(`INSERT INTO obj_items (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...cols.map((c) => after[c] as SqlValue))
     this.writeSide(ctx, after, settable)
+    ext?.apply()
     this.index(after)
     this.bumpAncestors(after.path, after.id, contribution(after))
     if (after.cycle && after.kind === "issue") this.noteCycleAdd(after.cycle, after.estimate ?? 1, todayIn(space.timezone, now))
@@ -1567,6 +1613,7 @@ export class Objectives {
     this.event(ctx, fresh, after, "created", null, null, `created ${kind} ${title}`)
     if (after.agent && after.agent !== ctx.caller.principal)
       this.event(ctx, this.spaceById(space.id)!, after, "assigned", { agent: { from: null, to: after.agent } }, null, `assigned to ${this.nameOf(after.agent)}`)
+    if (ext?.changes) this.externalEvent(ctx, this.spaceById(space.id)!, after, ext.changes, null)
     for (const child of children) this.create(ctx, { ...child, parent: after.id, space: undefined })
     return this.views([this.itemRow(id)!], ctx.caller, { body: true })[0]!
   }
@@ -1871,7 +1918,8 @@ export class Objectives {
   }
 
   /** applies `set` to an item and records its events */
-  private write(ctx: Ctx, space: Space, role: ObjRole, item: ItemRow, set: Params, actor?: string): ItemRow {
+  private write(ctx: Ctx, space: Space, role: ObjRole, item: ItemRow, given: Params, actor?: string): ItemRow {
+    const { set, external } = this.itemExternal(given)
     const after = this.applyFields(ctx, space, role, item, set, false)
     if (after.agent !== item.agent && item.agent) after.last_agent = item.agent
     const changes: Record<string, { from: unknown; to: unknown }> = {}
@@ -1898,13 +1946,18 @@ export class Objectives {
         to: k === "archived_at" ? after.archived_at !== null : after[k],
       }
     }
-    if (!Object.keys(changes).length) return item
+    const ext =
+      external || (after.ext_key !== null && item.ext_key === null)
+        ? this.planExternal(space, "item", item.id, external ?? new Map(), after.ext_key === null ? 0 : 1)
+        : null
+    if (!Object.keys(changes).length && !ext?.changes) return item
     const now = this.host.now()
     after.updated_at = now
     after.version = item.version + 1
     const write = [...new Set([...cols.filter((c) => c !== "path" && c !== "depth" && c !== "project"), "updated_at", "version"] as (keyof ItemRow)[])]
     this.sql.all(`UPDATE obj_items SET ${write.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`, ...write.map((c) => after[c] as SqlValue), item.id)
     this.writeSide(ctx, after, set)
+    ext?.apply()
     if (changes.title || changes.body) this.index(after)
     const fresh = this.itemRow(item.id)!
     this.bumpAncestors(fresh.path, fresh.id, add(contribution(fresh), contribution(item), -1))
@@ -1958,6 +2011,7 @@ export class Objectives {
       )
     const rest = pick(Object.keys(changes).filter((k) => !["state", "status", "owner", "agent", "parent", "archived"].includes(k)))
     if (rest) this.event(ctx, sp(), fresh, "updated", rest, null, `changed ${Object.keys(rest).join(", ")}`, by)
+    if (ext?.changes) this.externalEvent(ctx, sp(), fresh, ext.changes, null, by)
     return fresh
   }
 
@@ -2260,9 +2314,141 @@ export class Objectives {
       .map((r) => r.initiative)
   }
 
+  /** the stored external entries of targets of one kind, by target; states also by space, since their ids repeat across spaces */
+  private externalRows(targets: string[], kind: string, space: string | null = null): Map<string, ExtRow[]> {
+    const out = new Map<string, ExtRow[]>()
+    if (!targets.length) return out
+    const rows = this.sql.all<ExtRow>(
+      `SELECT * FROM obj_external WHERE target IN (SELECT value FROM json_each(?)) AND kind = ?${space === null ? "" : " AND space = ?"} ORDER BY system`,
+      JSON.stringify(targets),
+      kind,
+      ...(space === null ? [] : [space]),
+    )
+    for (const r of rows) out.set(r.target, [...(out.get(r.target) ?? []), r])
+    return out
+  }
+
+  /** views of records of one kind with their `external` */
+  private withExternal<T extends { id: string }>(views: T[], kind: string, space: string | null = null): (T & { external: ObjExternalMap })[] {
+    const rows = this.externalRows(
+      views.map((v) => v.id),
+      kind,
+      space,
+    )
+    return views.map((v) => ({ ...v, external: externalMap(rows.get(v.id) ?? []) }))
+  }
+
+  /**
+   * checks a change of a target's external entries and answers it as event changes (null when nothing changes) with the writes to apply.
+   * `keys` counts the target's ext_key after the change toward the limit of systems
+   */
+  private planExternal(
+    space: Space,
+    kind: string,
+    target: string,
+    input: Map<string, ExtInput | null>,
+    keys: number,
+  ): { changes: { from: ObjExternalMap; to: ObjExternalMap } | null; apply: () => void } {
+    for (const e of input.values()) if (e?.url) this.scan(e.url)
+    const current = new Map((this.externalRows([target], kind, space.id).get(target) ?? []).map((r) => [r.system, r]))
+    const next = new Map(current)
+    for (const [system, e] of input) {
+      if (e === null) next.delete(system)
+      else
+        next.set(system, {
+          space: space.id,
+          target,
+          kind,
+          system,
+          ext_id: e.id,
+          url: e.url,
+          synced_version: e.synced_version,
+          synced_at: e.synced_at,
+        })
+    }
+    if (next.size + keys > EXTERNAL_MAX) throw new RelayError("invalid_params", `external names at most ${EXTERNAL_MAX} systems`)
+    const from: ObjExternalMap = {}
+    const to: ObjExternalMap = {}
+    const writes: (() => void)[] = []
+    for (const system of input.keys()) {
+      const was = current.get(system)
+      const is = next.get(system)
+      if (JSON.stringify(was ? extEntry(was) : null) === JSON.stringify(is ? extEntry(is) : null)) continue
+      if (is && is.ext_id !== was?.ext_id) {
+        const taken = one<{ target: string; kind: string }>(
+          this.sql,
+          `SELECT target, kind FROM obj_external WHERE system = ? AND ext_id = ? AND space = ? AND kind = ? AND target != ?`,
+          system,
+          is.ext_id,
+          space.id,
+          kind,
+          target,
+        )
+        if (taken)
+          throw new RelayError(
+            "invalid_params",
+            `external ${system}:${is.ext_id} is taken by ${taken.kind === "item" ? this.shortOf(taken.target) : `${taken.kind} ${taken.target}`}`,
+          )
+      }
+      if (was) from[system] = extEntry(was)
+      if (is) to[system] = extEntry(is)
+      writes.push(() => {
+        this.sql.all(`DELETE FROM obj_external WHERE space = ? AND target = ? AND system = ?`, space.id, target, system)
+        if (is)
+          this.sql.all(
+            `INSERT INTO obj_external (space, target, kind, system, ext_id, url, synced_version, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            space.id,
+            target,
+            kind,
+            system,
+            is.ext_id,
+            is.url,
+            is.synced_version,
+            is.synced_at,
+          )
+      })
+    }
+    return {
+      changes: writes.length ? { from: sortedExternal(from), to: sortedExternal(to) } : null,
+      apply: () => {
+        for (const w of writes) w()
+      },
+    }
+  }
+
+  /** splits `external` off an item's fields, with its `key` entry moved to `ext_key` */
+  private itemExternal(set: Params): { set: Params; external: Map<string, ExtInput | null> | null } {
+    if (set.external === undefined) return { set, external: null }
+    const { external: raw, ...rest } = set
+    const external = externalInput(raw, true)
+    if (external.has("key")) {
+      const key = external.get("key")?.id ?? null
+      if (rest.ext_key !== undefined && rest.ext_key !== key) throw new RelayError("invalid_params", "ext_key and external.key differ")
+      rest.ext_key = key
+      external.delete("key")
+    }
+    return { set: rest, external }
+  }
+
+  private externalEvent(
+    ctx: Ctx,
+    space: Space,
+    item: ItemRow | null,
+    changes: { from: ObjExternalMap; to: ObjExternalMap },
+    record: ObjEvent["record"],
+    by?: string,
+  ) {
+    const systems = [...new Set([...Object.keys(changes.from), ...Object.keys(changes.to)])].sort()
+    this.event(ctx, space, item, "external", { external: changes }, record, `changed external ${systems.join(", ")}${record ? ` of ${record.type}` : ""}`, by)
+  }
+
   /** item views for rows the caller can see, with their counts read once per page */
   views(rows: ItemRow[], caller: ObjCaller, opts: { body: boolean }): ObjItemView[] {
     if (!rows.length) return []
+    const external = this.externalRows(
+      rows.map((r) => r.id),
+      "item",
+    )
     const ids = JSON.stringify(rows.map((r) => r.id))
     const count = (query: string): Map<string, number> => new Map(this.sql.all<{ k: string; n: number }>(query, ids).map((r) => [r.k, r.n]))
     const subs = count(`SELECT target AS k, COUNT(*) AS n FROM obj_subs WHERE target IN (SELECT value FROM json_each(?)) GROUP BY target`)
@@ -2331,6 +2517,7 @@ export class Objectives {
         milestone: r.milestone,
         rank: r.rank,
         ext_key: r.ext_key,
+        external: externalMap(external.get(r.id) ?? [], r.ext_key),
         last_agent: r.last_agent,
         health: null,
         health_at: null,
@@ -2884,7 +3071,15 @@ export class Objectives {
     if (type === "state") {
       const { space } = this.space(ctx, p.space)
       this.maintain(ctx, space)
-      return { records: [...space.st].sort((a, b) => a.position - b.position), cursor: null, principals: {} }
+      return {
+        records: this.withExternal(
+          [...space.st].sort((a, b) => a.position - b.position),
+          "state",
+          space.id,
+        ),
+        cursor: null,
+        principals: {},
+      }
     }
     if (type === "comment" || type === "relation" || type === "link") {
       const { item, space } = this.item(ctx, p.item)
@@ -2898,7 +3093,14 @@ export class Objectives {
         )
         const { list, cursor } = page(rows, (r) => r.created_at)
         for (const r of list) principals.add(r.author)
-        return { records: list.map((r) => this.commentView(r)), cursor, principals: this.principalMap(principals) }
+        return {
+          records: this.withExternal(
+            list.map((r) => this.commentView(r) as Params & { id: string }),
+            "comment",
+          ),
+          cursor,
+          principals: this.principalMap(principals),
+        }
       }
       if (type === "relation") {
         const seen = JSON.stringify(this.visibleSpaces(ctx.caller, true).map((v) => v.space.id))
@@ -2915,7 +3117,14 @@ export class Objectives {
         )
         const { list, cursor } = page(rows, (r) => r.created_at)
         for (const r of list) principals.add(r.created_by)
-        return { records: list.map((r) => this.relationView(r, item.id)), cursor, principals: this.principalMap(principals) }
+        return {
+          records: this.withExternal(
+            list.map((r) => this.relationView(r, item.id) as Params & { id: string }),
+            "relation",
+          ),
+          cursor,
+          principals: this.principalMap(principals),
+        }
       }
       const rows = this.sql.all<Parameters<Objectives["linkView"]>[0]>(
         `SELECT * FROM obj_links WHERE item = ? AND removed_at IS NULL ${keyset} ORDER BY created_at, id LIMIT ?`,
@@ -2925,7 +3134,14 @@ export class Objectives {
       )
       const { list, cursor } = page(rows, (r) => r.created_at)
       for (const r of list) principals.add(r.created_by)
-      return { records: list.map((r) => this.linkView(r)), cursor, principals: this.principalMap(principals) }
+      return {
+        records: this.withExternal(
+          list.map((r) => this.linkView(r) as Params & { id: string }),
+          "link",
+        ),
+        cursor,
+        principals: this.principalMap(principals),
+      }
     }
     let rows: RecordRow[]
     if (type === "milestone" || type === "update") {
@@ -2960,20 +3176,129 @@ export class Objectives {
       const more = rows.length > limit
       const list = rows.slice(0, limit)
       for (const r of list) principals.add(r.created_by)
+      const views = list.map((r) => this.recordView(r) as Params & { id: string })
       return {
-        records: list.map((r) => this.recordView(r)),
+        records: type === "view" ? views : this.withExternal(views, type),
         cursor: more ? encodeCursor([list.at(-1)!.position, list.at(-1)!.id]) : null,
         principals: this.principalMap(principals),
       }
     }
     const { list, cursor } = page(rows, (r) => r.created_at)
     for (const r of list) principals.add(r.created_by)
-    return { records: list.map((r) => this.recordView(r)), cursor, principals: this.principalMap(principals) }
+    return {
+      records: this.withExternal(
+        list.map((r) => this.recordView(r) as Params & { id: string }),
+        type,
+      ),
+      cursor,
+      principals: this.principalMap(principals),
+    }
   }
 
   private put(ctx: Ctx, p: Params): unknown {
     const type = p.type as ObjRecordType
     if (!RECORD_TYPES.has(type)) throw new RelayError("invalid_params", `type is ${[...RECORD_TYPES].join(", ")}`)
+    if (p.external === undefined) {
+      const out = this.putTyped(ctx, type, p) as Params
+      return EXTERNAL_KINDS.has(type)
+        ? this.withExternal([out as Params & { id: string }], type, type === "state" ? this.space(ctx, p.space).space.id : null)[0]
+        : out
+    }
+    if (!EXTERNAL_KINDS.has(type)) throw new RelayError("invalid_params", `a ${type} carries no external`)
+    const input = externalInput(p.external, false)
+    const { external: _external, ...rest } = p
+    const only = rest.id !== undefined && Object.keys(rest).every((k) => k === "type" || k === "id" || k === "space" || k === "client_id")
+    const view = only ? this.externalTarget(ctx, type, rest) : (this.putTyped(ctx, type, rest) as Params & { id: string })
+    const id = view.id
+    const home = this.externalHome(ctx, type, id, rest)
+    const plan = this.planExternal(home.space, type, id, input, 0)
+    plan.apply()
+    if (plan.changes) this.externalEvent(ctx, this.spaceById(home.space.id)!, home.item, plan.changes, { type, id })
+    return this.withExternal([view], type, type === "state" ? home.space.id : null)[0]
+  }
+
+  /** a record changed only in its external entries: whoever may put it, and its view */
+  private externalTarget(ctx: Ctx, type: ObjRecordType, p: Params): Params & { id: string } {
+    const id = p.id
+    if (typeof id !== "string") throw new RelayError("invalid_params", `id is a ${type} id`)
+    switch (type) {
+      case "state": {
+        const { space, role } = this.space(ctx, p.space)
+        this.mustAdmin(ctx, role, "change workflow states")
+        const st = space.st.find((s) => s.id === id)
+        if (!st) throw new RelayError("not_found", `no state ${id}`)
+        return { ...st }
+      }
+      case "comment": {
+        const c = one<Parameters<Objectives["commentView"]>[0]>(this.sql, `SELECT * FROM obj_comments WHERE id = ?`, id)
+        if (!c) throw new RelayError("not_found", `no comment ${id}`)
+        const { role } = this.hidden("comment", c.id, () => this.item(ctx, c.item))
+        if (c.author !== ctx.caller.principal && role !== "admin") throw new RelayError("scope_refused", "only its author or a space admin edits a comment")
+        return this.commentView(c) as Params & { id: string }
+      }
+      case "relation": {
+        const r = one<Parameters<Objectives["relationView"]>[0]>(this.sql, `SELECT * FROM obj_relations WHERE id = ?`, id)
+        if (!r) throw new RelayError("not_found", `no relation ${id}`)
+        const a = this.hidden("relation", r.id, () => this.item(ctx, r.src))
+        const b = this.hidden("relation", r.id, () => this.item(ctx, r.dst))
+        if (!this.canEdit(ctx, a.role, a.space, a.item) && !this.canEdit(ctx, b.role, b.space, b.item))
+          throw new RelayError("scope_refused", "relating items needs edit rights on one of them")
+        return this.relationView(r) as Params & { id: string }
+      }
+      case "link": {
+        const l = one<Parameters<Objectives["linkView"]>[0]>(this.sql, `SELECT * FROM obj_links WHERE id = ?`, id)
+        if (!l) throw new RelayError("not_found", `no link ${id}`)
+        const { item, space, role } = this.hidden("link", l.id, () => this.item(ctx, l.item))
+        this.mustEdit(ctx, role, space, item)
+        return this.linkView(l) as Params & { id: string }
+      }
+      default: {
+        const row = this.recordRow(ctx, type, id)
+        if (row.item !== null) {
+          const { item, space, role } = this.item(ctx, row.item)
+          this.mustEdit(ctx, role, space, item)
+          if (type === "update" && row.created_by !== ctx.caller.principal && role !== "admin")
+            throw new RelayError("scope_refused", "only its author or a space admin edits a status update")
+        } else {
+          const space = this.spaceById(row.space!)!
+          const role = this.roleOf(ctx.caller, space)!
+          if (type === "cycle") this.mustAdmin(ctx, role, "change cycles")
+          if (role === "guest" || ctx.caller.kind === "agent")
+            throw new RelayError("scope_refused", `only space members who are human, or admins, change ${type}s`)
+        }
+        return this.recordView(row) as Params & { id: string }
+      }
+    }
+  }
+
+  /** the space whose external ids a record's entries count in, and the item its events go on */
+  private externalHome(ctx: Ctx, type: ObjRecordType, id: string, p: Params): { space: Space; item: ItemRow | null } {
+    const at = (space: string, item: string | null) => ({ space: this.spaceById(space)!, item: item ? this.itemRow(item)! : null })
+    switch (type) {
+      case "state":
+        return { space: this.space(ctx, p.space).space, item: null }
+      case "comment":
+      case "link": {
+        const r = one<{ space: string; item: string }>(
+          this.sql,
+          `SELECT space, item FROM ${type === "comment" ? "obj_comments" : "obj_links"} WHERE id = ?`,
+          id,
+        )!
+        return at(r.space, r.item)
+      }
+      case "relation": {
+        const r = one<{ src: string }>(this.sql, `SELECT src FROM obj_relations WHERE id = ?`, id)!
+        const src = this.itemRow(r.src)!
+        return at(src.space, src.id)
+      }
+      default: {
+        const r = one<{ space: string | null; item: string | null }>(this.sql, `SELECT space, item FROM obj_records WHERE id = ?`, id)!
+        return r.item ? at(this.itemRow(r.item)!.space, r.item) : at(r.space!, null)
+      }
+    }
+  }
+
+  private putTyped(ctx: Ctx, type: ObjRecordType, p: Params): unknown {
     switch (type) {
       case "state":
         return this.putState(ctx, p)
@@ -3102,6 +3427,7 @@ export class Objectives {
       throw new RelayError("invalid_params", `${st.name} is a default in the space settings`)
     const fresh = this.spaceById(space.id)!
     this.sql.all(`UPDATE obj_spaces SET states = ? WHERE id = ?`, JSON.stringify(fresh.st.filter((s) => s.id !== st.id)), space.id)
+    this.sql.all(`DELETE FROM obj_external WHERE space = ? AND target = ? AND kind = 'state'`, space.id, st.id)
     this.event(ctx, this.spaceById(space.id)!, null, "space", { state: { from: st, to: null } }, { type: "state", id: st.id }, `removed state ${st.name}`)
   }
 
@@ -3506,12 +3832,14 @@ export class Objectives {
           const f = p.fields ?? {}
           if (!isObj(f) || "space" in f || "kind" in f || "parent" in f)
             throw new RelayError("invalid_params", "fields is an item create without space, kind and parent")
+          if ("external" in f) throw new RelayError("invalid_params", "a template carries no external entries: they name one item")
           data.fields = f
         }
         if (pick("children")) {
           const c = p.children ?? []
           if (!Array.isArray(c) || c.length > 50 || c.some((x) => !isObj(x) || "space" in x || "parent" in x))
             throw new RelayError("invalid_params", "children is a list of at most 50 item creates")
+          if (c.some((x) => "external" in (x as Params))) throw new RelayError("invalid_params", "a template carries no external entries: they name one item")
           data.children = c
         }
         if (JSON.stringify(data).length > 262_144) throw new RelayError("too_large", "a template is at most 256 KiB")
@@ -3853,7 +4181,7 @@ export class Objectives {
       summary: short,
     }
     ctx.events.push({ space: space.id, seq, event, item: item?.id ?? null })
-    if (!item) return
+    if (!item || type === "external") return
     const audience = this.audience(space, item, type, changes, actor, mentioned)
     if (!audience.size) return
     const shortId = this.shortId(space, item)
@@ -4158,10 +4486,10 @@ export class Objectives {
     const anchorArgs = asOf ? [anchor, anchor] : []
     const view = this.views([item], ctx.caller, { body: true })[0]! as ObjItemView & Params
     if (asOf) {
-      const later: { seq: number; changes: string | null }[] = []
+      const later: { seq: number; changes: string | null; record: string | null }[] = []
       for (let before = Number.MAX_SAFE_INTEGER; ; ) {
-        const page = this.sql.all<{ seq: number; changes: string | null }>(
-          `SELECT seq, changes FROM obj_events WHERE item = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 5000`,
+        const page = this.sql.all<{ seq: number; changes: string | null; record: string | null }>(
+          `SELECT seq, changes, record FROM obj_events WHERE item = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 5000`,
           item.id,
           asOf.seq,
           before,
@@ -4171,8 +4499,11 @@ export class Objectives {
         before = page.at(-1)!.seq
       }
       for (const e of later)
-        for (const [field, change] of Object.entries(json<Record<string, { from: unknown }>>(e.changes, {})))
-          if (field in view && field !== "id") view[field] = change.from
+        for (const [field, change] of Object.entries(json<Record<string, { from: unknown; to?: unknown }>>(e.changes, {})))
+          if (field === "external") {
+            if (e.record === null) view.external = rewound(view.external, change)
+          } else if (field in view && field !== "id") view[field] = change.from
+      view.external = withKey(view.external, view.ext_key ?? null)
       for (const field of AS_OF_DERIVED) delete view[field]
       if (Array.isArray(view.initiatives)) view.initiatives = view.initiatives.filter((id) => typeof id === "string" && this.readable(ctx.caller, id))
       const was = view.kind === "issue" ? space.st.find((x) => x.id === view.state)?.category : STATUS_CAT[view.status as ObjStatus]
@@ -4256,14 +4587,15 @@ export class Objectives {
     }
     if (last) principals.add(last.by as string)
     if (question) principals.add(question.by as string)
-    const prs = this.sql
+    const prLinks = this.sql
       .all<Parameters<Objectives["linkView"]>[0]>(
         `SELECT * FROM obj_links l WHERE item = ? AND kind = 'pr' AND removed_at IS NULL${atAnchor("l")} ORDER BY updated_at DESC, id DESC LIMIT ?`,
         item.id,
         ...anchorArgs,
         this.limits.objLinksMax,
       )
-      .map((l) => this.linkView(l))
+      .map((l) => this.linkView(l) as Params & { id: string })
+    const prs = this.withExternal(prLinks, "link")
     const activity = this.sql
       .all<EventRow>(`SELECT * FROM obj_events WHERE item = ? AND seq <= ? ORDER BY seq DESC LIMIT ?`, item.id, anchor, eventsN)
       .map((e) => this.eventFor(ctx.caller, this.eventView(e)))
@@ -4396,7 +4728,7 @@ export class Objectives {
     this.event(ctx, this.spaceById(space.id)!, item, "asked", null, { type: "comment", id: comment.id }, `asked ${this.nameOf(target)}: ${cut(body, 140)}`)
     const fresh = this.spaceById(space.id)!
     return {
-      ask: this.commentView(comment),
+      ask: this.withExternal([this.commentView(comment) as Params & { id: string }], "comment")[0],
       answer: null,
       pending: true,
       send: {
@@ -4494,7 +4826,7 @@ export class Objectives {
     )
     const space = row ? this.spaceById(row.space) : undefined
     if (!row || !space || !this.roleOf(caller, space)) return null
-    return this.commentView(row)
+    return this.withExternal([this.commentView(row) as Params & { id: string }], "comment")[0]!
   }
 
   private insertComment(space: Space, item: ItemRow, author: string, body: string, reply: string | null, kind: string, now: number) {
@@ -4872,7 +5204,10 @@ export class Objectives {
       this.scan(body)
       const item = this.itemRow(chat.item)!
       const space = this.spaceById(chat.space)!
-      posted = this.commentView(this.insertComment(space, item, ctx.caller.principal, body, null, p.post.kind, now))
+      posted = this.withExternal(
+        [this.commentView(this.insertComment(space, item, ctx.caller.principal, body, null, p.post.kind, now)) as Params & { id: string }],
+        "comment",
+      )[0]!
       this.event(
         ctx,
         space,
@@ -5288,6 +5623,45 @@ class Compiler {
     }
   }
 
+  /** an item's external entries: `eq`/`in` by `<system>:<id>`, `has` a system, `null`/`not_null` any; `key` is the ext_key */
+  private external(c: ObjCond): string {
+    const one = (v: unknown): string => {
+      const m = typeof v === "string" ? EXTERNAL_VALUE.exec(v) : null
+      if (!m || m[2]!.length > EXT_ID_CHARS) throw new RelayError("invalid_params", "external takes <system>:<id>")
+      if (m[1] === "key") {
+        this.args.push(m[2]!)
+        return `(i.ext_key IS NOT NULL AND i.ext_key = ?)`
+      }
+      this.args.push(m[1]!, m[2]!)
+      return `i.id IN (SELECT x.target FROM obj_external x WHERE x.system = ? AND x.ext_id = ? AND x.kind = 'item')`
+    }
+    const any = `(i.ext_key IS NOT NULL OR EXISTS (SELECT 1 FROM obj_external x WHERE x.target = i.id AND x.kind = 'item'))`
+    switch (c.op) {
+      case "eq":
+        return one(c.value)
+      case "neq":
+        return `NOT ${one(c.value)}`
+      case "in":
+      case "nin": {
+        const list = this.list(c)
+        const sql = list.length ? `(${list.map(one).join(" OR ")})` : "0"
+        return c.op === "in" ? sql : `NOT ${sql}`
+      }
+      case "has": {
+        if (typeof c.value !== "string" || !SYSTEM.test(c.value)) throw new RelayError("invalid_params", "external has a system name")
+        if (c.value === "key") return `i.ext_key IS NOT NULL`
+        this.args.push(c.value)
+        return `EXISTS (SELECT 1 FROM obj_external x WHERE x.target = i.id AND x.kind = 'item' AND x.system = ?)`
+      }
+      case "null":
+        return `NOT ${any}`
+      case "not_null":
+        return any
+      default:
+        throw new RelayError("invalid_params", `external takes no ${c.op}`)
+    }
+  }
+
   private bool(c: ObjCond, sql: string): string {
     const want = c.op === "neq" ? c.value !== true : c.op === "eq" ? c.value !== false : c.op === "not_null"
     return want ? sql : `NOT ${sql}`
@@ -5403,6 +5777,8 @@ class Compiler {
         return this.scalar("i.milestone", c, String)
       case "ext_key":
         return this.scalar("i.ext_key", c, String)
+      case "external":
+        return this.external(c)
       case "space":
         return this.scalar("i.space", c, (v) => this.obj.resolveFor(this.ctx, "space", v, this.spaces).ids[0]!)
       case "archived":
@@ -5512,6 +5888,7 @@ const FREE_TEXT = new Set([
   "children",
   "columns",
   "description",
+  "external",
   "fields",
   "filter",
   "message",
@@ -5542,6 +5919,117 @@ function namedIds(value: unknown, prefix: string, out: string[] = []): string[] 
   }
   walk(value)
   return out
+}
+
+/** an entry in an external system, as stored */
+interface ExtRow {
+  space: string
+  target: string
+  kind: string
+  system: string
+  ext_id: string
+  url: string | null
+  synced_version: string | null
+  synced_at: number | null
+}
+
+type ExtInput = { id: string; url: string | null; synced_version: string | null; synced_at: number | null }
+
+/** `external` as given: entries by system, null to remove one. `key` is an item's ext_key, and carries only its id */
+function externalInput(v: unknown, item: boolean): Map<string, ExtInput | null> {
+  if (!isObj(v)) throw new RelayError("invalid_params", "external is an object of system names")
+  const out = new Map<string, ExtInput | null>()
+  for (const [system, e] of Object.entries(v)) {
+    if (!SYSTEM.test(system)) throw new RelayError("invalid_params", "a system name is 1 to 32 of a-z, 0-9 and -")
+    if (system === "key" && !item) throw new RelayError("invalid_params", "external.key is an item's ext_key")
+    if (e === null) {
+      out.set(system, null)
+      continue
+    }
+    if (!isObj(e)) throw new RelayError("invalid_params", `external.${system} is {id, url?, synced_version?, synced_at?} or null`)
+    for (const k of Object.keys(e)) if (!EXT_FIELDS.has(k)) throw new RelayError("invalid_params", `external.${system} has no field ${k}`)
+    if (system === "key") {
+      if (Object.keys(e).some((k) => k !== "id")) throw new RelayError("invalid_params", "external.key carries only an id")
+      if (typeof e.id !== "string" || !EXT_KEY.test(e.id)) throw new RelayError("invalid_params", "ext_key is up to 128 of letters, digits and ._:/#-, or null")
+      out.set(system, { id: e.id, url: null, synced_version: null, synced_at: null })
+      continue
+    }
+    if (typeof e.id !== "string" || !e.id || e.id.length > EXT_ID_CHARS)
+      throw new RelayError("invalid_params", `external.${system}.id is 1 to ${EXT_ID_CHARS} characters`)
+    const url = e.url ?? null
+    if (url !== null && (typeof url !== "string" || url.length > 2048 || !/^https?:\/\//i.test(url)))
+      throw new RelayError("invalid_params", `external.${system}.url is an http(s) URL of at most 2048 characters, or null`)
+    const version = e.synced_version ?? null
+    if (version !== null && (typeof version !== "string" || !version || version.length > 128))
+      throw new RelayError("invalid_params", `external.${system}.synced_version is 1 to 128 characters, or null`)
+    const at = e.synced_at ?? null
+    const ms = typeof at === "string" ? timestampMs(at) : Number.NaN
+    if (at !== null && Number.isNaN(ms)) throw new RelayError("invalid_params", `external.${system}.synced_at is an RFC 3339 timestamp with an offset, or null`)
+    out.set(system, { id: e.id, url, synced_version: version, synced_at: at === null ? null : ms })
+  }
+  return out
+}
+
+function extEntry(r: Pick<ExtRow, "ext_id" | "url" | "synced_version" | "synced_at">): ObjExternal {
+  const out: ObjExternal = { id: r.ext_id }
+  if (r.url !== null) out.url = r.url
+  if (r.synced_version !== null) out.synced_version = r.synced_version
+  if (r.synced_at !== null) out.synced_at = iso(r.synced_at)!
+  return out
+}
+
+/** an object with its keys sorted, as servers answer maps keyed by system or field name */
+const sortedKeys = <T>(map: Record<string, T>): Record<string, T> =>
+  Object.fromEntries(Object.entries(map).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)))
+const sortedExternal = (map: ObjExternalMap): ObjExternalMap => sortedKeys(map)
+
+/** a map with an item's ext_key as its `key` entry */
+function withKey(map: ObjExternalMap, extKey: string | null): ObjExternalMap {
+  const { key: _key, ...rest } = map
+  return sortedExternal(extKey === null ? rest : { ...rest, key: { id: extKey } })
+}
+
+/** the entries of a target by system name, sorted, with an item's ext_key as `key` */
+function externalMap(rows: ExtRow[], extKey: string | null = null): ObjExternalMap {
+  return withKey(Object.fromEntries(rows.map((r) => [r.system, extEntry(r)])), extKey)
+}
+
+/** a map as it was before a change of it */
+function rewound(map: ObjExternalMap, change: { from: unknown; to?: unknown }): ObjExternalMap {
+  const out: ObjExternalMap = { ...map }
+  for (const system of Object.keys(isObj(change.to) ? change.to : {})) delete out[system]
+  for (const [system, e] of Object.entries(isObj(change.from) ? change.from : {})) out[system] = e as ObjExternal
+  return sortedExternal(out)
+}
+
+/** a space's mirrors setting (SPEC 21.12) */
+function mirrorsOf(v: unknown): Record<string, ObjMirrorSettings> {
+  if (!isObj(v)) throw new RelayError("invalid_params", "mirrors is an object of system names")
+  const entries = Object.entries(v)
+  if (entries.length > EXTERNAL_MAX) throw new RelayError("invalid_params", `mirrors names at most ${EXTERNAL_MAX} systems`)
+  const out: Record<string, ObjMirrorSettings> = {}
+  for (const [system, m] of entries) {
+    if (!SYSTEM.test(system)) throw new RelayError("invalid_params", "a system name is 1 to 32 of a-z, 0-9 and -")
+    if (system === "key") throw new RelayError("invalid_params", "key is the import key, not a mirror")
+    if (!isObj(m)) throw new RelayError("invalid_params", `mirrors.${system} is {enabled, direction, owns?}`)
+    for (const k of Object.keys(m)) if (!MIRROR_KEYS.has(k)) throw new RelayError("invalid_params", `mirrors.${system} has no setting ${k}`)
+    if (typeof m.enabled !== "boolean") throw new RelayError("invalid_params", `mirrors.${system}.enabled is a boolean`)
+    if (m.direction !== "in" && m.direction !== "out" && m.direction !== "both")
+      throw new RelayError("invalid_params", `mirrors.${system}.direction is in, out or both`)
+    const entry: ObjMirrorSettings = { enabled: m.enabled, direction: m.direction }
+    if (m.owns !== undefined) {
+      if (!isObj(m.owns)) throw new RelayError("invalid_params", `mirrors.${system}.owns is an object of fields`)
+      const owns: Record<string, "scp" | "external"> = {}
+      for (const [field, owner] of Object.entries(m.owns)) {
+        if (!MIRROR_FIELDS.has(field)) throw new RelayError("invalid_params", `mirrors.${system}.owns names no field ${field}`)
+        if (owner !== "scp" && owner !== "external") throw new RelayError("invalid_params", `mirrors.${system}.owns.${field} is scp or external`)
+        owns[field] = owner
+      }
+      entry.owns = sortedKeys(owns)
+    }
+    out[system] = entry
+  }
+  return sortedKeys(out)
 }
 
 /** a cursor's values: only what the engine itself writes into a cursor, a null, a finite number or a well-formed text */

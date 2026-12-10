@@ -337,7 +337,7 @@ fn small_helpers() {
     ] {
         assert!(!is_date(bad), "{bad:?}");
     }
-    assert_eq!(OBJ_FIELDS.len(), 30);
+    assert_eq!(OBJ_FIELDS.len(), 31);
     assert_eq!(SORT_FIELDS.len(), 9);
 }
 
@@ -385,6 +385,15 @@ const TABLES: &str = r#"{
 {"in": "Kind:issue", "ok": {"filter": {"field": "kind", "op": "eq", "value": "issue"}, "q": ""}},
 {"in": "KIND:Issue", "ok": {"filter": {"field": "kind", "op": "eq", "value": "Issue"}, "q": ""}},
 {"in": "ext:abc", "ok": {"filter": {"field": "ext_key", "op": "eq", "value": "abc"}, "q": ""}},
+{"in": "ext:tracker:A-1", "ok": {"filter": {"field": "external", "op": "in", "value": ["key:tracker:A-1", "tracker:A-1"]}, "q": ""}},
+{"in": "ext:abc,gh:2", "ok": {"filter": {"field": "external", "op": "in", "value": ["key:abc", "key:gh:2", "gh:2"]}, "q": ""}},
+{"in": "ext:5,gh:2", "ok": {"filter": {"field": "external", "op": "in", "value": ["key:5", "key:gh:2", "gh:2"]}, "q": ""}},
+{"in": "-ext:gh:1", "ok": {"filter": {"not": {"field": "external", "op": "in", "value": ["key:gh:1", "gh:1"]}}, "q": ""}},
+{"in": "ext:<gh:1", "ok": {"filter": {"field": "ext_key", "op": "lt", "value": "gh:1"}, "q": ""}},
+{"in": "ext:Tracker:1", "ok": {"filter": {"field": "ext_key", "op": "eq", "value": "Tracker:1"}, "q": ""}},
+{"in": "ext_key:gh:1", "ok": {"filter": {"field": "ext_key", "op": "eq", "value": "gh:1"}, "q": ""}},
+{"in": "external:gh:1", "ok": {"filter": {"field": "external", "op": "eq", "value": "gh:1"}, "q": ""}},
+{"in": "has:external", "ok": {"filter": {"field": "external", "op": "not_null"}, "q": ""}},
 {"in": "category:started", "ok": {"filter": {"field": "state_category", "op": "eq", "value": "started"}, "q": ""}},
 {"in": "assignee:me", "ok": {"filter": {"field": "agent", "op": "eq", "value": "me"}, "q": ""}},
 {"in": "lead:me", "ok": {"filter": {"field": "owner", "op": "eq", "value": "me"}, "q": ""}},

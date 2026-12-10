@@ -196,6 +196,16 @@ export {
   type ObjProviderFrame,
   type ObjProviderMessage,
 } from "./obj-provider"
+export type {
+  ObjMirror,
+  ObjMirrorChange,
+  ObjMirrorConflict,
+  ObjMirrorKind,
+  ObjMirrorMapped,
+  ObjMirrorPull,
+  ObjMirrorPushed,
+  ObjMirrorResolution,
+} from "./obj-mirror"
 export {
   type ObjContext,
   ObjectivesClient,

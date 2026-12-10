@@ -18,6 +18,7 @@ import { ensureBuilt } from "../../../cli/src/testing/fixtures";
 import { BrokerTarget } from "../broker/target";
 import { BrokerWire } from "../broker/wire";
 import { objProviderSecret, objProviderUrl, objTargets, objToken, objUrl } from "../environment";
+import { externalCases } from "./external-cases";
 import { startReferenceProvider } from "./reference-provider";
 
 setDefaultTimeout(30_000);
@@ -111,6 +112,19 @@ for (const target of targets) {
       expect(i).toMatchObject({ short_id: `${s.key}-2`, parent: p.id, project: p.id, state: "backlog" });
       expect((await c.get(`${s.address}/core-work`)).id).toBe(p.id);
       expect(await code(c.get(`${s.key}-99`))).toBe("not_found");
+    });
+
+    test("external entries: ext_key is the key entry, ids are unique per space and system, writes check if_version, and mirror settings", async () => {
+      const c = await connect(target);
+      const s = await space(c);
+      await externalCases(
+        (method, params) =>
+          c.call(method, params).then(
+            (result) => ({ result }),
+            (error: { code?: string }) => ({ code: String(error.code) }),
+          ),
+        s.address,
+      );
     });
 
     test("a timestamp parameter needs an RFC 3339 offset", async () => {

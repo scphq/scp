@@ -109,6 +109,28 @@ describe("components", () => {
     await m.unmount();
   });
 
+  test("an issue's detail lists its external entries, each id linked to its url", async () => {
+    const m = await mount("/s/hub?peek=HUB-55");
+    expect(m.store.index.ws.issues.find((i) => i.key === "HUB-55")?.title).toStartWith("p95 regression");
+    const rows = [...document.querySelectorAll(".detail .external .external-ref")].map((r) => [
+      r.querySelector("span")?.textContent,
+      r.querySelector("a")?.getAttribute("href") ?? null,
+      r.querySelector(".mono")?.textContent,
+    ]);
+    expect(rows).toEqual([
+      ["key", null, "ledger:p95"],
+      ["tracker", "https://tracker.example/issue/ENG-412", "ENG-412"],
+    ]);
+    await m.unmount();
+  });
+
+  test("an issue without external entries shows no external block", async () => {
+    const m = await mount("/s/scp?peek=SCP-139");
+    expect(document.querySelector(".detail")).not.toBeNull();
+    expect(document.querySelector(".detail .external")).toBeNull();
+    await m.unmount();
+  });
+
   test("C opens create, and Cmd+Enter files the issue in the space", async () => {
     const m = await mount("/s/hub");
     const before = m.store.index.ws.issues.length;

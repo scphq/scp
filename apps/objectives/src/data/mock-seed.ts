@@ -414,6 +414,10 @@ export function seed(now: number, extra: number): MockDb {
   for (const i of [5, 6, 7]) setMs(i, 5);
   setMs(25, 6);
   setMs(1, 0);
+  issues[ISSUES.findIndex((sd) => sd[0].startsWith("p95 regression"))]!.external = {
+    key: { id: "ledger:p95" },
+    tracker: { id: "ENG-412", url: "https://tracker.example/issue/ENG-412" },
+  };
   issues[0]!.body =
     "Store spaces, projects, initiatives and issues on the hub, with workflow states per space.\n\n- Short ids like `SCP-142` per space\n- Two roles on every item: the human owner and the working agent\n- Relations are one edge table: blocks, related, duplicate\n\nThe contract in `CONTRACT.md` is the source of truth for the API.";
   issues[1]!.body = "The shared API contract for obj-ui and obj-fleet. The orchestrator approves it before either lane builds against it.";

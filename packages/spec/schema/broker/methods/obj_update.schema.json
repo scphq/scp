@@ -172,6 +172,9 @@
                   "type": "null"
                 }
               ]
+            },
+            "external": {
+              "$ref": "../types.schema.json#/$defs/ObjExternalInput"
             }
           },
           "additionalProperties": false

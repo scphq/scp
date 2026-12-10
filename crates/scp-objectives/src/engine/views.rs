@@ -287,7 +287,16 @@ impl Objectives {
     }
 
     /// Item views for rows the caller can see, with their counts read once per page.
-    pub(crate) async fn views(
+    pub(crate) fn views<'b>(
+        &'b self,
+        rows: &'b [ItemRow],
+        caller: &'b ObjCaller,
+        body: bool,
+    ) -> BoxFuture<'b, Res<Vec<ObjItemView>>> {
+        Box::pin(self.views_now(rows, caller, body))
+    }
+
+    async fn views_now(
         &self,
         rows: &[ItemRow],
         caller: &ObjCaller,
@@ -297,6 +306,7 @@ impl Objectives {
             return Ok(Vec::new());
         }
         let id_list: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        let mut external = self.external_rows(&id_list, "item", None).await?;
         let ids = SqlValue::json_list(&id_list);
         let subs = self
             .count_by(
@@ -406,6 +416,10 @@ impl Objectives {
                 projects_truncated: false,
                 rank: r.rank.clone(),
                 ext_key: r.ext_key.clone(),
+                external: super::external::external_map(
+                    &external.remove(&r.id).unwrap_or_default(),
+                    r.ext_key.as_deref(),
+                ),
                 last_agent: r.last_agent.clone(),
                 health: None,
                 health_at: None,
@@ -543,7 +557,11 @@ impl Objectives {
         })
     }
 
-    pub(crate) async fn get(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn get<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.get_now(ctx, p))
+    }
+
+    async fn get_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         if p.get("view") == Some(&Value::from("decision")) {
             let mut q = Params::new();
             if let Some(item) = p.get("item") {
@@ -663,7 +681,15 @@ impl Objectives {
         Ok(Value::Object(view))
     }
 
-    pub(crate) async fn items(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn items<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.items_now(ctx, p))
+    }
+
+    async fn items_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let spaces: Vec<(Space, ObjRole)> = if let Some(s) = p.get("space") {
             vec![self.space(ctx, s).await?]
         } else if let Some(list) = p.get("spaces") {
@@ -1024,7 +1050,17 @@ impl Objectives {
     }
 
     /// For the compiler: the rows behind a filter value.
-    pub(crate) async fn resolve_for(
+    pub(crate) fn resolve_for<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        field: &'b str,
+        v: Option<&'b Value>,
+        spaces: &'b [Space],
+    ) -> BoxFuture<'b, Res<Resolved>> {
+        Box::pin(self.resolve_for_now(ctx, field, v, spaces))
+    }
+
+    async fn resolve_for_now(
         &self,
         ctx: &mut Ctx,
         field: &str,
@@ -1192,6 +1228,63 @@ fn or_undefined(v: Option<&Value>) -> Value {
 }
 
 impl<'a> Compiler<'a> {
+    /// An item's external entries: `eq`/`in` by `<system>:<id>`, `has` a system, `null`/`not_null` any; `key` is the ext_key.
+    fn external(&mut self, c: &ObjCond) -> Res<String> {
+        use super::external::{external_value, system_ok};
+        let dialect = self.dialect;
+        let mut one = |v: Option<&Value>| -> Res<String> {
+            let Some((system, id)) = external_value(v) else {
+                return Err(invalid("external takes <system>:<id>"));
+            };
+            if system == "key" {
+                self.args.push(id.into());
+                return Ok("(i.ext_key IS NOT NULL AND i.ext_key = ?)".into());
+            }
+            self.args.push(system.into());
+            self.args.push(id.into());
+            Ok("i.id IN (SELECT x.target FROM obj_external x WHERE x.system = ? AND x.ext_id = ? AND x.kind = 'item')".into())
+        };
+        let any = "(i.ext_key IS NOT NULL OR EXISTS (SELECT 1 FROM obj_external x WHERE x.target = i.id AND x.kind = 'item'))";
+        match c.op {
+            ObjOp::Eq => one(c.value.as_ref()),
+            ObjOp::Neq => Ok(format!("NOT {}", one(c.value.as_ref())?)),
+            ObjOp::In | ObjOp::Nin => {
+                let mut parts = Vec::new();
+                for v in list(c) {
+                    parts.push(one(v.as_ref())?);
+                }
+                let sql = if parts.is_empty() {
+                    constant(dialect, false).to_owned()
+                } else {
+                    format!("({})", parts.join(" OR "))
+                };
+                Ok(if c.op == ObjOp::In {
+                    sql
+                } else {
+                    format!("NOT {sql}")
+                })
+            }
+            ObjOp::Has => {
+                let Some(system) = c
+                    .value
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .filter(|s| system_ok(s))
+                else {
+                    return Err(invalid("external has a system name"));
+                };
+                if system == "key" {
+                    return Ok("i.ext_key IS NOT NULL".into());
+                }
+                self.args.push(system.into());
+                Ok("EXISTS (SELECT 1 FROM obj_external x WHERE x.target = i.id AND x.kind = 'item' AND x.system = ?)".into())
+            }
+            ObjOp::Null => Ok(format!("NOT {any}")),
+            ObjOp::NotNull => Ok(any.to_owned()),
+            op => Err(invalid(format!("external takes no {op}"))),
+        }
+    }
+
     fn new(obj: &'a Objectives, ctx: &'a mut Ctx, spaces: &'a [Space]) -> Self {
         Self {
             obj,
@@ -1471,6 +1564,7 @@ impl<'a> Compiler<'a> {
             },
             "milestone" => self.scalar("i.milestone", c, Conv::Str, now).await,
             "ext_key" => self.scalar("i.ext_key", c, Conv::Str, now).await,
+            "external" => self.external(c),
             "space" => self.scalar("i.space", c, Conv::Space, now).await,
             "archived" => Ok(Self::bool(c, "i.archived_at IS NOT NULL")),
             "subscribed" => {

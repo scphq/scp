@@ -59,6 +59,9 @@ pub const OBJ_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS obj_chats_owner ON obj_chats (started_by, state)",
     "CREATE TABLE IF NOT EXISTS obj_chat_messages (chat TEXT NOT NULL, seq INTEGER NOT NULL, from_kind TEXT NOT NULL, by TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (chat, seq))",
     "CREATE TABLE IF NOT EXISTS obj_cycle_days (cycle TEXT NOT NULL, date TEXT NOT NULL, points REAL NOT NULL, completed REAL NOT NULL, started REAL NOT NULL, PRIMARY KEY (cycle, date))",
+    "CREATE TABLE IF NOT EXISTS obj_external (space TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, system TEXT NOT NULL, ext_id TEXT NOT NULL, url TEXT, synced_version TEXT, synced_at INTEGER, PRIMARY KEY (space, target, system))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS obj_external_id ON obj_external (system, ext_id, space, kind)",
+    "CREATE INDEX IF NOT EXISTS obj_external_target ON obj_external (target, kind)",
 ];
 
 /// Columns added after a table's first release: added to an older table on migration.

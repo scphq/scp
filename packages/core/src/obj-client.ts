@@ -3,6 +3,7 @@ import type {
   ObjCycleSettings,
   ObjCycleView,
   ObjEvent,
+  ObjExternal,
   ObjFilter,
   ObjItemView,
   ObjKind,
@@ -45,6 +46,8 @@ export interface ObjItemFields {
   slug?: string
   archived?: boolean
   ext_key?: string | null
+  /** entries by system: an entry replaces that system's, null removes it, other systems stay (SPEC 21.12) */
+  external?: Record<string, ObjExternal | null>
 }
 
 export interface ObjItemCreate extends ObjItemFields {

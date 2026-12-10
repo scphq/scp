@@ -105,6 +105,7 @@ wire_enum!(ObjEventType, OBJ_EVENT_TYPES {
     Answered = "answered",
     Woke = "woke",
     Chat = "chat",
+    External = "external",
 });
 wire_enum!(ObjOp, OBJ_OPS {
     Eq = "eq",
@@ -134,6 +135,74 @@ wire_enum!(ObjDecisionReason, OBJ_DECISION_REASONS {
     Unassigned = "unassigned",
 });
 wire_enum!(ObjAgentsEdit, OBJ_AGENTS_EDIT { Own = "own", All = "all" });
+wire_enum!(ObjMirrorDirection, OBJ_MIRROR_DIRECTIONS { In = "in", Out = "out", Both = "both" });
+wire_enum!(ObjMirrorOwner, OBJ_MIRROR_OWNERS { Scp = "scp", External = "external" });
+
+/// An item's or record's entry in one external system (SPEC 21.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjExternal {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<String>,
+}
+
+/// Entries by system name; `key` is an item's `ext_key`.
+pub type ObjExternalMap = BTreeMap<String, ObjExternal>;
+
+/// A space's mirror of one external system (SPEC 21.12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjMirrorSettings {
+    pub enabled: bool,
+    pub direction: ObjMirrorDirection,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "js_order_opt"
+    )]
+    pub owns: Option<BTreeMap<String, ObjMirrorOwner>>,
+}
+
+/// An array index as JavaScript orders an object's keys: a canonical decimal below 2^32 - 1.
+fn js_index(k: &str) -> Option<u32> {
+    (!k.is_empty() && (k == "0" || !k.starts_with('0')) && k.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| k.parse::<u32>().ok())
+        .flatten()
+        .filter(|n| *n < u32::MAX)
+}
+
+/// A map keyed by name in the order a JavaScript object of the sorted entries has: array indices ascending, then the rest.
+pub fn js_order<S: serde::Serializer, V: Serialize>(
+    m: &BTreeMap<String, V>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut entries: Vec<_> = m.iter().collect();
+    entries.sort_by(|a, b| match (js_index(a.0), js_index(b.0)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.0.cmp(b.0),
+    });
+    let mut out = s.serialize_map(Some(entries.len()))?;
+    for (k, v) in entries {
+        out.serialize_entry(k, v)?;
+    }
+    out.end()
+}
+
+fn js_order_opt<S: serde::Serializer, V: Serialize>(
+    m: &Option<BTreeMap<String, V>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match m {
+        Some(m) => js_order(m, s),
+        None => s.serialize_none(),
+    }
+}
 
 /// A number as JS prints it: an integral float without its `.0`.
 pub fn js_number(f: f64) -> Value {
@@ -224,6 +293,9 @@ pub struct ObjSpaceSettings {
     pub chat_retention_days: u32,
     /// where the fleet reads a space's pull requests: `gh`, or none
     pub pr_source: Option<String>,
+    /// the space's mirrors, by system name (SPEC 21.12)
+    #[serde(default, serialize_with = "js_order")]
+    pub mirrors: BTreeMap<String, ObjMirrorSettings>,
 }
 
 /// The settable subset of [`ObjSpaceSettings`].
@@ -255,6 +327,8 @@ pub struct ObjSpaceSettingsPatch {
         deserialize_with = "nullable"
     )]
     pub pr_source: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrors: Option<BTreeMap<String, ObjMirrorSettings>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -421,6 +495,8 @@ pub struct ObjItemView {
     pub projects_truncated: bool,
     pub rank: String,
     pub ext_key: Option<String>,
+    #[serde(default, serialize_with = "js_order")]
+    pub external: ObjExternalMap,
     pub last_agent: Option<String>,
     pub health: Option<ObjHealth>,
     pub health_at: Option<String>,

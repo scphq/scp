@@ -118,7 +118,7 @@ fn project_slug_ok(s: &str) -> bool {
 }
 
 /// `EXT_KEY`: `^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$`.
-fn ext_key_ok(s: &str) -> bool {
+pub(crate) fn ext_key_ok(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 128
@@ -307,7 +307,16 @@ impl Objectives {
     }
 
     /// An item by id, short id or address, visible to the caller.
-    pub(crate) async fn item(&self, ctx: &mut Ctx, reference: &Value, field: &str) -> Res<Found> {
+    pub(crate) fn item<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        reference: &'b Value,
+        field: &'b str,
+    ) -> BoxFuture<'b, Res<Found>> {
+        Box::pin(self.item_now(ctx, reference, field))
+    }
+
+    async fn item_now(&self, ctx: &mut Ctx, reference: &Value, field: &str) -> Res<Found> {
         let t = match reference {
             Value::String(s) if !js_trim(s).is_empty() => js_trim(s).to_owned(),
             _ => {
@@ -523,7 +532,15 @@ impl Objectives {
         Box::pin(async move { self.create_inner(ctx, &p).await })
     }
 
-    async fn create_inner(&self, ctx: &mut Ctx, p: &Params) -> Res<ObjItemView> {
+    fn create_inner<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<ObjItemView>> {
+        Box::pin(self.create_inner_now(ctx, p))
+    }
+
+    async fn create_inner_now(&self, ctx: &mut Ctx, p: &Params) -> Res<ObjItemView> {
         let mut parent: Option<ItemRow> = None;
         let (space, role) = match p.get("parent").filter(|v| !v.is_null()) {
             Some(pv) => {
@@ -765,6 +782,7 @@ impl Objectives {
         ] {
             settable.shift_remove(k);
         }
+        let (settable, external) = super::external::item_external(settable)?;
         if let Some(created_at) = fields.get("created_at") {
             if role != ObjRole::Admin || settable.get("ext_key").is_none_or(Value::is_null) {
                 return Err(err(
@@ -788,6 +806,19 @@ impl Objectives {
         let after = self
             .apply_fields(ctx, &space, role, &base, &settable, true)
             .await?;
+        let ext = match &external {
+            Some(input) => Some(
+                Box::pin(self.plan_external(
+                    &space,
+                    "item",
+                    &after.id,
+                    input,
+                    after.ext_key.is_some() as usize,
+                ))
+                .await?,
+            ),
+            None => None,
+        };
         self.sql
             .all(
                 "UPDATE obj_spaces SET next_number = next_number + 1 WHERE id = ?",
@@ -809,6 +840,9 @@ impl Objectives {
             )
             .await?;
         self.write_side(ctx, &after, &settable).await?;
+        if let Some(plan) = &ext {
+            Box::pin(self.apply_external(plan)).await?;
+        }
         self.index(&after).await?;
         self.bump_ancestors(
             &after.path,
@@ -873,6 +907,10 @@ impl Objectives {
                 &[],
             )
             .await?;
+        }
+        if let Some(changes) = ext.and_then(|p| p.changes) {
+            let fresh = self.space_fresh(&space.row.id).await?;
+            Box::pin(self.external_event(ctx, &fresh, Some(&after), changes, None, None)).await?;
         }
         for child in children {
             let mut c = match child {
@@ -981,7 +1019,19 @@ impl Objectives {
     /// Validates `set` against an item and answers the row after it; side tables (labels, initiatives) are written by
     /// [`Objectives::write_side`]. `creating` lets an agent's owner be inherited and skips edit-right checks the caller
     /// already passed.
-    pub(crate) async fn apply_fields(
+    pub(crate) fn apply_fields<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        space: &'b Space,
+        role: ObjRole,
+        row: &'b ItemRow,
+        set: &'b Params,
+        creating: bool,
+    ) -> BoxFuture<'b, Res<ItemRow>> {
+        Box::pin(self.apply_fields_now(ctx, space, role, row, set, creating))
+    }
+
+    async fn apply_fields_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -1320,7 +1370,16 @@ impl Objectives {
         Ok(out)
     }
 
-    async fn rank_for(&self, ctx: &mut Ctx, row: &ItemRow, v: &Value) -> Res<String> {
+    fn rank_for<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        row: &'b ItemRow,
+        v: &'b Value,
+    ) -> BoxFuture<'b, Res<String>> {
+        Box::pin(self.rank_for_now(ctx, row, v))
+    }
+
+    async fn rank_for_now(&self, ctx: &mut Ctx, row: &ItemRow, v: &Value) -> Res<String> {
         let Value::Object(v) = v else {
             return Err(invalid("rank is {before?: item, after?: item}"));
         };
@@ -1397,7 +1456,16 @@ impl Objectives {
         }
     }
 
-    pub(crate) async fn write_side(&self, ctx: &mut Ctx, row: &ItemRow, set: &Params) -> Res<()> {
+    pub(crate) fn write_side<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        row: &'b ItemRow,
+        set: &'b Params,
+    ) -> BoxFuture<'b, Res<()>> {
+        Box::pin(self.write_side_now(ctx, row, set))
+    }
+
+    async fn write_side_now(&self, ctx: &mut Ctx, row: &ItemRow, set: &Params) -> Res<()> {
         let space = self.space_fresh(&row.space).await?;
         if let Some(Value::Array(labels)) = set.get("labels") {
             let mut ids: IndexSet<String> = IndexSet::new();
@@ -1510,7 +1578,15 @@ impl Objectives {
         Ok(())
     }
 
-    pub(crate) async fn update(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn update<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.update_now(ctx, p))
+    }
+
+    async fn update_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Found { item, space, role } = self
             .item(ctx, p.get("item").unwrap_or(&Value::Null), "item")
             .await?;
@@ -1545,7 +1621,19 @@ impl Objectives {
     }
 
     /// Applies `set` to an item and records its events.
-    pub(crate) async fn write(
+    pub(crate) fn write<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        space: &'b Space,
+        role: ObjRole,
+        item: &'b ItemRow,
+        set: Params,
+        actor: Option<&'b str>,
+    ) -> BoxFuture<'b, Res<ItemRow>> {
+        Box::pin(self.write_now(ctx, space, role, item, set, actor))
+    }
+
+    async fn write_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -1554,6 +1642,7 @@ impl Objectives {
         set: Params,
         actor: Option<&str>,
     ) -> Res<ItemRow> {
+        let (set, external) = super::external::item_external(set)?;
         let set = &set;
         let mut after = self
             .apply_fields(ctx, space, role, item, set, false)
@@ -1612,7 +1701,23 @@ impl Objectives {
                 changes.insert((*c).to_owned(), change(jv(b), jv(a)));
             }
         }
-        if changes.is_empty() {
+        let ext = match &external {
+            Some(input) => Some(
+                Box::pin(self.plan_external(
+                    space,
+                    "item",
+                    &item.id,
+                    input,
+                    after.ext_key.is_some() as usize,
+                ))
+                .await?,
+            ),
+            None if after.ext_key.is_some() && item.ext_key.is_none() => {
+                Some(Box::pin(self.plan_external(space, "item", &item.id, &Vec::new(), 1)).await?)
+            }
+            None => None,
+        };
+        if changes.is_empty() && ext.as_ref().is_none_or(|p| p.changes.is_none()) {
             return Ok(item.clone());
         }
         let now = self.host.now();
@@ -1645,6 +1750,9 @@ impl Objectives {
             )
             .await?;
         self.write_side(ctx, &after, set).await?;
+        if let Some(plan) = &ext {
+            Box::pin(self.apply_external(plan)).await?;
+        }
         if changes.contains_key("title") || changes.contains_key("body") {
             self.index(&after).await?;
         }
@@ -1808,6 +1916,18 @@ impl Objectives {
             )
             .await?;
         }
+        if let Some(changes) = ext.and_then(|p| p.changes) {
+            let fresh_space = self.space_fresh(&space.row.id).await?;
+            Box::pin(self.external_event(
+                ctx,
+                &fresh_space,
+                Some(&fresh),
+                changes,
+                None,
+                Some(&by),
+            ))
+            .await?;
+        }
         Ok(fresh)
     }
 
@@ -1833,7 +1953,18 @@ impl Objectives {
 
     /// Reparents an item: refuses cycles and depth, rewrites its subtree's paths and moves its rollup between the ancestor
     /// chains.
-    pub(crate) async fn move_item(
+    pub(crate) fn move_item<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        space: &'b Space,
+        item: &'b ItemRow,
+        after: &'b mut ItemRow,
+        set: &'b Params,
+    ) -> BoxFuture<'b, Res<()>> {
+        Box::pin(self.move_item_now(ctx, space, item, after, set))
+    }
+
+    async fn move_item_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -2018,7 +2149,15 @@ impl Objectives {
         Ok(())
     }
 
-    pub(crate) async fn claim(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
+    pub(crate) fn claim<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        p: &'b Params,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.claim_now(ctx, p))
+    }
+
+    async fn claim_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         if ctx.caller.kind != ObjCallerKind::Agent {
             return Err(invalid(
                 "only an agent claims: a human sets the agent field",
@@ -2206,7 +2345,16 @@ impl Objectives {
         }
     }
 
-    async fn release_run(&self, ctx: &mut Ctx, agent: &str, parent: Option<&str>) -> Res<i64> {
+    fn release_run<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        agent: &'b str,
+        parent: Option<&'b str>,
+    ) -> BoxFuture<'b, Res<i64>> {
+        Box::pin(self.release_run_now(ctx, agent, parent))
+    }
+
+    async fn release_run_now(&self, ctx: &mut Ctx, agent: &str, parent: Option<&str>) -> Res<i64> {
         let mut moved = 0;
         let mut cursor = String::new();
         loop {
@@ -2341,7 +2489,18 @@ impl Objectives {
         }
     }
 
-    async fn map_into(
+    fn map_into<'b>(
+        &'b self,
+        ctx: &'b mut Ctx,
+        endpoint: &'b str,
+        spec: &'b Params,
+        title: &'b str,
+        granter_item: Option<&'b str>,
+    ) -> BoxFuture<'b, Res<Value>> {
+        Box::pin(self.map_into_now(ctx, endpoint, spec, title, granter_item))
+    }
+
+    async fn map_into_now(
         &self,
         ctx: &mut Ctx,
         endpoint: &str,

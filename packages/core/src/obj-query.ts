@@ -32,7 +32,11 @@ export const OBJ_FIELDS = new Set([
   "archived",
   "needs_human",
   "ext_key",
+  "external",
 ])
+
+/** an external filter value: `<system>:<id>` */
+export const EXTERNAL_VALUE = /^([a-z0-9-]{1,32}):(.+)$/s
 
 const OPS = new Set<ObjOp>(["eq", "neq", "in", "nin", "lt", "lte", "gt", "gte", "null", "not_null", "under", "has", "has_any", "has_all"])
 const FLAGS = new Set(["blocked", "blocking", "subscribed", "archived", "needs_human", "mine"])
@@ -155,6 +159,12 @@ export function parseObjQuery(text: string): { filter: ObjFilter | null; q: stri
       } else if (field === "labels" || field === "members") {
         cond = { field, op: "has", value: typed[0] }
       } else cond = { field, op, value: typed[0] }
+      if (head === "ext" && op === "eq" && typed.some((v) => typeof v === "string" && EXTERNAL_VALUE.test(v)))
+        cond = {
+          field: "external",
+          op: "in",
+          value: [...typed.map((v) => `key:${String(v)}`), ...typed.filter((v): v is string => typeof v === "string" && EXTERNAL_VALUE.test(v))],
+        }
     }
     conds.push(neg ? { not: cond } : cond)
   }

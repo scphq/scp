@@ -124,6 +124,7 @@ export function issueOf(i: ItemView, spaceId: Id): Issue {
     commentsCount: i.comments_count,
     linksCount: i.links_count,
     relationsCount: i.relations_count,
+    external: Object.entries(i.external ?? {}).map(([system, e]) => ({ system, id: e.id, ...(e.url ? { url: e.url } : {}) })),
     rank: i.rank,
     version: i.version,
     createdAt: i.created_at,

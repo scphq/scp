@@ -169,6 +169,18 @@
   },
   {
     "type": "index",
+    "name": "obj_external_id",
+    "tbl_name": "obj_external",
+    "sql": "CREATE UNIQUE INDEX obj_external_id ON obj_external (system, ext_id, space, kind)"
+  },
+  {
+    "type": "index",
+    "name": "obj_external_target",
+    "tbl_name": "obj_external",
+    "sql": "CREATE INDEX obj_external_target ON obj_external (target, kind)"
+  },
+  {
+    "type": "index",
     "name": "obj_initiative_projects_project",
     "tbl_name": "obj_initiative_projects",
     "sql": "CREATE INDEX obj_initiative_projects_project ON obj_initiative_projects (project)"
@@ -451,6 +463,12 @@
   },
   {
     "type": "index",
+    "name": "sqlite_autoindex_obj_external_1",
+    "tbl_name": "obj_external",
+    "sql": null
+  },
+  {
+    "type": "index",
     "name": "sqlite_autoindex_obj_idem_1",
     "tbl_name": "obj_idem",
     "sql": null
@@ -706,6 +724,12 @@
     "name": "obj_events",
     "tbl_name": "obj_events",
     "sql": "CREATE TABLE obj_events (space TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, actor TEXT NOT NULL, item TEXT,\n    type TEXT NOT NULL, changes TEXT, record TEXT, summary TEXT NOT NULL, PRIMARY KEY (space, seq))"
+  },
+  {
+    "type": "table",
+    "name": "obj_external",
+    "tbl_name": "obj_external",
+    "sql": "CREATE TABLE obj_external (space TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, system TEXT NOT NULL, ext_id TEXT NOT NULL,\n    url TEXT, synced_version TEXT, synced_at INTEGER, PRIMARY KEY (space, target, system))"
   },
   {
     "type": "table",

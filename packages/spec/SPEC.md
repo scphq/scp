@@ -1933,6 +1933,7 @@ Its `settings`:
 | `fleet` | true | false keeps spawn grants out of the space (21.8). |
 | `chat_retention_days` | 30 | 1 to 365 (21.10). |
 | `pr_source` | null | `gh`: the space's linked pull requests are read with each reader's own `gh`; null (or `none`) reads them nowhere. |
+| `mirrors` | `{}` | The space's mirrors of external trackers, by system name (21.12). |
 
 **Item.** In ItemView, every kind:
 
@@ -1961,7 +1962,8 @@ Its `settings`:
 | `initiatives` | projects: linked initiatives of the same home, at most 64 |
 | `projects`, `hidden_projects`, `projects_truncated` | initiatives, server: the linked projects the caller sees (at most 1000, then `projects_truncated: true`), and a count of the hidden ones |
 | `rank` | server: a manual order key. Changed with `rank: {before?, after?}`, naming neighbouring items. |
-| `ext_key` | an import key: `^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$`, unique per space. A space admin creating an item with one may set its `created_at` to any time not later than now. |
+| `ext_key` | an import key: `^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$`, unique per space. A space admin creating an item with one may set its `created_at` to any time not later than now. It is the item's `external` entry `key` (21.12). |
+| `external` | the item's entries in external systems, by system name (21.12); default `{}` |
 | `health`, `health_at`, `health_stale`, `overdue`, `rollup` | server (21.5) |
 | `subscribers`, `subscribed`, `blocked`, `relations_count`, `comments_count`, `links_count` | server |
 | `creator`, `created_at`, `updated_at` | server |
@@ -2001,6 +2003,7 @@ Its `settings`:
 | `link` | `item`, `url` (http(s) or `scp:`, at most 2048), `kind` (`pr`, `commit`, `release`, `artifact`, `doc`, `attachment`, `other`), `title?`, `meta?` (an object of at most 2048 bytes; for a `pr`: `number`, `state` `open`/`draft`/`merged`/`closed`, `checks` `pass`/`fail`/`pending`, `review` `approved`/`changes_requested`/`pending`, `sha`), `signal?` (`review`, `comment` or `check_failed`, 21.10; only on a `pr` link, else `invalid_params`). `meta.imported` names the source a link was imported from | `(item, url)` is unique: putting it again updates it. |
 | `update` | `item` (a project or an initiative), `health` (`on_track`, `at_risk`, `off_track`), `body` | The newest update sets the item's health (21.5). |
 
+- Every record but a view carries `external`, its entries in external systems (21.12).
 - `obj_put` with `id` changes that record. `archived: true` archives it. Relations and links follow these rules too: each has an `id`, `archived: true` (or `obj_rm`) archives it and it is never deleted; a link's `url` is its identity, and a relation put by `id` is put again with its own ends. A shared view's creation, change, sharing change and archiving each append a `space` event (`record {type: "view", id}`) for the space's members; a private view appends none. `obj_put` returns the record as `obj_records` lists it:
   - a label or a cycle: the fields above, its `id`, `created_by`, `created_at`, `updated_at` and `archived_at`;
   - a milestone, view or template: the same, plus `type`;
@@ -2022,7 +2025,7 @@ Its `settings`:
 
 Every mutating method takes `client_id` (at most 128 characters), idempotent per caller for `LIMITS.idempotencyS` as in section 7.7. A change applies atomically together with its events and notifications.
 
-- **Replay.** A repeated `client_id` answers the first result only while the caller may still read what it depends on: the spaces the call touched (for `obj_inbox_mark`, the spaces of the notifications it marked), the spaces of its events, and the spaces of every id the call or its result names as a reference, never an id inside free text (`answer`, `body`, `description`, `fields`, `filter`, `message`, `meta`, `name`, `note`, `q`, `question`, `reason`, `summary`, `text`, `title`, `url`) or inside a part already shown as `{hidden: true}`. A relation adds the spaces of the endpoints the caller could read when it called; an initiative adds the spaces of every linked project the caller could see. Otherwise the replay is `not_found`. The replayed result is redacted for the caller as it is now: a space's `members` show only to a current admin, at any depth (a batch too), and a saved view the result names must still be the caller's own or shared, else `not_found`.
+- **Replay.** A repeated `client_id` answers the first result only while the caller may still read what it depends on: the spaces the call touched (for `obj_inbox_mark`, the spaces of the notifications it marked), the spaces of its events, and the spaces of every id the call or its result names as a reference, never an id inside free text (`answer`, `body`, `description`, `external`, `fields`, `filter`, `message`, `meta`, `name`, `note`, `q`, `question`, `reason`, `summary`, `text`, `title`, `url`) or inside a part already shown as `{hidden: true}`. A relation adds the spaces of the endpoints the caller could read when it called; an initiative adds the spaces of every linked project the caller could see. Otherwise the replay is `not_found`. The replayed result is redacted for the caller as it is now: a space's `members` show only to a current admin, at any depth (a batch too), and a saved view the result names must still be the caller's own or shared, else `not_found`.
 - **Key order.** An engine reads the keys of every params object in JavaScript property order (array-index keys ascending, then the rest as written), so validation reports the same first error everywhere.
 - **Publication.** The events, side-chat starts, ends, messages and purges a change commits are published in commit order, each at least once (a callback refused five times running is dropped): one whose host callback did not finish, or that the host did not acknowledge, is published again, never dropped or reordered. A host drops a repeat by the event's `seq` (or the chat message's `seq`), and refuses a callback only for a failure it expects to pass, since a refused callback holds back the ones after it.
 
@@ -2092,6 +2095,7 @@ A filter has at most `objFilterNodes` nodes, nests at most 8 deep, and holds lis
 | `initiative` | items under a project linked to the initiative |
 | `cycle` | a cycle id, or `current`, `next`, `previous` |
 | `milestone`, `space`, `ext_key` | ids, addresses, keys |
+| `external` | `<system>:<id>` with `eq`, `neq`, `in`, `nin`; a system name with `has`; `null` and `not_null` for no entry or any (21.12) |
 | `blocked`, `blocking`, `subscribed`, `archived`, `needs_human` | booleans |
 
 **Text form.** It is accepted wherever a filter is:
@@ -2105,6 +2109,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 
 - A comma is OR, `~` is `under`, and a leading `-` negates a term. Terms AND together.
 - `label`, `member`, `ext`, `assignee`, `lead` and `category` alias `labels`, `members`, `ext_key`, `agent`, `owner` and `state_category`.
+- `ext:` with a value of the form `<system>:<id>` (a system name, a colon, an id) also matches external entries: `ext:v1,v2` with any such value is `{field: "external", op: "in", value: ["key:v1", "key:v2", …the values of that form]}`, so `ext:ledger:4` finds both the item whose `ext_key` is `ledger:4` and the one whose `ledger` entry is `4`. Any other `ext:` term stays an `ext_key` condition.
 - `is:mine` is an owner or agent of `me`.
 - Words and phrases are search text.
 
@@ -2194,6 +2199,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   | `cycle` | a rollover move |
   | `space` | a space, state, label, member or setting change; no item |
   | `asked`, `answered`, `woke`, `chat` | 21.10 |
+  | `external` | an item's or record's external entries (21.12); no notification and no message |
 - **Read scope.** Events and views never disclose items outside the reader's read scope. Where an event names another item the reader cannot read (the other end of a relation in `related` and `unrelated`, a project's `initiatives` in `changes`), the reference shows as `{"hidden": true}` in place of the item's id, and the item's short id in `summary` (and in notifications and messages made from it) shows as `an item you can't see`; the relation's kind stays. An event is rendered per reader: in `obj_events`, `obj_get` includes, topic replays, notifications, messages and every live event frame. Lists of other items in views (relations, a project's `initiatives`, an initiative's `projects`) leave out those the reader cannot read.
 - **Topics.** Every item has a virtual topic `<home>/#obj.<space>.<n>`, and every space has `<home>/#obj.<space>`.
   - They are not topic rows, and count toward no topic limit.
@@ -2365,6 +2371,46 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   - `POST /v1/obj/rpc`: one JSON-RPC request naming an `obj_*` method, or a batch of at most 20, answered with JSON-RPC responses in SCP error form;
   - `GET /v1/obj/bootstrap`: `{me, member, spaces, views, unread, limits, capabilities}`;
   - `?obj=1` on the dashboard event stream, which adds `{type: "obj", at, space, seq, event, item?}`, `{type: "obj_inbox", at, unread}` and `{type: "obj_chat", chat, message}` frames for what that member may see.
+
+### 21.12 Mirrors
+
+Mirrors keep items and records in step with external trackers. Version 1.2 defines the data model, the settings and the interface a mirror implements; the sync runner that drives a mirror, and the adapters for particular trackers, are out of its scope. A server that lists `objectives` serves all of this section; it is no optional part.
+
+- **Entries.** Every item, and every record but a view, has `external`: an object from a system name to an entry `{id, url?, synced_version?, synced_at?}`. Items carry it in every ItemView; records carry it where they are answered as records (`obj_put`, `obj_records`, the record lists of `obj_get` and `obj_context`, and the comments of `obj_ask` and `obj_chat_end`), not in a space view's `states` and `labels`.
+  - A system name is `^[a-z0-9-]{1,32}$`. A target has at most 16 systems.
+  - `id` is 1 to 256 characters. `url` is an http(s) URL of at most 2048 characters, scanned for credentials. `synced_version` is 1 to 128 characters, opaque to the server: the mirror's mark of its last sync. `synced_at` is a timestamp (21.2), answered in UTC.
+  - An entry leaves out the fields it does not have. Answers list the systems sorted by name.
+- **`key` is `ext_key`.** The system `key` is an item's import key: `external.key` is `{id: <ext_key>}` exactly while `ext_key` is set, and carries nothing else.
+  - Writing either one writes the other. Both in one call must agree, else `invalid_params`.
+  - Its id follows the `ext_key` pattern, and the import rule of 21.2 (`created_at` with an `ext_key`) also holds for `external.key`.
+  - A change of it is reported as an `ext_key` change in an `updated` event. A record has no `key` entry.
+- **Uniqueness.** An id is unique per space, system and kind (`item` or the record type), since trackers number issues, comments and the rest apart: an entry whose id another item, or another record of the same type, of the space holds under the same system is `invalid_params`, naming the holder. A record counts in its item's space (a comment, link, milestone or status update; a relation in its `from` item's), or in its own (a state, label, cycle or template). A removed state's entries go with it. Entries of a deleted comment or a removed link or relation stay, and can still be changed, so their ids can be released.
+- **Writes.** `external` is written like other fields: in `obj_create`, in `obj_update` `set` (with `if_version`), and in `obj_put` with a record.
+  - A write merges per system: an entry replaces that system's entry, null removes it, and the systems it does not name stay.
+  - On an item it is a change of the item: it bumps `version` and `updated_at`. Setting `ext_key` counts toward the 16 systems too.
+  - A template's `fields` and `children` carry no `external` (`invalid_params`): an entry names one item, and a template makes many.
+  - `obj_put {type, id, external}` (with `space` for a state) changes only the entries of an existing record. It needs the right to put that record (21.2), and leaves the record's fields and times as they are.
+- **Events.** Each change of entries appends one event of type `external` with `changes: {external: {from, to}}`.
+  - `from` holds the earlier entries of the systems that changed, and `to` their new ones, each sorted by system; a removed system is absent from `to`, and a new one from `from`.
+  - A record's event names it in `record`, on its item, or with no item for a state, label, cycle or template.
+  - It notifies no one and sends no message. Live frames, catch-up and replays carry it like any event. Entries name no item, so read scope hides nothing in them, and they are free text to replay (21.3).
+- **Filter.** The `external` field of 21.4 matches items: `eq`, `neq`, `in` and `nin` by `<system>:<id>` (the first colon splits it, and `key:<k>` is the `ext_key` `k`), `has` by a system name, and `null` and `not_null` for no entry and any. The text grammar's `ext:` also matches external entries, as 21.4 says.
+- **Settings.** `settings.mirrors` maps a system name other than `key` to `{enabled, direction, owns?}`, at most 16 systems:
+  - `enabled` is a boolean, and `direction` is `in`, `out` or `both`.
+  - `owns` maps a field to the side that owns it, `scp` or `external`. A field is an item field (`title`, `body`, `state`, `status`, `priority`, `estimate`, `due`, `start_on`, `target_on`, `labels`, `owner`, `agent`, `parent`, `cycle`, `milestone`, `members`, `initiatives`, `archived`) or a record type (`label`, `template`, `comment`, `relation`, `link`, `update`, and `state`, `cycle` and `milestone` as above).
+  - Any other key or value is `invalid_params`. A setting replaces the whole map, and answers list systems and fields sorted by name. The server stores it for mirrors and runs nothing from it.
+- **The mirror interface.** The SDKs define `ObjMirror`, one external system's mirror, which a sync runner drives through an objectives client:
+
+  | Member | Contract |
+  | --- | --- |
+  | `system` | The system name its entries live under. |
+  | `pull(since)` | The external changes after `since` (an opaque cursor the mirror wrote, or none from the start), oldest first, and the cursor to pull from next. A change has its kind (`item` or a record type), its entry (the external `id`, and the version the change brings as `synced_version`), the external record, and whether it was removed. |
+  | `map_in(change)` | An external record as SCP fields: an item's settable fields, or a record's `obj_put` fields. |
+  | `map_out(item)` | An item as the external system's record. |
+  | `push(event)` | Sends one SCP event to the external system. It answers the entry its target has there, with the item `version` it pushed, or none when the event is not one it sends: an `external` event, another system's change, or a field the settings give the external side. |
+  | `resolve(conflict)` | Decides the fields both sides changed since the last sync: keep SCP's values, take the external ones, or write a merged `set`. |
+
+  A mirror writes to SCP only through the client, as any client does, so its principal needs the rights of what it writes: a mirror that writes the entries of other people's comments and status updates, of states, cycles or labels, runs as a space admin. The write-back of an item's entry passes the `version` it pushed as `if_version`, so a change made meanwhile answers `conflict` and is pushed again, never overwritten.
 
 ---
 

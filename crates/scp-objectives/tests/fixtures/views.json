@@ -1,6 +1,6 @@
 {
   "obj_space_create": {
-    "id": "spc_0mxg2t1c00000a5199929bd0b",
+    "id": "spc_0mxg2t1c0000030871741f39f",
     "address": "local/scp",
     "slug": "scp",
     "key": "SCP",
@@ -23,7 +23,8 @@
       "repo": null,
       "fleet": true,
       "chat_retention_days": 30,
-      "pr_source": null
+      "pr_source": null,
+      "mirrors": {}
     },
     "role": "admin",
     "counts": {
@@ -99,7 +100,7 @@
     ],
     "labels": [],
     "current_cycle": {
-      "id": "cyc_0mxg2t1c00002010f0d646b31",
+      "id": "cyc_0mxg2t1c000024a524bbdb041",
       "space": "local/scp",
       "number": 1,
       "name": null,
@@ -150,7 +151,7 @@
     "members": []
   },
   "obj_space_member": {
-    "id": "spc_0mxg2t1c00000a5199929bd0b",
+    "id": "spc_0mxg2t1c0000030871741f39f",
     "address": "local/scp",
     "slug": "scp",
     "key": "SCP",
@@ -173,7 +174,8 @@
       "repo": null,
       "fleet": true,
       "chat_retention_days": 30,
-      "pr_source": null
+      "pr_source": null,
+      "mirrors": {}
     },
     "role": "admin",
     "counts": {
@@ -249,7 +251,7 @@
     ],
     "labels": [],
     "current_cycle": {
-      "id": "cyc_0mxg2t1c00002010f0d646b31",
+      "id": "cyc_0mxg2t1c000024a524bbdb041",
       "space": "local/scp",
       "number": 1,
       "name": null,
@@ -308,7 +310,7 @@
     ]
   },
   "label": {
-    "id": "lbl_0mxg2t1c000060b8eac92c06d",
+    "id": "lbl_0mxg2t1c000061b82bfbce0ac",
     "space": "local/scp",
     "name": "rust",
     "color": "#dea584",
@@ -316,10 +318,11 @@
     "created_by": "ep_human",
     "created_at": "2026-12-09T12:00:00.000Z",
     "updated_at": "2026-12-09T12:00:00.000Z",
-    "archived_at": null
+    "archived_at": null,
+    "external": {}
   },
   "obj_create": {
-    "id": "obj_0mxg2t1c0000d1a07a0722f09",
+    "id": "obj_0mxg2t1c0000d20e638bc7596",
     "kind": "issue",
     "space": "local/scp",
     "number": 3,
@@ -336,16 +339,23 @@
     "start_on": null,
     "target_on": null,
     "labels": [
-      "lbl_0mxg2t1c000060b8eac92c06d"
+      "lbl_0mxg2t1c000061b82bfbce0ac"
     ],
     "owner": "ep_human",
     "agent": "ep_lane",
-    "parent": "obj_0mxg2t1c00008f69299e12570",
-    "project": "obj_0mxg2t1c00008f69299e12570",
+    "parent": "obj_0mxg2t1c000088558cdfc235c",
+    "project": "obj_0mxg2t1c000088558cdfc235c",
     "cycle": null,
     "milestone": null,
     "rank": "i0000",
     "ext_key": null,
+    "external": {
+      "tracker": {
+        "id": "T-9",
+        "url": "https://tracker.example/T-9",
+        "synced_at": "2026-12-09T12:00:00.000Z"
+      }
+    },
     "last_agent": null,
     "health": null,
     "health_at": null,
@@ -369,7 +379,7 @@
     "body": ""
   },
   "obj_update": {
-    "id": "obj_0mxg2t1c0000d1a07a0722f09",
+    "id": "obj_0mxg2t1c0000d20e638bc7596",
     "kind": "issue",
     "space": "local/scp",
     "number": 3,
@@ -386,16 +396,23 @@
     "start_on": null,
     "target_on": null,
     "labels": [
-      "lbl_0mxg2t1c000060b8eac92c06d"
+      "lbl_0mxg2t1c000061b82bfbce0ac"
     ],
     "owner": "ep_human",
     "agent": "ep_lane",
-    "parent": "obj_0mxg2t1c00008f69299e12570",
-    "project": "obj_0mxg2t1c00008f69299e12570",
+    "parent": "obj_0mxg2t1c000088558cdfc235c",
+    "project": "obj_0mxg2t1c000088558cdfc235c",
     "cycle": null,
     "milestone": null,
     "rank": "i0000",
     "ext_key": null,
+    "external": {
+      "tracker": {
+        "id": "T-9",
+        "url": "https://tracker.example/T-9",
+        "synced_at": "2026-12-09T12:00:00.000Z"
+      }
+    },
     "last_agent": null,
     "health": null,
     "health_at": null,
@@ -419,52 +436,56 @@
     "body": ""
   },
   "comment": {
-    "id": "cmt_0mxg2t1c00016bd970c526e46",
+    "id": "cmt_0mxg2t1c00017840531bbf2cb",
     "type": "comment",
     "kind": "question",
-    "item": "obj_0mxg2t1c0000d1a07a0722f09",
+    "item": "obj_0mxg2t1c0000d20e638bc7596",
     "author": "ep_lane",
     "body": "Which store first?",
     "reply_to": null,
     "created_at": "2026-12-09T12:00:00.000Z",
     "edited_at": null,
-    "deleted_at": null
+    "deleted_at": null,
+    "external": {}
   },
   "relation": {
-    "id": "rel_0mxg2t1c00019e9a600c1ecfb",
+    "id": "rel_0mxg2t1c0001acc9c7ed01b1c",
     "relation": "blocks",
-    "from": "obj_0mxg2t1c00012cdfb475bf6f3",
-    "to": "obj_0mxg2t1c0000d1a07a0722f09",
+    "from": "obj_0mxg2t1c00013f6a108bf1526",
+    "to": "obj_0mxg2t1c0000d20e638bc7596",
     "from_short_id": "SCP-4",
     "to_short_id": "SCP-3",
     "created_by": "ep_human",
-    "created_at": "2026-12-09T12:00:00.000Z"
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "external": {}
   },
   "link": {
-    "id": "lnk_0mxg2t1c0001d8d08131d52c5",
-    "item": "obj_0mxg2t1c0000d1a07a0722f09",
+    "id": "lnk_0mxg2t1c0001ec014bddac645",
+    "item": "obj_0mxg2t1c0000d20e638bc7596",
     "url": "https://github.com/scphq/scp/pull/1",
     "kind": "other",
     "title": "PR",
     "meta": {},
     "created_by": "ep_lane",
     "created_at": "2026-12-09T12:00:00.000Z",
-    "updated_at": "2026-12-09T12:00:00.000Z"
+    "updated_at": "2026-12-09T12:00:00.000Z",
+    "external": {}
   },
   "update": {
-    "id": "upd_0mxg2t1c00020116717331824",
+    "id": "upd_0mxg2t1c00021df826a96c90c",
     "type": "update",
     "space": "local/scp",
-    "item": "obj_0mxg2t1c00008f69299e12570",
+    "item": "obj_0mxg2t1c000088558cdfc235c",
     "health": "on_track",
     "body": "on track",
     "author": "ep_human",
     "created_at": "2026-12-09T12:00:00.000Z",
     "edited_at": null,
-    "archived_at": null
+    "archived_at": null,
+    "external": {}
   },
   "obj_get": {
-    "id": "obj_0mxg2t1c0000d1a07a0722f09",
+    "id": "obj_0mxg2t1c0000d20e638bc7596",
     "kind": "issue",
     "space": "local/scp",
     "number": 3,
@@ -481,16 +502,23 @@
     "start_on": null,
     "target_on": null,
     "labels": [
-      "lbl_0mxg2t1c000060b8eac92c06d"
+      "lbl_0mxg2t1c000061b82bfbce0ac"
     ],
     "owner": "ep_human",
     "agent": "ep_lane",
-    "parent": "obj_0mxg2t1c00008f69299e12570",
-    "project": "obj_0mxg2t1c00008f69299e12570",
+    "parent": "obj_0mxg2t1c000088558cdfc235c",
+    "project": "obj_0mxg2t1c000088558cdfc235c",
     "cycle": null,
     "milestone": null,
     "rank": "i0000",
     "ext_key": null,
+    "external": {
+      "tracker": {
+        "id": "T-9",
+        "url": "https://tracker.example/T-9",
+        "synced_at": "2026-12-09T12:00:00.000Z"
+      }
+    },
     "last_agent": null,
     "health": null,
     "health_at": null,
@@ -521,16 +549,17 @@
     "comments": {
       "records": [
         {
-          "id": "cmt_0mxg2t1c00016bd970c526e46",
+          "id": "cmt_0mxg2t1c00017840531bbf2cb",
           "type": "comment",
           "kind": "question",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "author": "ep_lane",
           "body": "Which store first?",
           "reply_to": null,
           "created_at": "2026-12-09T12:00:00.000Z",
           "edited_at": null,
-          "deleted_at": null
+          "deleted_at": null,
+          "external": {}
         }
       ],
       "cursor": null
@@ -538,14 +567,15 @@
     "relations": {
       "records": [
         {
-          "id": "rel_0mxg2t1c00019e9a600c1ecfb",
+          "id": "rel_0mxg2t1c0001acc9c7ed01b1c",
           "relation": "blocked_by",
-          "from": "obj_0mxg2t1c00012cdfb475bf6f3",
-          "to": "obj_0mxg2t1c0000d1a07a0722f09",
+          "from": "obj_0mxg2t1c00013f6a108bf1526",
+          "to": "obj_0mxg2t1c0000d20e638bc7596",
           "from_short_id": "SCP-4",
           "to_short_id": "SCP-3",
           "created_by": "ep_human",
-          "created_at": "2026-12-09T12:00:00.000Z"
+          "created_at": "2026-12-09T12:00:00.000Z",
+          "external": {}
         }
       ],
       "cursor": null
@@ -553,15 +583,16 @@
     "links": {
       "records": [
         {
-          "id": "lnk_0mxg2t1c0001d8d08131d52c5",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "id": "lnk_0mxg2t1c0001ec014bddac645",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "url": "https://github.com/scphq/scp/pull/1",
           "kind": "other",
           "title": "PR",
           "meta": {},
           "created_by": "ep_lane",
           "created_at": "2026-12-09T12:00:00.000Z",
-          "updated_at": "2026-12-09T12:00:00.000Z"
+          "updated_at": "2026-12-09T12:00:00.000Z",
+          "external": {}
         }
       ],
       "cursor": null
@@ -573,24 +604,24 @@
     "events": {
       "events": [
         {
-          "id": "evt_0mxg2t1c0000e4d5d4446a93b",
+          "id": "evt_0mxg2t1c0000e1472a1edf842",
           "space": "local/scp",
           "seq": 7,
           "at": "2026-12-09T12:00:00.000Z",
           "actor": "ep_human",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "type": "created",
           "changes": null,
           "record": null,
           "summary": "created issue Port the engine"
         },
         {
-          "id": "evt_0mxg2t1c000107d68f7c5f5e8",
+          "id": "evt_0mxg2t1c00010b444144a676f",
           "space": "local/scp",
           "seq": 8,
           "at": "2026-12-09T12:00:00.000Z",
           "actor": "ep_human",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "type": "assigned",
           "changes": {
             "agent": {
@@ -602,12 +633,35 @@
           "summary": "assigned to local/lane"
         },
         {
-          "id": "evt_0mxg2t1c0001446494b28ffa9",
+          "id": "evt_0mxg2t1c00012859013193754",
           "space": "local/scp",
-          "seq": 10,
+          "seq": 9,
           "at": "2026-12-09T12:00:00.000Z",
           "actor": "ep_human",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
+          "type": "external",
+          "changes": {
+            "external": {
+              "from": {},
+              "to": {
+                "tracker": {
+                  "id": "T-9",
+                  "url": "https://tracker.example/T-9",
+                  "synced_at": "2026-12-09T12:00:00.000Z"
+                }
+              }
+            }
+          },
+          "record": null,
+          "summary": "changed external tracker"
+        },
+        {
+          "id": "evt_0mxg2t1c0001531e984369246",
+          "space": "local/scp",
+          "seq": 11,
+          "at": "2026-12-09T12:00:00.000Z",
+          "actor": "ep_human",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "type": "state",
           "changes": {
             "state": {
@@ -619,50 +673,50 @@
           "summary": "moved to In Progress"
         },
         {
-          "id": "evt_0mxg2t1c00017134499e2cd5b",
+          "id": "evt_0mxg2t1c000183c4e26009886",
           "space": "local/scp",
-          "seq": 11,
+          "seq": 12,
           "at": "2026-12-09T12:00:00.000Z",
           "actor": "ep_lane",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "type": "commented",
           "changes": null,
           "record": {
             "type": "comment",
-            "id": "cmt_0mxg2t1c00016bd970c526e46"
+            "id": "cmt_0mxg2t1c00017840531bbf2cb"
           },
           "summary": "commented: Which store first?"
         },
         {
-          "id": "evt_0mxg2t1c0001ba663344df3f0",
+          "id": "evt_0mxg2t1c0001c1beb8d972210",
           "space": "local/scp",
-          "seq": 13,
+          "seq": 14,
           "at": "2026-12-09T12:00:00.000Z",
           "actor": "ep_human",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "type": "related",
           "changes": {
             "relation": {
               "from": null,
               "to": {
                 "type": "blocks",
-                "from": "obj_0mxg2t1c00012cdfb475bf6f3"
+                "from": "obj_0mxg2t1c00013f6a108bf1526"
               }
             }
           },
           "record": {
             "type": "relation",
-            "id": "rel_0mxg2t1c00019e9a600c1ecfb"
+            "id": "rel_0mxg2t1c0001acc9c7ed01b1c"
           },
           "summary": "blocked by SCP-4"
         },
         {
-          "id": "evt_0mxg2t1c0001eb5ca86290c78",
+          "id": "evt_0mxg2t1c0001f72ca31f3768e",
           "space": "local/scp",
-          "seq": 14,
+          "seq": 15,
           "at": "2026-12-09T12:00:00.000Z",
           "actor": "ep_lane",
-          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "item": "obj_0mxg2t1c0000d20e638bc7596",
           "type": "linked",
           "changes": {
             "link": {
@@ -675,7 +729,7 @@
           },
           "record": {
             "type": "link",
-            "id": "lnk_0mxg2t1c0001d8d08131d52c5"
+            "id": "lnk_0mxg2t1c0001ec014bddac645"
           },
           "summary": "linked other PR"
         }
@@ -698,7 +752,7 @@
     }
   },
   "obj_get_project": {
-    "id": "obj_0mxg2t1c00008f69299e12570",
+    "id": "obj_0mxg2t1c000088558cdfc235c",
     "kind": "project",
     "space": "local/scp",
     "number": 1,
@@ -723,6 +777,7 @@
     "milestone": null,
     "rank": "i0000",
     "ext_key": null,
+    "external": {},
     "last_agent": null,
     "health": "on_track",
     "health_at": "2026-12-09T12:00:00.000Z",
@@ -756,7 +811,7 @@
     "body": "",
     "members": [],
     "initiatives": [
-      "obj_0mxg2t1c0000ab452371bf438"
+      "obj_0mxg2t1c0000ac759119469a9"
     ],
     "principals": {
       "ep_human": {
@@ -768,7 +823,7 @@
     }
   },
   "obj_get_initiative": {
-    "id": "obj_0mxg2t1c0000ab452371bf438",
+    "id": "obj_0mxg2t1c0000ac759119469a9",
     "kind": "initiative",
     "space": "local/scp",
     "number": 2,
@@ -793,6 +848,7 @@
     "milestone": null,
     "rank": "i0001",
     "ext_key": null,
+    "external": {},
     "last_agent": null,
     "health": "on_track",
     "health_at": "2026-12-09T12:00:00.000Z",
@@ -825,7 +881,7 @@
     "version": 1,
     "body": "",
     "projects": [
-      "obj_0mxg2t1c00008f69299e12570"
+      "obj_0mxg2t1c000088558cdfc235c"
     ],
     "hidden_projects": 0,
     "principals": {
@@ -840,7 +896,7 @@
   "obj_items": {
     "items": [
       {
-        "id": "obj_0mxg2t1c0000d1a07a0722f09",
+        "id": "obj_0mxg2t1c0000d20e638bc7596",
         "kind": "issue",
         "space": "local/scp",
         "number": 3,
@@ -857,16 +913,23 @@
         "start_on": null,
         "target_on": null,
         "labels": [
-          "lbl_0mxg2t1c000060b8eac92c06d"
+          "lbl_0mxg2t1c000061b82bfbce0ac"
         ],
         "owner": "ep_human",
         "agent": "ep_lane",
-        "parent": "obj_0mxg2t1c00008f69299e12570",
-        "project": "obj_0mxg2t1c00008f69299e12570",
+        "parent": "obj_0mxg2t1c000088558cdfc235c",
+        "project": "obj_0mxg2t1c000088558cdfc235c",
         "cycle": null,
         "milestone": null,
         "rank": "i0000",
         "ext_key": null,
+        "external": {
+          "tracker": {
+            "id": "T-9",
+            "url": "https://tracker.example/T-9",
+            "synced_at": "2026-12-09T12:00:00.000Z"
+          }
+        },
         "last_agent": null,
         "health": null,
         "health_at": null,
@@ -890,7 +953,7 @@
         "excerpt": ""
       },
       {
-        "id": "obj_0mxg2t1c00008f69299e12570",
+        "id": "obj_0mxg2t1c000088558cdfc235c",
         "kind": "project",
         "space": "local/scp",
         "number": 1,
@@ -915,6 +978,7 @@
         "milestone": null,
         "rank": "i0000",
         "ext_key": null,
+        "external": {},
         "last_agent": null,
         "health": "on_track",
         "health_at": "2026-12-09T12:00:00.000Z",
@@ -948,11 +1012,11 @@
         "excerpt": "",
         "members": [],
         "initiatives": [
-          "obj_0mxg2t1c0000ab452371bf438"
+          "obj_0mxg2t1c0000ac759119469a9"
         ]
       },
       {
-        "id": "obj_0mxg2t1c0000ab452371bf438",
+        "id": "obj_0mxg2t1c0000ac759119469a9",
         "kind": "initiative",
         "space": "local/scp",
         "number": 2,
@@ -977,6 +1041,7 @@
         "milestone": null,
         "rank": "i0001",
         "ext_key": null,
+        "external": {},
         "last_agent": null,
         "health": "on_track",
         "health_at": "2026-12-09T12:00:00.000Z",
@@ -1009,12 +1074,12 @@
         "version": 1,
         "excerpt": "",
         "projects": [
-          "obj_0mxg2t1c00008f69299e12570"
+          "obj_0mxg2t1c000088558cdfc235c"
         ],
         "hidden_projects": 0
       },
       {
-        "id": "obj_0mxg2t1c00012cdfb475bf6f3",
+        "id": "obj_0mxg2t1c00013f6a108bf1526",
         "kind": "issue",
         "space": "local/scp",
         "number": 4,
@@ -1033,12 +1098,13 @@
         "labels": [],
         "owner": "ep_human",
         "agent": null,
-        "parent": "obj_0mxg2t1c00008f69299e12570",
-        "project": "obj_0mxg2t1c00008f69299e12570",
+        "parent": "obj_0mxg2t1c000088558cdfc235c",
+        "project": "obj_0mxg2t1c000088558cdfc235c",
         "cycle": null,
         "milestone": null,
         "rank": "i0001",
         "ext_key": null,
+        "external": {},
         "last_agent": null,
         "health": null,
         "health_at": null,
@@ -1082,7 +1148,7 @@
   "obj_items_decisions": {
     "items": [
       {
-        "id": "obj_0mxg2t1c0000d1a07a0722f09",
+        "id": "obj_0mxg2t1c0000d20e638bc7596",
         "kind": "issue",
         "space": "local/scp",
         "number": 3,
@@ -1099,16 +1165,23 @@
         "start_on": null,
         "target_on": null,
         "labels": [
-          "lbl_0mxg2t1c000060b8eac92c06d"
+          "lbl_0mxg2t1c000061b82bfbce0ac"
         ],
         "owner": "ep_human",
         "agent": "ep_lane",
-        "parent": "obj_0mxg2t1c00008f69299e12570",
-        "project": "obj_0mxg2t1c00008f69299e12570",
+        "parent": "obj_0mxg2t1c000088558cdfc235c",
+        "project": "obj_0mxg2t1c000088558cdfc235c",
         "cycle": null,
         "milestone": null,
         "rank": "i0000",
         "ext_key": null,
+        "external": {
+          "tracker": {
+            "id": "T-9",
+            "url": "https://tracker.example/T-9",
+            "synced_at": "2026-12-09T12:00:00.000Z"
+          }
+        },
         "last_agent": null,
         "health": null,
         "health_at": null,
@@ -1153,7 +1226,7 @@
   "obj_spaces": {
     "spaces": [
       {
-        "id": "spc_0mxg2t1c00000a5199929bd0b",
+        "id": "spc_0mxg2t1c0000030871741f39f",
         "address": "local/scp",
         "slug": "scp",
         "key": "SCP",
@@ -1176,14 +1249,15 @@
           "repo": null,
           "fleet": true,
           "chat_retention_days": 30,
-          "pr_source": null
+          "pr_source": null,
+          "mirrors": {}
         },
         "role": "admin",
         "counts": {
           "items": 4,
           "open": 4
         },
-        "seq": 15,
+        "seq": 16,
         "states": [
           {
             "id": "triage",
@@ -1252,7 +1326,7 @@
         ],
         "labels": [
           {
-            "id": "lbl_0mxg2t1c000060b8eac92c06d",
+            "id": "lbl_0mxg2t1c000061b82bfbce0ac",
             "space": "local/scp",
             "name": "rust",
             "color": "#dea584",
@@ -1264,7 +1338,7 @@
           }
         ],
         "current_cycle": {
-          "id": "cyc_0mxg2t1c00002010f0d646b31",
+          "id": "cyc_0mxg2t1c000024a524bbdb041",
           "space": "local/scp",
           "number": 1,
           "name": null,
@@ -1346,7 +1420,8 @@
         "category": "triage",
         "color": "#fc7840",
         "position": 0,
-        "needs_human": true
+        "needs_human": true,
+        "external": {}
       },
       {
         "id": "backlog",
@@ -1354,7 +1429,8 @@
         "category": "backlog",
         "color": "#bec2c8",
         "position": 1,
-        "needs_human": false
+        "needs_human": false,
+        "external": {}
       },
       {
         "id": "todo",
@@ -1362,7 +1438,8 @@
         "category": "unstarted",
         "color": "#e2e2e2",
         "position": 2,
-        "needs_human": false
+        "needs_human": false,
+        "external": {}
       },
       {
         "id": "in_progress",
@@ -1370,7 +1447,8 @@
         "category": "started",
         "color": "#f2c94c",
         "position": 3,
-        "needs_human": false
+        "needs_human": false,
+        "external": {}
       },
       {
         "id": "in_review",
@@ -1378,7 +1456,8 @@
         "category": "started",
         "color": "#0f783c",
         "position": 4,
-        "needs_human": true
+        "needs_human": true,
+        "external": {}
       },
       {
         "id": "blocked",
@@ -1386,7 +1465,8 @@
         "category": "started",
         "color": "#eb5757",
         "position": 5,
-        "needs_human": true
+        "needs_human": true,
+        "external": {}
       },
       {
         "id": "done",
@@ -1394,7 +1474,8 @@
         "category": "completed",
         "color": "#5e6ad2",
         "position": 6,
-        "needs_human": false
+        "needs_human": false,
+        "external": {}
       },
       {
         "id": "canceled",
@@ -1402,7 +1483,8 @@
         "category": "canceled",
         "color": "#95a2b3",
         "position": 7,
-        "needs_human": false
+        "needs_human": false,
+        "external": {}
       }
     ],
     "cursor": null,
@@ -1411,7 +1493,7 @@
   "labels": {
     "records": [
       {
-        "id": "lbl_0mxg2t1c000060b8eac92c06d",
+        "id": "lbl_0mxg2t1c000061b82bfbce0ac",
         "space": "local/scp",
         "name": "rust",
         "color": "#dea584",
@@ -1419,7 +1501,8 @@
         "created_by": "ep_human",
         "created_at": "2026-12-09T12:00:00.000Z",
         "updated_at": "2026-12-09T12:00:00.000Z",
-        "archived_at": null
+        "archived_at": null,
+        "external": {}
       }
     ],
     "cursor": null,
@@ -1435,7 +1518,7 @@
   "cycles": {
     "records": [
       {
-        "id": "cyc_0mxg2t1c00002010f0d646b31",
+        "id": "cyc_0mxg2t1c000024a524bbdb041",
         "space": "local/scp",
         "number": 1,
         "name": null,
@@ -1478,10 +1561,11 @@
         "created_by": "system",
         "created_at": "2026-12-09T12:00:00.000Z",
         "updated_at": "2026-12-09T12:00:00.000Z",
-        "archived_at": null
+        "archived_at": null,
+        "external": {}
       },
       {
-        "id": "cyc_0mxg2t1c000032ccae1545af8",
+        "id": "cyc_0mxg2t1c0000337ca308f9310",
         "space": "local/scp",
         "number": 2,
         "name": null,
@@ -1505,10 +1589,11 @@
         "created_by": "system",
         "created_at": "2026-12-09T12:00:00.000Z",
         "updated_at": "2026-12-09T12:00:00.000Z",
-        "archived_at": null
+        "archived_at": null,
+        "external": {}
       },
       {
-        "id": "cyc_0mxg2t1c00004e987ec92c8d7",
+        "id": "cyc_0mxg2t1c00004d3de77b802d5",
         "space": "local/scp",
         "number": 3,
         "name": null,
@@ -1532,7 +1617,8 @@
         "created_by": "system",
         "created_at": "2026-12-09T12:00:00.000Z",
         "updated_at": "2026-12-09T12:00:00.000Z",
-        "archived_at": null
+        "archived_at": null,
+        "external": {}
       }
     ],
     "cursor": null,
@@ -1541,7 +1627,7 @@
   "obj_events": {
     "events": [
       {
-        "id": "evt_0mxg2t1c000017ad6e7e61023",
+        "id": "evt_0mxg2t1c000018202105ed5e4",
         "space": "local/scp",
         "seq": 1,
         "at": "2026-12-09T12:00:00.000Z",
@@ -1551,12 +1637,12 @@
         "changes": null,
         "record": {
           "type": "space",
-          "id": "spc_0mxg2t1c00000a5199929bd0b"
+          "id": "spc_0mxg2t1c0000030871741f39f"
         },
         "summary": "created space scp"
       },
       {
-        "id": "evt_0mxg2t1c000050d172d034db2",
+        "id": "evt_0mxg2t1c0000520780eadfdfb",
         "space": "local/scp",
         "seq": 2,
         "at": "2026-12-09T12:00:00.000Z",
@@ -1580,7 +1666,7 @@
         "summary": "lane is member"
       },
       {
-        "id": "evt_0mxg2t1c000078311344aab5c",
+        "id": "evt_0mxg2t1c00007626d6a66f718",
         "space": "local/scp",
         "seq": 3,
         "at": "2026-12-09T12:00:00.000Z",
@@ -1590,47 +1676,47 @@
         "changes": null,
         "record": {
           "type": "label",
-          "id": "lbl_0mxg2t1c000060b8eac92c06d"
+          "id": "lbl_0mxg2t1c000061b82bfbce0ac"
         },
         "summary": "added label rust"
       },
       {
-        "id": "evt_0mxg2t1c00009dbc2e2e45a2f",
+        "id": "evt_0mxg2t1c000090957ccdadd59",
         "space": "local/scp",
         "seq": 4,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c00008f69299e12570",
+        "item": "obj_0mxg2t1c000088558cdfc235c",
         "type": "created",
         "changes": null,
         "record": null,
         "summary": "created project Objectives"
       },
       {
-        "id": "evt_0mxg2t1c0000b2cf14bcba29f",
+        "id": "evt_0mxg2t1c0000b640c91358470",
         "space": "local/scp",
         "seq": 5,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000ab452371bf438",
+        "item": "obj_0mxg2t1c0000ac759119469a9",
         "type": "created",
         "changes": null,
         "record": null,
         "summary": "created initiative Protocol 1.2"
       },
       {
-        "id": "evt_0mxg2t1c0000ca7b92af6b3c0",
+        "id": "evt_0mxg2t1c0000c324b43ffb0a1",
         "space": "local/scp",
         "seq": 6,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c00008f69299e12570",
+        "item": "obj_0mxg2t1c000088558cdfc235c",
         "type": "updated",
         "changes": {
           "initiatives": {
             "from": [],
             "to": [
-              "obj_0mxg2t1c0000ab452371bf438"
+              "obj_0mxg2t1c0000ac759119469a9"
             ]
           }
         },
@@ -1638,24 +1724,24 @@
         "summary": "changed initiatives"
       },
       {
-        "id": "evt_0mxg2t1c0000e4d5d4446a93b",
+        "id": "evt_0mxg2t1c0000e1472a1edf842",
         "space": "local/scp",
         "seq": 7,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "created",
         "changes": null,
         "record": null,
         "summary": "created issue Port the engine"
       },
       {
-        "id": "evt_0mxg2t1c000107d68f7c5f5e8",
+        "id": "evt_0mxg2t1c00010b444144a676f",
         "space": "local/scp",
         "seq": 8,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "assigned",
         "changes": {
           "agent": {
@@ -1667,24 +1753,47 @@
         "summary": "assigned to local/lane"
       },
       {
-        "id": "evt_0mxg2t1c000138157837cb929",
+        "id": "evt_0mxg2t1c00012859013193754",
         "space": "local/scp",
         "seq": 9,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c00012cdfb475bf6f3",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
+        "type": "external",
+        "changes": {
+          "external": {
+            "from": {},
+            "to": {
+              "tracker": {
+                "id": "T-9",
+                "url": "https://tracker.example/T-9",
+                "synced_at": "2026-12-09T12:00:00.000Z"
+              }
+            }
+          }
+        },
+        "record": null,
+        "summary": "changed external tracker"
+      },
+      {
+        "id": "evt_0mxg2t1c00014c3ccbc9adbd7",
+        "space": "local/scp",
+        "seq": 10,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c00013f6a108bf1526",
         "type": "created",
         "changes": null,
         "record": null,
         "summary": "created issue Blocker"
       },
       {
-        "id": "evt_0mxg2t1c0001446494b28ffa9",
+        "id": "evt_0mxg2t1c0001531e984369246",
         "space": "local/scp",
-        "seq": 10,
+        "seq": 11,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "state",
         "changes": {
           "state": {
@@ -1696,73 +1805,73 @@
         "summary": "moved to In Progress"
       },
       {
-        "id": "evt_0mxg2t1c00017134499e2cd5b",
+        "id": "evt_0mxg2t1c000183c4e26009886",
         "space": "local/scp",
-        "seq": 11,
+        "seq": 12,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_lane",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "commented",
         "changes": null,
         "record": {
           "type": "comment",
-          "id": "cmt_0mxg2t1c00016bd970c526e46"
+          "id": "cmt_0mxg2t1c00017840531bbf2cb"
         },
         "summary": "commented: Which store first?"
       },
       {
-        "id": "evt_0mxg2t1c0001a511746868ca3",
-        "space": "local/scp",
-        "seq": 12,
-        "at": "2026-12-09T12:00:00.000Z",
-        "actor": "ep_human",
-        "item": "obj_0mxg2t1c00012cdfb475bf6f3",
-        "type": "related",
-        "changes": {
-          "relation": {
-            "from": null,
-            "to": {
-              "type": "blocks",
-              "to": "obj_0mxg2t1c0000d1a07a0722f09"
-            }
-          }
-        },
-        "record": {
-          "type": "relation",
-          "id": "rel_0mxg2t1c00019e9a600c1ecfb"
-        },
-        "summary": "blocks SCP-3"
-      },
-      {
-        "id": "evt_0mxg2t1c0001ba663344df3f0",
+        "id": "evt_0mxg2t1c0001b92b090950dfe",
         "space": "local/scp",
         "seq": 13,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c00013f6a108bf1526",
         "type": "related",
         "changes": {
           "relation": {
             "from": null,
             "to": {
               "type": "blocks",
-              "from": "obj_0mxg2t1c00012cdfb475bf6f3"
+              "to": "obj_0mxg2t1c0000d20e638bc7596"
             }
           }
         },
         "record": {
           "type": "relation",
-          "id": "rel_0mxg2t1c00019e9a600c1ecfb"
+          "id": "rel_0mxg2t1c0001acc9c7ed01b1c"
+        },
+        "summary": "blocks SCP-3"
+      },
+      {
+        "id": "evt_0mxg2t1c0001c1beb8d972210",
+        "space": "local/scp",
+        "seq": 14,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
+        "type": "related",
+        "changes": {
+          "relation": {
+            "from": null,
+            "to": {
+              "type": "blocks",
+              "from": "obj_0mxg2t1c00013f6a108bf1526"
+            }
+          }
+        },
+        "record": {
+          "type": "relation",
+          "id": "rel_0mxg2t1c0001acc9c7ed01b1c"
         },
         "summary": "blocked by SCP-4"
       },
       {
-        "id": "evt_0mxg2t1c0001eb5ca86290c78",
+        "id": "evt_0mxg2t1c0001f72ca31f3768e",
         "space": "local/scp",
-        "seq": 14,
+        "seq": 15,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_lane",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "linked",
         "changes": {
           "link": {
@@ -1775,17 +1884,17 @@
         },
         "record": {
           "type": "link",
-          "id": "lnk_0mxg2t1c0001d8d08131d52c5"
+          "id": "lnk_0mxg2t1c0001ec014bddac645"
         },
         "summary": "linked other PR"
       },
       {
-        "id": "evt_0mxg2t1c000217e24f6d028ec",
+        "id": "evt_0mxg2t1c000221625ef9b8e83",
         "space": "local/scp",
-        "seq": 15,
+        "seq": 16,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c00008f69299e12570",
+        "item": "obj_0mxg2t1c000088558cdfc235c",
         "type": "posted",
         "changes": {
           "health": {
@@ -1795,7 +1904,7 @@
         },
         "record": {
           "type": "update",
-          "id": "upd_0mxg2t1c00020116717331824"
+          "id": "upd_0mxg2t1c00021df826a96c90c"
         },
         "summary": "posted an update: on track"
       }
@@ -1819,16 +1928,16 @@
   "obj_inbox": {
     "notifications": [
       {
-        "id": "ntf_0mxg2t1c0001c0cc742491d14",
+        "id": "ntf_0mxg2t1c0001d934fe210ad4e",
         "principal": "ep_lane",
         "item": {
-          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "id": "obj_0mxg2t1c0000d20e638bc7596",
           "short_id": "SCP-3",
           "address": "local/scp/SCP-3",
           "title": "Port the engine"
         },
-        "event": "evt_0mxg2t1c0001ba663344df3f0",
-        "seq": 13,
+        "event": "evt_0mxg2t1c0001c1beb8d972210",
+        "seq": 14,
         "reason": "agent",
         "actor": "ep_human",
         "summary": "blocked by SCP-4",
@@ -1838,16 +1947,16 @@
         "archived_at": null
       },
       {
-        "id": "ntf_0mxg2t1c0001537d73faedacc",
+        "id": "ntf_0mxg2t1c000169f960693e7ec",
         "principal": "ep_lane",
         "item": {
-          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "id": "obj_0mxg2t1c0000d20e638bc7596",
           "short_id": "SCP-3",
           "address": "local/scp/SCP-3",
           "title": "Port the engine"
         },
-        "event": "evt_0mxg2t1c0001446494b28ffa9",
-        "seq": 10,
+        "event": "evt_0mxg2t1c0001531e984369246",
+        "seq": 11,
         "reason": "agent",
         "actor": "ep_human",
         "summary": "moved to In Progress",
@@ -1857,15 +1966,15 @@
         "archived_at": null
       },
       {
-        "id": "ntf_0mxg2t1c000113cb4a0edcc17",
+        "id": "ntf_0mxg2t1c00011328df7b1c731",
         "principal": "ep_lane",
         "item": {
-          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "id": "obj_0mxg2t1c0000d20e638bc7596",
           "short_id": "SCP-3",
           "address": "local/scp/SCP-3",
           "title": "Port the engine"
         },
-        "event": "evt_0mxg2t1c000107d68f7c5f5e8",
+        "event": "evt_0mxg2t1c00010b444144a676f",
         "seq": 8,
         "reason": "assigned",
         "actor": "ep_human",
@@ -1876,15 +1985,15 @@
         "archived_at": null
       },
       {
-        "id": "ntf_0mxg2t1c0000fe0fb5e4aeb76",
+        "id": "ntf_0mxg2t1c0000f93ae45b41025",
         "principal": "ep_lane",
         "item": {
-          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "id": "obj_0mxg2t1c0000d20e638bc7596",
           "short_id": "SCP-3",
           "address": "local/scp/SCP-3",
           "title": "Port the engine"
         },
-        "event": "evt_0mxg2t1c0000e4d5d4446a93b",
+        "event": "evt_0mxg2t1c0000e1472a1edf842",
         "seq": 7,
         "reason": "assigned",
         "actor": "ep_human",
@@ -1908,7 +2017,7 @@
   },
   "obj_context": {
     "item": {
-      "id": "obj_0mxg2t1c0000d1a07a0722f09",
+      "id": "obj_0mxg2t1c0000d20e638bc7596",
       "kind": "issue",
       "space": "local/scp",
       "number": 3,
@@ -1925,16 +2034,23 @@
       "start_on": null,
       "target_on": null,
       "labels": [
-        "lbl_0mxg2t1c000060b8eac92c06d"
+        "lbl_0mxg2t1c000061b82bfbce0ac"
       ],
       "owner": "ep_human",
       "agent": "ep_lane",
-      "parent": "obj_0mxg2t1c00008f69299e12570",
-      "project": "obj_0mxg2t1c00008f69299e12570",
+      "parent": "obj_0mxg2t1c000088558cdfc235c",
+      "project": "obj_0mxg2t1c000088558cdfc235c",
       "cycle": null,
       "milestone": null,
       "rank": "i0000",
       "ext_key": null,
+      "external": {
+        "tracker": {
+          "id": "T-9",
+          "url": "https://tracker.example/T-9",
+          "synced_at": "2026-12-09T12:00:00.000Z"
+        }
+      },
       "last_agent": null,
       "health": null,
       "health_at": null,
@@ -1963,7 +2079,7 @@
       "kind": "question",
       "by": "ep_lane",
       "at": "2026-12-09T12:00:00.000Z",
-      "comment": "cmt_0mxg2t1c00016bd970c526e46"
+      "comment": "cmt_0mxg2t1c00017840531bbf2cb"
     },
     "last_update": null,
     "prs": [],
@@ -1971,12 +2087,12 @@
     "review_pending": 0,
     "activity": [
       {
-        "id": "evt_0mxg2t1c0001eb5ca86290c78",
+        "id": "evt_0mxg2t1c0001f72ca31f3768e",
         "space": "local/scp",
-        "seq": 14,
+        "seq": 15,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_lane",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "linked",
         "changes": {
           "link": {
@@ -1989,55 +2105,55 @@
         },
         "record": {
           "type": "link",
-          "id": "lnk_0mxg2t1c0001d8d08131d52c5"
+          "id": "lnk_0mxg2t1c0001ec014bddac645"
         },
         "summary": "linked other PR"
       },
       {
-        "id": "evt_0mxg2t1c0001ba663344df3f0",
+        "id": "evt_0mxg2t1c0001c1beb8d972210",
         "space": "local/scp",
-        "seq": 13,
+        "seq": 14,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "related",
         "changes": {
           "relation": {
             "from": null,
             "to": {
               "type": "blocks",
-              "from": "obj_0mxg2t1c00012cdfb475bf6f3"
+              "from": "obj_0mxg2t1c00013f6a108bf1526"
             }
           }
         },
         "record": {
           "type": "relation",
-          "id": "rel_0mxg2t1c00019e9a600c1ecfb"
+          "id": "rel_0mxg2t1c0001acc9c7ed01b1c"
         },
         "summary": "blocked by SCP-4"
       },
       {
-        "id": "evt_0mxg2t1c00017134499e2cd5b",
+        "id": "evt_0mxg2t1c000183c4e26009886",
         "space": "local/scp",
-        "seq": 11,
+        "seq": 12,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_lane",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "commented",
         "changes": null,
         "record": {
           "type": "comment",
-          "id": "cmt_0mxg2t1c00016bd970c526e46"
+          "id": "cmt_0mxg2t1c00017840531bbf2cb"
         },
         "summary": "commented: Which store first?"
       },
       {
-        "id": "evt_0mxg2t1c0001446494b28ffa9",
+        "id": "evt_0mxg2t1c0001531e984369246",
         "space": "local/scp",
-        "seq": 10,
+        "seq": 11,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "state",
         "changes": {
           "state": {
@@ -2049,12 +2165,35 @@
         "summary": "moved to In Progress"
       },
       {
-        "id": "evt_0mxg2t1c000107d68f7c5f5e8",
+        "id": "evt_0mxg2t1c00012859013193754",
+        "space": "local/scp",
+        "seq": 9,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
+        "type": "external",
+        "changes": {
+          "external": {
+            "from": {},
+            "to": {
+              "tracker": {
+                "id": "T-9",
+                "url": "https://tracker.example/T-9",
+                "synced_at": "2026-12-09T12:00:00.000Z"
+              }
+            }
+          }
+        },
+        "record": null,
+        "summary": "changed external tracker"
+      },
+      {
+        "id": "evt_0mxg2t1c00010b444144a676f",
         "space": "local/scp",
         "seq": 8,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "assigned",
         "changes": {
           "agent": {
@@ -2066,12 +2205,12 @@
         "summary": "assigned to local/lane"
       },
       {
-        "id": "evt_0mxg2t1c0000e4d5d4446a93b",
+        "id": "evt_0mxg2t1c0000e1472a1edf842",
         "space": "local/scp",
         "seq": 7,
         "at": "2026-12-09T12:00:00.000Z",
         "actor": "ep_human",
-        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "item": "obj_0mxg2t1c0000d20e638bc7596",
         "type": "created",
         "changes": null,
         "record": null,
@@ -2080,7 +2219,7 @@
     ],
     "related": [
       {
-        "id": "obj_0mxg2t1c00012cdfb475bf6f3",
+        "id": "obj_0mxg2t1c00013f6a108bf1526",
         "kind": "issue",
         "space": "local/scp",
         "number": 4,
@@ -2099,12 +2238,13 @@
         "labels": [],
         "owner": "ep_human",
         "agent": null,
-        "parent": "obj_0mxg2t1c00008f69299e12570",
-        "project": "obj_0mxg2t1c00008f69299e12570",
+        "parent": "obj_0mxg2t1c000088558cdfc235c",
+        "project": "obj_0mxg2t1c000088558cdfc235c",
         "cycle": null,
         "milestone": null,
         "rank": "i0001",
         "ext_key": null,
+        "external": {},
         "last_agent": null,
         "health": null,
         "health_at": null,
@@ -2129,7 +2269,7 @@
         "relation": "blocked_by"
       },
       {
-        "id": "obj_0mxg2t1c00008f69299e12570",
+        "id": "obj_0mxg2t1c000088558cdfc235c",
         "kind": "project",
         "space": "local/scp",
         "number": 1,
@@ -2154,6 +2294,7 @@
         "milestone": null,
         "rank": "i0000",
         "ext_key": null,
+        "external": {},
         "last_agent": null,
         "health": "on_track",
         "health_at": "2026-12-09T12:00:00.000Z",
@@ -2187,7 +2328,7 @@
         "excerpt": "",
         "members": [],
         "initiatives": [
-          "obj_0mxg2t1c0000ab452371bf438"
+          "obj_0mxg2t1c0000ac759119469a9"
         ],
         "relation": "parent"
       }
@@ -2226,7 +2367,7 @@
     }
   },
   "obj_claim": {
-    "id": "obj_0mxg2t1c00012cdfb475bf6f3",
+    "id": "obj_0mxg2t1c00013f6a108bf1526",
     "kind": "issue",
     "space": "local/scp",
     "number": 4,
@@ -2245,12 +2386,13 @@
     "labels": [],
     "owner": "ep_human",
     "agent": "ep_lane",
-    "parent": "obj_0mxg2t1c00008f69299e12570",
-    "project": "obj_0mxg2t1c00008f69299e12570",
+    "parent": "obj_0mxg2t1c000088558cdfc235c",
+    "project": "obj_0mxg2t1c000088558cdfc235c",
     "cycle": null,
     "milestone": null,
     "rank": "i0001",
     "ext_key": null,
+    "external": {},
     "last_agent": null,
     "health": null,
     "health_at": null,
@@ -2285,7 +2427,7 @@
   "obj_batch": {
     "results": [
       {
-        "id": "obj_0mxg2t1c0000d1a07a0722f09",
+        "id": "obj_0mxg2t1c0000d20e638bc7596",
         "kind": "issue",
         "space": "local/scp",
         "number": 3,
@@ -2302,16 +2444,23 @@
         "start_on": null,
         "target_on": null,
         "labels": [
-          "lbl_0mxg2t1c000060b8eac92c06d"
+          "lbl_0mxg2t1c000061b82bfbce0ac"
         ],
         "owner": "ep_human",
         "agent": null,
-        "parent": "obj_0mxg2t1c00008f69299e12570",
-        "project": "obj_0mxg2t1c00008f69299e12570",
+        "parent": "obj_0mxg2t1c000088558cdfc235c",
+        "project": "obj_0mxg2t1c000088558cdfc235c",
         "cycle": null,
         "milestone": null,
         "rank": "i0000",
         "ext_key": null,
+        "external": {
+          "tracker": {
+            "id": "T-9",
+            "url": "https://tracker.example/T-9",
+            "synced_at": "2026-12-09T12:00:00.000Z"
+          }
+        },
         "last_agent": "ep_lane",
         "health": null,
         "health_at": null,
