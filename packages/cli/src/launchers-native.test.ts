@@ -17,6 +17,7 @@ import {
 } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { type Broker, RelayClient, startBroker } from "@scp-dev/broker"
+import { deadPid } from "@scp-dev/broker/testing"
 import { opencodePlugin } from "./hooks"
 import { processKey } from "./identity"
 import { hooksTarget } from "./install"
@@ -660,7 +661,7 @@ describe.skipIf(!swarmBinary || !node)("swarm t3code: the native swarm runs it a
       mkdirSync(dir, { recursive: true })
       const file = join(dir, "server-runtime.json")
       const out: unknown[] = []
-      for (const content of ["{", "[1]", '{"port":"x","host":"h"}', '{"port":1,"pid":999999,"host":"h"}']) {
+      for (const content of ["{", "[1]", '{"port":"x","host":"h"}', `{"port":1,"pid":${deadPid()},"host":"h"}`]) {
         writeFileSync(file, content)
         out.push(await run(m, "t3code", T3))
       }
