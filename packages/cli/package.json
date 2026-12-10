@@ -20,7 +20,7 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && bun scripts/objectives.ts",
     "typecheck": "tsc -p ."
   },
   "dependencies": {

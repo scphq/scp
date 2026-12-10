@@ -145,6 +145,6 @@ describe.skipIf(!swarmBinary)("help and version on both engines", () => {
     const registry = JSON.parse(Bun.spawnSync([swarmBinary!, "__verbs", "--json"]).stdout.toString()) as { verbs: string[]; ts_verbs: string[] }
     const known = [...verbs, ...BROKER_VERBS, "spawn", "help", "--help", "-h", "version", "--version"]
     expect([...new Set(known)].sort()).toEqual([...registry.verbs].sort())
-    expect(registry.ts_verbs).toEqual(["mesh", "obj-chat"])
+    expect(registry.ts_verbs).toEqual(["mesh", "obj-chat", "dashboard"])
   })
 })

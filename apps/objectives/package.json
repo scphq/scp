@@ -1,0 +1,25 @@
+{
+  "name": "@scp-dev/objectives",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Objectives: the issue tracker UI served by the hosted relay and the self-host dashboard",
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "dev": "bun scripts/dev.ts",
+    "shots": "bun scripts/shots.ts",
+    "typecheck": "tsc -p .",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@scp-dev/core": "workspace:*",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7"
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "^20.0.0",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "typescript": "^5.9.3"
+  }
+}

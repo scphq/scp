@@ -52,6 +52,19 @@ jobs:
       - name: Check relay versions
         run: bun scripts/relay-version.ts --check
 
+      # wrangler's build command builds the objectives app the relay serves, so a broken app fails here, never at deploy.
+      - name: Dry-run the relay deploy and version upload
+        working-directory: apps/relay
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/relay-deploy" | tee "$RUNNER_TEMP/relay-deploy.log"
+          grep -q "env.ASSETS" "$RUNNER_TEMP/relay-deploy.log"
+          grep -q "files from the assets directory" "$RUNNER_TEMP/relay-deploy.log"
+          test -s ../objectives/dist/manifest.json
+          npx wrangler versions upload --dry-run --outdir "$RUNNER_TEMP/relay-version" | tee "$RUNNER_TEMP/relay-version.log"
+          grep -q "env.ASSETS" "$RUNNER_TEMP/relay-version.log"
+
       - name: Check native changes bump the CLI
         if: github.event_name == 'pull_request'
         run: |

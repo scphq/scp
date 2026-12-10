@@ -297,6 +297,27 @@ cookie; the SSO proxy can authenticate the next request again.
 
 To build your own UI, use the [API](#api).
 
+### Objectives app
+
+The dashboard and the Cloudflare relay both serve the objectives app at `/orgs/<handle>/objectives`.
+It talks to the SPEC 1.2 objectives API only (`GET /v1/obj/bootstrap`, `POST /v1/obj/rpc` and
+`obj=1` on the event stream), so it works against any implementation of that API, not just ours.
+Parts a server leaves out (side chats, asking the live agent, wakes, cycles, saved views) are hidden.
+
+A host configures the app through attributes on the page's `<html>` element:
+
+| Attribute | Meaning |
+| --- | --- |
+| `data-api` | Where the API lives: empty for the same origin, or another implementation's origin and prefix. |
+| `data-events` | The event stream's WebSocket URL. Without one, the app polls `obj_events`. |
+| `data-csrf` or `data-session` | The CSRF token for a cookie session, or a route that returns `{csrf}`. |
+| `data-config` | A URL that returns these settings as JSON, including a bearer `token` for hosts that do not use cookies. |
+| `data-org` | The org handle, for a host that serves several. |
+
+The pages ship with a strict Content-Security-Policy whose `connect-src` is `'self'`. A host that points
+the app at an API or event stream on another origin must serve the page with its own policy, adding that
+origin to `connect-src` (and its `wss:` form for the stream). Otherwise the browser blocks the calls.
+
 ### Rust relay limits
 
 The defaults are SPEC Appendix D's. `Infinity` disables a cap (reported as `null` on the wire, and

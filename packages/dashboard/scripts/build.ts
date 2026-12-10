@@ -2,6 +2,7 @@ import { chmod, mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { GRAPH_CSS, graphScript } from "../../../apps/relay/src/graph";
 import { CSS, html, stamp } from "../../../apps/relay/src/html";
+import { build as buildObjectives, shell as objectivesShell } from "../../../apps/objectives/scripts/build";
 import { APP_JS } from "../../../apps/relay/src/overview";
 
 const output = new URL("../dist/public/", import.meta.url);
@@ -28,6 +29,13 @@ const assets: Record<string, string> = {
 };
 
 await mkdir(output, { recursive: true });
+const app = await buildObjectives({ out: null });
+await mkdir(new URL("objectives/", output), { recursive: true });
+for (const [name, text] of Object.entries(app.files)) await Bun.write(new URL(`objectives/${name}`, output), text);
+await Bun.write(
+  new URL("objectives/index.html", output),
+  objectivesShell({ files: app.manifest, assets: "/objectives", base: "auto", events: "auto", session: "/v1/dashboard/session", signIn: "/sign-in" }),
+);
 for (const [name, content] of Object.entries(assets)) await Bun.write(new URL(name, output), content);
 const server = await Bun.build({
   entrypoints: [fileURLToPath(new URL("../src/server.ts", import.meta.url))],

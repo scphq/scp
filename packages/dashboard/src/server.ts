@@ -5,6 +5,7 @@ import { createServer, request as httpRequest, type IncomingMessage, ServerRespo
 import { request as httpsRequest } from "node:https";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { APP_FILE } from "../../../apps/objectives/scripts/shell";
 
 export interface Options {
   relay: string;
@@ -33,6 +34,8 @@ interface Context {
   binding: string;
 }
 const lifetime = 2592000;
+/** twenty calls of a batch, each with a body up to the contract's 64 KiB, and some room */
+const RPC_BODY_MAX = 2 * 1024 * 1024;
 const hash = (value: string): string => createHash("sha256").update(value).digest("base64url");
 const random = (): string => randomBytes(32).toString("base64url");
 const csp =
@@ -105,13 +108,13 @@ export function createDashboard(options: Options) {
     } else if (session?.token) headers.authorization = `Bearer ${session.token}`;
     return headers;
   };
-  const call = (req: IncomingMessage, path: string, session?: Session, body?: object) =>
+  const call = (req: IncomingMessage, path: string, session?: Session, body?: object, timeout = 15000) =>
     fetch(new URL(path, relay), {
       method: body ? "POST" : "GET",
       headers: { ...upstreamHeaders(req, session), ...(body ? { "content-type": "application/json" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
       redirect: "error",
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeout),
     });
   const setCookie = (res: ServerResponse, name: string, value: string, age = lifetime): void => {
     const existing = res.getHeader("set-cookie");
@@ -179,23 +182,71 @@ export function createDashboard(options: Options) {
     setCookie(res, preCookie, "", 0);
     json(res, 200, device ? { status: "ok" } : { ok: true });
   };
+  /** the relay's answer passed through, a dropped session signed out */
+  const passOn = async (res: ServerResponse, ctx: Context, response: Response): Promise<void> => {
+    if (response.status === 401) {
+      endSession(res, ctx.key);
+      return json(res, 401, { error: "signed_out" });
+    }
+    if (!response.ok && response.status !== 400 && response.status !== 403 && response.status !== 404 && response.status !== 413)
+      return error(res, 502, "relay_unavailable");
+    return json(res, response.status, (await response.json()) as object);
+  };
+  /** `POST /v1/obj/rpc`: a JSON-RPC body (one call or a batch), with the session's CSRF token in a header */
+  const objRpc = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (!originOK(req)) return error(res, 403, "bad_origin");
+    if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") return error(res, 415, "bad_content_type");
+    const ctx = await context(req, res);
+    if (!equal(req.headers["x-csrf-token"], csrf(ctx.binding))) return error(res, 403, "bad_csrf");
+    if (!ctx.identity) return json(res, 401, { error: "signed_out" });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > RPC_BODY_MAX) return error(res, 413, "body_too_large");
+      chunks.push(Buffer.from(chunk));
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString());
+    } catch {
+      return error(res, 400, "bad_json");
+    }
+    if (!body || typeof body !== "object") return error(res, 400, "bad_json");
+    return await passOn(res, ctx, await call(req, "/v1/obj/rpc", ctx.session, body, 35000));
+  };
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://dashboard.invalid");
       const path = url.pathname;
       const get = req.method === "GET" || req.method === "HEAD";
       if (get && path === "/health") return json(res, 200, { ok: true });
-      const asset = Object.hasOwn(assets, path.slice(1)) ? assets[path.slice(1)] : undefined;
-      const shell = ["/", "/sign-in", "/device", "/orgs"].includes(path) || (path.startsWith("/orgs/") && !/^\/orgs\/[^/]+\/events$/.test(path));
+      const objectives = /^\/orgs\/[^/]+\/objectives(\/.*)?$/.test(path);
+      const appAsset = path.startsWith("/objectives/") && APP_FILE.test(path.slice("/objectives/".length));
+      const asset = appAsset
+        ? path.endsWith(".css")
+          ? "text/css"
+          : "text/javascript"
+        : Object.hasOwn(assets, path.slice(1))
+          ? assets[path.slice(1)]
+          : undefined;
+      const shell = objectives || ["/", "/sign-in", "/device", "/orgs"].includes(path) || (path.startsWith("/orgs/") && !/^\/orgs\/[^/]+\/events$/.test(path));
       if (get && (asset || shell)) {
-        const data = await readFile(new URL(asset ? path.slice(1) : "index.html", options.publicDir ?? new URL("./public/", import.meta.url)));
+        const file = asset ? path.slice(1) : objectives ? "objectives/index.html" : "index.html";
+        const data = await readFile(new URL(file, options.publicDir ?? new URL("./public/", import.meta.url)));
         res.writeHead(200, {
           "content-type": `${asset ?? "text/html"}; charset=utf-8`,
-          "cache-control": asset ? "public, max-age=3600" : "no-store",
+          "cache-control": appAsset ? "public, max-age=31536000, immutable" : asset ? "public, max-age=3600" : "no-store",
           "x-content-type-options": "nosniff",
           ...(!asset ? { "referrer-policy": "same-origin", "x-frame-options": "DENY", "content-security-policy": csp } : {}),
         });
         return res.end(req.method === "HEAD" ? undefined : data);
+      }
+      if (path === "/v1/obj/rpc" && req.method === "POST") return await objRpc(req, res);
+      if (path === "/v1/obj/bootstrap" && get) {
+        const ctx = await context(req, res);
+        if (!ctx.identity) return json(res, 401, { error: "signed_out" });
+        return await passOn(res, ctx, await call(req, "/v1/obj/bootstrap", ctx.session));
       }
       const posts = ["sign-in", "device", "device/poll", "sign-out"];
       if (!path.startsWith("/v1/dashboard/") || !(get || (req.method === "POST" && posts.includes(path.slice(14))))) return error(res, 404, "not_found");
@@ -279,7 +330,8 @@ export function createDashboard(options: Options) {
       socket.end(`HTTP/1.1 ${status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
     };
     try {
-      const match = /^\/orgs\/([^/]+)\/events$/.exec(new URL(req.url ?? "/", "http://dashboard.invalid").pathname);
+      const asked = new URL(req.url ?? "/", "http://dashboard.invalid");
+      const match = /^\/orgs\/([^/]+)\/events$/.exec(asked.pathname);
       if (!match) return refuse(404);
       if (!originOK(req)) return refuse(403);
       if (!sessions.has(hash(cookies(req)[sessionCookie] ?? ""))) return refuse(401);
@@ -295,7 +347,10 @@ export function createDashboard(options: Options) {
       }
       headers.connection = "Upgrade";
       headers.upgrade = "websocket";
-      const upstream = (relay.protocol === "https:" ? httpsRequest : httpRequest)(new URL("/v1/dashboard/events", relay), { headers });
+      const upstream = (relay.protocol === "https:" ? httpsRequest : httpRequest)(
+        new URL(`/v1/dashboard/events${asked.searchParams.get("obj") === "1" ? "?obj=1" : ""}`, relay),
+        { headers },
+      );
       upstream.setTimeout(15000, () => upstream.destroy());
       socket.on("close", () => upstream.destroy());
       upstream.on("error", () => {
