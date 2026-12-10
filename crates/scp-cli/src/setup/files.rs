@@ -83,7 +83,11 @@ pub fn read_toml(file: &str) -> Result<Option<Json>, String> {
     if !exists(file) {
         return Ok(None);
     }
-    let text = read_text(file)?;
+    parse_toml(&read_text(file)?).map(Some)
+}
+
+/// a TOML document as `smol-toml` parses it
+pub fn parse_toml(text: &str) -> Result<Json, String> {
     let table: toml::Table = text
         .parse()
         .map_err(|error: toml::de::Error| error.message().replace('\n', ": "))?;
@@ -91,7 +95,7 @@ pub fn read_toml(file: &str) -> Result<Option<Json>, String> {
     if !safe_integers(&value) {
         return Err("an integer is out of the safe range".into());
     }
-    Ok(Some(from_toml(&value)))
+    Ok(from_toml(&value))
 }
 
 /// Why `file` cannot be written, if it cannot: a symlink whose target is missing is written through when the target's directory

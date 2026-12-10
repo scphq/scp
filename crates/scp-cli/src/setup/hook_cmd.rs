@@ -122,6 +122,43 @@ fn stop_args(block_stop: bool, push_wait: Option<u32>) -> (Vec<String>, u32, boo
     (args, timeout, wait > 0)
 }
 
+/// one `[[hooks]]` table of Kimi's config.toml, which takes these three keys and a matcher only
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KimiRule {
+    pub event: &'static str,
+    pub command: String,
+    pub timeout: u32,
+}
+
+/// the longest timeout Kimi gives a hook, in seconds
+const KIMI_TIMEOUT_MAX_S: u32 = 600;
+
+/// Kimi awaits every hook; its stop's push wait is cut so its timeout stays within Kimi's 600 s.
+pub fn kimi_hook_rules(options: &HookOptions) -> Vec<KimiRule> {
+    let line = |extra: &[String]| {
+        let mut words = vec!["hook".to_owned(), "kimi".to_owned()];
+        words.extend_from_slice(extra);
+        hook_command(&options.launch, &words)
+    };
+    let wait = options
+        .push_wait
+        .unwrap_or(PUSH_WAIT_DEFAULT_S)
+        .min(KIMI_TIMEOUT_MAX_S - PUSH_TIMEOUT_MARGIN_S);
+    let (stop, timeout, _) = stop_args(options.block_stop, Some(wait));
+    let rule = |event, command, timeout| KimiRule {
+        event,
+        command,
+        timeout,
+    };
+    vec![
+        rule("SessionStart", line(&[]), HOOK_TIMEOUT_S),
+        rule("UserPromptSubmit", line(&[]), HOOK_TIMEOUT_S),
+        rule("PostToolUse", line(&[]), HOOK_TIMEOUT_S),
+        rule("Stop", line(&stop), timeout),
+        rule("SessionEnd", line(&[]), 2),
+    ]
+}
+
 fn strings(words: &[String]) -> Json {
     Json::Arr(words.iter().map(|w| Json::str(w.as_str())).collect())
 }

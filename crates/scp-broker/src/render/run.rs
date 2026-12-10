@@ -430,8 +430,11 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     };
     let named =
         event_name(as_string(field(payload, &["hook_event_name", "hookEventName"])).or(event_arg));
-    let ended = format != "agy"
-        || payload.get("terminationReason").and_then(Value::as_str) == Some("NO_TOOL_CALL");
+    let ended = match format.as_str() {
+        "kimi" => payload.get("stop_hook_active") != Some(&Value::Bool(true)),
+        "agy" => payload.get("terminationReason").and_then(Value::as_str) == Some("NO_TOOL_CALL"),
+        _ => true,
+    };
     let stop = event.kind == "stop" && named == "stop" && ended;
     let counts = stop || (format == "opencode" && event.kind == "prompt");
     if sub.is_some() && !SUBAGENT_HARNESSES.contains(&format.as_str()) {
@@ -528,8 +531,10 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
             .and_then(Value::as_object)
             .and_then(|e| e.get("title"))
             .is_some_and(Value::is_null);
-        return Ok((untitled && (format == "claude-code" || format == "codex"))
-            .then(|| hook_reply(&format, event.kind, &NUDGE, 0, true)));
+        return Ok(
+            (untitled && matches!(format.as_str(), "claude-code" | "codex" | "kimi"))
+                .then(|| hook_reply(&format, event.kind, &NUDGE, 0, true)),
+        );
     }
     let tldr = prompted
         .as_ref()

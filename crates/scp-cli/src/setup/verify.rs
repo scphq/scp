@@ -81,7 +81,8 @@ pub fn verify_mount(
         let right = entry
             .as_ref()
             .is_some_and(|e| want.is_none_or(|w| entry_right(harness, e, w)));
-        let place = format!("in {file} (Muse has no MCP listing command)");
+        let name = if harness == "kimi" { "Kimi" } else { "Muse" };
+        let place = format!("in {file} ({name} has no MCP listing command)");
         if want.is_none() {
             let word = if entry.is_some() {
                 "still configured"

@@ -18,9 +18,12 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub const SETUP_HARNESSES: [&str; 6] = ["claude", "codex", "opencode", "grok", "muse", "agy"];
+pub const SETUP_HARNESSES: [&str; 7] =
+    ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"];
 pub const SERVER: &str = "scp";
-pub const HOOKED: [&str; 5] = ["claude", "codex", "opencode", "agy", "muse"];
+pub const HOOKED: [&str; 6] = ["claude", "codex", "opencode", "agy", "muse", "kimi"];
+/// the harnesses whose mount setup writes into their file itself, since they have no `mcp add`
+pub const FILE_MOUNTED: [&str; 3] = ["opencode", "muse", "kimi"];
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// keys of a remote server entry, dropped when a JSON entry becomes the local mount
 pub const REMOTE_KEYS: [&str; 5] = ["url", "httpUrl", "serverUrl", "headers", "oauth"];
@@ -47,6 +50,7 @@ fn known(harness: &str) -> &'static [&'static str] {
         "opencode" => &[".opencode/bin/opencode", ".local/bin/opencode"],
         "grok" => &[".grok/bin/grok", ".local/bin/grok"],
         "muse" => &[".local/bin/muse"],
+        "kimi" => &[".kimi-code/bin/kimi", ".local/bin/kimi"],
         _ => &[".local/bin/agy"],
     }
 }

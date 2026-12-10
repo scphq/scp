@@ -183,8 +183,19 @@ const EXISTING = [
   "[]",
   '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":5}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"swarm hook claude","timeout":5,"async":true},{"type":"command","command":"swarm hook claude --subagent","timeout":5}]}],"Stop":[{"hooks":[{"type":"command","command":"swarm hook claude --push-wait 0","timeout":5}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":2}]}]},"k":1}',
 ];
-const contents = (["claude", "codex", "agy", "opencode", "muse"] as const).flatMap((kind) =>
-  (kind === "opencode" || kind === "muse" ? [undefined] : EXISTING).flatMap((existing) =>
+/** Kimi config.toml texts: none, empty, a hook of the user's between other tables, hooks of ours in three spellings, and three that are refused */
+const KIMI_EXISTING = [
+  undefined,
+  "",
+  'default_model = "k"\n\n[[hooks]]\nevent = "Stop" # mine\ncommand = "say done"\n\n# keep me\n[mcp]\ndefault_deferred = true\n',
+  "[[ hooks ]] # ours\r\nevent = 'Stop'\r\ncommand = 'swarm hook kimi --push-wait 5'\r\n\r\n# next\r\n[a]\r\nb = 1\r\n\r\n[[hooks]]\r\ncommand = \"[ -x /gone/scp-hook ] && exec /gone/scp-hook swarm hook kimi || exec swarm hook kimi\"\r\nevent = \"SessionEnd\"",
+  '[[hooks]]\nevent = "Stop"\ncommand = "/usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread"\ntimeout = 9\n[[hooks]]\nevent = "Stop"\ncommand = """\n[x]\n"""\n',
+  'hooks = [{ event = "Stop", command = "x" }]\n',
+  "hooks = 1\n",
+  "[x",
+];
+const contents = (["claude", "codex", "agy", "opencode", "muse", "kimi"] as const).flatMap((kind) =>
+  (kind === "opencode" || kind === "muse" ? [undefined] : kind === "kimi" ? KIMI_EXISTING : EXISTING).flatMap((existing) =>
     [
       [false, {}],
       [true, { launcher: ["/usr/bin/node", "/opt/custom.js"], native: "/opt/scp-hook" }],
@@ -297,6 +308,24 @@ const SCENARIOS: Scenario[] = [
   {
     name: "muse plugin",
     runs: [{ harness: "muse" }, { harness: "muse", write: true, blockStop: true, pushWait: 0 }, { harness: "muse", scope: "project", write: true }],
+  },
+  {
+    name: "kimi config.toml",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[2]! },
+    modes: { ".kimi-code/config.toml": 0o600 },
+    runs: [
+      { harness: "kimi" },
+      { harness: "kimi", write: true },
+      { harness: "kimi", write: true },
+      { harness: "kimi", scope: "user", write: true, blockStop: true, pushWait: 3600 },
+      { harness: "kimi", write: true, pushWait: 0, env: { KIMI_CODE_HOME: "<root>/elsewhere" } },
+      { harness: "kimi", scope: "project" },
+    ],
+  },
+  {
+    name: "kimi refuses an inline hooks array",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[5]! },
+    runs: [{ harness: "kimi", write: true }, { harness: "kimi" }],
   },
   {
     name: "refusals",
@@ -414,7 +443,7 @@ function scenario(spec: Scenario) {
   }
 }
 
-const HARNESSES = ["claude", "codex", "grok", "opencode", "agy", "muse", "vim", undefined];
+const HARNESSES = ["claude", "codex", "grok", "opencode", "agy", "muse", "kimi", "vim", undefined];
 const NAMES = [undefined, "lane-impl", "me", "", "Bad Name", "a'b"];
 const mcp = HARNESSES.flatMap((harness) =>
   NAMES.map((name) => {

@@ -5,16 +5,17 @@ use super::files::{
     read_json, read_text, write_file,
 };
 use super::harness::{
-    Change, HOOKED, REMOTE_KEYS, RunResult, SERVER, added_item, agy_rules, agy_settings_file,
-    entry_enabled, entry_right, entry_vars, env_key, forget, is_object, item_file, item_harness,
-    item_kind, last_line, local_type, mounted_entry, muse_installed_file, native_vars, redacted,
-    remember, run_command, same_item, shell_words, shown, without_remote,
+    Change, FILE_MOUNTED, HOOKED, REMOTE_KEYS, RunResult, SERVER, added_item, agy_rules,
+    agy_settings_file, entry_enabled, entry_right, entry_vars, env_key, forget, is_object,
+    item_file, item_harness, item_kind, last_line, local_type, mounted_entry, muse_installed_file,
+    native_vars, redacted, remember, run_command, same_item, shell_words, shown, without_remote,
 };
-use super::hook_cmd::{AGY_HOOK_SET, BLOCK_STOP, HookLaunch, has_our_hooks, merge_hooks};
+use super::hook_cmd::{AGY_HOOK_SET, BLOCK_STOP, HookLaunch, has_our_hooks, merge_hooks, ours};
 use super::hooks_install::{
     HookError, LONE_SURROGATE, desired_hooks, gone_client_line, gone_clients, hooks_target,
     launcher_prefixes, lone_surrogate, mergeable, resolved,
 };
+use super::kimi::{kimi_hooks, kimi_hooks_toml};
 use crate::fleet::json::Json;
 use crate::fleet::mounts::{entry_argv, mcp_file};
 use crate::spawn::argv::{Mount, mount_vars, pin_mode};
@@ -253,7 +254,7 @@ pub fn plan_mount(
     let cli = ctx.found[harness].clone();
     let file = mcp_file(harness, &ctx.env);
     let argv = &mount.argv;
-    if let Some(blocked) = link_problem(&file, harness != "opencode" && harness != "muse") {
+    if let Some(blocked) = link_problem(&file, !FILE_MOUNTED.contains(&harness)) {
         plan.problem(harness, format!("mcp: skipped, {blocked}"));
         return Ok(());
     }
@@ -469,7 +470,7 @@ pub fn plan_mount(
     Ok(())
 }
 
-/// the parts of a mount opencode and muse keep in a JSON file setup edits itself
+/// the parts of a mount opencode, muse and kimi keep in a JSON file setup edits itself
 struct JsonMount<'a> {
     file: &'a str,
     entry: Option<&'a Json>,
@@ -501,6 +502,12 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
                 ("command", strings(argv)),
                 ("enabled", Json::Bool(true)),
             ])
+        } else if harness == "kimi" {
+            Json::object(vec![
+                ("command", Json::str(argv[0].as_str())),
+                ("args", strings(&argv[1..])),
+                ("deferred", Json::Bool(false)),
+            ])
         } else {
             Json::object(vec![
                 ("type", Json::str("stdio")),
@@ -512,7 +519,8 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
         with_vars,
     );
     let mut changed = Json::Obj(Vec::new());
-    if entry.is_some_and(|e| e.get("type").and_then(Json::as_str) != Some(kind)) {
+    if !kind.is_empty() && entry.is_some_and(|e| e.get("type").and_then(Json::as_str) != Some(kind))
+    {
         changed.set("type", Json::str(kind));
     }
     if opencode {
@@ -530,7 +538,7 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
     let edit: Edit = {
         let (changed, value) = (changed.clone(), value.clone());
         Rc::new(move |config: &Json| {
-            if !opencode && config.get("mcp_servers").is_some() {
+            if harness == "muse" && config.get("mcp_servers").is_some() {
                 return Err("it has a mcp_servers key, and Muse drops every MCP server when both mcp_servers and mcpServers exist; merge them by hand first".into());
             }
             let table = match config.get(key) {
@@ -545,7 +553,7 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
                 None => fresh.clone(),
             };
             *value.borrow_mut() = next.clone();
-            let mut base = if config.entries().is_empty() {
+            let mut base = if config.entries().is_empty() && harness != "kimi" {
                 if opencode {
                     Json::object(vec![(
                         "$schema",
@@ -769,6 +777,14 @@ fn holds_stops(kind: &str, target: &str) -> bool {
         if kind == "opencode" {
             return Some(text.contains("const BLOCK_STOP = true"));
         }
+        if kind == "kimi" {
+            let hooks = Json::Arr(kimi_hooks(&text).ok()?);
+            return Some(
+                hooks
+                    .compact()
+                    .contains(&format!(" hook {kind} {BLOCK_STOP}")),
+            );
+        }
         let config = Json::parse(text.as_bytes()).filter(is_object)?;
         Some(match kind {
             "muse" => config.compact().contains(BLOCK_STOP),
@@ -794,6 +810,14 @@ fn has_hooks(kind: &str, target: &str, launch: &HookLaunch) -> bool {
         }
         Some(match kind {
             "opencode" | "muse" => true,
+            "kimi" => {
+                let prefixes = launcher_prefixes(launch);
+                let mut found = false;
+                for rule in kimi_hooks(&read_text(&file).ok()?).ok()? {
+                    found = found || ours(&rule, &prefixes).ok()?;
+                }
+                found
+            }
             "agy" => read_json(&file)
                 .ok()?
                 .is_some_and(|c| c.get(AGY_HOOK_SET).is_some()),
@@ -1322,6 +1346,40 @@ fn plan_unhook(
         return Ok(());
     }
     let prefixes = launcher_prefixes(&ctx.launch());
+    if kind == "kimi" {
+        let cut = {
+            let (target, prefixes) = (target.clone(), prefixes.clone());
+            move || kimi_hooks_toml(Some(&read_text(&target)?), &[], &prefixes)
+        };
+        let found = match cut() {
+            Ok((_, found)) => found,
+            Err(error) => {
+                plan.problem(
+                    harness,
+                    format!("hooks: skipped, {file} is unreadable ({error})"),
+                );
+                return Ok(());
+            }
+        };
+        if found == 0 {
+            plan.add(gone(
+                vec![format!("forget {file}, which has no {CLI_NAME} hooks left")],
+                &forgotten,
+            ));
+            return Ok(());
+        }
+        let path = file.to_owned();
+        plan.add(Step {
+            harness,
+            label: "hooks",
+            file: file.to_owned(),
+            plan: vec![format!("remove the {CLI_NAME} hooks from {file}")],
+            apply: Box::new(move || write_file(&path, &cut()?.0, now_s, WriteOptions::default())),
+            manifest: Some(forgotten),
+            landed: None,
+        });
+        return Ok(());
+    }
     let edit: Edit = Rc::new(move |config: &Json| {
         if kind == "agy" {
             let Json::Obj(entries) = config else {
@@ -1417,7 +1475,7 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
         });
         return;
     }
-    let by_edit = harness == "opencode" || harness == "muse";
+    let by_edit = FILE_MOUNTED.contains(&harness);
     if !by_edit && cli.is_none() {
         plan.problem(
             harness,

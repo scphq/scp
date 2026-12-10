@@ -6,8 +6,8 @@ type Json = Record<string, unknown>
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value)
 
 const TABLE = /^\s*\[/
-const HOOKS_TABLE = /^\s*\[\[\s*hooks\s*\]\]\s*(#.*)?$/
-const BLANK = /^\s*(#.*)?$/
+const HOOKS_TABLE = /^\s*\[\[\s*hooks\s*\]\]\s*(#[^\n]*)?$/
+const BLANK = /^\s*(#[^\n]*)?$/
 
 /** `text` as a TOML basic string */
 const tomlString = (text: string): string =>
@@ -57,7 +57,8 @@ export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], p
     while (last > at + 1 && BLANK.test(lines[last - 1]!)) last--
     let mine = false
     try {
-      mine = kimiHooks(lines.slice(at, last).join("\n")).every((rule) => ours(rule, prefixes))
+      const found = kimiHooks(`${lines.slice(at, last).join("\n")}\n`)
+      mine = found.length > 0 && found.every((rule) => ours(rule, prefixes))
     } catch {}
     if (mine) removed++
     kept.push(...lines.slice(mine ? last : at, end))
@@ -69,6 +70,10 @@ export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], p
   const hooks = [...had.filter((rule) => !ours(rule, prefixes)), ...rules]
   const { hooks: _had, ...others } = before
   const wanted = hooks.length ? { ...others, hooks } : others
-  if (JSON.stringify(sorted(parse(next))) !== JSON.stringify(sorted(wanted))) throw new Error("its [[hooks]] tables cannot be edited in place")
+  let after: unknown
+  try {
+    after = parse(next)
+  } catch {}
+  if (JSON.stringify(sorted(after)) !== JSON.stringify(sorted(wanted))) throw new Error("its [[hooks]] tables cannot be edited in place")
   return { text: next, removed }
 }

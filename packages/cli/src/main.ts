@@ -329,15 +329,15 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
 
 agent sessions:
   ${CLI_NAME} mcp [--as NAME] [--harness H] [--channels] [--cowork-only]   the MCP shim a harness mounts: relay tools for one agent, never local/
-  ${CLI_NAME} mcp install --harness claude|codex|opencode|grok|muse|agy [--as NAME]   prints the command that mounts it
-  ${CLI_NAME} hooks install --harness claude|codex|opencode|agy|muse [--scope project|user|local] [--write]
+  ${CLI_NAME} mcp install --harness claude|codex|opencode|grok|muse|agy|kimi [--as NAME]   prints the command that mounts it
+  ${CLI_NAME} hooks install --harness claude|codex|opencode|agy|muse|kimi [--scope project|user|local] [--write]
         [--block-stop-on-unread] [--push-wait S] prints the hooks and their file; --write merges them in (with a backup); claude
-                                                 defaults to local (.claude/settings.local.json), muse to user, the others to project.
+                                                 defaults to local (.claude/settings.local.json), muse and kimi to user, the others to project.
                                                  They report activity and hand the model new messages after tools and with prompts;
                                                  a stop names each unanswered request once and is held while a require_reply request
                                                  waits; --block-stop-on-unread also holds it while messages are unread (3 times a session).
                                                  While workers you started with ${CLI_NAME} spawn (not --no-push) run, a stop of claude,
-                                                 codex, grok or muse waits up to --push-wait S (default 600) for their next message
+                                                 codex, grok, muse or kimi waits up to --push-wait S (default 600) for their next message
                                                  or handback and continues with it, at most 20 times a prompt; a prompt you type ends
                                                  the wait. On by default, since spawning is explicit; 0 turns it off, and
                                                  $SCP_PUSH_WAIT=S lowers it for one session (0 opts out)
@@ -354,6 +354,7 @@ agent sessions:
   A Claude Code subagent's hooks give it a child endpoint, <session handle>-<short type>-<first 4 of its id>, whose messages
   reach it after its tools; its shell is the session's, so it acts as that child with --as.
   Grok runs the Claude Code hooks, labelled grok; Muse takes them as a plugin; Codex runs new hooks after /hooks review.
+  Kimi takes them in its config.toml, at user scope only, and gets new messages with prompts and at a stop, not after tools.
   ${CLI_NAME} claude [--name N | --as N] [--] [claude args...]   start Claude Code with the scp channel loaded, so peer messages wake
                                                  it while idle (claude --dangerously-load-development-channels server:scp; SCP_NAME=N)
   --channels pushes messages into a Claude Code that ${CLI_NAME} claude started; setup mounts claude's shim with it.
@@ -866,7 +867,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
       positionals,
     )
   if (verb === "hooks") {
-    if (positionals[0] !== "install" || positionals.length > 1) throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse`)
+    if (positionals[0] !== "install" || positionals.length > 1) throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi`)
     if (values.write && values.print) throw new RelayUsage("--print and --write: pick one")
     return (await import("./install")).installHooks({
       harness: values.harness as string | undefined,

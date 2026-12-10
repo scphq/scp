@@ -43,6 +43,9 @@ pub fn detect_harness(env: &Env) -> Option<&'static str> {
     if is(env, "ANTIGRAVITY_AGENT", "1") || truthy(env, "ANTIGRAVITY_CONVERSATION_ID").is_some() {
         return Some("agy");
     }
+    if truthy(env, "KIMI_CODE_SESSION_ID").is_some() {
+        return Some("kimi");
+    }
     if is(env, "CLAUDECODE", "1") {
         return Some("claude-code");
     }

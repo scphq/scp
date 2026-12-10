@@ -1,5 +1,5 @@
 swarm setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join auto|manual] [--undo] [--bin PATH] [--harness H] [--engine auto|ts|native]
-  mounts the relay MCP shim in every installed harness (claude, codex, opencode, grok, muse, agy) at user scope, running
+  mounts the relay MCP shim in every installed harness (claude, codex, opencode, grok, muse, agy, kimi) at user scope, running
   the swarm PATH finds (by that path) or --bin, and installs the relay hooks at user scope (Muse's as a plugin). Prints
   the plan; --write applies it (each file backed up next to itself as <file>.bak-<time>, its mode kept), then checks
   each harness's own MCP listing. Rerunning changes nothing.

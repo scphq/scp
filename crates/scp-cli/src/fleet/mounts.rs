@@ -103,11 +103,17 @@ fn read_toml(file: &str) -> Result<Option<Json>, ()> {
 }
 
 const SERVER: &str = "scp";
-const SETUP_HARNESSES: [&str; 6] = ["claude", "codex", "opencode", "grok", "muse", "agy"];
+const SETUP_HARNESSES: [&str; 7] = ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"];
+
+/// Kimi's data directory, which holds its config.toml and mcp.json
+pub(crate) fn kimi_home(env: &Env) -> String {
+    var(env, "KIMI_CODE_HOME").map_or_else(|| join(&[&home(env), ".kimi-code"]), str::to_owned)
+}
 
 /// the user-level file that holds a harness's MCP servers
 pub(crate) fn mcp_file(harness: &str, env: &Env) -> String {
     match harness {
+        "kimi" => join(&[&kimi_home(env), "mcp.json"]),
         "claude" => match var(env, "CLAUDE_CONFIG_DIR") {
             Some(dir) => join(&[dir, ".claude.json"]),
             None => join(&[&home(env), ".claude.json"]),
@@ -478,7 +484,12 @@ pub fn gone_clients(harness: &str, file: &str) -> Vec<(String, bool)> {
         if harness == "opencode" {
             return Ok(opencode_client(&text)?.into_iter().collect());
         }
-        let config = Json::parse(text.as_bytes()).ok_or(())?;
+        let config = if harness == "kimi" {
+            let table: toml::Table = text.parse().map_err(|_| ())?;
+            from_toml(&toml::Value::Table(table))
+        } else {
+            Json::parse(text.as_bytes()).ok_or(())?
+        };
         if config == Json::Null {
             return Err(());
         }
@@ -515,6 +526,7 @@ fn hooks_target(harness: &str, env: &Env) -> String {
         ]),
         "opencode" => join(&[&config_home(env), "opencode", "plugin", "scp.ts"]),
         "agy" => join(&[&home(env), ".gemini", "config", "hooks.json"]),
+        "kimi" => join(&[&kimi_home(env), "config.toml"]),
         _ => join(&[
             &config_home(env),
             "scp",
@@ -527,7 +539,7 @@ fn hooks_target(harness: &str, env: &Env) -> String {
 
 /// what to say about each gone native hook client the user-scope hooks of every harness run
 pub fn gone_hook_lines(env: &Env) -> Vec<String> {
-    ["claude", "codex", "opencode", "agy", "muse"]
+    ["claude", "codex", "opencode", "agy", "muse", "kimi"]
         .iter()
         .flat_map(|harness| {
             let file = hooks_target(harness, env);

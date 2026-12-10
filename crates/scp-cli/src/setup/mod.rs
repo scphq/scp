@@ -7,6 +7,7 @@ pub mod files;
 pub mod harness;
 pub mod hook_cmd;
 pub mod hooks_install;
+pub mod kimi;
 pub mod mcp_install;
 pub mod plan;
 pub mod verify;
