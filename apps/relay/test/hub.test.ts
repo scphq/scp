@@ -146,6 +146,17 @@ describe("org hub", () => {
         { name: "runner", online: true },
       ],
     });
+    for (const [body, id, message] of [
+      [`{"jsonrpc":"2.0","id":9,"method":"whoami","params":{"x":${"[".repeat(126)}1${"]".repeat(126)}}}`, 9, "a request nests at most 127 deep"],
+      [`{"jsonrpc":"2.0","id":"n","method":"whoami","params":{"estimate":1e309}}`, "n", "a number is out of range"],
+    ] as const) {
+      const refused = await relay.fetch("/v1/relay/rpc", {
+        method: "POST",
+        headers: { ...(bearer(token).headers as Record<string, string>), "content-type": "application/json" },
+        body,
+      });
+      expect(await refused.json()).toEqual({ jsonrpc: "2.0", id, error: { code: -32602, message, data: { code: "invalid_params" } } });
+    }
 
     const tokensPage = await (await member.get("/orgs/hubco/tokens")).text();
     const tokenId = /\/orgs\/hubco\/tokens\/(tok_[A-Za-z0-9_-]+)\/revoke/.exec(tokensPage)![1]!;

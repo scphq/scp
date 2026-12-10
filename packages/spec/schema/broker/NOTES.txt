@@ -16,3 +16,4 @@ SPEC 5.3: every local hello includes preamble, including an unbound observer.
 SPEC Appendix D: Limits requires the named broker defaults and permits additional implementation limits.
 SPEC 16.1: audit detail is an open object; tests assert listed event names and privacy guarantees, not detail shapes.
 SPEC 11.1 and 19.1: none clears wake on input; views carry null when cleared.
+SPEC 21.3 and Appendix A: obj_put params are typed per record type at runtime; the schema checks type and accepts the record's fields openly.

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_chats",
+  "title": "obj_chats",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "chats": {
+          "type": "array",
+          "items": {
+            "$ref": "../types.schema.json#/$defs/ObjRecord"
+          }
+        }
+      },
+      "required": [
+        "chats"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

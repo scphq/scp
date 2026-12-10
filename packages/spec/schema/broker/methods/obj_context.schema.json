@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_context",
+  "title": "obj_context",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "events": {
+          "type": "integer"
+        },
+        "related": {
+          "type": "integer"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "$ref": "../types.schema.json#/$defs/ObjItemView"
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": true
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_space_update",
+  "title": "obj_space_update",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "type": "string"
+        },
+        "set": {
+          "type": "object"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "space",
+        "set"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/ObjSpaceView"
+    }
+  }
+}

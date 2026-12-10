@@ -518,6 +518,11 @@ impl Core {
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
         let name = topic_ref(params.get("topic"))?.name;
+        if name.starts_with("obj.") {
+            return Err(RpcError::invalid_params(
+                "topic names starting obj. are reserved for objectives",
+            ));
+        }
         let named = format!("local/#{name}");
         let access = match params.get("open") {
             None | Some(Value::Bool(false)) => "private".to_owned(),
@@ -1406,6 +1411,11 @@ impl Core {
             .and_then(Value::as_str)
             .filter(|topic| is_topic(topic))
             .ok_or_else(|| RpcError::invalid_params("topic is local/#<name> or <org>/#<name>"))?;
+        if named.contains("#obj.") {
+            return Err(RpcError::invalid_params(
+                "objectives topics are published by the relay alone",
+            ));
+        }
         validate_send(params, &self.limits)?;
         self.policy_gate().await?;
         let connection = self.connection(conn)?;
@@ -1495,6 +1505,15 @@ impl Core {
         if kind == "reply" || params.contains_key("reply_to") {
             return Err(RpcError::invalid_params(
                 "a publish is not a reply: answer a published message with a reply to its publisher",
+            ));
+        }
+        if params
+            .get("to")
+            .and_then(Value::as_str)
+            .is_some_and(|to| to.contains("#obj."))
+        {
+            return Err(RpcError::invalid_params(
+                "objectives topics are published by the relay alone",
             ));
         }
         let world = self.world().await?;

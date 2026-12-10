@@ -336,12 +336,25 @@ fn group_selectors(policy: &Value) -> Vec<String> {
     sels
 }
 
+/// `SCP_TEST_JUDGE_URL` (with `SCP_TEST_HOOKS=1`): a test's stand-in for the judge model's API base (http on a loopback host)
+fn test_judge_url() -> Option<&'static str> {
+    static URL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    URL.get_or_init(|| crate::objectives::test_hook("SCP_TEST_JUDGE_URL"))
+        .as_deref()
+}
+
 impl Core {
     /// Reads the policy file when its text changed; an unreadable or invalid file refuses messages until it is fixed.
     pub async fn load_policy(&mut self) -> Result<(), RpcError> {
         self.read_policy().await?;
-        self.judge
-            .configure(self.policy.as_ref().and_then(|p| p.get("judge")));
+        let mut judge = self.policy.as_ref().and_then(|p| p.get("judge")).cloned();
+        if let (Some(url), Some(model)) = (
+            test_judge_url(),
+            judge.as_mut().and_then(|j| j.get_mut("model")),
+        ) {
+            model["url"] = Value::String(url.to_owned());
+        }
+        self.judge.configure(judge.as_ref());
         Ok(())
     }
 

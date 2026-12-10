@@ -819,6 +819,7 @@ impl Core {
                     )
                     .await?;
             }
+            Box::pin(self.obj_map_grant(grant, id)).await?;
         }
         if let Some(parent) = &place.parent {
             let mut detail = json!({"by":match place.grant.as_ref().and_then(|r|text(r,"issuer")){Some(id)=>self.address_of(id).await?,None=>address(row)},"target":address(row),"parent":address(parent)});

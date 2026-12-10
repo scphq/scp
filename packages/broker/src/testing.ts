@@ -1,6 +1,16 @@
 import { Database } from "bun:sqlite"
 import type { Server, ServerWebSocket } from "bun"
-import { type CrossAccountLink, PASS_GATE, type RolloutNotice, type RolloutStatus, sha256Hex, type Sql, type SqlValue, type XContact } from "@scp-dev/core"
+import {
+  type CrossAccountLink,
+  PASS_GATE,
+  parseFrame,
+  type RolloutNotice,
+  type RolloutStatus,
+  sha256Hex,
+  type Sql,
+  type SqlValue,
+  type XContact,
+} from "@scp-dev/core"
 import { type DashboardEvent, type HubGrant, type HubLimits, type HubSocket, RelayHub } from "@scp-dev/hub"
 
 export interface FakeToken {
@@ -131,13 +141,9 @@ export function startFakeHubServer(options: {
         return Response.json({ error: "upgrade_required" }, { status: 426 })
       }
       if (request.method !== "POST") return Response.json({ error: "not_found" }, { status: 404 })
-      let body: unknown
-      try {
-        body = JSON.parse(await request.text())
-      } catch {
-        return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })
-      }
-      return Response.json(await hub.batch(principal.grant, body))
+      const parsed = parseFrame(await request.text())
+      if ("refusal" in parsed) return Response.json(parsed.refusal)
+      return Response.json(await hub.batch(principal.grant, parsed.value))
     },
     websocket: {
       open(ws) {

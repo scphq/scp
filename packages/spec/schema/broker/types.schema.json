@@ -187,6 +187,30 @@
         "via": {
           "type": "string",
           "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$"
+        },
+        "obj": {
+          "type": "object",
+          "properties": {
+            "space": {
+              "type": "string"
+            },
+            "item": {
+              "type": "string"
+            },
+            "seq": {
+              "type": "integer"
+            },
+            "type": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "space",
+            "item",
+            "seq",
+            "type"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -446,6 +470,26 @@
           },
           "required": [
             "name"
+          ],
+          "additionalProperties": false
+        },
+        "objective": {
+          "type": "object",
+          "properties": {
+            "item": {
+              "type": "string"
+            },
+            "short_id": {
+              "type": "string"
+            },
+            "address": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "item",
+            "short_id",
+            "address"
           ],
           "additionalProperties": false
         }
@@ -2889,6 +2933,1363 @@
         "reached",
         "queued",
         "refused"
+      ],
+      "additionalProperties": false
+    },
+    "ObjPrincipalView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "agent",
+            "human",
+            "member",
+            "system"
+          ]
+        },
+        "address": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "presence": {
+          "$ref": "#/$defs/Presence"
+        },
+        "harness": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "note"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "address",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "ObjPrincipals": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ObjPrincipalView"
+      }
+    },
+    "ObjState": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "triage",
+            "backlog",
+            "unstarted",
+            "started",
+            "completed",
+            "canceled"
+          ]
+        },
+        "color": {
+          "type": "string"
+        },
+        "position": {
+          "type": "number"
+        },
+        "needs_human": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "category",
+        "color",
+        "position",
+        "needs_human"
+      ],
+      "additionalProperties": false
+    },
+    "ObjRollup": {
+      "type": "object",
+      "properties": {
+        "issues": {
+          "type": "number"
+        },
+        "completed": {
+          "type": "number"
+        },
+        "started": {
+          "type": "number"
+        },
+        "canceled": {
+          "type": "number"
+        },
+        "points": {
+          "type": "number"
+        },
+        "points_completed": {
+          "type": "number"
+        },
+        "points_started": {
+          "type": "number"
+        },
+        "points_canceled": {
+          "type": "number"
+        },
+        "progress": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "issues",
+        "completed",
+        "started",
+        "canceled",
+        "points",
+        "points_completed",
+        "points_started",
+        "points_canceled",
+        "progress"
+      ],
+      "additionalProperties": false
+    },
+    "ObjCycleSettings": {
+      "type": "object",
+      "properties": {
+        "weeks": {
+          "type": "integer"
+        },
+        "starts_on": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "upcoming": {
+          "type": "integer"
+        },
+        "rollover": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "weeks",
+        "starts_on",
+        "upcoming",
+        "rollover"
+      ],
+      "additionalProperties": false
+    },
+    "ObjSpaceSettings": {
+      "type": "object",
+      "properties": {
+        "agents_edit": {
+          "enum": [
+            "own",
+            "all"
+          ]
+        },
+        "notify_ancestors": {
+          "type": "boolean"
+        },
+        "update_stale_days": {
+          "type": "integer"
+        },
+        "default_state": {
+          "type": "string"
+        },
+        "triage_state": {
+          "type": "string"
+        },
+        "repo": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fleet": {
+          "type": "boolean"
+        },
+        "chat_retention_days": {
+          "type": "integer"
+        },
+        "pr_source": {
+          "anyOf": [
+            {
+              "const": "gh"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "agents_edit",
+        "notify_ancestors",
+        "update_stale_days",
+        "default_state",
+        "triage_state",
+        "repo",
+        "fleet",
+        "chat_retention_days",
+        "pr_source"
+      ],
+      "additionalProperties": false
+    },
+    "ObjMember": {
+      "type": "object",
+      "properties": {
+        "principal": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "admin",
+            "member",
+            "guest"
+          ]
+        },
+        "tree": {
+          "type": "boolean"
+        },
+        "added_by": {
+          "type": "string"
+        },
+        "added_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "principal",
+        "role",
+        "tree",
+        "added_by",
+        "added_at"
+      ],
+      "additionalProperties": false
+    },
+    "ObjLabel": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "space": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "color": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "archived_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "space",
+        "name",
+        "color",
+        "parent",
+        "archived_at"
+      ],
+      "additionalProperties": false
+    },
+    "ObjCycleView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "space": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "starts_on": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "ends_on": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "status": {
+          "enum": [
+            "upcoming",
+            "current",
+            "past"
+          ]
+        },
+        "rollup": {
+          "type": "object",
+          "properties": {
+            "issues": {
+              "type": "number"
+            },
+            "completed": {
+              "type": "number"
+            },
+            "started": {
+              "type": "number"
+            },
+            "canceled": {
+              "type": "number"
+            },
+            "points": {
+              "type": "number"
+            },
+            "points_completed": {
+              "type": "number"
+            },
+            "points_started": {
+              "type": "number"
+            },
+            "points_canceled": {
+              "type": "number"
+            },
+            "progress": {
+              "type": "number"
+            },
+            "scope_added": {
+              "type": "number"
+            },
+            "history": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "date": {
+                    "type": "string",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                  },
+                  "points": {
+                    "type": "number"
+                  },
+                  "points_completed": {
+                    "type": "number"
+                  },
+                  "points_started": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "date",
+                  "points",
+                  "points_completed",
+                  "points_started"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "issues",
+            "completed",
+            "started",
+            "canceled",
+            "points",
+            "points_completed",
+            "points_started",
+            "points_canceled",
+            "progress",
+            "scope_added",
+            "history"
+          ],
+          "additionalProperties": false
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "space",
+        "number",
+        "name",
+        "starts_on",
+        "ends_on",
+        "status",
+        "rollup",
+        "completed_at"
+      ],
+      "additionalProperties": false
+    },
+    "ObjSpaceView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "access": {
+          "enum": [
+            "private",
+            "org_read",
+            "org_write"
+          ]
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "cycles": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjCycleSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings": {
+          "$ref": "#/$defs/ObjSpaceSettings"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ObjMember"
+          }
+        },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "admin",
+                "member",
+                "guest"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "integer"
+            },
+            "open": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "items",
+            "open"
+          ],
+          "additionalProperties": false
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "states": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ObjState"
+          }
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ObjLabel"
+          }
+        },
+        "labels_truncated": {
+          "const": true
+        },
+        "current_cycle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjCycleView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "archived_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "address",
+        "slug",
+        "key",
+        "name",
+        "description",
+        "access",
+        "timezone",
+        "cycles",
+        "settings",
+        "role",
+        "counts",
+        "seq",
+        "states",
+        "labels",
+        "current_cycle",
+        "created_at",
+        "created_by",
+        "archived_at"
+      ],
+      "additionalProperties": false
+    },
+    "ObjItemView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "initiative",
+            "project",
+            "issue"
+          ]
+        },
+        "space": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "short_id": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "slug": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "excerpt": {
+          "type": "string"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "enum": [
+                "backlog",
+                "planned",
+                "in_progress",
+                "paused",
+                "completed",
+                "canceled"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state_category": {
+          "enum": [
+            "triage",
+            "backlog",
+            "unstarted",
+            "started",
+            "completed",
+            "canceled"
+          ]
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "estimate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "due": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_on": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_on": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cycle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "milestone": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "initiatives": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hidden_projects": {
+          "type": "integer"
+        },
+        "projects_truncated": {
+          "const": true
+        },
+        "rank": {
+          "type": "string"
+        },
+        "ext_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "health": {
+          "anyOf": [
+            {
+              "enum": [
+                "on_track",
+                "at_risk",
+                "off_track"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "health_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "health_stale": {
+          "type": "boolean"
+        },
+        "overdue": {
+          "type": "boolean"
+        },
+        "rollup": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjRollup"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subscribers": {
+          "type": "integer"
+        },
+        "subscribed": {
+          "type": "boolean"
+        },
+        "blocked": {
+          "type": "boolean"
+        },
+        "relations_count": {
+          "type": "integer"
+        },
+        "comments_count": {
+          "type": "integer"
+        },
+        "links_count": {
+          "type": "integer"
+        },
+        "creator": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "canceled_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "archived_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "type": "integer"
+        },
+        "decision_reason": {
+          "enum": [
+            "review",
+            "blocked",
+            "mention",
+            "unassigned"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "space",
+        "number",
+        "short_id",
+        "address",
+        "slug",
+        "title",
+        "state",
+        "status",
+        "state_category",
+        "priority",
+        "estimate",
+        "due",
+        "start_on",
+        "target_on",
+        "labels",
+        "owner",
+        "agent",
+        "parent",
+        "project",
+        "cycle",
+        "milestone",
+        "rank",
+        "ext_key",
+        "last_agent",
+        "health",
+        "health_at",
+        "health_stale",
+        "overdue",
+        "rollup",
+        "subscribers",
+        "subscribed",
+        "blocked",
+        "relations_count",
+        "comments_count",
+        "links_count",
+        "creator",
+        "created_at",
+        "updated_at",
+        "started_at",
+        "completed_at",
+        "canceled_at",
+        "archived_at",
+        "version"
+      ],
+      "additionalProperties": false
+    },
+    "ObjEvent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "space": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "actor": {
+          "type": "string"
+        },
+        "item": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "enum": [
+            "created",
+            "updated",
+            "state",
+            "assigned",
+            "moved",
+            "archived",
+            "unarchived",
+            "commented",
+            "comment_edited",
+            "comment_deleted",
+            "related",
+            "unrelated",
+            "linked",
+            "unlinked",
+            "posted",
+            "cycle",
+            "space",
+            "asked",
+            "answered",
+            "woke",
+            "chat"
+          ]
+        },
+        "changes": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "from": {},
+                  "to": {}
+                },
+                "required": [
+                  "from",
+                  "to"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "record": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "space",
+        "seq",
+        "at",
+        "actor",
+        "item",
+        "type",
+        "changes",
+        "record",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "ObjNotification": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "principal": {
+          "type": "string"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "short_id": {
+              "type": "string"
+            },
+            "address": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "short_id",
+            "address",
+            "title"
+          ],
+          "additionalProperties": false
+        },
+        "event": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "reason": {
+          "enum": [
+            "assigned",
+            "owner",
+            "agent",
+            "subscribed",
+            "mention",
+            "ancestor",
+            "review",
+            "due"
+          ]
+        },
+        "actor": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "read_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snoozed_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "archived_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "principal",
+        "item",
+        "event",
+        "seq",
+        "reason",
+        "actor",
+        "summary",
+        "created_at",
+        "read_at",
+        "snoozed_until",
+        "archived_at"
+      ],
+      "additionalProperties": false
+    },
+    "ObjRecord": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": true
+    },
+    "ObjFilter": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "and": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ObjFilter"
+              }
+            }
+          },
+          "required": [
+            "and"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "or": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ObjFilter"
+              }
+            }
+          },
+          "required": [
+            "or"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/ObjFilter"
+            }
+          },
+          "required": [
+            "not"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "eq",
+                "neq",
+                "in",
+                "nin",
+                "lt",
+                "lte",
+                "gt",
+                "gte",
+                "null",
+                "not_null",
+                "under",
+                "has",
+                "has_any",
+                "has_all"
+              ]
+            },
+            "value": {}
+          },
+          "required": [
+            "field"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ObjSort": {
+      "type": "object",
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "dir": {
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        }
+      },
+      "required": [
+        "field"
       ],
       "additionalProperties": false
     }

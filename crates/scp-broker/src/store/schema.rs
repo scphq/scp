@@ -198,6 +198,7 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("wake_tickets", "TEXT"),
     ("mail_at", "INTEGER"),
     ("revive", "TEXT"),
+    ("objective", "TEXT"),
     ("remote", "TEXT"),
     ("auth", "TEXT"),
     ("incarnation", "TEXT"),
@@ -281,6 +282,27 @@ async fn add_columns(
     Ok(())
 }
 
+/// the objectives tables (SPEC 21), with the columns an older store lacks, as the engine creates them
+async fn migrate_objectives(store: &dyn Storage) -> StoreResult<()> {
+    use scp_objectives::engine::schema::{OBJ_COLUMNS, OBJ_SCHEMA};
+    for statement in OBJ_SCHEMA.iter().filter(|s| s.starts_with("CREATE TABLE")) {
+        store.all(statement, &[]).await?;
+    }
+    for (table, column, kind) in OBJ_COLUMNS {
+        add_columns(
+            store,
+            table,
+            &[(*column, *kind)],
+            &columns(store, table).await?,
+        )
+        .await?;
+    }
+    for statement in OBJ_SCHEMA.iter().filter(|s| !s.starts_with("CREATE TABLE")) {
+        store.all(statement, &[]).await?;
+    }
+    Ok(())
+}
+
 /// creates or upgrades the schema in one transaction, so a cold start commits once
 pub async fn migrate(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
     store.all("BEGIN IMMEDIATE", &[]).await?;
@@ -315,10 +337,12 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             ("link_parent", "TEXT"),
             ("via", "TEXT"),
             ("topic_seq", "INTEGER"),
+            ("obj", "TEXT"),
         ],
         &columns(store, "messages").await?,
     )
     .await?;
+    migrate_objectives(store).await?;
     let endpoints = columns(store, "endpoints").await?;
     add_columns(
         store,
@@ -371,6 +395,7 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             ("handback", "TEXT"),
             ("pushed_at", "INTEGER"),
             ("steer", "TEXT"),
+            ("objective", "TEXT"),
             ("run", "INTEGER"),
             ("ended_at", "INTEGER"),
         ],

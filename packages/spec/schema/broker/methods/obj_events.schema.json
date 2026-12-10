@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_events",
+  "title": "obj_events",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "type": "string"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "item": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "../types.schema.json#/$defs/ObjEvent"
+          }
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "principals": {
+          "$ref": "../types.schema.json#/$defs/ObjPrincipals"
+        }
+      },
+      "required": [
+        "events",
+        "cursor",
+        "principals"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

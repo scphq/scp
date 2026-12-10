@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_wake",
+  "title": "obj_wake",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "fresh": {
+          "const": true
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "enum": [
+            "live",
+            "waking",
+            "queued",
+            "fresh",
+            "throttled"
+          ]
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome",
+        "target"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

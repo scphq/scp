@@ -110,6 +110,9 @@ impl Broker {
         })
         .map(|config| crate::bridge::Bridge::attach(config, &mut core));
         let cli = crate::launch::cli_launch(&options.env, &options.paths.dir);
+        crate::objectives::configure(&mut core, &options.env, cli.as_deref())
+            .await
+            .map_err(io::Error::other)?;
         if let Some(cli) = &cli {
             core.wakers
                 .set_builtin(crate::wake::Wakers::builtin_for(cli));
@@ -149,6 +152,10 @@ impl Broker {
             .await?
             .ino();
         let core = Arc::new(Mutex::new(core));
+        {
+            let shared = core.clone();
+            crate::objectives::spawn(&shared, &mut *core.lock().await);
+        }
         if let Some(bridge) = bridge {
             bridge.spawn(core.clone());
         }
@@ -387,9 +394,83 @@ pub struct Request {
     pub params: Map<String, Value>,
 }
 
+/// a line whose unpaired surrogate escapes, which JSON allows and serde refuses, read as U+0000, so the objectives engine refuses the
+/// string as invalid_params; pairs are kept
+fn mend_surrogates(line: &str) -> Option<String> {
+    let hex = |at: usize| {
+        line.get(at..at + 6)
+            .filter(|e| e.starts_with("\\u"))
+            .and_then(|e| u16::from_str_radix(&e[2..], 16).ok())
+    };
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let (mut i, mut mended) = (0, false);
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            let next = line[i..].chars().next()?;
+            out.push(next);
+            i += next.len_utf8();
+            continue;
+        }
+        match hex(i) {
+            Some(0xD800..=0xDBFF)
+                if hex(i + 6).is_some_and(|low| (0xDC00..=0xDFFF).contains(&low)) =>
+            {
+                out.push_str(&line[i..i + 12]);
+                i += 12;
+            }
+            Some(0xD800..=0xDFFF) => {
+                out.push_str("\\u0000");
+                mended = true;
+                i += 6;
+            }
+            _ => {
+                let end = (i + 2).min(line.len());
+                out.push_str(line.get(i..end)?);
+                i = end;
+            }
+        }
+    }
+    mended.then_some(out)
+}
+
+/// How deep a request's JSON may nest: the parser's own recursion limit.
+const JSON_DEPTH_MAX: usize = 127;
+
+/// The answer to a line that is not JSON. One whose only fault is a number past the double range or nesting past [`JSON_DEPTH_MAX`]
+/// is a request no call may carry (SPEC 5.2), refused `invalid_params` under its own id; anything else is a parse error.
+fn unparsable(line: &str, error: &serde_json::Error) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        id: Option<Value>,
+    }
+    let error = error.to_string();
+    let message = if error.starts_with("recursion limit exceeded") {
+        format!("a request nests at most {JSON_DEPTH_MAX} deep")
+    } else if error.starts_with("number out of range") {
+        "a number is out of range".to_owned()
+    } else {
+        return RpcError::parse().frame(Value::Null);
+    };
+    if serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
+        return RpcError::parse().frame(Value::Null);
+    }
+    let id = serde_json::from_str::<Head>(line)
+        .ok()
+        .and_then(|head| head.id)
+        .filter(|id| id.is_string() || id.is_number())
+        .unwrap_or(Value::Null);
+    RpcError::invalid_params(message).frame(id)
+}
+
 pub fn parse_request(line: &str) -> Result<Request, Value> {
-    let value: Value =
-        serde_json::from_str(line).map_err(|_| RpcError::parse().frame(Value::Null))?;
+    let parsed = serde_json::from_str::<Value>(line).or_else(|error| {
+        mend_surrogates(line)
+            .and_then(|mended| serde_json::from_str::<Value>(&mended).ok())
+            .filter(|v| v["method"].as_str().is_some_and(|m| m.starts_with("obj_")))
+            .ok_or(error)
+    });
+    let value: Value = parsed.map_err(|error| unparsable(line, &error))?;
     let object = value.as_object().ok_or_else(|| {
         RpcError::invalid_request("a request is a JSON object").frame(Value::Null)
     })?;

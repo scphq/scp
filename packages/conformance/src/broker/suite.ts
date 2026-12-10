@@ -58,7 +58,7 @@ export const rustPendingTests = new Set<string>([]);
 let registering: { title: string; name: string } | undefined;
 
 /** bun's `test`, registered as todo on the native engine's targets when {@link rustPendingTests} lists it */
-export const test = Object.assign((name: string, fn: () => void | Promise<unknown>, timeout?: number) => {
+export const test = Object.assign((name: string, fn: () => undefined | Promise<unknown>, timeout?: number) => {
   if (registering && nativeBrokerTarget(registering.name) && rustPendingTests.has(`${registering.title} > ${name}`)) return bunTest.todo(name);
   return bunTest(name, fn, timeout);
 }, bunTest) as typeof bunTest;

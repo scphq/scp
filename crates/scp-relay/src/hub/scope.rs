@@ -193,7 +193,7 @@ fn glob(pattern: &[u8], value: &[u8]) -> bool {
 fn root(e: &Endpoint) -> String {
     fields(e)["tree"].as_str().unwrap_or(&e.handle).to_owned()
 }
-fn ancestors(e: &Endpoint, all: &[Endpoint]) -> Vec<String> {
+pub(super) fn ancestors(e: &Endpoint, all: &[Endpoint]) -> Vec<String> {
     let mut out = Vec::new();
     let mut row = e;
     for _ in 0..128 {

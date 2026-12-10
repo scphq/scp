@@ -514,6 +514,23 @@ describe("bridges", () => {
 })
 
 describe("direct clients", () => {
+  test("a frame nested past 127 deep or holding a number past the double range is invalid_params under its id", async () => {
+    const { hub, connect } = setup()
+    const socket = connect()
+    const nested = (levels: number, id: number) =>
+      `{"jsonrpc":"2.0","id":${id},"method":"whoami","params":{"x":${"[".repeat(levels - 2)}1${"]".repeat(levels - 2)}}}`
+    for (const [text, id, message] of [
+      [nested(128, 9), 9, "a request nests at most 127 deep"],
+      [`{"jsonrpc":"2.0","id":"n","method":"whoami","params":{"estimate":1e309}}`, "n", "a number is out of range"],
+      [`{"jsonrpc":"2.0","method":"whoami","params":{"estimate":-1e400},"id":4}`, 4, "a number is out of range"],
+    ] as const) {
+      await hub.message(socket, text)
+      expect(socket.frames.at(-1) as unknown).toEqual({ jsonrpc: "2.0", id, error: { code: -32602, message, data: { code: "invalid_params" } } })
+    }
+    await hub.message(socket, nested(127, 10))
+    expect(socket.frames.at(-1)).toMatchObject({ id: 10, error: { data: { code: "unauthorized" } } })
+  })
+
   test("a client claims on its machine, asks a bridged endpoint and gets the reply", async () => {
     const { bridge, connect, ok } = setup()
     const desk = await bridge("desk", [{ address: "local/review" }])

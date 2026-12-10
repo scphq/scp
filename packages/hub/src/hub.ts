@@ -1,4 +1,5 @@
 import { HOP_FLOOR_MAX, parseLimits, RATE_DURATIONS, RATE_LIMITS, ROLLOUT_CLOSE, type RolloutNotice, wireLimits } from "@scp-dev/core"
+import { OBJ_PARTS, type ObjCaller, parseFrame } from "@scp-dev/core"
 import { MCP_PROTOCOLS, REMOTE_TOOLS, type ToolResult, ToolInputError, str as mcpString, text as mcpText, validHandle } from "@scp-dev/core"
 import { remoteTool, type McpCall } from "./mcp-tools"
 import {
@@ -238,12 +239,26 @@ export interface HubDeps {
   ) => Promise<{ status: number; text?: () => Promise<string> }>
   /** names this hub instance in the `rollout` notifications it sends (default a fresh id) */
   instance?: string
+  /** conformance only (`SCP_TEST_HOST_WRITE_FAILS`): a change whose result holds this text fails in the hub's own write */
+  hostWriteFails?: string | undefined
   /** the embedder's own machine waker, called in-process for any machine in place of a registered URL; metadata only, never a body or secret */
   machineWake?: (event: MachineWakeEvent) => Promise<{ ok: boolean; status?: number; declined?: WakeDecline }>
   /** overrides of {@link HUB_WAKE}, how and how often the machine waker is called */
   wake?: Partial<HubWakeOptions>
   /** whether the hub serves global topics (default true); without them it answers as a hub from before topics */
   topics?: boolean
+  /** whether the hub serves objectives (default true); without them it answers as a hub from before objectives */
+  objectives?: boolean
+  /**
+   * an objectives frame for the dashboards of members who may see it: `sees` says whether a member does, given its id and role. The frame is
+   * `{type: "obj", ...}`, `{type: "obj_inbox", member, unread}` or `{type: "obj_chat", ...}`
+   */
+  /** `frame` to every dashboard member `sees` admits; `render`, when given, is the frame as that member may see it */
+  objDashboard?: (
+    frame: Record<string, unknown>,
+    sees: (member: { member: string; role: string | null }) => boolean,
+    render?: (member: { member: string; role: string | null }) => Record<string, unknown>,
+  ) => void
 }
 
 /** machine waker options; `Infinity` disables a per-hour cap or makes a decline hold until it clears */
@@ -411,7 +426,15 @@ const iso = (ms: number | null): string | null => (ms === null ? null : new Date
 function rpcError(error: unknown): { code: number; message: string; data?: { code: string; retry_after?: number } } {
   if (!(error instanceof RelayError)) return { code: -32603, message: "internal error", data: { code: "unavailable" } }
   const code = error.code === "method_not_found" ? -32601 : error.code === "invalid_params" ? -32602 : -32000
-  const detail = error.code === "judge_refused" ? error.detail : undefined
+  const detail =
+    error.code === "judge_refused"
+      ? error.detail
+      : error.code === "conflict" || error.detail?.op !== undefined
+        ? {
+            ...(error.detail?.version !== undefined ? { version: error.detail.version } : {}),
+            ...(error.detail?.op !== undefined ? { op: error.detail.op } : {}),
+          }
+        : undefined
   return { code, message: error.message, data: { ...detail, code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) } }
 }
 
@@ -539,6 +562,7 @@ export class RelayHub {
     const core = new FederatedCore(this.deps.sql, {
       user: account.user,
       limits: this.limits,
+      ...(this.deps.hostWriteFails ? { hostWriteFails: this.deps.hostWriteFails } : {}),
       now: this.now,
       hash: this.deps.hash,
       ...(this.deps.transaction ? { transaction: this.deps.transaction } : {}),
@@ -557,6 +581,7 @@ export class RelayHub {
           }),
       endpointRetireS: Number.POSITIVE_INFINITY,
       historicAfterS: this.limits.historicAfterS,
+      objectivesHub: this.deps.objectives !== false,
     })
     this.tx(() => {
       for (const statement of HUB_MIGRATION) this.deps.sql.all(statement)
@@ -566,6 +591,7 @@ export class RelayHub {
       if (!columns.includes("wake_url")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN wake_url TEXT`)
       if (!columns.includes("wake_secret")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN wake_secret TEXT`)
       if (!columns.includes("topics")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN topics INTEGER`)
+      if (!columns.includes("objectives")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN objectives INTEGER`)
       const wakeColumns = this.deps.sql.all<{ name: string }>(`PRAGMA table_info(machine_wakes)`).map((c) => c.name)
       if (!wakeColumns.includes("retry_at")) this.deps.sql.all(`ALTER TABLE machine_wakes ADD COLUMN retry_at INTEGER`)
       core.migrate()
@@ -625,13 +651,39 @@ export class RelayHub {
   }
 
   /** delivers a held message as its sender, every send check run again */
-  holdRelease(id: string, options: { redacted?: boolean; by: string }): Promise<SendResult> {
-    return this.judged().release(id, options, this.deliverJudged)
+  async holdRelease(id: string, options: { redacted?: boolean; by: string }): Promise<SendResult> {
+    const released = await this.judged().release(id, options, this.deliverJudged)
+    const kept = this.core ? this.relay.objState(`hold:${id}`) : null
+    const turn = kept ? (JSON.parse(kept) as { chat?: string; seq?: number }) : null
+    if (kept && typeof turn?.chat === "string" && typeof released.id === "string") {
+      this.relay.objState(`hold:${id}`, "")
+      this.relay.objectives.chatSent(turn.chat, Number(turn.seq))
+      this.objFlush()
+    } else if (kept && typeof released.id === "string") {
+      const core = this.relay
+      core.objState(`hold:${id}`, "")
+      const ask = JSON.parse(kept) as { comment: string; to?: string; via: string | null; obj: unknown }
+      core.objTag(released.id, ask.via, ask.obj)
+      core.objectives.askSent(ask.comment, { message: released.id, to: ask.to })
+      this.objFlush()
+    }
+    return released
   }
 
   /** refuses a held message: never delivered, its sender told why */
   holdRefuse(id: string, reason: string, by: string): HoldView {
-    return this.judged().refuse(id, reason, by)
+    const refused = this.judged().refuse(id, reason, by)
+    this.objHoldDropped(id)
+    return refused
+  }
+
+  /** a hold refused or expired unreviewed: a chat turn it carried is taken back, and the hold is forgotten */
+  private objHoldDropped(id: string): void {
+    const kept = this.core ? this.relay.objState(`hold:${id}`) : null
+    if (!kept) return
+    const turn = JSON.parse(kept) as { chat?: string; seq?: number }
+    this.relay.objState(`hold:${id}`, "")
+    if (typeof turn.chat === "string") this.relay.objectives.chatUnsend(turn.chat, Number(turn.seq))
   }
 
   /** a fresh connection state for an accepted socket */
@@ -656,13 +708,12 @@ export class RelayHub {
       this.closed(socket)
       return
     }
-    let request: unknown
-    try {
-      request = JSON.parse(text)
-    } catch {
-      this.write(socket, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })
+    const parsed = parseFrame(text)
+    if ("refusal" in parsed) {
+      this.write(socket, parsed.refusal)
       return
     }
+    const request = parsed.value
     if (!request || typeof request !== "object" || Array.isArray(request)) {
       this.write(socket, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "one JSON-RPC request per frame" } })
       return
@@ -1001,6 +1052,7 @@ export class RelayHub {
     this.setState("last_validated", now)
     if (now - (this.state("last_sweep") ?? 0) >= SWEEP_MS) {
       this.relay.sweep()
+      if (this.deps.objectives !== false) this.objFlush()
       this.deps.sql.all(`DELETE FROM local_events WHERE at <= ?`, now - LOCAL_KEEP_MS)
       this.deps.sql.all(`DELETE FROM mcp_sessions WHERE last_seen <= ? AND key NOT IN (SELECT key FROM mcp_bindings)`, now - MCP_SESSION_IDLE_MS)
       this.expireMachines(now)
@@ -1082,7 +1134,7 @@ export class RelayHub {
     )
   }
 
-  /** the account held no machines, tombstones, sockets or queued messages for the `idlePurgeS` limit: the object may delete its storage */
+  /** the account held no machines, tombstones, sockets, queued messages or objectives for the `idlePurgeS` limit: the object may delete its storage */
   purgeDue(): boolean {
     const since = this.state("idle_since")
     return since !== null && this.now() - since >= this.limits.idlePurgeS * 1000 && this.idle(this.now())
@@ -1103,14 +1155,22 @@ export class RelayHub {
     return Math.max(now + MIN_ALARM_MS, Math.min(expiry ?? Number.POSITIVE_INFINITY, now + DAY_MS))
   }
 
-  /** no machine bound or tombstoned, no live socket and nothing queued */
+  /** no machine bound or tombstoned, no live socket, nothing queued and no objectives space */
   private idle(now: number): boolean {
     if (this.deps.sockets().some((s) => !this.gone.has(s.conn.id))) return false
-    return !one<{ busy: number }>(
-      this.deps.sql,
-      `SELECT EXISTS (SELECT 1 FROM machines) OR EXISTS (SELECT 1 FROM machine_tombstones) OR EXISTS (SELECT 1 FROM deliveries WHERE acked_at IS NULL AND expires_at > ?) AS busy`,
-      now,
-    )!.busy
+    return (
+      !one<{ busy: number }>(
+        this.deps.sql,
+        `SELECT EXISTS (SELECT 1 FROM machines) OR EXISTS (SELECT 1 FROM machine_tombstones) OR EXISTS (SELECT 1 FROM deliveries WHERE acked_at IS NULL AND expires_at > ?) AS busy`,
+        now,
+      )!.busy && !this.holdsObjectives()
+    )
+  }
+
+  /** whether the account keeps objectives, which are its records and never idle */
+  private holdsObjectives(): boolean {
+    const table = one<{ n: number }>(this.deps.sql, `SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'obj_spaces'`)!.n
+    return table > 0 && one<{ held: number }>(this.deps.sql, `SELECT EXISTS (SELECT 1 FROM obj_spaces) AS held`)!.held === 1
   }
 
   // dispatch
@@ -1134,6 +1194,7 @@ export class RelayHub {
       if (code === "internal") this.deps.log?.("relay_internal_error", { account: this.account, method, error: error instanceof Error ? error.name : "error" })
       return request.id === undefined ? null : { jsonrpc: "2.0", id, error: rpcError(error) }
     } finally {
+      if (this.core && this.deps.objectives !== false) this.objFlush()
       this.deps.log?.("relay_action", { account: this.account, machine: socket.conn.machine, method, code })
     }
   }
@@ -1242,7 +1303,12 @@ export class RelayHub {
     this.deps.sql.all(`DELETE FROM hub_state WHERE key = 'idle_since'`)
     const info = {
       account: this.account,
-      capabilities: [...CAPABILITIES, "endpoint_parts", ...(this.deps.topics === false ? [] : ["topics"])],
+      capabilities: [
+        ...CAPABILITIES,
+        "endpoint_parts",
+        ...(this.deps.topics === false ? [] : ["topics"]),
+        ...(this.deps.objectives === false ? [] : ["objectives", ...OBJ_PARTS]),
+      ],
       server_time: new Date(this.now()).toISOString(),
       limits: wireLimits({ ...LIMITS, ...this.limits }),
     }
@@ -1298,7 +1364,12 @@ export class RelayHub {
         this.release(other, true)
       }
       core.record("bridge", null, machine, { machine })
-      this.deps.sql.all(`UPDATE machines SET topics = ? WHERE name = ?`, params.topics === true ? 1 : 0, machine)
+      this.deps.sql.all(
+        `UPDATE machines SET topics = ?, objectives = ? WHERE name = ?`,
+        params.topics === true ? 1 : 0,
+        params.objectives === true ? 1 : 0,
+        machine,
+      )
       if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
       this.save(socket)
@@ -1421,6 +1492,14 @@ export class RelayHub {
         return { machines: this.machineList() }
       case "machines_rm":
         return this.releaseMachine(socket, params.name)
+    }
+    if (method.startsWith("obj_") && this.deps.objectives !== false && method !== "obj_forward") {
+      if (method === "obj_watch") throw new RelayError("method_not_found", "a hub client follows objectives on the dashboard event stream")
+      const human = !me || core.whoami(me).kind === "human"
+      const caller: ObjCaller = human
+        ? this.memberCaller(conn.grant.actorId, conn.grant.role, !me || !fullLogin(conn.grant))
+        : { principal: me!, kind: "agent", steward: false }
+      return this.objCall(caller, method, params, me ?? core.humanId())
     }
     if (!me) throw new RelayError("unauthorized", "this connection has no endpoint")
     switch (method) {
@@ -1550,6 +1629,18 @@ export class RelayHub {
         const origin = { tty: params.tty === true }
         if (gate) return gate.send(sender, send as unknown as SendParams, { ...origin, machine }, this.deliverJudged)
         return this.deliverOn(machine, sender, send as unknown as SendParams, origin)
+      }
+      case "obj_forward": {
+        if (this.deps.objectives === false) break
+        const sender = core.remoteEndpoint(machine, params.from)
+        if (typeof params.method !== "string" || !params.method.startsWith("obj_") || params.method === "obj_forward" || params.method === "obj_watch")
+          throw new RelayError("invalid_params", "method is an objectives method")
+        const row = core.whoami(sender)
+        const caller: ObjCaller =
+          row.kind === "human"
+            ? this.memberCaller(this.machineActor(machine), null, !fullLogin(conn.grant) || params.narrow === true)
+            : { principal: sender, kind: "agent", steward: false, ...(params.narrow === true ? { readOnly: true } : {}) }
+        return this.objCall(caller, params.method, object(params.params, "params"), sender)
       }
       case "topic_forward": {
         if (this.deps.topics === false) break
@@ -2228,6 +2319,7 @@ export class RelayHub {
       wake: (endpoint) => this.wake(endpoint),
       notice: (endpoint, text) => this.xnotice(endpoint, text),
       within: (origin, fn) => core.within(origin.machine ?? null, fn),
+      expired: (id) => this.objHoldDropped(id),
     })
     gate.configure(policy)
     this.gate = gate
@@ -2271,6 +2363,242 @@ export class RelayHub {
       this.delivered(from, result as unknown as SendResult, send.kind ?? "message")
     }
     return result
+  }
+
+  /** an account member as an objectives caller (SPEC 21.1): owners and admins are stewards; a scoped session only reads */
+  private memberCaller(actorId: string | null, role: HubRole | null, readOnly: boolean, name?: string): ObjCaller {
+    const principal = `mb_${actorId ?? "0"}`
+    const core = this.relay
+    const known = core.memberRole(principal)
+    const effective = role ?? (known === undefined ? (actorId === null ? "owner" : null) : known)
+    if (name !== undefined || known === undefined || (role !== null && role !== known))
+      core.noteMember({ id: principal, name: name ?? core.objPrincipal(principal)?.name ?? principal, role: effective })
+    return { principal, kind: "member", steward: effective === "owner" || effective === "admin", ...(readOnly ? { readOnly: true } : {}) }
+  }
+
+  /** the member who bound a machine, whose human the hub takes as that member */
+  private machineActor(machine: string): string | null {
+    return one<{ actor_id: string | null }>(this.deps.sql, `SELECT actor_id FROM machines WHERE name = ?`, machine)?.actor_id ?? null
+  }
+
+  /**
+   * one `obj_*` call as a caller the hub authenticated; an ask or a chat turn is then sent through the hub's ordinary send path from `from`
+   * (the caller's endpoint, or the account human for a member), and its deliveries, events and chats go out
+   */
+  async objCall(caller: ObjCaller, method: string, params: Params, from: string): Promise<unknown> {
+    const core = this.relay
+    const { home: _, wait_s: wait, ...local } = params
+    let result = core.objCallAs(caller, method, local) as Record<string, unknown>
+    if (method === "obj_ask" || method === "obj_chat_send") {
+      if (result.duplicate) {
+        const { duplicate: _d, send: _s, ...cached } = result
+        result = cached
+      } else {
+        try {
+          result = await this.objSend(method, result, from, params.chat)
+        } catch (error) {
+          core.objectives.idemStore(caller.principal, params.client_id, null)
+          throw error
+        }
+        core.objectives.idemStore(caller.principal, params.client_id, result)
+      }
+    }
+    this.objFlush()
+    const waitMs = Math.min(Number(wait ?? 0) || 0, 25) * 1000
+    if (waitMs > 0 && method === "obj_ask" && result.pending) {
+      const until = Date.now() + waitMs
+      while (Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 250))
+        const answer = core.objectives.askAnswer(caller, (result.ask as { id: string }).id)
+        if (answer) return { ...result, answer, pending: false }
+      }
+    }
+    if (waitMs > 0 && method === "obj_chat_messages" && !(result.messages as unknown[]).length) {
+      const until = Date.now() + waitMs
+      while (Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 250))
+        const again = core.objCallAs(caller, method, local) as { messages: unknown[]; state: string }
+        if (again.messages.length || again.state === "ended" || again.state === "failed") return again
+      }
+    }
+    return result
+  }
+
+  private async objSend(method: string, result: Record<string, unknown>, from: string, chat: unknown): Promise<Record<string, unknown>> {
+    const core = this.relay
+    const { send: spec, ...out } = result as {
+      send: { to?: string; address: string | null; text: string; thread: string; via?: string; obj?: unknown; comment?: string }
+    }
+    const send = { to: spec.address ?? "", body: spec.text, thread: spec.thread, ...(method === "obj_ask" ? { kind: "request" as const } : {}) } as SendParams
+    const gate = this.judgeGate()
+    const machine = core.machineOf(from)
+    const go = () => (gate ? gate.send(from, send, { machine }, this.deliverJudged) : Promise.resolve(this.deliverOn(machine, from, send, {})))
+    if (method === "obj_chat_send") {
+      try {
+        if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
+        const sent = await go()
+        const seq = (out as { seq: number }).seq
+        if (sent.held) core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ chat: String(chat), seq }))
+        else core.objectives.chatSent(String(chat), seq)
+        return { ...out, id: sent.id }
+      } catch (error) {
+        core.objectives.chatUnsend(String(chat), (out as { seq: number }).seq)
+        throw error
+      }
+    }
+    try {
+      if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
+      const sent = await go()
+      if (sent.held) {
+        core.objectives.askSent(spec.comment!, { error: "held" })
+        core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ comment: spec.comment, to: spec.to, via: spec.via ?? null, obj: spec.obj ?? null }))
+        return { ...out, message: null, pending: false, held: true }
+      }
+      core.objTag(sent.id, spec.via ?? null, spec.obj)
+      core.objectives.askSent(spec.comment!, { message: sent.id, to: spec.to })
+      return { ...out, message: sent.id }
+    } catch (error) {
+      const code = error instanceof RelayError ? error.code : "unavailable"
+      core.objectives.askSent(spec.comment!, { error: code })
+      return { ...out, message: null, pending: false, error: code }
+    }
+  }
+
+  /** routes objectives messages to machines that serve objectives, tells dashboards of events and chats, and starts chats on their machines */
+  objFlush(): void {
+    const core = this.relay
+    const out = core.takeObjOutbox()
+    for (const d of out.deliveries)
+      d.endpoints.forEach((endpoint, i) => {
+        const machine = core.machineOf(endpoint)
+        if (machine !== null && !this.objMachine(machine)) return
+        this.route(d.seqs[i]!, endpoint)
+      })
+    const emit = this.deps.objDashboard
+    for (const e of out.events) {
+      const frame = (event: typeof e.event) => ({ type: "obj", at: new Date(this.now()).toISOString(), space: e.event.space, seq: e.seq, event })
+      emit?.(
+        frame(e.event),
+        ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
+        ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
+      )
+    }
+    for (const entry of out.chats) {
+      if ("message" in entry)
+        emit?.({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
+          core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+        )
+      else if ("start" in entry) this.objChatStart(entry.start)
+      else this.objChatEnd(entry.end)
+    }
+  }
+
+  /** a side chat that ended stops its launcher, through the bridge of its machine */
+  private objChatEnd(chat: { chat: string; endpoint: string; machine: string | null }): void {
+    const bridge = chat.machine
+      ? [...this.deps.sockets()].find((s) => s.conn.role === "bridge" && s.conn.machine === chat.machine && this.objMachine(chat.machine!))
+      : undefined
+    if (bridge) this.write(bridge, { jsonrpc: "2.0", method: "obj_chat_end", params: { chat: chat.chat, endpoint: chat.endpoint } })
+  }
+
+  private dashCaller(member: string, role: string | null): ObjCaller {
+    return { principal: member, kind: "member", steward: role === "owner" || role === "admin" }
+  }
+
+  /** whether a machine serves objectives: a client machine, or one whose bridge said `objectives` */
+  private objMachine(machine: string): boolean {
+    const row = one<{ kind: string; objectives: number | null }>(this.deps.sql, `SELECT kind, objectives FROM machines WHERE name = ?`, machine)
+    return row !== undefined && (row.kind === "client" || row.objectives === 1)
+  }
+
+  /** a side chat of a mirrored endpoint starts on its machine, through a bridge that serves objectives; otherwise it fails */
+  private objChatStart(chat: Parameters<import("@scp-dev/core").ObjHost["startChat"]>[0]): void {
+    const core = this.relay
+    const machine = core.machineOf(chat.source)
+    const bridge = machine
+      ? [...this.deps.sockets()].find((s) => s.conn.role === "bridge" && s.conn.machine === machine && this.objMachine(machine))
+      : undefined
+    if (!bridge) {
+      core.objectives.chatFailed(chat.chat, machine ? "the agent's machine is not linked or serves no objectives" : "the agent runs on no bridged machine")
+      return
+    }
+    const handle = core.whoami(chat.source).address
+    this.write(bridge, {
+      jsonrpc: "2.0",
+      method: "obj_chat",
+      params: {
+        chat: chat.chat,
+        chat_endpoint: chat.endpoint,
+        endpoint: handle,
+        mode: chat.mode,
+        seed: chat.seed,
+        item: chat.item,
+        at_seq: chat.at_seq,
+        token: chat.token,
+      },
+    })
+  }
+
+  /** `POST /obj/rpc` for a signed-in member: one JSON-RPC request or a batch of at most 20, answered in kind */
+  async objRpc(member: { member: string; name: string; role: HubRole | null; scoped: boolean }, body: unknown): Promise<unknown> {
+    const caller = this.memberCaller(
+      member.member.replace(/^mb_/, "") === "0" ? null : member.member.replace(/^mb_/, ""),
+      member.role,
+      member.scoped,
+      member.name,
+    )
+    const one1 = async (request: unknown) => {
+      const r = (request ?? {}) as Request
+      const id = r.id ?? null
+      try {
+        if (
+          typeof r.method !== "string" ||
+          !r.method.startsWith("obj_") ||
+          ["obj_forward", "obj_watch", "obj_chat_state", "obj_chat_reply", "obj_grant_map"].includes(r.method)
+        )
+          throw new RelayError("method_not_found", "an objectives method")
+        const params = r.params === undefined ? {} : object(r.params, "params")
+        return { jsonrpc: "2.0", id, result: await this.objCall(caller, r.method, params, this.relay.humanId()) }
+      } catch (error) {
+        return { jsonrpc: "2.0", id, error: rpcError(error) }
+      }
+    }
+    if (Array.isArray(body)) {
+      if (body.length > 20) return { jsonrpc: "2.0", id: null, error: rpcError(new RelayError("too_large", "a batch has at most 20 requests")) }
+      const out: unknown[] = []
+      for (const request of body) out.push(await one1(request))
+      return out
+    }
+    return one1(body)
+  }
+
+  /** a member's unread objectives notifications, for the dashboard's `obj_inbox` frame */
+  objUnread(member: string): number {
+    return this.relay.objectives.unread(member)
+  }
+
+  /** `GET /obj/bootstrap`: what the app paints first, for a member */
+  objBootstrap(member: { member: string; name: string; role: HubRole | null; scoped: boolean }): Record<string, unknown> {
+    const core = this.relay
+    const caller = this.memberCaller(
+      member.member.replace(/^mb_/, "") === "0" ? null : member.member.replace(/^mb_/, ""),
+      member.role,
+      member.scoped,
+      member.name,
+    )
+    const spaces = core.objCallAs(caller, "obj_spaces", {}) as { spaces: unknown[]; principals: unknown }
+    const views = core.objCallAs(caller, "obj_records", { type: "view", space: null, limit: 200 }) as { records: unknown[] }
+    const inbox = core.objCallAs(caller, "obj_inbox", { limit: 1 }) as { unread: number }
+    return {
+      me: core.objPrincipal(caller.principal),
+      member: { id: member.member, name: member.name, role: member.role },
+      spaces: spaces.spaces,
+      views: views.records,
+      unread: inbox.unread,
+      limits: core.objectives.limits,
+      capabilities: ["objectives", ...OBJ_PARTS],
+      principals: spaces.principals,
+    }
   }
 
   /** whether a machine's endpoints take part in topics: a client machine, or one whose bridge said `topics` */

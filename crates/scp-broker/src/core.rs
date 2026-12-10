@@ -37,6 +37,7 @@ pub struct Core {
     pub hub_job: Option<crate::bridge::HubJob>,
     /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
     pub(crate) audience: Option<std::collections::HashSet<String>>,
+    pub obj: crate::objectives::Obj,
 }
 
 impl Core {
@@ -87,6 +88,7 @@ impl Core {
             crate::wake::Wakers::builtin(),
         );
         let runners = Arc::new(crate::runners::Service::from_env(&policy_file));
+        let obj = crate::objectives::Obj::new(store.clone(), paths.dir.clone());
         let mut core = Self {
             store,
             endpoints,
@@ -107,6 +109,7 @@ impl Core {
             runner_job: None,
             hub_job: None,
             audience: None,
+            obj,
         };
         core.load_policy().await?;
         core.hibernate_held(None).await?;
@@ -122,7 +125,16 @@ impl Core {
     }
 
     pub fn hello_result(&self, endpoint: Value, token: Option<String>) -> Value {
-        let mut result = json!({"endpoint": endpoint, "capabilities": BROKER_CAPABILITIES, "server_time": timestamp(now_ms()), "limits": self.limits, "preamble": PREAMBLE, "broker": self.broker_info()});
+        let mut capabilities: Vec<String> = BROKER_CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect();
+        capabilities.extend(self.obj.capabilities());
+        let mut limits = serde_json::to_value(&self.limits).unwrap_or_else(|_| json!({}));
+        if let Some(limits) = limits.as_object_mut() {
+            limits.extend(self.obj.limits());
+        }
+        let mut result = json!({"endpoint": endpoint, "capabilities": capabilities, "server_time": timestamp(now_ms()), "limits": limits, "preamble": PREAMBLE, "broker": self.broker_info()});
         if let Some(token) = token {
             result["token"] = json!(token);
         }
@@ -143,7 +155,7 @@ impl Core {
     }
 
     /// checks that the connection may call `method` and notes the caller's endpoint as seen
-    async fn admit_call(
+    pub(crate) async fn admit_call(
         &mut self,
         conn: ConnectionId,
         method: &str,
@@ -276,7 +288,12 @@ impl Core {
             "log" => self.log_for(conn, params).await,
             "send" | "ask" => self.send_rpc(conn, method, params).await,
             "publish" => self.publish_rpc(conn, params).await,
-            "subscribe" | "unsubscribe" | "mute" => self.subscription(conn, method, params).await,
+            "subscribe" | "unsubscribe" | "mute" => {
+                if let Some(out) = Box::pin(self.obj_subscription(conn, method, params)).await? {
+                    return Ok(out);
+                }
+                self.subscription(conn, method, params).await
+            }
             "topics" => self.topics(conn, params).await,
             "topic_create" | "topic_add" | "topic_open" | "topic_rm" => {
                 self.topic_change(conn, method, params).await
@@ -326,7 +343,18 @@ impl Core {
             "agents" => self.agents(conn).await,
             "hibernate" => self.hibernate_rpc(conn, params).await,
             "holds" | "hold_show" | "hold_release" | "hold_refuse" => {
-                self.review_hold(conn, method, params).await
+                let result = self.review_hold(conn, method, params).await?;
+                if method == "hold_release"
+                    && let Some(id) = params.get("id").and_then(Value::as_str)
+                {
+                    Box::pin(self.obj_hold_released(id, &result)).await?;
+                }
+                if method == "hold_refuse"
+                    && let Some(id) = params.get("id").and_then(Value::as_str)
+                {
+                    Box::pin(self.obj_hold_refused(id)).await?;
+                }
+                Ok(result)
             }
             "rules" => self.scope_view(conn, params).await,
             "rules_set" | "rules_widen" | "rules_lift" | "group" | "admin" | "grant" => {
@@ -574,10 +602,34 @@ impl Core {
         if method == "stop_wait" && guard.connection(conn)?.bound() {
             return Self::stop_wait_poll(shared, guard, conn, params).await;
         }
+        if method.starts_with("obj_") {
+            let out = Box::pin(crate::objectives::execute(
+                shared.clone(),
+                guard,
+                conn,
+                method,
+                params,
+            ))
+            .await;
+            if out.is_err() {
+                Box::pin(shared.lock().await.obj_flush()).await;
+            }
+            return out;
+        }
+        if matches!(method.as_str(), "subscribe" | "unsubscribe" | "mute")
+            && guard.obj.external.is_some()
+            && crate::objectives::obj_topic(&params).is_some()
+        {
+            return Box::pin(crate::objectives::provider_subscription(
+                shared, guard, conn, &method, &params,
+            ))
+            .await;
+        }
         guard.runner_job = None;
         guard.hub_job = None;
         let (held, result) = Self::dispatch_judged(&shared, guard, conn, &method, &params).await;
         guard = held;
+        Box::pin(guard.obj_flush()).await;
         let mut result = result?;
         if let Some(job) = guard.hub_job.take() {
             drop(guard);
@@ -824,6 +876,7 @@ impl Core {
             restart: self.federation.restart.clone(),
             outbox_ready: self.federation.outbox_ready,
         };
+        let store_for_obj = store.clone();
         Ok(Some(Self {
             store,
             endpoints,
@@ -844,6 +897,7 @@ impl Core {
             runner_job: None,
             hub_job: None,
             audience: None,
+            obj: self.obj.replica(store_for_obj),
         }))
     }
 }

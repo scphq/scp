@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_rm",
+  "title": "obj_rm",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "state",
+            "label",
+            "cycle",
+            "milestone",
+            "view",
+            "template",
+            "comment",
+            "relation",
+            "link",
+            "update"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "space": {
+          "type": "string"
+        },
+        "move_to": {
+          "type": "string"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "removed": {
+          "const": true
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

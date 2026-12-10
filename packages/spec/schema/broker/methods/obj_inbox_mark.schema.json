@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_inbox_mark",
+  "title": "obj_inbox_mark",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 500
+        },
+        "all": {
+          "type": "boolean"
+        },
+        "before": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "snooze_until": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "updated": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "updated"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

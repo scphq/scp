@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_space_member",
+  "title": "obj_space_member",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "type": "string"
+        },
+        "principal": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "admin",
+            "member",
+            "guest"
+          ]
+        },
+        "tree": {
+          "type": "boolean"
+        },
+        "remove": {
+          "type": "boolean"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "space",
+        "principal"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "$ref": "../types.schema.json#/$defs/ObjSpaceView"
+    }
+  }
+}

@@ -94,6 +94,8 @@ import { findSecret, redactSecrets } from "./scrub"
 import { one, type Sql, type SqlValue } from "./sql"
 import { utf8Bytes } from "./utf8"
 import { isTopicAddress, narrowsAccess, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
+import type { ObjCaller, ObjEvent, ObjPrincipalView } from "./obj-types"
+import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
 
 const GENERIC_SQL = `harness IN (${[...GENERIC_HARNESSES].map((h) => `'${h}'`).join(", ")})`
 
@@ -263,6 +265,8 @@ const HOT_INDEXES = [
 ]
 
 export interface EndpointRow {
+  /** the objectives item a spawn grant mapped this agent to, `{item, short_id, address}` as JSON */
+  objective?: string | null
   id: string
   handle: string
   kind: EndpointKind
@@ -431,6 +435,13 @@ export interface LocalAgent {
   handed_back: boolean
 }
 
+export interface ObjOutbox {
+  deliveries: { id: string; from: string; endpoints: string[]; addresses: string[]; seqs: number[]; via: string | null }[]
+  events: { space: string; seq: number; event: ObjEvent; item: string | null }[]
+  /** side chats to start or stop on the source endpoint's machine, after their change committed */
+  chats: ({ start: Parameters<ObjHost["startChat"]>[0] } | { end: Parameters<ObjHost["endChat"]>[0] } | { message: Parameters<ObjHost["chatMessage"]>[0] })[]
+}
+
 export interface MessageRow {
   id: string
   thread: string
@@ -450,6 +461,7 @@ export interface MessageRow {
   link_parent: string | null
   via?: string | null
   topic_seq?: number | null
+  obj?: string | null
 }
 
 /** the ids a viewer sees, as a set or decided per id */
@@ -495,6 +507,8 @@ const READ = /^\s*SELECT\b/i
 type AdoptSend = (from: string, params: SendParams, origin: { link: "session" | "self" }) => Promise<SendResult>
 
 export interface CoreOptions {
+  /** conformance only (`SCP_TEST_HOST_WRITE_FAILS`): a change whose result holds this text fails in the host's own write, after the engine's work */
+  hostWriteFails?: string | undefined
   /** the local user's address part; `me` until a login names one */
   user?: string
   now?: () => number
@@ -547,6 +561,8 @@ interface GrantRow {
   no_push: number | null
   /** a spawn grant's steer key: its issuer's messages to the endpoint that spent it carry it, and the spawn's prompt names it */
   steer: string | null
+  /** the objective the claim that spends it maps: `{item?, kind?, brief?}` or `false` */
+  objective?: string | null
   /** the handback a spawn_exit sent for this grant: there is one at most */
   handback: string | null
   /** when a push last showed a message from the grant's spender */
@@ -766,11 +782,19 @@ export class RelayCore {
     this.now = options.now ?? Date.now
     this.hash = options.hash
     const tx = options.transaction ?? ((fn) => fn())
+    const failing = options.hostWriteFails
     this.tx = (fn) => {
+      const marks = this.objOutMarks()
       try {
-        return tx(fn)
+        if (!failing) return tx(fn)
+        return tx(() => {
+          const out = fn()
+          if (JSON.stringify(out ?? null).includes(failing)) throw new RelayError("unavailable", "the host's write failed")
+          return out
+        })
       } catch (error) {
         if (this.passMemo) this.passMemo = newPassMemo()
+        this.objOutRollback(marks)
         throw error
       }
     }
@@ -825,6 +849,8 @@ export class RelayCore {
     if (!messageColumns.includes("link_parent")) this.sql.all(`ALTER TABLE messages ADD COLUMN link_parent TEXT`)
     if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
     if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
+    if (!messageColumns.includes("obj")) this.sql.all(`ALTER TABLE messages ADD COLUMN obj TEXT`)
+    migrateObjectives(this.sql)
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -878,6 +904,7 @@ export class RelayCore {
       ["wake_tickets", "TEXT"],
       ["mail_at", "INTEGER"],
       ["revive", "TEXT"],
+      ["objective", "TEXT"],
     ] as const) {
       if (!endpointColumns.includes(column)) this.sql.all(`ALTER TABLE endpoints ADD COLUMN ${column} ${type}`)
     }
@@ -891,6 +918,7 @@ export class RelayCore {
     if (!grantColumns.includes("handback")) this.sql.all(`ALTER TABLE grants ADD COLUMN handback TEXT`)
     if (!grantColumns.includes("pushed_at")) this.sql.all(`ALTER TABLE grants ADD COLUMN pushed_at INTEGER`)
     if (!grantColumns.includes("steer")) this.sql.all(`ALTER TABLE grants ADD COLUMN steer TEXT`)
+    if (!grantColumns.includes("objective")) this.sql.all(`ALTER TABLE grants ADD COLUMN objective TEXT`)
     if (!grantColumns.includes("run")) this.sql.all(`ALTER TABLE grants ADD COLUMN run INTEGER`)
     if (!grantColumns.includes("ended_at")) this.sql.all(`ALTER TABLE grants ADD COLUMN ended_at INTEGER`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS grants_bound ON grants (bound_process)`)
@@ -1516,6 +1544,7 @@ export class RelayCore {
           (held.last_seen ?? held.created_at) < now - LIMITS.handleBoundS * 1000
         ) {
           this.sql.all(`UPDATE endpoints SET handle = ? WHERE id = ?`, `${GONE_PREFIX}${held.id}`, held.id)
+          this.objRelease(held.id)
           this.dropPeek(held.id)
           n--
         }
@@ -1600,6 +1629,7 @@ export class RelayCore {
         (held.last_seen ?? held.created_at) < now - LIMITS.handleBoundS * 1000
       ) {
         this.sql.all(`UPDATE endpoints SET handle = ? WHERE id = ?`, `${GONE_PREFIX}${held.id}`, held.id)
+        this.objRelease(held.id)
         this.dropPeek(held.id)
         n--
       }
@@ -2232,6 +2262,7 @@ export class RelayCore {
       const group = this.groupByName(name)
       if (group && !group.policy && (group.owner === row.id || this.descendantOf(row.id, group.owner))) this.join(name, row.id, row.id, now)
     }
+    if (grant) this.objMapGrant(grant, row.id)
     if (parent)
       this.audit("scope_place", row.id, null, {
         by: grant ? this.addressOf(grant.issuer) : this.address(row),
@@ -2257,6 +2288,7 @@ export class RelayCore {
       return
     }
     this.spend(grant, row.id, scope.cwd)
+    this.objMapGrant(grant, row.id)
     const caps = this.capsOf(row)
     const base = (cap: ScopeCap) =>
       JSON.stringify([
@@ -3111,6 +3143,7 @@ export class RelayCore {
       row.id,
     )
     this.sql.all(`UPDATE endpoints SET handle = ?, session = NULL, token_hash = NULL WHERE id = ?`, `${GONE_PREFIX}${held.id}`, held.id)
+    this.objRelease(held.id)
     this.wakeDone(held.id, "retired")
     this.dropPeek(held.id)
     this.scopeMemo?.ancestors.clear()
@@ -3845,6 +3878,10 @@ export class RelayCore {
         origin.link ? this.address(sender) : null,
       )
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
+      if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
+        if (this.objExternal) this.objExternal.answered(parent.id, from, params.body)
+        else this.objectives.answered(parent.id, from, params.body)
+      }
       const deliveries: SendResult["deliveries"] = []
       for (const recipient of recipients) {
         const seq = this.insertDelivery(id, recipient.id, expires)
@@ -4900,6 +4937,7 @@ export class RelayCore {
     this.settleOffline(now)
     this.settleRevived(now)
     this.retireEndpoints(now)
+    this.objectives.sweepChats()
     this.sql.all(
       `DELETE FROM endpoints WHERE kind = 'agent' AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
        AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL)
@@ -5015,6 +5053,7 @@ export class RelayCore {
       }
       if (!ids.length) break
       this.tx(() => {
+        for (const id of ids) this.objRelease(id)
         for (let i = 0; i < ids.length; i += 50) {
           const chunk = ids.slice(i, i + 50)
           const marks = chunk.map(() => "?").join(", ")
@@ -5729,6 +5768,7 @@ export class RelayCore {
       spawn?: boolean
       no_push?: boolean
       prompt?: string
+      objective?: unknown
     },
   ): { token: string; env: Record<string, string>; steer?: { key: string; parent: string } } {
     const me = this.actorRow(actor)
@@ -5753,6 +5793,7 @@ export class RelayCore {
     if (p.spawn !== undefined && typeof p.spawn !== "boolean") throw new RelayError("invalid_params", "spawn is true or false")
     if (p.no_push !== undefined && typeof p.no_push !== "boolean") throw new RelayError("invalid_params", "no_push is true or false")
     if (p.prompt !== undefined && typeof p.prompt !== "string") throw new RelayError("invalid_params", "prompt is a string")
+    const objective = this.objectiveParam(p.objective)
     const digested = p.peek === "local" && p.prompt ? digestText(p.prompt) : ""
     const prompt = digested.trim() ? digested : null
     const expanded = expandRules(this.ruleParams(p), this.defaults().symmetric)
@@ -5776,7 +5817,7 @@ export class RelayCore {
     const steer = p.spawn === true ? steerKey() : null
     const now = this.now()
     this.sql.all(
-      `INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups, created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups, created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer, objective) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       this.hash(token),
       me.id,
       under.id,
@@ -5793,6 +5834,7 @@ export class RelayCore {
       p.no_push === true ? 1 : null,
       prompt,
       steer,
+      objective,
     )
     this.audit("scope_grant", under.id, null, {
       ...this.actorDetail(actor, me),
@@ -7504,6 +7546,7 @@ export class RelayCore {
     const me = this.topicActor(actor, self)
     this.needTerminal(actor, me, params.topic, true)
     const name = this.topicName(params.topic)
+    if (name.startsWith("obj.")) throw new RelayError("invalid_params", "topic names starting obj. are reserved for objectives")
     const access = params.open === undefined || params.open === false ? "private" : params.open === true ? "all" : topicAccess(params.open)
     const publish = params.publish === undefined ? "subscribers" : topicPublish(params.publish)
     const retain = this.topicRetain(params.retain ?? 0)
@@ -7839,6 +7882,7 @@ export class RelayCore {
     if (params.live !== undefined) throw new RelayError("invalid_params", "live goes only on a send")
     if (kind === "reply" || params.reply_to !== undefined)
       throw new RelayError("invalid_params", "a publish is not a reply: answer a published message with a reply to its publisher")
+    if (typeof params.to === "string" && /#obj\./.test(params.to)) throw new RelayError("invalid_params", "objectives topics are published by the relay alone")
     const topic = this.seenTopic(sender, params.to)
     const address = this.topicAddress(topic.name)
     if (!this.topicPublisher(topic, sender)) {
@@ -8297,6 +8341,7 @@ export class RelayCore {
       ...((row.hibernate || brokerWake(row)) && row.wake_note ? { wake_failed: row.wake_note.replace(/^wake_failed: /, "") } : {}),
       ...((row.hibernate || brokerWake(row)) && row.wake_declined ? { wake_declined: row.wake_declined } : {}),
       ...(revivable(row) ? { revivable: true as const } : {}),
+      ...this.objectiveView(row),
     }
   }
 
@@ -8338,6 +8383,580 @@ export class RelayCore {
       .map((row) => row.id)
   }
 
+  // objectives
+
+  private objEngine: Objectives | null = null
+  private objOut: ObjOutbox = { deliveries: [], events: [], chats: [] }
+
+  /** this core's objectives engine: local spaces on a broker, the org's on a hub */
+  get objectives(): Objectives {
+    if (!this.objEngine) this.objEngine = new Objectives(this.sql, this.tx, this.objHost())
+    return this.objEngine
+  }
+
+  /** what objectives renders as its home: `local` on a broker, the account handle on a hub */
+  protected objHome(): string {
+    return "local"
+  }
+
+  protected objIsHome(segment: string): boolean {
+    return segment === "local" || segment === "me" || segment === this.user
+  }
+
+  /** a principal view: an endpoint here; a hub adds its members */
+  objPrincipal(id: string): ObjPrincipalView | null {
+    const row = this.byId(id)
+    if (!row) return null
+    if (row.handle.startsWith(GONE_PREFIX)) return { id, kind: row.kind, address: null, name: "gone" }
+    return {
+      id,
+      kind: row.kind,
+      address: this.address(row),
+      name: row.kind === "human" ? this.user : row.kind === "system" ? "relay" : row.handle,
+      ...(row.kind === "agent"
+        ? {
+            presence: this.presence(row, this.now()),
+            harness: row.harness,
+            status: row.status_state ? { state: row.status_state, note: row.status_note ?? "" } : null,
+          }
+        : {}),
+    }
+  }
+
+  protected objResolve(input: string): string | null {
+    return this.lookup(input)?.id ?? null
+  }
+
+  /** whether a principal is a steward of the home: here the human */
+  protected objSteward(principal: string): boolean {
+    return this.byId(principal)?.kind === "human"
+  }
+
+  protected objMyAgents(_caller: ObjCaller): string[] | "all" {
+    return "all"
+  }
+
+  protected objHost(): ObjHost {
+    return {
+      home: () => this.objHome(),
+      isHome: (segment) => this.objIsHome(segment),
+      now: () => this.now(),
+      hash: (value) => this.hash(value),
+      principal: (id) => this.objPrincipal(id),
+      resolve: (input) => this.objResolve(input),
+      ancestors: (ep) => {
+        const row = this.byId(ep)
+        return row ? this.ancestorsOf(row) : []
+      },
+      authority: (a, b) => {
+        const w = this.byId(a)
+        const d = this.byId(b)
+        return !!w && !!d && w.kind === "agent" && this.authority(w, d)
+      },
+      steward: (principal) => this.objSteward(principal),
+      myAgents: (caller) => this.objMyAgents(caller),
+      secret: (text) => findSecret(text),
+      deliver: (d) => this.objDeliver(d),
+      emit: (e) => this.objOut.events.push(e),
+      endpoint: (id) => this.objEndpoint(id),
+      request: (d) => this.objRequest(d),
+      redact: (text) => redactSecrets(text),
+      startChat: (chat) => this.objOut.chats.push({ start: chat }),
+      endChat: (chat) => this.objOut.chats.push({ end: chat }),
+      chatMessage: (m) => this.objOut.chats.push({ message: m }),
+      purgeThread: (thread) => this.objPurgeThread(thread),
+    }
+  }
+
+  /** the objectives caller an actor is: the human at a terminal is a steward; an observer reads only */
+  objCaller(actor: ScopeActor | null): ObjCaller {
+    if (actor === null) return { principal: this.humanId(), kind: "human", steward: true, readOnly: true }
+    if (actor.kind === "human") return { principal: this.humanId(), kind: "human", steward: actor.tty }
+    const row = this.mustEndpoint(actor.id)
+    if (row.kind === "human") return { principal: row.id, kind: "human", steward: false }
+    return { principal: row.id, kind: "agent", steward: false, ...(actor.auth === "lineage" ? { readOnly: true } : {}) }
+  }
+
+  /** whether an endpoint still stands for its connection: present and not retired */
+  objEndpointLive(id: string): boolean {
+    return this.byId(id)?.handle.startsWith(GONE_PREFIX) === false
+  }
+
+  /** runs an `obj_*` method as a caller the host authenticated itself (a hub's member) */
+  objCallAs(caller: ObjCaller, method: string, params: Record<string, unknown>): unknown {
+    return this.objectives.call(caller, method, params ?? {})
+  }
+
+  /** runs an `obj_*` method; the deliveries and events it made wait in {@link takeObjOutbox} */
+  objCall(actor: ScopeActor | null, method: string, params: Record<string, unknown>): unknown {
+    return this.objectives.call(this.objCaller(actor), method, params ?? {})
+  }
+
+  private objOutMarks(): [number, number, number] {
+    return this.objOut ? [this.objOut.deliveries.length, this.objOut.events.length, this.objOut.chats.length] : [0, 0, 0]
+  }
+
+  /** a rolled back transaction takes back the messages and events it queued */
+  private objOutRollback([deliveries, events, chats]: [number, number, number]): void {
+    if (!this.objOut) return
+    this.objOut.deliveries.length = Math.min(this.objOut.deliveries.length, deliveries)
+    this.objOut.events.length = Math.min(this.objOut.events.length, events)
+    this.objOut.chats.length = Math.min(this.objOut.chats.length, chats)
+  }
+
+  /** takes a chat turn's frames out of the outbox until its message is sent: a turn whose send fails reaches no watcher */
+  objHoldTurns(chat: string, seq: unknown): ObjOutbox["chats"] {
+    const held = this.objOut.chats.filter((c) => "message" in c && c.message.chat === chat && c.message.message.seq === seq)
+    this.objOut.chats = this.objOut.chats.filter((c) => !held.includes(c))
+    return held
+  }
+
+  /** puts back the frames of a chat turn whose message was sent */
+  objReleaseTurns(held: ObjOutbox["chats"]): void {
+    this.objOut.chats.push(...held)
+  }
+
+  /** the inbox messages and live events objectives made since the last call, for the server to wake and tell watchers */
+  takeObjOutbox(): ObjOutbox {
+    const out = this.objOut
+    this.objOut = { deliveries: [], events: [], chats: [] }
+    return out
+  }
+
+  /**
+   * a loud objectives event as one inbox message to each agent: kind `status`, `to` and `via` the item topic, from the actor's endpoint or the
+   * human; each recipient passes the per-recipient checks, never the scope decision, and a refused one is skipped
+   */
+  private objDeliver(d: Parameters<ObjHost["deliver"]>[0]): void {
+    const sender = this.byId(d.actor) ?? this.byId(this.humanId())!
+    const now = this.now()
+    const accepted: EndpointRow[] = []
+    for (const id of d.to) {
+      const row = this.byId(id)
+      if (row?.kind !== "agent" || row.handle.startsWith(GONE_PREFIX) || row.id === sender.id) continue
+      if (this.recipientRefusal(sender, row, "status", undefined, now)) continue
+      accepted.push(row)
+    }
+    if (!accepted.length) return
+    const id = newId("msg", now)
+    const expires = now + LIMITS.ttlDefaultS * 1000
+    this.sql.all(
+      `INSERT INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, link_parent, via, topic_seq, obj)
+       VALUES (?, ?, NULL, 'status', ?, ?, ?, 'text/plain', 'public', '[]', 0, ?, ?, NULL, NULL, NULL, ?, NULL, ?)`,
+      id,
+      `obj:${d.obj.item}`,
+      sender.id,
+      d.via,
+      d.text,
+      now,
+      expires,
+      d.via,
+      JSON.stringify(d.obj),
+    )
+    const seqs = accepted.map((row) => this.insertDelivery(id, row.id, expires))
+    this.objOut.deliveries.push({
+      id,
+      seqs,
+      from: this.address(sender),
+      endpoints: accepted.map((r) => r.id),
+      addresses: accepted.map((r) => this.address(r)),
+      via: d.via,
+    })
+  }
+
+  /** the open item a grant mapped this agent to, while it is still its agent */
+  private objectiveView(row: EndpointRow): Pick<EndpointView, "objective"> {
+    if (!row.objective) return {}
+    const objective = JSON.parse(row.objective) as NonNullable<EndpointView["objective"]>
+    if (this.objExternal) return { objective }
+    return this.objectives.objectiveOpen(objective.item, row.id) ? { objective } : {}
+  }
+
+  /** what objectives knows of an endpoint for wakes and side chats */
+  protected objEndpoint(id: string): ObjEndpointState | null {
+    const row = this.byId(id)
+    if (row?.kind !== "agent") return null
+    const now = this.now()
+    const presence = this.presence(row, now)
+    const wake = row.hibernate ? `hook:${row.hibernate}` : (wakeOf(row) ?? null)
+    const offlineSince = Math.max(row.last_seen ?? row.created_at, row.hook_seen ?? 0)
+    const revive = reviveRecord(row.wake_ref)
+    return {
+      presence,
+      status: row.status_state ? { state: row.status_state, note: row.status_note ?? "" } : null,
+      status_at: iso(row.last_seen),
+      revivable: revivable(row),
+      wake,
+      waking: waking(row, now),
+      declined: row.wake_declined,
+      retired: row.handle.startsWith(GONE_PREFIX),
+      stale: presence === "offline" && !wake && !revivable(row) && offlineSince < now - LIMITS.handleBoundS * 1000,
+      title: row.title ?? null,
+      machine: this.objMachineOf(row),
+      harness: row.harness_session ? row.harness : (revive?.harness ?? row.harness),
+      session: row.harness_session ?? revive?.session ?? null,
+      transcript: row.harness_transcript,
+      cwd: row.harness_session ? row.cwd : (revive?.cwd ?? row.cwd),
+    }
+  }
+
+  /** a local agent a hub's side chat starts from, by handle, with its harness session */
+  objLocalSource(ref: string): ({ id: string } & ObjEndpointState) | null {
+    const row = this.byId(ref) ?? this.byHandle(ref.slice(ref.lastIndexOf("/") + 1))
+    if (row?.kind !== "agent" || !this.localRow(row)) return null
+    const state = this.objEndpoint(row.id)
+    return state ? { id: row.id, ...state } : null
+  }
+
+  /** deletes a purged side chat's thread: its ordinary messages and their deliveries */
+  objPurgeThread(thread: string): void {
+    if (!thread.startsWith("chat:")) return
+    this.sql.all(`DELETE FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE thread = ?)`, thread)
+    this.sql.all(`DELETE FROM messages WHERE thread = ?`, thread)
+  }
+
+  /** the id of a side chat's endpoint on this machine, by its handle */
+  objChatEndpoint(handle: string): string | null {
+    return handle.startsWith("chat-") ? (this.byHandle(handle)?.id ?? null) : null
+  }
+
+  /** the machine an endpoint runs on: here this machine */
+  protected objMachineOf(_row: EndpointRow): string | null {
+    return this.hostMachine
+  }
+
+  /** an ask, a wake or a chat turn from objectives: one message, past the per-recipient checks, and for an agent sender its scope too */
+  private objRequest(d: Parameters<ObjHost["request"]>[0]): { id: string } {
+    const sender = (this.byId(d.actor)?.kind === "agent" ? this.byId(d.actor) : undefined) ?? this.byId(this.humanId())!
+    const row = this.byId(d.to)
+    if (row?.kind !== "agent" || row.handle.startsWith(GONE_PREFIX)) throw new RelayError("not_found", `no endpoint ${d.to}`)
+    const now = this.now()
+    if (sender.kind === "agent" && !this.mayMessage(sender, row))
+      throw new RelayError("not_found", `${this.address(row)} is not reachable from ${this.address(sender)}`)
+    const refusal = this.recipientRefusal(sender, row, d.kind, undefined, now)
+    if (refusal) throw new RelayError(refusal.code, refusal.message, refusal.retry)
+    const tree = sender.tree ?? sender.id
+    if (sender.kind === "agent") this.treeGuard(sender, tree, 1, now, [this.address(row)], {})
+    const id = newId("msg", now)
+    const expires = now + LIMITS.ttlDefaultS * 1000
+    this.sql.all(
+      `INSERT INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, link_parent, via, topic_seq, obj)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, 'text/plain', 'public', '[]', 0, ?, ?, NULL, NULL, NULL, ?, NULL, ?)`,
+      id,
+      d.thread,
+      d.kind,
+      sender.id,
+      d.via ?? this.address(row),
+      d.text,
+      now,
+      expires,
+      d.via,
+      d.obj ? JSON.stringify(d.obj) : null,
+    )
+    const seq = this.insertDelivery(id, row.id, expires)
+    this.sql.all(`INSERT INTO pair_events (from_ep, to_ep, at) VALUES (?, ?, ?)`, sender.id, row.id, now)
+    if (sender.kind === "agent") this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, tree, now)
+    this.objOut.deliveries.push({ id, seqs: [seq], from: this.address(sender), endpoints: [row.id], addresses: [this.address(row)], via: d.via })
+    return { id }
+  }
+
+  /** marks a message the server sent for objectives (an ask) with its item topic and event */
+  objTag(message: string, via: string | null, obj: unknown): void {
+    this.sql.all(`UPDATE messages SET via = ?, obj = ? WHERE id = ?`, via, obj ? JSON.stringify(obj) : null, message)
+  }
+
+  /**
+   * set by a host whose objectives an external provider serves: grant mapping and lane release go to it, after the change that caused them,
+   * instead of to the local engine
+   */
+  objExternal: {
+    mapGrant(d: { granter: string; endpoint: string; objective: unknown; title: string }): void
+    release(agent: string, parent: string | null): void
+    answered(message: string, from: string, body: string): void
+  } | null = null
+
+  private objHostTable(): void {
+    this.sql.all(
+      `CREATE TABLE IF NOT EXISTS obj_host_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)`,
+    )
+    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)`)
+    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`)
+  }
+
+  /** a host job for an external provider (a release, a grant mapping, an answer) that failed, retried until it reaches it */
+  objJobAdd(kind: string, payload: unknown, delayMs: number | undefined = 30_000): void {
+    this.objHostTable()
+    this.sql.all(`INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES (?, ?, 0, ?)`, kind, JSON.stringify(payload), this.now() + delayMs)
+  }
+
+  /** drops the queued host calls of `kind` for one caller's `client_id` key, which a newer call for that key replaces */
+  objJobDrop(kind: string, caller: string, key: string): void {
+    this.objHostTable()
+    this.sql.all(`DELETE FROM obj_host_jobs WHERE kind = ? AND json_extract(payload, '$.caller') = ? AND json_extract(payload, '$.key') = ?`, kind, caller, key)
+  }
+
+  /** whether a queued host call is still queued, not dropped by a newer one */
+  objJobLive(id: number): boolean {
+    return !!one(this.sql, `SELECT 1 FROM obj_host_jobs WHERE id = ?`, id)
+  }
+
+  objJobsDue(limit = 50): { id: number; kind: string; payload: unknown; attempts: number }[] {
+    this.objHostTable()
+    return this.sql
+      .all<{ id: number; kind: string; payload: string; attempts: number }>(
+        `SELECT id, kind, payload, attempts FROM obj_host_jobs WHERE next_at <= ? ORDER BY id LIMIT ?`,
+        this.now(),
+        limit,
+      )
+      .map((r) => ({ ...r, payload: JSON.parse(r.payload) as unknown }))
+  }
+
+  objJobDone(id: number, retry: boolean, attempts: number, baseMs = 30_000): void {
+    if (!retry) this.sql.all(`DELETE FROM obj_host_jobs WHERE id = ?`, id)
+    else
+      this.sql.all(
+        `UPDATE obj_host_jobs SET attempts = ?, next_at = ? WHERE id = ?`,
+        attempts + 1,
+        this.now() + Math.min(3_600_000, baseMs * 2 ** Math.min(attempts, 20)),
+        id,
+      )
+  }
+
+  /** a durable value for the external provider: its event cursor */
+  objState(key: string, value?: string): string | null {
+    this.objHostTable()
+    if (value !== undefined) this.sql.all(`INSERT OR REPLACE INTO obj_host_state (key, value) VALUES (?, ?)`, key, value)
+    return one<{ value: string }>(this.sql, `SELECT value FROM obj_host_state WHERE key = ?`, key)?.value ?? null
+  }
+
+  /**
+   * the host's own copy of what a caller's `client_id` answers at an external provider, so a retry never sees the provider's result from before
+   * the send; `forgotten` marks a key whose turn could not be sent. Kept for a day
+   */
+  objIdemLocal(
+    caller: string,
+    key: string,
+    value?: { result: unknown; boot?: string; prior?: unknown } | "forgotten" | null,
+  ): { result: unknown; boot?: string; prior?: unknown } | "forgotten" | null {
+    this.sql.all(
+      `CREATE TABLE IF NOT EXISTS obj_host_idem (caller TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (caller, key))`,
+    )
+    if (value === null) this.sql.all(`DELETE FROM obj_host_idem WHERE caller = ? AND key = ?`, caller, key)
+    else if (value !== undefined) {
+      this.sql.all(`DELETE FROM obj_host_idem WHERE at < ?`, this.now() - LIMITS.idempotencyS * 1000)
+      this.sql.all(`INSERT OR REPLACE INTO obj_host_idem (caller, key, value, at) VALUES (?, ?, ?, ?)`, caller, key, JSON.stringify(value), this.now())
+    }
+    const row = one<{ value: string; at: number }>(this.sql, `SELECT value, at FROM obj_host_idem WHERE caller = ? AND key = ?`, caller, key)
+    return row && row.at >= this.now() - LIMITS.idempotencyS * 1000
+      ? (JSON.parse(row.value) as { result: unknown; boot?: string; prior?: unknown } | "forgotten")
+      : null
+  }
+
+  /** the generation of a caller's `client_id` at the host, kept beside its copy for the same day; `next` starts a new one */
+  objIdemGen(caller: string, key: string, next = false): string {
+    this.sql.all(
+      `CREATE TABLE IF NOT EXISTS obj_host_idem (caller TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (caller, key))`,
+    )
+    const owner = `gen:${caller}`
+    if (next) {
+      this.sql.all(`DELETE FROM obj_host_idem WHERE at < ?`, this.now() - LIMITS.idempotencyS * 1000)
+      this.sql.all(`INSERT OR REPLACE INTO obj_host_idem (caller, key, value, at) VALUES (?, ?, ?, ?)`, owner, key, crypto.randomUUID(), this.now())
+    }
+    return one<{ value: string }>(this.sql, `SELECT value FROM obj_host_idem WHERE caller = ? AND key = ?`, owner, key)?.value ?? ""
+  }
+
+  /** whether a provider frame was handled already; marks it handled */
+  objSeen(id: string): boolean {
+    this.objHostTable()
+    if (one(this.sql, `SELECT 1 FROM obj_host_seen WHERE id = ?`, id)) return true
+    this.sql.all(`INSERT INTO obj_host_seen (id, at) VALUES (?, ?)`, id, this.now())
+    this.sql.all(`DELETE FROM obj_host_seen WHERE at < ?`, this.now() - LIMITS.idempotencyS * 7000)
+    return false
+  }
+
+  /** drops endpoints' objective once an external provider reports the item closed (any endpoint) or handed away from `endpoint` */
+  objClearObjective(item: string, endpoint: string | null): void {
+    for (const row of this.sql.all<{ id: string; objective: string }>(`SELECT id, objective FROM endpoints WHERE objective IS NOT NULL`)) {
+      if (endpoint !== null && row.id !== endpoint) continue
+      if ((JSON.parse(row.objective) as { item: string }).item === item) this.sql.all(`UPDATE endpoints SET objective = NULL WHERE id = ?`, row.id)
+    }
+  }
+
+  /** hands a retired agent's items to its spawn parent, in the local engine or through the external provider */
+  private objRelease(agent: string): void {
+    if (!this.objExternal) {
+      this.objectives.release(agent, "parent", true)
+      return
+    }
+    const row = this.byId(agent)
+    this.objExternal.release(agent, row ? (this.ancestorsOf(row)[0] ?? null) : null)
+  }
+
+  /**
+   * the principals an external provider needs to enforce section 21.6 (Appendix I, principals): this host's endpoints with their spawn parent,
+   * tree, groups and the trees and groups they administer, presence and wake state
+   */
+  /** changes when the principal records may have: an endpoint came, went, moved or was renamed, or a group membership or an admin grant changed */
+  objPrincipalStamp(): string {
+    const row = one<{ n: number; at: number | null; g: number; a: number; ids: string | null }>(
+      this.sql,
+      `SELECT (SELECT COUNT(*) FROM endpoints) AS n, (SELECT MAX(created_at) FROM endpoints) AS at,
+              (SELECT COUNT(*) FROM group_members) AS g, (SELECT COUNT(*) FROM admins WHERE revoked_at IS NULL) AS a,
+              (SELECT group_concat(name || '=' || COALESCE(id, ''), ',') FROM groups) AS ids`,
+    )
+    const shape = this.sql
+      .all<{ id: string; handle: string; parent_ep: string | null; tree: string | null }>(
+        `SELECT id, handle, parent_ep, tree FROM endpoints WHERE kind IN ('agent', 'human') ORDER BY id`,
+      )
+      .map((r) => `${r.id}/${r.handle}/${r.parent_ep ?? ""}/${r.tree ?? ""}`)
+      .concat(
+        this.sql
+          .all<{ subject: string; scope_kind: string; scope: string; scope_id: string | null }>(
+            `SELECT subject, scope_kind, scope, scope_id FROM admins WHERE revoked_at IS NULL ORDER BY subject, scope_kind, scope, scope_id`,
+          )
+          .map((a) => `admin:${a.subject}/${a.scope_kind}/${a.scope}/${a.scope_id ?? ""}`),
+        this.sql
+          .all<{ name: string; endpoint: string }>(`SELECT name, endpoint FROM group_members ORDER BY name, endpoint`)
+          .map((g) => `group:${g.name}/${g.endpoint}`),
+      )
+      .join(",")
+    return `${row?.n}:${row?.at}:${row?.g}:${row?.a}:${row?.ids}:${this.hash(shape)}`
+  }
+
+  objPrincipalRecords(limit = 5000): Record<string, unknown>[] {
+    const rows = this.sql.all<EndpointRow>(
+      `SELECT * FROM endpoints WHERE kind IN ('agent', 'human') AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}' ORDER BY id LIMIT ?`,
+      limit,
+    )
+    const now = this.now()
+    return rows.map((row) => {
+      const admin = this.adminRows(row.id).filter((a) => a.scope_kind === "tree" || this.grantedOn(a))
+      const view = this.objPrincipal(row.id)
+      const state = row.kind === "agent" ? this.objEndpoint(row.id) : null
+      return {
+        id: row.id,
+        kind: row.kind,
+        address: view?.address ?? null,
+        name: view?.name ?? row.handle,
+        parent: row.parent_ep,
+        tree: row.tree ?? row.id,
+        groups: this.sql.all<{ name: string }>(`SELECT name FROM group_members WHERE endpoint = ?`, row.id).map((g) => g.name),
+        admin_trees: admin.filter((a) => a.scope_kind === "tree").map((a) => a.scope),
+        admin_groups: admin.filter((a) => a.scope_kind !== "tree").map((a) => a.scope),
+        steward: row.kind === "human",
+        ...(state ? { endpoint: state } : { presence: this.presence(row, now) }),
+      }
+    })
+  }
+
+  /** delivers a message an external objectives provider asked for, past the per-recipient checks; a refused one is dropped */
+  objProviderMessage(m: {
+    id?: string
+    from: string | null
+    to: string
+    kind: "request" | "message" | "status"
+    text: string
+    thread: string
+    via: string | null
+    obj: unknown
+  }): boolean {
+    const row = this.byId(m.to) ?? this.lookup(m.to)
+    if (!row) return false
+    return this.tx(() => {
+      if (typeof m.id === "string" && this.objSeen(`frame:${m.id}`)) return false
+      return this.objProviderDeliver(row, m)
+    })
+  }
+
+  private objProviderDeliver(row: EndpointRow, m: Parameters<RelayCore["objProviderMessage"]>[0]): boolean {
+    if (m.kind === "status" && m.obj && m.via) {
+      this.objDeliver({ actor: m.from ?? this.humanId(), to: [row.id], text: String(m.text).slice(0, LIMITS.bodyBytes), via: m.via, obj: m.obj as never })
+      return true
+    }
+    try {
+      this.objRequest({
+        actor: m.from ?? this.humanId(),
+        to: row.id,
+        kind: m.kind === "status" ? "message" : m.kind,
+        text: String(m.text).slice(0, LIMITS.bodyBytes),
+        thread: String(m.thread).slice(0, 64),
+        via: m.via,
+        obj: (m.obj as Parameters<ObjHost["request"]>[0]["obj"]) ?? null,
+        strict: false,
+      })
+      return true
+    } catch (error) {
+      if (error instanceof RelayError) return false
+      throw error
+    }
+  }
+
+  /** the caller an external objectives provider is given for an actor: its principal, kind and name, never a credential */
+  objProviderCaller(actor: ScopeActor | null): { principal: string; kind: "agent" | "human" | "member"; name: string; steward: boolean; read_only: boolean } {
+    const caller = this.objCaller(actor)
+    return {
+      principal: caller.principal,
+      kind: caller.kind,
+      name: this.objPrincipal(caller.principal)?.name ?? caller.principal,
+      steward: caller.steward,
+      read_only: caller.readOnly === true,
+    }
+  }
+
+  /** an endpoint's objective as an external provider mapped it */
+  objSetObjective(endpoint: string, objective: { item: string; short_id: string; address: string } | null): void {
+    this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ?`, objective ? JSON.stringify(objective) : null, endpoint)
+  }
+
+  /** maps a spent spawn grant's objective onto the endpoint that spent it; never refuses the claim */
+  private objMapGrant(grant: GrantRow, endpoint: string): void {
+    if (!grant.objective) return
+    let spec: { item?: string; kind?: "issue" | "project"; brief?: string } | false
+    try {
+      spec = JSON.parse(grant.objective) as typeof spec
+    } catch {
+      return
+    }
+    if (spec === false) return
+    if (this.objExternal) {
+      const row = this.byId(endpoint)
+      this.objExternal.mapGrant({ granter: grant.issuer, endpoint, objective: spec, title: row?.title ?? row?.handle ?? "worker" })
+      return
+    }
+    const granter = this.byId(grant.issuer)
+    const row = this.byId(endpoint)
+    if (!granter || !row) return
+    const mapped = this.objectives.mapObjective(
+      granter.kind === "agent" ? { principal: granter.id, kind: "agent", steward: false } : { principal: this.humanId(), kind: "human", steward: true },
+      endpoint,
+      spec,
+      row.title ?? row.handle,
+      granter.objective ? (JSON.parse(granter.objective) as { item: string }).item : null,
+    )
+    if (mapped) this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ?`, JSON.stringify(mapped), endpoint)
+  }
+
+  /** the objective a grant carries: `{item?, kind?, brief?}` or `false`, checked and stored as JSON */
+  protected objectiveParam(value: unknown): string | null {
+    if (value === undefined || value === null) return null
+    if (value === false) return "false"
+    if (typeof value !== "object" || Array.isArray(value)) throw new RelayError("invalid_params", "objective is {item?, kind?, brief?} or false")
+    const o = value as Record<string, unknown>
+    for (const k of Object.keys(o)) if (!["item", "kind", "brief"].includes(k)) throw new RelayError("invalid_params", `objective takes no ${k}`)
+    if (o.item !== undefined && (typeof o.item !== "string" || !o.item.trim() || o.item.length > 512))
+      throw new RelayError("invalid_params", "objective.item is an item")
+    if (o.kind !== undefined && o.kind !== "issue" && o.kind !== "project") throw new RelayError("invalid_params", "objective.kind is issue or project")
+    if (o.brief !== undefined && (typeof o.brief !== "string" || utf8Bytes(o.brief) > 65_536))
+      throw new RelayError("invalid_params", "objective.brief is text of at most 65536 bytes")
+    if (o.item === undefined && o.kind === undefined) throw new RelayError("invalid_params", "objective names an item, a kind or both")
+    if (typeof o.brief === "string" && findSecret(o.brief)) throw new RelayError("secret_refused", "the brief looks like it carries a credential")
+    return JSON.stringify({
+      ...(o.item ? { item: (o.item as string).trim() } : {}),
+      ...(o.kind ? { kind: o.kind } : {}),
+      ...(o.brief ? { brief: o.brief } : {}),
+    })
+  }
+
   /** `recipient` names the delivery's endpoint when there is no `seq`: a send to several addresses shows each recipient only itself */
   protected envelope(row: MessageRow, seq?: number, recipient?: string): Envelope {
     const sender = this.byId(row.from_ep)
@@ -8375,6 +8994,7 @@ export class RelayCore {
       ...(row.require_reply === 1 ? { require_reply: true as const } : {}),
       ...(row.link_parent ? { link: { parent: row.link_parent } } : {}),
       ...(row.via ? { via: row.via } : kin),
+      ...(row.obj ? { obj: JSON.parse(row.obj) as NonNullable<Envelope["obj"]> } : {}),
     }
   }
 

@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_ask",
+  "title": "obj_ask",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "wait_s": {
+          "type": "number"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "ask": {
+          "$ref": "../types.schema.json#/$defs/ObjRecord"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "../types.schema.json#/$defs/ObjRecord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pending": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "held": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ask",
+        "message",
+        "answer",
+        "pending"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

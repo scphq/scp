@@ -1,0 +1,166 @@
+import { Database } from "bun:sqlite"
+import { expect, test } from "bun:test"
+import { RelayCore } from "./core"
+import type { ScopeActor } from "./protocol"
+
+const HUMAN: ScopeActor = { kind: "human", tty: true }
+
+let db: Database
+
+function setup(failOn?: () => boolean) {
+  db = new Database(":memory:")
+  const core = new RelayCore(
+    {
+      all: <T>(query: string, ...params: (string | number | null)[]) => {
+        if (failOn?.() && query.startsWith("INSERT INTO audit") && params.includes("scope_place")) throw new Error("disk full")
+        return db.query(query).all(...params) as T[]
+      },
+    },
+    { hash: (v) => v, transaction: (fn) => db.transaction(fn)() },
+  )
+  core.migrate()
+  return core
+}
+
+test("a claim that rolls back takes back the objectives events its grant mapping queued", () => {
+  let fail = false
+  const core = setup(() => fail)
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  core.objCall(HUMAN, "obj_space_create", { slug: "scp", key: "SCP" })
+  core.objCall(HUMAN, "obj_space_member", { space: "scp", principal: "local/lead", role: "member", tree: true })
+  const lane = core.objCall(HUMAN, "obj_create", { space: "scp", kind: "project", title: "lane", agent: "local/lead" }) as { id: string }
+  core.takeObjOutbox()
+  const { token } = core.grant({ kind: "endpoint", id: lead, auth: "session" }, { name: "w", objective: { item: lane.id, kind: "issue" } })
+  fail = true
+  expect(() => core.claim({ handle: "w", harness: "codex", grant: token } as never)).toThrow()
+  expect(core.takeObjOutbox()).toEqual({ deliveries: [], events: [], chats: [] })
+})
+
+test("an endpoint shows its objective only while it works on the open item", () => {
+  const core = setup()
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  core.objCall(HUMAN, "obj_space_create", { slug: "scp", key: "SCP" })
+  core.objCall(HUMAN, "obj_space_member", { space: "scp", principal: "local/lead", role: "member", tree: true })
+  const lane = core.objCall(HUMAN, "obj_create", { space: "scp", kind: "project", title: "lane", agent: "local/lead" }) as { id: string }
+  const { token } = core.grant({ kind: "endpoint", id: lead, auth: "session" }, { name: "w", objective: { item: lane.id, kind: "issue" } })
+  const w = core.claim({ handle: "w", harness: "codex", grant: token } as never).endpoint
+  expect(w.objective?.short_id).toBe("SCP-2")
+  core.objCall(HUMAN, "obj_update", { item: "SCP-2", set: { state: "done" } })
+  expect(core.whoami(w.id).objective).toBeUndefined()
+})
+
+test("an agent hibernated with a revive record reports its session and directory to objectives", () => {
+  const core = setup()
+  const lane = core.claim({ handle: "lane", harness: "codex" }).endpoint.id
+  const ref = JSON.stringify({ harness: "claude", session: "sess-1", cwd: "/work/lane", argv: ["claude", "--resume", "sess-1"] })
+  core.hibernate({ kind: "endpoint", id: lane, auth: "session" }, { wake: "revive", ref })
+  const state = (core as unknown as { objEndpoint(id: string): { harness: string; session: string | null; cwd: string | null } }).objEndpoint(lane)
+  expect(state).toMatchObject({ harness: "claude", session: "sess-1", cwd: "/work/lane" })
+})
+
+test("a provider's frames are delivered once by id, a status frame skips the scope decision, and a closed item clears the objective", () => {
+  const core = setup()
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  const obj = { space: "s", item: "it_1", seq: 1, type: "assigned" }
+  const frame = { id: "f1", from: null, to: lead, kind: "status" as const, text: "assigned", thread: "obj:it_1", via: "local/#obj.s.1", obj }
+  expect(core.objProviderMessage(frame)).toBe(true)
+  expect(core.objProviderMessage(frame)).toBe(false)
+  expect(core.takeObjOutbox().deliveries.length).toBe(1)
+  core.objSetObjective(lead, { item: "it_1", short_id: "S-1", address: "local/s/S-1" })
+  core.objClearObjective("it_1", "ep_other")
+  expect((db.query(`SELECT objective FROM endpoints WHERE id = ?`).get(lead) as { objective: string | null }).objective).not.toBeNull()
+  core.objClearObjective("it_1", null)
+  expect((db.query(`SELECT objective FROM endpoints WHERE id = ?`).get(lead) as { objective: string | null }).objective).toBeNull()
+})
+
+test("provider jobs wait for their time, back off on a retry and go once done; the provider cursor persists", () => {
+  const core = setup()
+  core.objJobAdd("obj_release", { agent: "ep_x", to: "none" }, 0)
+  const [job] = core.objJobsDue()
+  expect(job).toMatchObject({ kind: "obj_release", payload: { agent: "ep_x" }, attempts: 0 })
+  core.objJobDone(job!.id, true, job!.attempts)
+  expect(core.objJobsDue()).toEqual([])
+  core.objJobDone(job!.id, false, 1)
+  expect(db.query(`SELECT * FROM obj_host_jobs`).all()).toEqual([])
+  expect(core.objState("provider_cursor")).toBeNull()
+  core.objState("provider_cursor", "c9")
+  expect(core.objState("provider_cursor")).toBe("c9")
+})
+
+test("the principals a provider is given carry a group admin grant only while its group is the one it was granted on", () => {
+  const core = setup()
+  const main = core.claim({ handle: "main", harness: "codex" }).endpoint.id
+  core.claim({ handle: "x", harness: "codex" })
+  const asMain: ScopeActor = { kind: "endpoint", id: main, auth: "session" }
+  const adminOf = (handle: string) => core.objPrincipalRecords().find((r) => r.name === handle)?.admin_groups
+  core.group(asMain, { action: "create", name: "team" })
+  core.admin(HUMAN, { action: "grant", subject: "x", group: "team" })
+  expect(adminOf("x")).toEqual(["team"])
+  const before = core.objPrincipalStamp()
+  core.group(asMain, { action: "drop", name: "team" })
+  core.group(asMain, { action: "create", name: "team" })
+  expect(core.objPrincipalStamp()).not.toBe(before)
+  expect(adminOf("x")).toEqual([])
+})
+
+test("a provider message whose delivery fails is not marked handled, so its redelivery lands", () => {
+  let fail = false
+  db = new Database(":memory:")
+  const core = new RelayCore(
+    {
+      all: <T>(query: string, ...params: (string | number | null)[]) => {
+        if (fail && query.startsWith("INSERT INTO messages")) throw new Error("disk full")
+        return db.query(query).all(...params) as T[]
+      },
+    },
+    { hash: (v) => v, transaction: (fn) => db.transaction(fn)() },
+  )
+  core.migrate()
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  const frame = { id: "f1", from: null, to: lead, kind: "message" as const, text: "hello", thread: "obj:x", via: null, obj: null }
+  fail = true
+  expect(() => core.objProviderMessage(frame)).toThrow("disk full")
+  fail = false
+  expect(core.objProviderMessage(frame)).toBe(true)
+  expect(core.objProviderMessage(frame)).toBe(false)
+})
+
+test("unlinking an agent changes the principals a provider is given, so it is sent them again", () => {
+  const core = setup()
+  core.claim({ handle: "lead", harness: "codex" })
+  core.claim({ handle: "w", harness: "codex" })
+  const tty: ScopeActor = { kind: "human", tty: true }
+  core.adopt(tty, { endpoint: "w", parent: "lead" })
+  const linked = core.objPrincipalStamp()
+  core.unlink(tty, { endpoint: "w" })
+  expect(core.objPrincipalStamp()).not.toBe(linked)
+})
+
+test("replacing one admin grant with another changes the principals a provider is given", () => {
+  const core = setup()
+  core.claim({ handle: "adm", harness: "codex" })
+  core.claim({ handle: "a", harness: "codex" })
+  core.claim({ handle: "b", harness: "codex" })
+  core.admin(HUMAN, { action: "grant", subject: "adm", tree: "a" })
+  const before = core.objPrincipalStamp()
+  core.admin(HUMAN, { action: "revoke", subject: "adm", tree: "a" })
+  core.admin(HUMAN, { action: "grant", subject: "adm", tree: "b" })
+  expect(core.objPrincipalStamp()).not.toBe(before)
+})
+
+test("the generations of client_id keys expire with the host's copies, a day after they were set", () => {
+  db = new Database(":memory:")
+  const clock = { now: 1_800_000_000_000 }
+  const core = new RelayCore(
+    { all: <T>(query: string, ...params: (string | number | null)[]) => db.query(query).all(...params) as T[] },
+    { hash: (v) => v, transaction: (fn) => db.transaction(fn)(), now: () => clock.now },
+  )
+  core.migrate()
+  const first = core.objIdemGen("ep_a", "k1", true)
+  expect(first).not.toBe("")
+  expect(core.objIdemGen("ep_a", "k1")).toBe(first)
+  clock.now += 86_400_000 + 1
+  core.objIdemGen("ep_a", "k2", true)
+  expect(core.objIdemGen("ep_a", "k1")).toBe("")
+  expect(db.query("SELECT COUNT(*) AS n FROM obj_host_idem").get()).toEqual({ n: 1 })
+})

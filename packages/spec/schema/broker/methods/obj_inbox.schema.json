@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_inbox",
+  "title": "obj_inbox",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "unread": {
+          "type": "boolean"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "notifications": {
+          "type": "array",
+          "items": {
+            "$ref": "../types.schema.json#/$defs/ObjNotification"
+          }
+        },
+        "unread": {
+          "type": "integer"
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "principals": {
+          "$ref": "../types.schema.json#/$defs/ObjPrincipals"
+        }
+      },
+      "required": [
+        "notifications",
+        "unread",
+        "cursor",
+        "principals"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

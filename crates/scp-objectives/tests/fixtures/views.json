@@ -1,0 +1,2342 @@
+{
+  "obj_space_create": {
+    "id": "spc_0mxg2t1c00000a5199929bd0b",
+    "address": "local/scp",
+    "slug": "scp",
+    "key": "SCP",
+    "name": "SCP",
+    "description": "",
+    "access": "private",
+    "timezone": "UTC",
+    "cycles": {
+      "weeks": 2,
+      "starts_on": "2026-12-07",
+      "upcoming": 2,
+      "rollover": true
+    },
+    "settings": {
+      "agents_edit": "own",
+      "notify_ancestors": true,
+      "update_stale_days": 14,
+      "default_state": "backlog",
+      "triage_state": "triage",
+      "repo": null,
+      "fleet": true,
+      "chat_retention_days": 30,
+      "pr_source": null
+    },
+    "role": "admin",
+    "counts": {
+      "items": 0,
+      "open": 0
+    },
+    "seq": 1,
+    "states": [
+      {
+        "id": "triage",
+        "name": "Triage",
+        "category": "triage",
+        "color": "#fc7840",
+        "position": 0,
+        "needs_human": true
+      },
+      {
+        "id": "backlog",
+        "name": "Backlog",
+        "category": "backlog",
+        "color": "#bec2c8",
+        "position": 1,
+        "needs_human": false
+      },
+      {
+        "id": "todo",
+        "name": "Todo",
+        "category": "unstarted",
+        "color": "#e2e2e2",
+        "position": 2,
+        "needs_human": false
+      },
+      {
+        "id": "in_progress",
+        "name": "In Progress",
+        "category": "started",
+        "color": "#f2c94c",
+        "position": 3,
+        "needs_human": false
+      },
+      {
+        "id": "in_review",
+        "name": "In Review",
+        "category": "started",
+        "color": "#0f783c",
+        "position": 4,
+        "needs_human": true
+      },
+      {
+        "id": "blocked",
+        "name": "Blocked",
+        "category": "started",
+        "color": "#eb5757",
+        "position": 5,
+        "needs_human": true
+      },
+      {
+        "id": "done",
+        "name": "Done",
+        "category": "completed",
+        "color": "#5e6ad2",
+        "position": 6,
+        "needs_human": false
+      },
+      {
+        "id": "canceled",
+        "name": "Canceled",
+        "category": "canceled",
+        "color": "#95a2b3",
+        "position": 7,
+        "needs_human": false
+      }
+    ],
+    "labels": [],
+    "current_cycle": {
+      "id": "cyc_0mxg2t1c00002010f0d646b31",
+      "space": "local/scp",
+      "number": 1,
+      "name": null,
+      "starts_on": "2026-12-07",
+      "ends_on": "2026-12-20",
+      "status": "current",
+      "rollup": {
+        "issues": 0,
+        "completed": 0,
+        "started": 0,
+        "canceled": 0,
+        "points": 0,
+        "points_completed": 0,
+        "points_started": 0,
+        "points_canceled": 0,
+        "progress": 0,
+        "scope_added": 0,
+        "history": [
+          {
+            "date": "2026-12-07",
+            "points": 0,
+            "points_completed": 0,
+            "points_started": 0
+          },
+          {
+            "date": "2026-12-08",
+            "points": 0,
+            "points_completed": 0,
+            "points_started": 0
+          },
+          {
+            "date": "2026-12-09",
+            "points": 0,
+            "points_completed": 0,
+            "points_started": 0
+          }
+        ]
+      },
+      "completed_at": null,
+      "created_by": "system",
+      "created_at": "2026-12-09T12:00:00.000Z",
+      "updated_at": "2026-12-09T12:00:00.000Z",
+      "archived_at": null
+    },
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "created_by": "ep_human",
+    "archived_at": null,
+    "members": []
+  },
+  "obj_space_member": {
+    "id": "spc_0mxg2t1c00000a5199929bd0b",
+    "address": "local/scp",
+    "slug": "scp",
+    "key": "SCP",
+    "name": "SCP",
+    "description": "",
+    "access": "private",
+    "timezone": "UTC",
+    "cycles": {
+      "weeks": 2,
+      "starts_on": "2026-12-07",
+      "upcoming": 2,
+      "rollover": true
+    },
+    "settings": {
+      "agents_edit": "own",
+      "notify_ancestors": true,
+      "update_stale_days": 14,
+      "default_state": "backlog",
+      "triage_state": "triage",
+      "repo": null,
+      "fleet": true,
+      "chat_retention_days": 30,
+      "pr_source": null
+    },
+    "role": "admin",
+    "counts": {
+      "items": 0,
+      "open": 0
+    },
+    "seq": 2,
+    "states": [
+      {
+        "id": "triage",
+        "name": "Triage",
+        "category": "triage",
+        "color": "#fc7840",
+        "position": 0,
+        "needs_human": true
+      },
+      {
+        "id": "backlog",
+        "name": "Backlog",
+        "category": "backlog",
+        "color": "#bec2c8",
+        "position": 1,
+        "needs_human": false
+      },
+      {
+        "id": "todo",
+        "name": "Todo",
+        "category": "unstarted",
+        "color": "#e2e2e2",
+        "position": 2,
+        "needs_human": false
+      },
+      {
+        "id": "in_progress",
+        "name": "In Progress",
+        "category": "started",
+        "color": "#f2c94c",
+        "position": 3,
+        "needs_human": false
+      },
+      {
+        "id": "in_review",
+        "name": "In Review",
+        "category": "started",
+        "color": "#0f783c",
+        "position": 4,
+        "needs_human": true
+      },
+      {
+        "id": "blocked",
+        "name": "Blocked",
+        "category": "started",
+        "color": "#eb5757",
+        "position": 5,
+        "needs_human": true
+      },
+      {
+        "id": "done",
+        "name": "Done",
+        "category": "completed",
+        "color": "#5e6ad2",
+        "position": 6,
+        "needs_human": false
+      },
+      {
+        "id": "canceled",
+        "name": "Canceled",
+        "category": "canceled",
+        "color": "#95a2b3",
+        "position": 7,
+        "needs_human": false
+      }
+    ],
+    "labels": [],
+    "current_cycle": {
+      "id": "cyc_0mxg2t1c00002010f0d646b31",
+      "space": "local/scp",
+      "number": 1,
+      "name": null,
+      "starts_on": "2026-12-07",
+      "ends_on": "2026-12-20",
+      "status": "current",
+      "rollup": {
+        "issues": 0,
+        "completed": 0,
+        "started": 0,
+        "canceled": 0,
+        "points": 0,
+        "points_completed": 0,
+        "points_started": 0,
+        "points_canceled": 0,
+        "progress": 0,
+        "scope_added": 0,
+        "history": [
+          {
+            "date": "2026-12-07",
+            "points": 0,
+            "points_completed": 0,
+            "points_started": 0
+          },
+          {
+            "date": "2026-12-08",
+            "points": 0,
+            "points_completed": 0,
+            "points_started": 0
+          },
+          {
+            "date": "2026-12-09",
+            "points": 0,
+            "points_completed": 0,
+            "points_started": 0
+          }
+        ]
+      },
+      "completed_at": null,
+      "created_by": "system",
+      "created_at": "2026-12-09T12:00:00.000Z",
+      "updated_at": "2026-12-09T12:00:00.000Z",
+      "archived_at": null
+    },
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "created_by": "ep_human",
+    "archived_at": null,
+    "members": [
+      {
+        "principal": "ep_lane",
+        "role": "member",
+        "tree": false,
+        "added_by": "ep_human",
+        "added_at": "2026-12-09T12:00:00.000Z"
+      }
+    ]
+  },
+  "label": {
+    "id": "lbl_0mxg2t1c000060b8eac92c06d",
+    "space": "local/scp",
+    "name": "rust",
+    "color": "#dea584",
+    "parent": null,
+    "created_by": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:00:00.000Z",
+    "archived_at": null
+  },
+  "obj_create": {
+    "id": "obj_0mxg2t1c0000d1a07a0722f09",
+    "kind": "issue",
+    "space": "local/scp",
+    "number": 3,
+    "short_id": "SCP-3",
+    "address": "local/scp/SCP-3",
+    "slug": null,
+    "title": "Port the engine",
+    "state": "backlog",
+    "status": null,
+    "state_category": "backlog",
+    "priority": 2,
+    "estimate": 3,
+    "due": "2026-12-20",
+    "start_on": null,
+    "target_on": null,
+    "labels": [
+      "lbl_0mxg2t1c000060b8eac92c06d"
+    ],
+    "owner": "ep_human",
+    "agent": "ep_lane",
+    "parent": "obj_0mxg2t1c00008f69299e12570",
+    "project": "obj_0mxg2t1c00008f69299e12570",
+    "cycle": null,
+    "milestone": null,
+    "rank": "i0000",
+    "ext_key": null,
+    "last_agent": null,
+    "health": null,
+    "health_at": null,
+    "health_stale": false,
+    "overdue": false,
+    "rollup": null,
+    "subscribers": 2,
+    "subscribed": true,
+    "blocked": false,
+    "relations_count": 0,
+    "comments_count": 0,
+    "links_count": 0,
+    "creator": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:00:00.000Z",
+    "started_at": null,
+    "completed_at": null,
+    "canceled_at": null,
+    "archived_at": null,
+    "version": 1,
+    "body": ""
+  },
+  "obj_update": {
+    "id": "obj_0mxg2t1c0000d1a07a0722f09",
+    "kind": "issue",
+    "space": "local/scp",
+    "number": 3,
+    "short_id": "SCP-3",
+    "address": "local/scp/SCP-3",
+    "slug": null,
+    "title": "Port the engine",
+    "state": "in_progress",
+    "status": null,
+    "state_category": "started",
+    "priority": 2,
+    "estimate": 3,
+    "due": "2026-12-20",
+    "start_on": null,
+    "target_on": null,
+    "labels": [
+      "lbl_0mxg2t1c000060b8eac92c06d"
+    ],
+    "owner": "ep_human",
+    "agent": "ep_lane",
+    "parent": "obj_0mxg2t1c00008f69299e12570",
+    "project": "obj_0mxg2t1c00008f69299e12570",
+    "cycle": null,
+    "milestone": null,
+    "rank": "i0000",
+    "ext_key": null,
+    "last_agent": null,
+    "health": null,
+    "health_at": null,
+    "health_stale": false,
+    "overdue": false,
+    "rollup": null,
+    "subscribers": 2,
+    "subscribed": true,
+    "blocked": false,
+    "relations_count": 0,
+    "comments_count": 0,
+    "links_count": 0,
+    "creator": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:00:00.000Z",
+    "started_at": "2026-12-09T12:00:00.000Z",
+    "completed_at": null,
+    "canceled_at": null,
+    "archived_at": null,
+    "version": 2,
+    "body": ""
+  },
+  "comment": {
+    "id": "cmt_0mxg2t1c00016bd970c526e46",
+    "type": "comment",
+    "kind": "question",
+    "item": "obj_0mxg2t1c0000d1a07a0722f09",
+    "author": "ep_lane",
+    "body": "Which store first?",
+    "reply_to": null,
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "edited_at": null,
+    "deleted_at": null
+  },
+  "relation": {
+    "id": "rel_0mxg2t1c00019e9a600c1ecfb",
+    "relation": "blocks",
+    "from": "obj_0mxg2t1c00012cdfb475bf6f3",
+    "to": "obj_0mxg2t1c0000d1a07a0722f09",
+    "from_short_id": "SCP-4",
+    "to_short_id": "SCP-3",
+    "created_by": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z"
+  },
+  "link": {
+    "id": "lnk_0mxg2t1c0001d8d08131d52c5",
+    "item": "obj_0mxg2t1c0000d1a07a0722f09",
+    "url": "https://github.com/scphq/scp/pull/1",
+    "kind": "other",
+    "title": "PR",
+    "meta": {},
+    "created_by": "ep_lane",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:00:00.000Z"
+  },
+  "update": {
+    "id": "upd_0mxg2t1c00020116717331824",
+    "type": "update",
+    "space": "local/scp",
+    "item": "obj_0mxg2t1c00008f69299e12570",
+    "health": "on_track",
+    "body": "on track",
+    "author": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "edited_at": null,
+    "archived_at": null
+  },
+  "obj_get": {
+    "id": "obj_0mxg2t1c0000d1a07a0722f09",
+    "kind": "issue",
+    "space": "local/scp",
+    "number": 3,
+    "short_id": "SCP-3",
+    "address": "local/scp/SCP-3",
+    "slug": null,
+    "title": "Port the engine",
+    "state": "in_progress",
+    "status": null,
+    "state_category": "started",
+    "priority": 2,
+    "estimate": 3,
+    "due": "2026-12-20",
+    "start_on": null,
+    "target_on": null,
+    "labels": [
+      "lbl_0mxg2t1c000060b8eac92c06d"
+    ],
+    "owner": "ep_human",
+    "agent": "ep_lane",
+    "parent": "obj_0mxg2t1c00008f69299e12570",
+    "project": "obj_0mxg2t1c00008f69299e12570",
+    "cycle": null,
+    "milestone": null,
+    "rank": "i0000",
+    "ext_key": null,
+    "last_agent": null,
+    "health": null,
+    "health_at": null,
+    "health_stale": false,
+    "overdue": false,
+    "rollup": null,
+    "subscribers": 2,
+    "subscribed": true,
+    "blocked": true,
+    "relations_count": 1,
+    "comments_count": 1,
+    "links_count": 1,
+    "creator": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:00:00.000Z",
+    "started_at": "2026-12-09T12:00:00.000Z",
+    "completed_at": null,
+    "canceled_at": null,
+    "archived_at": null,
+    "version": 2,
+    "body": "",
+    "children": {
+      "items": [],
+      "cursor": null,
+      "total": null,
+      "principals": {}
+    },
+    "comments": {
+      "records": [
+        {
+          "id": "cmt_0mxg2t1c00016bd970c526e46",
+          "type": "comment",
+          "kind": "question",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "author": "ep_lane",
+          "body": "Which store first?",
+          "reply_to": null,
+          "created_at": "2026-12-09T12:00:00.000Z",
+          "edited_at": null,
+          "deleted_at": null
+        }
+      ],
+      "cursor": null
+    },
+    "relations": {
+      "records": [
+        {
+          "id": "rel_0mxg2t1c00019e9a600c1ecfb",
+          "relation": "blocked_by",
+          "from": "obj_0mxg2t1c00012cdfb475bf6f3",
+          "to": "obj_0mxg2t1c0000d1a07a0722f09",
+          "from_short_id": "SCP-4",
+          "to_short_id": "SCP-3",
+          "created_by": "ep_human",
+          "created_at": "2026-12-09T12:00:00.000Z"
+        }
+      ],
+      "cursor": null
+    },
+    "links": {
+      "records": [
+        {
+          "id": "lnk_0mxg2t1c0001d8d08131d52c5",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "url": "https://github.com/scphq/scp/pull/1",
+          "kind": "other",
+          "title": "PR",
+          "meta": {},
+          "created_by": "ep_lane",
+          "created_at": "2026-12-09T12:00:00.000Z",
+          "updated_at": "2026-12-09T12:00:00.000Z"
+        }
+      ],
+      "cursor": null
+    },
+    "updates": {
+      "records": [],
+      "cursor": null
+    },
+    "events": {
+      "events": [
+        {
+          "id": "evt_0mxg2t1c0000e4d5d4446a93b",
+          "space": "local/scp",
+          "seq": 7,
+          "at": "2026-12-09T12:00:00.000Z",
+          "actor": "ep_human",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "type": "created",
+          "changes": null,
+          "record": null,
+          "summary": "created issue Port the engine"
+        },
+        {
+          "id": "evt_0mxg2t1c000107d68f7c5f5e8",
+          "space": "local/scp",
+          "seq": 8,
+          "at": "2026-12-09T12:00:00.000Z",
+          "actor": "ep_human",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "type": "assigned",
+          "changes": {
+            "agent": {
+              "from": null,
+              "to": "ep_lane"
+            }
+          },
+          "record": null,
+          "summary": "assigned to local/lane"
+        },
+        {
+          "id": "evt_0mxg2t1c0001446494b28ffa9",
+          "space": "local/scp",
+          "seq": 10,
+          "at": "2026-12-09T12:00:00.000Z",
+          "actor": "ep_human",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "type": "state",
+          "changes": {
+            "state": {
+              "from": "backlog",
+              "to": "in_progress"
+            }
+          },
+          "record": null,
+          "summary": "moved to In Progress"
+        },
+        {
+          "id": "evt_0mxg2t1c00017134499e2cd5b",
+          "space": "local/scp",
+          "seq": 11,
+          "at": "2026-12-09T12:00:00.000Z",
+          "actor": "ep_lane",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "type": "commented",
+          "changes": null,
+          "record": {
+            "type": "comment",
+            "id": "cmt_0mxg2t1c00016bd970c526e46"
+          },
+          "summary": "commented: Which store first?"
+        },
+        {
+          "id": "evt_0mxg2t1c0001ba663344df3f0",
+          "space": "local/scp",
+          "seq": 13,
+          "at": "2026-12-09T12:00:00.000Z",
+          "actor": "ep_human",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "type": "related",
+          "changes": {
+            "relation": {
+              "from": null,
+              "to": {
+                "type": "blocks",
+                "from": "obj_0mxg2t1c00012cdfb475bf6f3"
+              }
+            }
+          },
+          "record": {
+            "type": "relation",
+            "id": "rel_0mxg2t1c00019e9a600c1ecfb"
+          },
+          "summary": "blocked by SCP-4"
+        },
+        {
+          "id": "evt_0mxg2t1c0001eb5ca86290c78",
+          "space": "local/scp",
+          "seq": 14,
+          "at": "2026-12-09T12:00:00.000Z",
+          "actor": "ep_lane",
+          "item": "obj_0mxg2t1c0000d1a07a0722f09",
+          "type": "linked",
+          "changes": {
+            "link": {
+              "from": null,
+              "to": {
+                "url": "https://github.com/scphq/scp/pull/1",
+                "kind": "other"
+              }
+            }
+          },
+          "record": {
+            "type": "link",
+            "id": "lnk_0mxg2t1c0001d8d08131d52c5"
+          },
+          "summary": "linked other PR"
+        }
+      ],
+      "cursor": null
+    },
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      },
+      "ep_lane": {
+        "id": "ep_lane",
+        "kind": "agent",
+        "address": "local/lane",
+        "name": "lane"
+      }
+    }
+  },
+  "obj_get_project": {
+    "id": "obj_0mxg2t1c00008f69299e12570",
+    "kind": "project",
+    "space": "local/scp",
+    "number": 1,
+    "short_id": "SCP-1",
+    "address": "local/scp/SCP-1",
+    "slug": "objectives",
+    "title": "Objectives",
+    "state": null,
+    "status": "planned",
+    "state_category": "unstarted",
+    "priority": 0,
+    "estimate": null,
+    "due": null,
+    "start_on": null,
+    "target_on": "2027-01-31",
+    "labels": [],
+    "owner": "ep_human",
+    "agent": null,
+    "parent": null,
+    "project": null,
+    "cycle": null,
+    "milestone": null,
+    "rank": "i0000",
+    "ext_key": null,
+    "last_agent": null,
+    "health": "on_track",
+    "health_at": "2026-12-09T12:00:00.000Z",
+    "health_stale": false,
+    "overdue": false,
+    "rollup": {
+      "issues": 2,
+      "completed": 0,
+      "started": 1,
+      "canceled": 0,
+      "points": 4,
+      "points_completed": 0,
+      "points_started": 3,
+      "points_canceled": 0,
+      "progress": 0
+    },
+    "subscribers": 1,
+    "subscribed": true,
+    "blocked": false,
+    "relations_count": 0,
+    "comments_count": 0,
+    "links_count": 0,
+    "creator": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:00:00.000Z",
+    "started_at": null,
+    "completed_at": null,
+    "canceled_at": null,
+    "archived_at": null,
+    "version": 3,
+    "body": "",
+    "members": [],
+    "initiatives": [
+      "obj_0mxg2t1c0000ab452371bf438"
+    ],
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      }
+    }
+  },
+  "obj_get_initiative": {
+    "id": "obj_0mxg2t1c0000ab452371bf438",
+    "kind": "initiative",
+    "space": "local/scp",
+    "number": 2,
+    "short_id": "SCP-2",
+    "address": "local/scp/SCP-2",
+    "slug": null,
+    "title": "Protocol 1.2",
+    "state": null,
+    "status": "planned",
+    "state_category": "unstarted",
+    "priority": 0,
+    "estimate": null,
+    "due": null,
+    "start_on": null,
+    "target_on": null,
+    "labels": [],
+    "owner": "ep_human",
+    "agent": null,
+    "parent": null,
+    "project": null,
+    "cycle": null,
+    "milestone": null,
+    "rank": "i0001",
+    "ext_key": null,
+    "last_agent": null,
+    "health": "on_track",
+    "health_at": "2026-12-09T12:00:00.000Z",
+    "health_stale": false,
+    "overdue": false,
+    "rollup": {
+      "issues": 2,
+      "completed": 0,
+      "started": 1,
+      "canceled": 0,
+      "points": 4,
+      "points_completed": 0,
+      "points_started": 3,
+      "points_canceled": 0,
+      "progress": 0
+    },
+    "subscribers": 1,
+    "subscribed": true,
+    "blocked": false,
+    "relations_count": 0,
+    "comments_count": 0,
+    "links_count": 0,
+    "creator": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:00:00.000Z",
+    "started_at": null,
+    "completed_at": null,
+    "canceled_at": null,
+    "archived_at": null,
+    "version": 1,
+    "body": "",
+    "projects": [
+      "obj_0mxg2t1c00008f69299e12570"
+    ],
+    "hidden_projects": 0,
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      }
+    }
+  },
+  "obj_items": {
+    "items": [
+      {
+        "id": "obj_0mxg2t1c0000d1a07a0722f09",
+        "kind": "issue",
+        "space": "local/scp",
+        "number": 3,
+        "short_id": "SCP-3",
+        "address": "local/scp/SCP-3",
+        "slug": null,
+        "title": "Port the engine",
+        "state": "in_progress",
+        "status": null,
+        "state_category": "started",
+        "priority": 2,
+        "estimate": 3,
+        "due": "2026-12-20",
+        "start_on": null,
+        "target_on": null,
+        "labels": [
+          "lbl_0mxg2t1c000060b8eac92c06d"
+        ],
+        "owner": "ep_human",
+        "agent": "ep_lane",
+        "parent": "obj_0mxg2t1c00008f69299e12570",
+        "project": "obj_0mxg2t1c00008f69299e12570",
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0000",
+        "ext_key": null,
+        "last_agent": null,
+        "health": null,
+        "health_at": null,
+        "health_stale": false,
+        "overdue": false,
+        "rollup": null,
+        "subscribers": 2,
+        "subscribed": true,
+        "blocked": true,
+        "relations_count": 1,
+        "comments_count": 1,
+        "links_count": 1,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "started_at": "2026-12-09T12:00:00.000Z",
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 2,
+        "excerpt": ""
+      },
+      {
+        "id": "obj_0mxg2t1c00008f69299e12570",
+        "kind": "project",
+        "space": "local/scp",
+        "number": 1,
+        "short_id": "SCP-1",
+        "address": "local/scp/SCP-1",
+        "slug": "objectives",
+        "title": "Objectives",
+        "state": null,
+        "status": "planned",
+        "state_category": "unstarted",
+        "priority": 0,
+        "estimate": null,
+        "due": null,
+        "start_on": null,
+        "target_on": "2027-01-31",
+        "labels": [],
+        "owner": "ep_human",
+        "agent": null,
+        "parent": null,
+        "project": null,
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0000",
+        "ext_key": null,
+        "last_agent": null,
+        "health": "on_track",
+        "health_at": "2026-12-09T12:00:00.000Z",
+        "health_stale": false,
+        "overdue": false,
+        "rollup": {
+          "issues": 2,
+          "completed": 0,
+          "started": 1,
+          "canceled": 0,
+          "points": 4,
+          "points_completed": 0,
+          "points_started": 3,
+          "points_canceled": 0,
+          "progress": 0
+        },
+        "subscribers": 1,
+        "subscribed": true,
+        "blocked": false,
+        "relations_count": 0,
+        "comments_count": 0,
+        "links_count": 0,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "started_at": null,
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 3,
+        "excerpt": "",
+        "members": [],
+        "initiatives": [
+          "obj_0mxg2t1c0000ab452371bf438"
+        ]
+      },
+      {
+        "id": "obj_0mxg2t1c0000ab452371bf438",
+        "kind": "initiative",
+        "space": "local/scp",
+        "number": 2,
+        "short_id": "SCP-2",
+        "address": "local/scp/SCP-2",
+        "slug": null,
+        "title": "Protocol 1.2",
+        "state": null,
+        "status": "planned",
+        "state_category": "unstarted",
+        "priority": 0,
+        "estimate": null,
+        "due": null,
+        "start_on": null,
+        "target_on": null,
+        "labels": [],
+        "owner": "ep_human",
+        "agent": null,
+        "parent": null,
+        "project": null,
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0001",
+        "ext_key": null,
+        "last_agent": null,
+        "health": "on_track",
+        "health_at": "2026-12-09T12:00:00.000Z",
+        "health_stale": false,
+        "overdue": false,
+        "rollup": {
+          "issues": 2,
+          "completed": 0,
+          "started": 1,
+          "canceled": 0,
+          "points": 4,
+          "points_completed": 0,
+          "points_started": 3,
+          "points_canceled": 0,
+          "progress": 0
+        },
+        "subscribers": 1,
+        "subscribed": true,
+        "blocked": false,
+        "relations_count": 0,
+        "comments_count": 0,
+        "links_count": 0,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "started_at": null,
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 1,
+        "excerpt": "",
+        "projects": [
+          "obj_0mxg2t1c00008f69299e12570"
+        ],
+        "hidden_projects": 0
+      },
+      {
+        "id": "obj_0mxg2t1c00012cdfb475bf6f3",
+        "kind": "issue",
+        "space": "local/scp",
+        "number": 4,
+        "short_id": "SCP-4",
+        "address": "local/scp/SCP-4",
+        "slug": null,
+        "title": "Blocker",
+        "state": "backlog",
+        "status": null,
+        "state_category": "backlog",
+        "priority": 0,
+        "estimate": null,
+        "due": null,
+        "start_on": null,
+        "target_on": null,
+        "labels": [],
+        "owner": "ep_human",
+        "agent": null,
+        "parent": "obj_0mxg2t1c00008f69299e12570",
+        "project": "obj_0mxg2t1c00008f69299e12570",
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0001",
+        "ext_key": null,
+        "last_agent": null,
+        "health": null,
+        "health_at": null,
+        "health_stale": false,
+        "overdue": false,
+        "rollup": null,
+        "subscribers": 1,
+        "subscribed": true,
+        "blocked": false,
+        "relations_count": 1,
+        "comments_count": 0,
+        "links_count": 0,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "started_at": null,
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 1,
+        "excerpt": ""
+      }
+    ],
+    "cursor": null,
+    "total": 4,
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      },
+      "ep_lane": {
+        "id": "ep_lane",
+        "kind": "agent",
+        "address": "local/lane",
+        "name": "lane"
+      }
+    }
+  },
+  "obj_items_decisions": {
+    "items": [
+      {
+        "id": "obj_0mxg2t1c0000d1a07a0722f09",
+        "kind": "issue",
+        "space": "local/scp",
+        "number": 3,
+        "short_id": "SCP-3",
+        "address": "local/scp/SCP-3",
+        "slug": null,
+        "title": "Port the engine",
+        "state": "in_progress",
+        "status": null,
+        "state_category": "started",
+        "priority": 2,
+        "estimate": 3,
+        "due": "2026-12-20",
+        "start_on": null,
+        "target_on": null,
+        "labels": [
+          "lbl_0mxg2t1c000060b8eac92c06d"
+        ],
+        "owner": "ep_human",
+        "agent": "ep_lane",
+        "parent": "obj_0mxg2t1c00008f69299e12570",
+        "project": "obj_0mxg2t1c00008f69299e12570",
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0000",
+        "ext_key": null,
+        "last_agent": null,
+        "health": null,
+        "health_at": null,
+        "health_stale": false,
+        "overdue": false,
+        "rollup": null,
+        "subscribers": 2,
+        "subscribed": true,
+        "blocked": true,
+        "relations_count": 1,
+        "comments_count": 1,
+        "links_count": 1,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "started_at": "2026-12-09T12:00:00.000Z",
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 2,
+        "excerpt": "",
+        "decision_reason": "blocked"
+      }
+    ],
+    "cursor": null,
+    "total": null,
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      },
+      "ep_lane": {
+        "id": "ep_lane",
+        "kind": "agent",
+        "address": "local/lane",
+        "name": "lane"
+      }
+    }
+  },
+  "obj_spaces": {
+    "spaces": [
+      {
+        "id": "spc_0mxg2t1c00000a5199929bd0b",
+        "address": "local/scp",
+        "slug": "scp",
+        "key": "SCP",
+        "name": "SCP",
+        "description": "",
+        "access": "private",
+        "timezone": "UTC",
+        "cycles": {
+          "weeks": 2,
+          "starts_on": "2026-12-07",
+          "upcoming": 2,
+          "rollover": true
+        },
+        "settings": {
+          "agents_edit": "own",
+          "notify_ancestors": true,
+          "update_stale_days": 14,
+          "default_state": "backlog",
+          "triage_state": "triage",
+          "repo": null,
+          "fleet": true,
+          "chat_retention_days": 30,
+          "pr_source": null
+        },
+        "role": "admin",
+        "counts": {
+          "items": 4,
+          "open": 4
+        },
+        "seq": 15,
+        "states": [
+          {
+            "id": "triage",
+            "name": "Triage",
+            "category": "triage",
+            "color": "#fc7840",
+            "position": 0,
+            "needs_human": true
+          },
+          {
+            "id": "backlog",
+            "name": "Backlog",
+            "category": "backlog",
+            "color": "#bec2c8",
+            "position": 1,
+            "needs_human": false
+          },
+          {
+            "id": "todo",
+            "name": "Todo",
+            "category": "unstarted",
+            "color": "#e2e2e2",
+            "position": 2,
+            "needs_human": false
+          },
+          {
+            "id": "in_progress",
+            "name": "In Progress",
+            "category": "started",
+            "color": "#f2c94c",
+            "position": 3,
+            "needs_human": false
+          },
+          {
+            "id": "in_review",
+            "name": "In Review",
+            "category": "started",
+            "color": "#0f783c",
+            "position": 4,
+            "needs_human": true
+          },
+          {
+            "id": "blocked",
+            "name": "Blocked",
+            "category": "started",
+            "color": "#eb5757",
+            "position": 5,
+            "needs_human": true
+          },
+          {
+            "id": "done",
+            "name": "Done",
+            "category": "completed",
+            "color": "#5e6ad2",
+            "position": 6,
+            "needs_human": false
+          },
+          {
+            "id": "canceled",
+            "name": "Canceled",
+            "category": "canceled",
+            "color": "#95a2b3",
+            "position": 7,
+            "needs_human": false
+          }
+        ],
+        "labels": [
+          {
+            "id": "lbl_0mxg2t1c000060b8eac92c06d",
+            "space": "local/scp",
+            "name": "rust",
+            "color": "#dea584",
+            "parent": null,
+            "created_by": "ep_human",
+            "created_at": "2026-12-09T12:00:00.000Z",
+            "updated_at": "2026-12-09T12:00:00.000Z",
+            "archived_at": null
+          }
+        ],
+        "current_cycle": {
+          "id": "cyc_0mxg2t1c00002010f0d646b31",
+          "space": "local/scp",
+          "number": 1,
+          "name": null,
+          "starts_on": "2026-12-07",
+          "ends_on": "2026-12-20",
+          "status": "current",
+          "rollup": {
+            "issues": 0,
+            "completed": 0,
+            "started": 0,
+            "canceled": 0,
+            "points": 0,
+            "points_completed": 0,
+            "points_started": 0,
+            "points_canceled": 0,
+            "progress": 0,
+            "scope_added": 0,
+            "history": [
+              {
+                "date": "2026-12-07",
+                "points": 0,
+                "points_completed": 0,
+                "points_started": 0
+              },
+              {
+                "date": "2026-12-08",
+                "points": 0,
+                "points_completed": 0,
+                "points_started": 0
+              },
+              {
+                "date": "2026-12-09",
+                "points": 0,
+                "points_completed": 0,
+                "points_started": 0
+              }
+            ]
+          },
+          "completed_at": null,
+          "created_by": "system",
+          "created_at": "2026-12-09T12:00:00.000Z",
+          "updated_at": "2026-12-09T12:00:00.000Z",
+          "archived_at": null
+        },
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "created_by": "ep_human",
+        "archived_at": null,
+        "members": [
+          {
+            "principal": "ep_lane",
+            "role": "member",
+            "tree": false,
+            "added_by": "ep_human",
+            "added_at": "2026-12-09T12:00:00.000Z"
+          }
+        ]
+      }
+    ],
+    "principals": {
+      "ep_lane": {
+        "id": "ep_lane",
+        "kind": "agent",
+        "address": "local/lane",
+        "name": "lane"
+      },
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      }
+    }
+  },
+  "states": {
+    "records": [
+      {
+        "id": "triage",
+        "name": "Triage",
+        "category": "triage",
+        "color": "#fc7840",
+        "position": 0,
+        "needs_human": true
+      },
+      {
+        "id": "backlog",
+        "name": "Backlog",
+        "category": "backlog",
+        "color": "#bec2c8",
+        "position": 1,
+        "needs_human": false
+      },
+      {
+        "id": "todo",
+        "name": "Todo",
+        "category": "unstarted",
+        "color": "#e2e2e2",
+        "position": 2,
+        "needs_human": false
+      },
+      {
+        "id": "in_progress",
+        "name": "In Progress",
+        "category": "started",
+        "color": "#f2c94c",
+        "position": 3,
+        "needs_human": false
+      },
+      {
+        "id": "in_review",
+        "name": "In Review",
+        "category": "started",
+        "color": "#0f783c",
+        "position": 4,
+        "needs_human": true
+      },
+      {
+        "id": "blocked",
+        "name": "Blocked",
+        "category": "started",
+        "color": "#eb5757",
+        "position": 5,
+        "needs_human": true
+      },
+      {
+        "id": "done",
+        "name": "Done",
+        "category": "completed",
+        "color": "#5e6ad2",
+        "position": 6,
+        "needs_human": false
+      },
+      {
+        "id": "canceled",
+        "name": "Canceled",
+        "category": "canceled",
+        "color": "#95a2b3",
+        "position": 7,
+        "needs_human": false
+      }
+    ],
+    "cursor": null,
+    "principals": {}
+  },
+  "labels": {
+    "records": [
+      {
+        "id": "lbl_0mxg2t1c000060b8eac92c06d",
+        "space": "local/scp",
+        "name": "rust",
+        "color": "#dea584",
+        "parent": null,
+        "created_by": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "archived_at": null
+      }
+    ],
+    "cursor": null,
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      }
+    }
+  },
+  "cycles": {
+    "records": [
+      {
+        "id": "cyc_0mxg2t1c00002010f0d646b31",
+        "space": "local/scp",
+        "number": 1,
+        "name": null,
+        "starts_on": "2026-12-07",
+        "ends_on": "2026-12-20",
+        "status": "current",
+        "rollup": {
+          "issues": 0,
+          "completed": 0,
+          "started": 0,
+          "canceled": 0,
+          "points": 0,
+          "points_completed": 0,
+          "points_started": 0,
+          "points_canceled": 0,
+          "progress": 0,
+          "scope_added": 0,
+          "history": [
+            {
+              "date": "2026-12-07",
+              "points": 0,
+              "points_completed": 0,
+              "points_started": 0
+            },
+            {
+              "date": "2026-12-08",
+              "points": 0,
+              "points_completed": 0,
+              "points_started": 0
+            },
+            {
+              "date": "2026-12-09",
+              "points": 0,
+              "points_completed": 0,
+              "points_started": 0
+            }
+          ]
+        },
+        "completed_at": null,
+        "created_by": "system",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "archived_at": null
+      },
+      {
+        "id": "cyc_0mxg2t1c000032ccae1545af8",
+        "space": "local/scp",
+        "number": 2,
+        "name": null,
+        "starts_on": "2026-12-21",
+        "ends_on": "2027-01-03",
+        "status": "upcoming",
+        "rollup": {
+          "issues": 0,
+          "completed": 0,
+          "started": 0,
+          "canceled": 0,
+          "points": 0,
+          "points_completed": 0,
+          "points_started": 0,
+          "points_canceled": 0,
+          "progress": 0,
+          "scope_added": 0,
+          "history": []
+        },
+        "completed_at": null,
+        "created_by": "system",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "archived_at": null
+      },
+      {
+        "id": "cyc_0mxg2t1c00004e987ec92c8d7",
+        "space": "local/scp",
+        "number": 3,
+        "name": null,
+        "starts_on": "2027-01-04",
+        "ends_on": "2027-01-17",
+        "status": "upcoming",
+        "rollup": {
+          "issues": 0,
+          "completed": 0,
+          "started": 0,
+          "canceled": 0,
+          "points": 0,
+          "points_completed": 0,
+          "points_started": 0,
+          "points_canceled": 0,
+          "progress": 0,
+          "scope_added": 0,
+          "history": []
+        },
+        "completed_at": null,
+        "created_by": "system",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "archived_at": null
+      }
+    ],
+    "cursor": null,
+    "principals": {}
+  },
+  "obj_events": {
+    "events": [
+      {
+        "id": "evt_0mxg2t1c000017ad6e7e61023",
+        "space": "local/scp",
+        "seq": 1,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": null,
+        "type": "space",
+        "changes": null,
+        "record": {
+          "type": "space",
+          "id": "spc_0mxg2t1c00000a5199929bd0b"
+        },
+        "summary": "created space scp"
+      },
+      {
+        "id": "evt_0mxg2t1c000050d172d034db2",
+        "space": "local/scp",
+        "seq": 2,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": null,
+        "type": "space",
+        "changes": {
+          "member": {
+            "from": null,
+            "to": {
+              "principal": "ep_lane",
+              "role": "member",
+              "tree": false
+            }
+          }
+        },
+        "record": {
+          "type": "member",
+          "id": "ep_lane"
+        },
+        "summary": "lane is member"
+      },
+      {
+        "id": "evt_0mxg2t1c000078311344aab5c",
+        "space": "local/scp",
+        "seq": 3,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": null,
+        "type": "space",
+        "changes": null,
+        "record": {
+          "type": "label",
+          "id": "lbl_0mxg2t1c000060b8eac92c06d"
+        },
+        "summary": "added label rust"
+      },
+      {
+        "id": "evt_0mxg2t1c00009dbc2e2e45a2f",
+        "space": "local/scp",
+        "seq": 4,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c00008f69299e12570",
+        "type": "created",
+        "changes": null,
+        "record": null,
+        "summary": "created project Objectives"
+      },
+      {
+        "id": "evt_0mxg2t1c0000b2cf14bcba29f",
+        "space": "local/scp",
+        "seq": 5,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000ab452371bf438",
+        "type": "created",
+        "changes": null,
+        "record": null,
+        "summary": "created initiative Protocol 1.2"
+      },
+      {
+        "id": "evt_0mxg2t1c0000ca7b92af6b3c0",
+        "space": "local/scp",
+        "seq": 6,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c00008f69299e12570",
+        "type": "updated",
+        "changes": {
+          "initiatives": {
+            "from": [],
+            "to": [
+              "obj_0mxg2t1c0000ab452371bf438"
+            ]
+          }
+        },
+        "record": null,
+        "summary": "changed initiatives"
+      },
+      {
+        "id": "evt_0mxg2t1c0000e4d5d4446a93b",
+        "space": "local/scp",
+        "seq": 7,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "created",
+        "changes": null,
+        "record": null,
+        "summary": "created issue Port the engine"
+      },
+      {
+        "id": "evt_0mxg2t1c000107d68f7c5f5e8",
+        "space": "local/scp",
+        "seq": 8,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "assigned",
+        "changes": {
+          "agent": {
+            "from": null,
+            "to": "ep_lane"
+          }
+        },
+        "record": null,
+        "summary": "assigned to local/lane"
+      },
+      {
+        "id": "evt_0mxg2t1c000138157837cb929",
+        "space": "local/scp",
+        "seq": 9,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c00012cdfb475bf6f3",
+        "type": "created",
+        "changes": null,
+        "record": null,
+        "summary": "created issue Blocker"
+      },
+      {
+        "id": "evt_0mxg2t1c0001446494b28ffa9",
+        "space": "local/scp",
+        "seq": 10,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "state",
+        "changes": {
+          "state": {
+            "from": "backlog",
+            "to": "in_progress"
+          }
+        },
+        "record": null,
+        "summary": "moved to In Progress"
+      },
+      {
+        "id": "evt_0mxg2t1c00017134499e2cd5b",
+        "space": "local/scp",
+        "seq": 11,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_lane",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "commented",
+        "changes": null,
+        "record": {
+          "type": "comment",
+          "id": "cmt_0mxg2t1c00016bd970c526e46"
+        },
+        "summary": "commented: Which store first?"
+      },
+      {
+        "id": "evt_0mxg2t1c0001a511746868ca3",
+        "space": "local/scp",
+        "seq": 12,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c00012cdfb475bf6f3",
+        "type": "related",
+        "changes": {
+          "relation": {
+            "from": null,
+            "to": {
+              "type": "blocks",
+              "to": "obj_0mxg2t1c0000d1a07a0722f09"
+            }
+          }
+        },
+        "record": {
+          "type": "relation",
+          "id": "rel_0mxg2t1c00019e9a600c1ecfb"
+        },
+        "summary": "blocks SCP-3"
+      },
+      {
+        "id": "evt_0mxg2t1c0001ba663344df3f0",
+        "space": "local/scp",
+        "seq": 13,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "related",
+        "changes": {
+          "relation": {
+            "from": null,
+            "to": {
+              "type": "blocks",
+              "from": "obj_0mxg2t1c00012cdfb475bf6f3"
+            }
+          }
+        },
+        "record": {
+          "type": "relation",
+          "id": "rel_0mxg2t1c00019e9a600c1ecfb"
+        },
+        "summary": "blocked by SCP-4"
+      },
+      {
+        "id": "evt_0mxg2t1c0001eb5ca86290c78",
+        "space": "local/scp",
+        "seq": 14,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_lane",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "linked",
+        "changes": {
+          "link": {
+            "from": null,
+            "to": {
+              "url": "https://github.com/scphq/scp/pull/1",
+              "kind": "other"
+            }
+          }
+        },
+        "record": {
+          "type": "link",
+          "id": "lnk_0mxg2t1c0001d8d08131d52c5"
+        },
+        "summary": "linked other PR"
+      },
+      {
+        "id": "evt_0mxg2t1c000217e24f6d028ec",
+        "space": "local/scp",
+        "seq": 15,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c00008f69299e12570",
+        "type": "posted",
+        "changes": {
+          "health": {
+            "from": null,
+            "to": "on_track"
+          }
+        },
+        "record": {
+          "type": "update",
+          "id": "upd_0mxg2t1c00020116717331824"
+        },
+        "summary": "posted an update: on track"
+      }
+    ],
+    "cursor": null,
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      },
+      "ep_lane": {
+        "id": "ep_lane",
+        "kind": "agent",
+        "address": "local/lane",
+        "name": "lane"
+      }
+    }
+  },
+  "obj_inbox": {
+    "notifications": [
+      {
+        "id": "ntf_0mxg2t1c0001c0cc742491d14",
+        "principal": "ep_lane",
+        "item": {
+          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "short_id": "SCP-3",
+          "address": "local/scp/SCP-3",
+          "title": "Port the engine"
+        },
+        "event": "evt_0mxg2t1c0001ba663344df3f0",
+        "seq": 13,
+        "reason": "agent",
+        "actor": "ep_human",
+        "summary": "blocked by SCP-4",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "read_at": null,
+        "snoozed_until": null,
+        "archived_at": null
+      },
+      {
+        "id": "ntf_0mxg2t1c0001537d73faedacc",
+        "principal": "ep_lane",
+        "item": {
+          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "short_id": "SCP-3",
+          "address": "local/scp/SCP-3",
+          "title": "Port the engine"
+        },
+        "event": "evt_0mxg2t1c0001446494b28ffa9",
+        "seq": 10,
+        "reason": "agent",
+        "actor": "ep_human",
+        "summary": "moved to In Progress",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "read_at": null,
+        "snoozed_until": null,
+        "archived_at": null
+      },
+      {
+        "id": "ntf_0mxg2t1c000113cb4a0edcc17",
+        "principal": "ep_lane",
+        "item": {
+          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "short_id": "SCP-3",
+          "address": "local/scp/SCP-3",
+          "title": "Port the engine"
+        },
+        "event": "evt_0mxg2t1c000107d68f7c5f5e8",
+        "seq": 8,
+        "reason": "assigned",
+        "actor": "ep_human",
+        "summary": "assigned to local/lane",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "read_at": null,
+        "snoozed_until": null,
+        "archived_at": null
+      },
+      {
+        "id": "ntf_0mxg2t1c0000fe0fb5e4aeb76",
+        "principal": "ep_lane",
+        "item": {
+          "id": "obj_0mxg2t1c0000d1a07a0722f09",
+          "short_id": "SCP-3",
+          "address": "local/scp/SCP-3",
+          "title": "Port the engine"
+        },
+        "event": "evt_0mxg2t1c0000e4d5d4446a93b",
+        "seq": 7,
+        "reason": "assigned",
+        "actor": "ep_human",
+        "summary": "created issue Port the engine",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "read_at": null,
+        "snoozed_until": null,
+        "archived_at": null
+      }
+    ],
+    "unread": 4,
+    "cursor": null,
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      }
+    }
+  },
+  "obj_context": {
+    "item": {
+      "id": "obj_0mxg2t1c0000d1a07a0722f09",
+      "kind": "issue",
+      "space": "local/scp",
+      "number": 3,
+      "short_id": "SCP-3",
+      "address": "local/scp/SCP-3",
+      "slug": null,
+      "title": "Port the engine",
+      "state": "in_progress",
+      "status": null,
+      "state_category": "started",
+      "priority": 2,
+      "estimate": 3,
+      "due": "2026-12-20",
+      "start_on": null,
+      "target_on": null,
+      "labels": [
+        "lbl_0mxg2t1c000060b8eac92c06d"
+      ],
+      "owner": "ep_human",
+      "agent": "ep_lane",
+      "parent": "obj_0mxg2t1c00008f69299e12570",
+      "project": "obj_0mxg2t1c00008f69299e12570",
+      "cycle": null,
+      "milestone": null,
+      "rank": "i0000",
+      "ext_key": null,
+      "last_agent": null,
+      "health": null,
+      "health_at": null,
+      "health_stale": false,
+      "overdue": false,
+      "rollup": null,
+      "subscribers": 2,
+      "subscribed": true,
+      "blocked": true,
+      "relations_count": 1,
+      "comments_count": 1,
+      "links_count": 1,
+      "creator": "ep_human",
+      "created_at": "2026-12-09T12:00:00.000Z",
+      "updated_at": "2026-12-09T12:00:00.000Z",
+      "started_at": "2026-12-09T12:00:00.000Z",
+      "completed_at": null,
+      "canceled_at": null,
+      "archived_at": null,
+      "version": 2,
+      "body": ""
+    },
+    "reason": "blocked",
+    "question": {
+      "text": "Which store first?",
+      "kind": "question",
+      "by": "ep_lane",
+      "at": "2026-12-09T12:00:00.000Z",
+      "comment": "cmt_0mxg2t1c00016bd970c526e46"
+    },
+    "last_update": null,
+    "prs": [],
+    "checks_failing": 0,
+    "review_pending": 0,
+    "activity": [
+      {
+        "id": "evt_0mxg2t1c0001eb5ca86290c78",
+        "space": "local/scp",
+        "seq": 14,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_lane",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "linked",
+        "changes": {
+          "link": {
+            "from": null,
+            "to": {
+              "url": "https://github.com/scphq/scp/pull/1",
+              "kind": "other"
+            }
+          }
+        },
+        "record": {
+          "type": "link",
+          "id": "lnk_0mxg2t1c0001d8d08131d52c5"
+        },
+        "summary": "linked other PR"
+      },
+      {
+        "id": "evt_0mxg2t1c0001ba663344df3f0",
+        "space": "local/scp",
+        "seq": 13,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "related",
+        "changes": {
+          "relation": {
+            "from": null,
+            "to": {
+              "type": "blocks",
+              "from": "obj_0mxg2t1c00012cdfb475bf6f3"
+            }
+          }
+        },
+        "record": {
+          "type": "relation",
+          "id": "rel_0mxg2t1c00019e9a600c1ecfb"
+        },
+        "summary": "blocked by SCP-4"
+      },
+      {
+        "id": "evt_0mxg2t1c00017134499e2cd5b",
+        "space": "local/scp",
+        "seq": 11,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_lane",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "commented",
+        "changes": null,
+        "record": {
+          "type": "comment",
+          "id": "cmt_0mxg2t1c00016bd970c526e46"
+        },
+        "summary": "commented: Which store first?"
+      },
+      {
+        "id": "evt_0mxg2t1c0001446494b28ffa9",
+        "space": "local/scp",
+        "seq": 10,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "state",
+        "changes": {
+          "state": {
+            "from": "backlog",
+            "to": "in_progress"
+          }
+        },
+        "record": null,
+        "summary": "moved to In Progress"
+      },
+      {
+        "id": "evt_0mxg2t1c000107d68f7c5f5e8",
+        "space": "local/scp",
+        "seq": 8,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "assigned",
+        "changes": {
+          "agent": {
+            "from": null,
+            "to": "ep_lane"
+          }
+        },
+        "record": null,
+        "summary": "assigned to local/lane"
+      },
+      {
+        "id": "evt_0mxg2t1c0000e4d5d4446a93b",
+        "space": "local/scp",
+        "seq": 7,
+        "at": "2026-12-09T12:00:00.000Z",
+        "actor": "ep_human",
+        "item": "obj_0mxg2t1c0000d1a07a0722f09",
+        "type": "created",
+        "changes": null,
+        "record": null,
+        "summary": "created issue Port the engine"
+      }
+    ],
+    "related": [
+      {
+        "id": "obj_0mxg2t1c00012cdfb475bf6f3",
+        "kind": "issue",
+        "space": "local/scp",
+        "number": 4,
+        "short_id": "SCP-4",
+        "address": "local/scp/SCP-4",
+        "slug": null,
+        "title": "Blocker",
+        "state": "backlog",
+        "status": null,
+        "state_category": "backlog",
+        "priority": 0,
+        "estimate": null,
+        "due": null,
+        "start_on": null,
+        "target_on": null,
+        "labels": [],
+        "owner": "ep_human",
+        "agent": null,
+        "parent": "obj_0mxg2t1c00008f69299e12570",
+        "project": "obj_0mxg2t1c00008f69299e12570",
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0001",
+        "ext_key": null,
+        "last_agent": null,
+        "health": null,
+        "health_at": null,
+        "health_stale": false,
+        "overdue": false,
+        "rollup": null,
+        "subscribers": 1,
+        "subscribed": true,
+        "blocked": false,
+        "relations_count": 1,
+        "comments_count": 0,
+        "links_count": 0,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "started_at": null,
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 1,
+        "excerpt": "",
+        "relation": "blocked_by"
+      },
+      {
+        "id": "obj_0mxg2t1c00008f69299e12570",
+        "kind": "project",
+        "space": "local/scp",
+        "number": 1,
+        "short_id": "SCP-1",
+        "address": "local/scp/SCP-1",
+        "slug": "objectives",
+        "title": "Objectives",
+        "state": null,
+        "status": "planned",
+        "state_category": "unstarted",
+        "priority": 0,
+        "estimate": null,
+        "due": null,
+        "start_on": null,
+        "target_on": "2027-01-31",
+        "labels": [],
+        "owner": "ep_human",
+        "agent": null,
+        "parent": null,
+        "project": null,
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0000",
+        "ext_key": null,
+        "last_agent": null,
+        "health": "on_track",
+        "health_at": "2026-12-09T12:00:00.000Z",
+        "health_stale": false,
+        "overdue": false,
+        "rollup": {
+          "issues": 2,
+          "completed": 0,
+          "started": 1,
+          "canceled": 0,
+          "points": 4,
+          "points_completed": 0,
+          "points_started": 3,
+          "points_canceled": 0,
+          "progress": 0
+        },
+        "subscribers": 1,
+        "subscribed": true,
+        "blocked": false,
+        "relations_count": 0,
+        "comments_count": 0,
+        "links_count": 0,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:00:00.000Z",
+        "started_at": null,
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 3,
+        "excerpt": "",
+        "members": [],
+        "initiatives": [
+          "obj_0mxg2t1c0000ab452371bf438"
+        ],
+        "relation": "parent"
+      }
+    ],
+    "related_hidden": 0,
+    "agent": {
+      "principal": {
+        "id": "ep_lane",
+        "kind": "agent",
+        "address": "local/lane",
+        "name": "lane"
+      },
+      "presence": "offline",
+      "status": null,
+      "revivable": false,
+      "hibernated": false,
+      "wake": null,
+      "title": null,
+      "machine": null,
+      "wakeable": "unwakeable"
+    },
+    "chats": [],
+    "principals": {
+      "ep_human": {
+        "id": "ep_human",
+        "kind": "human",
+        "address": "local/",
+        "name": "human"
+      },
+      "ep_lane": {
+        "id": "ep_lane",
+        "kind": "agent",
+        "address": "local/lane",
+        "name": "lane"
+      }
+    }
+  },
+  "obj_claim": {
+    "id": "obj_0mxg2t1c00012cdfb475bf6f3",
+    "kind": "issue",
+    "space": "local/scp",
+    "number": 4,
+    "short_id": "SCP-4",
+    "address": "local/scp/SCP-4",
+    "slug": null,
+    "title": "Blocker",
+    "state": "backlog",
+    "status": null,
+    "state_category": "backlog",
+    "priority": 0,
+    "estimate": null,
+    "due": null,
+    "start_on": null,
+    "target_on": null,
+    "labels": [],
+    "owner": "ep_human",
+    "agent": "ep_lane",
+    "parent": "obj_0mxg2t1c00008f69299e12570",
+    "project": "obj_0mxg2t1c00008f69299e12570",
+    "cycle": null,
+    "milestone": null,
+    "rank": "i0001",
+    "ext_key": null,
+    "last_agent": null,
+    "health": null,
+    "health_at": null,
+    "health_stale": false,
+    "overdue": false,
+    "rollup": null,
+    "subscribers": 2,
+    "subscribed": true,
+    "blocked": false,
+    "relations_count": 1,
+    "comments_count": 0,
+    "links_count": 0,
+    "creator": "ep_human",
+    "created_at": "2026-12-09T12:00:00.000Z",
+    "updated_at": "2026-12-09T12:01:00.000Z",
+    "started_at": null,
+    "completed_at": null,
+    "canceled_at": null,
+    "archived_at": null,
+    "version": 2,
+    "body": ""
+  },
+  "obj_subscribe": {
+    "subscribed": true
+  },
+  "obj_inbox_mark": {
+    "updated": 4
+  },
+  "obj_release": {
+    "moved": 2
+  },
+  "obj_batch": {
+    "results": [
+      {
+        "id": "obj_0mxg2t1c0000d1a07a0722f09",
+        "kind": "issue",
+        "space": "local/scp",
+        "number": 3,
+        "short_id": "SCP-3",
+        "address": "local/scp/SCP-3",
+        "slug": null,
+        "title": "Port the engine to Rust",
+        "state": "in_progress",
+        "status": null,
+        "state_category": "started",
+        "priority": 2,
+        "estimate": 3,
+        "due": "2026-12-20",
+        "start_on": null,
+        "target_on": null,
+        "labels": [
+          "lbl_0mxg2t1c000060b8eac92c06d"
+        ],
+        "owner": "ep_human",
+        "agent": null,
+        "parent": "obj_0mxg2t1c00008f69299e12570",
+        "project": "obj_0mxg2t1c00008f69299e12570",
+        "cycle": null,
+        "milestone": null,
+        "rank": "i0000",
+        "ext_key": null,
+        "last_agent": "ep_lane",
+        "health": null,
+        "health_at": null,
+        "health_stale": false,
+        "overdue": false,
+        "rollup": null,
+        "subscribers": 2,
+        "subscribed": true,
+        "blocked": true,
+        "relations_count": 1,
+        "comments_count": 1,
+        "links_count": 1,
+        "creator": "ep_human",
+        "created_at": "2026-12-09T12:00:00.000Z",
+        "updated_at": "2026-12-09T12:01:00.000Z",
+        "started_at": "2026-12-09T12:00:00.000Z",
+        "completed_at": null,
+        "canceled_at": null,
+        "archived_at": null,
+        "version": 4,
+        "body": ""
+      }
+    ]
+  },
+  "obj_rm": {
+    "removed": true
+  }
+}

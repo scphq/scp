@@ -15,6 +15,7 @@ pub mod judge;
 pub mod launch;
 pub mod limits;
 pub mod messages;
+pub mod objectives;
 pub mod paths;
 pub mod peek;
 pub mod policy;

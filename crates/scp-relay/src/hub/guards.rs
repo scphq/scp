@@ -512,3 +512,201 @@ impl AccountHub {
         Ok(())
     }
 }
+
+/// A refusal of a message objectives asks for, worded as the TypeScript hub words it; a tree it paused leaves a notice for the hub
+/// to post to the human and the tree's root.
+pub(super) struct ObjRefusal {
+    pub code: &'static str,
+    pub message: String,
+    pub retry: Option<i64>,
+    pub notice: Option<(Option<Endpoint>, String)>,
+}
+
+/// A count of seconds as JavaScript prints `n / 60`.
+fn minutes(seconds: u64) -> String {
+    let m = seconds as f64 / 60.0;
+    if m.fract() == 0.0 {
+        format!("{}", m as i64)
+    } else {
+        format!("{m}")
+    }
+}
+
+/// The checks a message objectives sends from `sender` to `e` passes, as the TypeScript hub runs them: a paused pair, the pair
+/// burst and rates, the recipient's inbox, then with `tree` for an agent sender its tree's pause and rates. A tree past its rates
+/// is paused here.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn obj_refusal(
+    store: &dyn RelayStore,
+    account_id: &str,
+    account: &str,
+    limits: &crate::http::Limits,
+    sender: &Endpoint,
+    e: &Endpoint,
+    rows: &[Endpoint],
+    now: i64,
+    tree: bool,
+    reserved: &[scp_relay_store::PairEvent],
+) -> Result<Option<ObjRefusal>> {
+    let address = |x: &Endpoint| super::judge::endpoint_address(account, x);
+    let (a, b) = (address(sender), address(e));
+    let until = |value: Option<String>| {
+        value
+            .and_then(|v| serde_json::from_str::<i64>(&v).ok())
+            .filter(|at| *at > now)
+    };
+    let retry_of = |at: i64| (at - now + 999).div_euclid(1000);
+    let refused = |code, message: String, retry| {
+        Ok(Some(ObjRefusal {
+            code,
+            message,
+            retry,
+            notice: None,
+        }))
+    };
+    if let Some(at) = until(
+        store
+            .state(account_id, &pair_key(&sender.id, &e.id))
+            .await?,
+    ) {
+        return refused(
+            "loop_guard",
+            format!("messages between {a} and {b} are paused: they went back and forth too often"),
+            Some(retry_of(at)),
+        );
+    }
+    let since = now - 3_600_000;
+    let mut all = store.pairs(account_id, None, None, since, false).await?;
+    all.extend(reserved.iter().filter(|p| p.at > since).cloned());
+    let after = |first: Option<i64>, window: i64| {
+        (first.unwrap_or(now) + window * 1000 - now + 999)
+            .div_euclid(1000)
+            .max(1)
+    };
+    if let Some(limit) = limits.cap("pairBurst") {
+        let burst: Vec<_> = all
+            .iter()
+            .filter(|p| {
+                p.at > now - 10_000
+                    && ((p.from_ep == sender.id && p.to_ep == e.id)
+                        || (p.from_ep == e.id && p.to_ep == sender.id))
+            })
+            .collect();
+        if burst.len() as u64 >= limit {
+            let wait = after(burst.iter().map(|p| p.at).min(), 10);
+            return refused(
+                "rate_limited",
+                format!(
+                    "{} messages between {a} and {b} in 10 s (limit {limit}): pausing this pair; retry after {wait} s",
+                    burst.len() + 1
+                ),
+                Some(wait),
+            );
+        }
+    }
+    for (key, window) in [("pairPerMinute", 60), ("pairPerHour", 3600)] {
+        let Some(limit) = limits.cap(key) else {
+            continue;
+        };
+        let recent: Vec<_> = all
+            .iter()
+            .filter(|p| p.at > now - window * 1000 && p.from_ep == sender.id && p.to_ep == e.id)
+            .collect();
+        if recent.len() as u64 >= limit {
+            let wait = after(recent.iter().map(|p| p.at).min(), window);
+            return refused(
+                "rate_limited",
+                format!(
+                    "{} messages from {a} to {b} in {window} s (limit {limit}): retry after {wait} s",
+                    recent.len() + 1
+                ),
+                Some(wait),
+            );
+        }
+    }
+    let unread = store.open_delivery_count(account_id, &e.id, now).await?;
+    if unread >= scp_core::protocol::LIMITS.inbox_max as i64 {
+        return refused(
+            "inbox_full",
+            format!("{b} has {unread} unread messages"),
+            None,
+        );
+    }
+    if !tree || sender.kind != "agent" {
+        return Ok(None);
+    }
+    let key = tree_key(sender);
+    let tree = fields(sender)["tree"]
+        .as_str()
+        .unwrap_or(&sender.handle)
+        .to_owned();
+    let root = rows
+        .iter()
+        .find(|r| r.machine == sender.machine && r.handle == tree)
+        .cloned();
+    let name = root.as_ref().map_or_else(|| tree.clone(), &address);
+    if let Some(at) = until(store.state(account_id, &key).await?) {
+        return refused(
+            "loop_guard",
+            format!(
+                "the tree of {name} is paused: it sent too many messages; only the human can be messaged"
+            ),
+            Some(retry_of(at)),
+        );
+    }
+    let (per_minute, per_hour) = (limits.cap("treePerMinute"), limits.cap("treePerHour"));
+    if per_minute.is_none() && per_hour.is_none() {
+        return Ok(None);
+    }
+    let members: Vec<&str> = rows
+        .iter()
+        .filter(|r| {
+            r.machine == sender.machine && fields(r)["tree"].as_str().unwrap_or(&r.handle) == tree
+        })
+        .map(|r| r.id.as_str())
+        .collect();
+    let published: Vec<(i64, usize)> = store
+        .state(account_id, &published_key(&key))
+        .await?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let count = |window: i64| {
+        let since = now - window * 1000;
+        let recent = published.iter().filter(|(at, _)| *at > since);
+        let publishes = recent.clone().count();
+        let fanned: usize = recent.map(|(_, n)| n).sum();
+        all.iter()
+            .filter(|p| {
+                p.at > since
+                    && members.contains(&p.from_ep.as_str())
+                    && rows.iter().any(|r| r.id == p.to_ep && r.kind != "human")
+            })
+            .count()
+            .saturating_sub(fanned)
+            + publishes
+    };
+    let minute = if per_minute.is_some() { count(60) } else { 0 };
+    let hour = if per_hour.is_some() { count(3600) } else { 0 };
+    let over = |n: usize, cap: Option<u64>| cap.is_some_and(|cap| (n + 1) as u64 > cap);
+    if !over(minute, per_minute) && !over(hour, per_hour) {
+        return Ok(None);
+    }
+    let pause = limits.duration("treePauseS", 600);
+    let until = now.saturating_add(i64::try_from(pause.saturating_mul(1000)).unwrap_or(i64::MAX));
+    store
+        .put_state(account_id, &key, Some(&json!(until).to_string()))
+        .await?;
+    let text = format!(
+        "relay paused the tree of {name} for {} minutes: {minute} messages in the last minute, {hour} in the last hour. Messages to the human still pass.",
+        minutes(pause)
+    );
+    Ok(Some(ObjRefusal {
+        code: "loop_guard",
+        message: format!(
+            "the tree of {name} sent too many messages and is paused for {} minutes",
+            minutes(pause)
+        ),
+        retry: Some(i64::try_from(pause).unwrap_or(i64::MAX)),
+        notice: Some((root.filter(|r| r.kind == "agent" && !retired(r)), text)),
+    }))
+}

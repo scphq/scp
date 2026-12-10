@@ -14,9 +14,13 @@ use crate::server::{Broker, BrokerOptions};
 pub const DEFAULT_IDLE_S: f64 = 1800.0;
 
 /// The broker's runtime: every request runs under the one core lock, so more worker threads only add cross-thread hand-offs.
+/// a worker's stack: an objectives call nests deep, past the default 2 MiB in an unoptimised build
+const WORKER_STACK: usize = 16 * 1024 * 1024;
+
 pub fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_stack_size(WORKER_STACK)
         .enable_all()
         .build()
 }

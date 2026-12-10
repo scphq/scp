@@ -1,0 +1,879 @@
+//! Objectives (SPEC 21) in the broker: its local spaces in its own store, or an external provider (Appendix I) in their place, the
+//! org's spaces through the hub, and what the broker does around every call: the messages it delivers, the agents it wakes, the
+//! watchers it tells and the side chats it starts and stops.
+mod calls;
+mod engine;
+mod external;
+mod host;
+mod sql;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+
+use scp_core::protocol::{ErrorCode, RelayError};
+use scp_objectives::engine::{
+    ObjChatLaunch, ObjChatMessageOut, ObjChatStop, ObjEmitted, Objectives,
+};
+use scp_objectives::types::{ObjCaller, ObjCallerKind};
+use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
+
+pub(crate) use calls::{execute, obj_topic, provider_subscription};
+pub(crate) use external::Report;
+pub use external::provider_from_env;
+
+use crate::authority::Actor;
+use crate::core::{Core, text};
+use crate::proto::RpcError;
+use crate::state::{ConnectionId, Mode};
+use crate::store::{Row, SqlValue, Storage};
+use engine::ForHostExt;
+
+/// a test-only hook's value: read only while `SCP_TEST_HOOKS=1` is set as well, so no single production variable turns one on
+pub(crate) fn test_hook(name: &str) -> Option<String> {
+    if std::env::var("SCP_TEST_HOOKS").ok().as_deref() != Some("1") {
+        return None;
+    }
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// the name objectives gives the human of this broker
+pub(crate) const HUMAN_NAME: &str = "local";
+
+pub(crate) type Shared<T> = Arc<std::sync::Mutex<T>>;
+
+pub(crate) fn locked<T>(shared: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// an inbox message objectives wrote, for the broker to wake its recipients and tell the fleet's watchers
+pub(crate) struct Delivery {
+    pub id: String,
+    pub from: String,
+    pub endpoints: Vec<String>,
+    pub addresses: Vec<String>,
+    pub via: Option<String>,
+}
+
+pub(crate) enum ChatOut {
+    Start(ObjChatLaunch),
+    End(ObjChatStop),
+    Message(ObjChatMessageOut),
+}
+
+/// what objectives made since the last flush: delivered once its change committed
+#[derive(Default)]
+pub(crate) struct Outbox {
+    pub deliveries: Vec<Delivery>,
+    pub events: Vec<ObjEmitted>,
+    pub chats: Vec<ChatOut>,
+    /// a host write in the open change failed: the change fails with it
+    pub failed: Option<String>,
+}
+
+/// takes a chat turn's frames out of the outbox until its message is sent: a turn whose send fails reaches no watcher
+pub(crate) fn hold_turns(outbox: &Shared<Outbox>, chat: &str, seq: &Value) -> Vec<ChatOut> {
+    let mut out = locked(outbox);
+    let (held, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut out.chats).into_iter().partition(
+        |c| matches!(c, ChatOut::Message(m) if m.chat == chat && m.message.get("seq") == Some(seq)),
+    );
+    out.chats = kept;
+    held
+}
+
+impl Outbox {
+    pub(crate) fn marks(&self) -> [usize; 3] {
+        [self.deliveries.len(), self.events.len(), self.chats.len()]
+    }
+
+    /// a rolled back transaction takes back what it queued
+    pub(crate) fn rollback(&mut self, [deliveries, events, chats]: [usize; 3]) {
+        self.deliveries.truncate(deliveries);
+        self.events.truncate(events);
+        self.chats.truncate(chats);
+    }
+}
+
+/// the spaces a connection watches (`obj_watch`): every one it can see, or these (ids locally, addresses at a provider)
+#[derive(Clone, Debug)]
+pub(crate) enum Watch {
+    All,
+    Spaces(HashSet<String>),
+}
+
+impl Watch {
+    fn has(&self, space: &str) -> bool {
+        match self {
+            Watch::All => true,
+            Watch::Spaces(set) => set.contains(space),
+        }
+    }
+}
+
+/// The broker's objectives: its engine over its own store, the external provider when one is bound, and per-connection watches.
+pub struct Obj {
+    pub(crate) engine: Arc<Objectives>,
+    pub(crate) outbox: Shared<Outbox>,
+    pub(crate) external: Option<Arc<external::External>>,
+    /// whether objectives is served now: the engine always, an external provider once it answered its capabilities
+    pub(crate) served: Arc<AtomicBool>,
+    pub(crate) watch: HashMap<ConnectionId, Watch>,
+    /// the side chat launchers this broker started, by chat: their process ids
+    pub(crate) chats: Shared<HashMap<String, u32>>,
+    /// the side chat launcher (`swarm obj-chat`); without it a chat start fails `unsupported`
+    pub(crate) chat_command: Option<Vec<String>>,
+    pub(crate) dir: PathBuf,
+    pub(crate) shared: OnceLock<Weak<Mutex<Core>>>,
+    /// the `(caller, client_id)` of asks and chat turns whose send is in progress on the local engine
+    pub(crate) sending: Shared<HashSet<(String, String)>>,
+}
+
+impl Obj {
+    pub fn new(store: Arc<dyn Storage>, dir: PathBuf) -> Self {
+        Self::over(store, dir, false)
+    }
+
+    /// over `store`; `snapshot` for a pinned read of it, whose reads already see one snapshot
+    fn over(store: Arc<dyn Storage>, dir: PathBuf, snapshot: bool) -> Self {
+        let outbox: Shared<Outbox> = Arc::default();
+        let sql = Arc::new(sql::BrokerSql {
+            store,
+            outbox: outbox.clone(),
+            snapshot,
+            abandoned: Arc::default(),
+        });
+        let host = Arc::new(host::BrokerHost {
+            outbox: outbox.clone(),
+        });
+        Self {
+            engine: Arc::new(Objectives::new(sql, host, None)),
+            outbox,
+            external: None,
+            served: Arc::new(AtomicBool::new(true)),
+            watch: HashMap::new(),
+            chats: Arc::default(),
+            chat_command: None,
+            dir,
+            shared: OnceLock::new(),
+            sending: Arc::default(),
+        }
+    }
+
+    /// the objectives of a read-only replica of the core, over its pinned store
+    pub fn replica(&self, store: Arc<dyn Storage>) -> Self {
+        let mut obj = Self::over(store, self.dir.clone(), true);
+        obj.external = self.external.clone();
+        obj.served = self.served.clone();
+        obj.chat_command = self.chat_command.clone();
+        if let Some(shared) = self.shared.get() {
+            let _ = obj.shared.set(shared.clone());
+        }
+        obj
+    }
+
+    /// `objectives` and the optional parts served, as `hello` lists them; nothing while an external provider is not ready
+    pub fn capabilities(&self) -> Vec<String> {
+        if !self.served.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let parts = match &self.external {
+            Some(external) => external.provider.capabilities(),
+            None => scp_objectives::OBJ_PARTS
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect(),
+        };
+        std::iter::once("objectives".to_owned())
+            .chain(parts)
+            .collect()
+    }
+
+    /// the objectives limits `hello` reports beside the broker's
+    pub fn limits(&self) -> Map<String, Value> {
+        match &self.external {
+            Some(external) => external.provider.limits(),
+            None => self.engine.limits.to_map(),
+        }
+    }
+
+    pub(crate) fn core(&self) -> Option<Arc<Mutex<Core>>> {
+        self.shared.get()?.upgrade()
+    }
+}
+
+/// Binds the broker's objectives: the external provider `SCP_OBJECTIVES_URL` names, started before the broker serves, and the side
+/// chat launcher of the CLI.
+pub async fn configure(
+    core: &mut Core,
+    env: &std::collections::BTreeMap<String, String>,
+    cli: Option<&[String]>,
+) -> Result<(), String> {
+    core.obj.chat_command = cli.map(|cli| {
+        cli.iter()
+            .cloned()
+            .chain(std::iter::once("obj-chat".to_owned()))
+            .collect()
+    });
+    if let Some(command) = test_hook("SCP_TEST_OBJ_CHAT_COMMAND")
+        .and_then(|c| serde_json::from_str::<Vec<String>>(&c).ok())
+    {
+        core.obj.chat_command = Some(command);
+    }
+    if let Some(provider) = external::provider_from_env(env)? {
+        let external = Arc::new(external::External::new(provider, None));
+        core.obj
+            .served
+            .store(external.start().await, Ordering::SeqCst);
+        core.obj.external = Some(external);
+    }
+    Ok(())
+}
+
+/// Starts what runs beside the core: an external provider's principal syncs, host call retries and frames.
+pub fn spawn(shared: &crate::core::SharedCore, core: &mut Core) {
+    let _ = core.obj.shared.set(Arc::downgrade(shared));
+    if let Some(external) = core.obj.external.clone() {
+        tokio::spawn(external.run(shared.clone()));
+    }
+}
+
+/// An engine error as the broker answers it: its code, message, retry hint and detail.
+pub(crate) fn rpc(error: RelayError) -> RpcError {
+    let mut out = RpcError::new(error.code, error.message);
+    if let Some(data) = out.data.as_mut() {
+        if let Some(detail) = error.detail {
+            data.extra.extend(detail);
+        }
+        if let Some(after) = error.retry_after_s.filter(|v| *v > 0) {
+            data.extra.insert("retry_after".into(), json!(after));
+        }
+    }
+    out
+}
+
+pub(crate) fn code_of(error: &RpcError) -> ErrorCode {
+    error
+        .data
+        .as_ref()
+        .map_or(ErrorCode::Unavailable, |d| d.code)
+}
+
+#[derive(Clone, Copy)]
+struct Lent(*const Core);
+
+// SAFETY: a `Lent` is only dereferenced on the task that lent it, inside the scope of the `&Core` borrow it was made from
+// (`Core::lend`), and only for shared access; `Core` is `Sync`.
+unsafe impl Send for Lent {}
+unsafe impl Sync for Lent {}
+
+tokio::task_local! {
+    static LENT: Lent;
+}
+
+/// the core lent to this task's engine call, for the host
+pub(crate) fn lent() -> Option<&'static Core> {
+    let ptr = LENT.try_with(|lent| lent.0).ok()?;
+    // SAFETY: the pointer comes from a `&Core` that outlives the `LENT` scope this runs in (see `Core::lend`); the reference never
+    // leaves the host call that took it.
+    Some(unsafe { &*ptr })
+}
+
+fn s(value: impl Into<String>) -> SqlValue {
+    SqlValue::Text(value.into())
+}
+
+impl Core {
+    /// runs engine work with this core lent to the host, as the TS engine reaches its core
+    pub(crate) async fn lend<F: Future>(&self, work: F) -> F::Output {
+        LENT.scope(Lent(self as *const Core), work).await
+    }
+
+    /// one `obj_*` method of the local engine as `caller`
+    pub(crate) async fn obj_call(
+        &self,
+        caller: &ObjCaller,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        self.lend(self.obj.engine.call(caller, method, Value::Object(params)))
+            .await
+            .map_err(rpc)
+    }
+
+    /// the actor a connection's objectives calls run as: none for a plain observer, which reads only
+    pub(crate) fn obj_actor(&self, conn: ConnectionId) -> Result<Option<Actor>, RpcError> {
+        let connection = self.connection(conn)?;
+        if connection.mode == Mode::Observer && connection.lineage.is_none() {
+            return Ok(None);
+        }
+        self.actor_of(conn).map(Some)
+    }
+
+    /// the actor a held wait polls as: the connection's, derived again, and refused once its endpoint is gone or retired
+    pub(crate) async fn obj_live_actor(
+        &self,
+        conn: ConnectionId,
+    ) -> Result<Option<Actor>, RpcError> {
+        let actor = self.obj_actor(conn)?;
+        if let Some(Actor::Endpoint { id, .. }) = &actor
+            && self
+                .by_id(id)
+                .await?
+                .is_none_or(|row| crate::world::is_gone(&row))
+        {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "this connection has no endpoint",
+            ));
+        }
+        Ok(actor)
+    }
+
+    /// the objectives caller a held wait polls as, derived again from the live connection before each read
+    pub(crate) async fn obj_live_caller(&self, conn: ConnectionId) -> Result<ObjCaller, RpcError> {
+        let actor = self.obj_live_actor(conn).await?;
+        self.obj_caller(actor.as_ref()).await
+    }
+
+    /// the objectives caller an actor is: the human at a terminal is a steward; an observer reads only
+    pub(crate) async fn obj_caller(&self, actor: Option<&Actor>) -> Result<ObjCaller, RpcError> {
+        let human = || async { self.human_id().await?.ok_or_else(RpcError::internal) };
+        Ok(match actor {
+            None => ObjCaller {
+                principal: human().await?,
+                kind: ObjCallerKind::Human,
+                steward: true,
+                read_only: true,
+            },
+            Some(Actor::Human { tty }) => ObjCaller {
+                principal: human().await?,
+                kind: ObjCallerKind::Human,
+                steward: *tty,
+                read_only: false,
+            },
+            Some(Actor::Endpoint { id, auth }) => {
+                let row = self.must_endpoint(id).await?;
+                let id = text(&row, "id").unwrap_or_default().to_owned();
+                if text(&row, "kind") == Some("human") {
+                    ObjCaller {
+                        principal: id,
+                        kind: ObjCallerKind::Human,
+                        steward: false,
+                        read_only: false,
+                    }
+                } else {
+                    ObjCaller {
+                        principal: id,
+                        kind: ObjCallerKind::Agent,
+                        steward: false,
+                        read_only: *auth == "lineage",
+                    }
+                }
+            }
+        })
+    }
+
+    /// the caller of a connection, for its watch
+    pub(crate) async fn obj_conn_caller(&self, conn: ConnectionId) -> Result<ObjCaller, RpcError> {
+        let actor = self.obj_actor(conn)?;
+        self.obj_caller(actor.as_ref()).await
+    }
+
+    /// sends a notification to one connection
+    pub(crate) fn obj_write(&self, conn: ConnectionId, method: &str, params: Value) {
+        if let Some(events) = self
+            .state
+            .connections
+            .get(&conn)
+            .and_then(|c| c.events.as_ref())
+        {
+            let _ = events.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        }
+    }
+
+    /// the connections watching objectives, with their watch
+    pub(crate) fn obj_watchers(&mut self) -> Vec<(ConnectionId, Watch)> {
+        let live: HashSet<ConnectionId> = self.state.connections.keys().copied().collect();
+        self.obj.watch.retain(|conn, _| live.contains(conn));
+        self.obj
+            .watch
+            .iter()
+            .map(|(conn, watch)| (*conn, watch.clone()))
+            .collect()
+    }
+
+    /// wakes the agents objectives messaged, starts and stops side chats, and sends each watcher the events of the spaces it sees
+    pub(crate) async fn obj_flush(&mut self) {
+        let out = std::mem::take(&mut *locked(&self.obj.outbox));
+        for d in out.deliveries {
+            let kept = self
+                .store
+                .all("SELECT 1 AS y FROM messages WHERE id = ?", &[s(&d.id)])
+                .await
+                .is_ok_and(|rows| !rows.is_empty());
+            if !kept {
+                continue;
+            }
+            for endpoint in &d.endpoints {
+                self.delivered(endpoint).await;
+            }
+            let via = d.via.clone().map_or(Value::Null, Value::String);
+            let thread = format!("obj:{}", d.via.as_deref().unwrap_or("null"));
+            self.notify_watchers(json!({"type": "message", "id": d.id, "thread": thread, "kind": "status", "from": d.from, "to": d.addresses, "hop": 0, "via": via})).await;
+        }
+        let watchers = self.obj_watchers();
+        for entry in out.chats {
+            match entry {
+                ChatOut::Start(chat) => {
+                    let started = self
+                        .store
+                        .all(
+                            "SELECT 1 AS y FROM obj_chats WHERE id = ?",
+                            &[s(&chat.chat)],
+                        )
+                        .await
+                        .is_ok_and(|rows| !rows.is_empty());
+                    if started {
+                        self.obj_chat_start(chat, None);
+                    }
+                }
+                ChatOut::End(chat) => self.obj_chat_stop(&chat.chat, Some(&chat.endpoint)),
+                ChatOut::Message(m) => {
+                    for (conn, _) in &watchers {
+                        let Ok(caller) = self.obj_conn_caller(*conn).await else {
+                            continue;
+                        };
+                        let reads = self
+                            .lend(self.obj.engine.for_host().chat_reader(&caller, &m.chat))
+                            .await
+                            .unwrap_or(false);
+                        if reads {
+                            self.obj_write(
+                                *conn,
+                                "obj_chat",
+                                json!({"chat": m.chat, "message": m.message}),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if out.events.is_empty() {
+            return;
+        }
+        let mut events = Vec::new();
+        for e in out.events {
+            let kept = self
+                .store
+                .all(
+                    "SELECT id FROM obj_events WHERE space = ? AND seq = ?",
+                    &[s(&e.space), SqlValue::Int(e.seq)],
+                )
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .is_some_and(|row| text(&row, "id") == Some(e.event.id.as_str()));
+            if kept {
+                events.push(e);
+            }
+        }
+        for (conn, watch) in watchers {
+            let Ok(caller) = self.obj_conn_caller(conn).await else {
+                continue;
+            };
+            for e in &events {
+                if !watch.has(&e.space) {
+                    continue;
+                }
+                let frame = self
+                    .lend(self.obj.engine.for_host().watch_frame(&caller, e))
+                    .await;
+                let Ok(Some(params)) = frame else {
+                    continue;
+                };
+                self.obj_write(conn, "obj", params);
+            }
+        }
+    }
+
+    /// the open item a grant mapped this agent to, while it is still its agent
+    pub(crate) async fn obj_objective_view(&self, row: &Row) -> Result<Option<Value>, RpcError> {
+        let Some(objective) = text(row, "objective")
+            .and_then(|o| serde_json::from_str::<Value>(o).ok())
+            .filter(Value::is_object)
+        else {
+            return Ok(None);
+        };
+        if self.obj.external.is_some() {
+            return Ok(Some(objective));
+        }
+        let item = objective["item"].as_str().unwrap_or_default();
+        let id = text(row, "id").unwrap_or_default();
+        let open = self
+            .lend(self.obj.engine.for_host().objective_open(item, id))
+            .await
+            .map_err(rpc)?;
+        Ok(open.then_some(objective))
+    }
+
+    /// hands a retired agent's items to its spawn parent, in the local engine or through the external provider
+    pub(crate) async fn obj_release(&self, agent: &str) -> Result<(), RpcError> {
+        let Some(external) = self.obj.external.clone() else {
+            let holds = self
+                .store
+                .all(
+                    "SELECT 1 AS y FROM obj_items WHERE agent = ? LIMIT 1",
+                    &[s(agent)],
+                )
+                .await?;
+            if !holds.is_empty() {
+                self.lend(self.obj.engine.for_host().release(agent))
+                    .await
+                    .map_err(rpc)?;
+            }
+            return Ok(());
+        };
+        let parent = match self.by_id(agent).await? {
+            Some(row) => self.ancestors(&row).await?.into_iter().next(),
+            None => None,
+        };
+        let payload = json!({"agent": agent, "to": parent.unwrap_or_else(|| "none".into())});
+        self.obj_spawn_job(external, "obj_release", payload);
+        Ok(())
+    }
+
+    /// a reply to an ask's message, stored as its answer by the local engine or the external provider; inside the broker's open
+    /// transaction the provider's copy waits as a host job that commits with the reply
+    pub(crate) async fn obj_answered(
+        &self,
+        message: &str,
+        from: &str,
+        body: &str,
+    ) -> Result<(), RpcError> {
+        let payload = json!({"message": message, "from": from, "body": body});
+        match self.obj.external.clone() {
+            Some(external) if crate::store::active(self.store.as_ref()).is_some() => {
+                self.obj_job_add("obj_answered", &payload, 0).await?;
+                let shared = self.obj.core();
+                tokio::spawn(async move {
+                    if let Some(shared) = shared {
+                        external.jobs(&shared).await;
+                    }
+                });
+                Ok(())
+            }
+            Some(external) => {
+                self.obj_spawn_job(external, "obj_answered", payload);
+                Ok(())
+            }
+            None => self
+                .lend(self.obj.engine.for_host().answered(message, from, body))
+                .await
+                .map(|_| ())
+                .map_err(rpc),
+        }
+    }
+
+    /// maps a spent spawn grant's objective onto the endpoint that spent it; never refuses the claim
+    pub(crate) async fn obj_map_grant(&self, grant: &Row, endpoint: &str) -> Result<(), RpcError> {
+        let Some(spec) =
+            text(grant, "objective").and_then(|o| serde_json::from_str::<Value>(o).ok())
+        else {
+            return Ok(());
+        };
+        let Value::Object(spec) = spec else {
+            return Ok(());
+        };
+        let issuer = text(grant, "issuer").unwrap_or_default();
+        let row = self.by_id(endpoint).await?;
+        let title = row
+            .as_ref()
+            .and_then(|r| text(r, "title").or_else(|| text(r, "handle")))
+            .unwrap_or("worker")
+            .to_owned();
+        if let Some(external) = self.obj.external.clone() {
+            let job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec, "title": title, "client_id": format!("grant:{endpoint}")});
+            external.map_grant(self.obj.core(), job);
+            return Ok(());
+        }
+        let (Some(granter), Some(_)) = (self.by_id(issuer).await?, row) else {
+            return Ok(());
+        };
+        let granter_item = text(&granter, "objective")
+            .and_then(|o| serde_json::from_str::<Value>(o).ok())
+            .and_then(|o| o["item"].as_str().map(str::to_owned));
+        let caller = if text(&granter, "kind") == Some("agent") {
+            ObjCaller {
+                principal: text(&granter, "id").unwrap_or_default().to_owned(),
+                kind: ObjCallerKind::Agent,
+                steward: false,
+                read_only: false,
+            }
+        } else {
+            ObjCaller {
+                principal: self.human_id().await?.ok_or_else(RpcError::internal)?,
+                kind: ObjCallerKind::Human,
+                steward: true,
+                read_only: false,
+            }
+        };
+        let mapped = match self
+            .lend(self.obj.engine.for_host().map_objective(
+                &caller,
+                endpoint,
+                &spec,
+                &title,
+                granter_item.as_deref(),
+            ))
+            .await
+        {
+            Ok(mapped) => mapped,
+            Err(error) if scp_objectives::engine::sql::is_storage(&error) => {
+                return Err(rpc(error));
+            }
+            Err(_) => Value::Null,
+        };
+        if mapped.is_object() {
+            self.store
+                .all(
+                    "UPDATE endpoints SET objective = ? WHERE id = ?",
+                    &[s(mapped.to_string()), s(endpoint)],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// runs a host call to the external provider off the core: tried now, and kept for the retry pass when the provider is down
+    pub(crate) fn obj_spawn_job(
+        &self,
+        external: Arc<external::External>,
+        method: &'static str,
+        payload: Value,
+    ) {
+        let shared = self.obj.core();
+        tokio::spawn(async move {
+            if let Some(shared) = shared {
+                external.job(&shared, method, payload).await;
+            }
+        });
+    }
+
+    /// the side chats objectives ends during the sweep, and its retention purge
+    pub(crate) async fn obj_sweep(&mut self) {
+        let due = self
+            .store
+            .all(
+                "SELECT 1 AS y WHERE EXISTS (SELECT 1 FROM obj_chats) OR EXISTS (SELECT 1 FROM obj_asks)",
+                &[],
+            )
+            .await
+            .is_ok_and(|rows| !rows.is_empty());
+        if !due {
+            return;
+        }
+        if let Err(error) = self.lend(self.obj.engine.for_host().sweep_chats()).await {
+            tracing::warn!(%error, "objectives: the chat sweep failed");
+        }
+    }
+
+    /// stops a chat's launcher: the process this broker started, and any connection of the chat endpoint
+    pub(crate) fn obj_chat_stop(&self, chat: &str, endpoint: Option<&str>) {
+        if let Some(pid) = locked(&self.obj.chats).get(chat).copied()
+            && let Ok(pid) = i32::try_from(pid)
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        let tail: String = chat
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let handle = endpoint.map_or_else(|| format!("chat-{tail}"), str::to_owned);
+        if !handle.starts_with("chat-") {
+            return;
+        }
+        let id = self
+            .state
+            .addresses
+            .iter()
+            .find(|(_, a)| a.as_str() == format!("local/{handle}"))
+            .map(|(id, _)| id.clone());
+        if let Some(id) = id {
+            self.state.close_endpoint(&id, 0);
+        }
+    }
+
+    /// starts a side chat's launcher detached, its request on stdin; a broker without one marks the chat failed. `report` takes its
+    /// failure or exit; by default the local engine's `chat_failed`
+    pub(crate) fn obj_chat_start(&self, chat: ObjChatLaunch, report: Option<external::Report>) {
+        let shared = self.obj.core();
+        let report = report.unwrap_or_else(|| {
+            let shared = shared.clone();
+            let id = chat.chat.clone();
+            Arc::new(move |reason: String, clean: bool| {
+                let shared = shared.clone();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    let Some(shared) = shared else {
+                        return;
+                    };
+                    let core = shared.lock().await;
+                    if let Err(error) = core
+                        .lend(core.obj.engine.for_host().chat_failed(&id, &reason, clean))
+                        .await
+                    {
+                        tracing::warn!(%error, "objectives: a chat's failure was not stored");
+                    }
+                });
+            })
+        });
+        let Some(command) = self.obj.chat_command.clone().filter(|c| !c.is_empty()) else {
+            report("unsupported".into(), false);
+            return;
+        };
+        let mut line = match serde_json::to_value(&chat) {
+            Ok(Value::Object(fields)) => fields,
+            _ => Map::new(),
+        };
+        line.insert("scp".into(), json!(1));
+        line.insert("event".into(), json!("chat"));
+        let input = format!("{}\n", Value::Object(line));
+        let mut process = tokio::process::Command::new(&command[0]);
+        process
+            .args(&command[1..])
+            .env("SCP_DIR", &self.obj.dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        let mut child = match process.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                report("the launcher could not start".into(), false);
+                return;
+            }
+        };
+        if let Some(pid) = child.id() {
+            locked(&self.obj.chats).insert(chat.chat.clone(), pid);
+        }
+        let chats = self.obj.chats.clone();
+        let id = chat.chat;
+        tokio::spawn(async move {
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(0);
+            locked(&chats).remove(&id);
+            if code == 0 {
+                report("the launcher exited".into(), true);
+            } else {
+                report(format!("the launcher exited {code}"), false);
+            }
+        });
+    }
+
+    /// the objective a grant carries: `{item?, kind?, brief?}` or `false`, checked and stored as JSON
+    pub(crate) fn objective_param(value: Option<&Value>) -> Result<Option<String>, RpcError> {
+        let o = match value {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Bool(false)) => return Ok(Some("false".into())),
+            Some(Value::Object(o)) => o,
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "objective is {item?, kind?, brief?} or false",
+                ));
+            }
+        };
+        for k in o.keys() {
+            if !["item", "kind", "brief"].contains(&k.as_str()) {
+                return Err(RpcError::invalid_params(format!("objective takes no {k}")));
+            }
+        }
+        let item = match o.get("item") {
+            None => None,
+            Some(Value::String(item))
+                if !item.trim().is_empty() && item.encode_utf16().count() <= 512 =>
+            {
+                Some(item.trim().to_owned())
+            }
+            Some(_) => return Err(RpcError::invalid_params("objective.item is an item")),
+        };
+        let kind = match o.get("kind") {
+            None => None,
+            Some(Value::String(kind)) if kind == "issue" || kind == "project" => Some(kind.clone()),
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "objective.kind is issue or project",
+                ));
+            }
+        };
+        let brief = match o.get("brief") {
+            None => None,
+            Some(Value::String(brief)) if brief.len() <= 65_536 => Some(brief.clone()),
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "objective.brief is text of at most 65536 bytes",
+                ));
+            }
+        };
+        if item.is_none() && kind.is_none() {
+            return Err(RpcError::invalid_params(
+                "objective names an item, a kind or both",
+            ));
+        }
+        if brief
+            .as_deref()
+            .is_some_and(|b| crate::scrub::find_secret(b).is_some())
+        {
+            return Err(RpcError::new(
+                ErrorCode::SecretRefused,
+                "the brief looks like it carries a credential",
+            ));
+        }
+        let mut out = Map::new();
+        if let Some(item) = item.filter(|i| !i.is_empty()) {
+            out.insert("item".into(), json!(item));
+        }
+        if let Some(kind) = kind {
+            out.insert("kind".into(), json!(kind));
+        }
+        if let Some(brief) = brief.filter(|b| !b.is_empty()) {
+            out.insert("brief".into(), json!(brief));
+        }
+        Ok(Some(Value::Object(out).to_string()))
+    }
+
+    /// marks a message the broker sent for objectives (an ask) with its item topic and event
+    pub(crate) async fn obj_tag(
+        &self,
+        message: &str,
+        via: Option<&str>,
+        obj: &Value,
+    ) -> Result<(), RpcError> {
+        let obj = (!obj.is_null()).then(|| obj.to_string());
+        self.store
+            .all(
+                "UPDATE messages SET via = ?, obj = ? WHERE id = ?",
+                &[
+                    via.map_or(SqlValue::Null, s),
+                    obj.map_or(SqlValue::Null, SqlValue::Text),
+                    s(message),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+}

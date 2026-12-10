@@ -213,6 +213,11 @@ impl AppState {
         self.hub = Arc::new(self.hub.rebuilt(None).with_topics(topics));
         self
     }
+    /// Keep each account's objectives here before serving requests; `ObjBackend::Off` serves none.
+    pub fn with_objectives(mut self, backend: crate::hub::ObjBackend) -> Self {
+        self.hub = Arc::new(self.hub.rebuilt(None).with_objectives(backend));
+        self
+    }
     /// Configure the relay judge before serving requests; None leaves every account unjudged.
     pub fn with_judge(mut self, judge: Option<crate::hub::JudgeSetup>) -> Self {
         self.hub = Arc::new(self.hub.rebuilt(None).with_judge(judge));
@@ -594,14 +599,14 @@ async fn rpc(
     let Ok(bytes) = axum::body::to_bytes(body, ceiling).await else {
         return Ok(Json(s.hub.oversized()).into_response());
     };
-    let body =
-        match serde_json::from_slice(&bytes) {
-            Ok(body) => body,
-            Err(_) => return Ok(Json(
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
-            )
-            .into_response()),
-        };
+    let body = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(_) => {
+            return Ok(
+                Json(crate::hub::unparsable(&String::from_utf8_lossy(&bytes))).into_response(),
+            );
+        }
+    };
     Ok(Json(s.hub.rpc(i.grant(), body).await).into_response())
 }
 async fn ws(

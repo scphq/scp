@@ -237,6 +237,30 @@ pub(crate) fn active(store: &dyn Storage) -> Option<ActiveTransaction> {
         .flatten()
 }
 
+/// transactions a nested unit of work left unsettled (a savepoint whose rollback it still owes): they never commit
+static POISONED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// the identity of the store's open transaction on this task
+pub(crate) fn active_key(store: &dyn Storage) -> Option<usize> {
+    active(store).map(|transaction| Arc::as_ptr(&transaction) as *const () as usize)
+}
+
+/// marks the open transaction as owing a rollback: it fails instead of committing until [`settled`] clears it
+pub(crate) fn poison(key: usize) {
+    let mut poisoned = POISONED.lock().unwrap_or_else(|e| e.into_inner());
+    if !poisoned.contains(&key) {
+        poisoned.push(key);
+    }
+}
+
+/// the open transaction owes nothing any more
+pub(crate) fn settled(key: usize) {
+    POISONED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k| *k != key);
+}
+
 pub async fn transaction<T, E>(
     store: Arc<dyn Storage>,
     work: impl Future<Output = Result<T, E>>,
@@ -248,7 +272,20 @@ where
     let transaction = Arc::new(Mutex::new(store.begin().await?));
     ACTIVE
         .scope((key, transaction.clone()), async {
-            let value = work.await?;
+            let out = work.await;
+            let key = Arc::as_ptr(&transaction) as *const () as usize;
+            let owes = POISONED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&key);
+            settled(key);
+            let value = out?;
+            if owes {
+                return Err(StoreError::Database(
+                    "a nested unit of work was left unsettled: the transaction rolls back".into(),
+                )
+                .into());
+            }
             transaction.lock().await.commit().await?;
             Ok(value)
         })

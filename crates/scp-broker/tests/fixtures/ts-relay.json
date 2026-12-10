@@ -64,7 +64,8 @@
       "wake_ticket": null,
       "wake_tickets": null,
       "mail_at": null,
-      "revive": null
+      "revive": null,
+      "objective": null
     },
     {
       "id": "ep_0loyw3v28afb3cd8067ff88c1",
@@ -130,7 +131,8 @@
       "wake_ticket": null,
       "wake_tickets": null,
       "mail_at": null,
-      "revive": null
+      "revive": null,
+      "objective": null
     }
   ],
   "relay_migrations": [

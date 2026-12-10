@@ -120,6 +120,10 @@ mod limits;
 mod machines;
 mod mirror;
 mod notify;
+mod obj;
+mod obj_host;
+pub(crate) use obj::OBJ_AUDIENCE;
+pub use obj::{ObjBackend, ObjMember};
 mod own;
 mod receipts;
 mod scope;
@@ -196,6 +200,21 @@ pub struct AccountHub {
     judge_setup: Option<Arc<JudgeSetup>>,
     /// credentials this process saw say hello on the hub, and so recorded as agent-side
     hub_credentials: std::collections::HashSet<String>,
+    obj_stores: Arc<obj::ObjStores>,
+    /// the account's objectives engine, once opened
+    obj: Option<Arc<obj::ObjHome>>,
+    /// the item topic and event the send being made for an ask carries
+    obj_tag: Option<(Value, Value)>,
+    /// an ask's or chat turn's committed result by connection, with its caller's client_id, kept while the judge's rounds send
+    /// it again
+    obj_kept: HashMap<String, (Value, Option<String>)>,
+    /// the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait
+    obj_sending: std::collections::HashSet<String>,
+    /// the final result of a send that could not be recorded, by caller and client_id, kept reserved until it is: null when a
+    /// refused send's result was not forgotten
+    obj_unsettled: HashMap<String, Value>,
+    /// the request runs again with its judge's answers
+    obj_retry: bool,
 }
 impl AccountHub {
     async fn initialize(&mut self) -> Result<()> {
@@ -241,6 +260,7 @@ impl AccountHub {
         if charge {
             self.spend(id, &conn, method, p, crate::now_ms()).await?;
         }
+        self.obj_retry = !charge;
         if !p.is_object() {
             return Err(invalid("params must be an object"));
         }
@@ -293,6 +313,14 @@ impl AccountHub {
         }
         if conn.role == "bridge" && method == "forward" && self.has_foreign(&p["params"]["to"]) {
             return self.xforward(conn, p).await;
+        }
+        if self.obj_served() && method.starts_with("obj_") {
+            if conn.role == "bridge" && method == "obj_forward" {
+                return self.obj_forward(id, conn, p).await;
+            }
+            if conn.role != "bridge" && method != "obj_forward" {
+                return self.obj_client(id, conn, method, p).await;
+            }
         }
         if self.topics
             && let Some(step) = self.topic_step(conn, method, p).await?
@@ -410,6 +438,78 @@ fn human_row(now: i64) -> Endpoint {
         fields: json!({"presence":"offline","harness":"human","model":null,"cwd":null,"labels":{},"status":null,"title":null}).to_string(),
     }
 }
+/// The answer to a request that is not JSON. One whose only fault is an unpaired surrogate escape, a number past the double range
+/// or nesting past [`JSON_DEPTH_MAX`] is a request no call may carry (SPEC 21), refused `invalid_params` under its own id; anything
+/// else is a parse error.
+pub(crate) fn unparsable(text: &str) -> Value {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut lone = false;
+    let mut in_string = false;
+    let mut i = 0;
+    let unit = |at: usize| -> Option<u32> {
+        (bytes.get(at) == Some(&b'\\') && bytes.get(at + 1) == Some(&b'u'))
+            .then(|| text.get(at + 2..at + 6))
+            .flatten()
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+    };
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !in_string {
+            in_string = c == b'"';
+        } else if c == b'"' {
+            in_string = false;
+        } else if c == b'\\' {
+            if let Some(u) = unit(i) {
+                let high = (0xd800..0xdc00).contains(&u);
+                let paired = high && unit(i + 6).is_some_and(|v| (0xdc00..0xe000).contains(&v));
+                if paired {
+                    out.push_str(&text[i..i + 12]);
+                    i += 12;
+                    continue;
+                }
+                if (0xd800..0xe000).contains(&u) {
+                    lone = true;
+                    out.push_str("\\ufffd");
+                    i += 6;
+                    continue;
+                }
+            }
+            let end = i + 1 + text[i + 1..].chars().next().map_or(0, char::len_utf8);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        let len = text[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&text[i..i + len]);
+        i += len;
+    }
+    let refused = |message: &str| {
+        #[derive(Deserialize)]
+        struct Head {
+            id: Option<Value>,
+        }
+        let id = serde_json::from_str::<Head>(&out)
+            .ok()
+            .and_then(|head| head.id)
+            .filter(|id| id.is_string() || id.is_number())
+            .unwrap_or(Value::Null);
+        json!({"jsonrpc":"2.0","id":id,"error":Error::new("invalid_params", message).wire()})
+    };
+    let well_formed = || serde_json::from_str::<serde::de::IgnoredAny>(&out).is_ok();
+    match serde_json::from_str::<Value>(&out) {
+        Ok(_) if lone => refused("a string holds U+0000 or an unpaired surrogate"),
+        Err(e) if e.to_string().starts_with("recursion limit exceeded") && well_formed() => {
+            refused(&format!("a request nests at most {JSON_DEPTH_MAX} deep"))
+        }
+        Err(e) if e.to_string().starts_with("number out of range") && well_formed() => {
+            refused("a number is out of range")
+        }
+        _ => json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
+    }
+}
+/// How deep a request's JSON may nest: the parser's own recursion limit.
+const JSON_DEPTH_MAX: usize = 127;
 /// Account registry shared by both transports.
 pub struct Hub {
     accounts: Mutex<HashMap<String, Arc<Mutex<AccountHub>>>>,
@@ -422,6 +522,7 @@ pub struct Hub {
     wake_options: WakeOptions,
     judge: Option<Arc<JudgeSetup>>,
     topics: bool,
+    objectives: Arc<obj::ObjStores>,
 }
 /// Tracks an accepted upgrade until its socket task has finished.
 pub struct SocketLease(Arc<Hub>, Arc<AtomicUsize>);
@@ -464,6 +565,7 @@ impl Hub {
             wake_options: WakeOptions::default(),
             judge: None,
             topics: true,
+            objectives: Arc::new(obj::ObjStores::new(ObjBackend::Memory)),
         }
     }
     /// Closes the sockets whose credential was revoked, by this process or another one writing
@@ -529,6 +631,7 @@ impl Hub {
         Self {
             judge: self.judge.clone(),
             topics: self.topics,
+            objectives: self.objectives.clone(),
             ..Self::new(self.store.clone(), self.limits.clone())
                 .with_wake(wake.unwrap_or_else(|| self.wake_options.clone()))
         }
@@ -536,6 +639,11 @@ impl Hub {
     /// Whether this relay serves global topics (SPEC section 20); without them it answers as a relay from before topics.
     pub fn with_topics(mut self, topics: bool) -> Self {
         self.topics = topics;
+        self
+    }
+    /// Where this relay keeps each account's objectives (SPEC section 21); `Off` answers as a relay from before them.
+    pub fn with_objectives(mut self, backend: ObjBackend) -> Self {
+        self.objectives = Arc::new(obj::ObjStores::new(backend));
         self
     }
     /// Whether this relay has a judge model and key configured.
@@ -606,6 +714,13 @@ impl Hub {
                         judge: judge::gate(&self.limits, self.judge.as_deref()),
                         judge_setup: self.judge.clone(),
                         hub_credentials: std::collections::HashSet::new(),
+                        obj_stores: self.objectives.clone(),
+                        obj: None,
+                        obj_tag: None,
+                        obj_kept: HashMap::new(),
+                        obj_sending: std::collections::HashSet::new(),
+                        obj_unsettled: HashMap::new(),
+                        obj_retry: false,
                     })
                 })
             })
@@ -1074,7 +1189,7 @@ impl Hub {
                         if text.len()>frame_bytes {handle.frame_too_large(frame_bytes);break;}
                         let body = match serde_json::from_str::<Value>(&text) {
                             Ok(body) => body,
-                            Err(_) => {handle.send(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}).to_string());continue;}
+                            Err(_) => {handle.send(unparsable(&text).to_string());continue;}
                         };
                         if matches!(string(&body,"method"),"inbox"|"ask"|"ask_wait") && body["params"]["wait_s"].as_f64().is_some_and(|s|s>0.0) {
                             if polls.len() >= 32 {handle.close(1013,"too many pending requests");break;}
@@ -1176,3 +1291,7 @@ mod tests;
 #[cfg(test)]
 #[path = "hub/parts_tests.rs"]
 mod parts_tests;
+
+#[cfg(test)]
+#[path = "hub/obj_tests.rs"]
+mod obj_tests;

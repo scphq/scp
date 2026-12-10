@@ -96,6 +96,9 @@ enum Command {
         /// Serve no global topics, as a relay from before them
         #[arg(long)]
         no_topics: bool,
+        /// Serve no objectives, as a relay from before them; otherwise each account keeps them beside the store
+        #[arg(long)]
+        no_objectives: bool,
         /// The relay judge's model at its provider; with a key in JUDGE_API_KEY or OPENROUTER_API_KEY,
         /// an account's owners or admins can turn the judge on
         #[arg(long, env = "JUDGE_MODEL")]
@@ -234,8 +237,22 @@ enum DeviceCommand {
         user_code: String,
     },
 }
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+/// The stack of each runtime thread: an objectives call runs a deep tree of futures.
+const THREAD_STACK: usize = 16 << 20;
+fn main() -> std::process::ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(THREAD_STACK)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(serve_main()),
+        Err(e) => {
+            eprintln!("scp-relay: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+async fn serve_main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let format = cli.log_format.unwrap_or_else(|| {
         if std::io::stderr().is_terminal() {
@@ -275,6 +292,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limits,
             cors_origin,
             no_topics,
+            no_objectives,
             auth,
             trusted_proxy,
             trusted_header_user,
@@ -362,6 +380,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .with_wake(waking)
                 .with_judge(judge)
                 .with_topics(!no_topics)
+                .with_objectives(if no_objectives {
+                    scp_relay::hub::ObjBackend::Off
+                } else {
+                    scp_relay::hub::ObjBackend::beside(&cli.store)
+                })
                 .with_auth(chain)
                 .with_cors_origins(cors_origin);
             let hub = state.hub.clone();

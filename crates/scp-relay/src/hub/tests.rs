@@ -3,7 +3,7 @@ use super::*;
 pub(in crate::hub) async fn fixture() -> (Arc<Hub>, Grant) {
     fixture_limits(&[]).await
 }
-async fn fixture_limits(overrides: &[&str]) -> (Arc<Hub>, Grant) {
+pub(in crate::hub) async fn fixture_limits(overrides: &[&str]) -> (Arc<Hub>, Grant) {
     let mut limits = crate::http::Limits::default();
     for raw in overrides {
         limits.apply(raw).unwrap();

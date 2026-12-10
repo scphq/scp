@@ -1,0 +1,99 @@
+import { expect, test } from "bun:test"
+import { ObjectivesClient } from "./obj-client"
+import { HttpObjectivesProvider } from "./obj-provider"
+import { RelayError } from "./protocol"
+
+const CALLER = { principal: "ep_h", kind: "human" as const, name: "h", steward: true, read_only: false }
+
+function provider(answer: (path: string, init: RequestInit) => Response | Promise<Response>, url = "http://127.0.0.1:9", timeoutMs?: number) {
+  const seen: { path: string; init: RequestInit }[] = []
+  const fetchFn = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    const path = new URL(String(input)).pathname
+    seen.push({ path, init })
+    if (path === "/capabilities") return Response.json({ capabilities: ["objectives.views"], limits: {} })
+    return answer(path, init)
+  }) as typeof fetch
+  return { p: new HttpObjectivesProvider({ url, secret: async () => "s3cret", fetch: fetchFn, ...(timeoutMs ? { timeoutMs } : {}) }), seen }
+}
+
+const reply = (init: RequestInit, body: Record<string, unknown>) => Response.json({ jsonrpc: "2.0", id: JSON.parse(String(init.body)).id, ...body })
+
+const code = async (p: Promise<unknown>) => {
+  try {
+    await p
+    return "ok"
+  } catch (error) {
+    return error instanceof RelayError ? error.code : String(error)
+  }
+}
+
+test("a provider is reached over https, or http on this machine only", () => {
+  expect(() => provider(() => new Response(), "http://tracker.example.com")).toThrow()
+  expect(() => provider(() => new Response(), "https://tracker.example.com")).not.toThrow()
+  expect(() => provider(() => new Response(), "http://localhost:8080")).not.toThrow()
+})
+
+test("an answer that is not a JSON-RPC response, or names an unknown error code, is unavailable; a known code and its details pass through", async () => {
+  expect(await code(provider(() => Response.json({ hello: 1 })).p.call(CALLER, "obj_get", {}))).toBe("unavailable")
+  expect(await code(provider(() => Response.json([1])).p.call(CALLER, "obj_get", {}))).toBe("unavailable")
+  expect(await code(provider((_, init) => reply(init, { error: { message: "x", data: { code: "made_up" } } })).p.call(CALLER, "obj_get", {}))).toBe(
+    "unavailable",
+  )
+  expect(await code(provider(() => Response.json({ result: { ok: true } })).p.call(CALLER, "obj_get", {}))).toBe("unavailable")
+  expect(await code(provider(() => Response.json({ jsonrpc: "2.0", id: 999, result: { ok: true } })).p.call(CALLER, "obj_get", {}))).toBe("unavailable")
+  expect(await code(provider((_, init) => reply(init, { result: 1, error: { message: "x", data: { code: "conflict" } } })).p.call(CALLER, "obj_get", {}))).toBe(
+    "unavailable",
+  )
+  for (const error of [null, false, 0, ""]) expect(await code(provider((_, init) => reply(init, { error })).p.call(CALLER, "obj_get", {}))).toBe("unavailable")
+  expect(await code(provider((_, init) => reply(init, { result: { ok: true } })).p.call(CALLER, "obj_get", {}))).toBe("ok")
+  const refused = provider((_, init) => reply(init, { error: { message: "stale", data: { code: "conflict", version: 4 } } }))
+  const error = await refused.p.call(CALLER, "obj_update", {}).catch((e) => e as RelayError)
+  expect(error).toMatchObject({ code: "conflict", detail: { version: 4 } })
+})
+
+test("a call that waits gets that much longer than the usual timeout", async () => {
+  const slow = (_: string, init: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(reply(init, { result: { ok: true } })), 150)
+      init.signal?.addEventListener("abort", () => {
+        clearTimeout(timer)
+        reject(new Error("aborted"))
+      })
+    })
+  expect(await code(provider(slow, undefined, 50).p.call(CALLER, "obj_events", {}))).toBe("unavailable")
+  expect(await code(provider(slow, undefined, 50).p.call(CALLER, "obj_events", { wait_s: 1 }))).toBe("ok")
+})
+
+test("the event stream resumes from the stored cursor and stores the next one after handing its frames over", async () => {
+  const afters: string[] = []
+  let stored: string | null = "c1"
+  const { p } = provider((path) => {
+    if (path !== "/events") return Response.json({ result: null })
+    return new Promise<Response>((r) => setTimeout(() => r(Response.json({ frames: [{ type: "message", id: "m1" }], cursor: "c2" })), 5))
+  })
+  const frames: unknown[] = []
+  const origFetch = (p as unknown as { fetchFn: typeof fetch }).fetchFn
+  ;(p as unknown as { fetchFn: typeof fetch }).fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    if (url.pathname === "/events") afters.push(url.searchParams.get("after") ?? "")
+    return origFetch(input, init)
+  }) as typeof fetch
+  const stop = p.subscribe((f) => frames.push(f), {
+    get: () => stored,
+    set: (c) => {
+      stored = c
+    },
+  })
+  await new Promise((r) => setTimeout(r, 30))
+  stop()
+  expect(afters[0]).toBe("c1")
+  expect(stored).toBe("c2")
+  expect(frames.length).toBeGreaterThan(0)
+})
+
+test("the typed client keeps an error's details", async () => {
+  const fetchFn = (async () => Response.json({ error: { message: "stale", data: { code: "conflict", version: 7, op: 1 } } })) as unknown as typeof fetch
+  const client = ObjectivesClient.http({ base: "http://127.0.0.1:9", token: "t", fetch: fetchFn })
+  const error = await client.get("x").catch((e) => e as RelayError)
+  expect(error).toMatchObject({ code: "conflict", detail: { version: 7, op: 1 } })
+})

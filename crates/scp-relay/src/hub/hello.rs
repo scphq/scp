@@ -36,6 +36,12 @@ impl AccountHub {
         {
             list.push(json!("topics"));
         }
+        if self.obj_served()
+            && let Some(list) = info["capabilities"].as_array_mut()
+        {
+            list.push(json!("objectives"));
+            list.extend(scp_objectives::OBJ_PARTS.iter().map(|part| json!(part)));
+        }
         if !machine.is_empty() {
             info["machine"] = json!(machine);
         }
@@ -224,6 +230,9 @@ impl AccountHub {
             changes
                 .states
                 .push(Self::topic_machine_change(machine, p["topics"] == true));
+            changes
+                .states
+                .push(Self::obj_machine_change(machine, p["objectives"] == true));
             if p["topics"] != true {
                 changes.drop_topic_unread.extend(
                     endpoints

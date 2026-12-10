@@ -367,6 +367,14 @@ impl AccountHub {
         if p["require_reply"] == true {
             envelope["require_reply"] = json!(true);
         }
+        if let Some((via, obj)) = self.obj_tag.take() {
+            if !via.is_null() {
+                envelope["via"] = via;
+            }
+            if !obj.is_null() {
+                envelope["obj"] = obj;
+            }
+        }
         let mut result = json!({"id":id,"thread":thread,"hop":hop,"deliveries":recipients.iter().map(|e|{
             let f=fields(e);let presence=string(&f,"presence");let mut d=json!({"endpoint":e.id,"address":self.address(e),"offline":presence=="offline" && e.last_seen.is_none_or(|at|now-at>=10000),"last_seen":e.last_seen.map(iso)});
             if matches!(presence,"offline"|"hibernated"){d["queued"]=json!(true);}
@@ -426,6 +434,14 @@ impl AccountHub {
                 }
             }
         }
+        if let Some(ask) = parent
+            .as_ref()
+            .filter(|m| kind == "reply" && m.thread.starts_with("obj:") && self.obj_served())
+        {
+            changes
+                .states
+                .push(self.obj_answer_handoff(&ask.id, from, body).await?);
+        }
         let paused_pair = changes
             .states
             .iter()
@@ -457,6 +473,7 @@ impl AccountHub {
                 changes,
             )
             .await?;
+        self.obj_answers().await;
         self.observe(from, now);
         for e in &recipients {
             self.observe(&e.id, now);

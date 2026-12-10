@@ -1,0 +1,5571 @@
+import {
+  addDays,
+  checkFilter,
+  checkSort,
+  cut,
+  DATE,
+  dateValue,
+  decodeCursor,
+  encodeCursor,
+  parseObjQuery,
+  prefixEnd,
+  priorityOf,
+  prioRank,
+  queryTokens,
+  rankAfter,
+  rankBetween,
+  termsOf,
+  timeValue,
+  timestampMs,
+  todayIn,
+} from "./obj-query"
+import {
+  OBJ_LIMITS,
+  type ObjAccess,
+  type ObjCaller,
+  type ObjCategory,
+  type ObjCond,
+  type ObjCycleSettings,
+  type ObjCycleView,
+  type ObjEvent,
+  type ObjEventType,
+  type ObjFilter,
+  type ObjHealth,
+  type ObjItemView,
+  type ObjKind,
+  type ObjLabel,
+  type ObjLimits,
+  type ObjNotification,
+  type ObjPrincipals,
+  type ObjPrincipalView,
+  type ObjReason,
+  type ObjRecordType,
+  type ObjRole,
+  type ObjRollup,
+  type ObjSort,
+  type ObjSpaceSettings,
+  type ObjSpaceView,
+  type ObjState,
+  type ObjStatus,
+} from "./obj-types"
+import { RelayError } from "./protocol"
+import { one, type Sql, type SqlValue } from "./sql"
+
+/** what an engine needs from the broker or hub around it */
+export interface ObjHost {
+  /** `local` on a broker, the org handle on a hub */
+  home(): string
+  /** whether an address's first segment names this home */
+  isHome(segment: string): boolean
+  now(): number
+  hash(value: string): string
+  /** a principal by id, null when unknown */
+  principal(id: string): ObjPrincipalView | null
+  /** a principal from an id, an address or `member:<name>`; `me` is resolved before */
+  resolve(input: string): string | null
+  /** spawn ancestors of an agent endpoint, nearest first */
+  ancestors(endpoint: string): string[]
+  /** whether agent `a` has authority over endpoint `b` (SPEC 10.6): an ancestor, or an admin of its tree or of a group it is in */
+  authority(a: string, b: string): boolean
+  /** whether a principal is a steward of the home: the broker's human, or an owner or admin of the account */
+  steward(principal: string): boolean
+  /** the agents a human counts as theirs (`my_agents`), or `all` for every agent of the home */
+  myAgents(caller: ObjCaller): string[] | "all"
+  /** a credential found in text, or null */
+  secret(text: string): string | null
+  /** a loud event's inbox message to agents; the host applies its per-recipient checks and never throws */
+  deliver(delivery: { actor: string; to: string[]; text: string; via: string; obj: { space: string; item: string; seq: number; type: ObjEventType } }): void
+  /** what the host knows of an endpoint for wakes and side chats, null when unknown */
+  endpoint(id: string): ObjEndpointState | null
+  /**
+   * a message to an endpoint as `actor` (an agent's endpoint, else the home's human): an ask, a wake or a chat turn. `strict` refuses as a
+   * send does; otherwise a refused recipient throws too, and the engine skips it
+   */
+  request(d: {
+    actor: string
+    to: string
+    kind: "request" | "message"
+    text: string
+    thread: string
+    via: string | null
+    obj: { space: string; item: string; seq: number; type: ObjEventType } | null
+    strict: boolean
+    chat?: boolean
+  }): { id: string }
+  /** text with credentials redacted */
+  redact(text: string): string
+  /** starts a side chat's launcher on the source endpoint's machine, after the start commits */
+  startChat(chat: {
+    chat: string
+    source: string
+    endpoint: string
+    mode: string
+    seed: string
+    item: string
+    at_seq: number
+    /** the one-time launch credential the launcher presents with `obj_chat_state`; never stored, only its hash */
+    token: string
+    harness: string | null
+    session: string | null
+    transcript: string | null
+    cwd: string | null
+  }): void
+  /** a side chat message, streamed to the chat's owner and the space's admins only */
+  chatMessage(m: { chat: string; owner: string; space: string; message: Record<string, unknown> }): void
+  /** deletes the ordinary messages of a thread, and their deliveries */
+  purgeThread(thread: string): void
+  /** stops an ended side chat's launcher */
+  endChat(chat: { chat: string; endpoint: string; machine: string | null }): void
+  /** an event, for live watchers once its change commits; `item` is the item's id */
+  emit(event: { space: string; seq: number; event: ObjEvent; item: string | null }): void
+}
+
+export const OBJ_SCHEMA: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS obj_spaces (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL,
+    access TEXT NOT NULL, timezone TEXT NOT NULL, cycles TEXT, settings TEXT NOT NULL, states TEXT NOT NULL, next_number INTEGER NOT NULL, seq INTEGER NOT NULL,
+    checked_on TEXT, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, archived_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS obj_members (space TEXT NOT NULL, principal TEXT NOT NULL, role TEXT NOT NULL, tree INTEGER NOT NULL, added_by TEXT NOT NULL,
+    added_at INTEGER NOT NULL, PRIMARY KEY (space, principal))`,
+  `CREATE INDEX IF NOT EXISTS obj_members_principal ON obj_members (principal)`,
+  `CREATE TABLE IF NOT EXISTS obj_items (id TEXT PRIMARY KEY, space TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT, title TEXT NOT NULL,
+    body TEXT NOT NULL, state TEXT, status TEXT, state_cat TEXT NOT NULL, priority INTEGER NOT NULL, prio_rank INTEGER NOT NULL, estimate REAL, due TEXT,
+    start_on TEXT, target_on TEXT, owner TEXT, agent TEXT, creator TEXT NOT NULL, parent TEXT, project TEXT, path TEXT NOT NULL, depth INTEGER NOT NULL,
+    cycle TEXT, milestone TEXT, members TEXT, rank TEXT NOT NULL, ext_key TEXT, last_agent TEXT, health TEXT, health_at INTEGER,
+    r_issues INTEGER NOT NULL DEFAULT 0, r_completed INTEGER NOT NULL DEFAULT 0, r_started INTEGER NOT NULL DEFAULT 0, r_canceled INTEGER NOT NULL DEFAULT 0,
+    p_total REAL NOT NULL DEFAULT 0, p_completed REAL NOT NULL DEFAULT 0, p_started REAL NOT NULL DEFAULT 0, p_canceled REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, canceled_at INTEGER, archived_at INTEGER,
+    version INTEGER NOT NULL)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS obj_items_number ON obj_items (space, number)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS obj_items_ext ON obj_items (space, ext_key) WHERE ext_key IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS obj_items_updated ON obj_items (space, archived_at, state_cat, updated_at, id)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_space_updated ON obj_items (space, updated_at, id)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_owner ON obj_items (space, owner, state_cat)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_agent ON obj_items (space, agent, state_cat)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_agent_only ON obj_items (agent)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_owner_only ON obj_items (owner)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_parent ON obj_items (space, parent, rank)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_path ON obj_items (space, path)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_cycle ON obj_items (space, cycle)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_milestone ON obj_items (space, milestone)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_due ON obj_items (space, due)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_due_order ON obj_items (space, (due IS NULL), IFNULL(due, ''), id)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_priority ON obj_items (space, prio_rank, id)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_rank ON obj_items (space, rank, id)`,
+  `CREATE TABLE IF NOT EXISTS obj_item_labels (item TEXT NOT NULL, label TEXT NOT NULL, space TEXT NOT NULL, PRIMARY KEY (item, label))`,
+  `CREATE INDEX IF NOT EXISTS obj_item_labels_label ON obj_item_labels (space, label, item)`,
+  `CREATE TABLE IF NOT EXISTS obj_initiative_projects (initiative TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (initiative, project))`,
+  `CREATE INDEX IF NOT EXISTS obj_initiative_projects_project ON obj_initiative_projects (project)`,
+  `CREATE TABLE IF NOT EXISTS obj_records (id TEXT PRIMARY KEY, space TEXT, item TEXT, type TEXT NOT NULL, position REAL NOT NULL, data TEXT NOT NULL,
+    created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS obj_records_space ON obj_records (space, type, position)`,
+  `CREATE INDEX IF NOT EXISTS obj_records_item ON obj_records (item, type, created_at)`,
+  `CREATE TABLE IF NOT EXISTS obj_comments (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+    reply_to TEXT, created_at INTEGER NOT NULL, edited_at INTEGER, deleted_at INTEGER, kind TEXT NOT NULL DEFAULT 'comment', error TEXT)`,
+  `CREATE INDEX IF NOT EXISTS obj_comments_item ON obj_comments (item, created_at, id)`,
+  `CREATE TABLE IF NOT EXISTS obj_relations (id TEXT PRIMARY KEY, space TEXT NOT NULL, type TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL,
+    created_by TEXT NOT NULL, created_at INTEGER NOT NULL, removed_at INTEGER)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS obj_relations_pair ON obj_relations (type, src, dst)`,
+  `CREATE INDEX IF NOT EXISTS obj_relations_dst ON obj_relations (dst, type)`,
+  `CREATE TABLE IF NOT EXISTS obj_links (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, url TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+    meta TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, removed_at INTEGER)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS obj_links_url ON obj_links (item, url)`,
+  `CREATE TABLE IF NOT EXISTS obj_subs (target TEXT NOT NULL, principal TEXT NOT NULL, space TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (target, principal))`,
+  `CREATE INDEX IF NOT EXISTS obj_subs_principal ON obj_subs (principal)`,
+  `CREATE TABLE IF NOT EXISTS obj_events (space TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, actor TEXT NOT NULL, item TEXT,
+    type TEXT NOT NULL, changes TEXT, record TEXT, summary TEXT NOT NULL, PRIMARY KEY (space, seq))`,
+  `CREATE INDEX IF NOT EXISTS obj_events_item ON obj_events (item, seq)`,
+  `CREATE TABLE IF NOT EXISTS obj_notifs (id TEXT PRIMARY KEY, principal TEXT NOT NULL, space TEXT NOT NULL, item TEXT NOT NULL, event TEXT NOT NULL,
+    seq INTEGER NOT NULL, reason TEXT NOT NULL, actor TEXT NOT NULL, summary TEXT NOT NULL, created_at INTEGER NOT NULL, read_at INTEGER,
+    snoozed_until INTEGER, archived_at INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS obj_notifs_principal ON obj_notifs (principal, archived_at, created_at, id)`,
+  `CREATE INDEX IF NOT EXISTS obj_notifs_read ON obj_notifs (principal, read_at)`,
+  `CREATE TABLE IF NOT EXISTS obj_terms (space TEXT NOT NULL, term TEXT NOT NULL, item TEXT NOT NULL, title INTEGER NOT NULL, PRIMARY KEY (space, term, item))`,
+  `CREATE INDEX IF NOT EXISTS obj_terms_item ON obj_terms (item)`,
+  `CREATE TABLE IF NOT EXISTS obj_idem (caller TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL,
+    created_at INTEGER NOT NULL, PRIMARY KEY (caller, client_id))`,
+  `CREATE TABLE IF NOT EXISTS obj_wakes (item TEXT NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL, reason TEXT NOT NULL, outcome TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS obj_wakes_item ON obj_wakes (item, at)`,
+  `CREATE INDEX IF NOT EXISTS obj_wakes_by ON obj_wakes (by, at)`,
+  `CREATE TABLE IF NOT EXISTS obj_asks (message TEXT PRIMARY KEY, item TEXT NOT NULL, comment TEXT NOT NULL, asker TEXT NOT NULL, target TEXT NOT NULL,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS obj_chats (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, started_by TEXT NOT NULL, harness TEXT, mode TEXT NOT NULL,
+    machine TEXT, source TEXT NOT NULL, endpoint TEXT NOT NULL, endpoint_id TEXT, launch_hash TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, at_seq INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    last_at INTEGER NOT NULL, ended_at INTEGER, purged_at INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS obj_chats_item ON obj_chats (item, created_at)`,
+  `CREATE INDEX IF NOT EXISTS obj_chats_owner ON obj_chats (started_by, state)`,
+  `CREATE TABLE IF NOT EXISTS obj_chat_messages (chat TEXT NOT NULL, seq INTEGER NOT NULL, from_kind TEXT NOT NULL, by TEXT NOT NULL, text TEXT NOT NULL,
+    at INTEGER NOT NULL, PRIMARY KEY (chat, seq))`,
+  `CREATE TABLE IF NOT EXISTS obj_cycle_days (cycle TEXT NOT NULL, date TEXT NOT NULL, points REAL NOT NULL, completed REAL NOT NULL, started REAL NOT NULL,
+    PRIMARY KEY (cycle, date))`,
+]
+
+/** columns added after a table's first release: added to an older table on migration */
+const OBJ_COLUMNS: [string, string, string][] = [
+  ["obj_items", "ext_key", "TEXT"],
+  ["obj_items", "last_agent", "TEXT"],
+  ["obj_comments", "kind", "TEXT NOT NULL DEFAULT 'comment'"],
+  ["obj_comments", "error", "TEXT"],
+  ["obj_chats", "endpoint_id", "TEXT"],
+  ["obj_chats", "launch_hash", "TEXT NOT NULL DEFAULT ''"],
+  ["obj_relations", "removed_at", "INTEGER"],
+  ["obj_links", "removed_at", "INTEGER"],
+  ["obj_idem", "spaces", "TEXT"],
+]
+
+/** creates the objectives tables, adds columns an older store lacks, then the indexes */
+export function migrateObjectives(sql: Sql): void {
+  for (const statement of OBJ_SCHEMA) if (statement.startsWith("CREATE TABLE")) sql.all(statement)
+  for (const [table, column, type] of OBJ_COLUMNS) {
+    const columns = sql.all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name)
+    if (!columns.includes(column)) sql.all(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
+  }
+  for (const statement of OBJ_SCHEMA) if (!statement.startsWith("CREATE TABLE")) sql.all(statement)
+}
+
+export const OBJ_METHODS = new Set([
+  "obj_spaces",
+  "obj_space_create",
+  "obj_space_update",
+  "obj_space_member",
+  "obj_create",
+  "obj_update",
+  "obj_get",
+  "obj_items",
+  "obj_claim",
+  "obj_release",
+  "obj_put",
+  "obj_rm",
+  "obj_records",
+  "obj_subscribe",
+  "obj_events",
+  "obj_inbox",
+  "obj_inbox_mark",
+  "obj_batch",
+  "obj_context",
+  "obj_ask",
+  "obj_wake",
+  "obj_chat_start",
+  "obj_chat_send",
+  "obj_chat_messages",
+  "obj_chat_end",
+  "obj_chats",
+  "obj_chat_state",
+  "obj_chat_reply",
+  "obj_grant_map",
+  "obj_ask_sent",
+  "obj_answered",
+  "obj_chat_unsend",
+  "obj_chat_sent",
+  "obj_idem_store",
+  "obj_chat_failed",
+])
+
+export const OBJ_MUTATING: ReadonlySet<string> = new Set([
+  "obj_ask",
+  "obj_wake",
+  "obj_chat_start",
+  "obj_chat_send",
+  "obj_chat_end",
+  "obj_chat_state",
+  "obj_chat_reply",
+  "obj_space_create",
+  "obj_space_update",
+  "obj_space_member",
+  "obj_create",
+  "obj_update",
+  "obj_claim",
+  "obj_release",
+  "obj_put",
+  "obj_rm",
+  "obj_subscribe",
+  "obj_inbox_mark",
+  "obj_batch",
+  "obj_grant_map",
+  "obj_ask_sent",
+  "obj_answered",
+  "obj_chat_unsend",
+  "obj_chat_sent",
+  "obj_idem_store",
+  "obj_chat_failed",
+])
+
+export const SPACE_SLUG = /^[a-z0-9][a-z0-9-]{0,31}$/
+export const SPACE_KEY = /^[A-Z][A-Z0-9]{0,9}$/
+const EXT_KEY = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/
+const PROJECT_SLUG = /^[a-z0-9][a-z0-9-]{0,47}$/
+const SHORT_ID = /^([A-Z][A-Z0-9]{0,9})-(\d{1,9})$/
+const RESERVED_SLUGS = new Set(["local", "me", "relay", "inbox", "views", "all"])
+const COLOR = /^#[0-9a-fA-F]{6}$/
+const TIMEZONES = new Set<string>()
+const IDEMPOTENCY_MS = 86_400_000
+const TITLE_CHARS = 256
+const BODY_BYTES = 65_536
+const DONE = new Set<ObjCategory>(["completed", "canceled"])
+const CATEGORIES: readonly ObjCategory[] = ["triage", "backlog", "unstarted", "started", "completed", "canceled"]
+const STATUSES: readonly ObjStatus[] = ["backlog", "planned", "in_progress", "paused", "completed", "canceled"]
+const STATUS_CAT: Record<ObjStatus, ObjCategory> = {
+  backlog: "backlog",
+  planned: "unstarted",
+  in_progress: "started",
+  paused: "unstarted",
+  completed: "completed",
+  canceled: "canceled",
+}
+const ROLE_RANK: Record<ObjRole, number> = { guest: 1, member: 2, admin: 3 }
+const LOUD = new Set<ObjEventType>(["assigned", "state", "commented", "related", "posted"])
+const REASON_RANK: ObjReason[] = ["assigned", "mention", "review", "owner", "agent", "ancestor", "subscribed", "due"]
+const INCLUDES = new Set(["children", "comments", "relations", "links", "updates", "events"])
+const LINK_KINDS = new Set(["pr", "commit", "release", "artifact", "doc", "attachment", "other"])
+const RELATION_TYPES = new Set(["blocks", "related", "duplicate"])
+const RECORD_TYPES = new Set<ObjRecordType>(["state", "label", "cycle", "milestone", "view", "template", "comment", "relation", "link", "update"])
+const GROUPS = new Set(["state", "priority", "owner", "agent", "project", "cycle", "label", "milestone", "none"])
+/** a subtree larger than this is filtered while scanning the sort's index, not read whole by path and sorted */
+const UNDER_INDEXED = 2000
+/** the linked projects an initiative's view lists; the rest are counted in its rollup */
+const INITIATIVE_PROJECTS_SHOWN = 1000
+/** rows a bulk change reads or writes per statement */
+const RELEASE_PAGE = 200
+/** what a guest may set on the issue it files */
+const GUEST_FIELDS = new Set(["kind", "space", "parent", "title", "body", "priority", "labels", "estimate", "due", "subscribe", "client_id"])
+/** methods a batch refuses: a batch never sends a message the host must carry */
+const NOT_BATCHED = new Set([
+  "obj_batch",
+  "obj_ask",
+  "obj_chat_send",
+  "obj_chat_state",
+  "obj_chat_reply",
+  "obj_grant_map",
+  "obj_ask_sent",
+  "obj_answered",
+  "obj_chat_unsend",
+  "obj_chat_sent",
+  "obj_idem_store",
+  "obj_chat_failed",
+])
+const WAKE_DEBOUNCE_MS = 60_000
+/** what a chat seed as of an earlier event cannot know: counts, rollups and flags derived from the item's present */
+const AS_OF_DERIVED = [
+  "excerpt",
+  "health_stale",
+  "overdue",
+  "rollup",
+  "subscribers",
+  "subscribed",
+  "blocked",
+  "relations_count",
+  "comments_count",
+  "links_count",
+  "updated_at",
+  "version",
+  "decision_reason",
+  "hidden_projects",
+  "projects_truncated",
+  "health_at",
+  "started_at",
+  "completed_at",
+  "canceled_at",
+  "archived_at",
+  "last_agent",
+]
+const WAKES_PER_HOUR = 20
+const WAKES_PER_CALLER_HOUR = 60
+const CHAT_IDLE_MS = 6 * 3_600_000
+/** harnesses whose sessions fork natively (`--resume <id> --fork-session`); a `claude-*` label counts as claude */
+const FORK_HARNESSES = ["claude"]
+const COMMENT_KINDS = new Set(["comment", "question", "handback", "decision"])
+const BUILTIN_VIEWS = new Set(["my", "my_agents", "decisions"])
+
+export const DEFAULT_STATES: readonly ObjState[] = [
+  { id: "triage", name: "Triage", category: "triage", color: "#fc7840", position: 0, needs_human: true },
+  { id: "backlog", name: "Backlog", category: "backlog", color: "#bec2c8", position: 1, needs_human: false },
+  { id: "todo", name: "Todo", category: "unstarted", color: "#e2e2e2", position: 2, needs_human: false },
+  { id: "in_progress", name: "In Progress", category: "started", color: "#f2c94c", position: 3, needs_human: false },
+  { id: "in_review", name: "In Review", category: "started", color: "#0f783c", position: 4, needs_human: true },
+  { id: "blocked", name: "Blocked", category: "started", color: "#eb5757", position: 5, needs_human: true },
+  { id: "done", name: "Done", category: "completed", color: "#5e6ad2", position: 6, needs_human: false },
+  { id: "canceled", name: "Canceled", category: "canceled", color: "#95a2b3", position: 7, needs_human: false },
+]
+
+const DEFAULT_SETTINGS: ObjSpaceSettings = {
+  agents_edit: "own",
+  notify_ancestors: true,
+  update_stale_days: 14,
+  default_state: "backlog",
+  triage_state: "triage",
+  repo: null,
+  fleet: true,
+  chat_retention_days: 30,
+  pr_source: null,
+}
+
+interface SpaceRow {
+  id: string
+  slug: string
+  key: string
+  name: string
+  description: string
+  access: ObjAccess
+  timezone: string
+  cycles: string | null
+  settings: string
+  states: string
+  next_number: number
+  seq: number
+  checked_on: string | null
+  created_at: number
+  created_by: string
+  archived_at: number | null
+}
+
+interface ItemRow {
+  id: string
+  space: string
+  number: number
+  kind: ObjKind
+  slug: string | null
+  title: string
+  body: string
+  state: string | null
+  status: ObjStatus | null
+  state_cat: ObjCategory
+  priority: number
+  prio_rank: number
+  estimate: number | null
+  due: string | null
+  start_on: string | null
+  target_on: string | null
+  owner: string | null
+  agent: string | null
+  creator: string
+  parent: string | null
+  project: string | null
+  path: string
+  depth: number
+  cycle: string | null
+  milestone: string | null
+  members: string | null
+  rank: string
+  ext_key: string | null
+  last_agent: string | null
+  health: ObjHealth | null
+  health_at: number | null
+  r_issues: number
+  r_completed: number
+  r_started: number
+  r_canceled: number
+  p_total: number
+  p_completed: number
+  p_started: number
+  p_canceled: number
+  created_at: number
+  updated_at: number
+  started_at: number | null
+  completed_at: number | null
+  canceled_at: number | null
+  archived_at: number | null
+  version: number
+}
+
+interface RecordRow {
+  id: string
+  space: string | null
+  item: string | null
+  type: ObjRecordType
+  position: number
+  data: string
+  created_by: string
+  created_at: number
+  updated_at: number
+  archived_at: number | null
+}
+
+type Counters = [number, number, number, number, number, number, number, number]
+const ZERO: Counters = [0, 0, 0, 0, 0, 0, 0, 0]
+
+type Params = Record<string, unknown>
+type Space = SpaceRow & { st: ObjState[]; set: ObjSpaceSettings; cyc: ObjCycleSettings | null }
+export interface ObjEndpointState {
+  presence: "online" | "idle" | "offline" | "hibernated"
+  status: { state: string; note: string } | null
+  status_at: string | null
+  revivable: boolean
+  wake: string | null
+  waking: boolean
+  declined: string | null
+  retired: boolean
+  /** offline past `LIMITS.handleBoundS` with no way to wake it */
+  stale: boolean
+  title: string | null
+  machine: string | null
+  harness: string | null
+  session: string | null
+  transcript: string | null
+  cwd: string | null
+}
+
+interface ChatRow {
+  id: string
+  space: string
+  item: string
+  started_by: string
+  harness: string | null
+  mode: string
+  machine: string | null
+  source: string
+  endpoint: string
+  endpoint_id: string | null
+  launch_hash: string
+  state: string
+  reason: string | null
+  at_seq: number
+  created_at: number
+  last_at: number
+  ended_at: number | null
+  purged_at: number | null
+}
+
+interface Ctx {
+  signal?: { item: string } | undefined
+  chats?: Parameters<ObjHost["startChat"]>[0][]
+  chatsEnded?: Parameters<ObjHost["endChat"]>[0][]
+  caller: ObjCaller
+  /** inside a write's transaction: cycle upkeep runs in it instead of its own */
+  inTx?: boolean
+  /** the spaces this call resolved a reference in, which a repeat of its client_id must still see */
+  touched?: Set<string> | undefined
+  /** events written in this call, emitted after it commits */
+  events: { space: string; seq: number; event: ObjEvent; item: string | null }[]
+  deliveries: Parameters<ObjHost["deliver"]>[0][]
+  /** where the current mutation's messages start in `deliveries`: a wake it triggers withholds only those */
+  deliveryMark?: number
+}
+
+function randomToken(): string {
+  const bytes = new Uint8Array(32)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")
+}
+
+let lastIdMs = 0
+let idSeq = 0
+
+/** an id sortable by creation, also within one millisecond: the time, a per-millisecond counter, then random hex */
+function newId(prefix: string, now: number): string {
+  idSeq = now === lastIdMs ? idSeq + 1 : 0
+  lastIdMs = now
+  const bytes = new Uint8Array(6)
+  crypto.getRandomValues(bytes)
+  return `${prefix}_${now.toString(36).padStart(9, "0")}${(idSeq & 0xffff).toString(16).padStart(4, "0")}${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`
+}
+
+const iso = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString())
+/** stored JSON; text that does not parse is a storage failure, never an empty value */
+const json = <T>(text: string | null, fallback: T): T => {
+  if (!text) return fallback
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new RelayError("unavailable", "the objectives store failed")
+  }
+}
+const bytes = (s: string): number => new TextEncoder().encode(s).length
+const isObj = (v: unknown): v is Params => typeof v === "object" && v !== null && !Array.isArray(v)
+
+/**
+ * a record of the item, by its alias `t`, written at or before the anchor event and not changed after it: the events that wrote it
+ * carry its id; binds the anchor seq twice
+ */
+const recordedBy = (t: string): string =>
+  `EXISTS (SELECT 1 FROM obj_events e WHERE e.item = ${t}.item AND e.seq <= ? AND length(replace(e.record, '"id":"' || ${t}.id || '"', '')) < length(e.record)) AND NOT EXISTS (SELECT 1 FROM obj_events e WHERE e.item = ${t}.item AND e.seq > ? AND length(replace(e.record, '"id":"' || ${t}.id || '"', '')) < length(e.record))`
+
+/** a principal as a seed of an earlier time shows it: without its live presence, harness or status */
+const pastPrincipal = (p: ObjPrincipalView | undefined): ObjPrincipalView | undefined => {
+  if (!p) return p
+  const { presence: _p, harness: _h, status: _s, ...rest } = p
+  return rest
+}
+
+function str(v: unknown, field: string, max: number, opts: { empty?: boolean } = {}): string {
+  if (typeof v !== "string") throw new RelayError("invalid_params", `${field} is a string`)
+  const t = v.trim()
+  if (!t && !opts.empty) throw new RelayError("invalid_params", `${field} is empty`)
+  if (t.length > max) throw new RelayError("too_large", `${field} is at most ${max} characters`)
+  return t
+}
+
+function text(v: unknown, field: string): string {
+  if (typeof v !== "string") throw new RelayError("invalid_params", `${field} is a string`)
+  if (bytes(v) > BODY_BYTES) throw new RelayError("too_large", `${field} is at most ${BODY_BYTES} bytes`)
+  return v
+}
+
+function validTimezone(tz: unknown): string {
+  if (typeof tz !== "string") throw new RelayError("invalid_params", "timezone is an IANA name")
+  if (TIMEZONES.has(tz)) return tz
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz })
+  } catch {
+    throw new RelayError("invalid_params", `${tz} is not a time zone`)
+  }
+  TIMEZONES.add(tz)
+  return tz
+}
+
+function contribution(row: Pick<ItemRow, "kind" | "archived_at" | "state_cat" | "estimate">): Counters {
+  if (row.kind !== "issue" || row.archived_at !== null) return ZERO
+  const w = row.estimate ?? 1
+  const c = row.state_cat
+  return [
+    1,
+    c === "completed" ? 1 : 0,
+    c === "started" ? 1 : 0,
+    c === "canceled" ? 1 : 0,
+    w,
+    c === "completed" ? w : 0,
+    c === "started" ? w : 0,
+    c === "canceled" ? w : 0,
+  ]
+}
+
+const countersOf = (r: ItemRow): Counters => [r.r_issues, r.r_completed, r.r_started, r.r_canceled, r.p_total, r.p_completed, r.p_started, r.p_canceled]
+const add = (a: Counters, b: Counters, sign = 1): Counters => a.map((x, i) => x + sign * b[i]!) as Counters
+
+function rollupOf(c: Counters): ObjRollup {
+  const denom = c[4] - c[7]
+  return {
+    issues: c[0],
+    completed: c[1],
+    started: c[2],
+    canceled: c[3],
+    points: c[4],
+    points_completed: c[5],
+    points_started: c[6],
+    points_canceled: c[7],
+    progress: denom > 0 ? c[5] / denom : 0,
+  }
+}
+
+const pathIds = (path: string): string[] => path.split("/").filter(Boolean)
+
+/** the objectives engine of one home: a broker's local spaces or a hub's org spaces */
+export class Objectives {
+  readonly limits: ObjLimits
+
+  constructor(
+    private readonly sql: Sql,
+    private readonly tx: <T>(fn: () => T) => T,
+    private readonly host: ObjHost,
+    limits: Partial<ObjLimits> = {},
+  ) {
+    this.limits = { ...OBJ_LIMITS, ...limits }
+  }
+
+  migrate(): void {
+    migrateObjectives(this.sql)
+  }
+
+  /** runs one `obj_*` method for `caller` */
+  call(caller: ObjCaller, method: string, params: Params): unknown {
+    if (!OBJ_METHODS.has(method)) throw new RelayError("method_not_found", `unknown method ${method}`)
+    if (!isObj(params)) throw new RelayError("invalid_params", "params is an object")
+    if (!wellFormed(params)) throw new RelayError("invalid_params", "a string holds U+0000 or an unpaired surrogate")
+    if (OBJ_MUTATING.has(method) && caller.readOnly) throw new RelayError("unauthorized", "this session only reads objectives")
+    const ctx: Ctx = { caller, events: [], deliveries: [] }
+    if (!OBJ_MUTATING.has(method)) {
+      try {
+        return this.dispatch(ctx, method, params)
+      } finally {
+        this.emit(ctx)
+      }
+    }
+    ctx.inTx = true
+    const result = this.tx(() => {
+      const out = this.idempotent(ctx, method, params)
+      this.deliver(ctx)
+      return out
+    })
+    this.emit(ctx)
+    return result
+  }
+
+  /** a mutating method under its caller's `client_id`: a repeat within a day answers the first result */
+  private idempotent(ctx: Ctx, method: string, params: Params): unknown {
+    const clientId = params.client_id
+    if (clientId === undefined) return this.dispatch(ctx, method, params)
+    if (typeof clientId !== "string" || !clientId || clientId.length > 128) throw new RelayError("invalid_params", "client_id is 1 to 128 characters")
+    const { client_id: _, ...rest } = params
+    const hash = this.host.hash(JSON.stringify([method, rest]))
+    const now = this.host.now()
+    const seen = one<{ payload_hash: string; result: string; created_at: number; spaces: string | null }>(
+      this.sql,
+      `SELECT payload_hash, result, created_at, spaces FROM obj_idem WHERE caller = ? AND client_id = ?`,
+      ctx.caller.principal,
+      clientId,
+    )
+    if (seen && seen.created_at > now - IDEMPOTENCY_MS) {
+      const launcher = method === "obj_chat_reply" || method === "obj_chat_state"
+      const checked = ctx.caller.principal !== "system" && !launcher
+      const spaces = idemSpaces(seen.spaces)
+      if (!spaces && checked) throw new RelayError("not_found", "no such item or space")
+      if (seen.payload_hash !== hash) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different call`)
+      for (const space of spaces ?? []) ctx.touched?.add(space)
+      if (checked && (spaces ?? []).some((space) => !this.sees(ctx.caller, space))) throw new RelayError("not_found", "no such item or space")
+      const cached = JSON.parse(seen.result) as unknown
+      if (ctx.caller.principal !== "system") this.readerReplay(ctx.caller, cached)
+      if (checked) for (const chat of new Set([...namedIds(rest, "chat"), ...namedIds(cached, "chat")])) this.chatRow(ctx, chat, true)
+      return method === "obj_ask" || method === "obj_chat_send" ? { ...(cached as Params), duplicate: true } : cached
+    }
+    const eventsMark = ctx.events.length
+    const outer = ctx.touched
+    ctx.touched = new Set()
+    let result: unknown
+    try {
+      result = this.dispatch(ctx, method, rest)
+    } finally {
+      for (const space of ctx.touched) outer?.add(space)
+    }
+    const spaces = new Set([...ctx.touched, ...ctx.events.slice(eventsMark).map((e) => e.space)])
+    for (const space of this.namedSpaces(ctx, rest)) spaces.add(space)
+    for (const space of this.spacesNamed(result, ctx.caller)) spaces.add(space)
+    for (const space of spaces) outer?.add(space)
+    ctx.touched = outer
+    this.sql.all(
+      `INSERT OR REPLACE INTO obj_idem (caller, client_id, payload_hash, result, created_at, spaces) VALUES (?, ?, ?, ?, ?, ?)`,
+      ctx.caller.principal,
+      clientId,
+      hash,
+      JSON.stringify(result),
+      now,
+      idemSpacesText([...spaces]),
+    )
+    return result
+  }
+
+  /** the spaces of every item, space, chat, comment, relation, link, notification and record a value names by id: what a cached result depends on */
+  private spacesNamed(value: unknown, reader?: ObjCaller): Set<string> {
+    const out = new Set<string>()
+    const items = new Set(namedIds(value, "obj"))
+    if (reader)
+      for (const id of items)
+        for (const { space } of this.sql.all<{ space: string }>(
+          `SELECT DISTINCT p.space AS space FROM obj_initiative_projects ip JOIN obj_items p ON p.id = ip.project WHERE ip.initiative = ? ORDER BY p.space`,
+          id,
+        ))
+          if (this.sees(reader, space)) out.add(space)
+    for (const id of namedIds(value, "spc")) if (this.spaceById(id)) out.add(id)
+    for (const [prefix, table] of [
+      ["chat", "obj_chats"],
+      ["cmt", "obj_comments"],
+      ["lnk", "obj_links"],
+      ["ntf", "obj_notifs"],
+    ] as const)
+      for (const id of namedIds(value, prefix)) {
+        const row = one<{ space: string | null }>(this.sql, `SELECT space FROM ${table} WHERE id = ?`, id)
+        if (row?.space) out.add(row.space)
+      }
+    for (const id of namedIds(value, "rel")) {
+      const row = one<{ src: string; dst: string }>(this.sql, `SELECT src, dst FROM obj_relations WHERE id = ?`, id)
+      if (row && reader) for (const end of [row.src, row.dst]) if (this.readable(reader, end)) items.add(end)
+    }
+    for (const prefix of ["lbl", "cyc", "ms", "viw", "tpl", "upd", "rec"])
+      for (const id of namedIds(value, prefix)) {
+        const row = one<{ space: string | null; item: string | null }>(this.sql, `SELECT space, item FROM obj_records WHERE id = ?`, id)
+        if (row?.space) out.add(row.space)
+        if (row?.item) items.add(row.item)
+      }
+    for (const id of items) {
+      const row = this.itemRow(id)
+      if (row) out.add(row.space)
+    }
+    return out
+  }
+
+  /** a cached result as its caller may read it now: a space view keeps its roster only for a current admin, and every saved view it names must still be the caller's or shared */
+  private readerReplay(caller: ObjCaller, cached: unknown): void {
+    for (const id of new Set(namedIds(cached, "viw"))) {
+      const row = one<{ space: string | null; data: string }>(this.sql, `SELECT space, data FROM obj_records WHERE id = ?`, id)
+      if (!row) continue
+      const d = json<{ owner?: unknown; shared?: unknown }>(row.data, {})
+      if (d.owner !== caller.principal && !(d.shared === true && row.space !== null)) throw new RelayError("not_found", "no such item or space")
+    }
+    const walk = (v: unknown): void => {
+      if (Array.isArray(v)) v.forEach(walk)
+      else if (isObj(v)) {
+        if ("members" in v && typeof v.id === "string" && /^spc_[0-9a-z]{25}$/.test(v.id)) {
+          const space = this.spaceById(v.id)
+          if (!space || this.roleOf(caller, space) !== "admin") delete v.members
+        }
+        for (const [k, x] of Object.entries(v)) if (!FREE_TEXT.has(k)) walk(x)
+      }
+    }
+    walk(cached)
+  }
+
+  /** the spaces a call's own references name: its space, item, parent and chat */
+  private namedSpaces(ctx: Ctx, p: Params): string[] {
+    const out: string[] = []
+    const tryAdd = (fn: () => string | undefined) => {
+      try {
+        const id = fn()
+        if (id) out.push(id)
+      } catch (error) {
+        if (!(error instanceof RelayError)) throw error
+      }
+    }
+    if (typeof p.topic === "string") return out
+    if (p.space !== undefined && p.space !== null) tryAdd(() => this.space(ctx, p.space).space.id)
+    for (const key of ["item", "parent"] as const) if (typeof p[key] === "string") tryAdd(() => this.item(ctx, p[key]).space.id)
+    if (typeof p.chat === "string") {
+      const chat = p.chat
+      tryAdd(() => one<{ space: string }>(this.sql, `SELECT space FROM obj_chats WHERE id = ?`, chat)?.space)
+    }
+    return out
+  }
+
+  /** the messages of a change, written in its transaction */
+  private deliver(ctx: Ctx): void {
+    for (const d of ctx.deliveries.splice(0))
+      try {
+        this.host.deliver(d)
+      } catch (error) {
+        throw new RelayError("unavailable", `the host could not enlist a message: ${error instanceof Error ? error.message : String(error)}`, 1)
+      }
+  }
+
+  /** a committed change's events, for live watchers; each watcher renders the item as it may see it */
+  private emit(ctx: Ctx): void {
+    for (const e of ctx.events.splice(0)) this.host.emit({ space: e.space, seq: e.seq, event: e.event, item: e.item })
+    for (const c of ctx.chats?.splice(0) ?? []) this.host.startChat(c)
+    for (const c of ctx.chatsEnded?.splice(0) ?? []) this.host.endChat(c)
+  }
+
+  /** an item as `caller` sees it without its body, or null when it cannot */
+  itemFor(caller: ObjCaller, id: string): ObjItemView | null {
+    const row = this.itemRow(id)
+    if (!row) return null
+    const space = this.spaceById(row.space)
+    if (!space || !this.roleOf(caller, space)) return null
+    return this.views([row], caller, { body: false })[0]!
+  }
+
+  private dispatch(ctx: Ctx, method: string, p: Params): unknown {
+    switch (method) {
+      case "obj_spaces":
+        return this.spaces(ctx, p)
+      case "obj_space_create":
+        return this.spaceCreate(ctx, p)
+      case "obj_space_update":
+        return this.spaceUpdate(ctx, p)
+      case "obj_space_member":
+        return this.spaceMember(ctx, p)
+      case "obj_create":
+        return this.create(ctx, p)
+      case "obj_update":
+        return this.update(ctx, p)
+      case "obj_get":
+        return this.get(ctx, p)
+      case "obj_items":
+        return this.items(ctx, p)
+      case "obj_claim":
+        return this.claim(ctx, p)
+      case "obj_release":
+        return this.releaseCall(ctx, p)
+      case "obj_put":
+        return this.put(ctx, p)
+      case "obj_rm":
+        return this.rm(ctx, p)
+      case "obj_records":
+        return this.records(ctx, p)
+      case "obj_subscribe":
+        return this.subscribe(ctx, p)
+      case "obj_events":
+        return this.eventsList(ctx, p)
+      case "obj_inbox":
+        return this.inbox(ctx, p)
+      case "obj_inbox_mark":
+        return this.inboxMark(ctx, p)
+      case "obj_batch":
+        return this.batch(ctx, p)
+      case "obj_context":
+        return this.context(ctx, p)
+      case "obj_ask":
+        return this.ask(ctx, p)
+      case "obj_wake":
+        return this.wakeCall(ctx, p)
+      case "obj_chat_start":
+        return this.chatStart(ctx, p)
+      case "obj_chat_send":
+        return this.chatSend(ctx, p)
+      case "obj_chat_messages":
+        return this.chatMessages(ctx, p)
+      case "obj_chat_end":
+        return this.chatEnd(ctx, p)
+      case "obj_chats":
+        return this.chats(ctx, p)
+      case "obj_chat_state":
+      case "obj_chat_reply":
+        return this.chatLauncher(ctx, method, p)
+      case "obj_ask_sent":
+      case "obj_answered":
+      case "obj_chat_unsend":
+      case "obj_chat_sent":
+      case "obj_idem_store":
+      case "obj_chat_failed": {
+        if (ctx.caller.principal !== "system") throw new RelayError("unauthorized", `${method} is the host's`)
+        if (method === "obj_idem_store") {
+          if (typeof p.caller !== "string" || typeof p.key !== "string") throw new RelayError("invalid_params", "caller and key")
+          this.idemStore(p.caller, p.key, p.result ?? null)
+        } else if (method === "obj_ask_sent")
+          this.askSent(
+            String(p.comment),
+            typeof p.message === "string"
+              ? { message: p.message, to: typeof p.to === "string" ? p.to : undefined }
+              : { error: String(p.error ?? "unavailable") },
+          )
+        else if (method === "obj_answered") return { stored: this.answered(String(p.message), String(p.from), String(p.body ?? "")) }
+        else if (method === "obj_chat_unsend") this.chatUnsend(String(p.chat), Number(p.seq))
+        else if (method === "obj_chat_sent") this.chatSent(String(p.chat), Number(p.seq))
+        else this.chatFailed(String(p.chat), String(p.reason ?? "the launcher failed"), p.clean === true)
+        return { ok: true }
+      }
+      case "obj_grant_map": {
+        if (ctx.caller.principal !== "system") throw new RelayError("unauthorized", "obj_grant_map is the host's")
+        const granter = typeof p.granter === "string" ? this.host.principal(p.granter) : null
+        if (!granter || typeof p.endpoint !== "string" || !isObj(p.objective)) throw new RelayError("invalid_params", "granter, endpoint and objective")
+        const caller: ObjCaller = {
+          principal: granter.id,
+          kind: granter.kind === "agent" ? "agent" : "human",
+          steward: granter.kind !== "agent" && this.host.steward(granter.id),
+        }
+        const map: Ctx = { caller, events: [], deliveries: [], inTx: true, touched: ctx.touched }
+        try {
+          return this.mapInto(map, p.endpoint, p.objective as { item?: string; kind?: "issue" | "project"; brief?: string }, String(p.title ?? "worker"), null)
+        } catch (error) {
+          if (!(error instanceof RelayError)) throw error
+          return null
+        } finally {
+          ctx.events.push(...map.events)
+          ctx.deliveries.push(...map.deliveries)
+          if (map.chats?.length) {
+            ctx.chats ??= []
+            ctx.chats.push(...map.chats)
+          }
+          if (map.chatsEnded?.length) {
+            ctx.chatsEnded ??= []
+            ctx.chatsEnded.push(...map.chatsEnded)
+          }
+        }
+      }
+    }
+    throw new RelayError("method_not_found", `unknown method ${method}`)
+  }
+
+  // ---------------------------------------------------------------- spaces and roles
+
+  private load(row: SpaceRow): Space {
+    return {
+      ...row,
+      st: json<ObjState[]>(row.states, []),
+      set: { ...DEFAULT_SETTINGS, ...json<Partial<ObjSpaceSettings>>(row.settings, {}) },
+      cyc: json(row.cycles, null),
+    }
+  }
+
+  private spaceById(id: string): Space | undefined {
+    const row = one<SpaceRow>(this.sql, `SELECT * FROM obj_spaces WHERE id = ?`, id)
+    return row ? this.load(row) : undefined
+  }
+
+  spaceAddress(s: Pick<SpaceRow, "slug">): string {
+    return `${this.host.home()}/${s.slug}`
+  }
+
+  /** a space by id, address or slug, visible to the caller */
+  private space(ctx: Ctx, ref: unknown): { space: Space; role: ObjRole } {
+    if (typeof ref !== "string" || !ref.trim()) throw new RelayError("invalid_params", "space is an address like local/<space> or <org>/<space>")
+    const text = ref.trim()
+    let row: SpaceRow | undefined
+    if (text.startsWith("spc_")) row = one<SpaceRow>(this.sql, `SELECT * FROM obj_spaces WHERE id = ?`, text)
+    else {
+      const parts = text.split("/")
+      if (parts.length > 2 || (parts.length === 2 && !this.host.isHome(parts[0]!))) throw new RelayError("not_found", `no space ${text}`)
+      row = one<SpaceRow>(this.sql, `SELECT * FROM obj_spaces WHERE slug = ?`, parts.at(-1)!)
+    }
+    const space = row ? this.load(row) : undefined
+    const role = space ? this.roleOf(ctx.caller, space) : null
+    if (!space || !role) throw new RelayError("not_found", `no space ${text}`)
+    ctx.touched?.add(space.id)
+    if (ctx.inTx && space.checked_on !== todayIn(space.timezone, this.host.now())) {
+      this.maintain(ctx, space)
+      return { space: this.spaceById(space.id)!, role }
+    }
+    return { space, role }
+  }
+
+  /** the caller's effective role in a space, null when it cannot see it */
+  roleOf(caller: ObjCaller, space: Pick<SpaceRow, "id" | "access">): ObjRole | null {
+    if (caller.steward) return "admin"
+    let best: ObjRole | null = space.access === "org_write" ? "member" : space.access === "org_read" ? "guest" : null
+    const bump = (r: ObjRole) => {
+      if (!best || ROLE_RANK[r] > ROLE_RANK[best]) best = r
+    }
+    const direct = one<{ role: ObjRole }>(this.sql, `SELECT role FROM obj_members WHERE space = ? AND principal = ?`, space.id, caller.principal)
+    if (direct) bump(direct.role)
+    if (caller.kind === "agent") {
+      const above = this.host.ancestors(caller.principal)
+      if (above.length) {
+        for (const r of this.sql.all<{ role: ObjRole }>(
+          `SELECT role FROM obj_members WHERE space = ? AND tree = 1 AND principal IN (SELECT value FROM json_each(?))`,
+          space.id,
+          JSON.stringify(above),
+        ))
+          bump(r.role)
+      }
+    }
+    return best
+  }
+
+  /** whether a principal (not a caller) holds any role in a space */
+  private principalRole(principal: string, space: Space): ObjRole | null {
+    const info = this.host.principal(principal)
+    if (!info) return null
+    const kind = info.kind === "agent" ? "agent" : info.kind === "member" ? "member" : "human"
+    return this.roleOf({ principal, kind, steward: kind !== "agent" && this.host.steward(principal) }, space)
+  }
+
+  /** the spaces the caller can see, with its role */
+  visibleSpaces(caller: ObjCaller, includeArchived = false): { space: Space; role: ObjRole }[] {
+    const rows = this.sql.all<SpaceRow>(
+      `SELECT * FROM obj_spaces ${includeArchived ? "" : "WHERE archived_at IS NULL"} ORDER BY slug LIMIT ?`,
+      this.limits.objSpacesMax * 4,
+    )
+    const out: { space: Space; role: ObjRole }[] = []
+    for (const row of rows) {
+      const space = this.load(row)
+      const role = this.roleOf(caller, space)
+      if (role) out.push({ space, role })
+    }
+    return out
+  }
+
+  /** whether a caller may see a space, for live watchers */
+  sees(caller: ObjCaller, spaceId: string): boolean {
+    const s = this.spaceById(spaceId)
+    return !!s && this.roleOf(caller, s) !== null
+  }
+
+  private spaces(ctx: Ctx, p: Params): unknown {
+    const list = p.space !== undefined ? [this.space(ctx, p.space)] : this.visibleSpaces(ctx.caller, p.include_archived === true)
+    const principals = new Set<string>()
+    const spaces = list.map(({ space, role }) => {
+      this.maintain(ctx, space)
+      const view = this.spaceView(this.spaceById(space.id)!, role)
+      for (const m of view.members ?? []) principals.add(m.principal)
+      principals.add(view.created_by)
+      return view
+    })
+    return { spaces, principals: this.principalMap(principals) }
+  }
+
+  spaceView(space: Space, role: ObjRole | null): ObjSpaceView {
+    const counts = one<{ n: number; open: number | null }>(
+      this.sql,
+      `SELECT COUNT(*) AS n, SUM(state_cat NOT IN ('completed', 'canceled')) AS open FROM obj_items WHERE space = ? AND archived_at IS NULL`,
+      space.id,
+    )!
+    const labels = this.sql.all<RecordRow>(
+      `SELECT * FROM obj_records WHERE space = ? AND type = 'label' AND archived_at IS NULL ORDER BY position, id LIMIT 501`,
+      space.id,
+    )
+    const today = todayIn(space.timezone, this.host.now())
+    const current = this.sql.all<RecordRow>(`SELECT * FROM obj_records WHERE space = ? AND type = 'cycle' AND archived_at IS NULL`, space.id).find((r) => {
+      const d = json<{ starts_on: string; ends_on: string }>(r.data, { starts_on: "", ends_on: "" })
+      return d.starts_on <= today && today <= d.ends_on
+    })
+    const view: ObjSpaceView = {
+      id: space.id,
+      address: this.spaceAddress(space),
+      slug: space.slug,
+      key: space.key,
+      name: space.name,
+      description: space.description,
+      access: space.access,
+      timezone: space.timezone,
+      cycles: space.cyc,
+      settings: space.set,
+      role,
+      counts: { items: counts.n, open: counts.open ?? 0 },
+      seq: space.seq,
+      states: [...space.st].sort((a, b) => a.position - b.position),
+      labels: labels.slice(0, 500).map((r) => this.labelView(r)),
+      current_cycle: current ? this.cycleView(current, space) : null,
+      created_at: iso(space.created_at)!,
+      created_by: space.created_by,
+      archived_at: iso(space.archived_at),
+    }
+    if (labels.length > 500) view.labels_truncated = true
+    if (role === "admin")
+      view.members = this.sql
+        .all<{ principal: string; role: ObjRole; tree: number; added_by: string; added_at: number }>(
+          `SELECT * FROM obj_members WHERE space = ? ORDER BY added_at, principal`,
+          space.id,
+        )
+        .map((m) => ({ principal: m.principal, role: m.role, tree: m.tree === 1, added_by: m.added_by, added_at: iso(m.added_at)! }))
+    return view
+  }
+
+  private settingsOf(value: unknown, base: ObjSpaceSettings, states: ObjState[]): ObjSpaceSettings {
+    if (!isObj(value)) throw new RelayError("invalid_params", "settings is an object")
+    const out = { ...base }
+    for (const [k, v] of Object.entries(value)) {
+      if (k === "agents_edit") {
+        if (v !== "own" && v !== "all") throw new RelayError("invalid_params", "agents_edit is own or all")
+        out.agents_edit = v
+      } else if (k === "notify_ancestors") {
+        if (typeof v !== "boolean") throw new RelayError("invalid_params", "notify_ancestors is a boolean")
+        out.notify_ancestors = v
+      } else if (k === "update_stale_days") {
+        if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 365) throw new RelayError("invalid_params", "update_stale_days is 1 to 365")
+        out.update_stale_days = v as number
+      } else if (k === "repo") {
+        if (v !== null && (typeof v !== "string" || !v.trim() || v.length > 256))
+          throw new RelayError("invalid_params", "repo is owner/name or a URL prefix, or null")
+        out.repo = v === null ? null : v.trim()
+      } else if (k === "chat_retention_days") {
+        if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 365) throw new RelayError("invalid_params", "chat_retention_days is 1 to 365")
+        out.chat_retention_days = v as number
+      } else if (k === "pr_source") {
+        if (v !== null && v !== "gh" && v !== "none") throw new RelayError("invalid_params", "pr_source is gh or none")
+        out.pr_source = v === "gh" ? "gh" : null
+      } else if (k === "fleet") {
+        if (typeof v !== "boolean") throw new RelayError("invalid_params", "fleet is a boolean")
+        out.fleet = v
+      } else if (k === "default_state" || k === "triage_state") {
+        if (typeof v !== "string" || !states.some((s) => s.id === v)) throw new RelayError("invalid_params", `${k} names no state of the space`)
+        out[k] = v
+      } else throw new RelayError("invalid_params", `unknown setting ${k}`)
+    }
+    return out
+  }
+
+  private cycleSettings(value: unknown): ObjCycleSettings | null {
+    if (value === null) return null
+    if (!isObj(value)) throw new RelayError("invalid_params", "cycles is {weeks, starts_on, upcoming?, rollover?} or null")
+    const weeks = value.weeks
+    if (!Number.isInteger(weeks) || (weeks as number) < 1 || (weeks as number) > 8) throw new RelayError("invalid_params", "cycles.weeks is 1 to 8")
+    if (typeof value.starts_on !== "string" || !DATE.test(value.starts_on) || Number.isNaN(timestampMs(`${value.starts_on}T00:00:00Z`)))
+      throw new RelayError("invalid_params", "cycles.starts_on is a date")
+    const upcoming = value.upcoming ?? 2
+    if (!Number.isInteger(upcoming) || (upcoming as number) < 0 || (upcoming as number) > 6) throw new RelayError("invalid_params", "cycles.upcoming is 0 to 6")
+    const rollover = value.rollover ?? true
+    if (typeof rollover !== "boolean") throw new RelayError("invalid_params", "cycles.rollover is a boolean")
+    return { weeks: weeks as number, starts_on: value.starts_on, upcoming: upcoming as number, rollover }
+  }
+
+  private spaceCreate(ctx: Ctx, p: Params): ObjSpaceView {
+    const slug = typeof p.slug === "string" ? p.slug.trim() : ""
+    if (!SPACE_SLUG.test(slug) || RESERVED_SLUGS.has(slug))
+      throw new RelayError("invalid_params", "a space slug is lowercase letters, digits and '-', at most 32, and not local, me, relay, inbox, views or all")
+    const key = typeof p.key === "string" ? p.key.trim() : ""
+    if (!SPACE_KEY.test(key)) throw new RelayError("invalid_params", "a space key is an uppercase letter, then up to 9 uppercase letters or digits")
+    if (one(this.sql, `SELECT 1 FROM obj_spaces WHERE slug = ?`, slug)) throw new RelayError("invalid_params", `space ${slug} exists`)
+    if (one(this.sql, `SELECT 1 FROM obj_spaces WHERE key = ?`, key)) throw new RelayError("invalid_params", `key ${key} is taken`)
+    const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_spaces`)!.n
+    if (n >= this.limits.objSpacesMax) throw new RelayError("too_large", `objSpacesMax: ${this.limits.objSpacesMax} spaces, and this would be ${n + 1}`)
+    const name = p.name === undefined ? slug : str(p.name, "name", 64)
+    const description = p.description === undefined ? "" : str(p.description, "description", 4096, { empty: true })
+    this.scan(name, description)
+    const access = p.access === undefined ? "private" : this.accessOf(p.access)
+    const timezone = p.timezone === undefined ? "UTC" : validTimezone(p.timezone)
+    const cycles = p.cycles === undefined ? null : this.cycleSettings(p.cycles)
+    const states = DEFAULT_STATES.map((s) => ({ ...s }))
+    const settings = p.settings === undefined ? DEFAULT_SETTINGS : this.settingsOf(p.settings, DEFAULT_SETTINGS, states)
+    const now = this.host.now()
+    const id = newId("spc", now)
+    this.sql.all(
+      `INSERT INTO obj_spaces (id, slug, key, name, description, access, timezone, cycles, settings, states, next_number, seq, checked_on, created_at, created_by, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, NULL)`,
+      id,
+      slug,
+      key,
+      name,
+      description,
+      access,
+      timezone,
+      cycles ? JSON.stringify(cycles) : null,
+      JSON.stringify(settings),
+      JSON.stringify(states),
+      now,
+      ctx.caller.principal,
+    )
+    if (!ctx.caller.steward || ctx.caller.kind === "agent")
+      this.sql.all(
+        `INSERT INTO obj_members (space, principal, role, tree, added_by, added_at) VALUES (?, ?, 'admin', 0, ?, ?)`,
+        id,
+        ctx.caller.principal,
+        ctx.caller.principal,
+        now,
+      )
+    const space = this.spaceById(id)!
+    this.event(ctx, space, null, "space", null, { type: "space", id }, `created space ${slug}`)
+    this.maintain(ctx, this.spaceById(id)!)
+    return this.spaceView(this.spaceById(id)!, "admin")
+  }
+
+  private accessOf(v: unknown): ObjAccess {
+    if (v === "private" || v === "org_read" || v === "org_write") return v
+    throw new RelayError("invalid_params", "access is private, org_read or org_write")
+  }
+
+  private mustAdmin(ctx: Ctx, role: ObjRole, what: string): void {
+    if (ctx.caller.kind === "agent") throw new RelayError("scope_refused", `an agent never may ${what}: that is for the space's human admins`)
+    if (role !== "admin") throw new RelayError("scope_refused", `only a space admin may ${what}`)
+  }
+
+  private spaceUpdate(ctx: Ctx, p: Params): ObjSpaceView {
+    const { space, role } = this.space(ctx, p.space)
+    this.mustAdmin(ctx, role, "change a space")
+    if (!isObj(p.set)) throw new RelayError("invalid_params", "set is an object")
+    const set = p.set
+    const changes: Record<string, { from: unknown; to: unknown }> = {}
+    const cols: Record<string, SqlValue> = {}
+    for (const [k, v] of Object.entries(set)) {
+      if (k === "name") cols.name = str(v, "name", 64)
+      else if (k === "description") cols.description = str(v, "description", 4096, { empty: true })
+      else if (k === "access") cols.access = this.accessOf(v)
+      else if (k === "timezone") cols.timezone = validTimezone(v)
+      else if (k === "cycles") {
+        cols.cycles = JSON.stringify(this.cycleSettings(v))
+        cols.checked_on = null
+      } else if (k === "settings") cols.settings = JSON.stringify(this.settingsOf(v, space.set, space.st))
+      else if (k === "archived") {
+        if (typeof v !== "boolean") throw new RelayError("invalid_params", "archived is a boolean")
+        cols.archived_at = v ? (space.archived_at ?? this.host.now()) : null
+      } else throw new RelayError("invalid_params", `cannot set ${k} on a space`)
+      changes[k] = { from: k === "archived" ? space.archived_at !== null : (space as unknown as Params)[k], to: v }
+    }
+    this.scan(String(cols.name ?? ""), String(cols.description ?? ""))
+    if (cols.cycles === "null") cols.cycles = null
+    if (!Object.keys(cols).length) return this.spaceView(space, role)
+    this.sql.all(
+      `UPDATE obj_spaces SET ${Object.keys(cols)
+        .map((c) => `${c} = ?`)
+        .join(", ")} WHERE id = ?`,
+      ...Object.values(cols),
+      space.id,
+    )
+    const fresh = this.spaceById(space.id)!
+    this.event(ctx, fresh, null, "space", changes, { type: "space", id: space.id }, `changed ${Object.keys(changes).join(", ")}`)
+    this.maintain(ctx, this.spaceById(space.id)!)
+    return this.spaceView(this.spaceById(space.id)!, this.roleOf(ctx.caller, this.spaceById(space.id)!))
+  }
+
+  private spaceMember(ctx: Ctx, p: Params): ObjSpaceView {
+    const { space, role } = this.space(ctx, p.space)
+    this.mustAdmin(ctx, role, "change members")
+    const principal = this.principalInput(ctx, p.principal, "principal")
+    const info = this.host.principal(principal)!
+    const now = this.host.now()
+    if (p.remove === true) {
+      const gone = this.sql.all(`DELETE FROM obj_members WHERE space = ? AND principal = ? RETURNING principal`, space.id, principal)
+      if (!gone.length) throw new RelayError("not_found", `${info.address ?? info.name} is not a member of ${this.spaceAddress(space)}`)
+      if (!this.principalRole(principal, space)) this.sql.all(`DELETE FROM obj_subs WHERE space = ? AND principal = ?`, space.id, principal)
+      this.event(ctx, space, null, "space", { member: { from: principal, to: null } }, { type: "member", id: principal }, `removed ${info.name}`)
+      return this.spaceView(this.spaceById(space.id)!, this.roleOf(ctx.caller, this.spaceById(space.id)!))
+    }
+    const r = p.role ?? "member"
+    if (r !== "admin" && r !== "member" && r !== "guest") throw new RelayError("invalid_params", "role is admin, member or guest")
+    const tree = p.tree === true
+    if (tree && info.kind !== "agent") throw new RelayError("invalid_params", "tree holds for an agent and its spawn descendants only")
+    const existing = one(this.sql, `SELECT 1 FROM obj_members WHERE space = ? AND principal = ?`, space.id, principal)
+    if (!existing) {
+      const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_members WHERE space = ?`, space.id)!.n
+      if (n >= this.limits.objMembersMax) throw new RelayError("too_large", `objMembersMax: ${this.limits.objMembersMax} members, and this would be ${n + 1}`)
+    }
+    this.sql.all(
+      `INSERT INTO obj_members (space, principal, role, tree, added_by, added_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (space, principal) DO UPDATE SET role = excluded.role, tree = excluded.tree`,
+      space.id,
+      principal,
+      r,
+      tree ? 1 : 0,
+      ctx.caller.principal,
+      now,
+    )
+    this.event(
+      ctx,
+      space,
+      null,
+      "space",
+      { member: { from: null, to: { principal, role: r, tree } } },
+      { type: "member", id: principal },
+      `${info.name} is ${r}`,
+    )
+    return this.spaceView(this.spaceById(space.id)!, this.roleOf(ctx.caller, this.spaceById(space.id)!))
+  }
+
+  // ---------------------------------------------------------------- principals
+
+  private principalInput(ctx: Ctx, v: unknown, field: string): string {
+    if (typeof v !== "string" || !v.trim()) throw new RelayError("invalid_params", `${field} is a principal: an id, an address, me or member:<name>`)
+    const t = v.trim()
+    const id = t === "me" ? ctx.caller.principal : this.host.principal(t) ? t : this.host.resolve(t)
+    if (!id || !this.host.principal(id)) throw new RelayError("not_found", `no principal ${t}`)
+    return id
+  }
+
+  private principalMap(ids: Iterable<string | null | undefined>): ObjPrincipals {
+    const out: ObjPrincipals = {}
+    for (const id of ids) {
+      if (!id || id in out || id === "system") continue
+      out[id] = this.host.principal(id) ?? { id, kind: "agent", address: null, name: "gone" }
+    }
+    return out
+  }
+
+  private scan(...texts: string[]): void {
+    for (const t of texts) if (t && this.host.secret(t)) throw new RelayError("secret_refused", "that text holds a credential: remove it, then try again")
+  }
+
+  // ---------------------------------------------------------------- items: resolution and rights
+
+  private itemRow(id: string): ItemRow | undefined {
+    return one<ItemRow>(this.sql, `SELECT * FROM obj_items WHERE id = ?`, id)
+  }
+
+  /** an item by id, short id or address, visible to the caller */
+  private item(ctx: Ctx, ref: unknown, field = "item"): { item: ItemRow; space: Space; role: ObjRole } {
+    if (typeof ref !== "string" || !ref.trim()) throw new RelayError("invalid_params", `${field} is an id, a short id like SCP-142 or an address`)
+    const t = ref.trim()
+    let row: ItemRow | undefined
+    const parts = t.split("/")
+    if (t.startsWith("obj_")) row = this.itemRow(t)
+    else if (parts.length === 1 && SHORT_ID.test(t)) row = this.byShortId(t)
+    else if (parts.length >= 3 && this.host.isHome(parts[0]!)) {
+      const space = one<SpaceRow>(this.sql, `SELECT * FROM obj_spaces WHERE slug = ?`, parts[1]!)
+      if (space) {
+        if (parts.length === 3 && SHORT_ID.test(parts[2]!)) {
+          row = this.byShortId(parts[2]!)
+          if (row && row.space !== space.id) row = undefined
+        } else row = this.bySlugPath(space.id, parts.slice(2))
+      }
+    }
+    const space = row ? this.spaceById(row.space) : undefined
+    const role = space ? this.roleOf(ctx.caller, space) : null
+    if (!row || !space || !role) throw new RelayError("not_found", `no item ${t}`)
+    ctx.touched?.add(space.id)
+    if (ctx.inTx && space.checked_on !== todayIn(space.timezone, this.host.now())) {
+      this.maintain(ctx, space)
+      return { item: this.itemRow(row.id)!, space: this.spaceById(space.id)!, role }
+    }
+    return { item: row, space, role }
+  }
+
+  private byShortId(text: string): ItemRow | undefined {
+    const m = SHORT_ID.exec(text)!
+    return one<ItemRow>(this.sql, `SELECT i.* FROM obj_items i JOIN obj_spaces s ON s.id = i.space WHERE s.key = ? AND i.number = ?`, m[1]!, Number(m[2]))
+  }
+
+  private bySlugPath(space: string, slugs: string[]): ItemRow | undefined {
+    let parent: string | null = null
+    let row: ItemRow | undefined
+    for (const slug of slugs) {
+      row = one<ItemRow>(
+        this.sql,
+        `SELECT * FROM obj_items WHERE space = ? AND kind = 'project' AND slug = ? AND ${parent === null ? "parent IS NULL" : "parent = ?"}`,
+        ...([space, slug, ...(parent === null ? [] : [parent])] as SqlValue[]),
+      )
+      if (!row) return undefined
+      parent = row.id
+    }
+    return row
+  }
+
+  /** whether the caller may edit an item's fields (section 7.3) */
+  private canEdit(ctx: Ctx, role: ObjRole, space: Space, item: ItemRow): boolean {
+    if (ctx.caller.readOnly) return false
+    if (role === "admin") return true
+    if (role === "guest") return false
+    if (ctx.caller.kind !== "agent") return true
+    if (space.set.agents_edit === "all" || item.creator === ctx.caller.principal) return true
+    const me = ctx.caller.principal
+    const agents = new Set<string>()
+    if (item.agent) agents.add(item.agent)
+    const above = pathIds(item.path).filter((id) => id !== item.id)
+    if (above.length)
+      for (const r of this.sql.all<{ agent: string }>(
+        `SELECT agent FROM obj_items WHERE id IN (SELECT value FROM json_each(?)) AND agent IS NOT NULL`,
+        JSON.stringify(above),
+      ))
+        agents.add(r.agent)
+    if (agents.has(me)) return true
+    for (const a of agents) if (this.host.authority(me, a) || this.host.authority(a, me)) return true
+    return false
+  }
+
+  private mustEdit(ctx: Ctx, role: ObjRole, space: Space, item: ItemRow): void {
+    if (!this.canEdit(ctx, role, space, item))
+      throw new RelayError(
+        "scope_refused",
+        ctx.caller.kind === "agent" && role !== "guest"
+          ? `${this.shortId(space, item)} is not yours to change: an agent edits items it or its tree works on, or that it created`
+          : `you may not change ${this.shortId(space, item)}`,
+      )
+  }
+
+  private shortId(space: Pick<SpaceRow, "key">, item: Pick<ItemRow, "number">): string {
+    return `${space.key}-${item.number}`
+  }
+
+  private itemAddress(space: Pick<SpaceRow, "slug">, item: Pick<ItemRow, "number">, key: string): string {
+    return `${this.host.home()}/${space.slug}/${key}-${item.number}`
+  }
+
+  itemTopic(space: Pick<SpaceRow, "slug">, item: Pick<ItemRow, "number"> | null): string {
+    return `${this.host.home()}/#obj.${space.slug}${item ? `.${item.number}` : ""}`
+  }
+
+  // ---------------------------------------------------------------- items: create and update
+
+  private create(ctx: Ctx, p: Params): ObjItemView {
+    let space: Space
+    let role: ObjRole
+    let parent: ItemRow | null = null
+    if (p.parent !== undefined && p.parent !== null) {
+      const found = this.item(ctx, p.parent, "parent")
+      parent = found.item
+      space = found.space
+      role = found.role
+      if (p.space !== undefined && this.space(ctx, p.space).space.id !== space.id) throw new RelayError("invalid_params", "a parent is in the same space")
+    } else {
+      const found = this.space(ctx, p.space)
+      space = found.space
+      role = found.role
+    }
+    if (space.archived_at !== null) throw new RelayError("invalid_params", `${this.spaceAddress(space)} is archived`)
+    let fields: Params = { ...p }
+    const children: Params[] = []
+    if (p.template !== undefined) {
+      const tpl = this.recordRow(ctx, "template", p.template)
+      if (tpl.space !== space.id) throw new RelayError("invalid_params", "the template is of another space")
+      const data = json<{ kind: ObjKind; fields: Params; children: Params[] }>(tpl.data, { kind: "issue", fields: {}, children: [] })
+      fields = { ...data.fields, kind: data.kind, ...p }
+      children.push(...data.children)
+    }
+    const kind = fields.kind
+    if (kind !== "initiative" && kind !== "project" && kind !== "issue") throw new RelayError("invalid_params", "kind is initiative, project or issue")
+    if (ctx.caller.readOnly || (role === "guest" && kind !== "issue")) throw new RelayError("scope_refused", "a guest only files issues")
+    if (ctx.caller.kind === "agent" && kind !== "issue" && space.set.agents_edit !== "all") {
+      if (kind === "initiative" || !parent || !this.canEdit(ctx, role, space, parent))
+        throw new RelayError("scope_refused", "an agent creates a project only under a project it works on")
+    }
+    if (role === "guest") {
+      const extra = Object.keys(fields).filter((k) => fields[k] !== undefined && !GUEST_FIELDS.has(k))
+      if (extra.length) throw new RelayError("scope_refused", `a guest files an issue to triage, without ${extra.join(", ")}`)
+    }
+    const count = space.next_number - 1
+    if (count >= this.limits.objItemsMax) throw new RelayError("too_large", `objItemsMax: ${this.limits.objItemsMax} items, and this would be ${count + 1}`)
+    const now = this.host.now()
+    const id = newId("obj", now)
+    const number = space.next_number
+    const title = str(fields.title, "title", TITLE_CHARS)
+    const body = fields.body === undefined ? "" : text(fields.body, "body")
+    this.scan(title, body)
+    const base: ItemRow = {
+      id,
+      space: space.id,
+      number,
+      kind,
+      slug: null,
+      title,
+      body,
+      state: null,
+      status: null,
+      state_cat: "backlog",
+      priority: 0,
+      prio_rank: 5,
+      estimate: null,
+      due: null,
+      start_on: null,
+      target_on: null,
+      owner: null,
+      agent: null,
+      creator: ctx.caller.principal,
+      parent: null,
+      project: null,
+      path: `/${id}/`,
+      depth: 0,
+      cycle: null,
+      milestone: null,
+      members: kind === "project" ? "[]" : null,
+      rank: "",
+      ext_key: null,
+      last_agent: null,
+      health: null,
+      health_at: null,
+      r_issues: 0,
+      r_completed: 0,
+      r_started: 0,
+      r_canceled: 0,
+      p_total: 0,
+      p_completed: 0,
+      p_started: 0,
+      p_canceled: 0,
+      created_at: now,
+      updated_at: now,
+      started_at: null,
+      completed_at: null,
+      canceled_at: null,
+      archived_at: null,
+      version: 1,
+    }
+    if (kind === "issue") {
+      const st = role === "guest" ? space.set.triage_state : space.set.default_state
+      base.state = st
+      base.state_cat = this.stateOf(space, st).category
+    } else {
+      base.status = "planned"
+      base.state_cat = STATUS_CAT.planned
+    }
+    if (parent) {
+      this.checkParent(kind, parent)
+      base.parent = parent.id
+      base.path = `${parent.path}${id}/`
+      base.depth = parent.depth + 1
+      if (base.depth >= this.limits.objDepthMax) throw new RelayError("invalid_params", `objDepthMax: items nest at most ${this.limits.objDepthMax} deep`)
+      base.project = parent.kind === "project" ? parent.id : parent.project
+      base.owner = parent.owner
+    }
+    if (!base.owner && ctx.caller.kind !== "agent") base.owner = ctx.caller.principal
+    const last = one<{ rank: string }>(
+      this.sql,
+      `SELECT rank FROM obj_items WHERE space = ? AND ${base.parent ? "parent = ?" : "parent IS NULL"} ORDER BY rank DESC LIMIT 1`,
+      ...([space.id, ...(base.parent ? [base.parent] : [])] as SqlValue[]),
+    )
+    base.rank = rankAfter(last?.rank ?? null)
+    if (kind === "project") base.slug = this.freeSlug(space.id, base.parent, fields.slug ?? title, fields.slug !== undefined)
+    const { slug: _s, kind: _k, space: _sp, parent: _p, title: _t, body: _b, template: _tp, subscribe: _sub, created_at: createdAt, ...settable } = fields
+    if (createdAt !== undefined) {
+      if (role !== "admin" || settable.ext_key === undefined || settable.ext_key === null)
+        throw new RelayError(role === "admin" ? "invalid_params" : "scope_refused", "only a space admin sets created_at, and only with an ext_key")
+      const at = typeof createdAt === "string" ? timestampMs(createdAt) : Number.NaN
+      if (Number.isNaN(at) || at > now) throw new RelayError("invalid_params", "created_at is an RFC 3339 timestamp with an offset, no later than now")
+      base.created_at = at
+    }
+    const after = this.applyFields(ctx, space, role, base, settable, true)
+    this.sql.all(`UPDATE obj_spaces SET next_number = next_number + 1 WHERE id = ?`, space.id)
+    const cols = Object.keys(after) as (keyof ItemRow)[]
+    this.sql.all(`INSERT INTO obj_items (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...cols.map((c) => after[c] as SqlValue))
+    this.writeSide(ctx, after, settable)
+    this.index(after)
+    this.bumpAncestors(after.path, after.id, contribution(after))
+    if (after.cycle && after.kind === "issue") this.noteCycleAdd(after.cycle, after.estimate ?? 1, todayIn(space.timezone, now))
+    const subs = new Set<string>([after.owner, after.agent].filter((x): x is string => !!x))
+    if (p.subscribe !== false) subs.add(ctx.caller.principal)
+    for (const s of subs) this.sub(after.id, s, space.id)
+    const fresh = this.spaceById(space.id)!
+    this.event(ctx, fresh, after, "created", null, null, `created ${kind} ${title}`)
+    if (after.agent && after.agent !== ctx.caller.principal)
+      this.event(ctx, this.spaceById(space.id)!, after, "assigned", { agent: { from: null, to: after.agent } }, null, `assigned to ${this.nameOf(after.agent)}`)
+    for (const child of children) this.create(ctx, { ...child, parent: after.id, space: undefined })
+    return this.views([this.itemRow(id)!], ctx.caller, { body: true })[0]!
+  }
+
+  private freeSlug(space: string, parent: string | null, from: unknown, explicit: boolean, skip: string | null = null): string {
+    const raw = String(from)
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48)
+      .replace(/-+$/, "")
+    const base = raw && PROJECT_SLUG.test(raw) ? raw : "project"
+    if (explicit && !PROJECT_SLUG.test(String(from))) throw new RelayError("invalid_params", "a project slug is lowercase letters, digits and '-', at most 48")
+    const taken = (s: string) =>
+      !!one(
+        this.sql,
+        `SELECT 1 FROM obj_items WHERE space = ? AND kind = 'project' AND slug = ? AND ${parent ? "parent = ?" : "parent IS NULL"} AND id IS NOT ?`,
+        ...([space, s, ...(parent ? [parent] : []), skip] as SqlValue[]),
+      )
+    if (!taken(base)) return base
+    if (explicit) throw new RelayError("invalid_params", `slug ${base} is taken among its siblings`)
+    for (let i = 2; i < 1000; i++) {
+      const s = `${base.slice(0, 44)}-${i}`
+      if (!taken(s)) return s
+    }
+    throw new RelayError("invalid_params", "no free slug: pass one")
+  }
+
+  private checkParent(kind: ObjKind, parent: ItemRow): void {
+    if (kind === "initiative") throw new RelayError("invalid_params", "an initiative has no parent: link projects to it instead")
+    if (kind === "project" && parent.kind !== "project") throw new RelayError("invalid_params", "a project's parent is a project")
+    if (kind === "issue" && parent.kind === "initiative") throw new RelayError("invalid_params", "an issue's parent is a project or an issue")
+  }
+
+  private stateOf(space: Space, id: unknown): ObjState {
+    const s = space.st.find((x) => x.id === id)
+    if (!s) throw new RelayError("invalid_params", `${String(id)} is no state of ${this.spaceAddress(space)}`)
+    return s
+  }
+
+  /**
+   * validates `set` against an item and returns the row after it; side tables (labels, initiatives) are written by {@link writeSide}.
+   * `creating` lets an agent's owner be inherited and skips edit-right checks the caller already passed
+   */
+  private applyFields(ctx: Ctx, space: Space, role: ObjRole, row: ItemRow, set: Params, creating: boolean): ItemRow {
+    const out: ItemRow = { ...row }
+    const kind = row.kind
+    const only = (k: string, ...kinds: ObjKind[]) => {
+      if (!kinds.includes(kind)) throw new RelayError("invalid_params", `${k} is not a field of a ${kind}`)
+    }
+    const date = (v: unknown, k: string): string | null => {
+      if (v === null) return null
+      if (typeof v !== "string" || !DATE.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`)))
+        throw new RelayError("invalid_params", `${k} is YYYY-MM-DD or null`)
+      return v
+    }
+    for (const [k, v] of Object.entries(set)) {
+      if (v === undefined) continue
+      switch (k) {
+        case "title":
+          out.title = str(v, "title", TITLE_CHARS)
+          break
+        case "body":
+          out.body = text(v, "body")
+          break
+        case "state": {
+          only(k, "issue")
+          const st = this.stateOf(space, v)
+          out.state = st.id
+          out.state_cat = st.category
+          break
+        }
+        case "status":
+          only(k, "project", "initiative")
+          if (!STATUSES.includes(v as ObjStatus)) throw new RelayError("invalid_params", `status is ${STATUSES.join(", ")}`)
+          out.status = v as ObjStatus
+          out.state_cat = STATUS_CAT[v as ObjStatus]
+          break
+        case "priority":
+          out.priority = priorityOf(v)
+          out.prio_rank = prioRank(out.priority)
+          break
+        case "estimate":
+          only(k, "issue")
+          if (v !== null && (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1e6))
+            throw new RelayError("invalid_params", "estimate is a number 0 to 1000000, or null")
+          out.estimate = v as number | null
+          break
+        case "due":
+          only(k, "issue")
+          out.due = date(v, k)
+          break
+        case "start_on":
+        case "target_on":
+          only(k, "project", "initiative")
+          out[k] = date(v, k)
+          break
+        case "owner": {
+          if (ctx.caller.kind === "agent" && v !== row.owner) throw new RelayError("scope_refused", "an agent never sets an owner: owners are humans")
+          if (v === null) out.owner = null
+          else {
+            const id = this.principalInput(ctx, v, "owner")
+            const info = this.host.principal(id)!
+            if (info.kind !== "human" && info.kind !== "member") throw new RelayError("invalid_params", "an owner is a human, never an agent")
+            if (!this.principalRole(id, space)) throw new RelayError("invalid_params", `${info.name} is not a member of ${this.spaceAddress(space)}`)
+            out.owner = id
+          }
+          break
+        }
+        case "agent": {
+          if (v === null) out.agent = null
+          else {
+            const id = this.principalInput(ctx, v, "agent")
+            const info = this.host.principal(id)!
+            if (info.kind !== "agent") throw new RelayError("invalid_params", "the agent field names an agent endpoint")
+            if (!this.principalRole(id, space)) throw new RelayError("invalid_params", `${info.name} is not a member of ${this.spaceAddress(space)}`)
+            out.agent = id
+          }
+          if (ctx.caller.kind === "agent" && out.agent !== row.agent && out.agent !== null && out.agent !== ctx.caller.principal) {
+            if (!this.host.authority(ctx.caller.principal, out.agent))
+              throw new RelayError("scope_refused", "an agent sets itself or an agent it has authority over as the agent")
+          }
+          break
+        }
+        case "parent":
+          only(k, "project", "issue")
+          if (!creating) {
+            if (v === null) out.parent = null
+            else out.parent = this.item(ctx, v, "parent").item.id
+          }
+          break
+        case "cycle":
+          only(k, "issue")
+          if (v === null) out.cycle = null
+          else {
+            const c = this.recordRow(ctx, "cycle", v)
+            if (c.space !== space.id) throw new RelayError("invalid_params", "the cycle is of another space")
+            out.cycle = c.id
+          }
+          break
+        case "milestone":
+          only(k, "issue")
+          out.milestone = v === null ? null : this.recordRow(ctx, "milestone", v).id
+          break
+        case "members": {
+          only(k, "project")
+          if (!Array.isArray(v) || v.length > 256) throw new RelayError("invalid_params", "members is a list of at most 256 principals")
+          out.members = JSON.stringify([...new Set(v.map((m) => this.principalInput(ctx, m, "members")))])
+          break
+        }
+        case "labels":
+          if (!Array.isArray(v) || v.length > 32) throw new RelayError("invalid_params", "labels is a list of at most 32 labels")
+          for (const l of v) this.labelId(space, l)
+          break
+        case "initiatives":
+          only(k, "project")
+          if (!Array.isArray(v) || v.length > 64) throw new RelayError("invalid_params", "initiatives is a list of at most 64 initiatives")
+          for (const i of v)
+            if (this.item(ctx, i, "initiatives").item.kind !== "initiative") throw new RelayError("invalid_params", `${String(i)} is not an initiative`)
+          break
+        case "rank":
+          if (!creating) out.rank = this.rankFor(ctx, out, v)
+          break
+        case "slug": {
+          only(k, "project")
+          const parent = !creating && Object.hasOwn(set, "parent") ? (set.parent === null ? null : this.item(ctx, set.parent, "parent").item.id) : out.parent
+          out.slug = this.freeSlug(space.id, parent, v, true, row.id)
+          break
+        }
+        case "ext_key": {
+          if (v !== null && (typeof v !== "string" || !EXT_KEY.test(v)))
+            throw new RelayError("invalid_params", "ext_key is up to 128 of letters, digits and ._:/#-, or null")
+          if (v !== null && v !== row.ext_key) {
+            const taken = one<{ number: number }>(this.sql, `SELECT number FROM obj_items WHERE space = ? AND ext_key = ? AND id != ?`, space.id, v, row.id)
+            if (taken) throw new RelayError("invalid_params", `ext_key ${v} is taken by ${space.key}-${taken.number}`)
+          }
+          if (role === "guest") throw new RelayError("scope_refused", "a guest sets no ext_key")
+          out.ext_key = v as string | null
+          break
+        }
+        case "archived":
+          if (typeof v !== "boolean") throw new RelayError("invalid_params", "archived is a boolean")
+          out.archived_at = v ? (row.archived_at ?? this.host.now()) : null
+          break
+        default:
+          throw new RelayError("invalid_params", `cannot set ${k}`)
+      }
+    }
+    if (out.milestone !== null) {
+      const ms = this.sql.all<RecordRow>(`SELECT * FROM obj_records WHERE id = ? AND type = 'milestone'`, out.milestone)[0]
+      const above = out.parent !== row.parent ? (out.parent ? this.itemRow(out.parent) : undefined) : undefined
+      const project = out.parent === row.parent ? out.project : above ? (above.kind === "project" ? above.id : above.project) : null
+      if (!ms || ms.item !== project) {
+        if (Object.hasOwn(set, "milestone")) throw new RelayError("invalid_params", "the milestone belongs to another project than the issue's")
+        out.milestone = null
+      }
+    }
+    const now = this.host.now()
+    if (out.state_cat !== row.state_cat || creating) {
+      const was = creating ? null : row.state_cat
+      const is = out.state_cat
+      if (is === "started" && was !== "started") out.started_at = out.started_at ?? now
+      if (is !== "started" && is !== "completed" && is !== "canceled") out.started_at = null
+      out.completed_at = is === "completed" ? (was === "completed" ? row.completed_at : now) : null
+      out.canceled_at = is === "canceled" ? (was === "canceled" ? row.canceled_at : now) : null
+    }
+    this.scan(out.title, out.body)
+    return out
+  }
+
+  private rankFor(ctx: Ctx, row: ItemRow, v: unknown): string {
+    if (!isObj(v)) throw new RelayError("invalid_params", "rank is {before?: item, after?: item}")
+    const neighbour = (ref: unknown): ItemRow | null => (ref === undefined || ref === null ? null : this.item(ctx, ref, "rank").item)
+    const before = neighbour(v.before)
+    const after = neighbour(v.after)
+    if (!before && !after) throw new RelayError("invalid_params", "rank names before or after")
+    const lo =
+      after?.rank ??
+      one<{ rank: string }>(
+        this.sql,
+        `SELECT rank FROM obj_items WHERE space = ? AND rank < ? AND id != ? ORDER BY rank DESC LIMIT 1`,
+        row.space,
+        before!.rank,
+        row.id,
+      )?.rank ??
+      null
+    const hi =
+      before?.rank ??
+      one<{ rank: string }>(
+        this.sql,
+        `SELECT rank FROM obj_items WHERE space = ? AND rank > ? AND id != ? ORDER BY rank LIMIT 1`,
+        row.space,
+        after!.rank,
+        row.id,
+      )?.rank ??
+      null
+    return rankBetween(lo, hi === lo ? null : hi)
+  }
+
+  private labelId(space: Space, v: unknown): string {
+    if (typeof v !== "string") throw new RelayError("invalid_params", "a label is an id or a name")
+    const rows = this.sql.all<RecordRow>(`SELECT * FROM obj_records WHERE space = ? AND type = 'label' AND archived_at IS NULL ORDER BY position, id`, space.id)
+    const hit = rows.find((r) => r.id === v) ?? rows.find((r) => json<{ name: string }>(r.data, { name: "" }).name.toLowerCase() === v.toLowerCase())
+    if (!hit) throw new RelayError("invalid_params", `${v} is no label of ${this.spaceAddress(space)}`)
+    return hit.id
+  }
+
+  private writeSide(ctx: Ctx, row: ItemRow, set: Params): void {
+    const space = this.spaceById(row.space)!
+    if (Array.isArray(set.labels)) {
+      const ids = [...new Set(set.labels.map((l) => this.labelId(space, l)))]
+      this.sql.all(`DELETE FROM obj_item_labels WHERE item = ?`, row.id)
+      for (const l of ids) this.sql.all(`INSERT INTO obj_item_labels (item, label, space) VALUES (?, ?, ?)`, row.id, l, row.space)
+    }
+    if (Array.isArray(set.initiatives)) {
+      const ids = [...new Set(set.initiatives.map((i) => this.item(ctx, i, "initiatives").item.id))]
+      this.sql.all(`DELETE FROM obj_initiative_projects WHERE project = ?`, row.id)
+      for (const ini of ids) this.sql.all(`INSERT OR IGNORE INTO obj_initiative_projects (initiative, project) VALUES (?, ?)`, ini, row.id)
+    }
+  }
+
+  private index(row: ItemRow): void {
+    this.sql.all(`DELETE FROM obj_terms WHERE item = ?`, row.id)
+    const title = new Set(termsOf(row.title))
+    const all = new Set([...title, ...termsOf(row.body)])
+    let n = 0
+    for (const term of all) {
+      if (n++ >= 2000) break
+      this.sql.all(`INSERT INTO obj_terms (space, term, item, title) VALUES (?, ?, ?, ?)`, row.space, term, row.id, title.has(term) ? 1 : 0)
+    }
+  }
+
+  private bumpAncestors(path: string, self: string, delta: Counters): void {
+    if (delta.every((x) => x === 0)) return
+    const above = pathIds(path).filter((id) => id !== self)
+    if (!above.length) return
+    this.sql.all(
+      `UPDATE obj_items SET r_issues = r_issues + ?, r_completed = r_completed + ?, r_started = r_started + ?, r_canceled = r_canceled + ?,
+       p_total = p_total + ?, p_completed = p_completed + ?, p_started = p_started + ?, p_canceled = p_canceled + ?
+       WHERE id IN (SELECT value FROM json_each(?))`,
+      ...delta,
+      JSON.stringify(above),
+    )
+  }
+
+  private sub(target: string, principal: string, space: string): void {
+    this.sql.all(`INSERT OR IGNORE INTO obj_subs (target, principal, space, at) VALUES (?, ?, ?, ?)`, target, principal, space, this.host.now())
+  }
+
+  private update(ctx: Ctx, p: Params): ObjItemView {
+    const { item, space, role } = this.item(ctx, p.item)
+    if (!isObj(p.set)) throw new RelayError("invalid_params", "set is an object")
+    if (p.if_version !== undefined && p.if_version !== item.version)
+      throw new RelayError("conflict" as RelayError["code"], `${this.shortId(space, item)} changed: it is at version ${item.version}`, undefined, {
+        version: item.version,
+      })
+    this.mustEdit(ctx, role, space, item)
+    this.maintain(ctx, space)
+    this.write(ctx, space, role, this.itemRow(item.id)!, p.set)
+    return this.views([this.itemRow(item.id)!], ctx.caller, { body: true })[0]!
+  }
+
+  /** applies `set` to an item and records its events */
+  private write(ctx: Ctx, space: Space, role: ObjRole, item: ItemRow, set: Params, actor?: string): ItemRow {
+    const after = this.applyFields(ctx, space, role, item, set, false)
+    if (after.agent !== item.agent && item.agent) after.last_agent = item.agent
+    const changes: Record<string, { from: unknown; to: unknown }> = {}
+    for (const k of Object.keys(set)) {
+      if (k === "labels" || k === "initiatives") {
+        const before = k === "labels" ? (this.labelsOf([item.id]).get(item.id) ?? []) : this.initiativesOf(item.id)
+        const after =
+          k === "initiatives" && Array.isArray(set[k]) ? [...new Set((set[k] as unknown[]).map((i) => this.item(ctx, i, "initiatives").item.id))] : set[k]
+        changes[k] = { from: before, to: after }
+      }
+    }
+    if (after.parent !== item.parent) this.move(ctx, space, item, after, set)
+    const cols: (keyof ItemRow)[] = []
+    for (const k of Object.keys(after) as (keyof ItemRow)[]) {
+      if (after[k] !== item[k]) cols.push(k)
+    }
+    for (const k of cols) {
+      if (
+        ["prio_rank", "state_cat", "started_at", "completed_at", "canceled_at", "path", "depth", "project", "version", "updated_at", "last_agent"].includes(k)
+      )
+        continue
+      changes[k === "archived_at" ? "archived" : k] = {
+        from: k === "archived_at" ? item.archived_at !== null : item[k],
+        to: k === "archived_at" ? after.archived_at !== null : after[k],
+      }
+    }
+    if (!Object.keys(changes).length) return item
+    const now = this.host.now()
+    after.updated_at = now
+    after.version = item.version + 1
+    const write = [...new Set([...cols.filter((c) => c !== "path" && c !== "depth" && c !== "project"), "updated_at", "version"] as (keyof ItemRow)[])]
+    this.sql.all(`UPDATE obj_items SET ${write.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`, ...write.map((c) => after[c] as SqlValue), item.id)
+    this.writeSide(ctx, after, set)
+    if (changes.title || changes.body) this.index(after)
+    const fresh = this.itemRow(item.id)!
+    this.bumpAncestors(fresh.path, fresh.id, add(contribution(fresh), contribution(item), -1))
+    if (fresh.cycle && fresh.kind === "issue") {
+      const today = todayIn(space.timezone, now)
+      if (fresh.cycle !== item.cycle) this.noteCycleAdd(fresh.cycle, fresh.estimate ?? 1, today)
+      else this.noteCycleAdd(fresh.cycle, (fresh.estimate ?? 1) - (item.estimate ?? 1), today)
+    }
+    for (const k of ["owner", "agent"] as const) if (changes[k] && after[k]) this.sub(item.id, after[k]!, space.id)
+    const sp = () => this.spaceById(space.id)!
+    const by = actor ?? ctx.caller.principal
+    const pick = (keys: string[]) => {
+      const o: typeof changes = {}
+      for (const k of keys) if (changes[k]) o[k] = changes[k]!
+      return Object.keys(o).length ? o : null
+    }
+    const st = pick(["state", "status"])
+    if (st) {
+      const to = after.kind === "issue" ? this.stateOf(space, after.state).name : after.status
+      this.event(ctx, sp(), fresh, "state", st, null, `moved to ${to}`, by)
+      const wasHuman = item.state_cat === "completed" || (item.kind === "issue" && space.st.find((x) => x.id === item.state)?.needs_human === true)
+      if (wasHuman && (fresh.state_cat === "unstarted" || fresh.state_cat === "started") && ctx.caller.kind !== "agent")
+        this.implicitWake(ctx, sp(), fresh, "sent_back")
+    }
+    const asg = pick(["owner", "agent"])
+    if (asg)
+      this.event(
+        ctx,
+        sp(),
+        fresh,
+        "assigned",
+        asg,
+        null,
+        Object.entries(asg)
+          .map(([k, c]) => `${k} ${c.to ? this.nameOf(c.to as string) : "cleared"}`)
+          .join(", "),
+        by,
+      )
+    if (changes.parent)
+      this.event(ctx, sp(), fresh, "moved", { parent: changes.parent }, null, `moved under ${after.parent ? this.shortOf(after.parent) : "the top"}`, by)
+    if (changes.archived)
+      this.event(
+        ctx,
+        sp(),
+        fresh,
+        after.archived_at ? "archived" : "unarchived",
+        { archived: changes.archived },
+        null,
+        after.archived_at ? "archived" : "unarchived",
+        by,
+      )
+    const rest = pick(Object.keys(changes).filter((k) => !["state", "status", "owner", "agent", "parent", "archived"].includes(k)))
+    if (rest) this.event(ctx, sp(), fresh, "updated", rest, null, `changed ${Object.keys(rest).join(", ")}`, by)
+    return fresh
+  }
+
+  private shortOf(id: string): string {
+    const r = one<{ key: string; number: number }>(this.sql, `SELECT s.key, i.number FROM obj_items i JOIN obj_spaces s ON s.id = i.space WHERE i.id = ?`, id)
+    return r ? `${r.key}-${r.number}` : id
+  }
+
+  private nameOf(principal: string): string {
+    const p = this.host.principal(principal)
+    return p?.address ?? p?.name ?? principal
+  }
+
+  /** reparents an item: refuses cycles and depth, rewrites its subtree's paths and moves its rollup between the ancestor chains */
+  private move(ctx: Ctx, space: Space, item: ItemRow, after: ItemRow, set: Params): void {
+    let parent: ItemRow | null = null
+    if (after.parent) {
+      parent = this.itemRow(after.parent)!
+      if (parent.space !== space.id) throw new RelayError("invalid_params", "a parent is in the same space")
+      this.checkParent(item.kind, parent)
+      if (pathIds(parent.path).includes(item.id)) throw new RelayError("invalid_params", "an item cannot move under itself or its descendants")
+      if (ctx.caller.kind === "agent") {
+        const role = this.roleOf(ctx.caller, space)!
+        if (!this.canEdit(ctx, role, space, parent)) throw new RelayError("scope_refused", "an agent moves items only under items it works on")
+      }
+    }
+    const newPath = `${parent ? parent.path : "/"}${item.id}/`
+    const delta = (parent ? parent.depth + 1 : 0) - item.depth
+    const deepest = one<{ d: number }>(
+      this.sql,
+      `SELECT MAX(depth) AS d FROM obj_items WHERE space = ? AND path >= ? AND path < ?`,
+      space.id,
+      item.path,
+      prefixEnd(item.path),
+    )!.d
+    if (deepest + delta >= this.limits.objDepthMax) throw new RelayError("invalid_params", `objDepthMax: items nest at most ${this.limits.objDepthMax} deep`)
+    const subtree = add(contribution(item), countersOf(item))
+    this.bumpAncestors(item.path, item.id, subtree.map((x) => -x) as Counters)
+    for (;;) {
+      const done = this.sql.all(
+        `UPDATE obj_items SET path = ? || substr(path, ?), depth = depth + ?
+         WHERE id IN (SELECT id FROM obj_items WHERE space = ? AND path >= ? AND path < ? LIMIT ?) RETURNING id`,
+        newPath,
+        item.path.length + 1,
+        delta,
+        space.id,
+        item.path,
+        prefixEnd(item.path),
+        RELEASE_PAGE,
+      )
+      if (done.length < RELEASE_PAGE) break
+    }
+    this.bumpAncestors(newPath, item.id, subtree)
+    if (item.kind === "issue") {
+      const project = parent ? (parent.kind === "project" ? parent.id : parent.project) : null
+      if (project !== item.project) {
+        const now = this.host.now()
+        for (;;) {
+          const cleared = this.sql.all<ItemRow>(
+            `SELECT * FROM obj_items WHERE space = ? AND path >= ? AND path < ? AND id != ? AND milestone IS NOT NULL ORDER BY id LIMIT ?`,
+            space.id,
+            newPath,
+            prefixEnd(newPath),
+            item.id,
+            RELEASE_PAGE,
+          )
+          for (const row of cleared) {
+            this.sql.all(`UPDATE obj_items SET milestone = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, now, row.id)
+            this.event(
+              ctx,
+              space,
+              { ...row, milestone: null, version: row.version + 1, updated_at: now },
+              "updated",
+              { milestone: { from: row.milestone, to: null } },
+              null,
+              "changed milestone",
+            )
+          }
+          if (cleared.length < RELEASE_PAGE) break
+        }
+        for (;;) {
+          const done = this.sql.all(
+            `UPDATE obj_items SET project = ?, milestone = NULL WHERE id IN (SELECT id FROM obj_items WHERE space = ? AND path >= ? AND path < ?
+             AND (project IS NOT ? OR milestone IS NOT NULL) LIMIT ?) RETURNING id`,
+            project,
+            space.id,
+            newPath,
+            prefixEnd(newPath),
+            project,
+            RELEASE_PAGE,
+          )
+          if (done.length < RELEASE_PAGE) break
+        }
+      }
+      after.project = project
+      if (project !== item.project && !Object.hasOwn(set, "milestone")) after.milestone = null
+    }
+    after.path = newPath
+    after.depth = item.depth + delta
+    if (item.kind === "project" && item.slug && !Object.hasOwn(set, "slug")) after.slug = this.freeSlug(space.id, after.parent, item.slug, false, item.id)
+  }
+
+  private claim(ctx: Ctx, p: Params): ObjItemView {
+    if (ctx.caller.kind !== "agent") throw new RelayError("invalid_params", "only an agent claims: a human sets the agent field")
+    const { item, space, role } = this.item(ctx, p.item)
+    if (role === "guest" || ctx.caller.readOnly) throw new RelayError("scope_refused", "a guest claims nothing")
+    const me = ctx.caller.principal
+    if (p.release === true) {
+      if (item.agent !== me) throw new RelayError("invalid_params", `${this.shortId(space, item)} is not claimed by you`)
+      this.write(ctx, space, "admin", item, { agent: null })
+    } else if (item.agent !== me) {
+      if (item.agent !== null && !(p.steal === true && this.canEdit(ctx, role, space, item)))
+        throw new RelayError("scope_refused", `${this.shortId(space, item)} is claimed by ${this.nameOf(item.agent)}`)
+      this.write(ctx, space, "admin", item, { agent: me })
+    }
+    return this.views([this.itemRow(item.id)!], ctx.caller, { body: true })[0]!
+  }
+
+  private releaseCall(ctx: Ctx, p: Params): { moved: number } {
+    const agent = this.principalInput(ctx, p.agent, "agent")
+    const me = ctx.caller.principal
+    if (!ctx.caller.steward && agent !== me && !(ctx.caller.kind === "agent" && this.host.authority(me, agent)))
+      throw new RelayError("scope_refused", "only the agent itself, an agent above it or the human releases its items")
+    const to = p.to ?? "parent"
+    let target: string | null | "parent"
+    if (to === "parent") target = "parent"
+    else if (to === "none") target = null
+    else target = this.principalInput(ctx, to, "to")
+    return { moved: this.release(agent, target, ctx) }
+  }
+
+  /**
+   * hands every open item an agent works on to its spawn parent (or `to`), in pages so no statement reads more than a page; also run by the
+   * host when the endpoint is retired, inside its transaction (`inTx`)
+   */
+  release(agent: string, to: string | null | "parent" = "parent", outer?: Ctx | true): number {
+    const inTx = outer === true
+    const ctx: Ctx = outer && outer !== true ? outer : { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: inTx }
+    const above = to === "parent" ? (this.host.ancestors(agent)[0] ?? null) : null
+    const parent = to === "parent" ? (above && this.host.principal(above)?.kind === "agent" ? above : null) : to
+    if (to !== "parent" && parent !== null && this.host.principal(parent)?.kind !== "agent")
+      throw new RelayError("invalid_params", "items are handed to an agent")
+    const run = () => {
+      let moved = 0
+      let after = ""
+      for (;;) {
+        const rows = this.sql.all<ItemRow>(
+          `SELECT * FROM obj_items WHERE agent = ? AND id > ? AND state_cat NOT IN ('completed', 'canceled') AND archived_at IS NULL ORDER BY id LIMIT ?`,
+          agent,
+          after,
+          RELEASE_PAGE,
+        )
+        for (const row of rows) {
+          const space = this.spaceById(row.space)!
+          const next = parent && this.principalRole(parent, space) ? parent : null
+          if (next === row.agent) continue
+          const fresh = { ...row, agent: next, updated_at: this.host.now(), version: row.version + 1 }
+          this.sql.all(
+            `UPDATE obj_items SET agent = ?, last_agent = ?, updated_at = ?, version = ? WHERE id = ?`,
+            next,
+            row.agent,
+            fresh.updated_at,
+            fresh.version,
+            row.id,
+          )
+          if (next) this.sub(row.id, next, space.id)
+          this.event(
+            ctx,
+            space,
+            fresh,
+            "assigned",
+            { agent: { from: agent, to: next } },
+            null,
+            `handed back to ${next ? this.nameOf(next) : "no agent"}`,
+            ctx.caller.principal,
+          )
+          moved++
+        }
+        if (rows.length < RELEASE_PAGE) break
+        after = rows.at(-1)!.id
+      }
+      return moved
+    }
+    if (outer && outer !== true) return run()
+    if (inTx) {
+      const n = run()
+      this.deliver(ctx)
+      this.emit(ctx)
+      return n
+    }
+    const n = this.tx(() => {
+      const moved = run()
+      this.deliver(ctx)
+      return moved
+    })
+    this.emit(ctx)
+    return n
+  }
+
+  /**
+   * maps a spawn grant's objective onto the endpoint that spent it, with the granter's rights, inside the claim's transaction: without `kind`
+   * the item is handed to the endpoint, with it a child of `item` (or of the granter's own objective) is created for it, in a savepoint of the
+   * host's transaction: any failure rolls back the mapping alone and answers null, so the claim goes on. Never throws
+   */
+  mapObjective(
+    granter: ObjCaller,
+    endpoint: string,
+    spec: { item?: string; kind?: "issue" | "project"; brief?: string },
+    title: string,
+    granterItem: string | null,
+  ): { item: string; short_id: string; address: string } | null {
+    const ctx: Ctx = { caller: granter, events: [], deliveries: [], inTx: true }
+    try {
+      return this.tx(() => {
+        const out = this.mapInto(ctx, endpoint, spec, title, granterItem)
+        this.deliver(ctx)
+        return out
+      })
+    } catch {
+      ctx.events.length = 0
+      ctx.deliveries.length = 0
+      ctx.chats = []
+      ctx.chatsEnded = []
+      return null
+    } finally {
+      this.emit(ctx)
+    }
+  }
+
+  private mapInto(
+    ctx: Ctx,
+    endpoint: string,
+    spec: { item?: string; kind?: "issue" | "project"; brief?: string },
+    title: string,
+    granterItem: string | null,
+  ): { item: string; short_id: string; address: string } | null {
+    {
+      let row: ItemRow
+      const target = spec.item ?? (spec.kind ? granterItem : null)
+      if (!target) return null
+      const found = this.item(ctx, target)
+      if (!found.space.set.fleet || found.space.archived_at !== null) return null
+      if (!this.canEdit(ctx, found.role, found.space, found.item)) return null
+      if (spec.kind) this.checkParent(spec.kind, found.item)
+      if (spec.kind) {
+        const made = this.create(ctx, {
+          parent: found.item.id,
+          kind: spec.kind,
+          title: cut(title, 256) || "worker",
+          ...(spec.brief ? { body: spec.brief } : {}),
+          agent: endpoint,
+        })
+        row = this.itemRow(made.id)!
+      } else row = this.write(ctx, found.space, found.role, found.item, { agent: endpoint })
+      const space = this.spaceById(row.space)!
+      return { item: row.id, short_id: this.shortId(space, row), address: this.itemAddress(space, row, space.key) }
+    }
+  }
+
+  /** whether a reference names an item, space or chat of this home */
+  hasRef(ref: string): boolean {
+    if (ref.startsWith("obj_")) return !!this.itemRow(ref)
+    if (ref.startsWith("spc_")) return !!one(this.sql, `SELECT 1 FROM obj_spaces WHERE id = ?`, ref)
+    if (ref.startsWith("chat_")) return !!one(this.sql, `SELECT 1 FROM obj_chats WHERE id = ?`, ref)
+    if (SHORT_ID.test(ref)) return !!this.byShortId(ref)
+    return false
+  }
+
+  /** whether a space key is one of this home's */
+  hasKey(key: string): boolean {
+    return !!one(this.sql, `SELECT 1 FROM obj_spaces WHERE key = ?`, key)
+  }
+
+  /** whether an endpoint is still the agent of the open item a grant mapped it to */
+  objectiveOpen(item: string, endpoint: string): boolean {
+    return !!one(
+      this.sql,
+      `SELECT 1 FROM obj_items WHERE id = ? AND agent = ? AND state_cat NOT IN ('completed', 'canceled') AND archived_at IS NULL`,
+      item,
+      endpoint,
+    )
+  }
+
+  // ---------------------------------------------------------------- reading items
+
+  private labelsOf(ids: string[]): Map<string, string[]> {
+    const out = new Map<string, string[]>()
+    if (!ids.length) return out
+    for (const r of this.sql.all<{ item: string; label: string }>(
+      `SELECT item, label FROM obj_item_labels WHERE item IN (SELECT value FROM json_each(?)) ORDER BY label`,
+      JSON.stringify(ids),
+    ))
+      out.set(r.item, [...(out.get(r.item) ?? []), r.label])
+    return out
+  }
+
+  private initiativesOf(project: string): string[] {
+    return this.sql
+      .all<{ initiative: string }>(`SELECT initiative FROM obj_initiative_projects WHERE project = ? ORDER BY initiative`, project)
+      .map((r) => r.initiative)
+  }
+
+  /** item views for rows the caller can see, with their counts read once per page */
+  views(rows: ItemRow[], caller: ObjCaller, opts: { body: boolean }): ObjItemView[] {
+    if (!rows.length) return []
+    const ids = JSON.stringify(rows.map((r) => r.id))
+    const count = (query: string): Map<string, number> => new Map(this.sql.all<{ k: string; n: number }>(query, ids).map((r) => [r.k, r.n]))
+    const subs = count(`SELECT target AS k, COUNT(*) AS n FROM obj_subs WHERE target IN (SELECT value FROM json_each(?)) GROUP BY target`)
+    const mine = new Set(
+      this.sql
+        .all<{ target: string }>(`SELECT target FROM obj_subs WHERE principal = ? AND target IN (SELECT value FROM json_each(?))`, caller.principal, ids)
+        .map((r) => r.target),
+    )
+    const comments = count(
+      `SELECT item AS k, COUNT(*) AS n FROM obj_comments WHERE item IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL GROUP BY item`,
+    )
+    const links = count(`SELECT item AS k, COUNT(*) AS n FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY item`)
+    const relSrc = count(`SELECT src AS k, COUNT(*) AS n FROM obj_relations WHERE src IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY src`)
+    const relDst = count(`SELECT dst AS k, COUNT(*) AS n FROM obj_relations WHERE dst IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY dst`)
+    const blocked = new Set(
+      this.sql
+        .all<{ dst: string }>(
+          `SELECT DISTINCT r.dst FROM obj_relations r JOIN obj_items s ON s.id = r.src
+           WHERE r.dst IN (SELECT value FROM json_each(?)) AND r.type = 'blocks' AND r.removed_at IS NULL AND s.state_cat NOT IN ('completed', 'canceled') AND s.archived_at IS NULL`,
+          ids,
+        )
+        .map((r) => r.dst),
+    )
+    const labels = this.labelsOf(rows.map((r) => r.id))
+    const spaces = new Map<string, Space>()
+    const spaceOf = (id: string) => {
+      let s = spaces.get(id)
+      if (!s) {
+        s = this.spaceById(id)!
+        spaces.set(id, s)
+      }
+      return s
+    }
+    const now = this.host.now()
+    return rows.map((r) => {
+      const space = spaceOf(r.space)
+      const today = todayIn(space.timezone, now)
+      const done = DONE.has(r.state_cat)
+      const deadline = r.kind === "issue" ? r.due : r.target_on
+      let rollup: ObjRollup | null = r.kind === "issue" && r.r_issues === 0 ? null : rollupOf(countersOf(r))
+      let health = r.health
+      let healthAt = r.health_at
+      const view: ObjItemView = {
+        id: r.id,
+        kind: r.kind,
+        space: this.spaceAddress(space),
+        number: r.number,
+        short_id: this.shortId(space, r),
+        address: this.itemAddress(space, r, space.key),
+        slug: r.slug,
+        title: r.title,
+        state: r.state,
+        status: r.status,
+        state_category: r.state_cat,
+        priority: r.priority,
+        estimate: r.estimate,
+        due: r.due,
+        start_on: r.start_on,
+        target_on: r.target_on,
+        labels: labels.get(r.id) ?? [],
+        owner: r.owner,
+        agent: r.agent,
+        parent: r.parent,
+        project: r.project,
+        cycle: r.cycle,
+        milestone: r.milestone,
+        rank: r.rank,
+        ext_key: r.ext_key,
+        last_agent: r.last_agent,
+        health: null,
+        health_at: null,
+        health_stale: false,
+        overdue: !done && r.archived_at === null && deadline !== null && deadline < today,
+        rollup: null,
+        subscribers: subs.get(r.id) ?? 0,
+        subscribed: mine.has(r.id),
+        blocked: blocked.has(r.id),
+        relations_count: (relSrc.get(r.id) ?? 0) + (relDst.get(r.id) ?? 0),
+        comments_count: comments.get(r.id) ?? 0,
+        links_count: links.get(r.id) ?? 0,
+        creator: r.creator,
+        created_at: iso(r.created_at)!,
+        updated_at: iso(r.updated_at)!,
+        started_at: iso(r.started_at),
+        completed_at: iso(r.completed_at),
+        canceled_at: iso(r.canceled_at),
+        archived_at: iso(r.archived_at),
+        version: r.version,
+      }
+      if (opts.body) view.body = r.body
+      else view.excerpt = cut(r.body, 200)
+      if (r.kind === "project") {
+        view.members = json<string[]>(r.members, [])
+        view.initiatives = this.initiativesOf(r.id).filter((id) => this.readable(caller, id))
+      }
+      if (r.kind === "initiative") {
+        const ini = this.initiativeRollup(r, caller)
+        rollup = ini.rollup
+        view.projects = ini.visible
+        view.hidden_projects = ini.hidden
+        if (ini.truncated) view.projects_truncated = true
+        if (ini.health && (healthAt === null || (ini.healthAt !== null && ini.healthAt >= healthAt))) {
+          health = ini.health
+          healthAt = ini.healthAt
+        }
+      }
+      view.rollup = rollup
+      view.health = health
+      view.health_at = iso(healthAt)
+      view.health_stale = healthAt !== null && healthAt < now - space.set.update_stale_days * 86_400_000
+      return view
+    })
+  }
+
+  /**
+   * an initiative's rollup over every linked project but those under another linked one: one pass over the links, each checked against the
+   * ancestors on its path, so the work is linear in the links. The visible projects are listed up to a page
+   */
+  private initiativeRollup(
+    r: ItemRow,
+    caller: ObjCaller,
+  ): { rollup: ObjRollup; visible: string[]; hidden: number; truncated: boolean; health: ObjHealth | null; healthAt: number | null } {
+    const linked = new Map<string, ItemRow>()
+    let after = ""
+    for (;;) {
+      const page = this.sql.all<ItemRow>(
+        `SELECT p.* FROM obj_initiative_projects ip JOIN obj_items p ON p.id = ip.project WHERE ip.initiative = ? AND p.id > ? ORDER BY p.id LIMIT 1000`,
+        r.id,
+        after,
+      )
+      for (const p of page) linked.set(p.id, p)
+      if (page.length < 1000) break
+      after = page.at(-1)!.id
+    }
+    const seen = new Set(this.visibleSpaces(caller, true).map((v) => v.space.id))
+    let sum = ZERO
+    const visible: string[] = []
+    let hidden = 0
+    let health: ObjHealth | null = null
+    let healthAt: number | null = null
+    const rank: Record<ObjHealth, number> = { off_track: 0, at_risk: 1, on_track: 2 }
+    for (const p of linked.values()) {
+      if (!pathIds(p.path).some((id) => id !== p.id && linked.has(id))) sum = add(sum, countersOf(p))
+      if (!seen.has(p.space)) {
+        hidden++
+        continue
+      }
+      if (visible.length < INITIATIVE_PROJECTS_SHOWN) visible.push(p.id)
+      if (p.health && (health === null || rank[p.health] < rank[health])) health = p.health
+      if (p.health_at && (healthAt === null || p.health_at > healthAt)) healthAt = p.health_at
+    }
+    return { rollup: rollupOf(sum), visible, hidden, truncated: linked.size - hidden > visible.length, health, healthAt }
+  }
+
+  private get(ctx: Ctx, p: Params): unknown {
+    if (p.view === "decision") return this.context(ctx, { item: p.item })
+    if (p.view !== undefined) throw new RelayError("invalid_params", "view is decision")
+    const { item, space } = this.item(ctx, p.item)
+    this.maintain(ctx, space)
+    const view = this.views([this.itemRow(item.id)!], ctx.caller, { body: true })[0]! as ObjItemView & Params
+    const include = p.include === undefined ? [] : p.include
+    if (!Array.isArray(include) || include.some((x) => !INCLUDES.has(x as string)))
+      throw new RelayError("invalid_params", `include is a list of ${[...INCLUDES].join(", ")}`)
+    const principals = new Set<string | null>([view.owner, view.agent, view.creator, ...(view.members ?? [])])
+    for (const inc of include as string[]) {
+      if (inc === "children") {
+        const page = this.items(ctx, { space: space.id, filter: { field: "parent", op: "eq", value: item.id }, sort: [{ field: "rank", dir: "asc" }] }) as {
+          items: ObjItemView[]
+          cursor: string | null
+        }
+        view.children = page
+        for (const c of page.items) principals.add(c.owner).add(c.agent)
+      } else {
+        const type = inc === "comments" ? "comment" : inc === "relations" ? "relation" : inc === "links" ? "link" : inc === "updates" ? "update" : null
+        if (type) {
+          const page = this.records(ctx, { type, item: item.id }) as { records: Params[]; cursor: string | null }
+          view[inc] = { records: page.records, cursor: page.cursor }
+          for (const rec of page.records) principals.add((rec.author ?? rec.created_by) as string)
+        } else {
+          const page = this.eventsList(ctx, { space: space.id, item: item.id }) as { events: ObjEvent[]; cursor: string | null }
+          view.events = { events: page.events, cursor: page.cursor }
+          for (const e of page.events) principals.add(e.actor)
+        }
+      }
+    }
+    view.principals = this.principalMap(principals)
+    return view
+  }
+
+  // ---------------------------------------------------------------- listing
+
+  private items(ctx: Ctx, p: Params): { items: ObjItemView[]; cursor: string | null; total: number | null; principals: ObjPrincipals } {
+    let spaces: { space: Space; role: ObjRole }[]
+    if (p.space !== undefined) spaces = [this.space(ctx, p.space)]
+    else if (p.spaces !== undefined) {
+      if (!Array.isArray(p.spaces) || p.spaces.length > 64) throw new RelayError("invalid_params", "spaces is a list of at most 64 spaces")
+      spaces = p.spaces.map((s) => this.space(ctx, s))
+    } else spaces = this.visibleSpaces(ctx.caller)
+    const limit = p.limit === undefined ? 50 : Number(p.limit)
+    if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.objPageMax)
+      throw new RelayError("invalid_params", `limit is 1 to ${this.limits.objPageMax}`)
+    if (!spaces.length) return { items: [], cursor: null, total: 0, principals: {} }
+    for (const s of spaces) this.maintain(ctx, s.space)
+    const filters: ObjFilter[] = []
+    let q = typeof p.q === "string" ? p.q : ""
+    if (p.q !== undefined && typeof p.q !== "string") throw new RelayError("invalid_params", "q is a string")
+    let viewSort: ObjSort[] = []
+    let decisions = false
+    if (p.view !== undefined) {
+      if (p.view === "my")
+        filters.push({
+          and: [
+            {
+              or: [
+                { field: "owner", op: "eq", value: "me" },
+                { field: "agent", op: "eq", value: ctx.caller.principal },
+              ],
+            },
+            { field: "state_category", op: "nin", value: ["completed", "canceled"] },
+          ],
+        })
+      else if (p.view === "my_agents") filters.push({ field: "agent", op: "in", value: ["$my_agents"] })
+      else if (p.view === "decisions") decisions = true
+      else if (typeof p.view === "string" && !p.view.startsWith("viw_") && !BUILTIN_VIEWS.has(p.view))
+        throw new RelayError("invalid_params", "view is a view id, my, my_agents or decisions")
+      else {
+        const v = this.recordRow(ctx, "view", p.view)
+        const data = json<{ filter: unknown; sort: ObjSort[]; q?: string }>(v.data, { filter: null, sort: [] })
+        if (data.filter) filters.push(checkFilter(data.filter, this.limits.objFilterNodes))
+        if (data.q) q = [q, data.q].filter(Boolean).join(" ")
+        viewSort = data.sort ?? []
+      }
+    }
+    if (typeof p.filter === "string") {
+      const parsed = parseObjQuery(p.filter)
+      if (parsed.filter) filters.push(checkFilter(parsed.filter, this.limits.objFilterNodes))
+      q = [q, parsed.q].filter(Boolean).join(" ")
+    } else if (p.filter !== undefined && p.filter !== null) filters.push(checkFilter(p.filter, this.limits.objFilterNodes))
+    const c = new Compiler(this, ctx, spaces)
+    const where: string[] = [spaces.length === 1 ? `i.space = ?` : `i.space IN (SELECT value FROM json_each(?))`]
+    const args: SqlValue[] = [spaces.length === 1 ? spaces[0]!.space.id : JSON.stringify(spaces.map((s) => s.space.id))]
+    const mentionsArchived = filters.some((f) => namesField(f, "archived"))
+    if (p.include_archived !== true && !mentionsArchived) where.push(`i.archived_at IS NULL`)
+    for (const f of filters) where.push(c.filter(f))
+    args.push(...c.args)
+    const sortKeys: { expr: string; dir: "asc" | "desc"; args: SqlValue[] }[] = []
+    if (decisions) {
+      const me = ctx.caller.principal
+      const nh = c.needsHuman()
+      const grp = `(CASE WHEN i.owner = ? AND ${nh.sql} THEN 1
+        WHEN i.owner = ? AND EXISTS (SELECT 1 FROM obj_relations r JOIN obj_items s ON s.id = r.src WHERE r.dst = i.id AND r.type = 'blocks' AND r.removed_at IS NULL
+          AND s.state_cat NOT IN ('completed', 'canceled') AND s.agent IS NULL AND s.archived_at IS NULL) THEN 2
+        WHEN EXISTS (SELECT 1 FROM obj_notifs n WHERE n.principal = ? AND n.item = i.id AND n.reason IN ('mention', 'review') AND n.read_at IS NULL AND n.archived_at IS NULL) THEN 3
+        WHEN i.owner = ? AND i.agent IS NULL AND i.state_cat = 'started' THEN 4 END)`
+      const gargs = [me, ...nh.args, me, me, me]
+      where.push(
+        `(i.owner = ? OR i.id IN (SELECT item FROM obj_notifs WHERE principal = ? AND reason IN ('mention', 'review') AND read_at IS NULL AND archived_at IS NULL))`,
+        `${grp} IS NOT NULL AND i.state_cat NOT IN ('completed', 'canceled') AND i.archived_at IS NULL`,
+      )
+      args.push(me, me, ...gargs)
+      sortKeys.push({ expr: grp, dir: "asc", args: gargs }, { expr: "i.prio_rank", dir: "asc", args: [] }, { expr: "(i.due IS NULL)", dir: "asc", args: [] })
+      sortKeys.push({ expr: "IFNULL(i.due, '')", dir: "asc", args: [] }, { expr: "i.updated_at", dir: "asc", args: [] })
+    }
+    const tokens = queryTokens(q)
+    let exact: string | null = null
+    const qt = q.trim()
+    if (qt && SHORT_ID.test(qt.toUpperCase())) exact = this.byShortId(qt.toUpperCase())?.id ?? null
+    else if (/^\d{1,9}$/.test(qt) && spaces.length === 1)
+      exact = one<{ id: string }>(this.sql, `SELECT id FROM obj_items WHERE space = ? AND number = ?`, spaces[0]!.space.id, Number(qt))?.id ?? null
+    if (tokens.length || exact) {
+      const termConds = tokens.map(() => `i.id IN (SELECT item FROM obj_terms WHERE space IN (SELECT value FROM json_each(?)) AND term >= ? AND term < ?)`)
+      const spaceIds = JSON.stringify(spaces.map((s) => s.space.id))
+      const termArgs = tokens.flatMap((t) => [spaceIds, t, prefixEnd(t)])
+      const matchSql = termConds.length ? termConds.join(" AND ") : "0"
+      where.push(exact ? `(i.id = ? OR (${matchSql}))` : `(${matchSql})`)
+      args.push(...(exact ? [exact] : []), ...termArgs)
+      if (!p.sort && !viewSort.length && !decisions) {
+        const inTitle = tokens.map(
+          () => `EXISTS (SELECT 1 FROM obj_terms t WHERE t.space = i.space AND t.item = i.id AND t.title = 1 AND t.term >= ? AND t.term < ?)`,
+        )
+        const expr = `(${exact ? "(i.id = ?) * 2" : "0"} + ${inTitle.length ? `(${inTitle.join(" AND ")})` : "0"})`
+        sortKeys.push({ expr, dir: "desc", args: [...(exact ? [exact] : []), ...tokens.flatMap((t) => [t, prefixEnd(t)])] })
+      }
+    }
+    const sorts = checkSort(p.sort ?? (viewSort.length ? viewSort : undefined))
+    if (!sortKeys.length || sorts.length)
+      for (const s of sorts.length ? sorts : [{ field: "updated_at", dir: "desc" as const }])
+        sortKeys.push(
+          ...sortExprs(
+            s,
+            spaces.map((x) => x.space),
+          ),
+        )
+    else if (!decisions) sortKeys.push({ expr: "i.updated_at", dir: "desc", args: [] })
+    sortKeys.push({ expr: "i.id", dir: sortKeys.at(-1)?.dir ?? "asc", args: [] })
+    const baseWhere = where.join(" AND ")
+    let total: number | null = null
+    if (p.count === true) {
+      const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM (SELECT 1 FROM obj_items i WHERE ${baseWhere} LIMIT 10001)`, ...args)!.n
+      total = n > 10000 ? null : n
+    }
+    const pageWhere = [baseWhere]
+    const pageArgs = [...args]
+    if (p.cursor !== undefined && p.cursor !== null) {
+      const values = cursorValues(p.cursor, sortKeys.length)
+      const textKey = (expr: string) => expr === "i.id" || expr === "i.rank" || expr.startsWith("lower(") || expr.startsWith("IFNULL(i.")
+      if (!values.every((v, k) => v === null || typeof v === (textKey(sortKeys[k]!.expr) ? "string" : "number")))
+        throw new RelayError("invalid_params", "unknown or expired cursor: list again from the start")
+      const ors: string[] = []
+      for (let k = 0; k < sortKeys.length; k++) {
+        const parts: string[] = []
+        for (let j = 0; j < k; j++) {
+          parts.push(`${sortKeys[j]!.expr} = ?`)
+          pageArgs.push(...sortKeys[j]!.args, values[j]!)
+        }
+        parts.push(`${sortKeys[k]!.expr} ${sortKeys[k]!.dir === "asc" ? ">" : "<"} ?`)
+        pageArgs.push(...sortKeys[k]!.args, values[k]!)
+        ors.push(`(${parts.join(" AND ")})`)
+      }
+      pageWhere.push(`(${ors.join(" OR ")})`)
+    }
+    const select = sortKeys.map((k, i) => `${k.expr} AS k${i}`).join(", ")
+    const orderArgs = sortKeys.flatMap((k) => k.args)
+    const rows = this.sql.all<ItemRow & Record<string, SqlValue>>(
+      `SELECT i.*, ${select} FROM obj_items i WHERE ${pageWhere.join(" AND ")} ORDER BY ${sortKeys.map((k) => `${k.expr} ${k.dir.toUpperCase()}`).join(", ")} LIMIT ?`,
+      ...orderArgs,
+      ...pageArgs,
+      ...orderArgs,
+      limit + 1,
+    )
+    const more = rows.length > limit
+    const page = rows.slice(0, limit)
+    const last = page.at(-1)
+    const views = this.views(page, ctx.caller, { body: Array.isArray(p.fields) && p.fields.includes("body") })
+    if (decisions) {
+      const reasons = ["review", "blocked", "mention", "unassigned"] as const
+      page.forEach((r, i) => {
+        views[i]!.decision_reason = reasons[Number(r.k0) - 1] ?? "review"
+      })
+    }
+    const principals = new Set<string | null>()
+    for (const v of views) principals.add(v.owner).add(v.agent).add(v.creator)
+    return {
+      items: views,
+      cursor: more && last ? encodeCursor(sortKeys.map((_, i) => last[`k${i}`])) : null,
+      total,
+      principals: this.principalMap(principals),
+    }
+  }
+
+  /** for the compiler: rows behind filter values */
+  resolveFor(ctx: Ctx, field: string, v: unknown, spaces: Space[]): { ids: string[]; path?: string; size?: number } {
+    if (field === "labels") {
+      if (typeof v !== "string") throw new RelayError("invalid_params", "a label is an id or a name")
+      const ids: string[] = []
+      for (const s of spaces) {
+        try {
+          ids.push(this.labelId(s, v))
+        } catch (error) {
+          if (!(error instanceof RelayError) || error.code === "unavailable") throw error
+        }
+      }
+      return { ids }
+    }
+    if (field === "cycle") {
+      if (v === "current" || v === "next" || v === "previous") {
+        const ids: string[] = []
+        for (const s of spaces) {
+          const today = todayIn(s.timezone, this.host.now())
+          const cycles = this.sql
+            .all<RecordRow>(`SELECT * FROM obj_records WHERE space = ? AND type = 'cycle' AND archived_at IS NULL`, s.id)
+            .map((r) => ({ id: r.id, ...json<{ starts_on: string; ends_on: string }>(r.data, { starts_on: "", ends_on: "" }) }))
+            .sort((a, b) => a.starts_on.localeCompare(b.starts_on))
+          const hit =
+            v === "current"
+              ? cycles.find((c) => c.starts_on <= today && today <= c.ends_on)
+              : v === "next"
+                ? cycles.find((c) => c.starts_on > today)
+                : cycles.filter((c) => c.ends_on < today).at(-1)
+          if (hit) ids.push(hit.id)
+        }
+        return { ids }
+      }
+      return { ids: [String(v)] }
+    }
+    if (field === "space") return { ids: [this.space(ctx, v).space.id] }
+    const { item } = this.item(ctx, v, field)
+    return { ids: [item.id], path: item.path, size: item.r_issues }
+  }
+
+  myAgents(caller: ObjCaller): string[] | "all" {
+    return this.host.myAgents(caller)
+  }
+
+  principalFor(ctx: Ctx, v: unknown): string {
+    return this.principalInput(ctx, v, "filter")
+  }
+
+  // ---------------------------------------------------------------- records
+
+  private recordRow(ctx: Ctx, type: ObjRecordType, ref: unknown): RecordRow {
+    if (typeof ref !== "string") throw new RelayError("invalid_params", `a ${type} is an id`)
+    const row = one<RecordRow>(this.sql, `SELECT * FROM obj_records WHERE id = ? AND type = ?`, ref, type)
+    const spaceId = row?.space ?? (row?.item ? this.itemRow(row.item)?.space : undefined)
+    const space = spaceId ? this.spaceById(spaceId) : undefined
+    if (!row || (space && !this.roleOf(ctx.caller, space)) || (!space && type !== "view")) throw new RelayError("not_found", `no ${type} ${ref}`)
+    if (type === "view") {
+      const d = json<{ owner: string; shared: unknown }>(row.data, { owner: "", shared: false })
+      if (d.owner !== ctx.caller.principal && !(d.shared === true && space)) throw new RelayError("not_found", `no view ${ref}`)
+    }
+    return row
+  }
+
+  private labelView(r: RecordRow): ObjLabel {
+    const d = json<{ name: string; color: string; description?: string; parent: string | null }>(r.data, { name: "", color: "#000000", parent: null })
+    return {
+      id: r.id,
+      space: this.spaceAddress(this.spaceById(r.space!)!),
+      ...d,
+      created_by: r.created_by,
+      created_at: iso(r.created_at)!,
+      updated_at: iso(r.updated_at)!,
+      archived_at: iso(r.archived_at),
+    }
+  }
+
+  private cycleRollup(space: string, cycle: string): ObjRollup {
+    const agg = one<Record<string, number | null>>(
+      this.sql,
+      `SELECT COUNT(*) AS n, SUM(state_cat = 'completed') AS c, SUM(state_cat = 'started') AS s, SUM(state_cat = 'canceled') AS x,
+        SUM(IFNULL(estimate, 1)) AS p, SUM(CASE WHEN state_cat = 'completed' THEN IFNULL(estimate, 1) ELSE 0 END) AS pc,
+        SUM(CASE WHEN state_cat = 'started' THEN IFNULL(estimate, 1) ELSE 0 END) AS ps, SUM(CASE WHEN state_cat = 'canceled' THEN IFNULL(estimate, 1) ELSE 0 END) AS px
+       FROM obj_items WHERE space = ? AND cycle = ? AND kind = 'issue' AND archived_at IS NULL`,
+      space,
+      cycle,
+    )!
+    return rollupOf([agg.n ?? 0, agg.c ?? 0, agg.s ?? 0, agg.x ?? 0, agg.p ?? 0, agg.pc ?? 0, agg.ps ?? 0, agg.px ?? 0])
+  }
+
+  /** points added to a running cycle after it started, for its `scope_added` */
+  private noteCycleAdd(cycle: string, points: number, today: string): void {
+    if (!(points > 0)) return
+    const row = one<RecordRow>(this.sql, `SELECT * FROM obj_records WHERE id = ? AND type = 'cycle'`, cycle)
+    if (!row) return
+    const d = json<{ starts_on: string; ends_on: string; completed_at: number | null; added?: number }>(row.data, {
+      starts_on: "",
+      ends_on: "",
+      completed_at: null,
+    })
+    if (d.completed_at !== null || today <= d.starts_on || today > d.ends_on) return
+    this.sql.all(`UPDATE obj_records SET data = ? WHERE id = ?`, JSON.stringify({ ...d, added: (d.added ?? 0) + points }), cycle)
+  }
+
+  private cycleView(r: RecordRow, space: Space): ObjCycleView {
+    const d = json<{ number: number; name: string | null; starts_on: string; ends_on: string; completed_at: number | null; final?: ObjRollup; added?: number }>(
+      r.data,
+      {
+        number: 0,
+        name: null,
+        starts_on: "",
+        ends_on: "",
+        completed_at: null,
+      },
+    )
+    const today = todayIn(space.timezone, this.host.now())
+    const rollup = d.completed_at !== null && d.final ? d.final : this.cycleRollup(space.id, r.id)
+    const rows = this.sql.all<{ date: string; points: number; completed: number; started: number }>(
+      `SELECT * FROM obj_cycle_days WHERE cycle = ? ORDER BY date`,
+      r.id,
+    )
+    const history: { date: string; points: number; points_completed: number; points_started: number }[] = []
+    const last = today < d.ends_on ? today : d.ends_on
+    if (rows.length) {
+      const byDate = new Map(rows.map((h) => [h.date, h]))
+      let start = d.starts_on < rows[0]!.date ? d.starts_on : rows[0]!.date
+      const window = addDays(last, -(HISTORY_DAYS - 1))
+      if (start < window) start = window
+      let carry = [...rows].reverse().find((h) => h.date <= start) ?? rows[0]!
+      for (let date = start; date <= last; date = addDays(date, 1)) {
+        carry = byDate.get(date) ?? carry
+        history.push({ date, points: carry.points, points_completed: carry.completed, points_started: carry.started })
+      }
+    }
+    return {
+      id: r.id,
+      space: this.spaceAddress(space),
+      number: d.number,
+      name: d.name,
+      starts_on: d.starts_on,
+      ends_on: d.ends_on,
+      status: today < d.starts_on ? "upcoming" : today > d.ends_on ? "past" : "current",
+      rollup: { ...rollup, scope_added: d.added ?? 0, history },
+      completed_at: iso(d.completed_at),
+      created_by: r.created_by,
+      created_at: iso(r.created_at)!,
+      updated_at: iso(r.updated_at)!,
+      archived_at: iso(r.archived_at),
+    }
+  }
+
+  private recordView(r: RecordRow): Params {
+    const space = r.space ? this.spaceById(r.space) : undefined
+    switch (r.type) {
+      case "label":
+        return this.labelView(r) as unknown as Params
+      case "cycle":
+        return this.cycleView(r, space!) as unknown as Params
+      default: {
+        const d = json<Params>(r.data, {})
+        return {
+          id: r.id,
+          type: r.type,
+          ...(r.space ? { space: this.spaceAddress(space!) } : r.type === "view" ? { space: null } : {}),
+          ...(r.item ? { [r.type === "milestone" ? "project" : "item"]: r.item } : {}),
+          ...d,
+          ...(r.type === "update" ? { author: r.created_by, created_at: iso(r.created_at), edited_at: iso((d.edited_at as number) ?? null) } : {}),
+          ...(r.type === "milestone" ? { rollup: this.milestoneRollup(r.id, r.item!) } : {}),
+          ...(r.type !== "update" ? { created_by: r.created_by, created_at: iso(r.created_at), updated_at: iso(r.updated_at) } : {}),
+          archived_at: iso(r.archived_at),
+        }
+      }
+    }
+  }
+
+  private milestoneRollup(id: string, project: string): ObjRollup {
+    const p = this.itemRow(project)
+    if (!p) return rollupOf(ZERO)
+    const agg = one<Record<string, number | null>>(
+      this.sql,
+      `SELECT COUNT(*) AS n, SUM(state_cat = 'completed') AS c, SUM(state_cat = 'started') AS s, SUM(state_cat = 'canceled') AS x,
+        SUM(IFNULL(estimate, 1)) AS p, SUM(CASE WHEN state_cat = 'completed' THEN IFNULL(estimate, 1) ELSE 0 END) AS pc,
+        SUM(CASE WHEN state_cat = 'started' THEN IFNULL(estimate, 1) ELSE 0 END) AS ps, SUM(CASE WHEN state_cat = 'canceled' THEN IFNULL(estimate, 1) ELSE 0 END) AS px
+       FROM obj_items WHERE space = ? AND milestone = ? AND kind = 'issue' AND archived_at IS NULL`,
+      p.space,
+      id,
+    )!
+    return rollupOf([agg.n ?? 0, agg.c ?? 0, agg.s ?? 0, agg.x ?? 0, agg.p ?? 0, agg.pc ?? 0, agg.ps ?? 0, agg.px ?? 0])
+  }
+
+  private commentView(r: {
+    id: string
+    item: string
+    author: string
+    body: string
+    reply_to: string | null
+    created_at: number
+    edited_at: number | null
+    deleted_at: number | null
+    kind?: string
+    error?: string | null
+  }): Params {
+    return {
+      id: r.id,
+      type: "comment",
+      kind: r.kind ?? "comment",
+      ...(r.error ? { error: r.error } : {}),
+      item: r.item,
+      author: r.author,
+      body: r.deleted_at !== null ? "" : r.body,
+      reply_to: r.reply_to,
+      created_at: iso(r.created_at),
+      edited_at: iso(r.edited_at),
+      deleted_at: iso(r.deleted_at),
+    }
+  }
+
+  private relationView(r: { id: string; type: string; src: string; dst: string; created_by: string; created_at: number }, side?: string): Params {
+    return {
+      id: r.id,
+      relation: side !== undefined && r.type === "blocks" && r.dst === side ? "blocked_by" : r.type,
+      from: r.src,
+      to: r.dst,
+      from_short_id: this.shortOf(r.src),
+      to_short_id: this.shortOf(r.dst),
+      created_by: r.created_by,
+      created_at: iso(r.created_at),
+    }
+  }
+
+  private linkView(r: {
+    id: string
+    item: string
+    url: string
+    kind: string
+    title: string
+    meta: string
+    created_by: string
+    created_at: number
+    updated_at: number
+  }): Params {
+    return {
+      id: r.id,
+      item: r.item,
+      url: r.url,
+      kind: r.kind,
+      title: r.title,
+      meta: json(r.meta, {}),
+      created_by: r.created_by,
+      created_at: iso(r.created_at),
+      updated_at: iso(r.updated_at),
+    }
+  }
+
+  private records(ctx: Ctx, p: Params): unknown {
+    const type = p.type as ObjRecordType
+    if (!RECORD_TYPES.has(type)) throw new RelayError("invalid_params", `type is ${[...RECORD_TYPES].join(", ")}`)
+    const limit = p.limit === undefined ? 50 : Number(p.limit)
+    if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.objPageMax)
+      throw new RelayError("invalid_params", `limit is 1 to ${this.limits.objPageMax}`)
+    const after = p.cursor === undefined || p.cursor === null ? null : recordCursor(p.cursor)
+    const principals = new Set<string>()
+    const page = <T extends { id: string }>(rows: T[], key: (r: T) => number): { list: T[]; cursor: string | null } => {
+      const more = rows.length > limit
+      const list = rows.slice(0, limit)
+      return { list, cursor: more ? encodeCursor([key(list.at(-1)!), list.at(-1)!.id]) : null }
+    }
+    const keyset = after ? `AND (created_at > ? OR (created_at = ? AND id > ?))` : ""
+    const keyArgs: SqlValue[] = after ? [after[0], after[0], after[1]] : []
+    if (type === "state") {
+      const { space } = this.space(ctx, p.space)
+      this.maintain(ctx, space)
+      return { records: [...space.st].sort((a, b) => a.position - b.position), cursor: null, principals: {} }
+    }
+    if (type === "comment" || type === "relation" || type === "link") {
+      const { item, space } = this.item(ctx, p.item)
+      this.maintain(ctx, space)
+      if (type === "comment") {
+        const rows = this.sql.all<Parameters<Objectives["commentView"]>[0] & { id: string }>(
+          `SELECT * FROM obj_comments WHERE item = ? ${keyset} ORDER BY created_at, id LIMIT ?`,
+          item.id,
+          ...keyArgs,
+          limit + 1,
+        )
+        const { list, cursor } = page(rows, (r) => r.created_at)
+        for (const r of list) principals.add(r.author)
+        return { records: list.map((r) => this.commentView(r)), cursor, principals: this.principalMap(principals) }
+      }
+      if (type === "relation") {
+        const seen = JSON.stringify(this.visibleSpaces(ctx.caller, true).map((v) => v.space.id))
+        const rows = this.sql.all<Parameters<Objectives["relationView"]>[0]>(
+          `SELECT r.* FROM obj_relations r JOIN obj_items o ON o.id = CASE WHEN r.src = ? THEN r.dst ELSE r.src END
+           WHERE (r.src = ? OR r.dst = ?) AND r.removed_at IS NULL AND o.space IN (SELECT value FROM json_each(?))
+           ${keyset.replaceAll("created_at", "r.created_at").replaceAll("id >", "r.id >")} ORDER BY r.created_at, r.id LIMIT ?`,
+          item.id,
+          item.id,
+          item.id,
+          seen,
+          ...keyArgs,
+          limit + 1,
+        )
+        const { list, cursor } = page(rows, (r) => r.created_at)
+        for (const r of list) principals.add(r.created_by)
+        return { records: list.map((r) => this.relationView(r, item.id)), cursor, principals: this.principalMap(principals) }
+      }
+      const rows = this.sql.all<Parameters<Objectives["linkView"]>[0]>(
+        `SELECT * FROM obj_links WHERE item = ? AND removed_at IS NULL ${keyset} ORDER BY created_at, id LIMIT ?`,
+        item.id,
+        ...keyArgs,
+        limit + 1,
+      )
+      const { list, cursor } = page(rows, (r) => r.created_at)
+      for (const r of list) principals.add(r.created_by)
+      return { records: list.map((r) => this.linkView(r)), cursor, principals: this.principalMap(principals) }
+    }
+    let rows: RecordRow[]
+    if (type === "milestone" || type === "update") {
+      const { item, space } = this.item(ctx, p.item ?? p.project)
+      this.maintain(ctx, space)
+      rows = this.sql.all<RecordRow>(
+        `SELECT * FROM obj_records WHERE item = ? AND type = ? ${keyset} ORDER BY created_at, id LIMIT ?`,
+        item.id,
+        type,
+        ...keyArgs,
+        limit + 1,
+      )
+    } else {
+      const spaceId = type === "view" && (p.space === undefined || p.space === null) ? null : this.space(ctx, p.space).space.id
+      if (spaceId) this.maintain(ctx, this.spaceById(spaceId)!)
+      const pos = after
+      const where = [spaceId ? `space = ?` : `space IS NULL`, `type = ?`]
+      const args: SqlValue[] = [...(spaceId ? [spaceId] : []), type]
+      if (type === "view") {
+        where.push(
+          spaceId
+            ? `(json_type(data, '$.shared') = 'true' OR (json_type(data, '$.owner') = 'text' AND json_extract(data, '$.owner') = ?))`
+            : `(json_type(data, '$.owner') = 'text' AND json_extract(data, '$.owner') = ?)`,
+        )
+        args.push(ctx.caller.principal)
+      }
+      if (pos) {
+        where.push(`(position > ? OR (position = ? AND id > ?))`)
+        args.push(pos[0], pos[0], pos[1])
+      }
+      rows = this.sql.all<RecordRow>(`SELECT * FROM obj_records WHERE ${where.join(" AND ")} ORDER BY position, id LIMIT ?`, ...args, limit + 1)
+      const more = rows.length > limit
+      const list = rows.slice(0, limit)
+      for (const r of list) principals.add(r.created_by)
+      return {
+        records: list.map((r) => this.recordView(r)),
+        cursor: more ? encodeCursor([list.at(-1)!.position, list.at(-1)!.id]) : null,
+        principals: this.principalMap(principals),
+      }
+    }
+    const { list, cursor } = page(rows, (r) => r.created_at)
+    for (const r of list) principals.add(r.created_by)
+    return { records: list.map((r) => this.recordView(r)), cursor, principals: this.principalMap(principals) }
+  }
+
+  private put(ctx: Ctx, p: Params): unknown {
+    const type = p.type as ObjRecordType
+    if (!RECORD_TYPES.has(type)) throw new RelayError("invalid_params", `type is ${[...RECORD_TYPES].join(", ")}`)
+    switch (type) {
+      case "state":
+        return this.putState(ctx, p)
+      case "comment":
+        return this.putComment(ctx, p)
+      case "relation":
+        return p.id === undefined ? this.putRelation(ctx, p) : this.putById(ctx, "relation", p)
+      case "link":
+        return p.id === undefined ? this.putLink(ctx, p) : this.putById(ctx, "link", p)
+      default:
+        return this.putRecord(ctx, type, p)
+    }
+  }
+
+  /** a relation or link put by its id, as other records are: `archived: true` archives it as `obj_rm` does, otherwise it is put again */
+  private putById(ctx: Ctx, type: "relation" | "link", p: Params): Params {
+    if (typeof p.id !== "string") throw new RelayError("invalid_params", `id is a ${type} id`)
+    if (p.archived !== undefined && typeof p.archived !== "boolean") throw new RelayError("invalid_params", "archived is a boolean")
+    if (type === "relation") {
+      const r = one<Parameters<Objectives["relationView"]>[0]>(this.sql, `SELECT * FROM obj_relations WHERE id = ?`, p.id)
+      if (!r) throw new RelayError("not_found", `no relation ${p.id}`)
+      this.hidden("relation", r.id, () => this.item(ctx, r.src))
+      this.hidden("relation", r.id, () => this.item(ctx, r.dst))
+      if (p.archived === true) {
+        this.rm(ctx, { type, id: p.id })
+        return this.relationView(one<Parameters<Objectives["relationView"]>[0]>(this.sql, `SELECT * FROM obj_relations WHERE id = ?`, p.id)!)
+      }
+      return this.putRelation(ctx, { item: r.src, relation: r.type, to: r.dst })
+    }
+    const l = one<Parameters<Objectives["linkView"]>[0]>(this.sql, `SELECT * FROM obj_links WHERE id = ?`, p.id)
+    if (!l) throw new RelayError("not_found", `no link ${p.id}`)
+    this.hidden("link", l.id, () => this.item(ctx, l.item))
+    if (p.archived === true) {
+      this.rm(ctx, { type, id: p.id })
+      return this.linkView(one<Parameters<Objectives["linkView"]>[0]>(this.sql, `SELECT * FROM obj_links WHERE id = ?`, p.id)!)
+    }
+    if (p.url !== undefined && p.url !== l.url) throw new RelayError("invalid_params", "a link's url is its identity: put a new link instead")
+    const { id: _id, archived: _archived, ...rest } = p
+    return this.putLink(ctx, { kind: l.kind, title: l.title, meta: json(l.meta, {}), ...rest, item: l.item, url: l.url })
+  }
+
+  private putState(ctx: Ctx, p: Params): ObjState {
+    const { space, role } = this.space(ctx, p.space)
+    this.mustAdmin(ctx, role, "change workflow states")
+    const states = [...space.st]
+    const existing = p.id === undefined ? undefined : states.find((s) => s.id === p.id)
+    if (p.id !== undefined && !existing) throw new RelayError("not_found", `no state ${String(p.id)}`)
+    const next: ObjState = existing
+      ? { ...existing }
+      : {
+          id: newId("st", this.host.now()),
+          name: "",
+          category: "unstarted",
+          color: "#e2e2e2",
+          position: states.reduce((m, s) => Math.max(m, s.position + 1), 0),
+          needs_human: false,
+        }
+    if (p.name !== undefined || !existing) next.name = str(p.name, "name", 32)
+    if (p.category !== undefined) {
+      if (!CATEGORIES.includes(p.category as ObjCategory)) throw new RelayError("invalid_params", `category is ${CATEGORIES.join(", ")}`)
+      if (existing && existing.category !== p.category && one(this.sql, `SELECT 1 FROM obj_items WHERE space = ? AND state = ? LIMIT 1`, space.id, existing.id))
+        throw new RelayError("invalid_params", "a state in use keeps its category: add a new state and move its items")
+      if (
+        existing &&
+        existing.category !== p.category &&
+        existing.category !== "triage" &&
+        !states.some((s) => s.id !== existing.id && s.category === existing.category)
+      )
+        throw new RelayError("invalid_params", `${existing.name} is the last ${existing.category} state`)
+      next.category = p.category as ObjCategory
+    }
+    if (p.color !== undefined) {
+      if (typeof p.color !== "string" || !COLOR.test(p.color)) throw new RelayError("invalid_params", "color is #rrggbb")
+      next.color = p.color
+    }
+    if (p.position !== undefined) {
+      if (typeof p.position !== "number" || !Number.isFinite(p.position)) throw new RelayError("invalid_params", "position is a number")
+      next.position = p.position
+    }
+    if (p.needs_human !== undefined) {
+      if (typeof p.needs_human !== "boolean") throw new RelayError("invalid_params", "needs_human is a boolean")
+      next.needs_human = p.needs_human
+    }
+    if (p.description !== undefined) next.description = str(p.description, "description", 512, { empty: true })
+    if (states.some((s) => s.id !== next.id && s.name.toLowerCase() === next.name.toLowerCase()))
+      throw new RelayError("invalid_params", `a state ${next.name} exists`)
+    if (states.length >= 64 && !existing) throw new RelayError("too_large", "a space has at most 64 states")
+    this.scan(next.name, next.description ?? "")
+    const list = existing ? states.map((s) => (s.id === next.id ? next : s)) : [...states, next]
+    this.sql.all(`UPDATE obj_spaces SET states = ? WHERE id = ?`, JSON.stringify(list), space.id)
+    this.event(
+      ctx,
+      this.spaceById(space.id)!,
+      null,
+      "space",
+      { state: { from: existing ?? null, to: next } },
+      { type: "state", id: next.id },
+      `state ${next.name}`,
+    )
+    return next
+  }
+
+  private rmState(ctx: Ctx, p: Params): void {
+    const { space, role } = this.space(ctx, p.space)
+    this.mustAdmin(ctx, role, "change workflow states")
+    const st = space.st.find((s) => s.id === p.id)
+    if (!st) throw new RelayError("not_found", `no state ${String(p.id)}`)
+    const used = one(this.sql, `SELECT 1 FROM obj_items WHERE space = ? AND state = ? LIMIT 1`, space.id, st.id)
+    if (used) {
+      if (p.move_to === undefined) throw new RelayError("invalid_params", `state ${st.name} is in use: pass move_to`)
+      const to = this.stateOf(space, p.move_to)
+      if (to.id === st.id) throw new RelayError("invalid_params", "move_to is another state")
+      for (;;) {
+        const rows = this.sql.all<ItemRow>(`SELECT * FROM obj_items WHERE space = ? AND state = ? ORDER BY id LIMIT ?`, space.id, st.id, RELEASE_PAGE)
+        for (const row of rows) this.write(ctx, space, "admin", row, { state: to.id })
+        if (rows.length < RELEASE_PAGE) break
+      }
+    }
+    if (
+      !space.st.some((s) => s.id !== st.id && s.category === st.category) &&
+      ["triage", "backlog", "unstarted", "started", "completed", "canceled"].includes(st.category)
+    ) {
+      if (st.category !== "triage") throw new RelayError("invalid_params", `${st.name} is the last ${st.category} state`)
+    }
+    if (space.set.default_state === st.id || space.set.triage_state === st.id)
+      throw new RelayError("invalid_params", `${st.name} is a default in the space settings`)
+    const fresh = this.spaceById(space.id)!
+    this.sql.all(`UPDATE obj_spaces SET states = ? WHERE id = ?`, JSON.stringify(fresh.st.filter((s) => s.id !== st.id)), space.id)
+    this.event(ctx, this.spaceById(space.id)!, null, "space", { state: { from: st, to: null } }, { type: "state", id: st.id }, `removed state ${st.name}`)
+  }
+
+  private putComment(ctx: Ctx, p: Params): Params {
+    const now = this.host.now()
+    if (p.id !== undefined) {
+      const c = one<Parameters<Objectives["commentView"]>[0] & { space: string }>(this.sql, `SELECT * FROM obj_comments WHERE id = ?`, String(p.id))
+      if (!c) throw new RelayError("not_found", `no comment ${String(p.id)}`)
+      const { item, space, role } = this.hidden("comment", c.id, () => this.item(ctx, c.item))
+      if (c.author !== ctx.caller.principal && role !== "admin") throw new RelayError("scope_refused", "only its author or a space admin edits a comment")
+      if (c.deleted_at !== null) throw new RelayError("invalid_params", "the comment is deleted")
+      const body = text(p.body, "body")
+      if (!body.trim()) throw new RelayError("invalid_params", "body is empty")
+      this.scan(body)
+      this.sql.all(`UPDATE obj_comments SET body = ?, edited_at = ? WHERE id = ?`, body, now, c.id)
+      this.event(ctx, space, item, "comment_edited", null, { type: "comment", id: c.id }, "edited a comment")
+      return this.commentView({ ...c, body, edited_at: now })
+    }
+    const { item, space, role } = this.item(ctx, p.item)
+    if (ctx.caller.readOnly) throw new RelayError("unauthorized", "this session only reads objectives")
+    void role
+    const kind = p.kind ?? "comment"
+    if (typeof kind !== "string" || !COMMENT_KINDS.has(kind)) throw new RelayError("invalid_params", "kind is comment, question, handback or decision")
+    const body = text(p.body, "body")
+    if (!body.trim()) throw new RelayError("invalid_params", "body is empty")
+    this.scan(body)
+    let reply: string | null = null
+    if (p.reply_to !== undefined && p.reply_to !== null) {
+      const parent = one<{ id: string; item: string; reply_to: string | null }>(
+        this.sql,
+        `SELECT id, item, reply_to FROM obj_comments WHERE id = ?`,
+        String(p.reply_to),
+      )
+      if (!parent || parent.item !== item.id) throw new RelayError("not_found", `no comment ${String(p.reply_to)} on this item`)
+      reply = parent.reply_to ?? parent.id
+    }
+    const { id } = this.insertComment(space, item, ctx.caller.principal, body, reply, kind, now)
+    const mentioned = this.mentions(body, space)
+    this.event(ctx, space, item, "commented", null, { type: "comment", id }, `commented: ${cut(body.replace(/\s+/g, " ").trim(), 140)}`, undefined, mentioned)
+    const target = this.wakeTarget(item)
+    if (target && ctx.caller.kind !== "agent") {
+      const repliesToTarget = reply !== null && one(this.sql, `SELECT 1 FROM obj_comments WHERE id IN (?, ?) AND author = ?`, reply, String(p.reply_to), target)
+      if (mentioned.includes(target) || repliesToTarget) this.implicitWake(ctx, this.spaceById(space.id)!, this.itemRow(item.id)!, "comment")
+    }
+    return this.commentView({
+      id,
+      item: item.id,
+      author: ctx.caller.principal,
+      body,
+      reply_to: reply,
+      created_at: now,
+      edited_at: null,
+      deleted_at: null,
+      kind,
+    })
+  }
+
+  private mentions(body: string, space: Space): string[] {
+    const out = new Set<string>()
+    for (const m of body.matchAll(/(?:^|[\s(])@((?:member:)?[A-Za-z0-9_][A-Za-z0-9._/-]{0,126})/g)) {
+      const ref = m[1]!.replace(/[.,;:!?)]+$/, "")
+      const id = this.host.resolve(ref)
+      if (id && this.principalRole(id, space)) out.add(id)
+      if (out.size >= 32) break
+    }
+    return [...out]
+  }
+
+  private putRelation(ctx: Ctx, p: Params): Params {
+    const asked = p.relation
+    if (typeof asked !== "string" || !(RELATION_TYPES.has(asked) || asked === "blocked_by"))
+      throw new RelayError("invalid_params", "relation is blocks, blocked_by, related or duplicate")
+    const type = asked === "blocked_by" ? "blocks" : asked
+    const first = this.item(ctx, p.from ?? p.item, "item")
+    const second = this.item(ctx, p.to, "to")
+    const [a, b] = asked === "blocked_by" ? [second, first] : [first, second]
+    if (a.item.id === b.item.id) throw new RelayError("invalid_params", "an item relates to another item")
+    if (!this.canEdit(ctx, a.role, a.space, a.item) && !this.canEdit(ctx, b.role, b.space, b.item))
+      throw new RelayError("scope_refused", "relating items needs edit rights on one of them")
+    const [src, dst] = type === "related" && a.item.id > b.item.id ? [b.item.id, a.item.id] : [a.item.id, b.item.id]
+    const dup = one<Parameters<Objectives["relationView"]>[0] & { removed_at: number | null }>(
+      this.sql,
+      `SELECT * FROM obj_relations WHERE type = ? AND src = ? AND dst = ?`,
+      type,
+      src,
+      dst,
+    )
+    if (dup && dup.removed_at === null) return this.relationView(dup)
+    for (const end of [a.item.id, b.item.id]) {
+      const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_relations WHERE (src = ? OR dst = ?) AND removed_at IS NULL`, end, end)!.n
+      if (n >= this.limits.objRelationsMax)
+        throw new RelayError("too_large", `objRelationsMax: ${this.limits.objRelationsMax} relations, and this would be ${n + 1}`)
+    }
+    const now = this.host.now()
+    const id = dup?.id ?? newId("rel", now)
+    if (dup) this.sql.all(`UPDATE obj_relations SET removed_at = NULL, created_by = ?, created_at = ? WHERE id = ?`, ctx.caller.principal, now, id)
+    else
+      this.sql.all(
+        `INSERT INTO obj_relations (id, space, type, src, dst, created_by, created_at, removed_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+        id,
+        a.space.id,
+        type,
+        src,
+        dst,
+        ctx.caller.principal,
+        now,
+      )
+    const summary = `${type === "blocks" ? "blocks" : type === "duplicate" ? "duplicates" : "relates to"} ${this.shortId(b.space, b.item)}`
+    this.event(ctx, a.space, a.item, "related", { relation: { from: null, to: { type, to: b.item.id } } }, { type: "relation", id }, summary)
+    this.event(
+      ctx,
+      this.spaceById(b.space.id)!,
+      b.item,
+      "related",
+      { relation: { from: null, to: { type, from: a.item.id } } },
+      { type: "relation", id },
+      `${type === "blocks" ? "blocked by" : type === "duplicate" ? "duplicated by" : "related to"} ${this.shortId(a.space, a.item)}`,
+    )
+    if (type === "duplicate" && a.item.kind === "issue" && !DONE.has(a.item.state_cat)) {
+      const canceled = [...a.space.st].sort((x, y) => x.position - y.position).find((s) => s.category === "canceled")
+      if (canceled) this.write(ctx, this.spaceById(a.space.id)!, "admin", this.itemRow(a.item.id)!, { state: canceled.id })
+    }
+    return this.relationView({ id, type, src, dst, created_by: ctx.caller.principal, created_at: now })
+  }
+
+  private putLink(ctx: Ctx, p: Params): Params {
+    const out = this.putLinkRecord(ctx, p)
+    if (ctx.signal) {
+      const row = this.itemRow(ctx.signal.item)!
+      ctx.signal = undefined
+      this.implicitWake(ctx, this.spaceById(row.space)!, row, "pr")
+    }
+    return out
+  }
+
+  private putLinkRecord(ctx: Ctx, p: Params): Params {
+    const { item, space, role } = this.item(ctx, p.item)
+    this.mustEdit(ctx, role, space, item)
+    const url = str(p.url, "url", 2048)
+    if (!/^(https?:\/\/|scp:)/i.test(url)) throw new RelayError("invalid_params", "url is http(s) or scp:")
+    const kind = p.kind ?? "other"
+    if (typeof kind !== "string" || !LINK_KINDS.has(kind)) throw new RelayError("invalid_params", `kind is ${[...LINK_KINDS].join(", ")}`)
+    const signal = p.signal
+    if (signal !== undefined && signal !== "review" && signal !== "comment" && signal !== "check_failed")
+      throw new RelayError("invalid_params", "signal is review, comment or check_failed")
+    if (signal !== undefined && kind !== "pr") throw new RelayError("invalid_params", "a signal is for a pr link")
+    if (signal !== undefined) ctx.signal = { item: item.id }
+    const title = p.title === undefined ? cut(url, 256) : str(p.title, "title", 256)
+    const meta = p.meta === undefined ? {} : p.meta
+    if (!isObj(meta) || bytes(JSON.stringify(meta)) > 2048) throw new RelayError("invalid_params", "meta is an object of at most 2048 bytes")
+    this.scan(url, title, JSON.stringify(meta))
+    const now = this.host.now()
+    const existing = one<{ id: string; created_by: string; created_at: number; removed_at: number | null }>(
+      this.sql,
+      `SELECT id, created_by, created_at, removed_at FROM obj_links WHERE item = ? AND url = ?`,
+      item.id,
+      url,
+    )
+    const active = () => one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_links WHERE item = ? AND removed_at IS NULL`, item.id)!.n
+    if (existing && existing.removed_at !== null && active() >= this.limits.objLinksMax)
+      throw new RelayError("too_large", `objLinksMax: ${this.limits.objLinksMax} links, and this would be ${active() + 1}`)
+    if (existing) {
+      this.sql.all(
+        `UPDATE obj_links SET kind = ?, title = ?, meta = ?, updated_at = ?, removed_at = NULL WHERE id = ?`,
+        kind,
+        title,
+        JSON.stringify(meta),
+        now,
+        existing.id,
+      )
+      this.event(ctx, space, item, "linked", { link: { from: null, to: { url, kind, meta } } }, { type: "link", id: existing.id }, `updated link ${title}`)
+      return this.linkView({
+        id: existing.id,
+        item: item.id,
+        url,
+        kind,
+        title,
+        meta: JSON.stringify(meta),
+        created_by: existing.created_by,
+        created_at: existing.created_at,
+        updated_at: now,
+      })
+    }
+    const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_links WHERE item = ? AND removed_at IS NULL`, item.id)!.n
+    if (n >= this.limits.objLinksMax) throw new RelayError("too_large", `objLinksMax: ${this.limits.objLinksMax} links, and this would be ${n + 1}`)
+    const id = newId("lnk", now)
+    this.sql.all(
+      `INSERT INTO obj_links (id, space, item, url, kind, title, meta, created_by, created_at, updated_at, removed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      id,
+      space.id,
+      item.id,
+      url,
+      kind,
+      title,
+      JSON.stringify(meta),
+      ctx.caller.principal,
+      now,
+      now,
+    )
+    this.event(ctx, space, item, "linked", { link: { from: null, to: { url, kind } } }, { type: "link", id }, `linked ${kind} ${title}`)
+    return this.linkView({
+      id,
+      item: item.id,
+      url,
+      kind,
+      title,
+      meta: JSON.stringify(meta),
+      created_by: ctx.caller.principal,
+      created_at: now,
+      updated_at: now,
+    })
+  }
+
+  private putRecord(ctx: Ctx, type: ObjRecordType, p: Params): Params {
+    const now = this.host.now()
+    let existing = p.id === undefined ? undefined : this.recordRow(ctx, type, p.id)
+    if (p.archived !== undefined && typeof p.archived !== "boolean") throw new RelayError("invalid_params", "archived is a boolean")
+    let space: Space | null = null
+    let item: ItemRow | null = null
+    let role: ObjRole = "guest"
+    if (type === "milestone" || type === "update") {
+      const found = existing ? this.item(ctx, existing.item) : this.item(ctx, p.item ?? p.project)
+      item = found.item
+      space = found.space
+      role = found.role
+      if (type === "milestone" && item.kind !== "project") throw new RelayError("invalid_params", "a milestone belongs to a project")
+      if (type === "update" && item.kind === "issue") throw new RelayError("invalid_params", "a status update is posted on a project or an initiative")
+      this.mustEdit(ctx, role, space, item)
+      if (type === "update" && existing && existing.created_by !== ctx.caller.principal && role !== "admin")
+        throw new RelayError("scope_refused", "only its author or a space admin edits a status update")
+    } else if (type === "view" && (existing ? existing.space === null : p.space === undefined || p.space === null)) {
+      if (existing && json<{ owner: string }>(existing.data, { owner: "" }).owner !== ctx.caller.principal)
+        throw new RelayError("scope_refused", "only its owner changes a view")
+    } else {
+      const found = existing
+        ? { space: this.spaceById(existing.space!)!, role: this.roleOf(ctx.caller, this.spaceById(existing.space!)!)! }
+        : this.space(ctx, p.space)
+      space = found.space
+      role = found.role
+      ctx.touched?.add(space.id)
+      if (type === "cycle") this.mustAdmin(ctx, role, "change cycles")
+      if ((type === "label" || type === "template") && (role === "guest" || ctx.caller.kind === "agent"))
+        throw new RelayError("scope_refused", `only space members who are human, or admins, change ${type}s`)
+      if (type === "view" && existing) {
+        const d = json<{ owner: string }>(existing.data, { owner: "" })
+        if (d.owner !== ctx.caller.principal && role !== "admin") throw new RelayError("scope_refused", "only its owner or a space admin changes a view")
+        if (json<{ shared?: boolean }>(existing.data, {}).shared === true && (role === "guest" || ctx.caller.kind === "agent"))
+          throw new RelayError("scope_refused", "a shared view needs a human space member")
+      }
+      if (existing) {
+        this.maintain(ctx, space)
+        existing = this.recordRow(ctx, type, p.id)
+      }
+    }
+    const old = existing ? json<Params>(existing.data, {}) : {}
+    const data: Params = { ...old }
+    const pick = (k: string) => p[k] !== undefined || !existing
+    switch (type) {
+      case "label": {
+        if (pick("name")) data.name = str(p.name, "name", 48)
+        if (pick("color")) {
+          const color = p.color ?? "#bec2c8"
+          if (typeof color !== "string" || !COLOR.test(color)) throw new RelayError("invalid_params", "color is #rrggbb")
+          data.color = color
+        }
+        if (p.description !== undefined) data.description = str(p.description, "description", 512, { empty: true })
+        if (pick("parent")) {
+          const parent = p.parent ?? null
+          if (parent !== null) {
+            const pr = this.recordRow(ctx, "label", parent)
+            const nested =
+              existing &&
+              (pr.id === existing.id ||
+                this.sql
+                  .all<RecordRow>(`SELECT * FROM obj_records WHERE space = ? AND type = 'label' AND archived_at IS NULL`, space!.id)
+                  .some((r) => json<{ parent: string | null }>(r.data, { parent: null }).parent === existing.id))
+            if (pr.space !== space!.id || json<{ parent: string | null }>(pr.data, { parent: null }).parent || nested)
+              throw new RelayError("invalid_params", "a label group is a top-level label of the space")
+          }
+          data.parent = parent
+        }
+        const siblings = this.sql.all<RecordRow>(`SELECT * FROM obj_records WHERE space = ? AND type = 'label' AND archived_at IS NULL`, space!.id)
+        const active = p.archived === undefined ? !existing || existing.archived_at === null : p.archived !== true
+        const joining = active && (!existing || existing.archived_at !== null)
+        if (active && (joining || pick("parent")) && typeof data.parent === "string") {
+          const group = siblings.find((x) => x.id === data.parent)
+          if (!group || json<{ parent: string | null }>(group.data, { parent: null }).parent)
+            throw new RelayError("invalid_params", "a label group is a top-level label of the space")
+        }
+        if (joining && siblings.length >= this.limits.objLabelsMax)
+          throw new RelayError("too_large", `objLabelsMax: ${this.limits.objLabelsMax} labels, and this would be ${siblings.length + 1}`)
+        if (
+          active &&
+          siblings.some((s) => {
+            const d = json<{ name: string; parent: string | null }>(s.data, { name: "", parent: null })
+            return s.id !== existing?.id && d.name.toLowerCase() === String(data.name).toLowerCase() && d.parent === data.parent
+          })
+        )
+          throw new RelayError("invalid_params", `a label ${String(data.name)} exists`)
+        this.scan(String(data.name), String(data.description ?? ""))
+        break
+      }
+      case "cycle": {
+        if (pick("starts_on")) data.starts_on = this.dateField(p.starts_on, "starts_on")
+        if (pick("ends_on")) data.ends_on = this.dateField(p.ends_on, "ends_on")
+        if (p.name !== undefined) data.name = p.name === null ? null : str(p.name, "name", 64)
+        if (!existing) data.name = data.name ?? null
+        if (data.name !== null) this.scan(String(data.name))
+        if (String(data.ends_on) < String(data.starts_on)) throw new RelayError("invalid_params", "a cycle ends on or after it starts")
+        const others = this.sql.all<RecordRow>(`SELECT * FROM obj_records WHERE space = ? AND type = 'cycle' AND archived_at IS NULL`, space!.id)
+        for (const o of others) {
+          if (o.id === existing?.id) continue
+          const d = json<{ starts_on: string; ends_on: string }>(o.data, { starts_on: "", ends_on: "" })
+          if (!(String(data.ends_on) < d.starts_on || String(data.starts_on) > d.ends_on))
+            throw new RelayError("invalid_params", "cycles of a space never overlap")
+        }
+        if (!existing) {
+          data.number = others.reduce((m, o) => Math.max(m, json<{ number: number }>(o.data, { number: 0 }).number), 0) + 1
+          data.completed_at = null
+        }
+        break
+      }
+      case "milestone":
+        if (pick("name")) data.name = str(p.name, "name", 64)
+        if (pick("target_on")) data.target_on = p.target_on === undefined || p.target_on === null ? null : this.dateField(p.target_on, "target_on")
+        if (pick("description")) data.description = p.description === undefined ? "" : str(p.description, "description", 4096, { empty: true })
+        this.scan(String(data.name), String(data.description ?? ""))
+        break
+      case "update": {
+        if (pick("health")) {
+          if (p.health !== "on_track" && p.health !== "at_risk" && p.health !== "off_track")
+            throw new RelayError("invalid_params", "health is on_track, at_risk or off_track")
+          data.health = p.health
+        }
+        if (pick("body")) data.body = p.body === undefined ? "" : text(p.body, "body")
+        if (existing) data.edited_at = now
+        this.scan(String(data.body))
+        break
+      }
+      case "view": {
+        if (pick("name")) data.name = str(p.name, "name", 64)
+        if (!existing) data.owner = ctx.caller.principal
+        if (pick("shared")) {
+          const shared = p.shared ?? false
+          if (typeof shared !== "boolean") throw new RelayError("invalid_params", "shared is a boolean")
+          if (shared && (!space || role === "guest" || ctx.caller.kind === "agent"))
+            throw new RelayError("scope_refused", "a shared view needs a human space member")
+          data.shared = shared
+        }
+        if (pick("layout")) {
+          const layout = p.layout ?? "list"
+          if (layout !== "list" && layout !== "board" && layout !== "timeline") throw new RelayError("invalid_params", "layout is list, board or timeline")
+          data.layout = layout
+        }
+        if (pick("filter")) {
+          const f = p.filter ?? null
+          const parsed = typeof f === "string" ? parseObjQuery(f) : null
+          data.filter =
+            f === null
+              ? null
+              : parsed
+                ? parsed.filter
+                  ? checkFilter(parsed.filter, this.limits.objFilterNodes)
+                  : null
+                : checkFilter(f, this.limits.objFilterNodes)
+          data.q = parsed?.q ? parsed.q : null
+        }
+        if (pick("sort")) data.sort = checkSort(p.sort ?? [])
+        for (const g of ["group", "sub_group"] as const) {
+          if (pick(g)) {
+            const v = p[g] ?? (g === "group" ? "state" : null)
+            if (v !== null && (typeof v !== "string" || !GROUPS.has(v))) throw new RelayError("invalid_params", `${g} is ${[...GROUPS].join(", ")}`)
+            data[g] = v
+          }
+        }
+        if (pick("show_sub_issues")) data.show_sub_issues = p.show_sub_issues ?? true
+        if (pick("show_completed")) {
+          const v = p.show_completed ?? "week"
+          if (v !== "all" && v !== "week" && v !== "none") throw new RelayError("invalid_params", "show_completed is all, week or none")
+          data.show_completed = v
+        }
+        if (pick("columns")) {
+          const v = p.columns ?? null
+          if (v !== null && (!Array.isArray(v) || v.length > 32 || v.some((x) => typeof x !== "string")))
+            throw new RelayError("invalid_params", "columns is a list of field names")
+          data.columns = v
+        }
+        if (!existing && space) {
+          const n = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_records WHERE space = ? AND type = 'view'`, space.id)!.n
+          if (n >= this.limits.objViewsMax) throw new RelayError("too_large", `objViewsMax: ${this.limits.objViewsMax} views, and this would be ${n + 1}`)
+        }
+        this.scan(String(data.name))
+        break
+      }
+      case "template": {
+        if (pick("name")) data.name = str(p.name, "name", 64)
+        if (pick("kind")) {
+          if (p.kind !== "issue" && p.kind !== "project") throw new RelayError("invalid_params", "a template is of kind issue or project")
+          data.kind = p.kind
+        }
+        if (pick("fields")) {
+          const f = p.fields ?? {}
+          if (!isObj(f) || "space" in f || "kind" in f || "parent" in f)
+            throw new RelayError("invalid_params", "fields is an item create without space, kind and parent")
+          data.fields = f
+        }
+        if (pick("children")) {
+          const c = p.children ?? []
+          if (!Array.isArray(c) || c.length > 50 || c.some((x) => !isObj(x) || "space" in x || "parent" in x))
+            throw new RelayError("invalid_params", "children is a list of at most 50 item creates")
+          data.children = c
+        }
+        if (JSON.stringify(data).length > 262_144) throw new RelayError("too_large", "a template is at most 256 KiB")
+        this.scan(JSON.stringify(data))
+        break
+      }
+    }
+    if (p.position !== undefined) {
+      if (typeof p.position !== "number" || !Number.isFinite(p.position)) throw new RelayError("invalid_params", "position is a number")
+    }
+    const position = typeof p.position === "number" ? p.position : (existing?.position ?? (type === "cycle" ? Number(data.number) : now))
+    const archived = p.archived === undefined ? (existing?.archived_at ?? null) : p.archived === true ? (existing?.archived_at ?? now) : null
+    if (existing) {
+      this.sql.all(
+        `UPDATE obj_records SET data = ?, position = ?, updated_at = ?, archived_at = ? WHERE id = ?`,
+        JSON.stringify(data),
+        position,
+        now,
+        archived,
+        existing.id,
+      )
+    } else {
+      const id = newId({ label: "lbl", cycle: "cyc", milestone: "ms", view: "viw", template: "tpl", update: "upd" }[type as "label"] ?? "rec", now)
+      this.sql.all(
+        `INSERT INTO obj_records (id, space, item, type, position, data, created_by, created_at, updated_at, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        space?.id ?? null,
+        item?.id ?? null,
+        type,
+        position,
+        JSON.stringify(data),
+        ctx.caller.principal,
+        now,
+        now,
+        archived,
+      )
+      p = { ...p, id }
+      if (type === "cycle" && space) {
+        const today = todayIn(space.timezone, now)
+        if (String(data.starts_on) <= today && today <= String(data.ends_on)) this.recordDay(id, space, today)
+      }
+    }
+    const row = one<RecordRow>(this.sql, `SELECT * FROM obj_records WHERE id = ?`, String(p.id ?? existing!.id))!
+    if (type === "update" && item && space) {
+      const latest = one<RecordRow>(
+        this.sql,
+        `SELECT * FROM obj_records WHERE item = ? AND type = 'update' ORDER BY created_at DESC, id DESC LIMIT 1`,
+        item.id,
+      )!
+      const health = json<{ health: ObjHealth }>(latest.data, { health: "on_track" }).health
+      if (health !== item.health || latest.created_at !== item.health_at)
+        this.sql.all(
+          `UPDATE obj_items SET health = ?, health_at = ?, version = version + 1, updated_at = ? WHERE id = ?`,
+          health,
+          latest.created_at,
+          now,
+          item.id,
+        )
+      const fresh = this.itemRow(item.id)!
+      const changes = health !== item.health ? { health: { from: item.health, to: health } } : null
+      if (!existing) this.event(ctx, space, fresh, "posted", changes, { type: "update", id: row.id }, `posted an update: ${health.replace("_", " ")}`)
+      else this.event(ctx, space, fresh, "updated", changes, { type: "update", id: row.id }, "edited a status update")
+    } else if (space && type !== "view") {
+      const target = item ? (this.itemRow(item.id) ?? null) : null
+      this.event(
+        ctx,
+        this.spaceById(space.id)!,
+        target,
+        target ? "updated" : "space",
+        null,
+        { type, id: row.id },
+        `${existing ? "changed" : "added"} ${type} ${String(data.name ?? "")}`.trim(),
+      )
+    } else if (space && type === "view" && (data.shared === true || old.shared === true)) {
+      const verb = row.archived_at !== null ? "archived" : !existing ? "shared" : data.shared === true ? "changed" : "stopped sharing"
+      const name = data.shared === true && row.archived_at === null ? data.name : old.shared === true ? (old.name ?? data.name) : data.name
+      this.event(ctx, this.spaceById(space.id)!, null, "space", null, { type, id: row.id }, `${verb} view ${String(name ?? "")}`.trim())
+    }
+    return this.recordView(row)
+  }
+
+  /** a record whose item the caller cannot see answers as a missing record, with the same text */
+  private hidden<T>(type: string, id: string, fn: () => T): T {
+    try {
+      return fn()
+    } catch (error) {
+      if (error instanceof RelayError && error.code === "not_found") throw new RelayError("not_found", `no ${type} ${id}`)
+      throw error
+    }
+  }
+
+  private dateField(v: unknown, k: string): string {
+    if (typeof v !== "string" || !DATE.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) throw new RelayError("invalid_params", `${k} is YYYY-MM-DD`)
+    return v
+  }
+
+  private rm(ctx: Ctx, p: Params): { removed: true } {
+    const type = p.type as ObjRecordType
+    if (!RECORD_TYPES.has(type)) throw new RelayError("invalid_params", `type is ${[...RECORD_TYPES].join(", ")}`)
+    const now = this.host.now()
+    if (type === "state") {
+      this.rmState(ctx, p)
+      return { removed: true }
+    }
+    if (type === "comment") {
+      const c = one<{ id: string; item: string; author: string; deleted_at: number | null }>(this.sql, `SELECT * FROM obj_comments WHERE id = ?`, String(p.id))
+      if (!c) throw new RelayError("not_found", `no comment ${String(p.id)}`)
+      const { item, space, role } = this.hidden("comment", c.id, () => this.item(ctx, c.item))
+      if (c.author !== ctx.caller.principal && role !== "admin") throw new RelayError("scope_refused", "only its author or a space admin deletes a comment")
+      if (c.deleted_at === null) {
+        this.sql.all(`UPDATE obj_comments SET deleted_at = ? WHERE id = ?`, now, c.id)
+        this.event(ctx, space, item, "comment_deleted", null, { type: "comment", id: c.id }, "deleted a comment")
+      }
+      return { removed: true }
+    }
+    if (type === "relation") {
+      const r = one<{ id: string; type: string; src: string; dst: string; removed_at: number | null }>(
+        this.sql,
+        `SELECT * FROM obj_relations WHERE id = ?`,
+        String(p.id),
+      )
+      if (!r) throw new RelayError("not_found", `no relation ${String(p.id)}`)
+      const a = this.hidden("relation", r.id, () => this.item(ctx, r.src))
+      const b = this.hidden("relation", r.id, () => this.item(ctx, r.dst))
+      if (r.removed_at !== null) return { removed: true }
+      if (!this.canEdit(ctx, a.role, a.space, a.item) && !this.canEdit(ctx, b.role, b.space, b.item))
+        throw new RelayError("scope_refused", "removing a relation needs edit rights on one end")
+      this.sql.all(`UPDATE obj_relations SET removed_at = ? WHERE id = ?`, now, r.id)
+      this.event(
+        ctx,
+        a.space,
+        a.item,
+        "unrelated",
+        { relation: { from: { type: r.type, to: r.dst }, to: null } },
+        { type: "relation", id: r.id },
+        `no longer ${r.type} ${this.shortId(b.space, b.item)}`,
+      )
+      return { removed: true }
+    }
+    if (type === "link") {
+      const l = one<{ id: string; item: string; url: string; removed_at: number | null }>(this.sql, `SELECT * FROM obj_links WHERE id = ?`, String(p.id))
+      if (!l) throw new RelayError("not_found", `no link ${String(p.id)}`)
+      const { item, space, role } = this.hidden("link", l.id, () => this.item(ctx, l.item))
+      if (l.removed_at !== null) return { removed: true }
+      this.mustEdit(ctx, role, space, item)
+      this.sql.all(`UPDATE obj_links SET removed_at = ? WHERE id = ?`, now, l.id)
+      this.event(ctx, space, item, "unlinked", { link: { from: { url: l.url }, to: null } }, { type: "link", id: l.id }, `unlinked ${l.url}`)
+      return { removed: true }
+    }
+    if (p.id === undefined || p.id === null) throw new RelayError("invalid_params", "id names the record to remove")
+    this.putRecord(ctx, type, { id: p.id, archived: true })
+    return { removed: true }
+  }
+
+  // ---------------------------------------------------------------- subscriptions, events, notifications
+
+  private subscribe(ctx: Ctx, p: Params): { subscribed: boolean; events?: ObjEvent[] } {
+    if (typeof p.topic === "string") {
+      const name = p.topic.slice(p.topic.lastIndexOf("#") + 1)
+      const target = this.topicTarget(ctx.caller, name)
+      if (!target) throw new RelayError("invalid_params", "topic is <home>/#obj.<space>[.<n>]")
+      const { topic: _, replay, item: _item, space: _space, ...rest } = p
+      const out: { subscribed: boolean; events?: ObjEvent[] } = this.subscribe(ctx, { ...rest, ...target })
+      const n = replay === true ? 20 : typeof replay === "number" ? Math.min(100, Math.max(0, Math.floor(replay))) : 0
+      if (n && out.subscribed) out.events = this.recentEvents(ctx.caller, target, n)
+      return out
+    }
+    const on = p.on ?? true
+    if (typeof on !== "boolean") throw new RelayError("invalid_params", "on is a boolean")
+    let target: string
+    let space: Space
+    let role: ObjRole
+    if (p.item !== undefined) {
+      const f = this.item(ctx, p.item)
+      target = f.item.id
+      space = f.space
+      role = f.role
+    } else {
+      const f = this.space(ctx, p.space)
+      target = f.space.id
+      space = f.space
+      role = f.role
+    }
+    let principal = ctx.caller.principal
+    if (p.principal !== undefined) {
+      principal = this.principalInput(ctx, p.principal, "principal")
+      if (principal !== ctx.caller.principal && role !== "admin" && !(ctx.caller.kind === "agent" && this.host.authority(ctx.caller.principal, principal)))
+        throw new RelayError("scope_refused", "subscribing another principal needs a space admin or authority over that agent")
+      if (!this.principalRole(principal, space)) throw new RelayError("invalid_params", "that principal is not a member of the space")
+    }
+    if (on) this.sub(target, principal, space.id)
+    else this.sql.all(`DELETE FROM obj_subs WHERE target = ? AND principal = ?`, target, principal)
+    return { subscribed: on }
+  }
+
+  /** the item or space a `#obj.<space>[.<n>]` topic name names, for SPEC 20 subscribe, or null */
+  topicTarget(caller: ObjCaller, name: string): { item?: string; space?: string } | null {
+    const m = /^obj\.([a-z0-9][a-z0-9-]{0,31})(?:\.(\d{1,9}))?$/.exec(name)
+    if (!m) return null
+    const ctx: Ctx = { caller, events: [], deliveries: [] }
+    const { space } = this.space(ctx, m[1]!)
+    if (!m[2]) return { space: space.id }
+    const row = one<{ id: string }>(this.sql, `SELECT id FROM obj_items WHERE space = ? AND number = ?`, space.id, Number(m[2]))
+    if (!row) throw new RelayError("not_found", `no topic ${this.host.home()}/#${name}`)
+    return { item: row.id }
+  }
+
+  /** replays the last `n` events of an item or space to a subscriber as notifications only, as `caller` may see them */
+  recentEvents(caller: ObjCaller, target: { item?: string; space?: string }, n: number): ObjEvent[] {
+    const space = target.item ? this.itemRow(target.item)?.space : target.space
+    if (!space || !this.sees(caller, space)) throw new RelayError("not_found", "no such item or space")
+    const rows = target.item
+      ? this.sql.all<EventRow>(`SELECT * FROM obj_events WHERE item = ? ORDER BY seq DESC LIMIT ?`, target.item, n)
+      : this.sql.all<EventRow>(`SELECT * FROM obj_events WHERE space = ? ORDER BY seq DESC LIMIT ?`, target.space!, n)
+    return rows.reverse().map((r) => this.eventFor(caller, this.eventView(r)))
+  }
+
+  /** a principal as a caller, as `principalRole` sees it */
+  private callerOf(principal: string): ObjCaller {
+    const kind = this.host.principal(principal)?.kind === "agent" ? "agent" : "human"
+    return { principal, kind, steward: kind !== "agent" && this.host.steward(principal) }
+  }
+
+  /** whether `caller` may read the item `id` */
+  private readable(caller: ObjCaller, id: string): boolean {
+    const row = this.itemRow(id)
+    const space = row ? this.spaceById(row.space) : undefined
+    return !!space && this.roleOf(caller, space) !== null
+  }
+
+  /** the items an event's changes name besides its own: a relation's other end, a project's initiatives */
+  private hiddenIn(caller: ObjCaller, changes: ObjEvent["changes"]): Set<string> {
+    const out = new Set<string>()
+    for (const id of eventRefs(changes)) if (!out.has(id) && !this.readable(caller, id)) out.add(id)
+    return out
+  }
+
+  /** `text` with the short ids of `hidden` items replaced by the placeholder */
+  private hideShortIds(text: string, hidden: Set<string>): string {
+    let out = text
+    for (const id of hidden) {
+      const row = this.itemRow(id)
+      const space = row ? this.spaceById(row.space) : undefined
+      if (row && space) out = replaceShortId(out, this.shortId(space, row), HIDDEN_ITEM_TEXT)
+    }
+    return out
+  }
+
+  /**
+   * an event as `caller` may see it (SPEC 21.7): another item it names that the caller cannot read shows as `{hidden: true}`, and
+   * its short id in the summary as the placeholder text; the event itself when it hides nothing
+   */
+  eventFor(caller: ObjCaller, event: ObjEvent): ObjEvent {
+    const hidden = this.hiddenIn(caller, event.changes)
+    if (!hidden.size) return event
+    return { ...event, changes: hideRefs(event.changes, hidden), summary: this.hideShortIds(event.summary, hidden) }
+  }
+
+  private eventView(r: EventRow): ObjEvent {
+    return {
+      id: r.id,
+      space: this.spaceAddress(this.spaceById(r.space)!),
+      seq: r.seq,
+      at: iso(r.at)!,
+      actor: r.actor,
+      item: r.item,
+      type: r.type,
+      changes: json(r.changes, null),
+      record: json(r.record, null),
+      summary: r.summary,
+    }
+  }
+
+  private eventsList(ctx: Ctx, p: Params): { events: ObjEvent[]; cursor: string | null; principals: ObjPrincipals } {
+    const { space } = this.space(ctx, p.space)
+    const after = p.after === undefined || p.after === null ? 0 : Number(p.after)
+    if (!Number.isInteger(after) || after < 0) throw new RelayError("invalid_params", "after is a seq")
+    const limit = p.limit === undefined ? 100 : Number(p.limit)
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new RelayError("invalid_params", "limit is 1 to 500")
+    let rows: EventRow[]
+    if (p.item !== undefined) {
+      const { item } = this.item(ctx, p.item)
+      rows = this.sql.all<EventRow>(
+        `SELECT * FROM obj_events WHERE item = ? AND seq > ? AND space = ? ORDER BY seq LIMIT ?`,
+        item.id,
+        after,
+        space.id,
+        limit + 1,
+      )
+    } else rows = this.sql.all<EventRow>(`SELECT * FROM obj_events WHERE space = ? AND seq > ? ORDER BY seq LIMIT ?`, space.id, after, limit + 1)
+    const more = rows.length > limit
+    const list = rows.slice(0, limit)
+    return {
+      events: list.map((r) => this.eventFor(ctx.caller, this.eventView(r))),
+      cursor: more ? String(list.at(-1)!.seq) : null,
+      principals: this.principalMap(list.map((r) => r.actor)),
+    }
+  }
+
+  /** appends an event, notifies its audience and queues its live emission and messages */
+  private event(
+    ctx: Ctx,
+    space: Space,
+    item: ItemRow | null,
+    type: ObjEventType,
+    changes: Record<string, { from: unknown; to: unknown }> | null,
+    record: ObjEvent["record"],
+    summary: string,
+    actor = ctx.caller.principal,
+    mentioned: string[] = [],
+  ): void {
+    const now = this.host.now()
+    const seq = one<{ seq: number }>(this.sql, `UPDATE obj_spaces SET seq = seq + 1 WHERE id = ? RETURNING seq`, space.id)!.seq
+    const id = newId("evt", now)
+    const short = cut(summary, 200)
+    this.sql.all(
+      `INSERT INTO obj_events (space, seq, id, at, actor, item, type, changes, record, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      space.id,
+      seq,
+      id,
+      now,
+      actor,
+      item?.id ?? null,
+      type,
+      changes ? JSON.stringify(changes) : null,
+      record ? JSON.stringify(record) : null,
+      short,
+    )
+    const event: ObjEvent = {
+      id,
+      space: this.spaceAddress(space),
+      seq,
+      at: iso(now)!,
+      actor,
+      item: item?.id ?? null,
+      type,
+      changes,
+      record,
+      summary: short,
+    }
+    ctx.events.push({ space: space.id, seq, event, item: item?.id ?? null })
+    if (!item) return
+    const audience = this.audience(space, item, type, changes, actor, mentioned)
+    if (!audience.size) return
+    const shortId = this.shortId(space, item)
+    const loudTo: string[] = []
+    for (const [principal, reason] of audience) {
+      this.sql.all(
+        `INSERT INTO obj_notifs (id, principal, space, item, event, seq, reason, actor, summary, created_at, read_at, snoozed_until, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+        newId("ntf", now),
+        principal,
+        space.id,
+        item.id,
+        id,
+        seq,
+        reason,
+        actor,
+        short,
+        now,
+      )
+      const over = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_notifs WHERE principal = ?`, principal)!.n - this.limits.objInboxMax
+      if (over > 0)
+        this.sql.all(
+          `DELETE FROM obj_notifs WHERE id IN (SELECT id FROM obj_notifs WHERE principal = ? ORDER BY read_at IS NULL, created_at, id LIMIT ?)`,
+          principal,
+          over,
+        )
+      const loud = LOUD.has(type) && (type !== "related" || JSON.stringify(changes).includes('"blocks"'))
+      if ((loud || reason === "mention") && this.host.principal(principal)?.kind === "agent") loudTo.push(principal)
+    }
+    const texts = new Map<string, string[]>()
+    for (const principal of loudTo) {
+      const hidden = this.hiddenIn(this.callerOf(principal), changes)
+      const text = `${shortId} ${hidden.size ? this.hideShortIds(short, hidden) : short}`
+      texts.set(text, [...(texts.get(text) ?? []), principal])
+    }
+    for (const [text, to] of texts)
+      ctx.deliveries.push({
+        actor,
+        to,
+        text,
+        via: this.itemTopic(space, item),
+        obj: { space: this.spaceAddress(space), item: item.id, seq, type },
+      })
+  }
+
+  private audience(
+    space: Space,
+    item: ItemRow,
+    type: ObjEventType,
+    changes: Record<string, { from: unknown; to: unknown }> | null,
+    actor: string,
+    mentioned: string[],
+  ): Map<string, ObjReason> {
+    const out = new Map<string, ObjReason>()
+    const give = (p: string | null | undefined, r: ObjReason) => {
+      if (!p || p === actor || p === "system") return
+      const had = out.get(p)
+      if (!had || REASON_RANK.indexOf(r) < REASON_RANK.indexOf(had)) out.set(p, r)
+    }
+    for (const s of this.sql.all<{ principal: string }>(`SELECT principal FROM obj_subs WHERE target IN (?, ?)`, item.id, space.id))
+      give(s.principal, "subscribed")
+    const reviewState = type === "state" && item.kind === "issue" && item.state !== null && space.st.find((s) => s.id === item.state)?.needs_human === true
+    if (type === "state" && (DONE.has(item.state_cat) || reviewState) && space.set.notify_ancestors) {
+      const above = pathIds(item.path).filter((x) => x !== item.id)
+      if (above.length)
+        for (const r of this.sql.all<{ owner: string }>(
+          `SELECT owner FROM obj_items WHERE id IN (SELECT value FROM json_each(?)) AND owner IS NOT NULL`,
+          JSON.stringify(above),
+        ))
+          give(r.owner, "ancestor")
+    } else if (type === "posted" && space.set.notify_ancestors) {
+      const above = pathIds(item.path).filter((x) => x !== item.id)
+      if (above.length)
+        for (const r of this.sql.all<{ owner: string }>(
+          `SELECT owner FROM obj_items WHERE id IN (SELECT value FROM json_each(?)) AND owner IS NOT NULL`,
+          JSON.stringify(above),
+        ))
+          give(r.owner, "ancestor")
+    }
+    give(item.agent, "agent")
+    give(item.owner, reviewState ? "review" : "owner")
+    for (const m of mentioned) give(m, "mention")
+    if (type === "assigned" && changes) {
+      if (changes.owner?.to) give(changes.owner.to as string, "assigned")
+      if (changes.agent?.to) give(changes.agent.to as string, "assigned")
+    }
+    if (type === "created") {
+      if (item.owner && item.owner !== actor) out.set(item.owner, "assigned")
+      if (item.agent && item.agent !== actor) out.set(item.agent, "assigned")
+    }
+    for (const principal of [...out.keys()]) if (!this.principalRole(principal, space)) out.delete(principal)
+    return out
+  }
+
+  private inbox(ctx: Ctx, p: Params): { notifications: ObjNotification[]; unread: number; cursor: string | null; principals: ObjPrincipals } {
+    const limit = p.limit === undefined ? 50 : Number(p.limit)
+    if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.objPageMax)
+      throw new RelayError("invalid_params", `limit is 1 to ${this.limits.objPageMax}`)
+    const now = this.host.now()
+    const where = [`principal = ?`, p.archived === true ? `archived_at IS NOT NULL` : `archived_at IS NULL`]
+    const args: SqlValue[] = [ctx.caller.principal]
+    where.push(`(snoozed_until IS NULL OR snoozed_until <= ?)`)
+    args.push(now)
+    where.push(`space IN (SELECT value FROM json_each(?))`)
+    args.push(JSON.stringify(this.visibleSpaces(ctx.caller, true).map((v) => v.space.id)))
+    if (p.unread === true) where.push(`read_at IS NULL`)
+    if (p.cursor !== undefined && p.cursor !== null) {
+      const [at, seq, id] = cursorValues(p.cursor, 3)
+      if (typeof at !== "number" || typeof seq !== "number" || typeof id !== "string")
+        throw new RelayError("invalid_params", "unknown or expired cursor: list again from the start")
+      where.push(`(created_at < ? OR (created_at = ? AND (seq < ? OR (seq = ? AND id < ?))))`)
+      args.push(at, at, seq, seq, id)
+    }
+    const rows = this.sql.all<NotifRow>(
+      `SELECT * FROM obj_notifs WHERE ${where.join(" AND ")} ORDER BY created_at DESC, seq DESC, id DESC LIMIT ?`,
+      ...args,
+      limit + 1,
+    )
+    const more = rows.length > limit
+    const list = rows.slice(0, limit).filter((r) => {
+      const s = this.spaceById(r.space)
+      return s && this.roleOf(ctx.caller, s)
+    })
+    const unread = this.unreadFor(ctx.caller, now)
+    const items = new Map<string, ObjNotification["item"]>()
+    for (const r of list) {
+      if (items.has(r.item)) continue
+      const row = this.itemRow(r.item)
+      const space = row ? this.spaceById(row.space) : undefined
+      items.set(
+        r.item,
+        row && space
+          ? { id: row.id, short_id: this.shortId(space, row), address: this.itemAddress(space, row, space.key), title: row.title }
+          : { id: r.item, short_id: "", address: "", title: "" },
+      )
+    }
+    const changesOf = new Map<string, ObjEvent["changes"]>()
+    for (const r of list) {
+      const e = one<{ changes: string | null }>(this.sql, `SELECT changes FROM obj_events WHERE space = ? AND seq = ?`, r.space, r.seq)
+      if (e) changesOf.set(r.event, json(e.changes, null))
+    }
+    const summaryFor = (r: NotifRow): string => {
+      const hidden = this.hiddenIn(ctx.caller, changesOf.get(r.event) ?? null)
+      return hidden.size ? this.hideShortIds(r.summary, hidden) : r.summary
+    }
+    const last = rows.slice(0, limit).at(-1)
+    return {
+      notifications: list.map((r) => ({
+        id: r.id,
+        principal: r.principal,
+        item: items.get(r.item)!,
+        event: r.event,
+        seq: r.seq,
+        reason: r.reason,
+        actor: r.actor,
+        summary: summaryFor(r),
+        created_at: iso(r.created_at)!,
+        read_at: iso(r.read_at),
+        snoozed_until: iso(r.snoozed_until),
+        archived_at: iso(r.archived_at),
+      })),
+      unread,
+      cursor: more && last ? encodeCursor([last.created_at, last.seq, last.id]) : null,
+      principals: this.principalMap(list.map((r) => r.actor)),
+    }
+  }
+
+  /** a principal's unread count, for the dashboard's `obj_inbox` event */
+  unread(principal: string): number {
+    return this.unreadFor(this.callerOf(principal), this.host.now())
+  }
+
+  /** the unread notifications of a caller at `now`, counting only those of spaces it still sees */
+  private unreadFor(caller: ObjCaller, now: number): number {
+    let n = 0
+    for (const r of this.sql.all<{ space: string; n: number }>(
+      `SELECT space, COUNT(*) AS n FROM obj_notifs WHERE principal = ? AND read_at IS NULL AND archived_at IS NULL AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY space`,
+      caller.principal,
+      now,
+    )) {
+      const space = this.spaceById(r.space)
+      if (space && this.roleOf(caller, space)) n += r.n
+    }
+    return n
+  }
+
+  private inboxMark(ctx: Ctx, p: Params): { updated: number } {
+    const actions = ["read", "archived", "snooze_until"].filter((k) => p[k] !== undefined)
+    if (actions.length !== 1) throw new RelayError("invalid_params", "mark read, archived or snooze_until, exactly one")
+    const now = this.host.now()
+    let set: string
+    const setArgs: SqlValue[] = []
+    if (p.read !== undefined) {
+      if (typeof p.read !== "boolean") throw new RelayError("invalid_params", "read is a boolean")
+      set = p.read ? `read_at = IFNULL(read_at, ?)` : `read_at = NULL`
+      if (p.read) setArgs.push(now)
+    } else if (p.archived !== undefined) {
+      if (typeof p.archived !== "boolean") throw new RelayError("invalid_params", "archived is a boolean")
+      set = p.archived ? `archived_at = IFNULL(archived_at, ?)` : `archived_at = NULL`
+      if (p.archived) setArgs.push(now)
+    } else {
+      const until = p.snooze_until === null ? null : timeValue(p.snooze_until, now)
+      set = `snoozed_until = ?`
+      setArgs.push(until)
+    }
+    const where = [`principal = ?`]
+    const args: SqlValue[] = [ctx.caller.principal]
+    if (p.ids !== undefined) {
+      if (!Array.isArray(p.ids) || p.ids.length > 500) throw new RelayError("invalid_params", "ids is a list of at most 500 notification ids")
+      where.push(`id IN (SELECT value FROM json_each(?))`)
+      args.push(JSON.stringify(p.ids))
+    } else if (p.all === true) {
+      if (p.before !== undefined) {
+        if (typeof p.before === "number") {
+          where.push(`seq <= ?`)
+          args.push(p.before)
+        } else {
+          where.push(`created_at <= ?`)
+          args.push(timeValue(p.before, now))
+        }
+      }
+    } else throw new RelayError("invalid_params", "name ids or all")
+    if (p.snooze_until !== undefined && p.snooze_until !== null) {
+      if (p.ids !== undefined) {
+        if (one(this.sql, `SELECT 1 AS n FROM obj_notifs WHERE ${where.join(" AND ")} AND archived_at IS NOT NULL LIMIT 1`, ...args))
+          throw new RelayError("invalid_params", "an archived notification is not snoozed")
+      } else where.push(`archived_at IS NULL`)
+    }
+    const rows = this.sql.all<{ id: string; space: string }>(
+      `UPDATE obj_notifs SET ${set} WHERE ${where.join(" AND ")} RETURNING id, space`,
+      ...setArgs,
+      ...args,
+    )
+    for (const r of rows) ctx.touched?.add(r.space)
+    return { updated: rows.length }
+  }
+
+  // ---------------------------------------------------------------- decisions, asks, wakes and side chats (C2)
+
+  /** the endpoint a wake reaches: the lane that did the work when it was handed back up, else the current agent */
+  wakeTarget(item: Pick<ItemRow, "agent" | "last_agent"> & { id?: string }, upto?: number): string | null {
+    if (item.last_agent && (!item.agent || this.host.ancestors(item.last_agent).includes(item.agent) || this.releasedFrom(item, upto))) return item.last_agent
+    return item.agent
+  }
+
+  /** the `changes` of an item's `assigned` events up to `upto`, newest first, a page at a time, until `pick` answers */
+  private newestAssignment<T>(item: string, upto: number, pick: (changes: Params) => T | undefined): T | undefined {
+    let before = upto + 1
+    for (;;) {
+      const rows = this.sql.all<{ seq: number; changes: string | null }>(
+        `SELECT seq, changes FROM obj_events WHERE item = ? AND seq < ? AND type = 'assigned' ORDER BY seq DESC LIMIT 200`,
+        item,
+        before,
+      )
+      for (const row of rows) {
+        before = row.seq
+        const found = pick(json<Params>(row.changes, {}))
+        if (found !== undefined) return found
+      }
+      if (rows.length < 200) return undefined
+    }
+  }
+
+  /** whether the item's agent took it from `last_agent` by a release: a lane that ended handed it up, and the lane is gone now */
+  private releasedFrom(item: Pick<ItemRow, "agent" | "last_agent"> & { id?: string }, upto = Number.MAX_SAFE_INTEGER): boolean {
+    if (!item.id || !item.last_agent || this.host.principal(item.last_agent)?.address) return false
+    const change = this.newestAssignment(item.id, upto, (c) => (c.agent ? (c.agent as { from: unknown; to: unknown }) : undefined))
+    return change?.from === item.last_agent && change?.to === item.agent
+  }
+
+  /** an item's previous agent as of an event: the agent the newest change of agent up to it moved away from */
+  private lastAgentAt(item: string, seq: number): string | null {
+    return (
+      this.newestAssignment(item, seq, (c) => {
+        const from = (c.agent as { from?: unknown } | undefined)?.from
+        return typeof from === "string" ? from : undefined
+      }) ?? null
+    )
+  }
+
+  /** how a wake would reach an endpoint */
+  private wakeable(state: ObjEndpointState | null): "awake" | "waking" | "sleeping" | "unwakeable" {
+    if (!state || state.retired || state.declined === "unresumable" || state.declined === "gone") return "unwakeable"
+    if (state.waking) return "waking"
+    if (state.presence === "online") return "awake"
+    if (state.presence === "idle" || state.presence === "hibernated" || state.revivable || state.wake) return "sleeping"
+    return state.stale ? "unwakeable" : "sleeping"
+  }
+
+  /** the decision context; `asOf` (internal, for a side chat's seed) leaves out what came after that event */
+  private context(ctx: Ctx, p: Params, asOf?: { seq: number; at: number }): Params {
+    const found = this.item(ctx, p.item)
+    const eventsN = p.events === undefined ? 20 : Number(p.events)
+    const relatedN = p.related === undefined ? 20 : Number(p.related)
+    if (!Number.isInteger(eventsN) || eventsN < 1 || eventsN > 100) throw new RelayError("invalid_params", "events is 1 to 100")
+    if (!Number.isInteger(relatedN) || relatedN < 1 || relatedN > 50) throw new RelayError("invalid_params", "related is 1 to 50")
+    this.maintain(ctx, found.space)
+    const item = this.itemRow(found.item.id)!
+    const space = this.spaceById(found.space.id)!
+    const anchor = asOf?.seq ?? Number.MAX_SAFE_INTEGER
+    const atAnchor = (t: string) => (asOf ? ` AND ${recordedBy(t)}` : "")
+    const anchorArgs = asOf ? [anchor, anchor] : []
+    const view = this.views([item], ctx.caller, { body: true })[0]! as ObjItemView & Params
+    if (asOf) {
+      const later: { seq: number; changes: string | null }[] = []
+      for (let before = Number.MAX_SAFE_INTEGER; ; ) {
+        const page = this.sql.all<{ seq: number; changes: string | null }>(
+          `SELECT seq, changes FROM obj_events WHERE item = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 5000`,
+          item.id,
+          asOf.seq,
+          before,
+        )
+        later.push(...page)
+        if (page.length < 5000) break
+        before = page.at(-1)!.seq
+      }
+      for (const e of later)
+        for (const [field, change] of Object.entries(json<Record<string, { from: unknown }>>(e.changes, {})))
+          if (field in view && field !== "id") view[field] = change.from
+      for (const field of AS_OF_DERIVED) delete view[field]
+      if (Array.isArray(view.initiatives)) view.initiatives = view.initiatives.filter((id) => typeof id === "string" && this.readable(ctx.caller, id))
+      const was = view.kind === "issue" ? space.st.find((x) => x.id === view.state)?.category : STATUS_CAT[view.status as ObjStatus]
+      if (was) view.state_category = was
+      else delete (view as Params).state_category
+    }
+    const then = asOf ? { ...item, agent: (view.agent as string | null) ?? null, last_agent: this.lastAgentAt(item.id, asOf.seq) } : item
+    const owner = asOf ? ((view.owner as string | null | undefined) ?? null) : item.owner
+    const principals = new Set<string | null>([owner, then.agent, then.last_agent, item.creator])
+    const target = this.wakeTarget(then, asOf?.seq)
+    const state = target ? this.host.endpoint(target) : null
+    const agents = [then.agent, then.last_agent].filter((x): x is string => !!x)
+    let question: Params | null = null
+    const asked = agents.length
+      ? one<{ id: string; author: string; body: string; created_at: number }>(
+          this.sql,
+          `SELECT id, author, body, created_at FROM obj_comments c WHERE item = ? AND kind = 'question' AND deleted_at IS NULL${atAnchor("c")}
+           AND author IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC, id DESC LIMIT 1`,
+          item.id,
+          ...anchorArgs,
+          JSON.stringify(agents),
+        )
+      : undefined
+    if (asked) {
+      const askedSeq =
+        one<{ s: number | null }>(
+          this.sql,
+          `SELECT MIN(seq) AS s FROM obj_events WHERE item = ? AND length(replace(record, '"id":"' || ? || '"', '')) < length(record)`,
+          item.id,
+          asked.id,
+        )?.s ?? 0
+      let answered = false
+      for (let after = ""; !answered; ) {
+        const authors = this.sql.all<{ author: string }>(
+          `SELECT DISTINCT author FROM obj_comments c WHERE item = ? AND deleted_at IS NULL AND kind IN ('comment', 'decision', 'ask')
+           AND author NOT IN (SELECT value FROM json_each(?)) AND author > ?
+           AND (SELECT MIN(e.seq) FROM obj_events e WHERE e.item = c.item AND length(replace(e.record, '"id":"' || c.id || '"', '')) < length(e.record)) BETWEEN ? AND ?
+           ORDER BY author LIMIT 100`,
+          item.id,
+          JSON.stringify(agents),
+          after,
+          askedSeq + 1,
+          anchor,
+        )
+        for (const r of authors) {
+          after = r.author
+          const kind = this.host.principal(r.author)?.kind
+          if (kind === "human" || kind === "member") {
+            answered = true
+            break
+          }
+        }
+        if (authors.length < 100) break
+      }
+      if (!answered) question = { text: asked.body, kind: "question", by: asked.author, at: iso(asked.created_at), comment: asked.id }
+    }
+    if (!question && !asOf && state?.status && (state.status.state === "blocked" || state.status.state === "waiting") && target)
+      question = { text: state.status.note, kind: "status", by: target, at: state.status_at }
+    const stateNow = asOf ? (view.state as string | null) : item.state
+    if (!question && item.kind === "issue" && space.st.find((x) => x.id === stateNow)?.needs_human)
+      question = { text: this.stateOf(space, stateNow).name, kind: "state", by: then.agent ?? item.creator, at: iso(asOf ? asOf.at : item.updated_at) }
+    const lastComment = one<{ kind: string; body: string; author: string; created_at: number }>(
+      this.sql,
+      `SELECT kind, body, author, created_at FROM obj_comments c WHERE item = ? AND kind IN ('handback', 'answer') AND deleted_at IS NULL${atAnchor("c")}
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+      item.id,
+      ...anchorArgs,
+    )
+    const lastUpdate = one<RecordRow>(
+      this.sql,
+      `SELECT * FROM obj_records r WHERE item = ? AND type = 'update'${atAnchor("r")} ORDER BY created_at DESC, id DESC LIMIT 1`,
+      item.id,
+      ...anchorArgs,
+    )
+    let last: Params | null = null
+    if (lastComment && (!lastUpdate || lastComment.created_at >= lastUpdate.created_at))
+      last = { kind: lastComment.kind, text: lastComment.body, by: lastComment.author, at: iso(lastComment.created_at) }
+    else if (lastUpdate) {
+      const d = json<{ body: string; health: ObjHealth }>(lastUpdate.data, { body: "", health: "on_track" })
+      last = { kind: "update", text: d.body, by: lastUpdate.created_by, at: iso(lastUpdate.created_at), health: d.health }
+    }
+    if (last) principals.add(last.by as string)
+    if (question) principals.add(question.by as string)
+    const prs = this.sql
+      .all<Parameters<Objectives["linkView"]>[0]>(
+        `SELECT * FROM obj_links l WHERE item = ? AND kind = 'pr' AND removed_at IS NULL${atAnchor("l")} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+        item.id,
+        ...anchorArgs,
+        this.limits.objLinksMax,
+      )
+      .map((l) => this.linkView(l))
+    const activity = this.sql
+      .all<EventRow>(`SELECT * FROM obj_events WHERE item = ? AND seq <= ? ORDER BY seq DESC LIMIT ?`, item.id, anchor, eventsN)
+      .map((e) => this.eventFor(ctx.caller, this.eventView(e)))
+    for (const e of activity) principals.add(e.actor)
+    const seen = new Set(this.visibleSpaces(ctx.caller, true).map((v) => v.space.id))
+    const related: { row: ItemRow; relation: string }[] = []
+    let hidden = 0
+    const visited = new Set<string>()
+    const addRel = (id: string | null, relation: string) => {
+      if (!id || id === item.id || visited.has(id)) return
+      visited.add(id)
+      const row = this.itemRow(id)
+      if (!row) return
+      if (!seen.has(row.space)) {
+        hidden++
+        return
+      }
+      if (related.length < relatedN) related.push({ row, relation })
+    }
+    for (const r of this.sql.all<{ type: string; src: string; dst: string }>(
+      `SELECT type, src, dst FROM obj_relations WHERE (src = ? OR dst = ?) AND removed_at IS NULL ORDER BY created_at, id LIMIT 200`,
+      item.id,
+      item.id,
+    )) {
+      const other = r.src === item.id ? r.dst : r.src
+      addRel(other, r.type === "blocks" && r.dst === item.id ? "blocked_by" : r.type)
+      if (r.type === "blocks" && r.dst === item.id)
+        for (const b of this.sql.all<{ src: string }>(
+          `SELECT src FROM obj_relations WHERE dst = ? AND type = 'blocks' AND removed_at IS NULL ORDER BY created_at, id LIMIT 20`,
+          other,
+        ))
+          addRel(b.src, "blocked_by")
+    }
+    addRel(item.parent, "parent")
+    for (const c of this.sql.all<{ id: string }>(
+      `SELECT id FROM obj_items WHERE parent = ? AND state_cat NOT IN ('completed', 'canceled') AND archived_at IS NULL ORDER BY rank, id LIMIT ?`,
+      item.id,
+      relatedN,
+    ))
+      addRel(c.id, "child")
+    if (asOf) {
+      related.length = 0
+      hidden = 0
+    }
+    const relatedViews = this.views(
+      related.map((r) => r.row),
+      ctx.caller,
+      { body: false },
+    ).map((v, i) => ({ ...v, relation: related[i]!.relation }))
+    const decision = (
+      this.items(ctx, { space: space.id, view: "decisions", filter: { field: "item", op: "eq", value: item.id }, limit: 1 }) as { items: ObjItemView[] }
+    ).items[0]
+    if (asOf)
+      return {
+        item: view,
+        reason: null,
+        question,
+        last_update: last,
+        prs,
+        activity,
+        related: [],
+        related_hidden: 0,
+        agent: target ? { principal: pastPrincipal(this.principalMap([target])[target]) } : null,
+        chats: [],
+        principals: Object.fromEntries(Object.entries(this.principalMap(principals)).map(([k, v]) => [k, pastPrincipal(v)!])),
+      }
+    return {
+      item: view,
+      reason: decision?.decision_reason ?? null,
+      question,
+      last_update: last,
+      prs,
+      checks_failing: prs.filter((l) => (l.meta as Params)?.checks === "fail").length,
+      review_pending: prs.filter((l) => (l.meta as Params)?.review === "pending" || (l.meta as Params)?.review === "changes_requested").length,
+      activity,
+      related: relatedViews,
+      related_hidden: hidden,
+      agent:
+        target && state
+          ? {
+              principal: this.principalMap([target])[target],
+              presence: state.presence,
+              status: state.status ? { state: state.status.state, note: state.status.note } : null,
+              revivable: state.revivable,
+              hibernated: state.presence === "hibernated",
+              wake: state.wake,
+              title: state.title,
+              machine: state.machine,
+              wakeable: this.wakeable(state),
+            }
+          : target
+            ? {
+                principal: this.principalMap([target])[target],
+                presence: "offline",
+                status: null,
+                revivable: false,
+                hibernated: false,
+                wake: null,
+                title: null,
+                machine: null,
+                wakeable: "unwakeable",
+              }
+            : null,
+      chats: this.chatList(ctx, item.id, space),
+      principals: this.principalMap(principals),
+    }
+  }
+
+  /** whether the caller may wake or ask through an item: its owner, a human member, or an agent with authority over the target */
+  private mayReach(ctx: Ctx, role: ObjRole, item: ItemRow, target: string | null): boolean {
+    if (ctx.caller.readOnly || role === "guest") return false
+    if (ctx.caller.kind !== "agent") return true
+    return (target !== null && (target === ctx.caller.principal || this.host.authority(ctx.caller.principal, target))) || item.owner === ctx.caller.principal
+  }
+
+  /**
+   * stores an ask's comment and answers what the host sends: the host passes the message through its ordinary send path (every send check
+   * and the judge) and reports it with {@link askSent}
+   */
+  private ask(ctx: Ctx, p: Params): Params {
+    const { item, space, role } = this.item(ctx, p.item)
+    const target = this.wakeTarget(item)
+    if (!this.mayReach(ctx, role, item, target)) throw new RelayError("scope_refused", `you may not ask through ${this.shortId(space, item)}`)
+    if (!target || !this.host.principal(target)?.address) throw new RelayError("invalid_params", `${this.shortId(space, item)} has no agent to ask`)
+    const body = str(p.text, "text", 16_384)
+    if (bytes(body) > 16_384) throw new RelayError("too_large", "text is at most 16384 bytes")
+    this.scan(body)
+    const now = this.host.now()
+    const comment = this.insertComment(space, item, ctx.caller.principal, body, null, "ask", now)
+    this.event(ctx, this.spaceById(space.id)!, item, "asked", null, { type: "comment", id: comment.id }, `asked ${this.nameOf(target)}: ${cut(body, 140)}`)
+    const fresh = this.spaceById(space.id)!
+    return {
+      ask: this.commentView(comment),
+      answer: null,
+      pending: true,
+      send: {
+        to: target,
+        address: this.host.principal(target)!.address,
+        text: `${this.shortId(space, item)} question from ${this.nameOf(ctx.caller.principal)}: ${body}`,
+        thread: `obj:${item.id}`,
+        via: this.itemTopic(space, item),
+        obj: { space: this.spaceAddress(space), item: item.id, seq: fresh.seq, type: "asked" },
+        comment: comment.id,
+      },
+    }
+  }
+
+  /** replaces the result a caller's `client_id` answers with, once the host finished the call (an ask or chat turn it sent); null forgets it */
+  idemStore(caller: string, clientId: unknown, result: unknown): void {
+    if (typeof clientId !== "string") return
+    if (result === null) {
+      this.sql.all(`DELETE FROM obj_idem WHERE caller = ? AND client_id = ?`, caller, clientId)
+      return
+    }
+    const seen = one<{ spaces: string | null }>(this.sql, `SELECT spaces FROM obj_idem WHERE caller = ? AND client_id = ?`, caller, clientId)
+    const known = idemSpaces(seen?.spaces ?? null)
+    const spaces = known ? idemSpacesText([...new Set([...known, ...this.spacesNamed(result)])]) : (seen?.spaces ?? null)
+    this.sql.all(`UPDATE obj_idem SET result = ?, spaces = ? WHERE caller = ? AND client_id = ?`, JSON.stringify(result), spaces, caller, clientId)
+  }
+
+  /** whether an ask already has its answer */
+  private askAnswered(comment: string): boolean {
+    return !!one(this.sql, `SELECT id FROM obj_comments WHERE reply_to = ? AND kind = 'answer' LIMIT 1`, comment)
+  }
+
+  /**
+   * an ask's message was sent, so answers to it are stored; or its send was refused, which the comment keeps. A repeated report keeps
+   * the first one's mapping and deadline, and an answered ask takes none
+   */
+  askSent(comment: string, result: { message: string; to?: string | undefined } | { error: string }): void {
+    const c = one<{ item: string; author: string; created_at: number }>(
+      this.sql,
+      `SELECT item, author, created_at FROM obj_comments WHERE id = ? AND kind = 'ask'`,
+      comment,
+    )
+    if (!c) return
+    const now = this.host.now()
+    if (one(this.sql, `SELECT 1 AS one FROM obj_asks WHERE comment = ?`, comment) || c.created_at + 7 * 86_400_000 < now || this.askAnswered(comment)) return
+    if ("error" in result) {
+      this.sql.all(`UPDATE obj_comments SET error = ? WHERE id = ?`, cut(result.error, 200), comment)
+      return
+    }
+    this.sql.all(`UPDATE obj_comments SET error = NULL WHERE id = ?`, comment)
+    const row = this.itemRow(c.item)
+    this.sql.all(
+      `INSERT OR IGNORE INTO obj_asks (message, item, comment, asker, target, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      result.message,
+      c.item,
+      comment,
+      c.author,
+      result.to ?? (row ? (this.wakeTarget(row) ?? "") : ""),
+      now,
+      now + 7 * 86_400_000,
+    )
+  }
+
+  /** an agent's reply to an `obj_ask` message, stored as its answer; false when the message was no open ask */
+  answered(message: string, from: string, body: string): boolean {
+    const ask = one<{ item: string; comment: string; target: string }>(
+      this.sql,
+      `SELECT item, comment, target FROM obj_asks WHERE message = ? AND expires_at >= ?`,
+      message,
+      this.host.now(),
+    )
+    if (!ask || ask.target !== from) return false
+    if (this.askAnswered(ask.comment)) {
+      this.sql.all(`DELETE FROM obj_asks WHERE message = ?`, message)
+      return false
+    }
+    const row = this.itemRow(ask.item)
+    const space = row ? this.spaceById(row.space) : undefined
+    if (!row || !space) return false
+    const ctx: Ctx = { caller: { principal: from, kind: "agent", steward: false }, events: [], deliveries: [], inTx: true }
+    const answer = this.insertComment(space, row, from, cut(body, BODY_BYTES), ask.comment, "answer", this.host.now())
+    this.sql.all(`DELETE FROM obj_asks WHERE message = ?`, message)
+    this.event(ctx, space, row, "answered", null, { type: "comment", id: answer.id }, `answered: ${cut(body.replace(/\s+/g, " "), 140)}`, from)
+    this.deliver(ctx)
+    this.emit(ctx)
+    return true
+  }
+
+  /** the answer to an ask, once it came, for a caller who may still see its item */
+  askAnswer(caller: ObjCaller, askComment: string): Params | null {
+    const row = one<Parameters<Objectives["commentView"]>[0] & { space: string }>(
+      this.sql,
+      `SELECT * FROM obj_comments WHERE reply_to = ? AND kind = 'answer' ORDER BY created_at LIMIT 1`,
+      askComment,
+    )
+    const space = row ? this.spaceById(row.space) : undefined
+    if (!row || !space || !this.roleOf(caller, space)) return null
+    return this.commentView(row)
+  }
+
+  private insertComment(space: Space, item: ItemRow, author: string, body: string, reply: string | null, kind: string, now: number) {
+    const id = newId("cmt", now)
+    this.sql.all(
+      `INSERT INTO obj_comments (id, space, item, author, body, reply_to, created_at, edited_at, deleted_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      id,
+      space.id,
+      item.id,
+      author,
+      body,
+      reply,
+      now,
+      kind,
+    )
+    return { id, item: item.id, author, body, reply_to: reply, created_at: now, edited_at: null, deleted_at: null, kind, error: null as string | null }
+  }
+
+  private wakeCall(ctx: Ctx, p: Params): Params {
+    const { item, space, role } = this.item(ctx, p.item)
+    const target = this.wakeTarget(item)
+    if (!this.mayReach(ctx, role, item, target)) throw new RelayError("scope_refused", `you may not wake the lane of ${this.shortId(space, item)}`)
+    const note = p.note === undefined ? "" : str(p.note, "note", 2048, { empty: true })
+    this.scan(note)
+    if (p.fresh !== undefined && p.fresh !== true) throw new RelayError("invalid_params", "fresh is true")
+    return this.wake(ctx, space, item, "explicit", note, p.fresh === true, true)
+  }
+
+  /**
+   * wakes an item's lane: a request to its wake target through the existing wake paths, or a fresh lane asked of the nearest live ancestor
+   * agent when the target cannot be woken; rate-limited per item and caller
+   */
+  private wake(ctx: Ctx, space: Space, item: ItemRow, reason: string, note: string, fresh: boolean, explicit: boolean): Params {
+    const now = this.host.now()
+    const recent = one<{ minute: number; hour: number; last: number | null }>(
+      this.sql,
+      `SELECT SUM(at > ?) AS minute, COUNT(*) AS hour, MAX(at) AS last FROM obj_wakes WHERE item = ? AND at > ? AND outcome != 'throttled'`,
+      now - WAKE_DEBOUNCE_MS,
+      item.id,
+      now - 3_600_000,
+    )!
+    const byCaller = one<{ n: number }>(
+      this.sql,
+      `SELECT COUNT(*) AS n FROM obj_wakes WHERE by = ? AND at > ? AND outcome != 'throttled'`,
+      ctx.caller.principal,
+      now - 3_600_000,
+    )!.n
+    const target = this.wakeTarget(item)
+    const limited = (recent.minute ?? 0) > 0 || recent.hour >= WAKES_PER_HOUR || byCaller >= WAKES_PER_CALLER_HOUR
+    this.sql.all(`DELETE FROM obj_wakes WHERE at < ?`, now - 86_400_000)
+    if (limited) {
+      if (explicit) {
+        const retry = recent.minute ? Math.ceil(((recent.last ?? now) + WAKE_DEBOUNCE_MS - now) / 1000) : 60
+        throw new RelayError("rate_limited", `${this.shortId(space, item)} was woken a moment ago`, Math.max(1, retry))
+      }
+      this.sql.all(`INSERT INTO obj_wakes (item, at, by, reason, outcome) VALUES (?, ?, ?, ?, 'throttled')`, item.id, now, ctx.caller.principal, reason)
+      if (target) this.withhold(ctx, target, item.id)
+      this.event(
+        ctx,
+        this.spaceById(space.id)!,
+        this.itemRow(item.id)!,
+        "woke",
+        { wake: { from: null, to: { reason, target, outcome: "throttled" } } },
+        null,
+        `held back a wake (${reason.replace("_", " ")})`,
+        "system",
+      )
+      return { outcome: "throttled", target }
+    }
+    const state = target ? this.host.endpoint(target) : null
+    const wakeable = this.wakeable(state)
+    let outcome: string
+    let message: string | undefined
+    let to: string | undefined
+    if (!target || fresh || wakeable === "unwakeable") {
+      if (!explicit && !fresh) {
+        this.needsLane(ctx, space, item, "needs a fresh lane")
+        outcome = "fresh"
+      } else {
+        const lane = this.freshLane(ctx, space, item, note)
+        outcome = "fresh"
+        to = lane ?? undefined
+      }
+    } else {
+      const sent = this.host.request({
+        actor: ctx.caller.principal,
+        to: target,
+        kind: "request",
+        text: `${this.shortId(space, item)} woken: ${reason === "explicit" ? `by ${this.nameOf(ctx.caller.principal)}` : reason.replace("_", " ")}${note ? `\n${note}` : ""}\n${this.itemAddress(space, item, space.key)}: read it with obj_context`,
+        thread: `obj:${item.id}`,
+        via: this.itemTopic(space, item),
+        obj: { space: this.spaceAddress(space), item: item.id, seq: space.seq + 1, type: "woke" },
+        strict: explicit,
+      })
+      message = sent.id
+      this.withhold(ctx, target, item.id)
+      outcome = wakeable === "awake" ? "live" : state?.presence === "offline" && !state.wake && !state.revivable ? "queued" : "waking"
+    }
+    this.sql.all(`INSERT INTO obj_wakes (item, at, by, reason, outcome) VALUES (?, ?, ?, ?, ?)`, item.id, now, ctx.caller.principal, reason, outcome)
+    this.event(
+      ctx,
+      this.spaceById(space.id)!,
+      this.itemRow(item.id)!,
+      "woke",
+      { wake: { from: null, to: { reason, target, outcome } } },
+      null,
+      `${outcome === "fresh" ? "asked for a fresh lane" : `woke ${target ? this.nameOf(target) : "the lane"}`} (${reason.replace("_", " ")})`,
+      explicit ? ctx.caller.principal : "system",
+    )
+    return { outcome, target, ...(message ? { message } : {}), ...(to ? { to } : {}) }
+  }
+
+  /** drops a target from this change's pending event messages: a wake held back must not wake it, and one sent already carries the news */
+  private withhold(ctx: Ctx, target: string, item: string): void {
+    const mark = ctx.deliveryMark ?? 0
+    for (const d of ctx.deliveries.slice(mark)) if (d.obj.item === item) d.to = d.to.filter((p) => p !== target)
+    ctx.deliveries = [...ctx.deliveries.slice(0, mark), ...ctx.deliveries.slice(mark).filter((d) => d.to.length)]
+  }
+
+  /** asks the nearest live agent above the item for a fresh lane on it; without one, its owner and the space's admins are told */
+  private freshLane(ctx: Ctx, space: Space, item: ItemRow, note: string): string | null {
+    const above = pathIds(item.path)
+      .filter((id) => id !== item.id)
+      .reverse()
+    for (const id of above) {
+      const row = this.itemRow(id)
+      if (!row?.agent) continue
+      const st = this.host.endpoint(row.agent)
+      if (!st || st.retired || (st.presence !== "online" && st.presence !== "idle")) continue
+      try {
+        this.host.request({
+          actor: ctx.caller.principal,
+          to: row.agent,
+          kind: "request",
+          text: `${this.shortId(space, item)} needs a fresh lane: ${item.title}\n${this.itemAddress(space, item, space.key)}${note ? `\n${note}` : ""}\nSpawn one with the grant objective {item: "${this.shortId(space, item)}"}; obj_context has its history and last hand-back.`,
+          thread: `obj:${item.id}`,
+          via: this.itemTopic(space, item),
+          obj: { space: this.spaceAddress(space), item: item.id, seq: space.seq + 1, type: "woke" },
+          strict: false,
+        })
+        return row.agent
+      } catch (error) {
+        if (!(error instanceof RelayError) || error.code === "unavailable") throw error
+      }
+    }
+    this.needsLane(ctx, space, item, "needs a fresh lane")
+    return null
+  }
+
+  private needsLane(ctx: Ctx, space: Space, item: ItemRow, summary: string): void {
+    const now = this.host.now()
+    const admins = this.sql
+      .all<{ principal: string }>(`SELECT principal FROM obj_members WHERE space = ? AND role = 'admin'`, space.id)
+      .map((r) => r.principal)
+      .filter((p) => this.host.principal(p)?.kind !== "agent")
+    for (const principal of new Set([item.owner, ...admins].filter((x): x is string => !!x))) {
+      this.sql.all(
+        `INSERT INTO obj_notifs (id, principal, space, item, event, seq, reason, actor, summary, created_at, read_at, snoozed_until, archived_at)
+         VALUES (?, ?, ?, ?, '', ?, 'review', ?, ?, ?, NULL, NULL, NULL)`,
+        newId("ntf", now),
+        principal,
+        space.id,
+        item.id,
+        this.spaceById(space.id)!.seq,
+        ctx.caller.principal,
+        summary,
+        now,
+      )
+    }
+  }
+
+  /** an implicit wake after a change; never throws */
+  private implicitWake(ctx: Ctx, space: Space, item: ItemRow, reason: string): void {
+    try {
+      const target = this.wakeTarget(item)
+      if (!target) {
+        if (reason === "comment") return
+      } else {
+        if (target === ctx.caller.principal || !this.principalRole(target, space)) return
+        const state = this.host.endpoint(target)
+        if (state?.presence === "online" && reason !== "pr") return
+      }
+      this.wake(
+        { ...ctx, caller: { principal: ctx.caller.principal, kind: ctx.caller.kind, steward: ctx.caller.steward } },
+        space,
+        item,
+        reason,
+        "",
+        false,
+        false,
+      )
+    } catch (error) {
+      if (!(error instanceof RelayError)) throw error
+    }
+  }
+
+  // side chats
+
+  private chatRow(ctx: Ctx, id: unknown, owner: boolean): ChatRow {
+    if (typeof id !== "string") throw new RelayError("invalid_params", "chat is a chat id")
+    const row = one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, id)
+    const space = row ? this.spaceById(row.space) : undefined
+    const role = space ? this.roleOf(ctx.caller, space) : null
+    if (!row || !role) throw new RelayError("not_found", `no chat ${id}`)
+    if (owner && row.started_by !== ctx.caller.principal && role !== "admin") throw new RelayError("not_found", `no chat ${id}`)
+    ctx.touched?.add(row.space)
+    return row
+  }
+
+  private chatView(r: ChatRow, full: boolean): Params {
+    return {
+      id: r.id,
+      item: r.item,
+      started_by: r.started_by,
+      state: r.state,
+      created_at: iso(r.created_at),
+      ended_at: iso(r.ended_at),
+      ...(full
+        ? { harness: r.harness, mode: r.mode, machine: r.machine, endpoint: r.endpoint, reason: r.reason, at_seq: r.at_seq, purged_at: iso(r.purged_at) }
+        : {}),
+    }
+  }
+
+  private chatList(ctx: Ctx, item: string, space: Space): Params[] {
+    const role = this.roleOf(ctx.caller, space)
+    return this.sql
+      .all<ChatRow>(`SELECT * FROM obj_chats WHERE item = ? AND state IN ('starting', 'ready') ORDER BY created_at, id LIMIT 16`, item)
+      .map((r) => this.chatView(r, r.started_by === ctx.caller.principal || role === "admin"))
+  }
+
+  private chatStart(ctx: Ctx, p: Params): Params {
+    const { item, space, role } = this.item(ctx, p.item)
+    if (ctx.caller.kind === "agent" || role === "guest" || ctx.caller.readOnly) throw new RelayError("scope_refused", "a human space member starts a side chat")
+    const target = this.wakeTarget(item)
+    const source = target ? this.host.endpoint(target) : null
+    if (!target || !source || source.retired) throw new RelayError("invalid_params", `${this.shortId(space, item)} has no agent whose session could be forked`)
+    if (!source.session && !source.transcript) throw new RelayError("invalid_params", "the agent's harness session is not known")
+    const native = FORK_HARNESSES.some((h) => source.harness === h || source.harness?.startsWith(`${h}-`))
+    const mode = p.mode === undefined ? (native ? "fork" : "seeded") : p.mode
+    if (mode !== "fork" && mode !== "seeded") throw new RelayError("invalid_params", "mode is fork or seeded")
+    if (mode === "fork" && !native) throw new RelayError("invalid_params", `${source.harness ?? "this harness"} has no session fork: use mode seeded`)
+    const atSeq =
+      p.at === undefined ? (one<{ s: number | null }>(this.sql, `SELECT MAX(seq) AS s FROM obj_events WHERE item = ?`, item.id)!.s ?? 0) : Number(p.at)
+    const atEvent = one<{ at: number }>(this.sql, `SELECT at FROM obj_events WHERE space = ? AND seq = ? AND item = ?`, space.id, atSeq, item.id)
+    if (!Number.isInteger(atSeq) || !atEvent) throw new RelayError("invalid_params", "at is an event seq of the item")
+    const open = one<{ i: number; o: number }>(
+      this.sql,
+      `SELECT SUM(item = ?) AS i, SUM(started_by = ?) AS o FROM obj_chats WHERE state IN ('starting', 'ready') AND (item = ? OR started_by = ?)`,
+      item.id,
+      ctx.caller.principal,
+      item.id,
+      ctx.caller.principal,
+    )!
+    if ((open.i ?? 0) >= 4) throw new RelayError("too_large", "an item has at most 4 open side chats")
+    if ((open.o ?? 0) >= 16) throw new RelayError("too_large", "you have 16 open side chats: end one first")
+    const now = this.host.now()
+    const id = newId("chat", now)
+    const endpoint = `chat-${id.slice(-6)}`
+    const token = randomToken()
+    this.sql.all(
+      `INSERT INTO obj_chats (id, space, item, started_by, harness, mode, machine, source, endpoint, endpoint_id, launch_hash, state, reason, at_seq, created_at, last_at, ended_at, purged_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'starting', NULL, ?, ?, ?, NULL, NULL)`,
+      id,
+      space.id,
+      item.id,
+      ctx.caller.principal,
+      source.harness,
+      mode,
+      source.machine,
+      target,
+      endpoint,
+      this.host.hash(token),
+      atSeq,
+      now,
+      now,
+    )
+    this.event(ctx, space, item, "chat", { chat: { from: null, to: { chat: id, state: "starting" } } }, null, "started a side chat")
+    const seed = JSON.stringify({ context: this.context(ctx, { item: item.id, events: 30 }, { seq: atSeq, at: atEvent.at }), at_seq: atSeq })
+    const chat = one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, id)!
+    ctx.chats = [
+      ...(ctx.chats ?? []),
+      {
+        chat: id,
+        source: target,
+        endpoint,
+        mode,
+        seed,
+        item: item.id,
+        at_seq: atSeq,
+        token,
+        harness: source.harness,
+        session: source.session,
+        transcript: source.transcript,
+        cwd: source.cwd,
+      },
+    ]
+    return this.chatView(chat, true)
+  }
+
+  private chatSend(ctx: Ctx, p: Params): Params {
+    const chat = this.chatRow(ctx, p.chat, true)
+    if (chat.state !== "ready" || !chat.endpoint_id) throw new RelayError("invalid_params", `the chat is ${chat.state}`)
+    const body = text(p.text, "text")
+    if (!body.trim() || bytes(body) > 16_384) throw new RelayError("invalid_params", "text is 1 to 16384 bytes")
+    this.scan(body)
+    const seq = this.chatAppend(chat, "human", ctx.caller.principal, body)
+    return { seq, send: { to: chat.endpoint_id, address: this.host.principal(chat.endpoint_id)?.address ?? null, text: body, thread: `chat:${chat.id}` } }
+  }
+
+  private chatAppend(chat: ChatRow, from: "human" | "chat", by: string, body: string): number {
+    const now = this.host.now()
+    const seq = (one<{ s: number | null }>(this.sql, `SELECT MAX(seq) AS s FROM obj_chat_messages WHERE chat = ?`, chat.id)!.s ?? 0) + 1
+    this.sql.all(
+      `INSERT INTO obj_chat_messages (chat, seq, from_kind, by, text, at) VALUES (?, ?, ?, ?, ?, ?)`,
+      chat.id,
+      seq,
+      from === "human" ? "pending" : from,
+      by,
+      body,
+      now,
+    )
+    this.sql.all(`UPDATE obj_chats SET last_at = ? WHERE id = ?`, now, chat.id)
+    if (from !== "human")
+      this.host.chatMessage({ chat: chat.id, owner: chat.started_by, space: chat.space, message: { seq, from, by, text: body, at: iso(now) } })
+    return seq
+  }
+
+  /** the host sent a human turn's message: the turn shows, and its watchers hear of it; a turn already shown or taken back changes nothing */
+  chatSent(chat: string, seq: number): void {
+    if (!Number.isInteger(seq)) return
+    const row = one<{ by: string; text: string; at: number }>(
+      this.sql,
+      `SELECT by, text, at FROM obj_chat_messages WHERE chat = ? AND seq = ? AND from_kind = 'pending'`,
+      chat,
+      seq,
+    )
+    const c = one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, chat)
+    if (!row || !c) return
+    this.sql.all(`UPDATE obj_chat_messages SET from_kind = 'human' WHERE chat = ? AND seq = ? AND from_kind = 'pending'`, chat, seq)
+    this.host.chatMessage({ chat, owner: c.started_by, space: c.space, message: { seq, from: "human", by: row.by, text: row.text, at: iso(row.at) } })
+  }
+
+  private chatMessages(ctx: Ctx, p: Params): Params {
+    const chat = this.chatRow(ctx, p.chat, true)
+    const after = p.after === undefined || p.after === null ? 0 : Number(p.after)
+    if (!Number.isInteger(after) || after < 0) throw new RelayError("invalid_params", "after is a seq")
+    const rows = this.sql.all<{ seq: number; from_kind: string; by: string; text: string; at: number }>(
+      `SELECT * FROM obj_chat_messages WHERE chat = ? AND seq > ? AND from_kind NOT IN ('unsent', 'pending') ORDER BY seq LIMIT 200`,
+      chat.id,
+      after,
+    )
+    const pending = one<{ s: number | null }>(
+      this.sql,
+      `SELECT MIN(seq) AS s FROM obj_chat_messages WHERE chat = ? AND seq > ? AND from_kind = 'pending'`,
+      chat.id,
+      after,
+    )!.s
+    const shown = rows.filter((r) => pending === null || r.seq < pending)
+    return {
+      messages: rows.map((r) => ({ seq: r.seq, from: r.from_kind, by: r.by, text: r.text, at: iso(r.at) })),
+      next: shown.at(-1)?.seq ?? after,
+      state: chat.state,
+    }
+  }
+
+  private chatEnd(ctx: Ctx, p: Params): Params {
+    const chat = this.chatRow(ctx, p.chat, true)
+    const now = this.host.now()
+    let posted: Params | undefined
+    if (p.post !== undefined) {
+      if (!isObj(p.post) || (p.post.kind !== "comment" && p.post.kind !== "decision"))
+        throw new RelayError("invalid_params", "post is {kind: comment | decision, text}")
+      const body = text(p.post.text, "text")
+      if (!body.trim()) throw new RelayError("invalid_params", "text is empty")
+      this.scan(body)
+      const item = this.itemRow(chat.item)!
+      const space = this.spaceById(chat.space)!
+      posted = this.commentView(this.insertComment(space, item, ctx.caller.principal, body, null, p.post.kind, now))
+      this.event(
+        ctx,
+        space,
+        item,
+        "commented",
+        null,
+        { type: "comment", id: posted.id as string },
+        `${p.post.kind === "decision" ? "decided" : "commented"}: ${cut(body, 140)}`,
+      )
+    }
+    if (chat.state === "starting" || chat.state === "ready") {
+      this.sql.all(`UPDATE obj_chats SET state = 'ended', ended_at = ? WHERE id = ?`, now, chat.id)
+      const item = this.itemRow(chat.item)
+      if (item)
+        this.event(ctx, this.spaceById(chat.space)!, item, "chat", { chat: { from: null, to: { chat: chat.id, state: "ended" } } }, null, "ended a side chat")
+      ctx.chatsEnded = [...(ctx.chatsEnded ?? []), { chat: chat.id, endpoint: chat.endpoint, machine: chat.machine }]
+    }
+    return { ...this.chatView(one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, chat.id)!, true), ...(posted ? { posted } : {}) }
+  }
+
+  private chats(ctx: Ctx, p: Params): Params {
+    const { item, space } = this.item(ctx, p.item)
+    const role = this.roleOf(ctx.caller, space)
+    return {
+      chats: this.sql
+        .all<ChatRow>(`SELECT * FROM obj_chats WHERE item = ? ORDER BY created_at DESC, id DESC LIMIT 100`, item.id)
+        .map((r) => this.chatView(r, r.started_by === ctx.caller.principal || role === "admin")),
+    }
+  }
+
+  /** the chat launcher reports its state or a reply; only the chat's own endpoint may */
+  private chatLauncher(ctx: Ctx, method: string, p: Params): Params {
+    if (typeof p.chat !== "string") throw new RelayError("invalid_params", "chat is a chat id")
+    const chat = one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, p.chat)
+    const missing = () => new RelayError("not_found", `no chat ${String(p.chat)}`)
+    if (!chat) throw missing()
+    const me = this.host.principal(ctx.caller.principal)
+    const bound = chat.endpoint_id !== null && chat.endpoint_id === ctx.caller.principal
+    const token = typeof p.token === "string" && this.host.hash(p.token) === chat.launch_hash
+    const isEndpoint = !!me?.address?.endsWith(`/${chat.endpoint}`)
+    const allowed = bound || (method === "obj_chat_state" && token && (p.state === "failed" || (chat.endpoint_id === null && isEndpoint)))
+    if (!allowed) throw missing()
+    if (method === "obj_chat_state") {
+      if (p.state !== "ready" && p.state !== "failed") throw new RelayError("invalid_params", "state is ready or failed")
+      if (p.state === "failed" && p.clean === true)
+        this.chatFailed(chat.id, p.reason === undefined ? "the launcher exited" : str(p.reason, "reason", 200), true)
+      else if (chat.state === "starting" || (chat.state === "ready" && p.state === "failed")) {
+        const reason = p.reason === undefined ? null : str(p.reason, "reason", 200)
+        this.sql.all(
+          `UPDATE obj_chats SET state = ?, reason = ?, ended_at = ?, endpoint_id = ? WHERE id = ?`,
+          p.state,
+          reason,
+          p.state === "failed" ? this.host.now() : null,
+          p.state === "ready" ? ctx.caller.principal : null,
+          chat.id,
+        )
+      }
+      return { state: one<{ state: string }>(this.sql, `SELECT state FROM obj_chats WHERE id = ?`, chat.id)!.state }
+    }
+    if (chat.state !== "ready" && chat.state !== "starting") throw new RelayError("invalid_params", `the chat is ${chat.state}`)
+    const body = text(p.text, "text")
+    return { seq: this.chatAppend(chat, "chat", ctx.caller.principal, this.host.redact(body)) }
+  }
+
+  /**
+   * takes back a human turn whose message the host could not send; the turn keeps its seq as an unsent row, so a later turn never
+   * reuses it and a repeated report finds no other turn
+   */
+  chatUnsend(chat: string, seq: number): void {
+    if (!Number.isInteger(seq)) return
+    this.sql.all(`UPDATE obj_chat_messages SET from_kind = 'unsent', text = '' WHERE chat = ? AND seq = ? AND from_kind IN ('human', 'pending')`, chat, seq)
+  }
+
+  /** whether a caller may read a chat's messages: its owner or an admin of its space */
+  chatReader(caller: ObjCaller, chat: string): boolean {
+    const row = one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, chat)
+    const space = row ? this.spaceById(row.space) : undefined
+    const role = space ? this.roleOf(caller, space) : null
+    if (!row || !role) return false
+    return row.started_by === caller.principal || role === "admin"
+  }
+
+  /** a chat whose launcher could not start or exited: a failure while it starts or runs, an ending for a clean exit once it ran */
+  chatFailed(chat: string, reason: string, clean = false): void {
+    const row = one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, chat)
+    if (!row || (row.state !== "starting" && row.state !== "ready")) return
+    const state = clean && row.state === "ready" ? "ended" : "failed"
+    this.sql.all(`UPDATE obj_chats SET state = ?, reason = ?, ended_at = ? WHERE id = ?`, state, cut(reason, 200), this.host.now(), chat)
+  }
+
+  /**
+   * ends idle chats (their launchers are told to stop) and purges ended chats' messages past their space's retention, with the ordinary
+   * messages that carried their turns; run by the host's sweep
+   */
+  sweepChats(): void {
+    const now = this.host.now()
+    for (const r of this.sql.all<ChatRow>(
+      `SELECT * FROM obj_chats WHERE state IN ('starting', 'ready') AND last_at < ? ORDER BY last_at, id LIMIT 200`,
+      now - CHAT_IDLE_MS,
+    )) {
+      this.sql.all(`UPDATE obj_chats SET state = 'ended', reason = 'idle', ended_at = ? WHERE id = ?`, now, r.id)
+      this.host.endChat({ chat: r.id, endpoint: r.endpoint, machine: r.machine })
+    }
+    for (const r of this.sql.all<ChatRow>(
+      `SELECT c.* FROM obj_chats c JOIN obj_spaces s ON s.id = c.space
+       WHERE c.ended_at IS NOT NULL AND c.purged_at IS NULL
+       AND c.ended_at < ? - IFNULL(json_extract(s.settings, '$.chat_retention_days'), 30) * 86400000 ORDER BY c.ended_at, c.id LIMIT 200`,
+      now,
+    )) {
+      this.sql.all(`DELETE FROM obj_chat_messages WHERE chat = ?`, r.id)
+      this.host.purgeThread(`chat:${r.id}`)
+      this.sql.all(`UPDATE obj_chats SET purged_at = ? WHERE id = ?`, now, r.id)
+    }
+    this.sql.all(`DELETE FROM obj_asks WHERE expires_at < ?`, now)
+  }
+
+  // ---------------------------------------------------------------- batch
+
+  private batch(ctx: Ctx, p: Params): { results: unknown[] } {
+    if (!Array.isArray(p.ops) || !p.ops.length) throw new RelayError("invalid_params", "ops is a non-empty list of {method, params}")
+    if (p.ops.length > this.limits.objBatchOps) throw new RelayError("too_large", `objBatchOps: at most ${this.limits.objBatchOps} ops in a batch`)
+    const results: unknown[] = []
+    const resolveRefs = (v: unknown): unknown => {
+      if (typeof v === "string") {
+        const m = /^\$(\d+)(?:\.([a-z_]+))?$/.exec(v)
+        if (m) {
+          const r = results[Number(m[1])] as Params | undefined
+          if (!r) throw new RelayError("invalid_params", `${v} refers to an op that has not run`)
+          const value = r[m[2] ?? "id"]
+          if (value === undefined) throw new RelayError("invalid_params", `${v} names no field of that result`)
+          return value
+        }
+        return v
+      }
+      if (Array.isArray(v)) return v.map(resolveRefs)
+      if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolveRefs(x)]))
+      return v
+    }
+    p.ops.forEach((op, i) => {
+      try {
+        if (!isObj(op) || typeof op.method !== "string" || !OBJ_MUTATING.has(op.method) || NOT_BATCHED.has(op.method))
+          throw new RelayError("invalid_params", "a batch op is {method, params} naming a mutating obj_ method other than obj_batch")
+        const params = resolveRefs(op.params ?? {}) as Params
+        if (!isObj(params)) throw new RelayError("invalid_params", "params is an object")
+        ctx.deliveryMark = ctx.deliveries.length
+        results.push(this.idempotent(ctx, op.method, params))
+      } catch (error) {
+        if (error instanceof RelayError) throw new RelayError(error.code, `op ${i}: ${error.message}`, error.retryAfterS, { ...error.detail, op: i })
+        throw error
+      }
+    })
+    return { results }
+  }
+
+  // ---------------------------------------------------------------- cycles
+
+  /** creates upcoming cycles, rolls over ended ones and records today's cycle history; once a day per space */
+  private maintain(ctx: Ctx, space: Space): void {
+    const today = todayIn(space.timezone, this.host.now())
+    if (space.checked_on === today) return
+    const cycles = () =>
+      this.sql
+        .all<RecordRow>(`SELECT * FROM obj_records WHERE space = ? AND type = 'cycle' AND archived_at IS NULL`, space.id)
+        .map((r) => ({
+          row: r,
+          d: json<{ number: number; starts_on: string; ends_on: string; completed_at: number | null; name: string | null }>(r.data, {
+            number: 0,
+            starts_on: "",
+            ends_on: "",
+            completed_at: null,
+            name: null,
+          }),
+        }))
+        .sort((a, b) => a.d.starts_on.localeCompare(b.d.starts_on))
+    const run = () => {
+      if (space.cyc) {
+        const len = space.cyc.weeks * 7
+        let list = cycles()
+        const started = space.cyc.starts_on <= today
+        const covered = () => list.some((c) => c.d.starts_on <= today && today <= c.d.ends_on)
+        let start = list.length && (covered() || !started) ? addDays(list.at(-1)!.d.ends_on, 1) : space.cyc.starts_on
+        while (start <= today && addDays(start, len - 1) < today) start = addDays(start, len)
+        const future = () => list.filter((c) => c.d.starts_on > today).length
+        let guard = 0
+        while ((future() < space.cyc.upcoming || (started && !covered())) && guard++ < 16) {
+          const ends = addDays(start, len - 1)
+          if (list.some((c) => !(ends < c.d.starts_on || start > c.d.ends_on))) {
+            start = addDays(start, len)
+            continue
+          }
+          const number = list.reduce((m, c) => Math.max(m, c.d.number), 0) + 1
+          const now = this.host.now()
+          this.sql.all(
+            `INSERT INTO obj_records (id, space, item, type, position, data, created_by, created_at, updated_at, archived_at) VALUES (?, ?, NULL, 'cycle', ?, ?, 'system', ?, ?, NULL)`,
+            newId("cyc", now),
+            space.id,
+            number,
+            JSON.stringify({ number, name: null, starts_on: start, ends_on: ends, completed_at: null }),
+            now,
+            now,
+          )
+          list = cycles()
+          start = addDays(ends, 1)
+        }
+      }
+      const list = cycles()
+      for (const [i, c] of list.entries()) {
+        if (c.d.ends_on < today && c.d.completed_at === null) {
+          this.recordDay(c.row.id, space, c.d.ends_on)
+          const final = this.cycleRollup(space.id, c.row.id)
+          const next = list.slice(i + 1).find((n) => n.d.ends_on >= today) ?? null
+          for (;;) {
+            if (!next || !(space.cyc?.rollover ?? true)) break
+            const page = this.sql.all<ItemRow>(
+              `SELECT * FROM obj_items WHERE space = ? AND cycle = ? AND kind = 'issue' AND state_cat NOT IN ('completed', 'canceled') AND archived_at IS NULL ORDER BY id LIMIT ?`,
+              space.id,
+              c.row.id,
+              RELEASE_PAGE,
+            )
+            for (const row of page) {
+              this.sql.all(`UPDATE obj_items SET cycle = ?, updated_at = ?, version = version + 1 WHERE id = ?`, next.row.id, this.host.now(), row.id)
+              this.event(
+                ctx,
+                this.spaceById(space.id)!,
+                { ...row, cycle: next.row.id },
+                "cycle",
+                { cycle: { from: c.row.id, to: next.row.id } },
+                null,
+                `rolled over to cycle ${next.d.number}`,
+                "system",
+              )
+              this.noteCycleAdd(next.row.id, row.estimate ?? 1, today)
+            }
+            if (page.length < RELEASE_PAGE) break
+          }
+          const data = json<Params>(c.row.data, {})
+          this.sql.all(`UPDATE obj_records SET data = ? WHERE id = ?`, JSON.stringify({ ...data, completed_at: this.host.now(), final }), c.row.id)
+        } else if (c.d.starts_on <= today && today <= c.d.ends_on) this.recordDay(c.row.id, space, today)
+      }
+      this.sql.all(`UPDATE obj_spaces SET checked_on = ? WHERE id = ?`, today, space.id)
+    }
+    if (ctx.inTx) {
+      run()
+      return
+    }
+    const marks = [ctx.events.length, ctx.deliveries.length, ctx.chats?.length ?? 0, ctx.chatsEnded?.length ?? 0] as const
+    try {
+      this.tx(() => {
+        run()
+        this.deliver(ctx)
+      })
+    } catch (error) {
+      ctx.events.length = marks[0]
+      ctx.deliveries.length = marks[1]
+      if (ctx.chats) ctx.chats.length = marks[2]
+      if (ctx.chatsEnded) ctx.chatsEnded.length = marks[3]
+      throw error
+    }
+  }
+
+  private recordDay(cycle: string, space: Space, date: string): void {
+    const a = one<{ p: number | null; pc: number | null; ps: number | null }>(
+      this.sql,
+      `SELECT SUM(CASE WHEN state_cat != 'canceled' THEN IFNULL(estimate, 1) ELSE 0 END) AS p, SUM(CASE WHEN state_cat = 'completed' THEN IFNULL(estimate, 1) ELSE 0 END) AS pc,
+        SUM(CASE WHEN state_cat = 'started' THEN IFNULL(estimate, 1) ELSE 0 END) AS ps FROM obj_items WHERE space = ? AND cycle = ? AND kind = 'issue' AND archived_at IS NULL`,
+      space.id,
+      cycle,
+    )!
+    this.sql.all(
+      `INSERT OR REPLACE INTO obj_cycle_days (cycle, date, points, completed, started) VALUES (?, ?, ?, ?, ?)`,
+      cycle,
+      date,
+      a.p ?? 0,
+      a.pc ?? 0,
+      a.ps ?? 0,
+    )
+  }
+}
+
+interface EventRow {
+  space: string
+  seq: number
+  id: string
+  at: number
+  actor: string
+  item: string | null
+  type: ObjEventType
+  changes: string | null
+  record: string | null
+  summary: string
+}
+
+interface NotifRow {
+  id: string
+  principal: string
+  space: string
+  item: string
+  event: string
+  seq: number
+  reason: ObjReason
+  actor: string
+  summary: string
+  created_at: number
+  read_at: number | null
+  snoozed_until: number | null
+  archived_at: number | null
+}
+
+function sortExprs(s: ObjSort, spaces: Space[]): { expr: string; dir: "asc" | "desc"; args: SqlValue[] }[] {
+  switch (s.field) {
+    case "priority":
+      return [{ expr: "i.prio_rank", dir: s.dir, args: [] }]
+    case "due":
+    case "target_on":
+      return [
+        { expr: `(i.${s.field} IS NULL)`, dir: "asc", args: [] },
+        { expr: `IFNULL(i.${s.field}, '')`, dir: s.dir, args: [] },
+      ]
+    case "title":
+      return [{ expr: "lower(i.title)", dir: s.dir, args: [] }]
+    case "state":
+      return [
+        {
+          expr: `(CASE i.state_cat WHEN 'triage' THEN 0 WHEN 'backlog' THEN 1 WHEN 'unstarted' THEN 2 WHEN 'started' THEN 3 WHEN 'completed' THEN 4 ELSE 5 END)`,
+          dir: s.dir,
+          args: [],
+        },
+        {
+          expr: `IFNULL((SELECT CAST(json_extract(st.value, '$.position') AS REAL) FROM json_each(?) st
+            WHERE json_extract(st.value, '$.space') = i.space AND json_extract(st.value, '$.id') = i.state), 0)`,
+          dir: s.dir,
+          args: [JSON.stringify(spaces.flatMap((sp) => sp.st.map((st) => ({ space: sp.id, id: st.id, position: st.position }))))],
+        },
+        { expr: "IFNULL(i.state, i.status)", dir: s.dir, args: [] },
+      ]
+    default:
+      return [{ expr: `i.${s.field}`, dir: s.dir, args: [] }]
+  }
+}
+
+/** compiles a filter to SQL over `obj_items i` */
+class Compiler {
+  readonly args: SqlValue[] = []
+  private readonly spaces: Space[]
+  /** the one instant every relative condition of the filter is measured from */
+  private readonly now = Date.now()
+
+  constructor(
+    private readonly obj: Objectives,
+    private readonly ctx: Ctx,
+    spaces: { space: Space }[],
+  ) {
+    this.spaces = spaces.map((s) => s.space)
+  }
+
+  private tz(): string {
+    return this.spaces.length === 1 ? this.spaces[0]!.timezone : "UTC"
+  }
+
+  needsHuman(): { sql: string; args: SqlValue[] } {
+    const parts: string[] = []
+    const args: SqlValue[] = []
+    for (const s of this.spaces) {
+      const ids = s.st.filter((x) => x.needs_human).map((x) => x.id)
+      parts.push(`(i.space = ? AND i.state IN (SELECT value FROM json_each(?)))`)
+      args.push(s.id, JSON.stringify(ids))
+    }
+    return { sql: parts.length ? `(i.state IS NOT NULL AND (${parts.join(" OR ")}))` : "0", args }
+  }
+
+  filter(f: ObjFilter): string {
+    if ("and" in f) return f.and.length ? `(${f.and.map((x) => this.filter(x)).join(" AND ")})` : "1"
+    if ("or" in f) return f.or.length ? `(${f.or.map((x) => this.filter(x)).join(" OR ")})` : "0"
+    if ("not" in f) return `NOT ${this.filter(f.not)}`
+    return this.cond(f)
+  }
+
+  private list(c: ObjCond): unknown[] {
+    return c.op === "in" || c.op === "nin" || c.op === "has_any" || c.op === "has_all" ? (c.value as unknown[]) : [c.value]
+  }
+
+  private scalar(col: string, c: ObjCond, conv: (v: unknown) => SqlValue): string {
+    const a = this.args
+    switch (c.op) {
+      case "null":
+        return `${col} IS NULL`
+      case "not_null":
+        return `${col} IS NOT NULL`
+      case "eq":
+      case "has":
+        if (c.value === null) return `${col} IS NULL`
+        a.push(conv(c.value))
+        return `${col} = ?`
+      case "neq":
+        if (c.value === null) return `${col} IS NOT NULL`
+        a.push(conv(c.value))
+        return `(${col} IS NULL OR ${col} != ?)`
+      case "in":
+      case "has_any":
+        a.push(JSON.stringify(this.list(c).map(conv)))
+        return `${col} IN (SELECT value FROM json_each(?))`
+      case "nin":
+        a.push(JSON.stringify(this.list(c).map(conv)))
+        return `(${col} IS NULL OR ${col} NOT IN (SELECT value FROM json_each(?)))`
+      case "lt":
+      case "lte":
+      case "gt":
+      case "gte":
+        a.push(conv(c.value))
+        return `${col} ${{ lt: "<", lte: "<=", gt: ">", gte: ">=" }[c.op]} ?`
+      default:
+        throw new RelayError("invalid_params", `${c.field} takes no ${c.op}`)
+    }
+  }
+
+  private bool(c: ObjCond, sql: string): string {
+    const want = c.op === "neq" ? c.value !== true : c.op === "eq" ? c.value !== false : c.op === "not_null"
+    return want ? sql : `NOT ${sql}`
+  }
+
+  private principal(field: string, v: unknown): SqlValue {
+    if (v === "me") return this.ctx.caller.principal
+    if (typeof v !== "string") throw new RelayError("invalid_params", `${field} takes a principal`)
+    try {
+      return this.obj.principalFor(this.ctx, v)
+    } catch {
+      return `unknown:${v}`
+    }
+  }
+
+  private cond(c: ObjCond): string {
+    const now = this.now
+    switch (c.field) {
+      case "kind":
+      case "state":
+      case "status":
+      case "state_category":
+        return this.scalar(`i.${c.field === "state_category" ? "state_cat" : c.field}`, c, (v) => String(v))
+      case "priority":
+        if (["lt", "lte", "gt", "gte"].includes(c.op)) return this.scalar("i.prio_rank", c, (v) => prioRank(priorityOf(v)))
+        return this.scalar("i.priority", c, (v) => priorityOf(v))
+      case "estimate":
+        return this.scalar("i.estimate", c, (v) => {
+          if (typeof v !== "number") throw new RelayError("invalid_params", "estimate takes a number")
+          return v
+        })
+      case "due":
+      case "start_on":
+      case "target_on":
+        return this.scalar(`i.${c.field}`, c, (v) => dateValue(v, this.tz(), now))
+      case "created_at":
+      case "updated_at":
+      case "completed_at":
+        return this.scalar(`i.${c.field}`, c, (v) => timeValue(v, now))
+      case "owner":
+      case "creator":
+        return this.scalar(`i.${c.field}`, c, (v) => this.principal(c.field, v))
+      case "agent": {
+        const values = this.list(c)
+        const expand = values.some((v) => v === "$my_agents" || (v === "me" && this.ctx.caller.kind !== "agent"))
+        if (expand && c.op !== "null" && c.op !== "not_null") {
+          const mine = this.obj.myAgents(this.ctx.caller)
+          const rest = values.filter((v) => v !== "$my_agents" && !(v === "me" && this.ctx.caller.kind !== "agent")).map((v) => this.principal("agent", v))
+          const neg = c.op === "neq" || c.op === "nin"
+          if (mine === "all") {
+            const sql = rest.length ? `(i.agent IS NOT NULL)` : `i.agent IS NOT NULL`
+            return neg ? `i.agent IS NULL` : sql
+          }
+          this.args.push(JSON.stringify([...mine, ...rest]))
+          return neg ? `(i.agent IS NULL OR i.agent NOT IN (SELECT value FROM json_each(?)))` : `i.agent IN (SELECT value FROM json_each(?))`
+        }
+        return this.scalar("i.agent", c, (v) => this.principal("agent", v))
+      }
+      case "labels": {
+        if (c.op === "null") return `NOT EXISTS (SELECT 1 FROM obj_item_labels l WHERE l.item = i.id)`
+        if (c.op === "not_null") return `EXISTS (SELECT 1 FROM obj_item_labels l WHERE l.item = i.id)`
+        const groups = this.list(c).map((v) => this.obj.resolveFor(this.ctx, "labels", v, this.spaces).ids)
+        const one = (ids: string[]) => {
+          this.args.push(JSON.stringify(ids))
+          return `EXISTS (SELECT 1 FROM obj_item_labels l WHERE l.item = i.id AND l.label IN (SELECT value FROM json_each(?)))`
+        }
+        if (c.op === "has_all") return groups.length ? `(${groups.map(one).join(" AND ")})` : "1"
+        if (c.op === "nin" || c.op === "neq") return `NOT ${one(groups.flat())}`
+        return one(groups.flat())
+      }
+      case "members": {
+        if (c.op === "null") return `(i.members IS NULL OR i.members = '[]')`
+        if (c.op === "not_null") return `(i.members IS NOT NULL AND i.members != '[]')`
+        const ids = this.list(c).map((v) => this.principal("members", v))
+        if (!ids.length) return c.op === "has_all" || c.op === "nin" || c.op === "neq" ? "1" : "0"
+        this.args.push(JSON.stringify(ids))
+        const any = `EXISTS (SELECT 1 FROM json_each(i.members) m WHERE m.value IN (SELECT value FROM json_each(?)))`
+        if (c.op === "has_all") return `NOT EXISTS (SELECT 1 FROM json_each(?) w WHERE w.value NOT IN (SELECT m.value FROM json_each(i.members) m))`
+        if (c.op === "nin" || c.op === "neq") return `NOT ${any}`
+        return any
+      }
+      case "project":
+      case "parent":
+      case "item": {
+        if (c.op === "null" || c.op === "not_null") return this.scalar(c.field === "item" ? "i.id" : `i.${c.field}`, c, String)
+        const refs = this.list(c).filter((v) => v !== null)
+        if (c.op === "under") {
+          const parts = refs.map((v) => {
+            const r = this.obj.resolveFor(this.ctx, c.field, v, this.spaces)
+            this.args.push(r.path!, `${r.path!}\u{10ffff}`)
+            return (r.size ?? 0) > UNDER_INDEXED ? `(+i.path >= ? AND +i.path < ?)` : `(i.path >= ? AND i.path < ?)`
+          })
+          return parts.length ? `(${parts.join(" OR ")})` : "0"
+        }
+        const col = c.field === "item" ? "i.id" : `i.${c.field}`
+        return this.scalar(col, c, (v) => (v === null ? null : this.obj.resolveFor(this.ctx, c.field, v, this.spaces).ids[0]!))
+      }
+      case "initiative": {
+        const ids = this.list(c).map((v) => this.obj.resolveFor(this.ctx, "item", v, this.spaces).ids[0]!)
+        this.args.push(JSON.stringify(ids))
+        const sql = `EXISTS (SELECT 1 FROM obj_initiative_projects ip JOIN obj_items p ON p.id = ip.project
+          WHERE ip.initiative IN (SELECT value FROM json_each(?)) AND i.path >= p.path AND i.path < p.path || '\u{10ffff}')`
+        return c.op === "neq" || c.op === "nin" ? `NOT ${sql}` : sql
+      }
+      case "cycle":
+        if (c.op === "null" || c.op === "not_null") return this.scalar("i.cycle", c, String)
+        if (c.op === "eq" || c.op === "in" || c.op === "neq" || c.op === "nin") {
+          const ids = this.list(c).flatMap((v) => (v === null ? [] : this.obj.resolveFor(this.ctx, "cycle", v, this.spaces).ids))
+          return this.scalar("i.cycle", { ...c, op: c.op === "eq" ? "in" : c.op === "neq" ? "nin" : c.op, value: ids }, String)
+        }
+        throw new RelayError("invalid_params", `cycle takes no ${c.op}`)
+      case "milestone":
+        return this.scalar("i.milestone", c, String)
+      case "ext_key":
+        return this.scalar("i.ext_key", c, String)
+      case "space":
+        return this.scalar("i.space", c, (v) => this.obj.resolveFor(this.ctx, "space", v, this.spaces).ids[0]!)
+      case "archived":
+        return this.bool(c, `i.archived_at IS NOT NULL`)
+      case "subscribed":
+        this.args.push(this.ctx.caller.principal)
+        return this.bool(c, `EXISTS (SELECT 1 FROM obj_subs s WHERE s.target = i.id AND s.principal = ?)`)
+      case "blocked":
+        return this.bool(
+          c,
+          `EXISTS (SELECT 1 FROM obj_relations r JOIN obj_items s ON s.id = r.src WHERE r.dst = i.id AND r.type = 'blocks' AND r.removed_at IS NULL AND s.state_cat NOT IN ('completed', 'canceled') AND s.archived_at IS NULL)`,
+        )
+      case "blocking":
+        return this.bool(
+          c,
+          `EXISTS (SELECT 1 FROM obj_relations r JOIN obj_items d ON d.id = r.dst WHERE r.src = i.id AND r.type = 'blocks' AND r.removed_at IS NULL AND d.state_cat NOT IN ('completed', 'canceled') AND d.archived_at IS NULL)`,
+        )
+      case "needs_human": {
+        const nh = this.needsHuman()
+        this.args.push(...nh.args)
+        return this.bool(c, nh.sql)
+      }
+    }
+    throw new RelayError("invalid_params", `unknown filter field ${c.field}`)
+  }
+}
+
+/** the days a cycle's history shows at most: the latest ones */
+const HISTORY_DAYS = 400
+
+/** what an event or view shows in place of an item its reader cannot read (SPEC 21.7) */
+const HIDDEN_ITEM_TEXT = "an item you can't see"
+
+/** the other items a change names: a relation's other end, a project's initiatives */
+function eventRefs(changes: ObjEvent["changes"]): string[] {
+  const out: string[] = []
+  if (!changes) return out
+  for (const side of [changes.relation?.from, changes.relation?.to]) {
+    if (!isObj(side)) continue
+    for (const k of ["to", "from"]) if (typeof side[k] === "string") out.push(side[k] as string)
+  }
+  for (const side of [changes.initiatives?.from, changes.initiatives?.to])
+    if (Array.isArray(side)) for (const id of side) if (typeof id === "string") out.push(id)
+  return out
+}
+
+/** whether an event as rendered for a reader hides an item from it */
+export function objEventHides(event: { changes?: unknown } | null | undefined): boolean {
+  const changes = event?.changes as ObjEvent["changes"] | undefined
+  if (!changes) return false
+  const hidden = (v: unknown) => isObj(v) && v.hidden === true
+  for (const side of [changes.relation?.from, changes.relation?.to]) if (isObj(side) && (hidden(side.to) || hidden(side.from))) return true
+  for (const side of [changes.initiatives?.from, changes.initiatives?.to]) if (Array.isArray(side) && side.some(hidden)) return true
+  return false
+}
+
+/** changes with every reference to a hidden item replaced by `{hidden: true}` */
+function hideRefs(changes: ObjEvent["changes"], hidden: Set<string>): ObjEvent["changes"] {
+  if (!changes) return changes
+  const hide = (v: unknown) => (typeof v === "string" && hidden.has(v) ? { hidden: true } : v)
+  const out: NonNullable<ObjEvent["changes"]> = { ...changes }
+  if (changes.relation) {
+    const side = (x: unknown) =>
+      isObj(x) ? { ...x, ...(x.to !== undefined ? { to: hide(x.to) } : {}), ...(x.from !== undefined ? { from: hide(x.from) } : {}) } : x
+    out.relation = { from: side(changes.relation.from), to: side(changes.relation.to) }
+  }
+  if (changes.initiatives) {
+    const list = (x: unknown) => (Array.isArray(x) ? x.map(hide) : x)
+    out.initiatives = { from: list(changes.initiatives.from), to: list(changes.initiatives.to) }
+  }
+  return out
+}
+
+/** `text` with the short id `id` replaced wherever it stands alone */
+function replaceShortId(text: string, id: string, by: string): string {
+  return text.replace(new RegExp(`(?<![A-Za-z0-9-])${id.replace(/[-]/g, "\\-")}(?![0-9])`, "g"), by)
+}
+
+const ILL_FORMED = /\0|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
+/** whether every string in a value, keys too, is free of U+0000 and unpaired surrogates */
+function wellFormed(v: unknown): boolean {
+  if (typeof v === "string") return !ILL_FORMED.test(v)
+  if (Array.isArray(v)) return v.every(wellFormed)
+  if (isObj(v)) return Object.entries(v).every(([k, x]) => !ILL_FORMED.test(k) && wellFormed(x))
+  return true
+}
+
+/** the spaces a cached result depends on, as `obj_idem.spaces` holds them; null for a row from before every named space was recorded */
+function idemSpaces(text: string | null): string[] | null {
+  if (!text) return null
+  try {
+    const v = JSON.parse(text) as unknown
+    return isObj(v) && v.v === 2 && Array.isArray(v.spaces) ? (v.spaces as string[]) : null
+  } catch {
+    return null
+  }
+}
+
+const idemSpacesText = (spaces: string[]): string => JSON.stringify({ v: 2, spaces })
+
+/** the ids with `prefix` a value names anywhere, keys too */
+/** fields that hold what a person wrote, never a reference the engine resolves */
+const FREE_TEXT = new Set([
+  "answer",
+  "body",
+  "children",
+  "columns",
+  "description",
+  "fields",
+  "filter",
+  "message",
+  "meta",
+  "name",
+  "note",
+  "q",
+  "question",
+  "reason",
+  "summary",
+  "text",
+  "title",
+  "url",
+])
+
+/** the ids with `prefix` a value names as references, keys too: never inside a field of free text, nor inside what redaction already hid */
+function namedIds(value: unknown, prefix: string, out: string[] = []): string[] {
+  const re = new RegExp(`^${prefix}_[0-9a-z]{25}$`)
+  const walk = (v: unknown) => {
+    if (typeof v === "string") {
+      if (re.test(v)) out.push(v)
+    } else if (Array.isArray(v)) v.forEach(walk)
+    else if (isObj(v) && v.hidden !== true)
+      for (const [k, x] of Object.entries(v)) {
+        if (re.test(k)) out.push(k)
+        if (!FREE_TEXT.has(k)) walk(x)
+      }
+  }
+  walk(value)
+  return out
+}
+
+/** a cursor's values: only what the engine itself writes into a cursor, a null, a finite number or a well-formed text */
+function cursorValues(cursor: unknown, length: number): SqlValue[] {
+  const values = decodeCursor(cursor, length)
+  if (!values.every((v) => v === null || (typeof v === "number" && Number.isFinite(v)) || (typeof v === "string" && !ILL_FORMED.test(v))))
+    throw new RelayError("invalid_params", "unknown or expired cursor: list again from the start")
+  return values as SqlValue[]
+}
+
+/** a record list's cursor: a finite key and an id */
+function recordCursor(cursor: unknown): [number, string] {
+  const [key, id] = cursorValues(cursor, 2)
+  if (typeof key !== "number" || !Number.isFinite(key) || typeof id !== "string")
+    throw new RelayError("invalid_params", "unknown or expired cursor: list again from the start")
+  return [key, id]
+}
+
+/** whether a filter has a condition on `field` */
+function namesField(f: ObjFilter, field: string): boolean {
+  if ("and" in f) return f.and.some((x) => namesField(x, field))
+  if ("or" in f) return f.or.some((x) => namesField(x, field))
+  if ("not" in f) return namesField(f.not, field)
+  return f.field === field
+}
+
+export { parseObjQuery }

@@ -455,9 +455,9 @@ impl AccountHub {
                         verdict.reason
                     ),
                 );
-                error.details = Some(
+                error.details = Some(Box::new(
                     json!({"side":"local","categories":verdict.categories,"reason":verdict.reason}),
-                );
+                ));
                 Err(error)
             }
             "hold" => self.hold(c, from, p, &verdict, &to, ttl, detail).await,
@@ -690,11 +690,18 @@ impl AccountHub {
             tty: origin["tty"] == true,
             ..Connection::default()
         };
-        let mut result = match self
+        let ask = self.obj_held(id).await;
+        let sent = self
             .send_message(&conn, &hold.from_ep, &sent, 0, false)
-            .await
-        {
-            Ok(result) => result,
+            .await;
+        self.obj_tag = None;
+        let mut result = match sent {
+            Ok(result) => {
+                if let Some(ask) = &ask {
+                    self.obj_held_sent(id, ask, string(&result, "id")).await;
+                }
+                result
+            }
             Err(error) => {
                 self.store
                     .update_hold(&self.account_id, held, "releasing")
@@ -749,6 +756,7 @@ impl AccountHub {
         let mut detail = stored_detail(&hold)?;
         self.resolve_hold(hold.clone(), "refused", Some(by), "held")
             .await?;
+        self.obj_hold_refused(id).await;
         detail["by"] = json!(by);
         detail["action"] = json!("refuse");
         detail["reason"] = json!(reason);
@@ -811,7 +819,7 @@ impl AccountHub {
         Ok(())
     }
 
-    async fn expire_holds(&self, now: i64) -> Result<()> {
+    async fn expire_holds(&mut self, now: i64) -> Result<()> {
         for hold in self.store.due_holds(&self.account_id, now).await? {
             if hold.expires_at > now {
                 continue;
@@ -824,6 +832,7 @@ impl AccountHub {
             {
                 continue;
             }
+            self.obj_hold_refused(&hold.id).await;
             self.judge_audit("judge_expire", &hold.from_ep, Some(&hold.id), detail)
                 .await?;
             self.judge_notice(

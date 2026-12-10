@@ -87,6 +87,30 @@ describe("judge gate", () => {
     expect(broker.core.log({}).find((row) => row.event === "adopt_request")).toMatchObject({ ref: sent.id })
   })
 
+  test("a held objectives ask takes its asked agent's answer once a reviewer releases the hold, also after the item moved on", async () => {
+    const { broker } = await setup({ mode: "enforce", model: MODEL, boundaries: [{}] }, [
+      answer({ verdict: "hold", categories: ["private"], reason: "review" }),
+      answer({}),
+      answer({}),
+      answer({}),
+    ])
+    const me = await human(broker)
+    const lead = await agent(broker, "lead")
+    await me.client.request("obj_space_create", { slug: "scp", key: "SCP" })
+    await me.client.request("obj_space_member", { space: "local/scp", principal: "local/lead", role: "member" })
+    const item = await me.client.request<{ id: string }>("obj_create", { space: "local/scp", kind: "issue", title: "decide", agent: "local/lead" })
+    const asked = await me.client.request<{ held?: boolean; message: string | null }>("obj_ask", { item: item.id, text: "A or B?" })
+    expect(asked).toMatchObject({ held: true, message: null })
+    await agent(broker, "other")
+    await me.client.request("obj_space_member", { space: "local/scp", principal: "local/other", role: "member" })
+    await me.client.request("obj_update", { item: item.id, set: { agent: "local/other" } })
+    const hold = broker.judge.holds()[0]!
+    const sent = await me.client.request<SendResult>("hold_release", { id: hold.id })
+    await lead.client.request("send", { to: "local/", reply_to: sent.id, body: "B", kind: "reply" })
+    const context = await me.client.request<{ last_update: { kind: string; text: string } | null }>("obj_context", { item: item.id })
+    expect(context.last_update).toMatchObject({ kind: "answer" })
+  })
+
   test("no boundary match leaves the path unchanged and asks no model", async () => {
     const { broker, fake } = await setup({ mode: "enforce", model: MODEL, boundaries: [{ to: "ep:nobody" }] }, [
       answer({ verdict: "refuse", categories: ["spam"], reason: "x" }),

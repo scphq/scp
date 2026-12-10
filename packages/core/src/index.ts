@@ -17,6 +17,7 @@ export {
   type EndpointRow,
   type LocalAgent,
   type MessageRow,
+  type ObjOutbox,
   type TopicRow,
   type LinkPending,
   type Relinked,
@@ -167,3 +168,40 @@ export * from "./mcp-tools"
 
 export * from "./runner"
 export * from "./topics"
+export * from "./obj-types"
+export { addDays, checkFilter, decodeCursor, encodeCursor, parseObjQuery, priorityOf, rankBetween, termsOf, todayIn } from "./obj-query"
+export {
+  DEFAULT_STATES,
+  migrateObjectives,
+  OBJ_METHODS,
+  OBJ_MUTATING,
+  OBJ_SCHEMA,
+  type ObjEndpointState,
+  type ObjHost,
+  objEventHides,
+  Objectives,
+  SPACE_KEY,
+  SPACE_SLUG,
+} from "./objectives"
+export {
+  HttpObjectivesProvider,
+  type HttpProviderOptions,
+  LocalObjectivesProvider,
+  OBJ_PARTS,
+  type ObjectivesProvider,
+  type ObjProviderCaller,
+  type ObjProviderChat,
+  type ObjProviderEvent,
+  type ObjProviderFrame,
+  type ObjProviderMessage,
+} from "./obj-provider"
+export {
+  type ObjContext,
+  ObjectivesClient,
+  type ObjHome,
+  type ObjItemCreate,
+  type ObjItemFields,
+  type ObjItemsQuery,
+  type ObjRecord,
+  type ObjTransport,
+} from "./obj-client"
