@@ -1,0 +1,351 @@
+import { describe, expect, test } from "bun:test"
+import { spawn } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { RelayUsage } from "./common"
+import { membership } from "./session"
+import { BrokerUnavailable } from "@scp-dev/broker"
+import { RelayError } from "@scp-dev/core"
+import {
+  CHAT_RULES,
+  chatEnvironment,
+  chatInput,
+  type ChatState,
+  chatTurn,
+  RECONNECT_MS,
+  runChat,
+  seedText,
+  stopTurn,
+  transcriptTail,
+  turnReply,
+} from "./obj-chat"
+
+const line = (fields: Record<string, unknown>) =>
+  JSON.stringify({ scp: 1, event: "chat", chat: "chat_0123456789abcdef", endpoint: "chat-abcdef", token: "tok", ...fields })
+
+describe("the side-chat launcher", () => {
+  test("its stdin line names the chat, its endpoint and token; a fork needs claude and a session, else it runs seeded", () => {
+    expect(chatInput(line({ harness: "claude-code", session: "s1", mode: "fork" }))).toMatchObject({ mode: "fork", endpoint: "chat-abcdef", token: "tok" })
+    expect(chatInput(line({ harness: "claude-code", session: "s1", mode: "seeded" })).mode).toBe("seeded")
+    expect(chatInput(line({ harness: "codex", session: "s1", mode: "fork" })).mode).toBe("seeded")
+    expect(chatInput(line({ harness: "grok", session: "s1", mode: "fork" })).mode).toBe("seeded")
+    expect(chatInput(line({ harness: "claude-code", mode: "fork" })).mode).toBe("seeded")
+    expect(() => chatInput(JSON.stringify({ scp: 1, event: "chat", chat: "c", endpoint: "chat-abcdef" }))).toThrow(RelayUsage)
+    expect(() => chatInput("{}")).toThrow(RelayUsage)
+  })
+
+  test("a seed of the server's context reads as text, as of the decision", () => {
+    const context = {
+      item: { short_id: "SCP-1", title: "pick a token", kind: "issue", state: "blocked", body: "the brief" },
+      question: { text: "which token?", kind: "question", by: "ep_w" },
+      last_update: { kind: "handback", text: "blocked: no token", by: "ep_w" },
+      principals: { ep_w: { address: "local/w" } },
+    }
+    const text = seedText(JSON.stringify({ context, at_seq: 4 }))
+    for (const part of ["SCP-1 pick a token (issue, blocked)", "open question from local/w: which token?", "blocked: no token", "the brief"])
+      expect(text).toContain(part)
+    expect(seedText("plain words")).toBe("plain words")
+  })
+
+  test("claude forks the agent's session once, then resumes the fork", () => {
+    const input = chatInput(line({ harness: "claude-code", session: "orig", mode: "fork" }))
+    const state: ChatState = { forked: null, turns: [] }
+    const first = chatTurn(input, state, "", "why this way?")
+    expect(first.argv).toEqual(["claude", "-p", "--resume", "orig", "--fork-session", "--output-format", "json", `${CHAT_RULES}\n\nwhy this way?`])
+    const { reply, session } = turnReply(first, JSON.stringify({ result: "because", session_id: "fork1" }))
+    expect([reply, session]).toEqual(["because", "fork1"])
+    state.forked = session
+    state.turns.push({ human: "why this way?", chat: reply })
+    expect(chatTurn(input, state, "", "and then?").argv).toEqual(["claude", "-p", "--resume", "fork1", "--output-format", "json", "and then?"])
+  })
+
+  test("a chat's harness runs without the launcher's relay identity and marked off the relay", () => {
+    const env = chatEnvironment({ PATH: "/bin", SCP_NAME: "chat-abcdef", SCP_GRANT: "krt_x", HOME: "/h" }, "chat_1")
+    expect(env).toEqual({ PATH: "/bin", HOME: "/h", SCP_OBJ_CHAT: "chat_1" })
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-relay-"))
+    expect(membership({ HOME: dir, SCP_OBJ_CHAT: "chat_1" }, "pid:1:x", dir)).toEqual({ dark: "a side chat's harness stays off the relay" })
+    expect(membership({ HOME: dir }, "pid:1:x", dir)).toEqual({})
+  })
+
+  test("other harnesses run seeded: the context, the transcript's tail and the turns so far", () => {
+    const input = chatInput(line({ harness: "codex", seed: "SCP-1 blocked: which token?" }))
+    const state: ChatState = { forked: null, turns: [{ human: "a?", chat: "b." }] }
+    const turn = chatTurn(input, state, "TAIL", "c?")
+    expect(turn.argv.slice(0, 3)).toEqual(["codex", "exec", "--skip-git-repo-check"])
+    const prompt = turn.argv[3]!
+    for (const part of ["SCP-1 blocked: which token?", "TAIL", "Person: a?\n\nYou: b.", "Person: c?"]) expect(prompt).toContain(part)
+  })
+
+  test("the transcript is read, never written, and redacted", () => {
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-"))
+    const path = join(dir, "t.jsonl")
+    writeFileSync(path, `${"x".repeat(100)}\nkey sk-ant-api03-${"a".repeat(90)}\nlast line\n`)
+    const before = statSync(path)
+    const tail = transcriptTail(path, 4096)
+    expect(tail).toContain("last line")
+    expect(tail).not.toContain("a".repeat(90))
+    expect(statSync(path).mtimeMs).toBe(before.mtimeMs)
+    expect(readFileSync(path, "utf8")).toContain("a".repeat(90))
+    expect(transcriptTail(join(dir, "missing"))).toBe("")
+  })
+})
+
+/** a stand-in broker connection: answers by method, and fails every call once `drop()` closed it */
+function fakeClient(answer: (method: string, params: Record<string, unknown>) => unknown, calls: [string, Record<string, unknown>][]) {
+  let closed = false
+  const client = {
+    get closed() {
+      return closed
+    },
+    drop() {
+      closed = true
+    },
+    close() {
+      closed = true
+    },
+    async hello(params: Record<string, unknown>) {
+      calls.push(["hello", params])
+      const result = answer("hello", params)
+      if (result instanceof Error) throw result
+      return result ?? { endpoint: { id: "ep_c" }, token: "resume-1" }
+    },
+    async request(method: string, params: Record<string, unknown>) {
+      if (closed) throw new Error("the relay broker closed the connection")
+      calls.push([method, params])
+      const result = answer(method, params)
+      if (result instanceof Error) throw result
+      return result ?? {}
+    },
+  }
+  return client
+}
+
+describe("the side-chat launcher's lifetime", () => {
+  const input = chatInput(line({ harness: "codex", seed: "ctx" }))
+  const deps = (connect: () => Promise<unknown>, clock = { t: 0 }) => ({
+    connect: connect as never,
+    env: {},
+    now: () => clock.t,
+    sleep: async (ms: number) => {
+      clock.t += ms
+    },
+  })
+
+  test("it claims its endpoint, reports ready with the token, and stops when a state report says the chat ended", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    let reports = 0
+    const client = fakeClient((method) => {
+      if (method === "obj_chat_state") return { state: ++reports > 1 ? "starting" : "ready" }
+      if (method === "inbox") return { messages: [], next: 0 }
+    }, calls)
+    expect(
+      await runChat(
+        input,
+        deps(async () => client),
+      ),
+    ).toBe("ended")
+    expect(calls[0]).toEqual(["hello", expect.objectContaining({ claim: expect.objectContaining({ handle: "chat-abcdef", exact: true, in: ["kind:human"] }) })])
+    expect(calls[1]).toEqual(["obj_chat_state", { chat: "chat_0123456789abcdef", state: "ready", token: "tok" }])
+    expect(client.closed).toBe(true)
+  })
+
+  test("a broker gone past a minute ends it, a refused resume means its endpoint was retired, and a reconnect resumes the endpoint", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    const drop = (client: { drop(): void }) => {
+      client.drop()
+      return new Error("closed")
+    }
+    const first = fakeClient((method) => (method === "inbox" ? drop(first) : undefined), calls)
+    const clock = { t: 0 }
+    let tries = 0
+    const lost = await runChat(
+      input,
+      deps(async () => {
+        if (++tries === 1) return first
+        throw new BrokerUnavailable("no relay broker")
+      }, clock),
+    )
+    expect(lost).toBe("broker_lost")
+    expect(clock.t).toBeGreaterThanOrEqual(RECONNECT_MS)
+
+    const again = fakeClient((method) => (method === "inbox" ? drop(again) : undefined), calls)
+    const refused = fakeClient((method) => (method === "hello" ? new RelayError("unauthorized", "no such session") : undefined), calls)
+    const connects = [again, refused]
+    expect(
+      await runChat(
+        input,
+        deps(async () => connects.shift()!),
+      ),
+    ).toBe("retired")
+    expect(calls.at(-1)).toEqual(["hello", { resume: "resume-1" }])
+  })
+
+  test("a broker's refusal while it stops loses the connection, not the endpoint: the launcher resumes on the restarted broker", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    const stopping = () => new RelayError("unauthorized", "the relay broker is stopping")
+    const first = fakeClient((method) => (method === "inbox" ? stopping() : undefined), calls)
+    let ended = false
+    first.close = () => {
+      ended = true
+    }
+    const second = fakeClient((method) => (method === "hello" ? stopping() : undefined), calls)
+    const third = fakeClient((method) => (method === "obj_chat_state" ? { state: "ended" } : undefined), calls)
+    const connects = [first, second, third]
+    expect(
+      await runChat(
+        input,
+        deps(async () => connects.shift()!),
+      ),
+    ).toBe("ended")
+    expect(ended).toBe(true)
+    expect(calls.filter(([method]) => method === "hello").slice(1)).toEqual([
+      ["hello", { resume: "resume-1" }],
+      ["hello", { resume: "resume-1" }],
+    ])
+    expect(calls.at(-1)).toEqual(["obj_chat_state", { chat: "chat_0123456789abcdef", state: "ready", token: "tok" }])
+  })
+
+  test("a stopping refusal of the first ready report or of a reply resumes too, and the reply is sent again under its id", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    const stopping = () => new RelayError("unauthorized", "the relay broker is stopping")
+    let reports = 0
+    const early = fakeClient((method) => (method === "obj_chat_state" && ++reports === 1 ? stopping() : undefined), calls)
+    const later = fakeClient((method) => (method === "obj_chat_state" ? { state: "ended" } : undefined), calls)
+    const starts = [early, later]
+    expect(
+      await runChat(
+        input,
+        deps(async () => starts.shift()!),
+      ),
+    ).toBe("ended")
+    expect(calls.filter(([method]) => method === "hello").at(-1)).toEqual(["hello", { resume: "resume-1" }])
+
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-stop-"))
+    const harness = join(dir, "harness")
+    writeFileSync(harness, "#!/bin/sh\necho answer\n", { mode: 0o755 })
+    const message = { id: "m3", seq: 3, thread: "chat:chat_0123456789abcdef", body: { text: "why?" }, from: { address: "local/" } }
+    const replies: unknown[] = []
+    const first = fakeClient((method, params) => {
+      if (method === "inbox") return { messages: [message], next: 3 }
+      if (method === "obj_chat_reply") {
+        replies.push(params.client_id)
+        return stopping()
+      }
+    }, calls)
+    let inboxes = 0
+    const second = fakeClient((method, params) => {
+      if (method === "inbox") return ++inboxes === 1 ? { messages: [message], next: 3 } : { messages: [], next: params.after }
+      if (method === "obj_chat_reply") replies.push(params.client_id)
+      if (method === "obj_chat_state") return { state: inboxes > 1 ? "ended" : "ready" }
+    }, calls)
+    const connects = [first, second]
+    expect(
+      await runChat(
+        { ...input, harness },
+        deps(async () => connects.shift()!),
+      ),
+    ).toBe("ended")
+    expect(replies).toEqual(["chat_0123456789abcdef:m3", "chat_0123456789abcdef:m3"])
+  })
+
+  test("a reply the server refuses because the chat is over stops it, after one turn of the harness", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    const client = fakeClient((method) => {
+      if (method === "inbox")
+        return { messages: [{ seq: 1, thread: "chat:chat_0123456789abcdef", body: { text: "why?" }, from: { address: "local/" } }], next: 1 }
+      if (method === "obj_chat_reply") return new RelayError("invalid_params", "the chat is ended")
+    }, calls)
+    const ran = { ...input, harness: "true-harness" }
+    expect(
+      await runChat(
+        ran,
+        deps(async () => client),
+      ),
+    ).toBe("ended")
+    expect(calls.find(([method]) => method === "obj_chat_reply")?.[1]).toMatchObject({ chat: "chat_0123456789abcdef" })
+  })
+
+  test("a reply the connection lost is sent again for the same message after the reconnect, without running the turn again", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-turns-"))
+    const runs = join(dir, "runs")
+    const harness = join(dir, "harness")
+    writeFileSync(harness, `#!/bin/sh\necho run >> ${runs}\necho "the answer"\n`, { mode: 0o755 })
+    const calls: [string, Record<string, unknown>][] = []
+    const message = { id: "m7", seq: 7, thread: "chat:chat_0123456789abcdef", body: { text: "why?" }, from: { address: "local/" } }
+    let replies = 0
+    const first = fakeClient((method) => {
+      if (method === "inbox") return { messages: [message], next: 7 }
+      if (method === "obj_chat_reply") {
+        replies++
+        first.drop()
+        return new Error("closed")
+      }
+    }, calls)
+    let inboxes = 0
+    const second = fakeClient((method, params) => {
+      if (method === "inbox") return ++inboxes === 1 ? { messages: [message], next: 7 } : { messages: [], next: params.after }
+      if (method === "obj_chat_reply") replies++
+      if (method === "obj_chat_state") return { state: inboxes > 1 ? "ended" : "ready" }
+    }, calls)
+    const connects = [first, second]
+    expect(
+      await runChat(
+        { ...input, harness },
+        deps(async () => connects.shift()!),
+      ),
+    ).toBe("ended")
+    expect(readFileSync(runs, "utf8")).toBe("run\n")
+    expect(replies).toBe(2)
+    expect(calls.filter(([method]) => method === "obj_chat_reply").map(([, params]) => [params.text, params.client_id])).toEqual([
+      ["the answer", "chat_0123456789abcdef:m7"],
+      ["the answer", "chat_0123456789abcdef:m7"],
+    ])
+    expect(calls.filter(([method]) => method === "ack")).toEqual([["ack", { seqs: [7] }]])
+  })
+
+  test("a broker lost during a turn stops the turn's harness, a child that ignores SIGTERM included, before the launcher ends", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-slow-"))
+    const harness = join(dir, "harness")
+    writeFileSync(harness, `#!/bin/sh\necho $$ > ${dir}/pid\nsh -c 'trap "" TERM; echo $$ > ${dir}/stubborn; while :; do sleep 1; done' &\nsleep 600\n`, {
+      mode: 0o755,
+    })
+    const calls: [string, Record<string, unknown>][] = []
+    const client = fakeClient((method) => {
+      if (method === "inbox") {
+        setTimeout(() => client.drop(), 300)
+        return { messages: [{ seq: 1, thread: "chat:chat_0123456789abcdef", body: { text: "slow?" }, from: { address: "local/" } }], next: 1 }
+      }
+    }, calls)
+    let tries = 0
+    const started = Date.now()
+    const exit = await runChat(
+      { ...input, harness },
+      deps(async () => {
+        if (++tries === 1) return client
+        throw new BrokerUnavailable("no relay broker")
+      }),
+    )
+    expect(exit).toBe("broker_lost")
+    expect(Date.now() - started).toBeLessThan(15_000)
+    for (const name of ["pid", "stubborn"]) expect(() => process.kill(Number(readFileSync(join(dir, name), "utf8")), 0)).toThrow()
+  }, 20_000)
+
+  test("stopping a turn kills its whole process group, a descendant that ignores SIGTERM included, after the leader is gone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-group-"))
+    const child = spawn(
+      "sh",
+      ["-c", `(trap "" TERM; echo $$ > /dev/null; exec sh -c 'trap "" TERM; echo $$ > ${dir}/pid; while :; do sleep 1; done') & wait`],
+      {
+        detached: true,
+        stdio: "ignore",
+      },
+    )
+    const pidFile = join(dir, "pid")
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) await Bun.sleep(20)
+    const pid = Number(readFileSync(pidFile, "utf8"))
+    await stopTurn(child, 300)
+    await Bun.sleep(200)
+    expect(() => process.kill(pid, 0)).toThrow()
+  })
+})

@@ -20,8 +20,10 @@ reqwest = { workspace = true, features = ["rustls-tls"] }
 scp-broker = { path = "../scp-broker" }
 scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=0.7.0" }
 scp-mcp = { path = "../scp-mcp" }
+scp-objectives = { path = "../scp-objectives", default-features = false }
 serde_json.workspace = true
 sha2.workspace = true
+regex = "=1.13.1"
 tokio = { version = "=1.47.1", features = ["rt", "net", "io-util", "time", "macros", "sync", "process"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 toml = { workspace = true, features = ["preserve_order"] }

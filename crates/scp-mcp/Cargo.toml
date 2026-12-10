@@ -15,10 +15,12 @@ name = "scp-mcp"
 path = "src/bin/scp-mcp.rs"
 
 [dependencies]
+async-trait.workspace = true
 libc = "=0.2.191"
 rand.workspace = true
 hex.workspace = true
 scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=0.7.0" }
+scp-objectives = { path = "../scp-objectives", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

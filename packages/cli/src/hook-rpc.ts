@@ -40,6 +40,7 @@ export const HOOK_ENV = [
   "SCP_HOOK_ORIGIN",
   "SCP_LABELS",
   "SCP_NAME",
+  "SCP_OBJ_CHAT",
   "SCP_PARENT",
   "SCP_PUSH_WAIT",
   "SCP_SESSION",

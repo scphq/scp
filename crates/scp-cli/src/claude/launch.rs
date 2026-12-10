@@ -7,6 +7,7 @@ use super::bg_state::{bg_dir, private_dir};
 use super::start::{
     CRITICAL_MEMORY_PCT, StartOutcome, memory_free_pct, memory_hint, signal_name, start_outcome,
 };
+use crate::args::Parsed;
 use crate::fleet::json::Json;
 use crate::fleet::mounts::{entry_argv, gone_command, mcp_file, mounted_entry};
 use crate::fleet::view::text;
@@ -14,6 +15,7 @@ use crate::launch::attribute::{
     Attribution, Placement, attribute, attributed, options_before, under_text, validate_under,
 };
 use crate::launch::channel::Spool;
+use crate::objectives::fleet::spawn_objective;
 use crate::open::{block_on, errno_words, node_fs_error};
 use crate::spawn::argv::{mcp_mount, mcp_words, mount_vars, pin_mode, which_on_path};
 use crate::spawn::signals::Listener;
@@ -907,12 +909,18 @@ pub fn claude(call: &Call, argv: &[String]) -> Done {
     let bin = bin.ok_or_else(|| usage("claude is not on PATH"))?;
     let launch = launch(bin);
     let args = &parsed.args;
+    let lane = if parsed.bg {
+        spawn_objective(&Parsed::default(), None, "project", call.env)?
+    } else {
+        None
+    };
     let placement = Placement {
         name: parsed.name.as_deref(),
         root: parsed.root,
         under: parsed.under.as_deref(),
         resume: resumes(args),
         dir: None,
+        objective: lane.as_ref(),
     };
     let warn = |line: &str| term::err(line);
     if parsed.bg {

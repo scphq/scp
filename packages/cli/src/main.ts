@@ -1,4 +1,6 @@
 import { text as readAll } from "node:stream/consumers"
+import { spawnSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { resolve } from "node:path"
@@ -37,6 +39,9 @@ import {
   type XListed,
   CLI_NAME,
   stripLocal,
+  objEventLine,
+  objLines,
+  ObjectivesClient,
 } from "@scp-dev/core"
 import { type Broker, type BrokerInfo, BrokerRunning, connectBroker, type RelayClient, relayDir, startBroker } from "@scp-dev/broker"
 import {
@@ -60,6 +65,9 @@ import {
   type Values,
 } from "./common"
 import { SPAWN_HELP } from "./help-spawn"
+import { OBJ_FLAGS, OBJ_VERBS, type ObjCall, type ObjVerb, objCall, objReadsStdin, resolveObjCall } from "./objectives"
+import { applyImport, type ImportPlan, planImport, planLines, reportLines } from "./obj-import"
+import { GH_PR_FIELDS, type GhPr, prSource, prSync } from "./obj-prs"
 import { topicArg, topicCall, topicLines } from "./topics"
 import { shortHostname } from "./identity"
 import { mismatchReport, relinkReport } from "./relink"
@@ -178,6 +186,37 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
   ${CLI_NAME} pub <topic> [text|-]               one message to every subscriber; a reply to it goes to its publisher alone
         [--thread ID] [--private] [--attach PATH]...
   A <topic> is a name on this machine (news, shown as local/#news) or, on a hub that serves topics, <org>/<name>.
+  ${CLI_NAME} obj new <title> --space S|--parent ITEM [--kind issue|project|initiative] [--state S|--status S] [--prio P] [--label L,...]
+        [--owner P] [--agent P] [--estimate N] [--due D] [--start D] [--target D] [--cycle C] [--body TEXT|-]
+                                                 create an item; it prints its short id, like SCP-142
+  ${CLI_NAME} obj ls [query] [--space S] [--view my|decisions|ID] [--limit N] [--cursor C] [--all]
+                                                 items matching a query like state:todo,in_progress agent:me priority:<=high
+  ${CLI_NAME} obj show <item> [--children] [--comments] [--links] [--events]
+  ${CLI_NAME} obj claim <item> [--release|--steal]  become the agent working on an item, or let it go
+  ${CLI_NAME} obj set <item> [new's field flags] [--status S] [--if-version N]
+  ${CLI_NAME} obj mv <item> <state>              move an item to a workflow state (todo, in_progress, in_review, blocked, done...)
+  ${CLI_NAME} obj close <item> [--canceled] [--comment TEXT]
+  ${CLI_NAME} obj comment <item> <text|-> [--reply-to ID]
+  ${CLI_NAME} obj link <item> <url> [--kind K] [--title T] | --blocks|--blocked-by|--related|--duplicate <item>
+  ${CLI_NAME} obj unlink <link or relation id>
+  ${CLI_NAME} obj update <item> --health on_track|at_risk|off_track <text|->  a status update on a project or initiative
+  ${CLI_NAME} obj watch [item|space]             stream an item's or a space's changes; without one, every space you see
+  ${CLI_NAME} obj sub <item|space> [--off]       get (or stop) notifications in obj inbox
+  ${CLI_NAME} obj inbox [--unread] [--read ID,...|--read-all]
+  ${CLI_NAME} obj pr-sync <space> [--once|--interval S]  reads the space's linked pull requests with your gh (once the space
+                                                 sets --pr-source gh) and wakes their items' lanes on a review, comment or failed check
+  ${CLI_NAME} obj wake <item> [note] [--fresh]     wake the lane that worked on an item, with the item as its context;
+                                                 --fresh asks for a new lane instead
+  ${CLI_NAME} obj import-ledger <ledger.md> [--roster roster.md] [--space S] [--roster-space S] [--repo name=owner/repo]... [--apply]
+                                                 the ledger's entries as initiatives, projects and issues (the roster's lanes
+                                                 as projects); prints the mapping, and writes it only with --apply
+  An <item> is an obj_ id, a short id like SCP-142, or a path like local/scp/SCP-142 or local/scp/<project>/<sub-project>.
+  ${CLI_NAME} space ls [--all] | show <space> | new <slug> <KEY> [--name N] [--body TEXT] [--access A] [--timezone TZ] [--org]
+  ${CLI_NAME} space set <space> [--name N] [--body TEXT] [--access A] [--timezone TZ] [--archived] [--pr-source gh|none]
+  ${CLI_NAME} space member <space> <principal> [--role admin|member|guest] [--tree] [--rm]
+  ${CLI_NAME} initiative ls [query] [--space S] | new <title> --space S | show <initiative> | set <initiative> [flags]
+  ${CLI_NAME} initiative link <initiative> <project> [--rm]
+  ${CLI_NAME} cycle ls <space> | new <space> <first day> <last day> [--name N] | add <item> <cycle|current|next|none>
   ${CLI_NAME} spawn-env [--name N] [--title T] [--scope P] [--rules S] [--in S] [--out S] [--allow S]... [--group G]
         [--under EP] [--ttl S] [--peek local]    KEY=value lines for env $(${CLI_NAME} spawn-env ...) cmd: a grant
                                                  that places the spawned agent under you (or EP) with those rules;
@@ -504,6 +543,10 @@ export const VERBS: Record<string, Option[]> = {
   topic: [...IDENTITY, "open", "restricted", "unrestricted", "retain", "no-sub", "pub", "rm", "all"],
   sub: [...IDENTITY, "replay", "mute", "unmute"],
   unsub: IDENTITY,
+  obj: [...IDENTITY, ...OBJ_FLAGS, "name", "title", "limit", "all", "rm", "reply-to", "tree", "label"],
+  space: [...IDENTITY, ...OBJ_FLAGS, "name", "title", "limit", "all", "rm", "reply-to", "tree", "label"],
+  initiative: [...IDENTITY, ...OBJ_FLAGS, "name", "title", "limit", "all", "rm", "reply-to", "tree", "label"],
+  cycle: [...IDENTITY, ...OBJ_FLAGS, "name", "title", "limit", "all", "rm", "reply-to", "tree", "label"],
   pub: [...IDENTITY, "thread", "private", "attach"],
   "spawn-env": ["as", "harness", "human", "name", "title", "scope", "rules", "in", "out", "allow", "group", "under", "ttl", "peek"],
   spawn: SPAWN_OPTIONS,
@@ -540,6 +583,81 @@ async function lookup(client: RelayTransport, id: string, member = false): Promi
     if (error instanceof RelayError && error.code === "invalid_params") throw new RelayUsage(error.message)
     throw error
   }
+}
+
+/** streams objectives events until Ctrl-C; one item's events when the call names one */
+async function objWatch(client: RelayTransport, obj: ObjectivesClient, call: ObjCall, asJson: boolean): Promise<number> {
+  let item: string | undefined
+  if (call.item !== undefined) {
+    const view = await obj.get(call.item)
+    item = view.id
+    call.params.spaces = [view.space]
+  }
+  const done = new Promise<number>((resolve) => {
+    process.once("SIGINT", () => resolve(0))
+    client.onNotification((method, params) => {
+      if (method !== "obj") return
+      const event = params as { type?: string; event?: { item?: string | null } }
+      if (event.type === "lagged") {
+        note("watch fell behind and stopped: run it again, missed events are in obj show --events")
+        resolve(1)
+        return
+      }
+      if (item !== undefined && event.event?.item !== item) return
+      out(asJson ? JSON.stringify(params) : objEventLine(params))
+    })
+  })
+  const { watching } = await obj.watch(call.params as { spaces?: string[] })
+  if (!asJson) note(`watching ${watching.join(", ") || "nothing"} (Ctrl-C to stop)`)
+  return done
+}
+
+/** `obj pr-sync`: reads the space's PR links with the user's own gh, only when the space's pr_source is gh, once or every `interval` s */
+async function objPrSync(obj: ObjectivesClient, space: string, once: boolean, interval: number, asJson: boolean): Promise<number> {
+  if ((await prSource(obj, space)) !== "gh")
+    throw new RelayUsage(`${space} does not read pull requests: ${CLI_NAME} space set ${space} --pr-source gh turns it on`)
+  const gh = (await import("./setup")).whichOnPath("gh", process.env)
+  if (!gh) throw new RelayUsage("obj pr-sync reads pull requests with gh, which is not on PATH")
+  const view = async (url: string): Promise<GhPr> => {
+    const run = spawnSync(gh, ["pr", "view", url, "--json", GH_PR_FIELDS], { encoding: "utf8", timeout: 30_000 })
+    if (run.status !== 0) throw new Error((run.stderr || `gh exited ${run.status}`).trim().split("\n")[0])
+    return JSON.parse(run.stdout) as GhPr
+  }
+  for (;;) {
+    if ((await prSource(obj, space)) !== "gh") {
+      note(`${space} no longer reads pull requests (its pr_source changed); stopping`)
+      return 0
+    }
+    const report = await prSync(obj, space, view, randomUUID)
+    if (asJson) out(JSON.stringify(report))
+    else {
+      for (const row of report.signals) out(`${row.signal}  ${row.url}`)
+      for (const row of report.failed) note(`could not read ${row.url}: ${row.error}`)
+      out(`${report.checked} pull requests read, ${report.written} updated, ${report.signals.length} signals`)
+    }
+    if (once) return report.failed.length ? 1 : 0
+    await new Promise((resolve) => setTimeout(resolve, interval * 1000))
+  }
+}
+
+/** the plan an import-ledger call makes from its files, read relative to `cwd` */
+function importPlan(params: Record<string, unknown>, cwd: string): ImportPlan {
+  const read = (path: string) => {
+    try {
+      return { text: readFileSync(resolve(cwd, path), "utf8"), source: path.slice(path.lastIndexOf("/") + 1) }
+    } catch (error) {
+      throw new RelayUsage(`cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return planImport(read(params.ledger as string), typeof params.roster === "string" ? read(params.roster) : undefined, {
+    space: params.space as string,
+    rosterSpace: params.roster_space as string,
+    repos: params.repos as Record<string, string>,
+  })
+}
+
+function isObjVerb(verb: string): verb is ObjVerb {
+  return (OBJ_VERBS as readonly string[]).includes(verb)
 }
 
 async function readBody(text: string | undefined): Promise<string> {
@@ -711,6 +829,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
     return spawnCommand(rest, cwd)
   }
   if (verb === "mesh") return (await import("./mesh")).meshCommand(rest)
+  if (verb === "obj-chat") return (await import("./obj-chat")).objChatCommand()
   if (verb === "spawn-wake") return (await import("./hold")).spawnWakeCommand(rest)
   if (verb === "codex-wake") return (await import("./codex-queue")).codexWakeCommand()
   if (verb === "claude-wake") return (await import("./claude-bg")).claudeWakeCommand()
@@ -776,6 +895,21 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
   if (verb === "join") return (await import("./join")).joinCommand(values, positionals, cwd, out)
   if (verb === "holds") holdsArgs(values, positionals)
   if (verb === "topic" || verb === "sub" || verb === "unsub") topicCall(verb, values, positionals)
+  if (isObjVerb(verb)) {
+    const checked = objCall(
+      verb,
+      values,
+      objReadsStdin(verb, positionals) ? [...positionals.slice(0, 2), "-", ...positionals.slice(3)] : positionals,
+      randomUUID,
+    )
+    if (checked.method === "obj_import" && checked.params.apply !== true) {
+      const plan = importPlan(checked.params, cwd)
+      if (values.json === true) json(plan)
+      else for (const line of planLines(plan)) out(line)
+      if (values.json !== true) note(`a dry run: nothing written; ${CLI_NAME} obj import-ledger ... --apply writes it`)
+      return 0
+    }
+  }
   const bodyFromStdin = (verb === "send" || verb === "ask" || verb === "reply" || verb === "pub") && (positionals[1] === undefined || positionals[1] === "-")
   const humanAdopt = verb === "adopt" && values.parent !== undefined && values.as === undefined && terminalAttached(process, false)
   const opened = humanAdopt ? await openAdoptHuman(cwd, values as Identity) : await open(verb, values as Identity, cwd, bodyFromStdin)
@@ -997,6 +1131,29 @@ async function runVerb(
       const result = await client.request(call.method, call.params)
       if (asJson) json(result)
       else for (const line of topicLines(call.method, result)) out(line)
+      return 0
+    }
+    case "obj":
+    case "space":
+    case "initiative":
+    case "cycle": {
+      if (!capabilities?.includes("objectives")) throw new RelayError("unavailable", `${where} serves no objectives: update it`)
+      const body = values.body === "-" ? await readBody(undefined) : values.body
+      const words = objReadsStdin(verb, positionals) ? [...positionals.slice(0, 2), await readBody(undefined), ...positionals.slice(3)] : positionals
+      const call = objCall(verb, { ...values, ...(body === undefined ? {} : { body }) }, words, randomUUID)
+      const obj = new ObjectivesClient((method, params) => client.request(method, params))
+      if (call.method === "obj_pr_sync") return objPrSync(obj, call.params.space as string, call.params.once === true, call.params.interval as number, asJson)
+      if (call.method === "obj_import") {
+        const report = await applyImport(importPlan(call.params, cwd), obj, randomUUID)
+        if (asJson) json(report)
+        else for (const line of reportLines(report)) out(line)
+        return report.failed.length ? 1 : 0
+      }
+      await resolveObjCall(call, obj)
+      if (call.method === "obj_watch") return objWatch(client, obj, call, asJson)
+      const result = await obj.call(call.method, call.params)
+      if (asJson) json(result)
+      else for (const line of objLines(call.method, result)) out(line)
       return 0
     }
     case "spawn-env": {

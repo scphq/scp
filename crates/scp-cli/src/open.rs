@@ -27,7 +27,7 @@ use std::rc::Rc;
 pub const CLOUD_OBSERVE: [&str; 5] = ["list", "status", "watch", "log", "machines"];
 
 /// verbs that run with no identity of the caller's
-pub const OBSERVE: [&str; 15] = [
+pub const OBSERVE: [&str; 19] = [
     "list",
     "status",
     "watch",
@@ -43,6 +43,10 @@ pub const OBSERVE: [&str; 15] = [
     "peek",
     "set-peek",
     "topic",
+    "obj",
+    "space",
+    "initiative",
+    "cycle",
 ];
 
 /// what a shell whose process table read failed is told

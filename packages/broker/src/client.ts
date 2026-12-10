@@ -93,6 +93,8 @@ export interface GrantParams {
   no_push?: boolean
   /** with peek on, the spawn's prompt: kept scrubbed as the worker's first peek turn once it joins */
   prompt?: string
+  /** the item the claim maps the worker to: a child of `kind` under `item` (or the granter's own item), the agent of `item` without `kind` */
+  objective?: { item?: string; kind?: "issue" | "project"; brief?: string } | false
 }
 
 export interface GroupParams {

@@ -70,6 +70,37 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
   swarm pub <topic> [text|-]               one message to every subscriber; a reply to it goes to its publisher alone
         [--thread ID] [--private] [--attach PATH]...
   A <topic> is a name on this machine (news, shown as local/#news) or, on a hub that serves topics, <org>/<name>.
+  swarm obj new <title> --space S|--parent ITEM [--kind issue|project|initiative] [--state S|--status S] [--prio P] [--label L,...]
+        [--owner P] [--agent P] [--estimate N] [--due D] [--start D] [--target D] [--cycle C] [--body TEXT|-]
+                                                 create an item; it prints its short id, like SCP-142
+  swarm obj ls [query] [--space S] [--view my|decisions|ID] [--limit N] [--cursor C] [--all]
+                                                 items matching a query like state:todo,in_progress agent:me priority:<=high
+  swarm obj show <item> [--children] [--comments] [--links] [--events]
+  swarm obj claim <item> [--release|--steal]  become the agent working on an item, or let it go
+  swarm obj set <item> [new's field flags] [--status S] [--if-version N]
+  swarm obj mv <item> <state>              move an item to a workflow state (todo, in_progress, in_review, blocked, done...)
+  swarm obj close <item> [--canceled] [--comment TEXT]
+  swarm obj comment <item> <text|-> [--reply-to ID]
+  swarm obj link <item> <url> [--kind K] [--title T] | --blocks|--blocked-by|--related|--duplicate <item>
+  swarm obj unlink <link or relation id>
+  swarm obj update <item> --health on_track|at_risk|off_track <text|->  a status update on a project or initiative
+  swarm obj watch [item|space]             stream an item's or a space's changes; without one, every space you see
+  swarm obj sub <item|space> [--off]       get (or stop) notifications in obj inbox
+  swarm obj inbox [--unread] [--read ID,...|--read-all]
+  swarm obj pr-sync <space> [--once|--interval S]  reads the space's linked pull requests with your gh (once the space
+                                                 sets --pr-source gh) and wakes their items' lanes on a review, comment or failed check
+  swarm obj wake <item> [note] [--fresh]     wake the lane that worked on an item, with the item as its context;
+                                                 --fresh asks for a new lane instead
+  swarm obj import-ledger <ledger.md> [--roster roster.md] [--space S] [--roster-space S] [--repo name=owner/repo]... [--apply]
+                                                 the ledger's entries as initiatives, projects and issues (the roster's lanes
+                                                 as projects); prints the mapping, and writes it only with --apply
+  An <item> is an obj_ id, a short id like SCP-142, or a path like local/scp/SCP-142 or local/scp/<project>/<sub-project>.
+  swarm space ls [--all] | show <space> | new <slug> <KEY> [--name N] [--body TEXT] [--access A] [--timezone TZ] [--org]
+  swarm space set <space> [--name N] [--body TEXT] [--access A] [--timezone TZ] [--archived] [--pr-source gh|none]
+  swarm space member <space> <principal> [--role admin|member|guest] [--tree] [--rm]
+  swarm initiative ls [query] [--space S] | new <title> --space S | show <initiative> | set <initiative> [flags]
+  swarm initiative link <initiative> <project> [--rm]
+  swarm cycle ls <space> | new <space> <first day> <last day> [--name N] | add <item> <cycle|current|next|none>
   swarm spawn-env [--name N] [--title T] [--scope P] [--rules S] [--in S] [--out S] [--allow S]... [--group G]
         [--under EP] [--ttl S] [--peek local]    KEY=value lines for env $(swarm spawn-env ...) cmd: a grant
                                                  that places the spawned agent under you (or EP) with those rules;

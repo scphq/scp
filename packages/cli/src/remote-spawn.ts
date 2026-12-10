@@ -66,6 +66,8 @@ const GRANT_FLAGS: Option[] = [
   "as",
   "human",
   "harness",
+  "obj",
+  "obj-kind",
 ]
 
 /** `$SCP_RUNNERS_FILE`, else runners.json beside the policy file */

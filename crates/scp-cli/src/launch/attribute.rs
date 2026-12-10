@@ -32,6 +32,8 @@ pub struct Placement<'a> {
     pub resume: bool,
     /// the broker to ask, when it is not the one `env` names
     pub dir: Option<&'a str>,
+    /// the item a background lane's grant maps it to, as `spawn_objective` makes it
+    pub objective: Option<&'a Value>,
 }
 
 /// how long a launcher waits on the broker for attribution before it starts the session unlinked
@@ -232,6 +234,7 @@ async fn caller_grant(
     warn: &dyn Fn(&str),
 ) -> Option<Attribution> {
     let name = placement.name;
+    let placement_objective = placement.objective.cloned();
     let grant = env.get("SCP_GRANT").filter(|g| !g.is_empty());
     let own = if grant.is_some() || !terminal_attached(false) {
         walk.own.clone()
@@ -300,10 +303,18 @@ async fn caller_grant(
                 *caller.borrow_mut() = None;
                 return Ok(None);
             }
-            let params = match name {
+            let mut params = match name {
                 Some(name) => json!({ "name": name }),
                 None => json!({}),
             };
+            let served = get(&bound, "capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|c| c == "objectives"));
+            if let (Some(objective), true, Some(params)) =
+                (&placement_objective, served, params.as_object_mut())
+            {
+                params.insert("objective".into(), objective.clone());
+            }
             let granted = client.request("grant", params).await.map_err(Stop::from)?;
             let vars = get(&granted, "env")
                 .and_then(Value::as_object)

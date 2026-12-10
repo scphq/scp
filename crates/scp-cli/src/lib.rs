@@ -12,6 +12,7 @@ pub mod help;
 pub mod launch;
 pub mod lifecycle;
 pub mod messages;
+pub mod objectives;
 pub mod open;
 pub mod own;
 pub mod route;
@@ -85,7 +86,7 @@ pub struct Verb {
     pub run: Run,
 }
 
-const AREAS: [&[Verb]; 12] = [
+const AREAS: [&[Verb]; 13] = [
     own::VERBS,
     daemon::VERBS,
     messages::VERBS,
@@ -97,6 +98,7 @@ const AREAS: [&[Verb]; 12] = [
     launch::VERBS,
     account::VERBS,
     setup::VERBS,
+    objectives::VERBS,
     help::VERBS,
 ];
 

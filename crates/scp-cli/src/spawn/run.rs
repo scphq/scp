@@ -23,11 +23,14 @@ use super::text::{
     agy_note, hex, name_suffix, random_bytes, random_uuid, spawn_defaults, steer_prompt,
 };
 use crate::args::{Parsed, parse_flags, tables};
+use crate::objectives::fleet::{fleet_handback, spawn_objective};
+use crate::objectives::obj_fail;
 use crate::open::{self, PS_UNREAD, Walk, plan_walked, terminal_attached};
 use crate::{Call, Done, Fail, route, term, usage};
 use scp_core::protocol::{CLI_NAME, LIMITS};
 use scp_mcp::client::{CallError, Client};
 use scp_mcp::identity::{detect_harness, safe_cwd};
+use scp_mcp::obj_client::with_objectives;
 use scp_mcp::ps::{
     Env, SHELL_PS_TIMEOUT_MS, basename, join, process_key, ps_start, read_ps_table, resolve,
 };
@@ -297,6 +300,8 @@ struct Worker<'a> {
     walk: Walk,
     token: String,
     name: String,
+    /// the item a hand-back of this worker went to, for the hand-backs of its later runs
+    handed: std::cell::RefCell<Option<String>>,
 }
 
 impl Spawn<'_> {
@@ -337,7 +342,14 @@ impl Spawn<'_> {
                     .collect();
                 String::from_utf16_lossy(&units)
             });
+        let objective = spawn_objective(
+            &values,
+            spawn_prompt(self.command).as_deref(),
+            "issue",
+            self.env,
+        )?;
         let opened = self.connect(&values, walk).await?;
+        let objective = objective.filter(|_| opened.capabilities.iter().any(|c| c == "objectives"));
         if opened.bound.is_none() && walk.unread {
             opened.client.close();
             return Err(usage(format!(
@@ -347,7 +359,12 @@ impl Spawn<'_> {
         let client = self.local(opened)?;
         let values = spawn_defaults(&values, self.command, name_suffix);
         let params = match spawn_params(&values, bound.as_deref(), prompt.as_deref()) {
-            Ok(params) => params,
+            Ok(mut params) => {
+                if let Some(objective) = objective {
+                    params.push(("objective".into(), objective));
+                }
+                params
+            }
             Err(fail) => {
                 client.close();
                 return Err(fail);
@@ -404,6 +421,7 @@ impl Spawn<'_> {
             walk,
             token,
             name,
+            handed: std::cell::RefCell::new(None),
         };
         let idle_s = spawn_idle(&worker.values, self.detached, self.idle_after)?;
         let harness = (idle_s > 0.0).then(|| resumable(self.command)).flatten();
@@ -492,7 +510,17 @@ impl Worker<'_> {
 
     async fn try_exit(&self, exit: Exit) -> Result<(), Fail> {
         let opened = self.spawn.connect(&self.values, &self.walk).await?;
+        let objectives = opened.capabilities.iter().any(|c| c == "objectives")
+            && !self.values.on("no-obj")
+            && self
+                .spawn
+                .env
+                .get("SCP_OBJECTIVES_FLEET")
+                .is_none_or(|v| v != "0");
         let client = self.spawn.local(opened)?;
+        let code = i64::from(exit.code.min(255));
+        let output = exit.output.clone();
+        let started = !exit.not_started;
         let mut params = Map::new();
         if let Some(run) = exit.run {
             params.insert("run".into(), Value::from(run));
@@ -518,8 +546,52 @@ impl Worker<'_> {
             params.insert("started".into(), Value::Bool(false));
         }
         let reply = client.request("spawn_exit", Value::Object(params)).await;
+        let exited = match reply {
+            Ok(exited) => exited,
+            Err(error) => {
+                client.close();
+                return Err(error.into());
+            }
+        };
+        if objectives && started {
+            let known = self.handed.borrow().clone();
+            let connection = &client;
+            let (exited, output) = (&exited, &output);
+            let handed = with_objectives(
+                |method, params| async move { connection.request(&method, params).await },
+                |objectives| async move {
+                    let objectives = &objectives;
+                    fleet_handback(
+                        |method, params| async move {
+                            objectives.call_raw(method, params).await.map_err(obj_fail)
+                        },
+                        exited,
+                        code,
+                        output,
+                        random_uuid(),
+                        known.as_deref(),
+                    )
+                    .await
+                },
+            )
+            .await;
+            if let Ok(Some(item)) = &handed
+                && let Some(item) = item.as_str()
+            {
+                *self.handed.borrow_mut() = Some(item.to_owned());
+            }
+            if let Err(error) = handed {
+                let message = match &error {
+                    Fail::Usage(message) => message.as_str(),
+                    Fail::Call(error) => error.message(),
+                };
+                harness::note(&format!(
+                    "{CLI_NAME} spawn: could not hand {} back onto its item: {message}",
+                    self.name
+                ));
+            }
+        }
         client.close();
-        reply?;
         Ok(())
     }
 

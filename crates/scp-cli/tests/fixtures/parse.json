@@ -72,5 +72,14 @@
 {"argv":["peek","--turns"],"verb":"peek","error":"Option '--turns <value>' argument missing"},
 {"argv":["set-peek","on","--all"],"verb":"set-peek","error":"swarm set-peek does not take --all"},
 {"argv":["spawn-env","--json"],"verb":"spawn-env","error":"swarm spawn-env does not take --json"},
-{"argv":["spawn-env","--title","a b","--scope","tree","--group","g","--ttl","1h","--under","local/x"],"verb":"spawn-env","values":[["title","a b"],["scope","tree"],["group","g"],["ttl","1h"],["under","local/x"]],"positionals":[]}
+{"argv":["spawn-env","--title","a b","--scope","tree","--group","g","--ttl","1h","--under","local/x"],"verb":"spawn-env","values":[["title","a b"],["scope","tree"],["group","g"],["ttl","1h"],["under","local/x"]],"positionals":[]},
+{"argv":["obj","new","fix it","--space","local/scp","--prio","high","--label","a,b","--json"],"verb":"obj","values":[["space","local/scp"],["prio","high"],["label","a,b"],["json",true]],"positionals":["new","fix it"]},
+{"argv":["obj","ls","state:todo","agent:me","--view","my","--limit","5"],"verb":"obj","values":[["view","my"],["limit","5"]],"positionals":["ls","state:todo","agent:me"]},
+{"argv":["obj","set","SCP-1","--if-version","3","--as","w"],"verb":"obj","values":[["if-version","3"],["as","w"]],"positionals":["set","SCP-1"]},
+{"argv":["obj","close","SCP-1","--canceled","--comment","dup"],"verb":"obj","values":[["canceled",true],["comment","dup"]],"positionals":["close","SCP-1"]},
+{"argv":["obj","inbox","--read-all","--unread"],"verb":"obj","values":[["read-all",true],["unread",true]],"positionals":["inbox"]},
+{"argv":["obj","new","x","--bogus"],"verb":"obj","error":"Unknown option '--bogus'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--bogus\""},
+{"argv":["space","member","local/scp","local/w","--role","guest","--tree"],"verb":"space","values":[["role","guest"],["tree",true]],"positionals":["member","local/scp","local/w"]},
+{"argv":["initiative","link","SCP-1","SCP-2","--rm"],"verb":"initiative","values":[["rm",true]],"positionals":["link","SCP-1","SCP-2"]},
+{"argv":["cycle","new","local/scp","2026-12-14","2026-12-27","--name","c1"],"verb":"cycle","values":[["name","c1"]],"positionals":["new","local/scp","2026-12-14","2026-12-27"]}
 ]

@@ -13,6 +13,7 @@ import { entryArgv, mcpFile, mountedEntry, whichOnPath } from "./setup"
 import { SELF } from "./term"
 import { safeCwd } from "./cwd"
 import type { ClaudeBgDeps } from "./claude-bg"
+import { spawnObjective } from "./obj-fleet"
 
 export const CHANNEL_FLAGS = ["--dangerously-load-development-channels", "server:scp"]
 
@@ -423,7 +424,8 @@ export async function claudeCommand(
   const { name, bg, root, under, args } = claudeArgv(argv)
   if (!bin) throw new RelayUsage("claude is not on PATH")
   if (bg) {
-    const attribution = await attribute("claude", { name, root, under, resume: resumes(args) }, env, cwd, err, deps.attribute)
+    const objective = spawnObjective({}, undefined, "project", env)
+    const attribution = await attribute("claude", { name, root, under, resume: resumes(args), objective }, env, cwd, err, deps.attribute)
     const prior = attribution || root ? undefined : priorMount(args, env)
     if (prior) return backgroundCommand(name ?? (prior.SCP_NAME || undefined), args, { ...env, ...prior }, cwd, bin, out, err)
     return backgroundCommand(name, args, attributed(env, attribution), cwd, bin, out, err, attribution)

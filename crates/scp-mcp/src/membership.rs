@@ -84,6 +84,9 @@ pub fn manual_join(env: &Env) -> bool {
 /// whether a harness session is on the relay now: off it after a leave, or in manual join mode before a join; else the handle it joined
 /// under
 pub fn membership(env: &Env, session: &str, dir: Option<&str>) -> Membership {
+    if env.get("SCP_OBJ_CHAT").is_some_and(|chat| !chat.is_empty()) {
+        return Membership::Dark("a side chat's harness stays off the relay".into());
+    }
     let dir = dir.map(String::from).unwrap_or_else(|| relay_dir(env));
     let marker = read_session_marker(&dir, session);
     if marker.as_ref().is_some_and(|m| !m.joined) {
@@ -115,6 +118,12 @@ mod tests {
         env.insert("HOME".into(), home.to_str().unwrap().into());
         env.insert("SCP_DIR".into(), dir.to_str().unwrap().into());
         assert_eq!(membership(&env, "pid:1:x", None), Membership::Joined(None));
+        let mut chat = env.clone();
+        chat.insert("SCP_OBJ_CHAT".into(), "chat_1".into());
+        assert_eq!(
+            membership(&chat, "pid:1:x", None),
+            Membership::Dark("a side chat's harness stays off the relay".into())
+        );
         fs::write(home.join(".config/scp/config.json"), r#"{"join":"manual"}"#).unwrap();
         assert!(
             matches!(membership(&env, "pid:1:x", None), Membership::Dark(text) if text.contains("has not joined"))

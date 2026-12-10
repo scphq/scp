@@ -4,6 +4,8 @@ pub mod client;
 pub mod identity;
 pub mod inbox;
 pub mod membership;
+pub mod obj_client;
+pub mod objectives;
 pub mod ps;
 pub mod render;
 pub mod server;

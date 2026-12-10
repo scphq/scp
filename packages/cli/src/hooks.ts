@@ -683,6 +683,7 @@ function hookArgs(args: string[]): string[] {
 /** Posts activity and offers context on one transient connection. Only printed replies are confirmed. */
 export async function runHook(args: string[], options: HookOptions): Promise<string | undefined> {
   if (args.includes("--cowork-only") && !coworkLive(options.env)) return
+  if (options.env.SCP_OBJ_CHAT) return
   const began = options.began ?? Date.now()
   const blockStop = args.includes(BLOCK_STOP)
   const takes = !args.includes(NO_INJECT)

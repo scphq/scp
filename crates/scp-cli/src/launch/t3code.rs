@@ -941,6 +941,7 @@ async fn launch(
         under: parsed.under.as_deref(),
         resume: false,
         dir: None,
+        objective: None,
     };
     let attribution = attribute("t3code", placement, call.env, cwd, &warn).await?;
     let launch = match &attribution {

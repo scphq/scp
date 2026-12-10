@@ -230,6 +230,7 @@ pub fn opencode(call: &Call, args: &[String]) -> Done {
             under: parsed.under.as_deref(),
             resume,
             dir: None,
+            objective: None,
         };
         let attribution = attribute("opencode", placement, call.env, &cwd, &warn).await?;
         let launch = match &attribution {
@@ -370,6 +371,7 @@ pub fn pi(call: &Call, args: &[String]) -> Done {
             under: parsed.under.as_deref(),
             resume,
             dir: None,
+            objective: None,
         };
         let attribution = attribute("pi", placement, call.env, &cwd, &warn).await?;
         let launch = match &attribution {

@@ -25,6 +25,9 @@ import {
   TOOLS,
   listLine,
   askText,
+  objLines,
+  ObjectivesClient,
+  objToolCall,
 } from "@scp-dev/core"
 export { TOOLS } from "@scp-dev/core"
 import { statSync } from "node:fs"
@@ -240,6 +243,8 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
   let connecting: Promise<RelayClient> | undefined
   let token: string | undefined
   let me: EndpointView | null = null
+  /** what the broker said it serves in its last hello */
+  let served: string[] = []
   let announced = false
   let initialized = false
   /** whether the client takes channel notifications: it says so, or it was launched with channels (Claude Code does not say so itself) */
@@ -354,6 +359,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       hello ??= await claimHello(next, claim)
       if (hello.token) token = hello.token
       me = hello.endpoint
+      served = hello.capabilities ?? []
       if (!announced) {
         await next.request("status", { state: "working" })
         announced = true
@@ -566,6 +572,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         return text(`${view.address}: ${view.status?.state}${view.status?.note ? `: ${quote(view.status.note)}` : ""}`)
       }
       case "relay_join": {
+        if (options.env?.SCP_OBJ_CHAT) throw new ToolInputError("a side chat's harness stays off the relay")
         const name = str(args, "name")
         const under = str(args, "under")
         const current = bound ?? options.claim
@@ -684,6 +691,13 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
                 ? ["topic_add", { endpoint: str(args, "endpoint", true), ...(publish !== undefined ? { publish } : {}) }]
                 : ["topic_open", { ...(to !== undefined ? { to } : {}), ...opened }]
         return text(topicText(method, await call<unknown>(method, { ...(topic !== undefined ? { topic } : {}), ...params })).join("\n"))
+      }
+      case "relay_objectives": {
+        const request = objToolCall(args, clientId)
+        await ensure()
+        if (!served.includes("objectives")) throw new RelayError("unavailable", "the relay broker serves no objectives: update it")
+        const result = await new ObjectivesClient((method, params) => call<unknown>(method, params)).call(request.method, request.params)
+        return { ...text(objLines(request.method, result).join("\n")), structuredContent: result as Record<string, unknown> }
       }
       case "relay_peers": {
         const all = bool(args, "all") === true

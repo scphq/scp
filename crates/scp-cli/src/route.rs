@@ -8,8 +8,8 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::sync::OnceLock;
 
-/// the verbs only the TypeScript CLI runs: the experimental mesh is a TypeScript package a source checkout loads
-pub const TS_VERBS: [&str; 1] = ["mesh"];
+/// the verbs only the TypeScript CLI runs: the experimental mesh is a TypeScript package a source checkout loads, and the side-chat launcher runs its harness turns from there
+pub const TS_VERBS: [&str; 2] = ["mesh", "obj-chat"];
 /// set by the router: `<its pid>:<its parent's pid>`, so a child it spawned walks from the shell that ran the command
 pub const PARENT: &str = "SCP_CLI_PARENT";
 /// `native` when the router handed this invocation over, `ts` on the TypeScript CLI this hands back to

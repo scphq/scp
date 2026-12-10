@@ -2408,10 +2408,12 @@ dependencies = [
  "indexmap",
  "libc",
  "rand 0.8.5",
+ "regex",
  "reqwest",
  "scp-broker",
  "scp-dev-core",
  "scp-mcp",
+ "scp-objectives",
  "serde_json",
  "sha2",
  "tokio",
@@ -2451,10 +2453,12 @@ dependencies = [
 name = "scp-mcp"
 version = "0.7.0"
 dependencies = [
+ "async-trait",
  "hex",
  "libc",
  "rand 0.8.5",
  "scp-dev-core",
+ "scp-objectives",
  "serde",
  "serde_json",
  "sha2",
