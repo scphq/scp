@@ -203,3 +203,14 @@ export function startFakeHubServer(options: {
     },
   }
 }
+
+/** a pid no process holds: above the largest pid_max of Linux (2^22) and macOS (99999), and refused by kill(pid, 0) */
+export function deadPid(): number {
+  for (let pid = 4_194_304; ; pid++) {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return pid
+    }
+  }
+}

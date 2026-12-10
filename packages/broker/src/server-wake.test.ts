@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { type EndpointView, LIMITS, RelayError, type SendResult } from "@scp-dev/core"
 import { RelayClient } from "./client"
 import { type Broker, startBroker } from "./server"
+import { deadPid } from "./testing"
 
 const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => {
@@ -109,7 +110,7 @@ client.close()
     cleanups.push(() => rmSync(root, { recursive: true, force: true }))
     cleanups.push(() => broker.stop())
     const thread = "01a1602d-b655-70a1-b717-0af8f5083d80"
-    const dead = "pid:999999:Fri-Oct-17-09:00:00-2026"
+    const dead = `pid:${deadPid()}:Fri-Oct-17-09:00:00-2026`
     const hook = await connect(broker, { transient: true, claim: { handle: "lane", harness: "codex", session: "s1", process: dead, harness_session: thread } })
     await hook.request("event", { kind: "stop", session_id: thread })
     expect(await hook.request<object>("wake", { via: "codex-queue" })).toEqual({ changed: true })
@@ -133,13 +134,13 @@ client.close()
     expect(woke()[1].bodies).toEqual(["second"])
     expect(broker.core.hasUnread(lane().id)).toBe(false)
     const desktop = broker.core.claim(
-      { handle: "codex-desktop", harness: "codex-desktop", session: `codex:${thread}`, process: "pid:999998:x", harness_session: thread },
+      { handle: "codex-desktop", harness: "codex-desktop", session: `codex:${thread}`, process: `pid:${deadPid()}:x`, harness_session: thread },
       { transient: true },
     )
     expect(desktop.endpoint).toMatchObject({ id: lane().id, harness: "codex-desktop", wake: "codex-queue" })
     const turn = await connect(broker, {
       transient: true,
-      claim: { harness: "codex-desktop", session: `codex:${thread}`, process: "pid:999998:x", harness_session: thread },
+      claim: { harness: "codex-desktop", session: `codex:${thread}`, process: `pid:${deadPid()}:x`, harness_session: thread },
     })
     await turn.request("prompted", {})
     expect(lane().wake).toBeNull()
