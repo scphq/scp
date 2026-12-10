@@ -311,7 +311,10 @@ describe("planning", () => {
     ["running a background command", { processes: running }],
     ["running a background command", { processes: running, agents: [agent({ historic: true })] }],
     ["ps failed, so running commands are unknown", { processes: null }],
-    ["running a background command", { processes: `${polling}  4400  ${DEAD} /bin/zsh -c source /s/shell-snapshots/snapshot-zsh-2-b.sh && eval 'sleep 900'\n` }],
+    [
+      "running a background command",
+      { processes: `${polling}  4400  ${DEAD} /bin/zsh -c source /s/shell-snapshots/snapshot-zsh-2-b.sh && eval 'sleep 900'\n` },
+    ],
     ["busy", { entries: [entry({ status: "busy" })], processes: running.replace("bash suite.sh' <", `${loop}' <`) }],
     ["polling its inbox, which has unread mail", { agents: [agent({ unread: true, unread_at: new Date(now - 1000).toISOString() })], processes: polling }],
     ["polling its inbox, which has unread mail", { entries: [entry({ status: "busy" })], agents: [agent({ unread: true })], processes: polling }],
@@ -545,9 +548,9 @@ test("finds a session that only polls its inbox, and keeps every other command",
   expect(onlyPollsInbox(beside, DEAD)).toBe(true)
   expect(plan(input({ processes: beside }))).toMatchObject([{ kind: "stop", id }])
   expect(plan(input({ processes: beside, entries: [entry({ status: "busy" })] }))).toMatchObject([{ kind: "keep", reason: "busy" }])
-  expect(plan(input({ processes: polling.replace(new RegExp(`^( {2}4500 {2}${DEAD}) .{24}`, "m"), "$1"), entries: [entry({ status: "busy" })] }))).toMatchObject([
-    { kind: "keep", reason: "busy" },
-  ])
+  expect(
+    plan(input({ processes: polling.replace(new RegExp(`^( {2}4500 {2}${DEAD}) .{24}`, "m"), "$1"), entries: [entry({ status: "busy" })] })),
+  ).toMatchObject([{ kind: "keep", reason: "busy" }])
   expect(plan(input({ processes: ci, entries: [entry({ status: "busy" })] }))).toMatchObject([{ kind: "keep", reason: "busy" }])
   expect(plan(input({ processes: ci }))).toMatchObject([{ kind: "keep", reason: "running a background command" }])
 })
