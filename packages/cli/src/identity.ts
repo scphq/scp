@@ -25,6 +25,7 @@ export function detectHarness(env: Env): string | undefined {
   if (env.MUSE_SESSION_ID) return "muse"
   if (env.OPENCODE === "1") return "opencode"
   if (env.ANTIGRAVITY_AGENT === "1" || env.ANTIGRAVITY_CONVERSATION_ID) return "agy"
+  if (env.KIMI_CODE_SESSION_ID) return "kimi"
   if (env.CLAUDECODE === "1") return "claude-code"
   if (env.CODEX_THREAD_ID) return "codex"
   if (inferring(env) && (env.CODEX_SANDBOX || env.CODEX_SANDBOX_NETWORK_DISABLED)) return "codex"
@@ -345,6 +346,8 @@ const HARNESSES = new Set([
   "gemini",
   "gemini-cli",
   "pi-coding-agent",
+  "kimi",
+  "kimi-code",
 ])
 /** where installed tools live: a script from one of these is a program in its own right, possibly a harness, never a helper */
 const INSTALLED =
@@ -375,6 +378,8 @@ const HARNESS_IDS = new Map([
   ["gemini-cli", "gemini"],
   ["pi", "pi"],
   ["pi-coding-agent", "pi"],
+  ["kimi", "kimi"],
+  ["kimi-code", "kimi"],
 ])
 const harnessId = (name: string): string | undefined => HARNESS_IDS.get(name.toLowerCase().replace(/\..*$/, ""))
 

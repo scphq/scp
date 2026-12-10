@@ -79,7 +79,7 @@ const HOOK_TIMEOUT_S = 10
 /** the hook's deadline past the end of its push wait: time to print the reply and confirm it */
 const PUSH_PRINT_MS = 1000
 /** the harnesses whose stop takes a block's reason as the model's next input; agy and OpenCode go elsewhere */
-const PUSHES = new Set(["claude-code", "codex", "grok", "muse"])
+const PUSHES = new Set(["claude-code", "codex", "grok", "muse", "kimi"])
 /** inject is not asked for with less of the hook's deadline left than this: the reply could not be printed and confirmed in time */
 const INJECT_MIN_MS = 300
 /** a reply that arrives with less left than this is not printed: its messages are offered again once their hold runs out */
@@ -230,11 +230,17 @@ export function mapHookPayload(payload: Json, eventArg?: string): HookEvent | nu
   return null
 }
 
+/** a prompt's text: a string, or Kimi's content parts, whose text parts it joins */
+function promptText(prompt: unknown): string | undefined {
+  if (!Array.isArray(prompt)) return asString(prompt)
+  return asString(prompt.flatMap((part) => (typeof part?.text === "string" ? [part.text] : [])).join("\n"))
+}
+
 /** Caps peek text before sending it; the broker redacts before clipping stored text. */
 function peekTurn(event: HookEvent, named: string, payload: Json): { role: "user" | "assistant"; text: string } | undefined {
   if (event.agent) return undefined
   const role = event.kind === "prompt" ? "user" : event.kind === "stop" && named === "stop" ? "assistant" : undefined
-  let text = role && asString(payload[role === "user" ? "prompt" : "last_assistant_message"])
+  let text = role && (role === "user" ? promptText(payload.prompt) : asString(payload.last_assistant_message ?? payload.response_text))
   if (!role || !text) return undefined
   text = text.slice(0, PEEK.rawChars)
   while (Buffer.byteLength(JSON.stringify(text)) > MAX_LINE / 2) text = text.slice(0, Math.floor(text.length / 2))
@@ -296,10 +302,11 @@ export interface Injected {
   directive_seqs?: number[]
 }
 
-/** where a harness takes text from a hook: Grok drops a prompt hook's context, agy takes it before each model call and never after a tool */
+/** where a harness takes text from a hook: Grok drops a prompt hook's context, agy takes it before each model call and never after a tool, Kimi with prompts only */
 function injectsAt(harness: string, kind: HookEvent["kind"]): boolean {
   if (harness === "agy") return kind === "prompt"
   if (harness === "grok") return kind === "tool"
+  if (harness === "kimi") return kind === "prompt"
   return kind === "tool" || kind === "prompt"
 }
 
@@ -520,11 +527,11 @@ export function transcriptTitle(path: string | undefined, session: string | unde
 function inferredTitle(harness: string, event: HookEvent, named: string, payload: Json): { text: string; from: "prompt" | "summary" } | undefined {
   if (event.agent) return undefined
   if (event.kind === "prompt" && named === "userpromptsubmit") {
-    const text = promptTitle(asString(payload.prompt))
+    const text = promptTitle(promptText(payload.prompt))
     return text ? { text, from: "prompt" } : undefined
   }
   if (event.kind !== "stop" || named !== "stop") return undefined
-  const own = harness === "opencode" ? asString(payload.session_title) : undefined
+  const own = harness === "opencode" || harness === "kimi" ? asString(payload.session_title) : undefined
   const text =
     harness === "claude-code"
       ? transcriptTitle(asString(field(payload, "transcript_path", "transcriptPath")), asString(field(payload, "session_id", "sessionId")))
@@ -589,11 +596,12 @@ export function fitText(text: string, cap: { chars: number; lines: number }): st
   }
 }
 
-/** Formats harness replies; older Claude Code needs a blocking reason instead of Stop context, and its text is fitted to Claude Code's caps. */
+/** Formats harness replies; older Claude Code needs a blocking reason instead of Stop context, and its text is fitted to Claude Code's caps. Kimi continues a stop it is denied, with the reason as the next turn. */
 export function hookReply(harness: string, kind: HookEvent["kind"], raw: string, unread = 0, continues = true): string {
   const claude = harness === "claude-code"
   const text = claude ? fitText(raw, kind === "stop" && !continues ? CLAUDE_CAPS.reason : CLAUDE_CAPS.context) : raw
   if (kind === "stop" && claude && continues) return JSON.stringify({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: text } })
+  if (kind === "stop" && harness === "kimi") return JSON.stringify({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: text } })
   if (kind === "stop")
     return JSON.stringify(
       harness === "agy" ? { decision: "continue", reason: text } : { decision: "block", reason: text, ...(harness === "opencode" ? { unread } : {}) },
@@ -757,7 +765,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   const transcript = "transcript_path" in payload ? payload.transcript_path : payload.transcriptPath
   if (transcript === null && format === "codex" && appServer((options.psTable ?? psTable)()?.get(pid)?.args)) return
   const named = eventName(asString(field(payload, "hook_event_name", "hookEventName")) ?? eventArg)
-  const ended = format !== "agy" || payload.terminationReason === "NO_TOOL_CALL"
+  const ended = format === "kimi" ? payload.stop_hook_active !== true : format !== "agy" || payload.terminationReason === "NO_TOOL_CALL"
   const stop = event.kind === "stop" && named === "stop" && ended
   const counts = stop || (format === "opencode" && event.kind === "prompt")
   if (sub && !SUBAGENT_HARNESSES.has(format)) return
@@ -809,7 +817,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     }
     if (event.kind === "session_start") {
       const untitled = hello?.status === "fulfilled" && (hello.value as HelloResult).endpoint?.title === null
-      return untitled && (format === "claude-code" || format === "codex") ? hookReply(format, event.kind, NUDGE) : undefined
+      return untitled && (format === "claude-code" || format === "codex" || format === "kimi") ? hookReply(format, event.kind, NUDGE) : undefined
     }
     const tldr = (await prompted?.catch(() => undefined))?.tldr === true ? TLDR : undefined
     if (result.status !== "fulfilled" || !result.value) {
@@ -1177,7 +1185,7 @@ export async function relayHookCommand(args: string[], startDaemon: (dir: string
 
 // harness definitions
 
-export type HookHarness = "claude" | "codex" | "opencode" | "agy" | "muse"
+export type HookHarness = "claude" | "codex" | "opencode" | "agy" | "muse" | "kimi"
 export type Scope = "project" | "user" | "local"
 
 type Handler = { type: "command"; command: string; timeout: number; async?: true; statusMessage?: string }
@@ -1283,7 +1291,7 @@ const OURS = new RegExp(
 export function shellQuote(word: string): string {
   return /^[A-Za-z0-9._/=@:+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
 }
-const ours = (handler: unknown, prefixes: readonly string[]) => {
+export const ours = (handler: unknown, prefixes: readonly string[]) => {
   if (typeof handler !== "object" || handler === null) return false
   const full = String((handler as Json).command ?? "")
   const command = full.replace(GUARDED, "")
@@ -1583,3 +1591,19 @@ export function musePlugin(options: { blockStop?: boolean; pushWait?: number } &
 }
 
 export const AGY_HOOK_SET = "scp"
+
+/** one `[[hooks]]` table of Kimi's config.toml, which takes these three keys and a matcher only */
+export type KimiRule = { event: string; command: string; timeout: number }
+/** the longest timeout Kimi gives a hook, in seconds */
+const KIMI_TIMEOUT_MAX_S = 600
+
+/** Kimi awaits every hook; its stop's push wait is cut so its timeout stays within Kimi's 600 s. */
+export function kimiHookRules(options: { blockStop?: boolean; pushWait?: number } & HookLaunch = {}): KimiRule[] {
+  const line = (...extra: string[]) => hookCommand(options, ["hook", "kimi", ...extra])
+  const stop = stopArgs({ ...options, pushWait: Math.min(options.pushWait ?? PUSH_WAIT_DEFAULT_S, KIMI_TIMEOUT_MAX_S - PUSH_TIMEOUT_MARGIN_S) })
+  return [
+    ...["SessionStart", "UserPromptSubmit", "PostToolUse"].map((event) => ({ event, command: line(), timeout: HOOK_TIMEOUT_S })),
+    { event: "Stop", command: line(...stop.args), timeout: stop.timeout },
+    { event: "SessionEnd", command: line(), timeout: 2 },
+  ]
+}

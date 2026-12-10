@@ -4,7 +4,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { basename, dirname, join } from "node:path"
 import { spawnSync } from "node:child_process"
 import { renameSync } from "node:fs"
-import { BLOCK_STOP, claudeVersionFile, hookCommand, hookEntries, hasOurHooks, shellQuote, mergeHooks, musePlugin, opencodePlugin } from "./hooks"
+import { BLOCK_STOP, claudeVersionFile, hookCommand, hookEntries, hasOurHooks, kimiHookRules, shellQuote, mergeHooks, musePlugin, opencodePlugin } from "./hooks"
+import { kimiHooks, kimiHooksToml } from "./kimi"
 import { goneHookClients } from "./install"
 import {
   type Added,
@@ -29,8 +30,11 @@ interface Fixture {
   swarm: string
   calls: string[][]
   cwds: (string | undefined)[]
-  files: Record<"claude" | "codex" | "grok" | "opencode" | "opencodec" | "muse" | "agy" | "agySettings" | "museInstalled", string>
+  files: Record<"claude" | "codex" | "grok" | "opencode" | "opencodec" | "muse" | "agy" | "agySettings" | "museInstalled" | "kimi" | "kimiConfig", string>
 }
+
+/** a Kimi config with a hook of the user's, a comment and a table after it */
+const KIMI_CONFIG = 'default_model = "k"\n\n[[hooks]]\nevent = "Stop" # mine\ncommand = "say done"\n\n# keep me\n[mcp]\ndefault_deferred = true\n'
 
 function put(file: string, content: string, mode: number) {
   mkdirSync(dirname(file), { recursive: true })
@@ -50,7 +54,10 @@ function fixture(): Fixture {
     agy: join(home, ".gemini", "config", "mcp_config.json"),
     agySettings: join(home, ".gemini", "antigravity-cli", "settings.json"),
     museInstalled: join(home, ".local", "share", "muse", "plugins", "installed.json"),
+    kimi: join(home, ".kimi-code", "mcp.json"),
+    kimiConfig: join(home, ".kimi-code", "config.toml"),
   }
+  put(files.kimiConfig, KIMI_CONFIG, 0o600)
   put(
     files.claude,
     `${JSON.stringify({ numStartups: 3, mcpServers: { other: { type: "stdio", command: "x", args: [] } }, projects: { "/a": {} } }, null, 2)}\n`,
@@ -63,7 +70,16 @@ function fixture(): Fixture {
   put(files.muse, `${JSON.stringify({ schema_version: 1, tui: { theme: "dark" }, contributor_mode_enabled: false }, null, 4)}\n`, 0o644)
   put(files.agy, "", 0o600)
   put(files.agySettings, `${JSON.stringify({ permissions: { allow: ["command(swarm)"] }, trustedWorkspaces: [] }, null, 2)}\n`, 0o600)
-  for (const rel of [".local/bin/claude", ".local/bin/codex", ".local/bin/muse", ".local/bin/agy", ".opencode/bin/opencode", ".grok/bin/grok", "bin/swarm"])
+  for (const rel of [
+    ".local/bin/claude",
+    ".local/bin/codex",
+    ".local/bin/muse",
+    ".local/bin/agy",
+    ".opencode/bin/opencode",
+    ".grok/bin/grok",
+    ".kimi-code/bin/kimi",
+    "bin/swarm",
+  ])
     put(join(home, rel), "#!/bin/sh\n", 0o755)
   mkdirSync(join(home, "work"))
   return {
@@ -100,6 +116,7 @@ function lived(f: Fixture) {
     JSON.stringify({ mcpServers: { [SERVER]: { args: ["mcp", "--harness", "agy"], command: "swarm", disabled: false, timeout: 5000 } } }, null, 2),
   )
   writeFileSync(f.files.agySettings, JSON.stringify({ permissions: { allow: ["command(swarm)", ...agyRules()] }, trustedWorkspaces: [] }, null, 2))
+  put(f.files.kimi, JSON.stringify({ mcpServers: { [SERVER]: { command: "swarm", args: ["mcp", "--harness", "kimi"], startupTimeoutMs: 5000 } } }), 0o600)
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: Harness fixtures have different config schemas.
@@ -315,7 +332,9 @@ describe("relay setup", () => {
     expect(text).toContain(`mcpServers.scp = ${JSON.stringify({ type: "stdio", command: f.swarm, args: argvOf(f, "muse").slice(1), mode: "optional" })}`)
     expect(text).toContain(`add ${RULES} permissions.allow rules to ~/.gemini/antigravity-cli/settings.json`)
     expect(text).toContain("hooks: merge the swarm hooks into ~/.claude/settings.json")
-    expect(text).toContain("12 changes planned")
+    expect(text).toContain(`mcpServers.scp = ${JSON.stringify({ command: f.swarm, args: argvOf(f, "kimi").slice(1), deferred: false })}`)
+    expect(text).toContain("hooks: merge the swarm hooks into ~/.kimi-code/config.toml")
+    expect(text).toContain("14 changes planned")
     expect(
       text
         .split("\n")
@@ -369,6 +388,9 @@ describe("relay setup", () => {
       expect(text).toContain(`\n  ${harness}: configured (${harness} mcp list lists it; ${harness} does not start servers to check them)`)
     expect(text).toContain(`agy permissions: ${RULES} of ${RULES} relay tool rules`)
     expect(text).toContain("muse: configured in ~/.config/muse/settings.json")
+    expect(readJson(f.files.kimi)).toEqual({ mcpServers: { [SERVER]: { command: f.swarm, args: ["mcp", "--harness", "kimi"], deferred: false } } })
+    expect(mode(f.files.kimi)).toBe(0o600)
+    expect(text).toContain("kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)")
   })
 
   test("a second --write changes nothing and takes no backups", () => {
@@ -425,6 +447,12 @@ describe("relay setup", () => {
       "hooks run: ~/bin/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/bin/swarm here)",
     )
     expect(readFileSync(claudeVersionFile(f.env), "utf8")).toBe("2.1.100\n")
+    const kimi = readFileSync(f.files.kimiConfig, "utf8")
+    expect(kimi).toStartWith(`${KIMI_CONFIG}\n[[hooks]]\nevent = "SessionStart"\ncommand = "swarm hook kimi"\ntimeout = 10\n`)
+    expect(kimiHooks(kimi)).toEqual([{ event: "Stop", command: "say done" }, ...kimiHookRules()])
+    expect(kimiHookRules().at(-2)).toEqual({ event: "Stop", command: "swarm hook kimi --push-wait 570", timeout: 600 })
+    expect(mode(f.files.kimiConfig)).toBe(0o600)
+    expect(text).toContain("kimi hooks: in place in ~/.kimi-code/config.toml")
   })
 
   test("--undo removes what setup added and our hooks, after a dry run that writes nothing", () => {
@@ -462,6 +490,9 @@ describe("relay setup", () => {
     expect(existsSync(userHooks(f).muse)).toBe(false)
     expect(f.calls).toContainEqual([join(f.home, ".local/bin/muse"), "plugins", "remove", SERVER])
     expect(readJson(f.files.museInstalled).plugins).toEqual({})
+    expect(readJson(f.files.kimi)).toEqual({ mcpServers: {} })
+    expect(readFileSync(f.files.kimiConfig, "utf8")).toBe(KIMI_CONFIG)
+    expect(text).toContain("kimi: removed in ~/.kimi-code/mcp.json")
     expect(text).toContain("claude: removed (claude mcp get scp)")
     expect(text).toContain("muse: removed in ~/.config/muse/settings.json")
     expect(text).toContain("muse hooks: removed (muse plugins list)")
@@ -1431,27 +1462,32 @@ describe("native setup hooks", () => {
       const codex = readJson(hooks.codex).hooks.Stop[0].hooks[0].command as string
       const agy = readJson(hooks.agy).scp.PreInvocation[0].command as string
       const muse = readJson(join(f.home, ".config/scp/muse-plugin/.muse-plugin/plugin.json")).capabilities.hooks[1].command as string[]
+      const kimi = (kimiHooks(readFileSync(f.files.kimiConfig, "utf8"))[1] as { command: string }).command
       const shells = ["/bin/sh", ...["/bin/bash", "/bin/zsh"].filter((shell) => existsSync(shell))]
       const env = { ...f.env, PATH: `${dirname(f.swarm)}:${f.env.PATH}` }
       const runAll = () => {
-        for (const shell of shells) for (const command of [claude, codex, agy]) expect(spawnSync(shell, ["-c", command], { input: "{}", env }).status).toBe(0)
+        for (const shell of shells) for (const command of [claude, codex, agy, kimi]) expect(spawnSync(shell, ["-c", command], { input: "{}", env }).status).toBe(0)
         expect(spawnSync(muse[0]!, muse.slice(1), { input: "{}", env }).status).toBe(0)
         const lines = readFileSync(ran, "utf8").split("\n").filter(Boolean)
         writeFileSync(ran, "")
         return lines
       }
       const present = runAll()
-      expect(present).toHaveLength(shells.length * 3 + 1)
+      expect(present).toHaveLength(shells.length * 4 + 1)
       expect(present.every((line) => line.startsWith("native "))).toBe(true)
       renameSync(bin, `${bin}.moved`)
       const gone = runAll()
-      expect(gone).toEqual([...shells.flatMap(() => ["hook claude ", "hook codex --push-wait 600 ", "hook agy PreInvocation "]), "hook muse UserPromptSubmit "])
+      expect(gone).toEqual([
+        ...shells.flatMap(() => ["hook claude ", "hook codex --push-wait 600 ", "hook agy PreInvocation ", "hook kimi "]),
+        "hook muse UserPromptSubmit ",
+      ])
       expect(goneHookClients(f.env, join(f.home, "work")).map((client) => [client.harness, client.guarded])).toEqual([
         ["claude", true],
         ["codex", true],
         ["opencode", true],
         ["agy", true],
         ["muse", true],
+        ["kimi", true],
       ])
       const plan = setup(f).text
       expect(plan).toContain(`~/.claude/settings.json runs the native hook client ~/${dir}/scp-hook, which is gone: its hooks run through Node`)

@@ -1165,7 +1165,7 @@ for (const mode of hookModes)
         broker.core.disconnect(peer)
       })
 
-      test("each harness gets its own reply shape: Grok after tools only, Codex and Muse as Claude Code, agy before model calls", async () => {
+      test("each harness gets its own reply shape: Grok after tools only, Codex and Muse as Claude Code, agy before model calls, Kimi with prompts and a denied stop", async () => {
         const grok = { SCP_DIR: dir, SCP_SESSION: "inject-grok", GROK_SESSION_ID: "g", SCP_NAME: "inject-grok" }
         await hook(["claude"], { hook_event_name: "SessionStart", cwd: project }, grok)
         sendTo("inject-grok", "for grok")
@@ -1212,6 +1212,23 @@ for (const mode of hookModes)
         expect(held).toEqual({
           decision: "continue",
           reason: "You have 2 unread relay messages; call relay_inbox, or run swarm inbox from a shell, to read them.",
+        })
+        const kimi = { SCP_DIR: dir, SCP_SESSION: "inject-kimi", SCP_NAME: "inject-kimi" }
+        const turn = { session_id: "session_k1", client_type: "kimi_code_cli", cwd: project }
+        await hook(["kimi"], { ...turn, hook_event_name: "SessionStart", source: "startup" }, kimi)
+        sendTo("inject-kimi", "for kimi")
+        const tool = { ...turn, hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "ls" } }
+        expect(await hook(["kimi"], tool, kimi)).toMatchObject({ stdout: "", code: 0 })
+        const prompted = await hook(["kimi"], { ...turn, hook_event_name: "UserPromptSubmit", prompt: [{ type: "text", text: "go" }] }, kimi)
+        expect(json(prompted.stdout).hookSpecificOutput!.additionalContext).toContain("for kimi")
+        sendTo("inject-kimi", "KIMI-BODY")
+        const stop = { ...turn, hook_event_name: "Stop" }
+        expect(await hook(["kimi", BLOCK_STOP], { ...stop, stop_hook_active: true }, kimi)).toMatchObject({ stdout: "", code: 0 })
+        expect(JSON.parse((await hook(["kimi", BLOCK_STOP], { ...stop, stop_hook_active: false }, kimi)).stdout)).toEqual({
+          hookSpecificOutput: {
+            permissionDecision: "deny",
+            permissionDecisionReason: "You have 1 unread relay message; call relay_inbox, or run swarm inbox from a shell, to read it.",
+          },
         })
       })
 

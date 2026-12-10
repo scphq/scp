@@ -33,14 +33,17 @@ import {
   hasOurHooks,
   type HookLaunch,
   hookEntries,
+  kimiHookRules,
   mergeHooks,
   musePlugin,
   opencodePlugin,
+  ours,
   shellQuote,
 } from "./hooks"
 import { goneClientLine, goneClients, hooksTarget } from "./install"
 import { gitToplevel } from "./identity"
 import { type Mount, type NativeMode, mountMode, mountVars, mountWith, nativeAsked, nativeHook, nativeMode, nativeSwarm, pinMode } from "./native"
+import { kimiHooks, kimiHooksToml } from "./kimi"
 import { launcher } from "./launcher"
 import { coworkSetup } from "./cowork"
 import { CLAUDE_DESKTOP_HELP, claudeDesktopSetup, parseClaudeDesktopArgs } from "./mcpb"
@@ -49,16 +52,16 @@ import { type JoinMode, setJoinMode } from "./relay"
 type Env = Record<string, string | undefined>
 type Json = Record<string, unknown>
 
-export const SETUP_HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy"] as const
+export const SETUP_HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"] as const
 export type SetupHarness = (typeof SETUP_HARNESSES)[number]
-type Hooked = "claude" | "codex" | "opencode" | "agy" | "muse"
+type Hooked = "claude" | "codex" | "opencode" | "agy" | "muse" | "kimi"
 
 const SERVER = "scp"
-const HOOKED = new Set<SetupHarness>(["claude", "codex", "opencode", "agy", "muse"])
+const HOOKED = new Set<SetupHarness>(["claude", "codex", "opencode", "agy", "muse", "kimi"])
 const VERIFY_TIMEOUT_MS = 60_000
 
 export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join auto|manual] [--undo] [--bin PATH] [--harness H] [--engine auto|ts|native]
-  mounts the relay MCP shim in every installed harness (claude, codex, opencode, grok, muse, agy) at user scope, running
+  mounts the relay MCP shim in every installed harness (claude, codex, opencode, grok, muse, agy, kimi) at user scope, running
   the ${CLI_NAME} PATH finds (by that path) or --bin, and installs the relay hooks at user scope (Muse's as a plugin). Prints
   the plan; --write applies it (each file backed up next to itself as <file>.bak-<time>, its mode kept), then checks
   each harness's own MCP listing. Rerunning changes nothing.
@@ -90,6 +93,7 @@ const KNOWN: Record<SetupHarness, string[]> = {
   grok: [".grok/bin/grok", ".local/bin/grok"],
   muse: [".local/bin/muse"],
   agy: [".local/bin/agy"],
+  kimi: [".kimi-code/bin/kimi", ".local/bin/kimi"],
 }
 
 export interface RunResult {
@@ -188,6 +192,8 @@ export function mcpFile(harness: SetupHarness, env: Env): string {
       return join(configHome(env), "muse", "settings.json")
     case "agy":
       return join(home(env), ".gemini", "config", "mcp_config.json")
+    case "kimi":
+      return join(kimiHome(env), "mcp.json")
     case "opencode": {
       const dir = join(configHome(env), "opencode")
       const files = ["opencode.json", "opencode.jsonc", "config.json"].map((name) => join(dir, name)).filter((file) => existsSync(file))
@@ -203,6 +209,11 @@ export function mcpFile(harness: SetupHarness, env: Env): string {
       return unreadable ?? mounted ?? files[0] ?? join(dir, "opencode.json")
     }
   }
+}
+
+/** Kimi's data directory, which holds its config.toml and mcp.json */
+export function kimiHome(env: Env): string {
+  return env.KIMI_CODE_HOME || join(home(env), ".kimi-code")
 }
 
 export function agySettingsFile(env: Env): string {
@@ -252,6 +263,9 @@ function entryEnabled(harness: SetupHarness, entry: Json): boolean {
   if (harness === "agy") return entry.disabled !== true
   return entry.enabled !== false
 }
+
+/** the harnesses whose mount setup writes into their file itself, since they have no `mcp add` */
+const FILE_MOUNTED = new Set<SetupHarness>(["opencode", "muse", "kimi"])
 
 /** the type a local mount has in harnesses whose entries carry one */
 const LOCAL_TYPE: Partial<Record<SetupHarness, string>> = { claude: "stdio", opencode: "local", muse: "stdio" }
@@ -619,7 +633,7 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
   const cli = ctx.found.get(harness)!
   const file = mcpFile(harness, ctx.env)
   const { argv } = mount
-  const blocked = linkProblem(file, harness !== "opencode" && harness !== "muse")
+  const blocked = linkProblem(file, !FILE_MOUNTED.has(harness))
   if (blocked) {
     problem(plan, harness, `mcp: skipped, ${blocked}`)
     return
@@ -702,13 +716,16 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
       return
     }
     case "opencode":
-    case "muse": {
+    case "muse":
+    case "kimi": {
       const key = harness === "opencode" ? "mcp" : "mcpServers"
       const fresh: Json =
         harness === "opencode"
           ? { type: "local", command: argv, enabled: true, ...withVars }
-          : { type: "stdio", command: argv[0], args: argv.slice(1), mode: "optional", ...withVars }
-      const type = entry && entry.type !== LOCAL_TYPE[harness] ? { type: LOCAL_TYPE[harness] } : {}
+          : harness === "kimi"
+            ? { command: argv[0], args: argv.slice(1), deferred: false, ...withVars }
+            : { type: "stdio", command: argv[0], args: argv.slice(1), mode: "optional", ...withVars }
+      const type = entry && LOCAL_TYPE[harness] && entry.type !== LOCAL_TYPE[harness] ? { type: LOCAL_TYPE[harness] } : {}
       const changed: Json =
         harness === "opencode"
           ? { ...type, command: argv, enabled: true, ...withVars }
@@ -725,7 +742,8 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
             if (!isObject(table)) throw new Error(`its ${key} key is not an object`)
             const existing = table[SERVER]
             value = isObject(existing) ? { ...withoutRemote(existing), ...changed } : fresh
-            const base = Object.keys(config).length ? config : harness === "opencode" ? { $schema: "https://opencode.ai/config.json" } : { schema_version: 1 }
+            const base =
+              Object.keys(config).length || harness === "kimi" ? config : harness === "opencode" ? { $schema: "https://opencode.ai/config.json" } : { schema_version: 1 }
             return { ...base, [key]: { ...table, [SERVER]: value } }
           },
           now,
@@ -815,6 +833,7 @@ export function hookContent(kind: Hooked, existing: string | undefined, blockSto
   const options = { blockStop, ...launch }
   if (kind === "opencode") return opencodePlugin(options)
   if (kind === "muse") return `${JSON.stringify(musePlugin(options), null, 2)}\n`
+  if (kind === "kimi") return kimiHooksToml(existing, kimiHookRules(options), launcherPrefixes(launch)).text
   const settings = existing === undefined ? {} : (JSON.parse(existing) as unknown)
   if (kind === "agy") {
     if (!isObject(settings)) throw new Error("not a JSON object")
@@ -838,6 +857,7 @@ function holdsStops(kind: Hooked, target: string): boolean {
     if (!existsSync(file)) return false
     const text = readFileSync(file, "utf8")
     if (kind === "opencode") return text.includes("const BLOCK_STOP = true")
+    if (kind === "kimi") return JSON.stringify(kimiHooks(text)).includes(` hook ${kind} ${BLOCK_STOP}`)
     const config = JSON.parse(text) as unknown
     if (!isObject(config)) return false
     if (kind === "muse") return JSON.stringify(config).includes(BLOCK_STOP)
@@ -854,6 +874,7 @@ function hasHooks(kind: Hooked, target: string, launch: HookLaunch): boolean {
     const file = resolved(target)
     if (!existsSync(file)) return false
     if (kind === "opencode" || kind === "muse") return true
+    if (kind === "kimi") return kimiHooks(readFileSync(file, "utf8")).some((rule) => ours(rule, launcherPrefixes(launch)))
     if (kind !== "agy") return hasOurHooks(file, launcherPrefixes(launch))
     return AGY_HOOK_SET in (readJson(file) ?? {})
   } catch {
@@ -1109,6 +1130,23 @@ function planUnhook(plan: Plan, harness: SetupHarness, kind: Hooked, file: strin
     })
     return
   }
+  if (kind === "kimi") {
+    const cut = () => kimiHooksToml(readFileSync(target, "utf8"), [], launcherPrefixes(ctxLaunch(ctx)))
+    let found: number
+    try {
+      found = cut().removed
+    } catch (error) {
+      problem(plan, harness, `hooks: skipped, ${file} is unreadable (${message(error)})`)
+      return
+    }
+    addStep(
+      plan,
+      found
+        ? { harness, label: "hooks", file, plan: [`remove the ${CLI_NAME} hooks from ${file}`], apply: () => writeFile(file, cut().text, now), manifest: forgotten }
+        : { ...gone, plan: [`forget ${file}, which has no ${CLI_NAME} hooks left`] },
+    )
+    return
+  }
   let edit: ReturnType<typeof jsonEdit>
   try {
     edit = jsonEdit(
@@ -1157,7 +1195,7 @@ function planUnmount(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     addStep(plan, { harness, label: "mcp", file, plan: [`forget ${SERVER} in ${file}, which is gone`], apply: () => undefined, manifest: forget(item) })
     return
   }
-  if (harness !== "opencode" && harness !== "muse" && !cli) {
+  if (!FILE_MOUNTED.has(harness) && !cli) {
     problem(plan, harness, `mcp: ${file} still mounts ${SERVER}, and ${harness} is not installed to remove it; remove it by hand`)
     return
   }
@@ -1217,7 +1255,7 @@ export function verifyMount(
       entry = mountedEntry(harness, mcpFile(harness, env))
     } catch {}
     const right = Boolean(entry) && (!want || entryRight(harness, entry!, want))
-    const where = `in ${mcpFile(harness, env)} (Muse has no MCP listing command)`
+    const where = `in ${mcpFile(harness, env)} (${harness === "kimi" ? "Kimi" : "Muse"} has no MCP listing command)`
     if (!expected) return { ok: !entry, line: `${entry ? "still configured" : "removed"} ${where}` }
     return { ok: right, line: `${right ? "configured" : entry ? "failed: a different scp is configured" : "failed: missing"} ${where}` }
   }
