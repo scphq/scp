@@ -1005,6 +1005,7 @@ impl Bridge {
         let Ok(world) = core.world().await else {
             return Vec::new();
         };
+        let now = now_ms();
         let mut views = Vec::new();
         for id in ids {
             let Ok(Some(row)) = core.by_id(&id).await else {
@@ -1016,12 +1017,18 @@ impl Bridge {
             let Ok(view) = core.view(&row).await else {
                 continue;
             };
-            let Ok(out) = core.outward(&world, &row, &view, self.config.redact).await else {
+            let Ok(mut out) = core.outward(&world, &row, &view, self.config.redact).await else {
                 continue;
             };
+            let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
             let mut link = self.link();
-            link.known
-                .insert(handle_in(view["address"].as_str().unwrap_or("")).to_owned());
+            if reachable(&view, now) {
+                link.known.insert(handle);
+            } else if link.known.remove(&handle) {
+                retire(&mut out);
+            } else {
+                continue;
+            }
             link.sent.insert(id, fingerprint(&out));
             drop(link);
             views.push(out);
@@ -1718,17 +1725,42 @@ impl Bridge {
                 at = get(key).1["parent"].as_str().and_then(index);
             }
         }
-        let mut known = HashSet::new();
+        let mut known_now = HashSet::new();
         for key in &kept {
-            known.insert(handle_in(get(*key).1["address"].as_str().unwrap_or("")).to_owned());
+            known_now.insert(handle_in(get(*key).1["address"].as_str().unwrap_or("")).to_owned());
         }
+        let listed: HashSet<&str> = rows
+            .iter()
+            .chain(all.iter())
+            .filter_map(|(_, v)| v["address"].as_str().map(handle_in))
+            .collect();
+        let mut left: Vec<(Row, Value)> = Vec::new();
+        for handle in known.iter().filter(|h| !listed.contains(h.as_str())) {
+            if let Some(found) = core
+                .local_row_at(&format!("local/{handle}"))
+                .await?
+                .filter(|(row, _)| core.mirrored(&self.config.mirror, row))
+            {
+                left.push(found);
+            }
+        }
+        let known = known_now;
         let kept: HashSet<(bool, usize)> = kept.into_iter().collect();
         let mut views = Vec::new();
         let mut prints = HashMap::new();
+        for (row, view) in &left {
+            let mut out = core.outward(&world, row, view, self.config.redact).await?;
+            retire(&mut out);
+            prints.insert(
+                text(row, "id").unwrap_or_default().to_owned(),
+                fingerprint(&out),
+            );
+            views.push(out);
+        }
         for key in sent {
             let (row, view) = get(key);
             let mut out = core.outward(&world, row, view, self.config.redact).await?;
-            if !kept.contains(&key) {
+            if !kept.contains(&key) || !reachable(view, now) {
                 retire(&mut out);
             }
             prints.insert(
@@ -1754,7 +1786,8 @@ impl Bridge {
         }
         let view = core.view(&row).await?;
         let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
-        let reach = reachable(&view, now_ms());
+        let now = now_ms();
+        let reach = reachable(&view, now);
         {
             let mut link = self.link();
             if reach {
@@ -1793,7 +1826,7 @@ impl Bridge {
         let mut out = Vec::new();
         for (row, view) in &chain {
             let mut wire = core.outward(&world, row, view, self.config.redact).await?;
-            if !reach {
+            if !reachable(view, now) {
                 retire(&mut wire);
             }
             self.link().sent.insert(
@@ -1969,6 +2002,40 @@ impl Bridge {
         let (Ok(rows), Ok(world)) = (guard.local_rows(false).await, guard.world().await) else {
             return;
         };
+        let now = now_ms();
+        let listed: HashSet<String> = rows
+            .iter()
+            .filter_map(|(_, v)| v["address"].as_str().map(|a| handle_in(a).to_owned()))
+            .collect();
+        let left: Vec<String> = self
+            .link()
+            .known
+            .iter()
+            .filter(|h| !listed.contains(h.as_str()))
+            .cloned()
+            .collect();
+        for handle in left {
+            let Ok(Some((row, view))) = guard.local_row_at(&format!("local/{handle}")).await else {
+                continue;
+            };
+            if !guard.mirrored(&self.config.mirror, &row) || reachable(&view, now) {
+                continue;
+            }
+            let Ok(mut out) = guard.outward(&world, &row, &view, self.config.redact).await else {
+                continue;
+            };
+            retire(&mut out);
+            let id = text(&row, "id").unwrap_or_default().to_owned();
+            let print = fingerprint(&out);
+            let resend = {
+                let mut link = self.link();
+                link.known.remove(&handle);
+                link.sent.insert(id, print.clone()) != Some(print)
+            };
+            if resend {
+                self.fire_and_forget("mirror", json!({"endpoints": [out], "full": false}));
+            }
+        }
         for (row, view) in rows {
             if !guard.mirrored(&self.config.mirror, &row) {
                 continue;
@@ -1983,9 +2050,9 @@ impl Bridge {
                 let link = self.link();
                 match link.sent.get(&id) {
                     Some(sent) => {
-                        *sent != print || reachable(&view, now_ms()) && !link.known.contains(known)
+                        *sent != print || reachable(&view, now) != link.known.contains(known)
                     }
-                    None => reachable(&view, now_ms()) || link.known.contains(known),
+                    None => reachable(&view, now) || link.known.contains(known),
                 }
             };
             if !moved {
@@ -2575,6 +2642,120 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.data.map(|d| d.code), Some(ErrorCode::TooLarge));
+    }
+
+    async fn insert_agent(core: &Core, handle: &str, active: i64, asleep: bool, parent: Option<&str>) {
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, harness, created_at, last_seen, connections, hibernate, parent) VALUES (?, ?, 'agent', 'claude-code', ?, ?, ?, ?, ?)",
+                &[
+                    crate::store::SqlValue::Text(handle.into()),
+                    crate::store::SqlValue::Text(handle.into()),
+                    crate::store::SqlValue::Int(active),
+                    crate::store::SqlValue::Int(active),
+                    crate::store::SqlValue::Int(i64::from(!asleep)),
+                    if asleep { crate::store::SqlValue::Text("vm".into()) } else { crate::store::SqlValue::Null },
+                    parent.map_or(crate::store::SqlValue::Null, |p| crate::store::SqlValue::Text(p.into())),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    fn linked(bridge: &Arc<Bridge>, known: &[&str]) -> mpsc::UnboundedReceiver<Message> {
+        let (writer, sent) = mpsc::unbounded_channel();
+        let mut link = bridge.link();
+        link.writer = Some(writer);
+        link.connected = true;
+        link.ready = true;
+        link.known = known.iter().map(|h| (*h).to_owned()).collect();
+        sent
+    }
+
+    async fn mirrored(sent: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Value> {
+        let mut views = Vec::new();
+        while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(300), sent.recv()).await {
+            let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if frame["method"] == "mirror" {
+                views.extend(
+                    frame["params"]["endpoints"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| v["kind"] == "agent")
+                        .cloned(),
+                );
+            }
+        }
+        views
+    }
+
+    const OLD: i64 = 2 * WAKEABLE_MIRROR_MS;
+
+    #[tokio::test]
+    async fn the_hibernate_barrier_sends_a_sleeper_asleep_for_over_a_day_offline_once_and_never_hibernated() {
+        let mut core = core().await;
+        insert_agent(&core, "napper", now_ms() - OLD, true, None).await;
+        insert_agent(&core, "dozer", now_ms() - OLD, true, None).await;
+        let bridge = Bridge::attach(BridgeConfig::new("http://localhost:7", "laptop", None), &mut core);
+        let _sent = linked(&bridge, &["napper"]);
+        let views = bridge
+            .mirror_views(&core, vec!["napper".into(), "dozer".into()])
+            .await;
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["address"], "local/napper");
+        assert_eq!(views[0]["presence"], "offline");
+        assert!(!bridge.link().known.contains("napper"));
+        assert!(bridge.mirror_views(&core, vec!["napper".into()]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_sends_a_known_sleeper_that_aged_past_a_day_offline_once() {
+        let mut core = core().await;
+        insert_agent(&core, "napper", now_ms() - OLD, true, None).await;
+        let bridge = Bridge::attach(BridgeConfig::new("http://localhost:7", "laptop", None), &mut core);
+        let mut sent = linked(&bridge, &["napper"]);
+        let core: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
+        bridge.reconcile(&core).await;
+        let views = mirrored(&mut sent).await;
+        assert_eq!(views.len(), 1, "{views:?}");
+        assert_eq!(views[0]["address"], "local/napper");
+        assert_eq!(views[0]["presence"], "offline");
+        assert!(!bridge.link().known.contains("napper"));
+        bridge.reconcile(&core).await;
+        assert!(mirrored(&mut sent).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_full_mirror_retires_a_known_sleeper_past_a_day_and_sends_a_kept_parent_asleep_that_long_offline() {
+        let mut core = core().await;
+        insert_agent(&core, "napper", now_ms() - OLD, true, None).await;
+        insert_agent(&core, "lead", now_ms() - OLD, true, None).await;
+        insert_agent(&core, "app", now_ms(), false, Some("lead")).await;
+        let bridge = Bridge::attach(BridgeConfig::new("http://localhost:7", "laptop", None), &mut core);
+        let _sent = linked(&bridge, &["napper"]);
+        let frames = bridge.full_mirror(&mut core).await.unwrap();
+        let views: Vec<Value> = frames
+            .iter()
+            .flat_map(|f| f["endpoints"].as_array().cloned().unwrap_or_default())
+            .collect();
+        let at = |handle: &str| {
+            views
+                .iter()
+                .find(|v| v["address"] == format!("local/{handle}").as_str())
+                .map(|v| v["presence"].clone())
+        };
+        assert_eq!(
+            (at("napper"), at("lead"), at("app")),
+            (
+                Some(json!("offline")),
+                Some(json!("offline")),
+                Some(json!("online"))
+            ),
+            "{views:?}"
+        );
+        let known = bridge.link().known.clone();
+        assert!(known.contains("app") && known.contains("lead") && !known.contains("napper"));
     }
 
     #[test]

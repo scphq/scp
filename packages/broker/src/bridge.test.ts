@@ -715,6 +715,52 @@ describe("bridge", () => {
     expect(await waitFor(() => (on("fresh")?.presence === "offline" ? true : undefined), "the fresh sleeper offline on b")).toBe(true)
   })
 
+  test("a mirrored sleeper that ages past a day goes offline at the next expiry, hibernating it again does not bring it back, and mail mirrors it again", async () => {
+    const clock = { now: Date.now() }
+    const fake = hubServer()
+    const a = await machine(fake, "a", { now: () => clock.now })
+    const b = await machine(fake, "b", { token: OTHER_TOKEN })
+    const id = a.core.claim({ handle: "napper", harness: "claude-code" }).endpoint.id
+    a.core.disconnect(id)
+    a.core.brokerHibernate(id, { wake: "local-sleep" })
+    a.bridge!.changed(id)
+    const on = (handle: string) => b.core.remoteViews().find((v) => v.machine === "a" && v.address.endsWith(`/${handle}`))
+    expect((await waitFor(() => (on("napper")?.presence === "hibernated" ? on("napper") : undefined), "the sleeper on b")).presence).toBe("hibernated")
+    clock.now += WAKEABLE_MIRROR_MS + 2 * LIMITS.historicAfterS * 1000
+    a.bridge!.expire!()
+    expect(await waitFor(() => (on("napper")?.presence === "offline" ? true : undefined), "the aged sleeper offline on b")).toBe(true)
+    expect(await a.bridge!.mirrorNow!([id])).toBe(false)
+    await Bun.sleep(200)
+    expect(on("napper")?.presence).toBe("offline")
+    const human = a.core.list().find((v) => v.kind === "human")!
+    a.core.send(human.id, { to: "local/napper", body: "wake up" })
+    clock.now += 60_000
+    a.bridge!.expire!()
+    expect(await waitFor(() => (on("napper")?.presence === "hibernated" ? true : undefined), "the sleeper mirrored again on b")).toBe(true)
+  })
+
+  test("a parent kept for a live child is sent offline once it is itself asleep for over a day, in the full mirror and in deltas alike", async () => {
+    const clock = { now: Date.now() }
+    const fake = hubServer()
+    const a = await machine(fake, "a", { now: () => clock.now })
+    const b = await machine(fake, "b", { token: OTHER_TOKEN })
+    const lead = a.core.claim({ handle: "lead", harness: "claude-code" }).endpoint.id
+    a.core.disconnect(lead)
+    a.core.brokerHibernate(lead, { wake: "local-sleep" })
+    clock.now += WAKEABLE_MIRROR_MS + 2 * LIMITS.historicAfterS * 1000
+    await agent(a, "app")
+    a.core.adopt({ kind: "human", tty: true }, { endpoint: "app", parent: "lead" }, { tty: true })
+    const before = a.bridge!.status().since
+    fake.drop("ada", "a")
+    await waitFor(() => a.bridge!.status().since !== before && a.bridge!.status().connected, "a to relink")
+    const on = (handle: string) => b.core.remoteViews().find((v) => v.machine === "a" && v.address.endsWith(`/${handle}`))
+    expect(await waitFor(() => (on("app")?.parent_ep === "lead" ? on("app") : undefined), "a/app under a/lead on b")).toMatchObject({ depth: 1 })
+    expect(on("lead")?.presence).toBe("offline")
+    a.bridge!.changed(lead)
+    await Bun.sleep(200)
+    expect(on("lead")?.presence).toBe("offline")
+  })
+
   test("a historic agent is reachable while live, or while a message wakes it and it was active within a day", () => {
     const now = Date.now()
     const view = (extra: Partial<EndpointView>, ago: number) =>

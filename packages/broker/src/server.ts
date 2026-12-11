@@ -528,6 +528,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     for (const id of known.keys()) if (!live.has(id)) known.delete(id)
     for (const id of wakes.keys()) if (!live.has(id)) wakes.delete(id)
+    bridge?.expire?.()
   }, options.presenceEveryMs ?? PRESENCE_MS)
   const ownership = setInterval(() => {
     if (closing || ownsState()) return
