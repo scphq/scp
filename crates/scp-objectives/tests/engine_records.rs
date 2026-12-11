@@ -1904,3 +1904,209 @@ async fn removing_a_relation_records_unrelated_on_both_ends_each_redacted_for_it
         1
     );
 }
+
+fn with(view: &Value, key: &str, value: Value) -> Value {
+    let mut out = view.clone();
+    out[key] = value;
+    out
+}
+
+async fn listing(w: &World, caller: &scp_objectives::ObjCaller, kind: &str, item: &Value) -> Value {
+    let p = json!({"type": kind, "item": item["id"], "removed": true});
+    w.ok(caller, "obj_records", p).await
+}
+
+#[tokio::test]
+async fn records_removed_adds_an_items_removed_links_with_removed_at_and_their_entries() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let i = issue(&w, "i").await;
+    let mut links = Vec::new();
+    for n in 1..=3 {
+        w.advance(1);
+        let mut p = json!({"type": "link", "item": i["id"], "url": format!("https://x.test/{n}")});
+        if n == 2 {
+            p["external"] = json!({"tracker": {"id": "att-2"}});
+        }
+        links.push(w.ok(&h, "obj_put", p).await);
+    }
+    let (first, gone, last) = (&links[0], &links[1], &links[2]);
+    w.advance(1000);
+    let removed_at = json!(iso_ms(START + 1003));
+    w.ok(&h, "obj_rm", json!({"type": "link", "id": gone["id"]}))
+        .await;
+
+    let live = json!({"type": "link", "item": i["id"]});
+    let plain = w.ok(&h, "obj_records", live.clone()).await;
+    assert_eq!(plain["records"], json!([first, last]));
+    assert_eq!(
+        plain.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["records", "cursor", "principals"]
+    );
+
+    let all = listing(&w, &h, "link", &i).await;
+    assert_eq!(
+        all["records"],
+        json!([first, with(gone, "removed_at", removed_at.clone()), last])
+    );
+    assert_eq!(all["removed"], true);
+    assert!(all["records"][0].get("removed_at").is_none());
+
+    let mut ids = Vec::new();
+    let mut cursor = Value::Null;
+    loop {
+        let mut p = json!({"type": "link", "item": i["id"], "removed": true, "limit": 1});
+        if !cursor.is_null() {
+            p["cursor"] = cursor.clone();
+        }
+        let page = w.ok(&h, "obj_records", p).await;
+        assert_eq!(page["records"].as_array().unwrap().len(), 1);
+        ids.push(page["records"][0]["id"].clone());
+        cursor = page["cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(
+        ids,
+        [first["id"].clone(), gone["id"].clone(), last["id"].clone()]
+    );
+
+    let entry = json!({"tracker": {"id": "att-9", "synced_version": "7"}});
+    let p = json!({"type": "link", "id": gone["id"], "external": entry});
+    w.ok(&h, "obj_put", p).await;
+    let after = listing(&w, &h, "link", &i).await["records"][1].clone();
+    assert_eq!(after["id"], gone["id"]);
+    assert_eq!(after["removed_at"], removed_at);
+    assert_eq!(after["external"], entry);
+    let plain = w.ok(&h, "obj_records", live).await;
+    assert_eq!(plain["records"], json!([first, last]));
+
+    let again = json!({"type": "link", "item": i["id"], "url": "https://x.test/2"});
+    w.ok(&h, "obj_put", again).await;
+    let restored = listing(&w, &h, "link", &i).await["records"][1].clone();
+    assert_eq!(restored["id"], gone["id"]);
+    assert!(restored.get("removed_at").is_none());
+}
+
+#[tokio::test]
+async fn records_removed_lists_a_removed_relation_from_either_end_and_hides_a_hidden_end() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    w.ok(
+        &h,
+        "obj_space_create",
+        json!({"slug": "priv", "key": "PRV"}),
+    )
+    .await;
+    let member = w.agent("ep_a");
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_a", "role": "member"}),
+    )
+    .await;
+    let a = issue(&w, "a").await;
+    let b = issue(&w, "b").await;
+    let c = issue(&w, "c").await;
+    let hidden = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "priv", "kind": "issue", "title": "h"}),
+        )
+        .await;
+    let entry = json!({"tracker": {"id": "rel-1"}});
+    let p = json!({"type": "relation", "item": a["id"], "relation": "blocks", "to": b["id"], "external": entry});
+    let blocks = w.ok(&h, "obj_put", p).await;
+    w.advance(1);
+    let p = json!({"type": "relation", "item": a["id"], "relation": "related", "to": c["id"]});
+    let related = w.ok(&h, "obj_put", p).await;
+    w.advance(1);
+    let p = json!({"type": "relation", "item": a["id"], "relation": "related", "to": hidden["id"]});
+    let secret = w.ok(&h, "obj_put", p).await;
+    w.advance(1000);
+    let removed_at = json!(iso_ms(START + 1002));
+    for rel in [&blocks, &secret] {
+        w.ok(&h, "obj_rm", json!({"type": "relation", "id": rel["id"]}))
+            .await;
+    }
+
+    let live = json!({"type": "relation", "item": a["id"]});
+    let plain = w.ok(&h, "obj_records", live).await;
+    assert_eq!(plain["records"], json!([related]));
+    let live = json!({"type": "relation", "item": b["id"]});
+    let plain = w.ok(&h, "obj_records", live).await;
+    assert_eq!(plain["records"], json!([]));
+
+    let gone = with(&blocks, "removed_at", removed_at.clone());
+    let from_a = listing(&w, &h, "relation", &a).await;
+    assert_eq!(from_a["removed"], true);
+    assert_eq!(
+        from_a["records"],
+        json!([
+            gone,
+            related,
+            with(&secret, "removed_at", removed_at.clone())
+        ])
+    );
+    let from_b = listing(&w, &h, "relation", &b).await;
+    assert_eq!(
+        from_b["records"],
+        json!([with(&gone, "relation", json!("blocked_by"))])
+    );
+    assert_eq!(from_b["records"][0]["external"], entry);
+
+    let seen = listing(&w, &member, "relation", &a).await;
+    let ids: Vec<&Value> = seen["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["id"])
+        .collect();
+    assert_eq!(ids, [&blocks["id"], &related["id"]]);
+
+    let entry = json!({"tracker": {"id": "rel-2"}});
+    let p = json!({"type": "relation", "id": blocks["id"], "external": entry});
+    w.ok(&h, "obj_put", p).await;
+    let after = listing(&w, &h, "relation", &b).await["records"][0].clone();
+    assert_eq!(after["id"], blocks["id"]);
+    assert_eq!(after["removed_at"], removed_at);
+    assert_eq!(after["external"], entry);
+}
+
+#[tokio::test]
+async fn records_refuse_removed_for_any_value_but_true_and_any_type_but_link_and_relation() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let i = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "p"}),
+        )
+        .await;
+    let refused = "removed is true, with type link or relation";
+    for removed in [
+        json!(false),
+        json!(null),
+        json!(1),
+        json!("true"),
+        json!({}),
+    ] {
+        for kind in ["link", "relation"] {
+            let p = json!({"type": kind, "item": i["id"], "removed": removed});
+            assert_eq!(message(&w, &h, "obj_records", p).await, refused);
+        }
+    }
+    for kind in ["comment", "milestone", "update"] {
+        let p = json!({"type": kind, "item": i["id"], "removed": true});
+        assert_eq!(message(&w, &h, "obj_records", p).await, refused);
+    }
+    for kind in ["state", "label", "cycle", "view", "template"] {
+        let p = json!({"type": kind, "space": "scp", "removed": true});
+        assert_eq!(message(&w, &h, "obj_records", p).await, refused);
+    }
+    let p = json!({"type": "link", "item": "SCP-404", "removed": false});
+    assert_eq!(w.code(&h, "obj_records", p).await, "invalid_params");
+}

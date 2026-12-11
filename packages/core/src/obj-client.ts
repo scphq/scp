@@ -205,8 +205,18 @@ export class ObjectivesClient {
   rm(type: ObjRecordType, id: string, options: { space?: string; move_to?: string } = {}) {
     return this.call<{ removed: true }>("obj_rm", { type, id, ...options })
   }
-  records(type: ObjRecordType, container: { space?: string | null; item?: string }, page: { cursor?: string | null; limit?: number } = {}) {
-    return this.call<{ records: ObjRecord[]; cursor: string | null; principals: ObjPrincipals }>("obj_records", { type, ...container, ...page })
+  /** `removed` adds the removed links or relations of an item, each with `removed_at`; an answer without `removed: true` is from a server that predates the option */
+  records(
+    type: ObjRecordType,
+    container: { space?: string | null; item?: string },
+    { removed, ...page }: { cursor?: string | null; limit?: number; removed?: boolean } = {},
+  ) {
+    return this.call<{ records: ObjRecord[]; cursor: string | null; principals: ObjPrincipals; removed?: true }>("obj_records", {
+      type,
+      ...container,
+      ...page,
+      ...(removed ? { removed: true } : {}),
+    })
   }
   states(space: string) {
     return this.records("state", { space }) as Promise<{ records: ObjState[] & ObjRecord[]; cursor: null; principals: ObjPrincipals }>

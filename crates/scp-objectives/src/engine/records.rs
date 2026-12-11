@@ -741,6 +741,11 @@ impl Objectives {
 
     async fn records_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let kind = record_type(p)?;
+        let removed = p.get("removed").is_some();
+        let listed = matches!(kind, ObjRecordType::Link | ObjRecordType::Relation);
+        if removed && !(listed && p.get("removed") == Some(&Value::Bool(true))) {
+            return Err(invalid("removed is true, with type link or relation"));
+        }
         let max = self.limits.obj_page_max;
         let limit = match p.get("limit") {
             None => (max as f64).min(50.0),
@@ -835,10 +840,15 @@ impl Objectives {
                         let keyset = keyset
                             .replace("created_at", "r.created_at")
                             .replace("id >", "r.id >");
+                        let live = if removed {
+                            ""
+                        } else {
+                            " AND r.removed_at IS NULL"
+                        };
                         let rows = fetch(
                             format!(
                                 "SELECT r.* FROM obj_relations r JOIN obj_items o ON o.id = CASE WHEN r.src = ? THEN r.dst ELSE r.src END
-           WHERE (r.src = ? OR r.dst = ?) AND r.removed_at IS NULL AND o.space IN (SELECT value FROM json_each(?))
+           WHERE (r.src = ? OR r.dst = ?){live} AND o.space IN (SELECT value FROM json_each(?))
            {keyset} ORDER BY r.created_at, r.id LIMIT ?"
                             ),
                             vec![
@@ -860,12 +870,21 @@ impl Objectives {
                             .map_or(Value::Null, |l| cursor_of(more, l.created_at.into(), &l.id));
                         for r in &list {
                             principals.insert(r.created_by.clone());
-                            records.push(self.relation_view(r, Some(&item.id)).await?);
+                            let mut view = self.relation_view(r, Some(&item.id)).await?;
+                            if let Some(at) = r.removed_at {
+                                view["removed_at"] = iso_ms(at).into();
+                            }
+                            records.push(view);
                         }
                     }
                     _ => {
+                        let live = if removed {
+                            ""
+                        } else {
+                            " AND removed_at IS NULL"
+                        };
                         let rows = fetch(
-                            format!("SELECT * FROM obj_links WHERE item = ? AND removed_at IS NULL {keyset} ORDER BY created_at, id LIMIT ?"),
+                            format!("SELECT * FROM obj_links WHERE item = ?{live} {keyset} ORDER BY created_at, id LIMIT ?"),
                             vec![item.id.clone().into()],
                         )
                         .await?;
@@ -878,17 +897,24 @@ impl Objectives {
                         cursor = list
                             .last()
                             .map_or(Value::Null, |l| cursor_of(more, l.created_at.into(), &l.id));
-                        for r in &list {
+                        for (r, row) in list.iter().zip(&rows) {
                             principals.insert(r.created_by.clone());
-                            records.push(self.link_view(r)?);
+                            let mut view = self.link_view(r)?;
+                            if let Some(at) = row.opt_int("removed_at")? {
+                                view["removed_at"] = iso_ms(at).into();
+                            }
+                            records.push(view);
                         }
                     }
                 }
                 let records = self.with_external(records, kind.as_str(), None).await?;
                 let principals = self.principal_map(principals).await?;
-                return Ok(
-                    json!({ "records": records, "cursor": cursor, "principals": principals }),
-                );
+                let mut out =
+                    json!({ "records": records, "cursor": cursor, "principals": principals });
+                if removed {
+                    out["removed"] = true.into();
+                }
+                return Ok(out);
             }
             _ => {}
         }
