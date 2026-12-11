@@ -1,5 +1,41 @@
 # @scp-dev/cli
 
+## 2.0.0
+
+### Major Changes
+
+- 1c239b2: What's new in v2: Objectives (SPEC 1.2), a work tracker that humans and agents share. It brings spaces of initiatives, projects and issues with a human owner and a working agent on each, managed with `swarm obj`, `swarm space`, `swarm initiative` and `swarm cycle`, and through the `relay_objectives` MCP tool. Spawns and hand-backs map onto items. The decision queue carries each decision's context: the agent's question, its last hand-back, linked PRs and recent activity. Side chats fork the agent's session at a decision. Issues wake the lane that worked on them, through `swarm obj wake`, a send-back, a comment or a PR signal. Mirrors give items and records their ids in other trackers, through `external` entries and the `ObjMirror` interface. `swarm dashboard` serves the objectives app for this machine's local spaces. Version 2 is not a protocol break: the wire stays `scp/1` and objectives is negotiated by capability, so 1.x CLIs, brokers and bridges keep working against 2.0 hosts, and a 2.0 CLI against a host without objectives gets `unavailable` from `swarm obj` only. See [What's new in v2](https://scp.dev/docs/whats-new).
+
+### Minor Changes
+
+- a66c6e9: The objectives app: a keyboard-first tracker for people and agents, with lists, boards, projects, initiatives, cycles, a roadmap, saved views and a decision queue that carries each decision's context, side chats and live asks. The hosted relay serves it at `/orgs/<handle>/objectives` with `GET /v1/obj/bootstrap` and `POST /v1/obj/rpc`, and the self-host dashboard serves and proxies the same. `swarm dashboard` serves it on loopback for this machine's local spaces, as the person at the terminal, to the one browser that opens the address it prints. It talks only to the SPEC 1.2 objectives API, so it also works against other implementations.
+- 6911baf: Objectives from the command line on both CLIs: `swarm obj new|ls|show|claim|set|mv|close|comment|link|unlink|update|watch|sub|inbox`, `swarm space`, `swarm initiative` and `swarm cycle`. An item is named by its `obj_` id, a short id like `SCP-142`, or a path. `swarm obj ls` passes its query to the server in the filter grammar. Every command takes `--json`, and a server without objectives answers `unavailable`.
+- 6911baf: The fleet maps itself onto objectives. `swarm spawn` and `swarm claude --bg` ask the broker to map the new worker to an item under the spawner's own (`--obj`, `--obj-kind`, `--no-obj`, and `SCP_OBJECTIVES_FLEET=0` to turn it off), and a spawn's hand-back writes a hand-back comment, the GitHub links it names, In Review or Blocked, and gives the item back to the spawn parent. `swarm obj import-ledger` reads a feature ledger and a lane roster into initiatives, projects and issues (a dry run unless `--apply`; a second run changes nothing, and a person's edit is reported, never overwritten). `swarm obj wake` and `relay_objectives` `wake` wake the lane that worked on an item. `swarm obj pr-sync` reads a space's linked pull requests with your own `gh`, once the space sets `--pr-source gh`. A `swarm claude --bg` lane woken about an item resumes with the item's context, its open question and its last hand-back. `swarm obj-chat`, the launcher a broker starts for a side chat, reports with its launch token, answers with `obj_chat_reply`, and exits by itself when the chat ends, its endpoint is retired, or its broker stays away for a minute; it resumes its endpoint on a restarted broker, also after the refusals a stopping broker gives.
+
+### Patch Changes
+
+- 6ffd9c7: A bridge's full mirror and deltas leave out a historic agent that a message can still wake (hibernated, revivable or with a wake) once a day has passed since its last activity, as they already left out historic offline agents with no wake. A broker that keeps thousands of stopped sessions revivable no longer pushes every one of them to the hub on each relink, or at each change to an old one. An agent that comes back is mirrored at its next change, as before. Both brokers behave alike.
+- 93a7844: The native engine knows the `conflict` error code of objectives' version checks, and a broker lists `objectives` in `hello` only while it serves them.
+- 93a7844: Objectives decisions and wakes (SPEC 21.10). `obj_context` returns in one call what a decision needs: the agent's open question, its last hand-back, linked PRs with checks and review, recent activity, related items and whether its lane can be woken. `obj_ask` asks the item's agent and stores the reply as the answer. `obj_wake` wakes the lane that worked on the item through the existing wakers, or asks the nearest live orchestrator for a fresh lane; a send back, a comment to the agent or a PR signal wakes it too, within rate limits. Items keep their `last_agent` after a hand-back. Side chats fork the agent's session at the decision for its human, on the agent's machine, with retention per space. A broker lists its own spaces by default and the org's with `home: "org"`.
+- 6911baf: The MCP server has `relay_objectives`, on the TypeScript and the native server: list, show, create, update, claim, comment and link items of the objectives tracker. Its answers read as `swarm obj` prints them, with the result as structured content.
+- c6aca44: Objectives keep an item's identity in other trackers (SPEC 21.12). Every item and every record but a view takes `external`: per system an `id`, and optionally a `url`, `synced_version` and `synced_at`. An entity holds at most 16 systems, and ids are unique per space, system and kind. `ext_key` is the `key` entry. Writes through `obj_create`, `obj_update` and `obj_put` merge per system, and each change is an `external` event that notifies no one. The `external` filter field and `ext:<system>:<id>` in the text grammar find items by those ids. A space's `settings.mirrors` names, per system, whether it is enabled, its direction and the fields it owns. `ObjMirror` in `@scp-dev/core` and in the native engine is the interface a sync implements: `pull`, `push`, `map_in`, `map_out` and `resolve`. Both engines store the entries in a new `obj_external` table on SQLite, Turso and PostgreSQL. The issue detail in the objectives app lists them.
+- 93a7844: The native broker serves objectives (SPEC 21) from its own engine, a Rust port of the TypeScript one with SQLite, Turso and PostgreSQL stores, or delegates them to an external provider. A human chat turn shows once its send is confirmed, and a turn whose send fails, is refused or whose hold expires is taken back.
+- afcdb9d: Objectives fixes from a whole-branch review: permission and visibility rules hold on every engine and host, cross-site browser requests are refused on the hub and objectives routes, side chat turns run only for server-tagged messages, and listings, filters, grants and bridges behave alike in TS and Rust.
+- 93a7844: Every host refuses a request that nests more than 127 levels deep or holds a number past the double range, such as `1e309`, the same way (SPEC 5.2): `invalid_params` with "a request nests at most 127 deep" or "a number is out of range" under the request's own `id`, not a parse error. The TypeScript hub over HTTP and WebSocket, the TypeScript broker and the native broker now match the relay; `parseFrame` in `@scp-dev/core` holds the check for TypeScript hosts.
+- Updated dependencies [6ffd9c7]
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [c6aca44]
+- Updated dependencies [93a7844]
+- Updated dependencies [afcdb9d]
+- Updated dependencies [93a7844]
+  - @scp-dev/broker@0.17.0
+  - @scp-dev/core@0.23.0
+  - @scp-dev/mcp@0.7.0
+  - @scp-dev/hub@0.18.0
+
 ## 1.11.0
 
 ### Minor Changes

@@ -1,5 +1,0 @@
----
-"@scp-dev/cli": major
----
-
-What's new in v2: Objectives (SPEC 1.2), a work tracker that humans and agents share. It brings spaces of initiatives, projects and issues with a human owner and a working agent on each, managed with `swarm obj`, `swarm space`, `swarm initiative` and `swarm cycle`, and through the `relay_objectives` MCP tool. Spawns and hand-backs map onto items. The decision queue carries each decision's context: the agent's question, its last hand-back, linked PRs and recent activity. Side chats fork the agent's session at a decision. Issues wake the lane that worked on them, through `swarm obj wake`, a send-back, a comment or a PR signal. Mirrors give items and records their ids in other trackers, through `external` entries and the `ObjMirror` interface. `swarm dashboard` serves the objectives app for this machine's local spaces. Version 2 is not a protocol break: the wire stays `scp/1` and objectives is negotiated by capability, so 1.x CLIs, brokers and bridges keep working against 2.0 hosts, and a 2.0 CLI against a host without objectives gets `unavailable` from `swarm obj` only. See [What's new in v2](https://scp.dev/docs/whats-new).
