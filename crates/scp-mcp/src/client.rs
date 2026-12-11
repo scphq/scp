@@ -1,7 +1,7 @@
 //! One NDJSON JSON-RPC connection to the local broker.
 
 use crate::tools::{get, js};
-use scp_core::protocol::{CLI_NAME, PROTOCOL};
+use scp_core::protocol::{CLI_NAME, PROTOCOL, broker_stopping};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -46,6 +46,11 @@ impl CallError {
 
     pub fn is_relay(&self) -> bool {
         matches!(self, CallError::Relay { .. })
+    }
+
+    /// whether this is a stopping broker's refusal, which a client takes as a lost connection
+    pub fn is_broker_stopping(&self) -> bool {
+        matches!(self, CallError::Relay { code, message, .. } if broker_stopping(code, message))
     }
 }
 

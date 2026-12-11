@@ -82,6 +82,16 @@ impl Stop {
             Stop::Late(message) => message,
         }
     }
+
+    /// whether it says no agent runs this shell: a refusal, or no broker. A stopping broker's refusal is a lost connection, which
+    /// says neither
+    fn quiet(&self) -> bool {
+        match self {
+            Stop::Call(error) if error.is_broker_stopping() => false,
+            Stop::Call(error) => error.is_relay() || no_broker(error),
+            Stop::Late(_) => false,
+        }
+    }
 }
 
 impl From<CallError> for Stop {
@@ -335,11 +345,7 @@ async fn caller_grant(
         Err(_) => Stop::Late(format!("no answer from the relay broker within {ms} ms")),
     };
     let known = caller.borrow().is_some();
-    let quiet = match &stopped {
-        Stop::Call(error) => error.is_relay() || no_broker(error),
-        Stop::Late(_) => false,
-    };
-    if !known && (!harnessed || quiet) {
+    if !known && (!harnessed || stopped.quiet()) {
         return None;
     }
     unlinked(stopped.message());
@@ -383,6 +389,16 @@ mod tests {
 
     fn words(list: &[&str]) -> Vec<String> {
         list.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_stopping_broker_does_not_say_that_no_agent_runs_this_shell() {
+        let refused = |message: &str| Stop::Call(CallError::relay("unauthorized", message));
+        assert!(refused("no endpoint").quiet());
+        assert!(!refused(scp_core::protocol::BROKER_STOPPING).quiet());
+        assert!(Stop::Call(CallError::Io("no relay broker at /s (ENOENT)".into())).quiet());
+        assert!(!Stop::Call(CallError::Io("socket closed".into())).quiet());
+        assert!(!Stop::Late("no answer".into()).quiet());
     }
 
     #[test]

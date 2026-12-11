@@ -250,7 +250,10 @@ fn a_send_on_a_stopping_hub_ends_with_its_window() {
     assert_eq!(send_limit(Some(until), Duration::ZERO, now), half);
     assert_eq!(send_limit(Some(until), SHUTDOWN_CLOSE, now), FRAME_SEND);
     let late = until + Duration::from_millis(1500);
-    assert_eq!(send_limit(Some(until), Duration::ZERO, late), Duration::ZERO);
+    assert_eq!(
+        send_limit(Some(until), Duration::ZERO, late),
+        Duration::ZERO
+    );
     assert_eq!(send_limit(Some(until), SHUTDOWN_CLOSE, late), half);
     assert_eq!(
         send_limit(Some(until), SHUTDOWN_CLOSE, until + SHUTDOWN_CLOSE),
