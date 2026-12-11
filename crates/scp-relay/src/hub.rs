@@ -1310,7 +1310,7 @@ impl Hub {
         if let Ok(sink) = result
             && let Ok(mut socket) = sink.reunite(stream)
         {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = tokio::time::timeout(self.close_left(), async {
                 if !read_failed && !peer_closed {
                     while let Some(incoming) = socket.next().await {
                         match incoming {
