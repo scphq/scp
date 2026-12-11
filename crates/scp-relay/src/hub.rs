@@ -36,8 +36,22 @@ pub struct Grant {
 }
 /// How long after a shutdown began the hub keeps sending a socket the frames queued for it, before the rollout notice.
 const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
+/// How long past its flush window a stopping hub may take to send a socket the rollout notice and the close frame. With the
+/// window it stays inside the time the process waits for its sockets.
+const SHUTDOWN_CLOSE: Duration = Duration::from_secs(2);
 /// How long one frame may take to reach a socket.
 const FRAME_SEND: Duration = Duration::from_secs(2);
+/// How long a send may take at `now`: `FRAME_SEND`, and on a hub that stops flushing at `flush_until` no longer than until `past`
+/// after that.
+fn send_limit(
+    flush_until: Option<tokio::time::Instant>,
+    past: Duration,
+    now: tokio::time::Instant,
+) -> Duration {
+    flush_until.map_or(FRAME_SEND, |until| {
+        FRAME_SEND.min((until + past).saturating_duration_since(now))
+    })
+}
 /// Bounded socket output handle. A full queue requests closure with 1013.
 #[derive(Clone)]
 pub struct SocketHandle {
@@ -1054,11 +1068,20 @@ impl Hub {
             .set(tokio::time::Instant::now() + SHUTDOWN_FLUSH);
         self.shutdown.send_replace(true);
     }
-    /// How long a stopping hub still sends queued frames.
-    fn flush_left(&self) -> Duration {
-        self.flush_until.get().map_or(Duration::ZERO, |until| {
-            until.saturating_duration_since(tokio::time::Instant::now())
-        })
+    /// How long a queued frame may take to reach a socket: no longer than a stopping hub's flush window lasts.
+    fn frame_left(&self) -> Duration {
+        self.send_left(Duration::ZERO)
+    }
+    /// How long a closing socket's notice or close frame may take.
+    fn close_left(&self) -> Duration {
+        self.send_left(SHUTDOWN_CLOSE)
+    }
+    fn send_left(&self, past: Duration) -> Duration {
+        send_limit(
+            self.flush_until.get().copied(),
+            past,
+            tokio::time::Instant::now(),
+        )
     }
     /// Whether a graceful shutdown has begun.
     pub fn stopping(&self) -> bool {
@@ -1116,16 +1139,13 @@ impl Hub {
         let mut shutdown = self.shutdown.subscribe();
         let draining = self.clone();
         let mut writer = tokio::spawn(async move {
-            loop {
-                let mut limit = FRAME_SEND;
+            'next: loop {
                 let output = tokio::select! { biased;
                     _ = shutdown.wait_for(|v| *v) => {
-                        let left = draining.flush_left();
                         let requested = closing.borrow().clone();
                         match (requested, rx.try_recv()) {
                             (Some(closure), _) => Some(Output::Close(closure)),
-                            (None, Ok(text)) if !left.is_zero() => {
-                                limit = limit.min(left);
+                            (None, Ok(text)) if !draining.frame_left().is_zero() => {
                                 Some(Output::Text(text))
                             }
                             _ => Some(Output::Close(draining.drain_closure())),
@@ -1147,8 +1167,12 @@ impl Hub {
                         let last = lines.pop().unwrap_or_default();
                         let mut sent = true;
                         for line in lines {
+                            let left = draining.frame_left();
+                            if left.is_zero() {
+                                continue 'next;
+                            }
                             if !matches!(
-                                tokio::time::timeout(limit, sink.send(Message::Text(line.into())))
+                                tokio::time::timeout(left, sink.send(Message::Text(line.into())))
                                     .await,
                                 Ok(Ok(()))
                             ) {
@@ -1166,7 +1190,7 @@ impl Hub {
                         if let Some(notification) = closure.notification
                             && !matches!(
                                 tokio::time::timeout(
-                                    Duration::from_secs(2),
+                                    draining.close_left(),
                                     sink.send(Message::Text(notification.into()))
                                 )
                                 .await,
@@ -1184,7 +1208,14 @@ impl Hub {
                         )
                     }
                 };
-                let limit = if terminal { FRAME_SEND } else { limit };
+                let limit = if terminal {
+                    draining.close_left()
+                } else {
+                    draining.frame_left()
+                };
+                if !terminal && limit.is_zero() {
+                    continue;
+                }
                 if !matches!(
                     tokio::time::timeout(limit, sink.send(message)).await,
                     Ok(Ok(()))

@@ -9,6 +9,7 @@ import { BrokerRunning, releaseBrokerLock, takeBrokerLock } from "./lock"
 import { LineReader, LineWriter } from "./ndjson"
 import { privateDir, socketPath } from "./paths"
 import { type Broker, type BrokerOptions, startBroker } from "./server"
+import { Conn } from "./socket"
 
 const TEST_RATES = {
   pairBurst: 20,
@@ -590,6 +591,30 @@ describe("broker, framing and connection limits", () => {
     b.socket.resume()
     expect(await b.until(() => b.state.closed)).toBe(true)
     expect(b.lines().map((reply) => reply.id)).toEqual([1])
+  }, 20_000)
+
+  test("a stop that fails part way still gives up the socket and the lock", async () => {
+    const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    const logged: string[] = []
+    const dir = join(root, "state")
+    const broker = await startBroker({
+      env: { XDG_CONFIG_HOME: join(root, "config") },
+      dir,
+      idleMs: 0,
+      policyPath: join(root, "none.json"),
+      log: (line) => logged.push(line),
+    })
+    await agent(broker, "a")
+    const finish = spyOn(Conn.prototype, "finish").mockImplementation(() => {
+      throw new Error("no finish")
+    })
+    cleanups.push(() => finish.mockRestore())
+    await broker.stop()
+    await broker.stopped
+    expect(logged).toEqual(["relay broker: the stop did not run to its end: no finish"])
+    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+    expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
   }, 20_000)
 
   test("a request line left unfinished does not end a connection a stop is still flushing", async () => {

@@ -94,15 +94,13 @@ async fn a_link_that_closed_or_went_stale_frees_its_slot() {
 
 type Client = WebSocketStream<tokio::io::DuplexStream>;
 
-/// A socket whose writer holds the answer to request 1, which the 64 byte transport does not take whole, with the answers to
-/// requests 2 to 8 waiting in its queue.
-async fn socket_with_queued_answers() -> (Arc<Hub>, Grant, Client, tokio::task::JoinHandle<()>) {
-    use futures_util::SinkExt;
+/// A socket the hub serves over a transport that holds 64 bytes.
+async fn served_socket() -> (Arc<Hub>, Grant, Client, tokio::task::JoinHandle<()>) {
     use tokio_tungstenite::tungstenite::protocol::Role;
     let (hub, g) = fixture().await;
     let (near, far) = tokio::io::duplex(64);
     let served = WebSocketStream::from_raw_socket(near, Role::Server, None).await;
-    let mut client = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
+    let client = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
     let request = crate::AuthRequest {
         method: axum::http::Method::GET,
         path: "/".into(),
@@ -118,6 +116,14 @@ async fn socket_with_queued_answers() -> (Arc<Hub>, Grant, Client, tokio::task::
         crate::AuthChain(Vec::new()),
         request,
     ));
+    (hub, g, client, serving)
+}
+
+/// A socket whose writer holds the answer to request 1, which the transport does not take whole, with the answers to requests 2
+/// to 8 waiting in its queue.
+async fn socket_with_queued_answers() -> (Arc<Hub>, Grant, Client, tokio::task::JoinHandle<()>) {
+    use futures_util::SinkExt;
+    let (hub, g, mut client, serving) = served_socket().await;
     for id in 1..=8 {
         let frame = json!({"jsonrpc":"2.0","id":id,"method":"whoami","params":{}});
         client
@@ -197,4 +203,58 @@ async fn a_stopping_hub_sends_nothing_more_to_a_socket_it_already_closed() {
     assert_eq!(answered, vec![1]);
     assert_eq!(notices, 0);
     assert_eq!(code, Some(4001));
+}
+
+#[tokio::test]
+async fn a_stopping_hub_cuts_a_batch_its_socket_takes_too_slowly() {
+    use futures_util::StreamExt;
+    let (hub, g, mut client, serving) = served_socket().await;
+    let account = hub.account(&g).await;
+    let mut socket = None;
+    for _ in 0..150 {
+        socket = account
+            .lock()
+            .await
+            .connections
+            .values()
+            .find_map(|c| c.socket.clone());
+        if socket.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(socket.unwrap().send_many(vec!["x".repeat(200); 5]));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    hub.shutdown();
+    let reading = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            if !matches!(client.next().await, Some(Ok(_))) {
+                break;
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .expect("the socket task ended inside the time the process waits for it")
+        .unwrap();
+    reading.abort();
+}
+
+#[test]
+fn a_send_on_a_stopping_hub_ends_with_its_window() {
+    let now = tokio::time::Instant::now();
+    assert_eq!(send_limit(None, Duration::ZERO, now), FRAME_SEND);
+    let until = now + Duration::from_millis(500);
+    let half = Duration::from_millis(500);
+    assert_eq!(send_limit(Some(until), Duration::ZERO, now), half);
+    assert_eq!(send_limit(Some(until), SHUTDOWN_CLOSE, now), FRAME_SEND);
+    let late = until + Duration::from_millis(1500);
+    assert_eq!(send_limit(Some(until), Duration::ZERO, late), Duration::ZERO);
+    assert_eq!(send_limit(Some(until), SHUTDOWN_CLOSE, late), half);
+    assert_eq!(
+        send_limit(Some(until), SHUTDOWN_CLOSE, until + SHUTDOWN_CLOSE),
+        Duration::ZERO
+    );
+    assert!(SHUTDOWN_FLUSH + SHUTDOWN_CLOSE < Duration::from_secs(5));
 }

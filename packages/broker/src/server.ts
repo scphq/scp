@@ -23,6 +23,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import {
   type Attachment,
   BROKER_CAPABILITIES,
+  BROKER_STOPPING,
   BROKER_WAKES,
   type Claim,
   CLI_NAME,
@@ -703,12 +704,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const tasks: Tasks = startTasks(options.tasks ?? [], {
     agents: () => core.localAgents(),
     hibernate(endpoint, provider, ref) {
-      if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+      if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       presenceChanged(core.brokerHibernate(endpoint, { wake: provider, ref }, configured))
       wakers?.kick(endpoint)
     },
     unhibernate(endpoint) {
-      if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+      if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       presenceChanged(core.brokerHibernate(endpoint, { wake: "none" }))
     },
     kick: (endpoint) => wakers?.kick(endpoint),
@@ -1074,7 +1075,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     let results = workerResults(result)
     while (gathering(result) && !s.data.closed && Date.now() < Math.min(quiet, cap)) {
       await waitFor(me, Math.min(quiet, cap) - Date.now(), s)
-      if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+      if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       result = core.stopWait(me, peek)
       if (workerResults(result) > results) {
         results = workerResults(result)
@@ -1215,7 +1216,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   function endpointOf(s: Conn<Connection>): string {
-    if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+    if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
     if (!s.data.endpoint)
       throw new RelayError("unauthorized", s.data.observer ? "this connection only observes: say hello as an agent or the human" : "call hello first")
     core.touch(s.data.endpoint)
@@ -1264,7 +1265,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       queue: [],
       queueHead: 0,
     }
-    const conn = { data: state, end: () => onClose(conn) } as Conn<Connection>
+    if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
+    const conn = { data: state, end: () => onClose(conn), finish: async () => onClose(conn) } as unknown as Conn<Connection>
     connections.add(conn)
     const table = new Map(params.procs.map((proc) => [proc.pid, proc.start]))
     const request = <T>(method: string, values: object = {}): Promise<T> => {
@@ -1437,7 +1439,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         broker: brokerInfo(),
       }
     }
-    if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+    if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
     if (options.hook && (method === "hook" || method === "hook_commit")) {
       if (!s.data.plainObserver) throw new RelayError("unauthorized", "hook requires a plain observer")
       s.data.hookCalls ??= new HookCalls(
@@ -1581,7 +1583,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         let page = read()
         while (!page.messages.length && !s.data.closed && Date.now() < deadline) {
           await waitFor(me, deadline - Date.now(), s)
-          if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+          if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           page = read()
         }
         const { messages } = page
@@ -1736,7 +1738,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         let result = core.inject(me, options)
         while (!result.offered.length && !s.data.closed && Date.now() < deadline) {
           await waitFor(me, deadline - Date.now(), s)
-          if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+          if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.inject(me, options)
         }
         return result
@@ -1751,7 +1753,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           !r.messages.length && !r.more && r.workers.length + r.starting > 0 && r.pushes_left > 0 && !r.prompted && !r.wakeable
         while (idle(result) && !s.data.closed && Date.now() < deadline) {
           await waitFor(me, Math.min(STOP_RECHECK_MS, deadline - Date.now()), s)
-          if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+          if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.stopWait(me, peek)
         }
         if (waitMs > 0) await gather(me, result, peek, s)
@@ -2807,7 +2809,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const deadline = Date.now() + ms
     const present = sent?.deliveries.filter((d) => !d.offline).map((d) => d.endpoint)
     for (;;) {
-      if (closing) throw new RelayError("unauthorized", "the relay broker is stopping")
+      if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       const reply = core.replyTo(me, request)
       if (reply) {
         core.ack(me, [reply.seq])
@@ -2825,38 +2827,55 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (stopping) return stopping
     stopping = (async () => {
       closing = true
-      stopProviderFrames?.()
-      if (principalTimer) clearInterval(principalTimer)
-      if (providerRetry) clearInterval(providerRetry)
-      clearInterval(sweeper)
-      clearInterval(presenceTimer)
-      clearInterval(ownership)
-      tasks.stop()
-      wakers?.stop()
-      await bridge?.stop()
-      if (idleTimer) clearTimeout(idleTimer)
-      for (const set of [...waiters.values()]) for (const fn of [...set]) fn()
-      const deadline = Date.now() + 2000
-      while (pending > 0 && Date.now() < deadline) await sleep(5)
-      await Promise.race([judge.settled(), sleep(Math.max(0, deadline - Date.now()))])
-      await Promise.all([...connections].map((s) => s.finish(() => flush(s), STOP_FLUSH_MS)))
-      // closing a listener unlinks its path, which another broker may own by now
-      if (ownsSocket()) {
-        listener.close()
-        try {
-          unlinkSync(socket)
-        } catch {}
-      } else listener.unref()
-      if (socket !== join(dir, "relay.sock")) {
-        try {
-          rmdirSync(dirname(socket))
-        } catch {}
+      try {
+        stopProviderFrames?.()
+        if (principalTimer) clearInterval(principalTimer)
+        if (providerRetry) clearInterval(providerRetry)
+        clearInterval(sweeper)
+        clearInterval(presenceTimer)
+        clearInterval(ownership)
+        tasks.stop()
+        wakers?.stop()
+        await bridge?.stop()
+        if (idleTimer) clearTimeout(idleTimer)
+        for (const set of [...waiters.values()]) for (const fn of [...set]) fn()
+        const deadline = Date.now() + 2000
+        while (pending > 0 && Date.now() < deadline) await sleep(5)
+        await Promise.race([judge.settled(), sleep(Math.max(0, deadline - Date.now()))])
+        await Promise.all([...connections].map((s) => s.finish(() => flush(s), STOP_FLUSH_MS)))
+      } catch (error) {
+        log(`relay broker: the stop did not run to its end: ${(error as Error).message}`)
+      } finally {
+        releaseState()
       }
-      db.close()
-      releaseBrokerLock(lock)
-      resolveStopped()
     })()
     return stopping
+  }
+
+  /** gives up the socket path, the database and the lock, each whatever became of the others */
+  function releaseState() {
+    const steps = [
+      () => {
+        // closing a listener unlinks its path, which another broker may own by now
+        if (ownsSocket()) {
+          listener.close()
+          try {
+            unlinkSync(socket)
+          } catch {}
+        } else listener.unref()
+      },
+      () => {
+        if (socket !== join(dir, "relay.sock")) rmdirSync(dirname(socket))
+      },
+      () => db.close(),
+      () => releaseBrokerLock(lock),
+    ]
+    for (const step of steps) {
+      try {
+        step()
+      } catch {}
+    }
+    resolveStopped()
   }
 
   activity()

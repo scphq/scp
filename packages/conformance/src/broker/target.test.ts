@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { waitFor } from "../targets";
 import { BrokerFixture } from "./suite";
@@ -37,6 +38,22 @@ test("stopping a broker that ignores SIGTERM fails, though the kill closes its c
     expect(await waiting).toBeInstanceOf(Error);
     await waitFor(() => a.closed && watcher.closed, "the killed broker's connections to close");
   } finally {
+    await target.dispose();
+  }
+}, 30_000);
+
+test("the kill leaves a process alone that the broker lock names but the engine did not start", async () => {
+  const target = new DeafTarget();
+  const bystander = Bun.spawn(["sleep", "30"]);
+  try {
+    await target.start();
+    writeFileSync(join(target.dir, "broker.lock"), `${bystander.pid}:0`);
+    await target.stop(100).catch(() => {});
+    await Bun.sleep(200);
+    expect(bystander.signalCode).toBeNull();
+    expect(bystander.exitCode).toBeNull();
+  } finally {
+    bystander.kill("SIGKILL");
     await target.dispose();
   }
 }, 30_000);

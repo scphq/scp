@@ -129,7 +129,7 @@ export class BrokerTarget {
   }
   /**
    * SIGTERM and wait for the broker to exit by itself with code 0; the relay directory stays. A broker still running after `waitMs`
-   * is killed, with the process its lock names when the engine runs it as a child, and that, a signal ending it or any other exit
+   * is killed, with the process its lock names when that is the engine's child, and that, a signal ending it or any other exit
    * code is an error. Concurrent calls share one stop.
    */
   stop(waitMs = STOP_WAIT_MS): Promise<void> {
@@ -139,8 +139,9 @@ export class BrokerTarget {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
       const timer = setTimeout(() => {
         const pid = lockPid(this.dir);
+        const own = pid !== undefined && pid !== child.pid && parentOf(pid) === child.pid;
         child.kill("SIGKILL");
-        if (pid !== undefined && pid !== child.pid) signal(pid, "SIGKILL");
+        if (own) signal(pid, "SIGKILL");
       }, waitMs);
       const code = await child.exited.finally(() => clearTimeout(timer));
       this.child = undefined;
@@ -172,6 +173,12 @@ function lockPid(dir: string): number | undefined {
   } catch {
     return undefined;
   }
+}
+
+function parentOf(pid: number): number | undefined {
+  const result = spawnSync("ps", ["-p", String(pid), "-o", "ppid="], { encoding: "utf8" });
+  const parent = Number(result.stdout.trim());
+  return result.status === 0 && Number.isInteger(parent) && parent > 0 ? parent : undefined;
 }
 
 function signal(pid: number, name: NodeJS.Signals) {
