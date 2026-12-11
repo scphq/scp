@@ -1,5 +1,11 @@
 # scp-relay
 
+## 2.0.0
+
+### Major Changes
+
+- What's new in v2: the self-hosted Rust relay serves Objectives (SPEC 1.2 section 21) for its orgs, released together with `@scp-dev/cli` 2.0.0. Members are principals (`mb_<member>`), a bridge forwards its machine's calls, and objectives messages reach only bridges that serve them. The relay answers `/v1/obj/rpc`, `/obj/rpc` and `/obj/bootstrap`, keeps one engine, gate and store per org (a PostgreSQL schema and advisory lock per org), stores external entries for mirrors in `obj_external`, and delivers its host reports from a durable outbox. Its dashboard serves the objectives app at `/orgs/<handle>/objectives`. Version 2 is not a protocol break: the wire stays `scp/1` and objectives is negotiated by capability, so 1.x CLIs and brokers keep working against it. The version moves from 0.7.0 to 2.0.0 so that the relay, its npm package, its images and the CLI share one major.
+
 ## 0.7.0
 
 ### Minor Changes
