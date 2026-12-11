@@ -16,6 +16,12 @@ export const DOCS: Doc[] = [
     description: "Install the swarm CLI, sign in, install the harness hooks and run a first swarm.",
   },
   {
+    slug: "whats-new",
+    file: "whats-new.md",
+    nav: "What's new in v2",
+    description: "Objectives, the decision queue, side chats, wakes through issues, mirrors and swarm dashboard, and how 2.0 stays compatible with 1.x.",
+  },
+  {
     slug: "ambient",
     file: "ambient.md",
     nav: "Ambient agents",
