@@ -568,10 +568,15 @@ pub(crate) fn js_words(text: &str) -> Vec<&str> {
     words
 }
 
-/// the executable's name from a ps command line, lowercased, without a login shell's `-`
+/// the executable's name from a ps command line, lowercased, without a login shell's `-`; npm's bun, `bun.exe` on every platform, reads as `bun`
 pub fn command(args: &str) -> String {
     let first = js_words(args)[0];
-    basename(first.strip_prefix('-').unwrap_or(first)).to_lowercase()
+    let name = basename(first.strip_prefix('-').unwrap_or(first)).to_lowercase();
+    if name == "bun.exe" {
+        "bun".to_string()
+    } else {
+        name
+    }
 }
 
 /// a name lowercased without its extension
@@ -1081,6 +1086,12 @@ mod tests {
             harness_of(Some("node /opt/codex/bin/codex.js exec")),
             Some("codex")
         );
+        assert_eq!(
+            harness_of(Some(
+                "/x/node_modules/bun/bin/bun.exe /opt/codex/bin/codex.js exec"
+            )),
+            Some("codex")
+        );
         assert_eq!(harness_of(Some("node /x/pi")), None);
         assert_eq!(harness_of(Some("bash -c x")), None);
         assert_eq!(harness_of(Some("-zsh")), None);
@@ -1135,6 +1146,17 @@ mod tests {
         assert_eq!(harness_lineage(30, Some(&t)).len(), 2);
         let helpers = table(&[(30, 20, "node ./x.js"), (20, 1, "bash")]);
         assert_eq!(harness_lineage(30, Some(&helpers)).len(), 2);
+        let npm_bun = table(&[
+            (30, 20, "/x/node_modules/bun/bin/bun.exe ./x.js"),
+            (20, 1, "bash"),
+        ]);
+        assert_eq!(harness_lineage(30, Some(&npm_bun)).len(), 2);
+        let other_exe = table(&[
+            (30, 20, "timeout.exe 5"),
+            (20, 10, "claude"),
+            (10, 1, "launchd"),
+        ]);
+        assert_eq!(harness_lineage(30, Some(&other_exe)).len(), 1);
         let none = table(&[(30, 20, "bash"), (20, 1, "zsh")]);
         assert!(harness_lineage(30, Some(&none)).is_empty());
     }

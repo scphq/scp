@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -947,6 +947,7 @@ describe("swarm, lineage and scope arguments", () => {
       "/usr/bin/python3.12 -c import subprocess",
       "node script.js",
       "/usr/local/bin/bun run.ts",
+      "/home/me/.npm-global/lib/node_modules/bun/bin/bun.exe run.ts",
       "bunx tsx agent.ts",
       "deno run main.ts",
       "ruby task.rb",
@@ -990,6 +991,8 @@ describe("swarm, lineage and scope arguments", () => {
       "bun run some-agent",
       "node ../../elsewhere/cli.js",
       "node ~/tools/agent.js",
+      "timeout.exe 5",
+      "/mnt/c/nodejs/node.exe script.js",
     ]) {
       expect([child, ends(5, walk([100, 1, "claude"], [2, 100, "zsh"], [3, 2, child], [4, 3, "bash"], [5, 4, "sh"]))]).toEqual([child, 3])
     }
@@ -1612,7 +1615,13 @@ describe("swarm, from a lead's helper script", () => {
   })
 
   test("a bun or python helper the lead runs keeps the lead's own authority", async () => {
-    const helpers = [[process.execPath, script("tools", "agent.js")]]
+    const bun = (name: string) => {
+      const link = join(dir, "bin", name)
+      mkdirSync(join(dir, "bin"), { recursive: true })
+      if (!existsSync(link)) symlinkSync(process.execPath, link)
+      return link
+    }
+    const helpers = ["bun", "bun.exe"].map((name) => [bun(name), script("tools", "agent.js")])
     const python = Bun.which("python3")
     if (python) helpers.push([python, "-c", "import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]))"])
     for (const helper of helpers) {

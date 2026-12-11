@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { waitFor } from "../targets";
 import { brokerSuite } from "./suite";
 import { refusal } from "./wire";
 
@@ -196,8 +197,7 @@ brokerSuite("broker limits and hardening", (start) => {
     const waiting = a.request("inbox", { wait_s: 3 }).catch((error: unknown) => error);
     await broker.target.stop();
     expect(await waiting).toBeInstanceOf(Error);
-    expect(a.closed).toBe(true);
-    expect(watcher.closed).toBe(true);
+    await waitFor(() => a.closed && watcher.closed, "the stopped broker's connections to close");
   });
 
   test("an unbound observer sees broker metadata and policy state without acquiring message powers", async () => {

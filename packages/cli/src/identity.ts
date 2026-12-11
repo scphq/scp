@@ -350,9 +350,10 @@ const HARNESSES = new Set([
 const INSTALLED =
   /(^|\/)(node_modules|site-packages|dist-packages|\.npm|\.bun|\.cache|\.local|\.cargo|\.volta|\.nvm|\.pyenv|\.rbenv|Cellar|Applications)(\/|$)|^\/(opt|usr|Library|nix)\//
 
-/** the executable's name from a ps command line, lowercased, without a login shell's `-` */
+/** the executable's name from a ps command line, lowercased, without a login shell's `-`; npm's bun, `bun.exe` on every platform, reads as `bun` */
 function command(args: string): string {
-  return basename(args.split(/\s+/)[0]!.replace(/^-/, "")).toLowerCase()
+  const name = basename(args.split(/\s+/)[0]!.replace(/^-/, "")).toLowerCase()
+  return name === "bun.exe" ? "bun" : name
 }
 
 const namesHarness = (words: string[]): boolean =>
