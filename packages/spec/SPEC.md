@@ -179,7 +179,7 @@ flowchart TB
 - A client MAY start the broker on demand and retry the connection for a bounded time. An integration point that runs on the host's critical path (section 8.2) SHOULD NOT start a broker except at session start.
 - On start the broker MUST mark every endpoint disconnected, while keeping agents present for `LIMITS.restartGraceS` (60 s) so their clients can reconnect (their wakers, section 9.4, count as having just left), then sweep expired state, then listen.
 - The broker sweeps expired state and recomputes presence periodically. It MAY exit after an idle period with no connections and no pending requests.
-- On shutdown the broker MUST stop accepting connections, wake waiters, allow pending requests a bounded time to finish, then close. A request received while stopping is refused `unauthorized` ("the relay broker is stopping"). Before it closes a connection the broker MUST send the output already queued for it, waiting a bounded time for the client to take it; a client that has not taken it by then is disconnected.
+- On shutdown the broker MUST stop accepting connections, wake waiters, allow pending requests a bounded time to finish, then close. A request that is pending or arrives while the broker stops is either refused `unauthorized` ("the relay broker is stopping") or left unanswered, its connection closed. A client MUST treat both as a lost connection and reconnect, and MUST NOT take that refusal for a retired endpoint, session, claim or grant. Before it closes a connection the broker MUST send the output already queued for it, waiting a bounded time for the client to take it; a client that has not taken it by then is disconnected.
 
 ### 5.2 Framing
 
