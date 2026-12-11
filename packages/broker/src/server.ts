@@ -528,6 +528,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     for (const id of known.keys()) if (!live.has(id)) known.delete(id)
     for (const id of wakes.keys()) if (!live.has(id)) wakes.delete(id)
+    bridge?.expire?.()
   }, options.presenceEveryMs ?? PRESENCE_MS)
   const ownership = setInterval(() => {
     if (closing || ownsState()) return
@@ -590,7 +591,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       )
     },
   }
-  if (options.bridge) bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db) })
+  if (options.bridge) bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now })
   else if (options.link) bridge = options.link({ core, hooks: remoteHooks, send: (from, params, origin) => judge.send(from, params, origin, deliver) })
   const objProvider = options.objectivesProvider
   /** whether the broker serves objectives now: its own engine, or an external provider that answered its capabilities */
