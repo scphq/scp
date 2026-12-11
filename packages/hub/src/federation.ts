@@ -1,5 +1,8 @@
 import { PART_VIEWS } from "./parts"
 import {
+  type ObjCaller,
+  type ObjEndpointState,
+  type ObjLimits,
   type ObjPrincipalView,
   type Admission,
   ACCOUNT_HANDLE,
@@ -76,6 +79,21 @@ const HOOK_WAKE = /^hook:[a-z0-9][a-z0-9-]{0,31}$/
 /** the topic a delivered message came through: a last segment `#<name>` */
 const TOPIC_VIA = /^[^#]*#[a-z0-9][a-z0-9._-]{0,62}$/
 
+/** the role a member whose membership ended keeps in the hub's member names */
+export const MEMBER_ENDED = "ended"
+
+/** a status message the hub's objectives sent: its item event in `obj`, from an objectives topic; its recipients are gated by space membership, not scope */
+function objStatus(message: Envelope): boolean {
+  return message.kind === "status" && message.obj !== undefined && typeof message.via === "string" && /#obj\./.test(message.via)
+}
+
+/** an account member as the host lists it: its id without the `mb_` prefix, its display name and its role */
+export interface AccountMember {
+  id: string
+  name: string
+  role: "owner" | "admin" | "member"
+}
+
 export interface FederatedOptions extends CoreOptions {
   /** this host's own machine name; addresses naming it stay local */
   machine?: string
@@ -96,6 +114,10 @@ export interface FederatedOptions extends CoreOptions {
   topics?: { admits: (machine: string | null) => boolean; bridged: (machine: string) => boolean }
   /** a hub's objectives: org spaces at `<account>/<space>`, with the account's members as principals `mb_<id>` (SPEC 21.1) */
   objectivesHub?: boolean
+  /** on an objectives hub: the member who bound a machine (`actor` null for a personal account's owner), undefined for no binding */
+  objBinder?: (machine: string) => { actor: string | null } | undefined
+  /** on an objectives hub: its objectives limits over the defaults */
+  objLimits?: Partial<ObjLimits>
 }
 
 interface FederatedRow extends EndpointRow {
@@ -329,9 +351,18 @@ export class FederatedCore extends RelayCore {
     this.xinbox = options.xinbox === true
     this.topicMachines = options.topics ?? null
     this.objHub = options.objectivesHub === true
+    this.objBinder = options.objBinder ?? (() => undefined)
+    this.objLimitsSet = options.objLimits ?? {}
+  }
+
+  private readonly objLimitsSet: Partial<ObjLimits>
+
+  protected override objLimits(): Partial<ObjLimits> {
+    return this.objLimitsSet
   }
 
   private readonly objHub: boolean
+  private readonly objBinder: (machine: string) => { actor: string | null } | undefined
 
   protected override objHome(): string {
     return this.objHub ? this.user : super.objHome()
@@ -353,6 +384,34 @@ export class FederatedCore extends RelayCore {
     )
   }
 
+  /** the account's members as the running call sees them, by principal; null before the host first lists them */
+  private objDirectory: { byId: Map<string, AccountMember>; byName: Map<string, string> } | null = null
+
+  /** the account's members as the host lists them now, which objectives resolves `member:<name>` and `mb_<id>` against */
+  setObjDirectory(members: readonly AccountMember[]): void {
+    const byId = new Map<string, AccountMember>()
+    const byName = new Map<string, string>()
+    for (const m of members) {
+      const id = `mb_${m.id}`
+      byId.set(id, m)
+      if (!byName.has(m.name)) byName.set(m.name, id)
+    }
+    this.objDirectory = { byId, byName }
+  }
+
+  /** a member as the account lists it now, with its current name and role; before the host lists them, or for `mb_0`, as last seen */
+  private listedMember(id: string): { id: string; name: string; role: string | null } | undefined {
+    if (!this.objDirectory || id === "mb_0") return this.memberRow(id)
+    const m = this.objDirectory.byId.get(id)
+    return m && { id, name: m.name, role: m.role }
+  }
+
+  /** a member whose membership ended: no steward, and a wait it runs ends; its next call as a member notes its role again */
+  endMember(id: string): void {
+    const row = this.memberRow(id)
+    if (row) this.noteMember({ id, name: row.name, role: MEMBER_ENDED })
+  }
+
   /** a member's role as last seen, null when it had none, undefined when the hub never saw it */
   memberRole(id: string): string | null | undefined {
     const row = this.memberRow(id)
@@ -369,7 +428,7 @@ export class FederatedCore extends RelayCore {
 
   override objPrincipal(id: string): ObjPrincipalView | null {
     if (id.startsWith("mb_")) {
-      const row = this.memberRow(id)
+      const row = this.listedMember(id)
       return row ? { id, kind: "member", address: null, name: row.name } : null
     }
     return super.objPrincipal(id)
@@ -377,19 +436,61 @@ export class FederatedCore extends RelayCore {
 
   protected override objResolve(input: string): string | null {
     if (input.startsWith("member:")) {
+      if (this.objDirectory) return this.objDirectory.byName.get(input.slice("member:".length)) ?? null
       try {
         return one<{ id: string }>(this.sql, `SELECT id FROM obj_member_names WHERE name = ?`, input.slice("member:".length))?.id ?? null
       } catch {
         return null
       }
     }
-    if (input.startsWith("mb_")) return this.memberRow(input)?.id ?? null
-    return super.objResolve(input)
+    if (input.startsWith("mb_")) return this.listedMember(input)?.id ?? null
+    const id = this.byId(input)?.id ?? super.objResolve(input)
+    return (id !== null && this.objHub && this.objMachineMember(id)) || id
+  }
+
+  /** a machine's human as the member who bound the machine (SPEC 21.1), or null for any other endpoint */
+  private objMachineMember(id: string): string | null {
+    if (this.byId(id)?.kind !== "human") return null
+    const machine = this.machineOf(id)
+    const bound = machine === null ? undefined : this.objBinder(machine)
+    if (!bound) return null
+    const principal = `mb_${bound.actor ?? "0"}`
+    if (!this.memberRow(principal)) this.noteMember({ id: principal, name: bound.actor ?? principal, role: bound.actor === null ? "owner" : null })
+    return principal
+  }
+
+  /** on a hub: an agent whose session is not mirrored has it on its machine, when that machine serves objectives and its launcher can read it */
+  protected override objEndpoint(id: string): ObjEndpointState | null {
+    const state = super.objEndpoint(id)
+    if (!this.objHub || !state || state.session || state.transcript) return state
+    const machine = this.machineOf(id)
+    const row =
+      machine === null ? undefined : one<{ kind: string; objectives: number | null }>(this.sql, `SELECT kind, objectives FROM machines WHERE name = ?`, machine)
+    return row && (row.kind === "client" || row.objectives === 1) ? { ...state, session: "on its machine" } : state
+  }
+
+  /** on a hub: a member's agents are those on the machines it bound, an agent's its spawn subtree */
+  protected override objMyAgents(caller: ObjCaller): string[] | "all" {
+    if (!this.objHub) return super.objMyAgents(caller)
+    const agents = this.sql.all<{ id: string }>(`SELECT id FROM endpoints WHERE kind = 'agent'`).map((r) => r.id)
+    if (caller.kind === "agent") {
+      const host = this.objHost()
+      return agents.filter((id) => id === caller.principal || host.ancestors(id).includes(caller.principal))
+    }
+    if (caller.kind !== "member") return "all"
+    const actor = caller.principal === "mb_0" ? null : caller.principal.slice("mb_".length)
+    const bound = new Map<string, boolean>()
+    return agents.filter((id) => {
+      const machine = this.machineOf(id)
+      if (machine === null) return false
+      if (!bound.has(machine)) bound.set(machine, this.objBinder(machine)?.actor === actor)
+      return bound.get(machine)
+    })
   }
 
   protected override objSteward(principal: string): boolean {
     if (principal.startsWith("mb_")) {
-      const role = this.memberRow(principal)?.role
+      const role = this.listedMember(principal)?.role
       return role === "owner" || role === "admin"
     }
     return this.objHub ? false : super.objSteward(principal)
@@ -874,6 +975,19 @@ export class FederatedCore extends RelayCore {
       row = row.parent_ep ? this.byId(row.parent_ep) : row.parent_addr ? this.byKey(row.parent_addr) : undefined
     }
     return false
+  }
+
+  /** on a hub, a tree member's descendants include those linked to it across machines (`parent_addr`) */
+  protected override objAncestors(start: EndpointRow): string[] {
+    if (!this.objHub) return super.objAncestors(start)
+    const out: string[] = []
+    let row: EndpointRow | undefined = start
+    while (row && out.length <= LIMITS.depthMax * 4) {
+      row = row.parent_ep ? this.byId(row.parent_ep) : row.parent_addr ? this.byKey(row.parent_addr) : undefined
+      if (!row || row.id === start.id || out.includes(row.id)) break
+      out.push(row.id)
+    }
+    return out
   }
 
   /** a parent on another machine is a mirrored agent of this account that neither is nor sits under the child or one of its descendants */
@@ -1474,11 +1588,12 @@ export class FederatedCore extends RelayCore {
    * replies, which askers still look up
    */
   dropMachine(machine: string, options: { queue?: boolean } = {}): number {
-    const rows = this.sql.all<{ id: string }>(
-      `UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE remote >= ? AND remote < ? RETURNING id`,
+    const rows = this.sql.all<{ id: string; kind: string }>(
+      `UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE remote >= ? AND remote < ? RETURNING id, kind`,
       GONE_PREFIX,
       ...prefixRange(`${machine}/`),
     )
+    for (const row of rows) if (row.kind === "agent") this.objReleaseLane(row.id)
     if (options.queue && this.xinbox) {
       this.xfloor()
       this.sql.all(`DELETE FROM xinbox WHERE endpoint IN (SELECT value FROM json_each(?))`, JSON.stringify(rows.map((row) => row.id)))
@@ -1571,7 +1686,7 @@ export class FederatedCore extends RelayCore {
       const remote = (sender as FederatedRow).remote
       const unverified = sender.kind === "human" && !remote && message.from.claims.tty === false
       if (remote && isForeign(remote)) this.checkForeignIn(sender, recipient, parent)
-      else this.checkScope(sender, recipient, this.address(recipient), parent, unverified)
+      else if (!objStatus(message)) this.checkScope(sender, recipient, this.address(recipient), parent, unverified)
     }
     return this.checkPolicy(this.addressOf(sender.id), this.addressOf(endpoint))
   }
@@ -1591,8 +1706,8 @@ export class FederatedCore extends RelayCore {
       const unacked = this.inboxFull(endpoint, sender, message)
       if (unacked !== null) return { sender, unacked }
       this.sql.all(
-        `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, via)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, via, obj)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         message.id,
         message.thread,
         message.reply_to,
@@ -1609,6 +1724,7 @@ export class FederatedCore extends RelayCore {
         message.from.claims.tty === undefined ? null : message.from.claims.tty ? 1 : 0,
         message.require_reply === true && message.kind === "request" ? 1 : null,
         message.via ?? null,
+        message.obj && typeof message.obj === "object" && !Array.isArray(message.obj) ? JSON.stringify(message.obj) : null,
       )
       const seq = this.insertDelivery(message.id, endpoint, checked.expiresAt)
       this.audit("inject", endpoint, message.id, { from: message.from.address, hop: message.hop })
@@ -2264,6 +2380,11 @@ export class FederatedCore extends RelayCore {
       throw bad("attachments")
     if (!Number.isInteger(message.hop) || message.hop < 0) throw bad("hop")
     if (message.via !== undefined && (typeof message.via !== "string" || message.via.length > 160 || !TOPIC_VIA.test(message.via))) throw bad("via")
+    if (message.obj !== undefined) {
+      const o = message.obj as Record<string, unknown> | null
+      const field = (v: unknown) => typeof v === "string" && v.length > 0 && v.length <= 128
+      if (!o || typeof o !== "object" || !field(o.space) || !field(o.item) || !field(o.type) || !Number.isInteger(o.seq)) throw bad("obj")
+    }
     const from = message.from
     if (!from || typeof from.address !== "string" || typeof from.user !== "string" || !from.claims || !AUTHS.includes(from.auth)) throw bad("sender")
     if (from.claims.tty !== undefined && typeof from.claims.tty !== "boolean") throw bad("sender")
@@ -2451,6 +2572,12 @@ export class FederatedCore extends RelayCore {
   private retire(id: string): void {
     this.sql.all(`UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE id = ?`, GONE_PREFIX, id)
     this.dropPeek(id)
+    if (this.byId(id)?.kind === "agent") this.objReleaseLane(id)
+  }
+
+  /** on an objectives hub: a retired agent's open items go to its spawn parent (SPEC 21.6) */
+  private objReleaseLane(id: string): void {
+    if (this.objHub) this.objectives.release(id, "parent", true)
   }
 
   /** a new proxy row, within the endpoint cap */

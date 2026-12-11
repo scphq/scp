@@ -1,4 +1,25 @@
+import type { Env } from "./env";
+
 const encoder = new TextEncoder();
+
+/** the origins besides the relay's own a separately hosted app may call from: `CORS_ORIGINS`, comma separated, none when unset */
+export function corsOrigins(env: Env): string[] {
+  return (env.CORS_ORIGINS ?? "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter((o) => o && o !== "*" && o !== "null");
+}
+
+/**
+ * whether a browser sent this request from a page of another site: an Origin that is neither the relay's own nor allowed, or no
+ * Origin and a fetch-metadata mark other than same-origin; a client that is not a browser sends neither
+ */
+export function foreignPage(req: Request, env: Env): boolean {
+  const origin = req.headers.get("origin");
+  if (origin !== null) return origin !== new URL(req.url).origin && origin !== env.RELAY_ORIGIN && !corsOrigins(env).includes(origin);
+  const site = req.headers.get("sec-fetch-site");
+  return site !== null && site !== "same-origin" && site !== "none";
+}
 
 export function b64url(bytes: Uint8Array): string {
   let s = "";

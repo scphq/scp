@@ -13,6 +13,8 @@ use std::sync::LazyLock;
 const TITLE_CHARS: usize = 120;
 const LINKS_MAX: usize = 32;
 const LOOKUP_KEYS: usize = 50;
+/// the page size objectives listings ask for when the host reported no lower `objPageMax`
+pub const PAGE_MAX: u64 = 200;
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
@@ -301,6 +303,10 @@ pub fn parse_roster(text: &str) -> RosterParse {
 pub struct PlannedItem {
     pub space: String,
     pub ext_key: String,
+    /// the key an earlier import may have given the same row: a lane's key once spelled each UTF-16 unit outside the key's characters as `-`
+    pub legacy_key: Option<String>,
+    /// with a legacy key, the lane the row stands for: an item under either key is the row's own only when its title names this lane
+    pub lane: Option<String>,
     pub kind: &'static str,
     pub title: String,
     pub body: String,
@@ -321,7 +327,7 @@ pub struct PlannedItem {
 impl PlannedItem {
     /// as `planImport` returns it, for the goldens
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "space": self.space,
             "ext_key": self.ext_key,
             "kind": self.kind,
@@ -338,7 +344,14 @@ impl PlannedItem {
             "body": self.body,
             "sha": self.sha,
             "links_sha": self.links_sha,
-        })
+        });
+        if let Some(legacy) = &self.legacy_key {
+            out["legacy_key"] = Value::from(legacy.as_str());
+        }
+        if let Some(lane) = &self.lane {
+            out["lane"] = Value::from(lane.as_str());
+        }
+        out
     }
 
     fn progress(&self) -> &str {
@@ -420,6 +433,8 @@ fn item(space: &str, f: Fields) -> PlannedItem {
         body: import_body(&f.text, f.source, f.line, &sha, &links),
         links_sha: links,
         ext_key: f.ext_key,
+        legacy_key: None,
+        lane: None,
         kind: f.kind,
         title: f.title,
         state: f.state.to_owned(),
@@ -460,6 +475,19 @@ fn lane_key(lane: &str) -> String {
                 c
             } else {
                 '-'
+            }
+        })
+        .collect()
+}
+
+/// a lane's key as earlier imports spelled it: one `-` for each UTF-16 unit outside the key's characters
+fn legacy_lane_key(lane: &str) -> String {
+    lane.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._:/#-".contains(c) {
+                c.to_string()
+            } else {
+                "-".repeat(c.len_utf16())
             }
         })
         .collect()
@@ -601,7 +629,9 @@ pub fn plan_import(
     if let Some(roster) = roster {
         let parsed = parse_roster(roster.text);
         let mut keys = Keyer::default();
+        let mut legacy_keys = Keyer::default();
         let initiative = keys.key("roster:init".into());
+        legacy_keys.key("roster:init".into());
         let open = parsed.rows.iter().any(|row| row.progress != "completed");
         let mut text = vec![parsed.title.clone()];
         text.extend(parsed.notes.iter().cloned());
@@ -639,10 +669,12 @@ pub fn plan_import(
             if branch_ok.is_match(&row.branch) && row.branch.contains('/') {
                 links.push(format!("scp:branch/{}", row.branch));
             }
-            items.push(item(
+            let ext_key = keys.key(format!("roster:{}", lane_key(&row.lane)));
+            let legacy = legacy_keys.key(format!("roster:{}", legacy_lane_key(&row.lane)));
+            let mut planned = item(
                 roster_space,
                 Fields {
-                    ext_key: keys.key(format!("roster:{}", lane_key(&row.lane))),
+                    ext_key: ext_key.clone(),
                     kind: "project",
                     title: cut_title(&format!("{}: {}", row.lane, row.slice)),
                     text: format!(
@@ -660,7 +692,12 @@ pub fn plan_import(
                     source: roster.source,
                     line: row.line,
                 },
-            ));
+            );
+            if legacy != ext_key {
+                planned.legacy_key = Some(legacy);
+                planned.lane = Some(row.lane.clone());
+            }
+            items.push(planned);
         }
     }
     ImportPlan {
@@ -778,11 +815,12 @@ fn text_of<'v>(value: &'v Value, key: &str) -> Option<&'v str> {
     value.get(key).and_then(Value::as_str)
 }
 
-/// what an import writes beside an item: its links, and a status update with its health
-fn besides(row: &PlannedItem, item: &str) -> Vec<Value> {
+/// what an import writes beside an item: the links it does not have yet (`present`), and a status update with its health
+fn besides(row: &PlannedItem, item: &str, present: &HashSet<String>) -> Vec<Value> {
     let mut ops: Vec<Value> = row
         .links
         .iter()
+        .filter(|url| !present.contains(*url))
         .map(|url| json!({ "method": "obj_put", "params": { "type": "link", "item": item, "url": url, "kind": link_kind(url), "meta": { "imported": row.source } } }))
         .collect();
     if let Some(health) = &row.health {
@@ -791,11 +829,80 @@ fn besides(row: &PlannedItem, item: &str) -> Vec<Value> {
     ops
 }
 
-/// writes a plan: creates what is missing, updates what only this import changed, leaves a person's edits and reports them as conflicts
+/// what an import cannot tell apart: entries that share a key (the first and its `.2`, `.3`... repeats) once one of them would change
+pub const AMBIGUOUS: &str = "entries that share this key changed, moved or were added before it, so which item is which is unclear; left for a person";
+
+/// what an import cannot tell apart: a lane whose current and earlier keys hold two items, both or neither of which name the lane
+pub const TWO_KEYS: &str = "this lane's key and its earlier key hold two items, and both or neither name the lane, so which is its item is unclear; left for a person";
+
+/// whether an item's title names a lane, as an import titles it: `<lane>: <slice>`, cut to the title's length
+fn names_lane(title: &str, lane: &str) -> bool {
+    let named = format!("{}:", lane.split_whitespace().collect::<Vec<_>>().join(" "));
+    title.starts_with(&named)
+        || title
+            .strip_suffix("...")
+            .is_some_and(|cut| named.starts_with(cut))
+}
+
+/// the space and key of every planned row in a repeated group whose items cannot be matched to its entries: a repeat's key follows the
+/// order of its entries, so when any member's imported text differs from the entry planned under its key, the entries may have moved.
+/// A lone row counts as a group when an item of its `.2` repeat exists (`repeated`): an entry before it may have gone.
+fn ambiguous_repeats(
+    plan: &ImportPlan,
+    existing: &HashMap<(String, String), Value>,
+    repeated: &HashSet<(String, String)>,
+) -> HashSet<(String, String)> {
+    let planned: HashSet<(&str, &str)> = plan
+        .items
+        .iter()
+        .map(|row| (row.space.as_str(), row.ext_key.as_str()))
+        .collect();
+    let mut groups: Vec<((&str, &str), Vec<&PlannedItem>)> = Vec::new();
+    for row in &plan.items {
+        let base = row.ext_key.rsplit_once('.').and_then(|(base, n)| {
+            let repeat = n.bytes().all(|b| b.is_ascii_digit())
+                && !n.starts_with('0')
+                && n.parse::<u64>().is_ok_and(|n| n >= 2);
+            (repeat && planned.contains(&(row.space.as_str(), base))).then_some(base)
+        });
+        let group = (row.space.as_str(), base.unwrap_or(&row.ext_key));
+        match groups.iter_mut().find(|(key, _)| *key == group) {
+            Some((_, rows)) => rows.push(row),
+            None => groups.push((group, vec![row])),
+        }
+    }
+    let mut out = HashSet::new();
+    for (_, rows) in groups.iter().filter(|(_, rows)| {
+        rows.len() > 1
+            || rows
+                .first()
+                .is_some_and(|row| repeated.contains(&(row.space.clone(), row.ext_key.clone())))
+    }) {
+        let moved = rows.iter().any(|row| {
+            existing
+                .get(&(row.space.clone(), row.ext_key.clone()))
+                .is_some_and(|had| {
+                    split_import_body(text_of(had, "body").unwrap_or_default()).1
+                        != Some(row.sha.as_str())
+                })
+        });
+        if moved {
+            out.extend(
+                rows.iter()
+                    .map(|row| (row.space.clone(), row.ext_key.clone())),
+            );
+        }
+    }
+    out
+}
+
+/// writes a plan: creates what is missing, updates what only this import changed, leaves a person's edits and reports them as conflicts,
+/// and leaves repeated entries it cannot match to their items as conflicts too
 pub async fn apply_import<F, R>(
     plan: &ImportPlan,
     mut ask: F,
     client_id: &mut dyn FnMut() -> String,
+    page_max: Option<u64>,
 ) -> Result<ImportReport, Fail>
 where
     F: FnMut(&'static str, Map<String, Value>) -> R,
@@ -804,6 +911,13 @@ where
     let mut report = ImportReport::default();
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut existing: HashMap<(String, String), Value> = HashMap::new();
+    let mut repeated: HashSet<(String, String)> = HashSet::new();
+    let mut undecided: HashSet<(String, String)> = HashSet::new();
+    let planned: HashSet<(&str, String)> = plan
+        .items
+        .iter()
+        .map(|row| (row.space.as_str(), row.ext_key.clone()))
+        .collect();
     let mut spaces: Vec<&str> = Vec::new();
     for row in &plan.items {
         if !spaces.contains(&row.space.as_str()) {
@@ -867,12 +981,25 @@ where
                 .await?;
             }
         }
-        let keys: Vec<&str> = plan
-            .items
+        let rows: Vec<&PlannedItem> = plan.items.iter().filter(|row| row.space == space).collect();
+        let lone: Vec<&PlannedItem> = rows
             .iter()
-            .filter(|row| row.space == space)
-            .map(|row| row.ext_key.as_str())
+            .filter(|row| !planned.contains(&(space, format!("{}.2", row.ext_key))))
+            .copied()
             .collect();
+        let siblings: Vec<Vec<String>> = lone
+            .iter()
+            .map(|row| {
+                std::iter::once(&row.ext_key)
+                    .chain(&row.legacy_key)
+                    .map(|key| format!("{key}.2"))
+                    .collect()
+            })
+            .collect();
+        let mut keys: Vec<&str> = rows.iter().map(|row| row.ext_key.as_str()).collect();
+        keys.extend(rows.iter().filter_map(|row| row.legacy_key.as_deref()));
+        keys.extend(siblings.iter().flatten().map(String::as_str));
+        let mut found: HashMap<String, Value> = HashMap::new();
         for chunk in keys.chunks(LOOKUP_KEYS) {
             let mut cursor: Option<String> = None;
             loop {
@@ -881,8 +1008,10 @@ where
                     "filter": { "field": "ext_key", "op": "in", "value": chunk },
                     "fields": ["body"],
                     "include_archived": true,
-                    "limit": 200,
                 }));
+                if let Some(limit) = page_max {
+                    query.insert("limit".into(), Value::from(limit));
+                }
                 if let Some(cursor) = &cursor {
                     query.insert("cursor".into(), Value::from(cursor.as_str()));
                 }
@@ -894,7 +1023,7 @@ where
                     .flatten()
                 {
                     if let Some(key) = text_of(row, "ext_key").filter(|k| !k.is_empty()) {
-                        existing.insert((space.to_owned(), key.to_owned()), row.clone());
+                        found.insert(key.to_owned(), row.clone());
                     }
                 }
                 cursor = text_of(&page, "cursor")
@@ -905,7 +1034,36 @@ where
                 }
             }
         }
+        for row in rows {
+            let current = found.get(&row.ext_key);
+            let earlier = row.legacy_key.as_ref().and_then(|legacy| found.get(legacy));
+            let mut had = current.or(earlier);
+            if let (Some(current), Some(earlier)) = (current, earlier)
+                && text_of(current, "id") != text_of(earlier, "id")
+            {
+                let lane = row.lane.as_deref().unwrap_or_default();
+                let named: Vec<&Value> = [current, earlier]
+                    .into_iter()
+                    .filter(|candidate| {
+                        names_lane(text_of(candidate, "title").unwrap_or_default(), lane)
+                    })
+                    .collect();
+                had = (named.len() == 1).then(|| named[0]);
+                if had.is_none() {
+                    undecided.insert((space.to_owned(), row.ext_key.clone()));
+                }
+            }
+            if let Some(had) = had {
+                existing.insert((space.to_owned(), row.ext_key.clone()), had.clone());
+            }
+        }
+        for (row, sibling) in lone.iter().zip(&siblings) {
+            if sibling.iter().any(|key| found.contains_key(key)) {
+                repeated.insert((space.to_owned(), row.ext_key.clone()));
+            }
+        }
     }
+    let ambiguous = ambiguous_repeats(plan, &existing, &repeated);
     for row in &plan.items {
         let progress_key = if row.kind == "issue" {
             "state"
@@ -913,6 +1071,25 @@ where
             "status"
         };
         let had = existing.get(&(row.space.clone(), row.ext_key.clone()));
+        if undecided.contains(&(row.space.clone(), row.ext_key.clone())) {
+            report
+                .failed
+                .push((row.ext_key.clone(), TWO_KEYS.to_owned()));
+            continue;
+        }
+        if ambiguous.contains(&(row.space.clone(), row.ext_key.clone())) {
+            match had {
+                Some(had) => {
+                    let id = text_of(had, "id").unwrap_or_default().to_owned();
+                    ids.insert(row.ext_key.clone(), id.clone());
+                    report.conflicts.push((row.ext_key.clone(), id));
+                }
+                None => report
+                    .failed
+                    .push((row.ext_key.clone(), AMBIGUOUS.to_owned())),
+            }
+            continue;
+        }
         let result: Result<(), Fail> = async {
             if let Some(had) = had {
                 let id = text_of(had, "id").unwrap_or_default().to_owned();
@@ -953,13 +1130,33 @@ where
                     update.insert("if_version".into(), version.clone());
                 }
                 let mut ops = vec![json!({ "method": "obj_update", "params": update })];
-                if links != Some(row.links_sha.as_str()) {
-                    let listed = ask(
-                        "obj_records",
-                        params(json!({ "type": "link", "item": id, "limit": 200 })),
-                    )
-                    .await?;
-                    for link in listed.get("records").and_then(Value::as_array).into_iter().flatten() {
+                let relinked = links != Some(row.links_sha.as_str());
+                let mut present: HashSet<String> = HashSet::new();
+                if !row.links.is_empty() || relinked {
+                    let mut records: Vec<Value> = Vec::new();
+                    let mut cursor: Option<String> = None;
+                    loop {
+                        let mut query = params(json!({ "type": "link", "item": id }));
+                        if let Some(limit) = page_max {
+                            query.insert("limit".into(), Value::from(limit));
+                        }
+                        if let Some(cursor) = &cursor {
+                            query.insert("cursor".into(), Value::from(cursor.as_str()));
+                        }
+                        let page = ask("obj_records", query).await?;
+                        records.extend(page.get("records").and_then(Value::as_array).cloned().unwrap_or_default());
+                        cursor = text_of(&page, "cursor").filter(|c| !c.is_empty()).map(str::to_owned);
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    for link in &records {
+                        if let Some(url) = text_of(link, "url") {
+                            present.insert(url.to_owned());
+                        }
+                        if !relinked {
+                            continue;
+                        }
                         let ours = link
                             .get("meta")
                             .and_then(|meta| meta.get("imported"))
@@ -970,11 +1167,11 @@ where
                             ops.push(json!({ "method": "obj_rm", "params": { "type": "link", "id": link.get("id").cloned().unwrap_or(Value::Null) } }));
                         }
                     }
-                    if row.health.is_none() && had.get("health").is_some_and(|h| h.as_str().is_some_and(|h| !h.is_empty())) {
-                        ops.push(json!({ "method": "obj_put", "params": { "type": "update", "item": id, "health": "on_track", "body": format!("imported from {}", row.source) } }));
-                    }
                 }
-                ops.extend(besides(row, &id));
+                if relinked && row.health.is_none() && had.get("health").is_some_and(|h| h.as_str().is_some_and(|h| !h.is_empty())) {
+                    ops.push(json!({ "method": "obj_put", "params": { "type": "update", "item": id, "health": "on_track", "body": format!("imported from {}", row.source) } }));
+                }
+                ops.extend(besides(row, &id, &present));
                 ask(
                     "obj_batch",
                     params(json!({ "ops": ops, "client_id": client_id() })),
@@ -1012,7 +1209,7 @@ where
                 create.insert("created_at".into(), Value::from(created_at.as_str()));
             }
             let mut ops = vec![json!({ "method": "obj_create", "params": create })];
-            ops.extend(besides(row, "$0"));
+            ops.extend(besides(row, "$0", &HashSet::new()));
             let done = ask(
                 "obj_batch",
                 params(json!({ "ops": ops, "client_id": client_id() })),

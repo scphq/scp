@@ -608,6 +608,8 @@ async fn a_template_carries_no_external_entries_in_its_fields_or_its_children() 
     for extra in [
         json!({"fields": {"title": "x", "external": {"tracker": {"id": "1"}}}}),
         json!({"children": [{"kind": "issue", "title": "c", "external": {"tracker": {"id": "2"}}}]}),
+        json!({"fields": {"title": "x", "ext_key": "shared-1"}}),
+        json!({"children": [{"kind": "issue", "title": "c", "ext_key": "shared-2"}]}),
     ] {
         let mut p = json!({"type": "template", "space": "scp", "kind": "issue", "name": "t", "fields": {"title": "x"}});
         p.as_object_mut()
@@ -631,4 +633,89 @@ async fn a_template_carries_no_external_entries_in_its_fields_or_its_children() 
         .await,
         "invalid_params"
     );
+}
+
+#[tokio::test]
+async fn external_lists_fit_the_bind_limit_and_ext_terms_keep_their_text() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let long = "t".repeat(256);
+    let mut made = Vec::new();
+    for extra in [
+        json!({"ext_key": "0007"}),
+        json!({"ext_key": "7"}),
+        json!({"external": {"tracker": {"id": long}}}),
+        json!({"external": {"tracker": {"id": "T-1"}}}),
+    ] {
+        let mut p = json!({"space": "scp", "kind": "issue", "title": "x"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        made.push(
+            w.ok(&h, "obj_create", p).await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let (zeros, seven, long_item, t1) = (&made[0], &made[1], &made[2], &made[3]);
+    let list = |first: &str| -> Value {
+        let mut values = vec![json!(first)];
+        values.extend((0..499).map(|n| json!(format!("tracker:none-{n}"))));
+        Value::Array(values)
+    };
+    let wide = |op: &str, first: &str| json!({"and": (0..40).map(|_| json!({"field": "external", "op": op, "value": list(first)})).collect::<Vec<_>>()});
+    let page = |filter: Value| json!({"space": "scp", "filter": filter, "sort": [{"field": "number", "dir": "asc"}]});
+    for (filter, want) in [
+        (wide("in", "tracker:T-1"), vec![t1]),
+        (wide("nin", "key:7"), vec![zeros, long_item, t1]),
+        (json!("ext:0007"), vec![zeros]),
+        (json!("ext:7"), vec![seven]),
+        (json!("ext:0007,tracker:missing"), vec![zeros]),
+        (json!(format!("ext:tracker:{long}")), vec![long_item]),
+        (
+            json!({"field": "external", "op": "eq", "value": format!("tracker:{long}")}),
+            vec![long_item],
+        ),
+    ] {
+        let got = ids(&w.ok(&h, "obj_items", page(filter.clone())).await);
+        let want: Vec<String> = want.into_iter().cloned().collect();
+        let shown: String = filter.to_string().chars().take(80).collect();
+        assert_eq!(got, want, "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn an_external_url_needs_an_http_scheme_and_a_host() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let create = |url: &str| json!({"space": "scp", "kind": "issue", "title": "u", "external": {"web": {"id": url, "url": url}}});
+    for url in [
+        "https://",
+        "http:///x",
+        "https://host:99999/",
+        "https://ho st/",
+        "https://[zz]/",
+        "https://[dead]/",
+        "https://[1.2.3.4]/",
+        "ftp://host/",
+        "https://@/",
+    ] {
+        assert_eq!(
+            w.code(&h, "obj_create", create(url)).await,
+            "invalid_params",
+            "{url}"
+        );
+    }
+    for url in [
+        "https://tracker.test",
+        "http://tracker.test:8080/a?b#c",
+        "https://[::1]:443/x",
+        "https://bücher.test/",
+    ] {
+        assert_eq!(
+            w.ok(&h, "obj_create", create(url)).await["external"]["web"]["url"],
+            url
+        );
+    }
 }

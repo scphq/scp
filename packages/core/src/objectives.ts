@@ -6,6 +6,7 @@ import {
   DATE,
   dateValue,
   decodeCursor,
+  EXT_KEY,
   EXTERNAL_VALUE,
   encodeCursor,
   parseObjQuery,
@@ -120,7 +121,10 @@ export interface ObjHost {
   purgeThread(thread: string): void
   /** stops an ended side chat's launcher */
   endChat(chat: { chat: string; endpoint: string; machine: string | null }): void
-  /** an event, for live watchers once its change commits; `item` is the item's id */
+  /**
+   * an event, for live watchers once its change commits; `item` is the item's id. This and the chat callbacks above throw only for a failure
+   * expected to pass: the callback is made again at the next flush and holds back the later ones meanwhile
+   */
   emit(event: { space: string; seq: number; event: ObjEvent; item: string | null }): void
 }
 
@@ -299,7 +303,6 @@ export const OBJ_MUTATING: ReadonlySet<string> = new Set([
 
 export const SPACE_SLUG = /^[a-z0-9][a-z0-9-]{0,31}$/
 export const SPACE_KEY = /^[A-Z][A-Z0-9]{0,9}$/
-const EXT_KEY = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/
 const SYSTEM = /^[a-z0-9-]{1,32}$/
 const EXTERNAL_MAX = 16
 const EXT_ID_CHARS = 256
@@ -334,10 +337,19 @@ const MIRROR_FIELDS = new Set([
 ])
 const PROJECT_SLUG = /^[a-z0-9][a-z0-9-]{0,47}$/
 const SHORT_ID = /^([A-Z][A-Z0-9]{0,9})-(\d{1,9})$/
+/** where a record id's prefix stores it, for {@link Objectives.hasRef} */
+const RECORD_TABLES = [
+  ["cmt_", "obj_comments"],
+  ["rel_", "obj_relations"],
+  ["lnk_", "obj_links"],
+  ...["lbl_", "cyc_", "ms_", "viw_", "tpl_", "upd_"].map((prefix) => [prefix, "obj_records"] as const),
+] as const
+
 const RESERVED_SLUGS = new Set(["local", "me", "relay", "inbox", "views", "all"])
 const COLOR = /^#[0-9a-fA-F]{6}$/
 const TIMEZONES = new Set<string>()
 const IDEMPOTENCY_MS = 86_400_000
+const PUBLISH_REFUSALS_MAX = 5
 const TITLE_CHARS = 256
 const BODY_BYTES = 65_536
 const DONE = new Set<ObjCategory>(["completed", "canceled"])
@@ -569,6 +581,7 @@ interface Ctx {
   signal?: { item: string } | undefined
   chats?: Parameters<ObjHost["startChat"]>[0][]
   chatsEnded?: Parameters<ObjHost["endChat"]>[0][]
+  chatMessages?: Parameters<ObjHost["chatMessage"]>[0][]
   caller: ObjCaller
   /** inside a write's transaction: cycle upkeep runs in it instead of its own */
   inTx?: boolean
@@ -688,9 +701,18 @@ function rollupOf(c: Counters): ObjRollup {
 
 const pathIds = (path: string): string[] => path.split("/").filter(Boolean)
 
+/** a timestamp parameter: RFC 3339 with an offset, never a relative form */
+function instant(value: unknown): number {
+  const t = typeof value === "string" ? timestampMs(value) : Number.NaN
+  if (Number.isNaN(t)) throw new RelayError("invalid_params", `${String(value)} is not a time: RFC 3339 with an offset`)
+  return t
+}
+
 /** the objectives engine of one home: a broker's local spaces or a hub's org spaces */
 export class Objectives {
   readonly limits: ObjLimits
+  private readonly outbox: { run: () => void; refusals: number }[] = []
+  private draining = false
 
   constructor(
     private readonly sql: Sql,
@@ -875,9 +897,43 @@ export class Objectives {
 
   /** a committed change's events, for live watchers; each watcher renders the item as it may see it */
   private emit(ctx: Ctx): void {
-    for (const e of ctx.events.splice(0)) this.host.emit({ space: e.space, seq: e.seq, event: e.event, item: e.item })
-    for (const c of ctx.chats?.splice(0) ?? []) this.host.startChat(c)
-    for (const c of ctx.chatsEnded?.splice(0) ?? []) this.host.endChat(c)
+    for (const e of ctx.events.splice(0)) this.enqueue(() => this.host.emit({ space: e.space, seq: e.seq, event: e.event, item: e.item }))
+    for (const c of ctx.chats?.splice(0) ?? []) this.enqueue(() => this.host.startChat(c))
+    for (const c of ctx.chatsEnded?.splice(0) ?? []) this.enqueue(() => this.host.endChat(c))
+    for (const m of ctx.chatMessages?.splice(0) ?? []) this.enqueue(() => this.host.chatMessage(m))
+    this.flush()
+  }
+
+  private enqueue(run: () => void): void {
+    this.outbox.push({ run, refusals: 0 })
+  }
+
+  private publish(run: () => void): void {
+    this.enqueue(run)
+    this.flush()
+  }
+
+  /**
+   * publishes committed callbacks in commit order; one the host refuses stays at the head and holds back the rest until the next flush,
+   * and is dropped after five refusals running
+   */
+  flush(): void {
+    if (this.draining) return
+    this.draining = true
+    try {
+      while (this.outbox.length) {
+        const head = this.outbox[0]!
+        try {
+          head.run()
+        } catch (error) {
+          if (++head.refusals < PUBLISH_REFUSALS_MAX) return
+          console.warn(`objectives: a host refused a publication callback ${PUBLISH_REFUSALS_MAX} times; it is dropped`, error)
+        }
+        this.outbox.shift()
+      }
+    } finally {
+      this.draining = false
+    }
   }
 
   /** an item as `caller` sees it without its body, or null when it cannot */
@@ -965,7 +1021,7 @@ export class Objectives {
           )
         else if (method === "obj_answered") return { stored: this.answered(String(p.message), String(p.from), String(p.body ?? "")) }
         else if (method === "obj_chat_unsend") this.chatUnsend(String(p.chat), Number(p.seq))
-        else if (method === "obj_chat_sent") this.chatSent(String(p.chat), Number(p.seq))
+        else if (method === "obj_chat_sent") this.turnSent(String(p.chat), Number(p.seq), ctx)
         else this.chatFailed(String(p.chat), String(p.reason ?? "the launcher failed"), p.clean === true)
         return { ok: true }
       }
@@ -980,7 +1036,13 @@ export class Objectives {
         }
         const map: Ctx = { caller, events: [], deliveries: [], inTx: true, touched: ctx.touched }
         try {
-          return this.mapInto(map, p.endpoint, p.objective as { item?: string; kind?: "issue" | "project"; brief?: string }, String(p.title ?? "worker"), null)
+          return this.mapInto(
+            map,
+            p.endpoint,
+            p.objective as { item?: string; kind?: "issue" | "project"; brief?: string },
+            String(p.title ?? "worker"),
+            typeof p.granter_item === "string" ? p.granter_item : null,
+          )
         } catch (error) {
           if (!(error instanceof RelayError)) throw error
           return null
@@ -1352,9 +1414,10 @@ export class Objectives {
   private principalInput(ctx: Ctx, v: unknown, field: string): string {
     if (typeof v !== "string" || !v.trim()) throw new RelayError("invalid_params", `${field} is a principal: an id, an address, me or member:<name>`)
     const t = v.trim()
-    const id = t === "me" ? ctx.caller.principal : this.host.principal(t) ? t : this.host.resolve(t)
-    if (!id || !this.host.principal(id)) throw new RelayError("not_found", `no principal ${t}`)
-    return id
+    const id = t === "me" ? ctx.caller.principal : (this.host.resolve(t) ?? (this.host.principal(t) ? t : null))
+    const view = id ? this.host.principal(id) : null
+    if (!id || !view) throw new RelayError("not_found", `no principal ${t}`)
+    return ctx.caller.kind === "member" && view.kind === "human" ? ctx.caller.principal : id
   }
 
   private principalMap(ids: Iterable<string | null | undefined>): ObjPrincipals {
@@ -1498,8 +1561,8 @@ export class Objectives {
     const kind = fields.kind
     if (kind !== "initiative" && kind !== "project" && kind !== "issue") throw new RelayError("invalid_params", "kind is initiative, project or issue")
     if (ctx.caller.readOnly || (role === "guest" && kind !== "issue")) throw new RelayError("scope_refused", "a guest only files issues")
-    if (ctx.caller.kind === "agent" && kind !== "issue" && space.set.agents_edit !== "all") {
-      if (kind === "initiative" || !parent || !this.canEdit(ctx, role, space, parent))
+    if (ctx.caller.kind === "agent" && kind !== "issue") {
+      if (kind === "initiative" ? space.set.agents_edit !== "all" : !parent || !this.canEdit(ctx, role, space, parent))
         throw new RelayError("scope_refused", "an agent creates a project only under a project it works on")
     }
     if (role === "guest") {
@@ -1626,8 +1689,8 @@ export class Objectives {
       .replace(/^-+|-+$/g, "")
       .slice(0, 48)
       .replace(/-+$/, "")
-    const base = raw && PROJECT_SLUG.test(raw) ? raw : "project"
     if (explicit && !PROJECT_SLUG.test(String(from))) throw new RelayError("invalid_params", "a project slug is lowercase letters, digits and '-', at most 48")
+    const base = explicit ? String(from) : raw && PROJECT_SLUG.test(raw) ? raw : "project"
     const taken = (s: string) =>
       !!one(
         this.sql,
@@ -1871,20 +1934,23 @@ export class Objectives {
     }
     if (Array.isArray(set.initiatives)) {
       const ids = [...new Set(set.initiatives.map((i) => this.item(ctx, i, "initiatives").item.id))]
+      const unseen = this.initiativesOf(row.id).filter((i) => !this.readable(ctx.caller, i))
+      if (new Set([...ids, ...unseen]).size > 64) throw new RelayError("invalid_params", "initiatives is a list of at most 64 initiatives")
       this.sql.all(`DELETE FROM obj_initiative_projects WHERE project = ?`, row.id)
-      for (const ini of ids) this.sql.all(`INSERT OR IGNORE INTO obj_initiative_projects (initiative, project) VALUES (?, ?)`, ini, row.id)
+      for (const ini of [...ids, ...unseen]) this.sql.all(`INSERT OR IGNORE INTO obj_initiative_projects (initiative, project) VALUES (?, ?)`, ini, row.id)
     }
   }
 
   private index(row: ItemRow): void {
     this.sql.all(`DELETE FROM obj_terms WHERE item = ?`, row.id)
     const title = new Set(termsOf(row.title))
-    const all = new Set([...title, ...termsOf(row.body)])
-    let n = 0
-    for (const term of all) {
-      if (n++ >= 2000) break
-      this.sql.all(`INSERT INTO obj_terms (space, term, item, title) VALUES (?, ?, ?, ?)`, row.space, term, row.id, title.has(term) ? 1 : 0)
-    }
+    const body = termsOf(row.body).filter((t) => !title.has(t))
+    for (const [terms, flag] of [
+      [[...title], 1],
+      [body, 0],
+    ] as const)
+      if (terms.length)
+        this.sql.all(`INSERT INTO obj_terms (space, term, item, title) SELECT ?, value, ?, ? FROM json_each(?)`, row.space, row.id, flag, JSON.stringify(terms))
   }
 
   private bumpAncestors(path: string, self: string, delta: Counters): void {
@@ -1925,7 +1991,7 @@ export class Objectives {
     const changes: Record<string, { from: unknown; to: unknown }> = {}
     for (const k of Object.keys(set)) {
       if (k === "labels" || k === "initiatives") {
-        const before = k === "labels" ? (this.labelsOf([item.id]).get(item.id) ?? []) : this.initiativesOf(item.id)
+        const before = k === "labels" ? (this.labelsOf([item.id]).get(item.id) ?? []) : this.initiativesOf(item.id).filter((i) => this.readable(ctx.caller, i))
         const after =
           k === "initiatives" && Array.isArray(set[k]) ? [...new Set((set[k] as unknown[]).map((i) => this.item(ctx, i, "initiatives").item.id))] : set[k]
         changes[k] = { from: before, to: after }
@@ -1975,12 +2041,12 @@ export class Objectives {
       return Object.keys(o).length ? o : null
     }
     const st = pick(["state", "status"])
+    let sentBack = false
     if (st) {
       const to = after.kind === "issue" ? this.stateOf(space, after.state).name : after.status
       this.event(ctx, sp(), fresh, "state", st, null, `moved to ${to}`, by)
       const wasHuman = item.state_cat === "completed" || (item.kind === "issue" && space.st.find((x) => x.id === item.state)?.needs_human === true)
-      if (wasHuman && (fresh.state_cat === "unstarted" || fresh.state_cat === "started") && ctx.caller.kind !== "agent")
-        this.implicitWake(ctx, sp(), fresh, "sent_back")
+      sentBack = wasHuman && (fresh.state_cat === "unstarted" || fresh.state_cat === "started") && ctx.caller.kind !== "agent"
     }
     const asg = pick(["owner", "agent"])
     if (asg)
@@ -2012,6 +2078,7 @@ export class Objectives {
     const rest = pick(Object.keys(changes).filter((k) => !["state", "status", "owner", "agent", "parent", "archived"].includes(k)))
     if (rest) this.event(ctx, sp(), fresh, "updated", rest, null, `changed ${Object.keys(rest).join(", ")}`, by)
     if (ext?.changes) this.externalEvent(ctx, sp(), fresh, ext.changes, null, by)
+    if (sentBack) this.implicitWake(ctx, sp(), fresh, "sent_back")
     return fresh
   }
 
@@ -2235,6 +2302,7 @@ export class Objectives {
       ctx.deliveries.length = 0
       ctx.chats = []
       ctx.chatsEnded = []
+      ctx.chatMessages = []
       return null
     } finally {
       this.emit(ctx)
@@ -2250,7 +2318,7 @@ export class Objectives {
   ): { item: string; short_id: string; address: string } | null {
     {
       let row: ItemRow
-      const target = spec.item ?? (spec.kind ? granterItem : null)
+      const target = spec.item ?? (spec.kind && granterItem && this.objectiveOpen(granterItem, ctx.caller.principal) ? granterItem : null)
       if (!target) return null
       const found = this.item(ctx, target)
       if (!found.space.set.fleet || found.space.archived_at !== null) return null
@@ -2271,11 +2339,17 @@ export class Objectives {
     }
   }
 
-  /** whether a reference names an item, space or chat of this home */
+  /** whether a reference names an item, space, chat, record or workflow state of this home */
   hasRef(ref: string): boolean {
     if (ref.startsWith("obj_")) return !!this.itemRow(ref)
     if (ref.startsWith("spc_")) return !!one(this.sql, `SELECT 1 FROM obj_spaces WHERE id = ?`, ref)
     if (ref.startsWith("chat_")) return !!one(this.sql, `SELECT 1 FROM obj_chats WHERE id = ?`, ref)
+    const table = RECORD_TABLES.find(([prefix]) => ref.startsWith(prefix))?.[1]
+    if (table) return !!one(this.sql, `SELECT 1 FROM ${table} WHERE id = ?`, ref)
+    if (ref.startsWith("st_"))
+      return this.sql
+        .all<{ states: string }>(`SELECT states FROM obj_spaces`)
+        .some((r) => (JSON.parse(r.states) as { id?: unknown }[]).some((s) => s.id === ref))
     if (SHORT_ID.test(ref)) return !!this.byShortId(ref)
     return false
   }
@@ -2648,7 +2722,7 @@ export class Objectives {
       if (!Array.isArray(p.spaces) || p.spaces.length > 64) throw new RelayError("invalid_params", "spaces is a list of at most 64 spaces")
       spaces = p.spaces.map((s) => this.space(ctx, s))
     } else spaces = this.visibleSpaces(ctx.caller)
-    const limit = p.limit === undefined ? 50 : Number(p.limit)
+    const limit = p.limit === undefined ? Math.min(50, this.limits.objPageMax) : Number(p.limit)
     if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.objPageMax)
       throw new RelayError("invalid_params", `limit is 1 to ${this.limits.objPageMax}`)
     if (!spaces.length) return { items: [], cursor: null, total: 0, principals: {} }
@@ -2677,6 +2751,10 @@ export class Objectives {
         throw new RelayError("invalid_params", "view is a view id, my, my_agents or decisions")
       else {
         const v = this.recordRow(ctx, "view", p.view)
+        if (v.space !== null) {
+          spaces = spaces.filter((s) => s.space.id === v.space)
+          if (!spaces.length) return { items: [], cursor: null, total: 0, principals: {} }
+        }
         const data = json<{ filter: unknown; sort: ObjSort[]; q?: string }>(v.data, { filter: null, sort: [] })
         if (data.filter) filters.push(checkFilter(data.filter, this.limits.objFilterNodes))
         if (data.q) q = [q, data.q].filter(Boolean).join(" ")
@@ -2688,7 +2766,7 @@ export class Objectives {
       if (parsed.filter) filters.push(checkFilter(parsed.filter, this.limits.objFilterNodes))
       q = [q, parsed.q].filter(Boolean).join(" ")
     } else if (p.filter !== undefined && p.filter !== null) filters.push(checkFilter(p.filter, this.limits.objFilterNodes))
-    const c = new Compiler(this, ctx, spaces)
+    const c = new Compiler(this, ctx, spaces, this.host.now())
     const where: string[] = [spaces.length === 1 ? `i.space = ?` : `i.space IN (SELECT value FROM json_each(?))`]
     const args: SqlValue[] = [spaces.length === 1 ? spaces[0]!.space.id : JSON.stringify(spaces.map((s) => s.space.id))]
     const mentionsArchived = filters.some((f) => namesField(f, "archived"))
@@ -2720,18 +2798,17 @@ export class Objectives {
     else if (/^\d{1,9}$/.test(qt) && spaces.length === 1)
       exact = one<{ id: string }>(this.sql, `SELECT id FROM obj_items WHERE space = ? AND number = ?`, spaces[0]!.space.id, Number(qt))?.id ?? null
     if (tokens.length || exact) {
-      const termConds = tokens.map(() => `i.id IN (SELECT item FROM obj_terms WHERE space IN (SELECT value FROM json_each(?)) AND term >= ? AND term < ?)`)
-      const spaceIds = JSON.stringify(spaces.map((s) => s.space.id))
-      const termArgs = tokens.flatMap((t) => [spaceIds, t, prefixEnd(t)])
-      const matchSql = termConds.length ? termConds.join(" AND ") : "0"
+      const ranges = JSON.stringify(tokens.map((t) => [t, prefixEnd(t)]))
+      const inRange = `t.term >= json_extract(r.value, '$[0]') AND t.term < json_extract(r.value, '$[1]')`
+      const matchSql = tokens.length
+        ? `i.id IN (SELECT t.item FROM json_each(?) r CROSS JOIN obj_terms t ON ${inRange} WHERE t.space IN (SELECT value FROM json_each(?)) GROUP BY t.item HAVING COUNT(DISTINCT r.key) = ?)`
+        : "0"
       where.push(exact ? `(i.id = ? OR (${matchSql}))` : `(${matchSql})`)
-      args.push(...(exact ? [exact] : []), ...termArgs)
+      args.push(...(exact ? [exact] : []), ...(tokens.length ? [ranges, JSON.stringify(spaces.map((s) => s.space.id)), tokens.length] : []))
       if (!p.sort && !viewSort.length && !decisions) {
-        const inTitle = tokens.map(
-          () => `EXISTS (SELECT 1 FROM obj_terms t WHERE t.space = i.space AND t.item = i.id AND t.title = 1 AND t.term >= ? AND t.term < ?)`,
-        )
-        const expr = `(${exact ? "(i.id = ?) * 2" : "0"} + ${inTitle.length ? `(${inTitle.join(" AND ")})` : "0"})`
-        sortKeys.push({ expr, dir: "desc", args: [...(exact ? [exact] : []), ...tokens.flatMap((t) => [t, prefixEnd(t)])] })
+        const inTitle = `(SELECT COUNT(DISTINCT r.key) FROM json_each(?) r CROSS JOIN obj_terms t ON ${inRange} WHERE t.space = i.space AND t.item = i.id AND t.title = 1) = ?`
+        const expr = `(${exact ? "(i.id = ?) * 2" : "0"} + ${tokens.length ? `(${inTitle})` : "0"})`
+        sortKeys.push({ expr, dir: "desc", args: [...(exact ? [exact] : []), ...(tokens.length ? [ranges, tokens.length] : [])] })
       }
     }
     const sorts = checkSort(p.sort ?? (viewSort.length ? viewSort : undefined))
@@ -3056,7 +3133,7 @@ export class Objectives {
   private records(ctx: Ctx, p: Params): unknown {
     const type = p.type as ObjRecordType
     if (!RECORD_TYPES.has(type)) throw new RelayError("invalid_params", `type is ${[...RECORD_TYPES].join(", ")}`)
-    const limit = p.limit === undefined ? 50 : Number(p.limit)
+    const limit = p.limit === undefined ? Math.min(50, this.limits.objPageMax) : Number(p.limit)
     if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.objPageMax)
       throw new RelayError("invalid_params", `limit is 1 to ${this.limits.objPageMax}`)
     const after = p.cursor === undefined || p.cursor === null ? null : recordCursor(p.cursor)
@@ -3198,6 +3275,7 @@ export class Objectives {
   private put(ctx: Ctx, p: Params): unknown {
     const type = p.type as ObjRecordType
     if (!RECORD_TYPES.has(type)) throw new RelayError("invalid_params", `type is ${[...RECORD_TYPES].join(", ")}`)
+    if (p.archived !== undefined && typeof p.archived !== "boolean") throw new RelayError("invalid_params", "archived is a boolean")
     if (p.external === undefined) {
       const out = this.putTyped(ctx, type, p) as Params
       return EXTERNAL_KINDS.has(type)
@@ -3832,14 +3910,15 @@ export class Objectives {
           const f = p.fields ?? {}
           if (!isObj(f) || "space" in f || "kind" in f || "parent" in f)
             throw new RelayError("invalid_params", "fields is an item create without space, kind and parent")
-          if ("external" in f) throw new RelayError("invalid_params", "a template carries no external entries: they name one item")
+          if ("external" in f || "ext_key" in f) throw new RelayError("invalid_params", "a template carries no external entries: they name one item")
           data.fields = f
         }
         if (pick("children")) {
           const c = p.children ?? []
           if (!Array.isArray(c) || c.length > 50 || c.some((x) => !isObj(x) || "space" in x || "parent" in x))
             throw new RelayError("invalid_params", "children is a list of at most 50 item creates")
-          if (c.some((x) => "external" in (x as Params))) throw new RelayError("invalid_params", "a template carries no external entries: they name one item")
+          if (c.some((x) => "external" in (x as Params) || "ext_key" in (x as Params)))
+            throw new RelayError("invalid_params", "a template carries no external entries: they name one item")
           data.children = c
         }
         if (JSON.stringify(data).length > 262_144) throw new RelayError("too_large", "a template is at most 256 KiB")
@@ -3977,6 +4056,15 @@ export class Objectives {
         { type: "relation", id: r.id },
         `no longer ${r.type} ${this.shortId(b.space, b.item)}`,
       )
+      this.event(
+        ctx,
+        this.spaceById(b.space.id)!,
+        b.item,
+        "unrelated",
+        { relation: { from: { type: r.type, from: r.src }, to: null } },
+        { type: "relation", id: r.id },
+        `no longer ${r.type === "blocks" ? "blocked by" : r.type === "duplicate" ? "duplicated by" : "related to"} ${this.shortId(a.space, a.item)}`,
+      )
       return { removed: true }
     }
     if (type === "link") {
@@ -3998,6 +4086,8 @@ export class Objectives {
 
   private subscribe(ctx: Ctx, p: Params): { subscribed: boolean; events?: ObjEvent[] } {
     if (typeof p.topic === "string") {
+      const home = p.topic.slice(0, Math.max(0, p.topic.lastIndexOf("#"))).replace(/\/$/, "")
+      if (home && !this.host.isHome(home)) throw new RelayError("not_found", `no topic ${p.topic}`)
       const name = p.topic.slice(p.topic.lastIndexOf("#") + 1)
       const target = this.topicTarget(ctx.caller, name)
       if (!target) throw new RelayError("invalid_params", "topic is <home>/#obj.<space>[.<n>]")
@@ -4201,13 +4291,7 @@ export class Objectives {
         short,
         now,
       )
-      const over = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_notifs WHERE principal = ?`, principal)!.n - this.limits.objInboxMax
-      if (over > 0)
-        this.sql.all(
-          `DELETE FROM obj_notifs WHERE id IN (SELECT id FROM obj_notifs WHERE principal = ? ORDER BY read_at IS NULL, created_at, id LIMIT ?)`,
-          principal,
-          over,
-        )
+      this.trimInbox(principal)
       const loud = LOUD.has(type) && (type !== "related" || JSON.stringify(changes).includes('"blocks"'))
       if ((loud || reason === "mention") && this.host.principal(principal)?.kind === "agent") loudTo.push(principal)
     }
@@ -4277,7 +4361,7 @@ export class Objectives {
   }
 
   private inbox(ctx: Ctx, p: Params): { notifications: ObjNotification[]; unread: number; cursor: string | null; principals: ObjPrincipals } {
-    const limit = p.limit === undefined ? 50 : Number(p.limit)
+    const limit = p.limit === undefined ? Math.min(50, this.limits.objPageMax) : Number(p.limit)
     if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.objPageMax)
       throw new RelayError("invalid_params", `limit is 1 to ${this.limits.objPageMax}`)
     const now = this.host.now()
@@ -4383,7 +4467,7 @@ export class Objectives {
       set = p.archived ? `archived_at = IFNULL(archived_at, ?)` : `archived_at = NULL`
       if (p.archived) setArgs.push(now)
     } else {
-      const until = p.snooze_until === null ? null : timeValue(p.snooze_until, now)
+      const until = p.snooze_until === null ? null : instant(p.snooze_until)
       set = `snoozed_until = ?`
       setArgs.push(until)
     }
@@ -4400,7 +4484,7 @@ export class Objectives {
           args.push(p.before)
         } else {
           where.push(`created_at <= ?`)
-          args.push(timeValue(p.before, now))
+          args.push(instant(p.before))
         }
       }
     } else throw new RelayError("invalid_params", "name ids or all")
@@ -4421,10 +4505,22 @@ export class Objectives {
 
   // ---------------------------------------------------------------- decisions, asks, wakes and side chats (C2)
 
-  /** the endpoint a wake reaches: the lane that did the work when it was handed back up, else the current agent */
+  /** the endpoint a wake reaches: the lane that did the work when it was handed back up or the current agent is gone, else the current agent */
   wakeTarget(item: Pick<ItemRow, "agent" | "last_agent"> & { id?: string }, upto?: number): string | null {
-    if (item.last_agent && (!item.agent || this.host.ancestors(item.last_agent).includes(item.agent) || this.releasedFrom(item, upto))) return item.last_agent
+    if (
+      item.last_agent &&
+      (!item.agent ||
+        this.host.ancestors(item.last_agent).includes(item.agent) ||
+        (upto === undefined && this.gone(item.agent)) ||
+        this.releasedFrom(item, upto))
+    )
+      return item.last_agent
     return item.agent
+  }
+
+  /** whether an endpoint is gone: retired, or no longer addressable */
+  private gone(ep: string): boolean {
+    return this.host.endpoint(ep)?.retired === true || !this.host.principal(ep)?.address
   }
 
   /** the `changes` of an item's `assigned` events up to `upto`, newest first, a page at a time, until `pick` answers */
@@ -4502,6 +4598,11 @@ export class Objectives {
         for (const [field, change] of Object.entries(json<Record<string, { from: unknown; to?: unknown }>>(e.changes, {})))
           if (field === "external") {
             if (e.record === null) view.external = rewound(view.external, change)
+          } else if (field === "initiatives" && Array.isArray(view.initiatives)) {
+            const from = Array.isArray(change.from) ? change.from : []
+            const to = Array.isArray(change.to) ? change.to : []
+            const kept = view.initiatives.filter((id) => !to.includes(id) || from.includes(id))
+            view.initiatives = [...kept, ...from.filter((id) => !kept.includes(id))]
           } else if (field in view && field !== "id") view[field] = change.from
       view.external = withKey(view.external, view.ext_key ?? null)
       for (const field of AS_OF_DERIVED) delete view[field]
@@ -4704,11 +4805,18 @@ export class Objectives {
     }
   }
 
-  /** whether the caller may wake or ask through an item: its owner, a human member, or an agent with authority over the target */
-  private mayReach(ctx: Ctx, role: ObjRole, item: ItemRow, target: string | null): boolean {
-    if (ctx.caller.readOnly || role === "guest") return false
-    if (ctx.caller.kind !== "agent") return true
-    return (target !== null && (target === ctx.caller.principal || this.host.authority(ctx.caller.principal, target))) || item.owner === ctx.caller.principal
+  /**
+   * whether the caller may wake or, with `ask`, ask through an item: its owner, a human member, or an agent with authority over the target
+   * (or, to ask, the target itself); a guest only asks
+   */
+  private mayReach(ctx: Ctx, role: ObjRole, item: ItemRow, target: string | null, ask = false): boolean {
+    if (ctx.caller.readOnly) return false
+    if (role === "guest" && !ask) return false
+    if (ctx.caller.kind !== "agent") return role !== "guest" || item.owner === ctx.caller.principal
+    return (
+      (target !== null && ((ask && target === ctx.caller.principal) || this.host.authority(ctx.caller.principal, target))) ||
+      item.owner === ctx.caller.principal
+    )
   }
 
   /**
@@ -4718,7 +4826,7 @@ export class Objectives {
   private ask(ctx: Ctx, p: Params): Params {
     const { item, space, role } = this.item(ctx, p.item)
     const target = this.wakeTarget(item)
-    if (!this.mayReach(ctx, role, item, target)) throw new RelayError("scope_refused", `you may not ask through ${this.shortId(space, item)}`)
+    if (!this.mayReach(ctx, role, item, target, true)) throw new RelayError("scope_refused", `you may not ask through ${this.shortId(space, item)}`)
     if (!target || !this.host.principal(target)?.address) throw new RelayError("invalid_params", `${this.shortId(space, item)} has no agent to ask`)
     const body = str(p.text, "text", 16_384)
     if (bytes(body) > 16_384) throw new RelayError("too_large", "text is at most 16384 bytes")
@@ -4901,7 +5009,7 @@ export class Objectives {
     let outcome: string
     let message: string | undefined
     let to: string | undefined
-    if (!target || fresh || wakeable === "unwakeable") {
+    if (!target || fresh || wakeable === "unwakeable" || !this.principalRole(target, space)) {
       if (!explicit && !fresh) {
         this.needsLane(ctx, space, item, "needs a fresh lane")
         outcome = "fresh"
@@ -4955,7 +5063,7 @@ export class Objectives {
       const row = this.itemRow(id)
       if (!row?.agent) continue
       const st = this.host.endpoint(row.agent)
-      if (!st || st.retired || (st.presence !== "online" && st.presence !== "idle")) continue
+      if (!st || st.retired || (st.presence !== "online" && st.presence !== "idle") || !this.principalRole(row.agent, space)) continue
       try {
         this.host.request({
           actor: ctx.caller.principal,
@@ -4983,6 +5091,7 @@ export class Objectives {
       .map((r) => r.principal)
       .filter((p) => this.host.principal(p)?.kind !== "agent")
     for (const principal of new Set([item.owner, ...admins].filter((x): x is string => !!x))) {
+      if (!this.principalRole(principal, space)) continue
       this.sql.all(
         `INSERT INTO obj_notifs (id, principal, space, item, event, seq, reason, actor, summary, created_at, read_at, snoozed_until, archived_at)
          VALUES (?, ?, ?, ?, '', ?, 'review', ?, ?, ?, NULL, NULL, NULL)`,
@@ -4995,17 +5104,29 @@ export class Objectives {
         summary,
         now,
       )
+      this.trimInbox(principal)
     }
   }
 
-  /** an implicit wake after a change; never throws */
+  /** keeps a principal's inbox within `objInboxMax`, dropping read notifications first, then the oldest */
+  private trimInbox(principal: string): void {
+    const over = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_notifs WHERE principal = ?`, principal)!.n - this.limits.objInboxMax
+    if (over > 0)
+      this.sql.all(
+        `DELETE FROM obj_notifs WHERE id IN (SELECT id FROM obj_notifs WHERE principal = ? ORDER BY read_at IS NULL, created_at, id LIMIT ?)`,
+        principal,
+        over,
+      )
+  }
+
+  /** an implicit wake after a change; a storage failure fails the change, any other refusal leaves it be */
   private implicitWake(ctx: Ctx, space: Space, item: ItemRow, reason: string): void {
     try {
       const target = this.wakeTarget(item)
-      if (!target) {
+      if (target !== null && target === ctx.caller.principal) return
+      if (!target || !this.principalRole(target, space)) {
         if (reason === "comment") return
       } else {
-        if (target === ctx.caller.principal || !this.principalRole(target, space)) return
         const state = this.host.endpoint(target)
         if (state?.presence === "online" && reason !== "pr") return
       }
@@ -5019,7 +5140,7 @@ export class Objectives {
         false,
       )
     } catch (error) {
-      if (!(error instanceof RelayError)) throw error
+      if (!(error instanceof RelayError) || error.code === "unavailable") throw error
     }
   }
 
@@ -5132,11 +5253,21 @@ export class Objectives {
     const body = text(p.text, "text")
     if (!body.trim() || bytes(body) > 16_384) throw new RelayError("invalid_params", "text is 1 to 16384 bytes")
     this.scan(body)
-    const seq = this.chatAppend(chat, "human", ctx.caller.principal, body)
-    return { seq, send: { to: chat.endpoint_id, address: this.host.principal(chat.endpoint_id)?.address ?? null, text: body, thread: `chat:${chat.id}` } }
+    const seq = this.chatAppend(ctx, chat, "human", ctx.caller.principal, body)
+    const space = this.spaceById(chat.space)!
+    return {
+      seq,
+      send: {
+        to: chat.endpoint_id,
+        address: this.host.principal(chat.endpoint_id)?.address ?? null,
+        text: body,
+        thread: `chat:${chat.id}`,
+        obj: { space: this.spaceAddress(space), item: chat.item, seq: space.seq, type: "chat", chat: chat.id },
+      },
+    }
   }
 
-  private chatAppend(chat: ChatRow, from: "human" | "chat", by: string, body: string): number {
+  private chatAppend(ctx: Ctx, chat: ChatRow, from: "human" | "chat", by: string, body: string): number {
     const now = this.host.now()
     const seq = (one<{ s: number | null }>(this.sql, `SELECT MAX(seq) AS s FROM obj_chat_messages WHERE chat = ?`, chat.id)!.s ?? 0) + 1
     this.sql.all(
@@ -5149,13 +5280,20 @@ export class Objectives {
       now,
     )
     this.sql.all(`UPDATE obj_chats SET last_at = ? WHERE id = ?`, now, chat.id)
-    if (from !== "human")
-      this.host.chatMessage({ chat: chat.id, owner: chat.started_by, space: chat.space, message: { seq, from, by, text: body, at: iso(now) } })
+    if (from !== "human") {
+      ctx.chatMessages ??= []
+      ctx.chatMessages.push({ chat: chat.id, owner: chat.started_by, space: chat.space, message: { seq, from, by, text: body, at: iso(now) } })
+    }
     return seq
   }
 
   /** the host sent a human turn's message: the turn shows, and its watchers hear of it; a turn already shown or taken back changes nothing */
   chatSent(chat: string, seq: number): void {
+    this.turnSent(chat, seq)
+  }
+
+  /** {@link chatSent}, its watchers told after `ctx` commits when given */
+  private turnSent(chat: string, seq: number, ctx?: Ctx): void {
     if (!Number.isInteger(seq)) return
     const row = one<{ by: string; text: string; at: number }>(
       this.sql,
@@ -5166,7 +5304,13 @@ export class Objectives {
     const c = one<ChatRow>(this.sql, `SELECT * FROM obj_chats WHERE id = ?`, chat)
     if (!row || !c) return
     this.sql.all(`UPDATE obj_chat_messages SET from_kind = 'human' WHERE chat = ? AND seq = ? AND from_kind = 'pending'`, chat, seq)
-    this.host.chatMessage({ chat, owner: c.started_by, space: c.space, message: { seq, from: "human", by: row.by, text: row.text, at: iso(row.at) } })
+    const message = { chat, owner: c.started_by, space: c.space, message: { seq, from: "human", by: row.by, text: row.text, at: iso(row.at) } }
+    if (!ctx) {
+      this.publish(() => this.host.chatMessage(message))
+      return
+    }
+    ctx.chatMessages ??= []
+    ctx.chatMessages.push(message)
   }
 
   private chatMessages(ctx: Ctx, p: Params): Params {
@@ -5269,7 +5413,7 @@ export class Objectives {
     }
     if (chat.state !== "ready" && chat.state !== "starting") throw new RelayError("invalid_params", `the chat is ${chat.state}`)
     const body = text(p.text, "text")
-    return { seq: this.chatAppend(chat, "chat", ctx.caller.principal, this.host.redact(body)) }
+    return { seq: this.chatAppend(ctx, chat, "chat", ctx.caller.principal, this.host.redact(body)) }
   }
 
   /**
@@ -5309,7 +5453,7 @@ export class Objectives {
       now - CHAT_IDLE_MS,
     )) {
       this.sql.all(`UPDATE obj_chats SET state = 'ended', reason = 'idle', ended_at = ? WHERE id = ?`, now, r.id)
-      this.host.endChat({ chat: r.id, endpoint: r.endpoint, machine: r.machine })
+      this.publish(() => this.host.endChat({ chat: r.id, endpoint: r.endpoint, machine: r.machine }))
     }
     for (const r of this.sql.all<ChatRow>(
       `SELECT c.* FROM obj_chats c JOIN obj_spaces s ON s.id = c.space
@@ -5318,7 +5462,7 @@ export class Objectives {
       now,
     )) {
       this.sql.all(`DELETE FROM obj_chat_messages WHERE chat = ?`, r.id)
-      this.host.purgeThread(`chat:${r.id}`)
+      this.publish(() => this.host.purgeThread(`chat:${r.id}`))
       this.sql.all(`UPDATE obj_chats SET purged_at = ? WHERE id = ?`, now, r.id)
     }
     this.sql.all(`DELETE FROM obj_asks WHERE expires_at < ?`, now)
@@ -5477,7 +5621,7 @@ export class Objectives {
       cycle,
     )!
     this.sql.all(
-      `INSERT OR REPLACE INTO obj_cycle_days (cycle, date, points, completed, started) VALUES (?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO obj_cycle_days (cycle, date, points, completed, started) VALUES (?, ?, ?, ?, ?)`,
       cycle,
       date,
       a.p ?? 0,
@@ -5552,19 +5696,14 @@ function sortExprs(s: ObjSort, spaces: Space[]): { expr: string; dir: "asc" | "d
 class Compiler {
   readonly args: SqlValue[] = []
   private readonly spaces: Space[]
-  /** the one instant every relative condition of the filter is measured from */
-  private readonly now = Date.now()
-
   constructor(
     private readonly obj: Objectives,
     private readonly ctx: Ctx,
     spaces: { space: Space }[],
+    /** the one instant every relative condition of the filter is measured from */
+    private readonly now: number,
   ) {
     this.spaces = spaces.map((s) => s.space)
-  }
-
-  private tz(): string {
-    return this.spaces.length === 1 ? this.spaces[0]!.timezone : "UTC"
   }
 
   needsHuman(): { sql: string; args: SqlValue[] } {
@@ -5581,16 +5720,60 @@ class Compiler {
   filter(f: ObjFilter): string {
     if ("and" in f) return f.and.length ? `(${f.and.map((x) => this.filter(x)).join(" AND ")})` : "1"
     if ("or" in f) return f.or.length ? `(${f.or.map((x) => this.filter(x)).join(" OR ")})` : "0"
-    if ("not" in f) return `NOT ${this.filter(f.not)}`
+    if ("not" in f) return `NOT IFNULL(${this.filter(f.not)}, 0)`
     return this.cond(f)
+  }
+
+  /**
+   * a date condition, its relative dates resolved in each candidate item's space time zone; spaces whose zones resolve every value
+   * alike share one condition, so an absolute date compiles once and a relative one at most once per distinct local date
+   */
+  private dates(col: string, c: ObjCond, now: number): string {
+    const groups = new Map<string, { tz: string; ids: string[] }>()
+    const keys = new Map<string, string | null>()
+    for (const s of this.spaces) {
+      if (!keys.has(s.timezone)) {
+        let key: string | null = null
+        try {
+          key = JSON.stringify(this.list(c).map((v) => dateValue(v, s.timezone, now)))
+        } catch (error) {
+          if (!(error instanceof RelayError)) throw error
+        }
+        keys.set(s.timezone, key)
+      }
+      const key = keys.get(s.timezone)
+      if (key === null || key === undefined) return this.scalar(col, c, (v) => dateValue(v, s.timezone, now))
+      const group = groups.get(key)
+      if (group) group.ids.push(s.id)
+      else groups.set(key, { tz: s.timezone, ids: [s.id] })
+    }
+    const all = [...groups.values()]
+    if (all.length < 2) return this.scalar(col, c, (v) => dateValue(v, all[0]?.tz ?? "UTC", now))
+    const many = c.op === "in" || c.op === "nin" || c.op === "has_any"
+    const bySpace: Record<string, string | string[]> = {}
+    for (const { tz, ids } of all) {
+      const values = this.list(c).map((v) => dateValue(v, tz, now))
+      for (const id of ids) bySpace[id] = many ? values : values[0]!
+    }
+    return this.scalar(col, c, () => null, JSON.stringify(bySpace))
   }
 
   private list(c: ObjCond): unknown[] {
     return c.op === "in" || c.op === "nin" || c.op === "has_any" || c.op === "has_all" ? (c.value as unknown[]) : [c.value]
   }
 
-  private scalar(col: string, c: ObjCond, conv: (v: unknown) => SqlValue): string {
+  /** a condition on a column; with `bySpace`, a JSON object of each space's value (or list), bound once */
+  private scalar(col: string, c: ObjCond, conv: (v: unknown) => SqlValue, bySpace?: string): string {
     const a = this.args
+    const at = `'$."' || i.space || '"'`
+    const one = (): string => {
+      a.push(bySpace ?? conv(c.value))
+      return bySpace === undefined ? "?" : `json_extract(?, ${at})`
+    }
+    const set = (): string => {
+      a.push(bySpace ?? JSON.stringify(this.list(c).map(conv)))
+      return bySpace === undefined ? "(SELECT value FROM json_each(?))" : `(SELECT value FROM json_each(?, ${at}))`
+    }
     switch (c.op) {
       case "null":
         return `${col} IS NULL`
@@ -5599,25 +5782,20 @@ class Compiler {
       case "eq":
       case "has":
         if (c.value === null) return `${col} IS NULL`
-        a.push(conv(c.value))
-        return `${col} = ?`
+        return `${col} = ${one()}`
       case "neq":
         if (c.value === null) return `${col} IS NOT NULL`
-        a.push(conv(c.value))
-        return `(${col} IS NULL OR ${col} != ?)`
+        return `(${col} IS NULL OR ${col} != ${one()})`
       case "in":
       case "has_any":
-        a.push(JSON.stringify(this.list(c).map(conv)))
-        return `${col} IN (SELECT value FROM json_each(?))`
+        return `${col} IN ${set()}`
       case "nin":
-        a.push(JSON.stringify(this.list(c).map(conv)))
-        return `(${col} IS NULL OR ${col} NOT IN (SELECT value FROM json_each(?)))`
+        return `(${col} IS NULL OR ${col} NOT IN ${set()})`
       case "lt":
       case "lte":
       case "gt":
       case "gte":
-        a.push(conv(c.value))
-        return `${col} ${{ lt: "<", lte: "<=", gt: ">", gte: ">=" }[c.op]} ?`
+        return `${col} ${{ lt: "<", lte: "<=", gt: ">", gte: ">=" }[c.op]} ${one()}`
       default:
         throw new RelayError("invalid_params", `${c.field} takes no ${c.op}`)
     }
@@ -5625,28 +5803,36 @@ class Compiler {
 
   /** an item's external entries: `eq`/`in` by `<system>:<id>`, `has` a system, `null`/`not_null` any; `key` is the ext_key */
   private external(c: ObjCond): string {
-    const one = (v: unknown): string => {
+    const split = (v: unknown): [string, string] => {
       const m = typeof v === "string" ? EXTERNAL_VALUE.exec(v) : null
       if (!m || m[2]!.length > EXT_ID_CHARS) throw new RelayError("invalid_params", "external takes <system>:<id>")
-      if (m[1] === "key") {
-        this.args.push(m[2]!)
-        return `(i.ext_key IS NOT NULL AND i.ext_key = ?)`
+      return [m[1]!, m[2]!]
+    }
+    const match = (values: unknown[]): string => {
+      const pairs = values.map(split)
+      const keys = pairs.filter(([system]) => system === "key").map(([, id]) => id)
+      const others = pairs.filter(([system]) => system !== "key").map(([system, id]) => `${system}:${id}`)
+      const parts: string[] = []
+      if (keys.length) {
+        this.args.push(JSON.stringify(keys))
+        parts.push(`(i.ext_key IS NOT NULL AND i.ext_key IN (SELECT value FROM json_each(?)))`)
       }
-      this.args.push(m[1]!, m[2]!)
-      return `i.id IN (SELECT x.target FROM obj_external x WHERE x.system = ? AND x.ext_id = ? AND x.kind = 'item')`
+      if (others.length) {
+        this.args.push(JSON.stringify(others))
+        parts.push(
+          `i.id IN (SELECT x.target FROM json_each(?) v JOIN obj_external x ON x.system = substr(v.value, 1, instr(v.value, ':') - 1) AND x.ext_id = substr(v.value, instr(v.value, ':') + 1) WHERE x.kind = 'item')`,
+        )
+      }
+      return parts.length ? `(${parts.join(" OR ")})` : "0"
     }
     const any = `(i.ext_key IS NOT NULL OR EXISTS (SELECT 1 FROM obj_external x WHERE x.target = i.id AND x.kind = 'item'))`
     switch (c.op) {
       case "eq":
-        return one(c.value)
-      case "neq":
-        return `NOT ${one(c.value)}`
       case "in":
-      case "nin": {
-        const list = this.list(c)
-        const sql = list.length ? `(${list.map(one).join(" OR ")})` : "0"
-        return c.op === "in" ? sql : `NOT ${sql}`
-      }
+        return match(this.list(c))
+      case "neq":
+      case "nin":
+        return `NOT ${match(this.list(c))}`
       case "has": {
         if (typeof c.value !== "string" || !SYSTEM.test(c.value)) throw new RelayError("invalid_params", "external has a system name")
         if (c.value === "key") return `i.ext_key IS NOT NULL`
@@ -5696,7 +5882,7 @@ class Compiler {
       case "due":
       case "start_on":
       case "target_on":
-        return this.scalar(`i.${c.field}`, c, (v) => dateValue(v, this.tz(), now))
+        return this.dates(`i.${c.field}`, c, now)
       case "created_at":
       case "updated_at":
       case "completed_at":
@@ -5957,7 +6143,7 @@ function externalInput(v: unknown, item: boolean): Map<string, ExtInput | null> 
     if (typeof e.id !== "string" || !e.id || e.id.length > EXT_ID_CHARS)
       throw new RelayError("invalid_params", `external.${system}.id is 1 to ${EXT_ID_CHARS} characters`)
     const url = e.url ?? null
-    if (url !== null && (typeof url !== "string" || url.length > 2048 || !/^https?:\/\//i.test(url)))
+    if (url !== null && (typeof url !== "string" || url.length > 2048 || !httpUrl(url)))
       throw new RelayError("invalid_params", `external.${system}.url is an http(s) URL of at most 2048 characters, or null`)
     const version = e.synced_version ?? null
     if (version !== null && (typeof version !== "string" || !version || version.length > 128))
@@ -5968,6 +6154,24 @@ function externalInput(v: unknown, item: boolean): Map<string, ExtInput | null> 
     out.set(system, { id: e.id, url, synced_version: version, synced_at: at === null ? null : ms })
   }
   return out
+}
+
+/** an http(s) URL with a host: `http[s]://[userinfo@]host[:port][/?#…]`, no whitespace or control characters */
+function httpUrl(url: string): boolean {
+  const m = /^https?:\/\/([^/?#]*)/i.exec(url)
+  if (!m || /[\u0000-\u0020\u007f]/.test(url)) return false
+  const authority = m[1]!.slice(m[1]!.lastIndexOf("@") + 1)
+  const hp = /^(\[[0-9A-Fa-f:.]+\]|[\p{Alphabetic}\p{N}._~-]+)(?::(\d{1,5}))?$/u.exec(authority)
+  return hp !== null && (hp[2] === undefined || Number(hp[2]) <= 65535) && (!hp[1]!.startsWith("[") || ipv6(hp[1]!))
+}
+
+function ipv6(bracketed: string): boolean {
+  try {
+    new URL(`http://${bracketed}/`)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function extEntry(r: Pick<ExtRow, "ext_id" | "url" | "synced_version" | "synced_at">): ObjExternal {

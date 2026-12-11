@@ -1748,7 +1748,7 @@ describe("hook injection", () => {
     expect([hook.endpoint.id, core.whoami(hook.endpoint.id).harness]).toEqual([shim.endpoint.id, "codex"])
   })
 
-  test("a long-dead endpoint of the same harness that the claim would not restart keeps its handle whether hooks or the shim claim first", () => {
+  test("a long-dead endpoint of the same harness that the claim would not restart gives up its handle whether hooks or the shim claim first", () => {
     const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`
     const settle = (order: "hooks first" | "shim first") => {
       const { core, clock } = setup()
@@ -1759,11 +1759,12 @@ describe("hook injection", () => {
       clock.now += (LIMITS.handleBoundS + 60) * 1000
       if (order === "hooks first") core.claim({ handle: "claude-repo", harness: "claude-code", session: "pid:4242", process: P1 }, { transient: true })
       const claimed = core.claim({ handle: "named", harness: "claude-code", session: "pid:4242", process: P1 })
-      expect(core.whoami(placed.endpoint.id).address).toBe("local/named")
+      expect(claimed.endpoint.id).not.toBe(placed.endpoint.id)
+      expect(core.whoami(placed.endpoint.id).address).not.toBe("local/named")
       return claimed.endpoint.address
     }
-    expect(settle("shim first")).toBe("local/named-2")
-    expect(settle("hooks first")).toBe("local/named-2")
+    expect(settle("shim first")).toBe("local/named")
+    expect(settle("hooks first")).toBe("local/named")
   })
 
   test("an exact claim that joins a live endpoint brings the unread mail its session's hooks got", () => {

@@ -50,6 +50,8 @@ import type {
 
 const PAGE = 200;
 const POLL_MS = 5000;
+/** how often an open stream's client checks which spaces it still sees: the stream carries no event for a space the caller lost */
+const SPACES_MS = 60_000;
 
 /** the optional parts the app can do without, and the methods that reveal each is missing */
 export const OPTIONAL: Capability[] = ["objectives.context", "objectives.chat", "objectives.ask", "objectives.wake", "objectives.cycles", "objectives.views"];
@@ -273,18 +275,27 @@ export function wireSet(patch: IssuePatch): Record<string, unknown> {
  * item in with `obj_items` (parallel streams per space and category, RPC-batched), and keeps
  * up from the `obj=1` event stream.
  */
-export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): ObjectivesSource & { principals: Map<Id, Actor> } {
+export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?: number } = {}): ObjectivesSource & { principals: Map<Id, Actor> } {
   const client = objectivesClient(t);
   const principals = new Map<Id, Actor>();
   const spaceIds = new Map<string, Id>();
   let me = "";
   let batchOps = 100;
+  /** the page size every listing asks for: ours, capped by the server's `objPageMax` */
+  let pageMax = PAGE;
+  let loaded = false;
+  let booted: () => void = () => {};
+  const bootstrapped = new Promise<void>((r) => {
+    booted = r;
+  });
   let live: ((e: LiveEvent) => void) | null = null;
   let flushing = false;
   const caps = new Set<Capability>(OPTIONAL);
   const states = new Map<string, StateView>();
   /** each space's last event seq, for catching up without a stream */
   const seqs = new Map<string, number>();
+  /** the spaces whose items and records reached the store; one whose snapshot failed is loaded again on the next reconciliation */
+  const snapped = new Set<string>();
   /** open side chats this page reads, by their last message seq, for catching up without a stream */
   const chats = new Map<Id, number>();
   const drop = (c: Capability) => {
@@ -345,7 +356,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
         space,
         filter: { field: "state_category", op: "eq", value: category },
         sort: [{ field: "rank", dir: "asc" }],
-        limit: PAGE,
+        limit: pageMax,
         ...(cursor ? { cursor } : {}),
       });
       absorb(page.principals);
@@ -375,40 +386,70 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
   }
 
   async function inbox() {
-    const { list, last } = await drain<NotificationView>("obj_inbox", { limit: 200 }, "notifications");
+    const { list, last } = await drain<NotificationView>("obj_inbox", { limit: pageMax }, "notifications");
     return { notifications: list.map(notificationOf), unread: Number(last.unread ?? 0) };
   }
 
   async function records<T>(type: string, extra: Record<string, unknown> = {}): Promise<T[]> {
-    return (await drain<T>("obj_records", { type, ...extra }, "records")).list;
+    return (await drain<T>("obj_records", { type, limit: pageMax, ...extra }, "records")).list;
   }
 
   /** one record type for many items, first pages batched, later pages followed */
   async function perItem<T>(type: string, ids: Id[], key: "item" | "project"): Promise<T[]> {
     if (!ids.length) return [];
     const first = await Promise.all(
-      ids.map((id) => client.call<{ records: T[]; cursor: string | null; principals?: Principals }>("obj_records", { type, [key]: id })),
+      ids.map((id) => client.call<{ records: T[]; cursor: string | null; principals?: Principals }>("obj_records", { type, [key]: id, limit: pageMax })),
     );
     const out: T[] = [];
     await Promise.all(
       first.map(async (page, k) => {
         absorb(page.principals);
         out.push(...page.records);
-        if (page.cursor) out.push(...(await drain<T>("obj_records", { type, [key]: ids[k], cursor: page.cursor }, "records")).list);
+        if (page.cursor) out.push(...(await drain<T>("obj_records", { type, [key]: ids[k], cursor: page.cursor, limit: pageMax }, "records")).list);
       }),
     );
     return out;
+  }
+
+  /** each space's cycles; a server without cycles loses the capability */
+  function cyclesOf(list: SpaceView[]): Promise<Cycle[]> {
+    return Promise.all(
+      list.map((s) =>
+        records<CycleView>("cycle", { space: s.address })
+          .catch((e: unknown) => {
+            if (!(e instanceof RpcFailure)) throw e;
+            if (e.error.code === -32601 || (e.error.code === -32602 && /cycle/i.test(e.error.message))) caps.delete("objectives.cycles");
+            return [] as CycleView[];
+          })
+          .then((cycles) => cycles.map((c) => cycleOf(c, s.id))),
+      ),
+    ).then((per) => per.flat());
+  }
+
+  /** the milestones of projects and the status updates of projects and initiatives */
+  async function projectRecords(projects: Project[], initiatives: Initiative[]): Promise<{ milestones: Milestone[]; updates: StatusUpdate[] }> {
+    const [milestones, updates] = await Promise.all([
+      perItem<MilestoneView>(
+        "milestone",
+        projects.map((p) => p.id),
+        "project",
+      ),
+      perItem<UpdateView>(
+        "update",
+        [...projects, ...initiatives].map((p) => p.id),
+        "item",
+      ),
+    ]);
+    return { milestones: milestones.map(milestoneOf), updates: updates.map(updateOf) };
   }
 
   /** fills in who blocks each blocked issue, from its relation records */
   async function withBlockers<T extends { issues?: Issue[] }>(d: T): Promise<T> {
     const blocked = (d.issues ?? []).filter((i) => i.blocked);
     if (!blocked.length) return d;
-    const pages = await Promise.all(
-      blocked.map((i) => client.call<{ records: RelationView[]; principals?: Principals }>("obj_records", { type: "relation", item: i.id })),
-    ).catch(() => null);
+    const pages = await Promise.all(blocked.map((i) => records<RelationView>("relation", { item: i.id }))).catch(() => null);
     if (!pages) return d;
-    const by = new Map(blocked.map((i, k) => [i.id, pages[k]!.records.filter((r) => r.relation === "blocked_by").map((r) => r.from_short_id ?? r.from)]));
+    const by = new Map(blocked.map((i, k) => [i.id, pages[k]!.filter((r) => r.relation === "blocked_by").map((r) => r.from_short_id ?? r.from)]));
     return { ...d, issues: d.issues!.map((i) => (by.has(i.id) ? { ...i, blockedBy: by.get(i.id)! } : i)) };
   }
 
@@ -426,6 +467,103 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
     const r = await client.call<{ spaces: SpaceView[]; principals: Principals }>("obj_spaces");
     absorb(r.principals);
     return { states: r.spaces.flatMap((s) => s.states.map((x) => stateOf(s.id, x))), labels: await labelsOf(r.spaces) };
+  }
+
+  /** the caller's cross-space views and every view of each space it sees: its own and the shared ones */
+  async function viewsOf(list: SpaceView[], crossSpace?: ViewView[]): Promise<View[]> {
+    const quiet = (p: Promise<ViewView[]>) =>
+      p.catch((e: unknown) => {
+        if (e instanceof RpcFailure) return [] as ViewView[];
+        throw e;
+      });
+    const per = await Promise.all([
+      crossSpace ? Promise.resolve(crossSpace) : quiet(records<ViewView>("view", { space: null, limit: pageMax })),
+      ...list.map((s) => quiet(records<ViewView>("view", { space: s.address, limit: pageMax }))),
+    ]);
+    const byId = new Map<Id, View>();
+    for (const v of per.flat()) if (!v.archived_at) byId.set(v.id, viewOf(v, spaceIds));
+    return [...byId.values()];
+  }
+
+  let reconciling: Promise<unknown> = Promise.resolve();
+  /** one reconciliation at a time, so an older read never answers after a newer one */
+  function reconcile(force: boolean): Promise<Delta | null> {
+    const run = reconciling.then(() => reconcileNow(force));
+    reconciling = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * brings the visible spaces up to date: spaces the caller gained have their items paged in and
+   * their events followed, spaces it lost leave. Without `force`, an unchanged space list answers null.
+   */
+  async function reconcileNow(force: boolean): Promise<Delta | null> {
+    if (!loaded) return null;
+    const r = await client.call<{ spaces: SpaceView[]; principals: Principals }>("obj_spaces");
+    absorb(r.principals);
+    const fresh = r.spaces.filter((s) => !snapped.has(s.address));
+    const gone = [...new Set([...seqs.keys(), ...snapped])].filter((a) => !r.spaces.some((s) => s.address === a));
+    if (!force && !fresh.length && !gone.length) return null;
+    for (const a of gone) {
+      seqs.delete(a);
+      snapped.delete(a);
+    }
+    for (const s of r.spaces) {
+      spaceIds.set(s.address, s.id);
+      for (const st of s.states) states.set(`${s.address}/${st.id}`, st);
+    }
+    for (const s of fresh) seqs.set(s.address, s.seq);
+    const pages = await Promise.all(fresh.flatMap((s) => CATEGORIES.map((c) => pageAll(s.address, c))));
+    const parts = split(pages.flat());
+    const [{ issues }, cycles, { milestones, updates }] = await Promise.all([
+      withBlockers({ issues: parts.issues }),
+      cyclesOf(fresh),
+      projectRecords(parts.projects, parts.initiatives),
+    ]);
+    const [views, labels] = [await viewsOf(r.spaces), await labelsOf(r.spaces)];
+    for (const s of fresh) snapped.add(s.address);
+    return {
+      issues,
+      spaces: r.spaces.map(spaceOf),
+      views,
+      workspace: {
+        projects: parts.projects,
+        initiatives: parts.initiatives,
+        cycles,
+        milestones,
+        updates,
+        states: r.spaces.flatMap((s) => s.states.map((x) => stateOf(s.id, x))),
+        labels,
+      },
+    };
+  }
+
+  /** adds or takes off one label against the item as stored, retrying when another write lands in between */
+  async function toggleLabel(item: Id, set: Record<string, unknown>, t: { id: Id; on: boolean }): Promise<ItemView> {
+    for (let tries = 1; ; tries++) {
+      const cur = await client.call<ItemView & { principals: Principals }>("obj_get", { item });
+      absorb(cur.principals);
+      const labels = t.on ? [...new Set([...cur.labels, t.id])] : cur.labels.filter((x) => x !== t.id);
+      if (labels.length === cur.labels.length && !Object.keys(set).length) return cur;
+      try {
+        return await client.call<ItemView>("obj_update", { item, set: { ...set, labels }, if_version: cur.version });
+      } catch (e) {
+        if (tries >= 5 || !(e instanceof RpcFailure && e.code === "conflict")) throw e;
+      }
+    }
+  }
+
+  /** a chat's messages after `after`, page by page while the server's `next` advances */
+  async function readChat(chat: Id, after: number): Promise<{ messages: ChatMessage[]; next: number; state: Chat["state"] }> {
+    const seen = new Map<number, ChatMessage>();
+    let at = after;
+    for (;;) {
+      const r = await optional<{ messages: ChatMessage[]; next?: number; state: Chat["state"] }>("obj_chat_messages", { chat, after: at });
+      for (const m of r.messages) seen.set(m.seq, m);
+      const next = typeof r.next === "number" ? r.next : (r.messages.at(-1)?.seq ?? at);
+      if (!r.messages.length || next <= at) return { messages: [...seen.values()].sort((a, b) => a.seq - b.seq), next: Math.max(at, next), state: r.state };
+      at = next;
+    }
   }
 
   /** an item view as a store delta: archived items leave the lists */
@@ -537,37 +675,18 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
         if (!seqs.has(sp.address)) seqs.set(sp.address, sp.seq);
       }
       batchOps = boot.limits.objBatchOps ?? 100;
+      pageMax = Math.max(1, Math.min(PAGE, boot.limits.objPageMax ?? PAGE));
+      booted();
+      loaded = true;
       absorb({ [boot.me.id]: boot.me });
       for (const s of boot.spaces) spaceIds.set(s.address, s.id);
       const streams = boot.spaces.flatMap((s) => CATEGORIES.map((c) => pageAll(s.address, c)));
-      const [pages, cycles, box] = await Promise.all([
-        Promise.all(streams),
-        Promise.all(
-          boot.spaces.map((s) =>
-            records<CycleView>("cycle", { space: s.address }).catch((e: unknown) => {
-              if (!(e instanceof RpcFailure)) throw e;
-              if (e.error.code === -32601 || (e.error.code === -32602 && /cycle/i.test(e.error.message))) caps.delete("objectives.cycles");
-              return [] as CycleView[];
-            }),
-          ),
-        ),
-        inbox(),
-      ]);
+      const [pages, cycles, box] = await Promise.all([Promise.all(streams), cyclesOf(boot.spaces), inbox()]);
+      for (const sp of boot.spaces) snapped.add(sp.address);
       const parts = split(pages.flat());
       const { projects, initiatives } = parts;
       const { issues } = await withBlockers({ issues: parts.issues });
-      const [milestones, updates] = await Promise.all([
-        perItem<MilestoneView>(
-          "milestone",
-          projects.map((p) => p.id),
-          "project",
-        ),
-        perItem<UpdateView>(
-          "update",
-          [...projects, ...initiatives].map((p) => p.id),
-          "item",
-        ),
-      ]);
+      const { milestones, updates } = await projectRecords(projects, initiatives);
       return {
         org: { handle: boot.spaces[0]?.address.split("/")[0] ?? "local", name: boot.spaces[0]?.address.split("/")[0] ?? "local" },
         me,
@@ -579,10 +698,10 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
         issues,
         projects,
         initiatives,
-        milestones: milestones.map(milestoneOf),
-        updates: updates.map(updateOf),
-        cycles: cycles.flatMap((list, k) => list.map((c) => cycleOf(c, boot.spaces[k]!.id))),
-        views: boot.views.map((v) => viewOf(v, spaceIds)),
+        milestones,
+        updates,
+        cycles,
+        views: await viewsOf(boot.spaces, boot.views),
         notifications: box.notifications,
         unread: box.unread,
       };
@@ -601,7 +720,9 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
       >("obj_get", { item: issueId, include: ["comments", "relations", "links", "events"] });
       absorb(r.principals);
       const rest = async <T>(page: Page<T>, type: string): Promise<T[]> =>
-        page.cursor ? [...page.records, ...(await drain<T>("obj_records", { type, item: issueId, cursor: page.cursor }, "records")).list] : page.records;
+        page.cursor
+          ? [...page.records, ...(await drain<T>("obj_records", { type, item: issueId, cursor: page.cursor, limit: pageMax }, "records")).list]
+          : page.records;
       const events = async (): Promise<EventView[]> => {
         const out = [...r.events.events];
         if (!r.events.cursor) return out;
@@ -687,10 +808,10 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
     },
 
     async chatMessages(chatId: Id, after = 0) {
-      const r = await optional<{ messages: ChatMessage[]; state: Chat["state"] }>("obj_chat_messages", { chat: chatId, after });
+      const r = await readChat(chatId, after);
       if (r.state === "ended" || r.state === "failed") chats.delete(chatId);
-      else chats.set(chatId, Math.max(chats.get(chatId) ?? 0, ...r.messages.map((m) => m.seq)));
-      return r;
+      else if (r.next >= (chats.get(chatId) ?? 0)) chats.set(chatId, r.next);
+      return { messages: r.messages, state: r.state };
     },
 
     async chatEnd(chatId: Id, post?: { kind: "comment" | "decision"; text: string }): Promise<Chat> {
@@ -700,7 +821,8 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
     },
 
     async decisions() {
-      const { list } = await drain<ItemView>("obj_items", { view: "decisions", limit: 200 }, "items");
+      await bootstrapped;
+      const { list } = await drain<ItemView>("obj_items", { view: "decisions", limit: pageMax }, "items");
       return list.map((i) => ({ id: i.id, reason: i.decision_reason ?? "review" }));
     },
 
@@ -714,6 +836,8 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
         }
         case "issue.update": {
           const set = wireSet(m.patch);
+          const toggle = m.patch.labelToggle;
+          if (toggle) return issueDelta(await Promise.all(m.ids.map((id) => toggleLabel(id, set, toggle))));
           if (m.ids.length === 1) return issueDelta([await client.call<ItemView>("obj_update", { item: m.ids[0], set })]);
           const chunks: Id[][] = [];
           for (let k = 0; k < m.ids.length; k += batchOps) chunks.push(m.ids.slice(k, k + batchOps));
@@ -814,6 +938,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
       live = listener;
       let decisionTimer: ReturnType<typeof setTimeout> | undefined;
       let poll: ReturnType<typeof setInterval> | undefined;
+      let revalidate: ReturnType<typeof setInterval> | undefined;
       let opened = false;
       let polling = false;
       /** one frame; `strict` lets a failure throw so a poll retries it rather than skipping it */
@@ -837,7 +962,10 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
           const updates = await records<UpdateView>("update", { item: id });
           listener({ kind: "delta", delta: { workspace: { updates: updates.map(updateOf) } } });
         }
-        if (e.event.type === "space") listener({ kind: "delta", delta: { workspace: await spaces() } });
+        if (e.event.type === "space") {
+          const d = await reconcile(true);
+          if (d) listener({ kind: "delta", delta: d });
+        }
         if (e.seq > (seqs.get(e.space) ?? 0)) seqs.set(e.space, e.seq);
         clearTimeout(decisionTimer);
         decisionTimer = setTimeout(() => listener({ kind: "decisions" }), 300);
@@ -847,20 +975,32 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
         if (polling) return;
         polling = true;
         try {
-          for (const [space, after] of seqs) {
-            const r = await client.call<{ events: EventView[]; principals: Principals }>("obj_events", { space, after, limit: 500 });
+          const changed = await reconcile(false);
+          if (changed) listener({ kind: "delta", delta: changed });
+          let lost = false;
+          for (const [space, after] of [...seqs]) {
+            let r: { events: EventView[]; principals: Principals };
+            try {
+              r = await client.call<{ events: EventView[]; principals: Principals }>("obj_events", { space, after, limit: 500 });
+            } catch (e) {
+              if (!(e instanceof RpcFailure && e.code === "not_found")) throw e;
+              lost = true;
+              continue;
+            }
             absorb(r.principals);
             for (const ev of r.events) await frame({ type: "obj", at: ev.at, space, seq: ev.seq, event: ev }, true);
+          }
+          if (lost) {
+            const d = await reconcile(false);
+            if (d) listener({ kind: "delta", delta: d });
           }
           const box = await inbox();
           listener({ kind: "delta", delta: { workspace: box } });
           for (const [chat, after] of chats) {
-            const r = await optional<{ messages: ChatMessage[]; state: Chat["state"] }>("obj_chat_messages", { chat, after });
-            for (const m of r.messages) {
-              listener({ kind: "chat", chat, message: m });
-              if (m.seq > (chats.get(chat) ?? 0)) chats.set(chat, m.seq);
-            }
+            const r = await readChat(chat, after);
+            for (const m of r.messages) listener({ kind: "chat", chat, message: m });
             if (r.state === "ended" || r.state === "failed") chats.delete(chat);
+            else if (r.next > (chats.get(chat) ?? 0)) chats.set(chat, r.next);
           }
         } catch {
         } finally {
@@ -872,10 +1012,19 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
           opened = true;
           clearInterval(poll);
           poll = undefined;
+          clearInterval(revalidate);
+          revalidate = setInterval(() => {
+            reconcile(false).then(
+              (d) => d && listener({ kind: "delta", delta: d }),
+              () => {},
+            );
+          }, opts.spacesMs ?? SPACES_MS);
           listener({ kind: "status", open: true });
           return;
         }
         if (e.type === "closed") {
+          clearInterval(revalidate);
+          revalidate = undefined;
           listener({ kind: "status", open: false });
           if (!opened && !poll) poll = setInterval(() => void tick(), opts.pollMs ?? POLL_MS);
           return;
@@ -886,6 +1035,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number } = {}): O
         live = null;
         clearTimeout(decisionTimer);
         clearInterval(poll);
+        clearInterval(revalidate);
         off();
       };
     },

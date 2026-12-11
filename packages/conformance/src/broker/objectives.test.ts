@@ -1,5 +1,7 @@
+import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { waitFor } from "../targets";
 import { externalCases } from "../objectives/external-cases";
 import { type BrokerFixture, brokerSuite, test } from "./suite";
@@ -79,6 +81,22 @@ brokerSuite("broker objectives", (start) => {
     expect(await refusal(other.request("obj_get", { item: "SCP-404" }))).toBe("not_found");
     expect((await other.request<{ spaces: unknown[] }>("obj_spaces")).spaces).toEqual([]);
     expect((await worker.request<Item>("obj_get", { item: "SCP-1" })).short_id).toBe("SCP-1");
+  });
+
+  test("a principal given as an endpoint id names that endpoint, even when another agent's handle spells the id", async () => {
+    const broker = await start();
+    const { human, other } = await setup(broker);
+    if (other.id.length > 63) {
+      expect(await refusal(placed(broker, other.id, 901))).toBe("too_large");
+      return;
+    }
+    const shadow = await placed(broker, other.id, 901);
+    await create(human, { space: "scp", kind: "issue", title: "secret" });
+    await human.request("obj_space_member", { space: "scp", principal: "local/other", role: "member" });
+    await human.request("obj_space_member", { space: "scp", principal: `local/${other.id}`, role: "member" });
+    await human.request("obj_space_member", { space: "scp", principal: other.id, remove: true });
+    expect(await refusal(other.request("obj_get", { item: "SCP-1" }))).toBe("not_found");
+    expect((await shadow.request<Item>("obj_get", { item: "SCP-1" })).short_id).toBe("SCP-1");
   });
 
   test("an agent edits items its tree works on, never sets an owner, and claims only unclaimed items", async () => {
@@ -182,6 +200,18 @@ brokerSuite("broker objectives", (start) => {
     expect(await refusal(lead.request("grant", { objective: { kind: "epic" } }, { unchecked: true }))).toBe("invalid_params");
   });
 
+  test("a lineage session, which only reads, issues no grant and so maps no objective", async () => {
+    const broker = await start();
+    const { human, lead } = await setup(broker);
+    const lane = await create(human, { space: "scp", kind: "issue", title: "lane", agent: "local/lead" });
+    const shell = await broker.observer({ lineage: [key(150), key(100)] });
+    expect(await refusal(shell.request("grant", { name: "w3", objective: { item: lane.short_id } }))).toBe("unauthorized");
+    expect(await refusal(shell.request("grant", { name: "w4", objective: { item: lane.short_id, kind: "issue" } }))).toBe("unauthorized");
+    expect(await refusal(shell.request("grant", { name: "w5" }))).toBe("unauthorized");
+    expect((await human.request<Item>("obj_get", { item: lane.id })).agent).toBe(lead.id);
+    expect((await human.request<{ items: { title: string }[] }>("obj_items", { space: "scp" })).items.map((i) => i.title)).toEqual(["lane"]);
+  });
+
   test("an observer reads every space and writes nothing, and the org's spaces need a hub", async () => {
     const broker = await start();
     const { human } = await setup(broker);
@@ -193,6 +223,24 @@ brokerSuite("broker objectives", (start) => {
     expect(await refusal(human.request("obj_get", { item: "acme/scp/SCP-1" }))).toBe("not_found");
     expect(await refusal(human.request("obj_space_create", { slug: "org", key: "ORG", org: true }))).toBe("not_found");
     expect((await human.request<{ spaces: unknown[] }>("obj_spaces")).spaces.length).toBe(1);
+  });
+
+  test("a connection that has not said hello reads and writes no objectives, on either home", async () => {
+    const broker = await start();
+    await setup(broker);
+    const bare = await broker.wire();
+    expect(await refusal(bare.request("obj_spaces", {}))).toBe("unauthorized");
+    expect(await refusal(bare.request("obj_create", { space: "scp", kind: "issue", title: "x" }))).toBe("unauthorized");
+    expect(await refusal(bare.request("obj_space_create", { slug: "org", key: "ORG", org: true }))).toBe("unauthorized");
+    expect(await refusal(bare.request("obj_items", { home: "org" }))).toBe("unauthorized");
+  });
+
+  test("a batch with home org sends its unqualified ops to the hub, also when a local space has the same slug", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    const batch = human.request("obj_batch", { home: "org", ops: [{ method: "obj_create", params: { space: "scp", kind: "issue", title: "x" } }] });
+    expect(await refusal(batch)).toBe("not_found");
+    expect((await human.request<Page>("obj_items", { space: "local/scp" })).items).toEqual([]);
   });
 
   test("an org batch keeps its result references, and an observer never writes through to the hub", async () => {
@@ -225,6 +273,17 @@ brokerSuite("broker objectives", (start) => {
     expect(await human.request("obj_wake", { item: issue.id, note: "look" })).toMatchObject({ outcome: "live", target: lead.id });
     expect(await refusal(human.request("obj_wake", { item: issue.id }))).toBe("rate_limited");
     await waitFor(async () => (await inbox(lead)).some((m) => m.obj?.type === "woke"), "the wake");
+  });
+
+  test("a second asker continues the item's ask thread that someone else started", async () => {
+    const broker = await start();
+    const { human, lead } = await setup(broker);
+    const issue = await create(human, { space: "scp", kind: "issue", title: "decide", agent: "local/worker" });
+    const first = await human.request<{ message: string | null }>("obj_ask", { item: issue.id, text: "A or B?" });
+    expect(first.message).toEqual(expect.any(String));
+    const second = await lead.request<{ message: string | null; error?: string }>("obj_ask", { item: issue.id, text: "C or D?" });
+    expect(second.error).toBeUndefined();
+    expect(second.message).toEqual(expect.any(String));
   });
 
   test("an ask goes through the policy and the judge: a held ask is not pending, a retried client_id sends once, and a broken policy refuses it", async () => {
@@ -261,6 +320,150 @@ brokerSuite("broker objectives", (start) => {
     };
     expect(await why(human.request("obj_context", { item: "acme/scp/SCP-1", home: "local" }))).toContain("not linked");
     expect(await why(human.request("obj_release", { agent: "acme/laptop/worker" }))).toContain("not linked");
+  });
+
+  test("a batch reference follows the home of the op it names, and a short id the broker does not hold goes to the hub", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    await create(human, { space: "scp", kind: "issue", title: "x" });
+    const why = async (p: Promise<unknown>) => {
+      try {
+        await p;
+        return "ok";
+      } catch (error) {
+        return String((error as Error).message);
+      }
+    };
+    const batch = human.request("obj_batch", {
+      home: "local",
+      ops: [
+        { method: "obj_create", params: { space: "acme/work", kind: "issue", title: "x" } },
+        { method: "obj_update", params: { item: "$0", title: "y" } },
+      ],
+    });
+    expect(await why(batch)).toContain("not linked");
+    expect(await why(human.request("obj_get", { item: "OPS-7" }))).toContain("not linked");
+    expect(await why(human.request("obj_get", { item: "obj_unknown" }))).toContain("not linked");
+    expect(await why(human.request("obj_get", { item: "SCP-1" }))).toBe("ok");
+  });
+
+  test("a batch op naming this machine's item is not sent to the hub because it references an org op", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    await create(human, { space: "scp", kind: "issue", title: "x" });
+    for (const target of [{ item: "local/scp/SCP-1" }, { item: "SCP-1", home: "local" }]) {
+      const batch = human.request("obj_batch", {
+        ops: [
+          { method: "obj_create", params: { space: "acme/work", kind: "issue", title: "x" } },
+          { method: "obj_update", params: { ...target, set: { title: "$0.title" } } },
+        ],
+      });
+      expect(await refusal(batch)).toBe("invalid_params");
+    }
+    expect((await human.request<{ title: string }>("obj_get", { item: "SCP-1" })).title).toBe("x");
+  });
+
+  test("a record id the broker does not hold goes to the hub, and one it holds stays here", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    await create(human, { space: "scp", kind: "issue", title: "x" });
+    const why = (p: Promise<unknown>) =>
+      p.then(
+        () => "ok",
+        (error) => String((error as Error).message),
+      );
+    expect(await why(human.request("obj_rm", { type: "comment", id: "cmt_unknown" }))).toContain("not linked");
+    expect(await why(human.request("obj_put", { type: "comment", id: "cmt_unknown", body: "y" }))).toContain("not linked");
+    expect(await why(human.request("obj_rm", { type: "label", id: "lbl_unknown" }))).toContain("not linked");
+    const comment = await human.request<{ id: string }>("obj_put", { type: "comment", item: "SCP-1", body: "y" });
+    expect(await why(human.request("obj_put", { type: "comment", id: comment.id, body: "z" }))).toBe("ok");
+    expect(await why(human.request("obj_rm", { type: "comment", id: comment.id }))).toBe("ok");
+  });
+
+  test("a claim for a handle held past the handle bound renames the stale holder and releases its items", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    const stale = await broker.agent("stale", "codex");
+    await human.request("obj_space_member", { space: "local/scp", principal: "local/stale", role: "member" });
+    const issue = await create(human, { space: "scp", kind: "issue", title: "held", agent: "local/stale" });
+    await human.request("send", { to: "local/stale", body: "keep this row" });
+    await broker.closeWires();
+    await broker.target.stop();
+    const db = new Database(join(broker.target.dir, "relay.db"));
+    db.query("UPDATE endpoints SET last_seen = 1, created_at = 1 WHERE id = ?").run(stale.id);
+    db.close();
+    await broker.target.start();
+    const fresh = await broker.agent("stale", "claude-code");
+    expect(fresh.address).toBe("local/stale");
+    expect(fresh.id).not.toBe(stale.id);
+    const reader = await broker.human();
+    expect((await reader.request<Item>("obj_get", { item: issue.id })).agent).toBeNull();
+  });
+
+  test("a same-harness claim whose grant places it elsewhere still retires a stale holder of its handle", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    const stale = await broker.agent("stale", "codex");
+    const kid = await broker.agent("kid", "codex");
+    const boss = await broker.agent("boss", "codex");
+    await human.request("obj_space_member", { space: "local/scp", principal: "local/stale", role: "member" });
+    const issue = await create(human, { space: "scp", kind: "issue", title: "held", agent: "local/stale" });
+    await broker.closeWires();
+    await broker.target.stop();
+    const db = new Database(join(broker.target.dir, "relay.db"));
+    db.query("UPDATE endpoints SET last_seen = 1, created_at = 1 WHERE id = ?").run(stale.id);
+    db.query("UPDATE endpoints SET parent_ep = ? WHERE id = ?").run(stale.id, kid.id);
+    db.close();
+    await broker.target.start();
+    const again = await broker.agent("boss", "codex");
+    const { token } = await again.request<{ token: string }>("grant", { name: "stale" });
+    const fresh = await broker.agent("stale", "codex", {}, { grant: token });
+    expect(fresh.address).toBe("local/stale");
+    expect(fresh.id).not.toBe(stale.id);
+    expect(again.id).toBe(boss.id);
+    const reader = await broker.human();
+    expect((await reader.request<Item>("obj_get", { item: issue.id })).agent).toBeNull();
+  });
+
+  test("an agent the sweep deletes past the handle bound releases its items first", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    const idle = await broker.agent("idle", "codex");
+    await human.request("obj_space_member", { space: "local/scp", principal: "local/idle", role: "member" });
+    const issue = await create(human, { space: "scp", kind: "issue", title: "held", agent: "local/idle" });
+    await broker.closeWires();
+    await broker.target.stop();
+    const db = new Database(join(broker.target.dir, "relay.db"));
+    db.query("UPDATE endpoints SET last_seen = 1, created_at = 1 WHERE id = ?").run(idle.id);
+    db.query("UPDATE deliveries SET expires_at = 1 WHERE endpoint = ?").run(idle.id);
+    db.close();
+    await broker.target.start();
+    const reader = await broker.human();
+    const listed = await reader.request<{ endpoints: { address: string }[] }>("list", { all: true });
+    expect(listed.endpoints.map((e) => e.address)).not.toContain("local/idle");
+    expect((await reader.request<Item>("obj_get", { item: issue.id })).agent).toBeNull();
+  });
+
+  test("a workflow state id and a relation end decide where a call goes, and a batch's home never moves an op naming this machine", async () => {
+    const broker = await start();
+    const { human } = await setup(broker);
+    await create(human, { space: "scp", kind: "issue", title: "x" });
+    const why = (p: Promise<unknown>) =>
+      p.then(
+        () => "ok",
+        (error) => String((error as Error).message),
+      );
+    expect(await why(human.request("obj_put", { type: "state", space: "scp", id: "st_unknown", name: "Renamed" }))).toContain("not linked");
+    expect(await why(human.request("obj_rm", { type: "state", space: "scp", id: "st_unknown" }))).toContain("not linked");
+    const state = await human.request<{ id: string }>("obj_put", { type: "state", space: "scp", name: "Review", category: "started" });
+    expect(await why(human.request("obj_put", { type: "state", space: "scp", id: state.id, name: "Reviewed" }))).toBe("ok");
+    expect(await why(human.request("obj_put", { type: "relation", relation: "blocks", from: "acme/work/WORK-1", to: "acme/work/WORK-2" }))).toContain(
+      "not linked",
+    );
+    const local = { method: "obj_create", params: { space: "local/scp", kind: "issue", title: "a" } };
+    const org = { method: "obj_create", params: { space: "acme/work", kind: "issue", title: "b" } };
+    expect(await refusal(human.request("obj_batch", { home: "org", ops: [local, org] }))).toBe("invalid_params");
+    expect(await why(human.request("obj_batch", { home: "org", ops: [local] }))).toBe("ok");
   });
 
   test("a watcher outside a private space gets no item of it", async () => {

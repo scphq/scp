@@ -53,6 +53,7 @@ export async function dashboardCommand(argv: string[], deps: Partial<DashboardDe
     link: opened.client,
     me: { id: opened.me.id, address: opened.me.address, name: "You" },
     capabilities: opened.capabilities ?? [],
+    limits: opened.limits,
     appDir: appDir(),
   })
   const host = m[1] === "[::1]" ? "::1" : m[1]!

@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test"
-import { RelayUsage } from "./common"
+import { objPageMax, RelayUsage } from "./common"
 import { linkKind, ObjectivesClient, objEventLine, objLines } from "@scp-dev/core"
 import { objCall, objReadsStdin, resolveObjCall } from "./objectives"
 
 const id = () => "cid"
+
+describe("the objectives page size", () => {
+  test("is the objPageMax hello reported, at most 200, and 200 when it reported none", () => {
+    expect(objPageMax({ objPageMax: 50 })).toBe(50)
+    expect(objPageMax({ objPageMax: 1000 })).toBe(200)
+    expect(objPageMax({ objPageMax: null })).toBe(200)
+    expect(objPageMax(undefined)).toBe(200)
+  })
+})
 
 describe("objCall", () => {
   test("obj new carries the fields as the contract names them", () => {

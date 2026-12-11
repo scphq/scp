@@ -743,7 +743,7 @@ impl Objectives {
         let kind = record_type(p)?;
         let max = self.limits.obj_page_max;
         let limit = match p.get("limit") {
-            None => 50.0,
+            None => (max as f64).min(50.0),
             Some(v) => js_to_number(v),
         };
         if !(limit.fract() == 0.0 && (1.0..=max as f64).contains(&limit)) {
@@ -998,6 +998,9 @@ impl Objectives {
     async fn put_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         use super::external::carries_external;
         let kind = record_type(p)?;
+        if p.get("archived").is_some_and(|a| !a.is_boolean()) {
+            return Err(invalid("archived is a boolean"));
+        }
         if p.contains_key("external") {
             return Box::pin(self.put_external(ctx, kind, p)).await;
         }
@@ -2534,7 +2537,9 @@ impl Objectives {
                             "fields is an item create without space, kind and parent",
                         ));
                     }
-                    if obj(&f).is_some_and(|m| m.contains_key("external")) {
+                    if obj(&f)
+                        .is_some_and(|m| m.contains_key("external") || m.contains_key("ext_key"))
+                    {
                         return Err(invalid(
                             "a template carries no external entries: they name one item",
                         ));
@@ -2558,8 +2563,11 @@ impl Objectives {
                         return Err(invalid("children is a list of at most 50 item creates"));
                     }
                     if c.as_array().is_some_and(|a| {
-                        a.iter()
-                            .any(|x| obj(x).is_some_and(|m| m.contains_key("external")))
+                        a.iter().any(|x| {
+                            obj(x).is_some_and(|m| {
+                                m.contains_key("external") || m.contains_key("ext_key")
+                            })
+                        })
                     }) {
                         return Err(invalid(
                             "a template carries no external entries: they name one item",
@@ -2990,6 +2998,24 @@ impl Objectives {
                     changes(json!({ "relation": { "from": { "type": r.kind, "to": r.dst }, "to": null } })),
                     record("relation", &r.id),
                     &format!("no longer {} {}", r.kind, self.short_id(&b.space, &b.item)),
+                    None,
+                    &[],
+                )
+                .await?;
+                let back = match r.kind.as_str() {
+                    "blocks" => "blocked by",
+                    "duplicate" => "duplicated by",
+                    _ => "related to",
+                };
+                let b_space = self.space_of(&b.space.row.id).await?;
+                self.event(
+                    ctx,
+                    &b_space,
+                    Some(&b.item),
+                    ObjEventType::Unrelated,
+                    changes(json!({ "relation": { "from": { "type": r.kind, "from": r.src }, "to": null } })),
+                    record("relation", &r.id),
+                    &format!("no longer {back} {}", self.short_id(&a.space, &a.item)),
                     None,
                     &[],
                 )

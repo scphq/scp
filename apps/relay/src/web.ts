@@ -1,4 +1,5 @@
 import type { Env, User } from "./env";
+import { closeSessionStreams } from "./hub/routes";
 import { type Html, layout, type Chrome } from "./html";
 import { cookieName, DAY, hmac, HttpError, parseCookies, randomSecret, redirect, safeEqual, setCookie, sha256 } from "./util";
 
@@ -13,6 +14,8 @@ export interface Ctx {
   cookies: Map<string, string>;
   user: User | null;
   sessionHash: string | null;
+  /** when the signed-in session expires, in Unix milliseconds */
+  sessionExpires: number | null;
   /** what the CSRF token is bound to: the session, else a pre-session nonce cookie */
   binding: string;
   csrf: string;
@@ -24,16 +27,32 @@ export async function loadCtx(req: Request, env: Env): Promise<Ctx> {
   const url = new URL(req.url);
   const secure = url.protocol === "https:";
   const cookies = parseCookies(req.headers.get("cookie"));
-  const ctx: Ctx = { req, env, url, secure, now: Date.now(), cookies, user: null, sessionHash: null, binding: "", csrf: "", setCookies: [] };
+  const ctx: Ctx = {
+    req,
+    env,
+    url,
+    secure,
+    now: Date.now(),
+    cookies,
+    user: null,
+    sessionHash: null,
+    sessionExpires: null,
+    binding: "",
+    csrf: "",
+    setCookies: [],
+  };
   const raw = cookies.get(cookieName("scp_session", secure));
   if (raw) {
     const idHash = await sha256(raw);
-    const row = await env.DB.prepare("SELECT u.id, u.email FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = ? AND s.expires_at > ?")
+    const row = await env.DB.prepare(
+      "SELECT u.id, u.email, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = ? AND s.expires_at > ?",
+    )
       .bind(idHash, ctx.now)
-      .first<User>();
+      .first<User & { expires_at: number }>();
     if (row) {
-      ctx.user = row;
+      ctx.user = { id: row.id, email: row.email };
       ctx.sessionHash = idHash;
+      ctx.sessionExpires = row.expires_at;
       ctx.binding = `s:${idHash}`;
     }
   }
@@ -94,7 +113,10 @@ export async function startSession(ctx: Ctx, userId: string): Promise<void> {
 }
 
 export async function endSession(ctx: Ctx): Promise<void> {
-  if (ctx.sessionHash) await ctx.env.DB.prepare("DELETE FROM sessions WHERE id_hash = ?").bind(ctx.sessionHash).run();
+  if (ctx.sessionHash) {
+    await ctx.env.DB.prepare("DELETE FROM sessions WHERE id_hash = ?").bind(ctx.sessionHash).run();
+    if (ctx.user) await closeSessionStreams(ctx.env, ctx.user.id, ctx.sessionHash);
+  }
   ctx.setCookies.push(setCookie(cookieName("scp_session", ctx.secure), "", ctx.secure, 0));
 }
 

@@ -1121,6 +1121,15 @@ impl Shim {
                     )
                     .into());
                 }
+                if method == "obj_wake"
+                    && !self.served.borrow().iter().any(|c| c == "objectives.wake")
+                {
+                    return Err(CallError::relay(
+                        "unavailable",
+                        "the relay broker serves no wakes (objectives.wake)",
+                    )
+                    .into());
+                }
                 let result = crate::obj_client::with_objectives(
                     |method, params| async move { self.call(&method, params).await },
                     |client| async move { client.call_raw(method, params).await },

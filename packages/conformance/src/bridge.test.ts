@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { RelayClient, socketPath } from "@scp-dev/broker";
 import { swarmBinary } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
+import { BrokerWire, WireError } from "./broker/wire";
 import { Wire } from "./wire";
 
 type BrokerStatus = {
@@ -245,6 +247,104 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     await m.stopBroker();
     await m.start({ cloud: false });
     expect((await status(m)).broker).toEqual({ enabled: false });
+  }, 60000);
+
+  test("the org's objectives reach a bridged agent with their item event past its ordinary scopes, and its item topics subscribe through the hub", async () => {
+    const one = machine("objone");
+    const two = machine("objtwo");
+    await one.start();
+    await two.start();
+    const ann = await one.claim("ann");
+    const cal = await two.claim("cal");
+    const human = await RelayClient.connect(socketPath(one.env.SCP_DIR!));
+    await human.hello({ human: true, tty: true });
+    await waitFor(async () => {
+      const listed = (await desk.list()).map((e) => e.address);
+      return listed.includes("acme/objone/ann") && listed.includes("acme/objtwo/cal");
+    }, "both mirrors");
+    await human.request("obj_space_create", { slug: "orgx", key: "ORGX", org: true });
+    for (const principal of ["acme/objone/ann", "acme/objtwo/cal"]) await human.request("obj_space_member", { space: "acme/orgx", principal, role: "member" });
+    const item = await human.request<{ id: string; short_id: string }>("obj_create", {
+      space: "acme/orgx",
+      kind: "issue",
+      title: "work",
+      agent: "acme/objtwo/cal",
+    });
+    const topic = `acme/#obj.orgx.${item.short_id.split("-")[1]}`;
+    expect((await ann.request<{ subscribed: boolean }>("obj_get", { item: item.id })).subscribed).toBe(false);
+    const subscribed = await ann.request<{ topic: string; replayed: number }>("subscribe", { topic, replay: true });
+    expect(subscribed).toMatchObject({ topic });
+    expect(subscribed.replayed).toBeGreaterThan(0);
+    expect((await ann.request<{ subscribed: boolean }>("obj_get", { item: item.id })).subscribed).toBe(true);
+    expect(await ann.request("mute", { topic, muted: true })).toEqual({ topic, muted: true });
+    expect((await ann.request<{ subscribed: boolean }>("obj_get", { item: item.id })).subscribed).toBe(false);
+    await cal.request("rules_set", { scope: "none" });
+    await ann.request("obj_put", { type: "comment", item: item.id, body: "please look" });
+    type Message = { kind: string; via?: string; obj?: { item: string; type: string } };
+    const messages = await waitFor(async () => {
+      const got = (await cal.request<{ messages: Message[] }>("inbox", {})).messages;
+      return got.some((m) => m.obj?.type === "commented") && got;
+    }, "the comment's status message");
+    expect(messages.find((m) => m.obj?.type === "commented")).toMatchObject({ kind: "status", via: topic, obj: { item: item.id, type: "commented" } });
+  }, 60000);
+
+  test("a forwarded objectives call keeps the hub's failing op and current version in its error", async () => {
+    const m = machine("objerr");
+    await m.start();
+    await m.linked();
+    const human = await BrokerWire.connect(socketPath(m.env.SCP_DIR!));
+    await human.hello({ human: true, tty: true });
+    try {
+      await human.request("obj_space_create", { slug: "orgerr", key: "ORGE", org: true });
+      const item = await human.request<{ id: string; version: number }>("obj_create", { space: "acme/orgerr", kind: "issue", title: "work" });
+      const failure = async (p: Promise<unknown>) => {
+        try {
+          await p;
+        } catch (error) {
+          if (error instanceof WireError) return error.data;
+          throw error;
+        }
+        throw new Error("the call succeeded");
+      };
+      const stale = await failure(human.request("obj_update", { item: item.id, set: { title: "a" }, if_version: item.version + 5 }));
+      expect(stale).toMatchObject({ code: "conflict", version: item.version });
+      const batch = await failure(
+        human.request("obj_batch", {
+          ops: [
+            { method: "obj_update", params: { item: item.id, set: { title: "b" } } },
+            { method: "obj_update", params: { item: item.id, set: { title: "c" }, if_version: item.version } },
+          ],
+        }),
+      );
+      expect(batch).toMatchObject({ code: "conflict", op: 1, version: item.version + 1 });
+    } finally {
+      await human.close();
+    }
+  }, 60000);
+
+  test("an org item's ask through a broker waits past the bridge's reply timeout for an answer that comes late", async () => {
+    const one = machine("waitone");
+    const two = machine("waittwo");
+    await one.start();
+    await two.start();
+    const dan = await two.claim("dan");
+    const human = await RelayClient.connect(socketPath(one.env.SCP_DIR!));
+    await human.hello({ human: true, tty: true });
+    await waitFor(async () => (await desk.list()).some((e) => e.address === "acme/waittwo/dan"), "the mirror");
+    await human.request("obj_space_create", { slug: "late", key: "LATE", org: true });
+    await human.request("obj_space_member", { space: "acme/late", principal: "acme/waittwo/dan", role: "member" });
+    const item = await human.request<{ id: string }>("obj_create", { space: "acme/late", kind: "issue", title: "decide", agent: "acme/waittwo/dan" });
+    const asking = human.request<{ pending: boolean; answer: unknown }>("obj_ask", { item: item.id, text: "A or B?", wait_s: 30 });
+    type Asked = { id: string; from: { address: string }; body: { text: string } };
+    const asked = await waitFor(async () => {
+      const got = (await dan.request<{ messages: Asked[] }>("inbox", {})).messages;
+      return got.find((m) => m.body.text.includes("A or B?"));
+    }, "the ask");
+    await Bun.sleep(17_000);
+    await dan.request("send", { to: asked.from.address, kind: "reply", reply_to: asked.id, body: "B" });
+    const answered = await asking;
+    expect(answered.pending).toBe(false);
+    expect(answered.answer).not.toBeNull();
   }, 60000);
 
   test("a message from another machine runs a hibernated agent's waker and lands once it is claimed", async () => {

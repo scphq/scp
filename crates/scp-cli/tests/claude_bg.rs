@@ -1,6 +1,6 @@
 //! The native claude-bg policy against goldens the TypeScript policy wrote (`bun scripts/cli-goldens.ts`), and the frozen state fixtures.
 
-use scp_cli::claude::bg_cmd::backgrounded;
+use scp_cli::claude::bg_cmd::{backgrounded, wake_prompt};
 use scp_cli::claude::bg_plan::{
     Action, BgConfig, PlanInput, RemoveMode, ancestors_of, attach_targets, bg_config,
     only_polls_inbox, parse_seconds, plan, polls_inbox, runs_command,
@@ -307,5 +307,25 @@ fn task_fixtures_read_and_rewrite() {
                 "{name}"
             );
         }
+    }
+}
+
+#[test]
+fn a_wake_about_an_objectives_item_names_the_item_without_reading_it() {
+    let plain = "You were woken by an SCP message: read it with relay_inbox.";
+    let env = |thread: &str| -> Env {
+        HashMap::from([
+            ("SCP_WAKE_THREAD".to_owned(), thread.to_owned()),
+            ("SCP_DIR".to_owned(), "/nonexistent/scp".to_owned()),
+        ])
+    };
+    assert_eq!(
+        wake_prompt(&env("obj:obj_7")),
+        format!(
+            "{plain} Its thread names objectives item obj_7: read the item with the obj tool (action show)."
+        )
+    );
+    for thread in ["t-1", "obj:", "obj:two words"] {
+        assert_eq!(wake_prompt(&env(thread)), plain, "{thread}");
     }
 }

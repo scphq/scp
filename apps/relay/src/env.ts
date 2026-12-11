@@ -9,6 +9,8 @@ export interface Env {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
   RELAY_ORIGIN: string;
+  /** exact origins, comma separated, a separately hosted objectives app may call `/v1/obj/*` from with a bearer */
+  CORS_ORIGINS?: string;
   HUB: DurableObjectNamespace;
   /** the bearer secret of `POST /v1/admin/rollout`; without it that path is not found and every status is `done` */
   ROLLOUT_SECRET?: string;

@@ -3,7 +3,7 @@ import { registerDom } from "./dom";
 
 registerDom();
 
-async function mount(path: string, issues = 0, fast = false) {
+async function mount(path: string, issues = 0, fast = false, prep?: (server: import("../src/data/mock-server").MockServer) => void) {
   const { act } = await import("react");
   const { createRoot } = await import("react-dom/client");
   const { App } = await import("../src/app");
@@ -17,6 +17,7 @@ async function mount(path: string, issues = 0, fast = false) {
   history.replaceState(null, "", path);
   dispatchEvent(new PopStateEvent("popstate"));
   const server = new MockServer({ issues, ...(fast ? { wakeMs: 20, replyMs: 20, chatStartMs: 10 } : {}) });
+  prep?.(server);
   const store = new Store(createRpcSource(server));
   document.body.innerHTML = '<div id="root"></div>';
   const root = createRoot(document.getElementById("root")!);
@@ -149,6 +150,46 @@ describe("components", () => {
     expect(created.key).toMatch(/^HUB-/);
     expect(created.ownerId).toBe(m.store.index.ws.me);
     expect(document.querySelector(".dialog")).toBeNull();
+    await m.unmount();
+  });
+
+  test("create in a workspace with no space shows an empty state instead of failing", async () => {
+    const m = await mount("/inbox", 0, false, (server) => {
+      server.db.spaces = [];
+    });
+    expect(m.store.index.ws.spaces).toEqual([]);
+    await m.press("c");
+    const dialog = document.querySelector(".dialog")!;
+    expect(dialog.textContent).toContain("no space to file an issue in");
+    expect(document.querySelector(".dialog-title")).toBeNull();
+    await m.press("Escape");
+    expect(document.querySelector(".dialog")).toBeNull();
+    await m.unmount();
+  });
+
+  test("a guest files an issue with only the fields a guest may set, and the server picks its state", async () => {
+    const sent: Record<string, unknown>[] = [];
+    const m = await mount("/s/hub", 0, false, (server) => {
+      server.db.spaces[1]!.role = "guest";
+      const batch = server.batch.bind(server);
+      server.batch = (calls) => {
+        for (const c of calls) if (c.method === "obj_create") sent.push(c.params);
+        return batch(calls);
+      };
+    });
+    await m.press("c");
+    const labels = [...document.querySelectorAll(".dialog-props .chip")].map((c) => c.getAttribute("aria-label"));
+    expect(labels).toEqual(["Priority", "Labels", "Project", "Due date", "Estimate"]);
+    const title = document.querySelector(".dialog-title") as HTMLInputElement;
+    await m.act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(title, "Guest report");
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await m.press("Enter", { metaKey: true });
+    await m.settle();
+    expect(sent.length).toBe(1);
+    expect(Object.keys(sent[0]!).sort()).toEqual(["kind", "space", "title"]);
     await m.unmount();
   });
 

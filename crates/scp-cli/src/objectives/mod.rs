@@ -82,6 +82,7 @@ async fn pr_sync_loop(
     params: &Map<String, Value>,
     json: bool,
     env: &scp_mcp::ps::Env,
+    page_max: Option<u64>,
 ) -> Done {
     let asker = asker(client);
     let space = params
@@ -142,7 +143,7 @@ async fn pr_sync_loop(
             ));
             return Ok(0);
         }
-        let report = prs::pr_sync(asker, space, &view, &mut random_uuid).await?;
+        let report = prs::pr_sync(asker, space, &view, &mut random_uuid, page_max).await?;
         if json {
             out(&report.to_json().to_string());
         } else {
@@ -269,6 +270,15 @@ fn run<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             positionals.clone()
         };
         let call_made = obj_call(call.verb, &parsed, &words, &mut random_uuid)?;
+        if call_made.method == "obj_wake"
+            && !opened.capabilities.iter().any(|c| c == "objectives.wake")
+        {
+            return Err(Fail::Call(CallError::Relay {
+                code: "unavailable".into(),
+                message: format!("{} serves no wakes (objectives.wake)", opened.place()),
+                retry_after_s: None,
+            }));
+        }
         let last = RefCell::new(None);
         let (parsed, last) = (&parsed, &last);
         with_broker(opened, last, |client| async move {
@@ -288,11 +298,20 @@ async fn send(
     last: &RefCell<Option<Json>>,
 ) -> Done {
     if call_made.method == "obj_pr_sync" {
-        return pr_sync_loop(client, &call_made.params, parsed.on("json"), call.env).await;
+        return pr_sync_loop(
+            client,
+            &call_made.params,
+            parsed.on("json"),
+            call.env,
+            opened.obj_page_max,
+        )
+        .await;
     }
     if call_made.method == "obj_import" {
         let plan = import_plan(&call_made.params)?;
-        let report = import::apply_import(&plan, asker(client), &mut random_uuid).await?;
+        let report =
+            import::apply_import(&plan, asker(client), &mut random_uuid, opened.obj_page_max)
+                .await?;
         if parsed.on("json") {
             out(&serde_json::to_string_pretty(&report.to_json()).unwrap_or_default());
         } else {

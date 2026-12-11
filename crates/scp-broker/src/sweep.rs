@@ -313,7 +313,7 @@ impl Core {
         Ok(retired)
     }
 
-    /// deletes agent rows unreferenced for the handle bound; their mail and children keep them
+    /// deletes agent rows unreferenced for the handle bound, releasing their items with the delete; their mail and children keep them
     async fn prune_handle_bound(&mut self, now: i64) -> Result<(), RpcError> {
         let bound_ms = seconds(self, "handleBoundS", LIMITS.handle_bound_s) * 1000;
         let rows = self
@@ -330,12 +330,21 @@ impl Core {
         for chunk in ids.chunks(50) {
             let marks = vec!["?"; chunk.len()].join(", ");
             let values: Vec<SqlValue> = chunk.iter().map(|id| s(id)).collect();
-            self.store
-                .all(
-                    &format!("DELETE FROM endpoints WHERE id IN ({marks})"),
-                    &values,
-                )
-                .await?;
+            let store = self.store.clone();
+            let this = &*self;
+            crate::store::transaction(store.clone(), async move {
+                for id in chunk {
+                    Box::pin(this.obj_release(id)).await?;
+                }
+                store
+                    .all(
+                        &format!("DELETE FROM endpoints WHERE id IN ({marks})"),
+                        &values,
+                    )
+                    .await?;
+                Ok::<_, RpcError>(())
+            })
+            .await?;
         }
         self.forget(&ids);
         Ok(())

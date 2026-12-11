@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { type Claim, CLI_NAME, LIMITS, PREAMBLE, type Wake } from "@scp-dev/core"
+import { type Claim, CLI_NAME, LIMITS, OBJ_PARTS, PREAMBLE, type Wake } from "@scp-dev/core"
 import { type Broker, readSessionMarker, RelayClient, startBroker } from "@scp-dev/broker"
 import { createServer } from "node:net"
 import { type NativeSpec, type ServerMode, serverModes, startNative } from "./native-test"
@@ -1222,6 +1222,32 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     } finally {
       agent.close()
       await agent.done
+    }
+  })
+
+  test("relay_objectives refuses a wake locally when the broker does not list objectives.wake", async () => {
+    const own = mkdtempSync(join(tmpdir(), "relay-mcp-nowake-"))
+    const asked: string[] = []
+    const provider = {
+      name: "no-wake",
+      capabilities: () => OBJ_PARTS.filter((part) => part !== "objectives.wake"),
+      limits: () => ({}),
+      call: async (_caller: unknown, method: string) => {
+        asked.push(method)
+        return {}
+      },
+    }
+    const b = await startBroker({ dir: join(own, "relay"), idleMs: 0, policyPath: join(own, "policy.json"), log: () => {}, objectivesProvider: provider })
+    const T = "Thu-Oct-16-09:00:00-2026"
+    const agent = shim(b, { handle: "nowake-agent", claim: { process: `pid:741:${T}`, lineage: [`pid:741:${T}`] } })
+    try {
+      expect(textOf(await agent.call("relay_objectives", { action: "wake", item: "SCP-1" }))).toContain("objectives.wake")
+      expect(asked).not.toContain("obj_wake")
+    } finally {
+      agent.close()
+      await agent.done
+      await b.stop()
+      rmSync(own, { recursive: true, force: true })
     }
   })
 

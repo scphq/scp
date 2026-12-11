@@ -293,7 +293,7 @@ impl Core {
                     serde_json::to_value(&verdict).map_err(|_| RpcError::internal())?;
                 stored_verdict["boundary"] = detail["boundary"].clone();
                 stored_verdict["to"] = detail["to"].clone();
-                self.store.all("INSERT INTO judge_holds (id,from_ep,params,origin,verdict,created_at,expires_at,state) VALUES (?,?,?,?,?,?,?,'held')",&[string(&id),string(endpoint),string(Value::Object(stored_params).to_string()),string(json!({"tty":origin.tty,"unverified":origin.unverified,"link":origin.link}).to_string()),string(stored_verdict.to_string()),SqlValue::Int(now),SqlValue::Int(now+ttl as i64*1000)]).await?;
+                self.store.all("INSERT INTO judge_holds (id,from_ep,params,origin,verdict,created_at,expires_at,state) VALUES (?,?,?,?,?,?,?,'held')",&[string(&id),string(endpoint),string(Value::Object(stored_params).to_string()),string(json!({"tty":origin.tty,"unverified":origin.unverified,"link":origin.link,"objectives":origin.objectives}).to_string()),string(stored_verdict.to_string()),SqlValue::Int(now),SqlValue::Int(now+ttl as i64*1000)]).await?;
                 self.audit("judge_hold", Some(endpoint), Some(&id), detail)
                     .await?;
                 Ok(held_result(&id, params))

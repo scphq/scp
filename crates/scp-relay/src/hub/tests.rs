@@ -4,13 +4,39 @@ pub(in crate::hub) async fn fixture() -> (Arc<Hub>, Grant) {
     fixture_limits(&[]).await
 }
 pub(in crate::hub) async fn fixture_limits(overrides: &[&str]) -> (Arc<Hub>, Grant) {
+    fixture_judged(overrides, None).await
+}
+pub(in crate::hub) async fn fixture_judged(
+    overrides: &[&str],
+    judge: Option<JudgeSetup>,
+) -> (Arc<Hub>, Grant) {
     let mut limits = crate::http::Limits::default();
     for raw in overrides {
         limits.apply(raw).unwrap();
     }
-    let store = scp_relay_store::connect("sqlite::memory:").await.unwrap();
+    fixture_at("sqlite::memory:", limits, judge).await
+}
+/// A hub on the relay store at `url`, with the objectives backend beside it.
+pub(in crate::hub) async fn fixture_at(
+    url: &str,
+    limits: crate::http::Limits,
+    judge: Option<JudgeSetup>,
+) -> (Arc<Hub>, Grant) {
+    let store = scp_relay_store::connect(url).await.unwrap();
     crate::admin::account(store.as_ref(), "acme").await.unwrap();
-    let (a, m) = crate::admin::member(store.as_ref(), "acme", "member", None, None)
+    let a = store.account("acme").await.unwrap().unwrap();
+    let m = store
+        .ensure_member(
+            scp_relay_store::Member {
+                id: "member".into(),
+                account_id: a.id.clone(),
+                name: "member".into(),
+                email: None,
+                role: Role::Member,
+                created_at: crate::now_ms(),
+            },
+            true,
+        )
         .await
         .unwrap();
     let (_, credential) = crate::admin::credential(&a, &m, true, "test".into(), None);
@@ -24,7 +50,11 @@ pub(in crate::hub) async fn fixture_limits(overrides: &[&str]) -> (Arc<Hub>, Gra
         _ => panic!("credential must be active"),
     };
     (
-        Arc::new(Hub::new(store, limits)),
+        Arc::new(
+            Hub::new(store, limits)
+                .with_judge(judge)
+                .with_objectives(ObjBackend::beside(url)),
+        ),
         crate::http::grant(&identity),
     )
 }

@@ -4154,7 +4154,29 @@
                   "ledger:e42711c0dc62138a",
                   "ledger:init:ca2ba139ed3bd1b2",
                   "ledger:topic:ca2ba139ed3bd1b2",
-                  "ledger:bc7b6d5fcb825317"
+                  "ledger:bc7b6d5fcb825317",
+                  "ledger:topic:dated.2",
+                  "ledger:bdca872b4d4875ad.2",
+                  "ledger:c2a731b38864cc13.2",
+                  "ledger:8280142a41b1c26a.2",
+                  "ledger:init:8af57373ce01081d.2",
+                  "ledger:topic:8af57373ce01081d.2",
+                  "ledger:f28bf8de927f5939.2",
+                  "ledger:8de7edff89c03fa0.2",
+                  "ledger:927dc3545aeb9c56.2",
+                  "ledger:609dab2ee6b19148.2",
+                  "ledger:daf6020dda15e4f6.2",
+                  "ledger:47a8f40c30d2069e.2",
+                  "ledger:e7b9112eda5c93e7.2",
+                  "ledger:47b9972141a972a0.2",
+                  "ledger:init:a1d1c06ad6af37cf.2",
+                  "ledger:topic:a1d1c06ad6af37cf.2",
+                  "ledger:eda8fb70c0bc1d2a.2",
+                  "ledger:af7129e294f9f222.2.2",
+                  "ledger:e42711c0dc62138a.2",
+                  "ledger:init:ca2ba139ed3bd1b2.2",
+                  "ledger:topic:ca2ba139ed3bd1b2.2",
+                  "ledger:bc7b6d5fcb825317.2"
                 ]
               },
               "fields": [
@@ -4204,7 +4226,14 @@
                   "roster:store.2",
                   "roster:handoff",
                   "roster:stall",
-                  "roster:bench"
+                  "roster:bench",
+                  "roster:init.2",
+                  "roster:core.2",
+                  "roster:broker1.2",
+                  "roster:store.2.2",
+                  "roster:handoff.2",
+                  "roster:stall.2",
+                  "roster:bench.2"
                 ]
               },
               "fields": [
@@ -5685,7 +5714,29 @@
                   "ledger:e42711c0dc62138a",
                   "ledger:init:ca2ba139ed3bd1b2",
                   "ledger:topic:ca2ba139ed3bd1b2",
-                  "ledger:bc7b6d5fcb825317"
+                  "ledger:bc7b6d5fcb825317",
+                  "ledger:topic:dated.2",
+                  "ledger:bdca872b4d4875ad.2",
+                  "ledger:c2a731b38864cc13.2",
+                  "ledger:8280142a41b1c26a.2",
+                  "ledger:init:8af57373ce01081d.2",
+                  "ledger:topic:8af57373ce01081d.2",
+                  "ledger:f28bf8de927f5939.2",
+                  "ledger:8de7edff89c03fa0.2",
+                  "ledger:927dc3545aeb9c56.2",
+                  "ledger:609dab2ee6b19148.2",
+                  "ledger:daf6020dda15e4f6.2",
+                  "ledger:47a8f40c30d2069e.2",
+                  "ledger:e7b9112eda5c93e7.2",
+                  "ledger:47b9972141a972a0.2",
+                  "ledger:init:a1d1c06ad6af37cf.2",
+                  "ledger:topic:a1d1c06ad6af37cf.2",
+                  "ledger:eda8fb70c0bc1d2a.2",
+                  "ledger:af7129e294f9f222.2.2",
+                  "ledger:e42711c0dc62138a.2",
+                  "ledger:init:ca2ba139ed3bd1b2.2",
+                  "ledger:topic:ca2ba139ed3bd1b2.2",
+                  "ledger:bc7b6d5fcb825317.2"
                 ]
               },
               "fields": [
@@ -6005,7 +6056,14 @@
                   "roster:store.2",
                   "roster:handoff",
                   "roster:stall",
-                  "roster:bench"
+                  "roster:bench",
+                  "roster:init.2",
+                  "roster:core.2",
+                  "roster:broker1.2",
+                  "roster:store.2.2",
+                  "roster:handoff.2",
+                  "roster:stall.2",
+                  "roster:bench.2"
                 ]
               },
               "fields": [
@@ -6225,7 +6283,29 @@
                   "ledger:e42711c0dc62138a",
                   "ledger:init:ca2ba139ed3bd1b2",
                   "ledger:topic:ca2ba139ed3bd1b2",
-                  "ledger:bc7b6d5fcb825317"
+                  "ledger:bc7b6d5fcb825317",
+                  "ledger:topic:dated.2",
+                  "ledger:bdca872b4d4875ad.2",
+                  "ledger:c2a731b38864cc13.2",
+                  "ledger:8280142a41b1c26a.2",
+                  "ledger:init:8af57373ce01081d.2",
+                  "ledger:topic:8af57373ce01081d.2",
+                  "ledger:f28bf8de927f5939.2",
+                  "ledger:8de7edff89c03fa0.2",
+                  "ledger:927dc3545aeb9c56.2",
+                  "ledger:609dab2ee6b19148.2",
+                  "ledger:daf6020dda15e4f6.2",
+                  "ledger:47a8f40c30d2069e.2",
+                  "ledger:e7b9112eda5c93e7.2",
+                  "ledger:47b9972141a972a0.2",
+                  "ledger:init:a1d1c06ad6af37cf.2",
+                  "ledger:topic:a1d1c06ad6af37cf.2",
+                  "ledger:eda8fb70c0bc1d2a.2",
+                  "ledger:af7129e294f9f222.2.2",
+                  "ledger:e42711c0dc62138a.2",
+                  "ledger:init:ca2ba139ed3bd1b2.2",
+                  "ledger:topic:ca2ba139ed3bd1b2.2",
+                  "ledger:bc7b6d5fcb825317.2"
                 ]
               },
               "fields": [
@@ -6652,7 +6732,29 @@
                   "ledger:e42711c0dc62138a",
                   "ledger:init:ca2ba139ed3bd1b2",
                   "ledger:topic:ca2ba139ed3bd1b2",
-                  "ledger:bc7b6d5fcb825317"
+                  "ledger:bc7b6d5fcb825317",
+                  "ledger:topic:dated.2",
+                  "ledger:bdca872b4d4875ad.2",
+                  "ledger:c2a731b38864cc13.2",
+                  "ledger:8280142a41b1c26a.2",
+                  "ledger:init:8af57373ce01081d.2",
+                  "ledger:topic:8af57373ce01081d.2",
+                  "ledger:f28bf8de927f5939.2",
+                  "ledger:8de7edff89c03fa0.2",
+                  "ledger:927dc3545aeb9c56.2",
+                  "ledger:609dab2ee6b19148.2",
+                  "ledger:daf6020dda15e4f6.2",
+                  "ledger:47a8f40c30d2069e.2",
+                  "ledger:e7b9112eda5c93e7.2",
+                  "ledger:47b9972141a972a0.2",
+                  "ledger:init:a1d1c06ad6af37cf.2",
+                  "ledger:topic:a1d1c06ad6af37cf.2",
+                  "ledger:eda8fb70c0bc1d2a.2",
+                  "ledger:af7129e294f9f222.2.2",
+                  "ledger:e42711c0dc62138a.2",
+                  "ledger:init:ca2ba139ed3bd1b2.2",
+                  "ledger:topic:ca2ba139ed3bd1b2.2",
+                  "ledger:bc7b6d5fcb825317.2"
                 ]
               },
               "fields": [
@@ -6972,7 +7074,14 @@
                   "roster:store.2",
                   "roster:handoff",
                   "roster:stall",
-                  "roster:bench"
+                  "roster:bench",
+                  "roster:init.2",
+                  "roster:core.2",
+                  "roster:broker1.2",
+                  "roster:store.2.2",
+                  "roster:handoff.2",
+                  "roster:stall.2",
+                  "roster:bench.2"
                 ]
               },
               "fields": [
@@ -7188,18 +7297,6 @@
                       "imported": "roster.md"
                     }
                   }
-                },
-                {
-                  "method": "obj_put",
-                  "params": {
-                    "type": "link",
-                    "item": "obj_32",
-                    "url": "scp:branch/feat/core-crate",
-                    "kind": "other",
-                    "meta": {
-                      "imported": "roster.md"
-                    }
-                  }
                 }
               ],
               "client_id": "c2"
@@ -7224,9 +7321,6 @@
                 },
                 {
                   "id": "lnk_50"
-                },
-                {
-                  "id": "lnk_34"
                 }
               ]
             }
@@ -7294,18 +7388,6 @@
                       "imported": "roster.md"
                     }
                   }
-                },
-                {
-                  "method": "obj_put",
-                  "params": {
-                    "type": "link",
-                    "item": "obj_35",
-                    "url": "scp:branch/feat/broker-identity",
-                    "kind": "other",
-                    "meta": {
-                      "imported": "roster.md"
-                    }
-                  }
                 }
               ],
               "client_id": "c3"
@@ -7330,9 +7412,6 @@
                 },
                 {
                   "id": "lnk_51"
-                },
-                {
-                  "id": "lnk_37"
                 }
               ]
             }
@@ -7400,18 +7479,6 @@
                       "imported": "roster.md"
                     }
                   }
-                },
-                {
-                  "method": "obj_put",
-                  "params": {
-                    "type": "link",
-                    "item": "obj_40",
-                    "url": "scp:branch/feat/broker-store",
-                    "kind": "other",
-                    "meta": {
-                      "imported": "roster.md"
-                    }
-                  }
                 }
               ],
               "client_id": "c4"
@@ -7436,9 +7503,6 @@
                 },
                 {
                   "id": "lnk_52"
-                },
-                {
-                  "id": "lnk_42"
                 }
               ]
             }
@@ -7517,18 +7581,6 @@
                       "imported": "roster.md"
                     }
                   }
-                },
-                {
-                  "method": "obj_put",
-                  "params": {
-                    "type": "link",
-                    "item": "obj_43",
-                    "url": "scp:branch/fix/handoff",
-                    "kind": "other",
-                    "meta": {
-                      "imported": "roster.md"
-                    }
-                  }
                 }
               ],
               "client_id": "c5"
@@ -7557,9 +7609,6 @@
                 },
                 {
                   "id": "lnk_54"
-                },
-                {
-                  "id": "lnk_45"
                 }
               ]
             }

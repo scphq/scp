@@ -76,6 +76,18 @@ impl Hub {
             .dashboard
             .subscribe()
     }
+    #[cfg(test)]
+    pub(crate) async fn dashboard_send(
+        &self,
+        account: &scp_relay_store::Account,
+        frames: Vec<Value>,
+    ) {
+        let hub = self.account_by_id(&account.id, &account.handle).await;
+        let hub = hub.lock().await;
+        for frame in frames {
+            let _ = hub.dashboard.send(frame);
+        }
+    }
 }
 impl AccountHub {
     async fn graph(&mut self, minutes: i64, historic: bool) -> Result<Value> {

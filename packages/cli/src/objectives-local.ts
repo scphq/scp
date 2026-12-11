@@ -15,6 +15,8 @@ export interface LocalOptions {
   /** the hello result: the human's endpoint and the broker's capabilities */
   me: { id: string; address: string | null; name: string }
   capabilities: string[]
+  /** the limits the broker's hello reported, which the app pages and batches within */
+  limits?: Record<string, unknown> | undefined
   /** the folder that holds the built app: its content-hashed files and manifest.json */
   appDir: URL
 }
@@ -88,10 +90,24 @@ export function createLocalDashboard(o: LocalOptions) {
       }
     }
   }
+  const views = async (): Promise<unknown[]> => {
+    const out: unknown[] = []
+    let cursor: string | null = null
+    do {
+      const page: { records: unknown[]; cursor?: string | null } = await o.link.request("obj_records", {
+        type: "view",
+        space: null,
+        ...(cursor ? { cursor } : {}),
+      })
+      out.push(...page.records)
+      cursor = page.cursor ?? null
+    } while (cursor)
+    return out
+  }
   const bootstrap = async () => {
-    const [spaces, views, inbox] = await Promise.all([
+    const [spaces, saved, inbox] = await Promise.all([
       o.link.request<{ spaces: unknown[] }>("obj_spaces", {}),
-      o.link.request<{ records: unknown[] }>("obj_records", { type: "view", space: null }).catch(() => ({ records: [] })),
+      views().catch(() => []),
       o.link.request<{ unread: number }>("obj_inbox", { unread: true, limit: 1 }),
     ])
     return {
@@ -99,9 +115,9 @@ export function createLocalDashboard(o: LocalOptions) {
       me: { id: o.me.id, kind: "human", address: o.me.address, name: o.me.name },
       member: { id: o.me.id, name: o.me.name, role: "owner" },
       spaces: spaces.spaces,
-      views: views.records,
+      views: saved,
       unread: inbox.unread,
-      limits: {},
+      limits: o.limits ?? {},
     }
   }
   const server = createServer(async (req, res) => {

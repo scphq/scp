@@ -217,8 +217,8 @@ impl Related<'_> {
 }
 
 impl Objectives {
-    /// The endpoint a wake of an item reaches: its previous agent while that one is a spawn descendant of the current agent or
-    /// handed the item up by a release, otherwise its agent.
+    /// The endpoint a wake of an item reaches: its previous agent while there is no current one, the current one is gone, or the
+    /// previous one is its spawn descendant or handed the item up by a release; otherwise its agent.
     pub async fn wake_target(
         &self,
         id: Option<&str>,
@@ -241,6 +241,7 @@ impl Objectives {
                 None => true,
                 Some(a) => {
                     self.host.ancestors(last).await.iter().any(|x| x == a)
+                        || (upto.is_none() && self.gone(a).await)
                         || self.released_from(id, agent, last, upto).await?
                 }
             };
@@ -249,6 +250,17 @@ impl Objectives {
             }
         }
         Ok(agent.map(str::to_owned))
+    }
+
+    /// whether an endpoint is gone: retired, or no longer addressable
+    async fn gone(&self, ep: &str) -> bool {
+        self.host.endpoint(ep).await.is_some_and(|s| s.retired)
+            || !self
+                .host
+                .principal(ep)
+                .await
+                .and_then(|p| p.address)
+                .is_some_and(|a| !a.is_empty())
     }
 
     /// `wakeTarget(item)` of an item row.
@@ -452,6 +464,25 @@ impl Objectives {
                         }
                         let current = view.get("external").cloned().unwrap_or(json!({}));
                         view.insert(field, super::external::rewound(&current, &change));
+                        continue;
+                    }
+                    if field == "initiatives"
+                        && let Some(Value::Array(now)) = view.get("initiatives")
+                    {
+                        let side = |k: &str| change.get(k).and_then(Value::as_array).cloned();
+                        let from = side("from").unwrap_or_default();
+                        let to = side("to").unwrap_or_default();
+                        let mut was: Vec<Value> = now
+                            .iter()
+                            .filter(|id| !to.contains(id) || from.contains(id))
+                            .cloned()
+                            .collect();
+                        for id in from {
+                            if !was.contains(&id) {
+                                was.push(id);
+                            }
+                        }
+                        view.insert(field, Value::Array(was));
                         continue;
                     }
                     if field == "id" || !view.contains_key(&field) {
@@ -975,23 +1006,29 @@ impl Objectives {
         Ok(Value::Object(out))
     }
 
-    /// whether the caller may wake or ask through an item: its owner, a human member, or an agent with authority over the target
+    /// whether the caller may wake or, with `ask`, ask through an item: its owner, a human member, or an agent with authority over
+    /// the target (or, to ask, the target itself); a guest only asks, and only as the item's owner
     async fn may_reach(
         &self,
         ctx: &Ctx,
         role: ObjRole,
         item: &ItemRow,
         target: Option<&str>,
+        ask: bool,
     ) -> bool {
-        if ctx.caller.read_only || role == ObjRole::Guest {
+        if ctx.caller.read_only {
+            return false;
+        }
+        if role == ObjRole::Guest && !ask {
             return false;
         }
         if ctx.caller.kind != ObjCallerKind::Agent {
-            return true;
+            return role != ObjRole::Guest
+                || item.owner.as_deref() == Some(ctx.caller.principal.as_str());
         }
         let me = ctx.caller.principal.as_str();
         if let Some(t) = target
-            && (t == me || self.host.authority(me, t).await)
+            && ((ask && t == me) || self.host.authority(me, t).await)
         {
             return true;
         }
@@ -1007,7 +1044,10 @@ impl Objectives {
     async fn ask_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Found { item, space, role } = self.item(ctx, param(p, "item"), "item").await?;
         let target = self.wake_target_row(&item).await?;
-        if !self.may_reach(ctx, role, &item, target.as_deref()).await {
+        if !self
+            .may_reach(ctx, role, &item, target.as_deref(), true)
+            .await
+        {
             return Err(err(
                 ErrorCode::ScopeRefused,
                 format!("you may not ask through {}", self.short_id(&space, &item)),
@@ -1391,7 +1431,10 @@ impl Objectives {
     async fn wake_call_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let Found { item, space, role } = self.item(ctx, param(p, "item"), "item").await?;
         let target = self.wake_target_row(&item).await?;
-        if !self.may_reach(ctx, role, &item, target.as_deref()).await {
+        if !self
+            .may_reach(ctx, role, &item, target.as_deref(), false)
+            .await
+        {
             return Err(err(
                 ErrorCode::ScopeRefused,
                 format!(
@@ -1525,10 +1568,14 @@ impl Objectives {
             None => None,
         };
         let wakeable = Self::wakeable(state.as_ref());
+        let member = match target.as_ref().filter(|t| !t.is_empty()) {
+            Some(t) => self.principal_role(t, space).await?.is_some(),
+            None => false,
+        };
         let mut message = None;
         let mut to = None;
         let outcome = match &target {
-            Some(t) if !t.is_empty() && !fresh && wakeable != "unwakeable" => {
+            Some(t) if !t.is_empty() && !fresh && wakeable != "unwakeable" && member => {
                 let why = if reason == "explicit" {
                     format!("by {}", self.name_of(&ctx.caller.principal).await)
                 } else {
@@ -1677,7 +1724,7 @@ impl Objectives {
             let live = self.host.endpoint(&agent).await.is_some_and(|st| {
                 !st.retired && (st.presence == "online" || st.presence == "idle")
             });
-            if !live {
+            if !live || self.principal_role(&agent, space).await?.is_none() {
                 continue;
             }
             let short = self.short_id(space, item);
@@ -1751,6 +1798,9 @@ impl Objectives {
             .filter(|p| !p.is_empty() && seen.insert(p.clone()))
             .collect();
         for principal in to {
+            if self.principal_role(&principal, space).await?.is_none() {
+                continue;
+            }
             let seq = self
                 .space_by_id(&space.row.id)
                 .await?
@@ -1763,7 +1813,7 @@ impl Objectives {
          VALUES (?, ?, ?, ?, '', ?, 'review', ?, ?, ?, NULL, NULL, NULL)",
                     &sql_args![
                         new_id("ntf", now),
-                        principal,
+                        &principal,
                         &space.row.id,
                         &item.id,
                         seq,
@@ -1773,11 +1823,12 @@ impl Objectives {
                     ],
                 )
                 .await?;
+            self.trim_inbox(&principal).await?;
         }
         Ok(())
     }
 
-    /// An implicit wake after a change; fails only on a storage failure.
+    /// An implicit wake after a change; fails only on a storage failure, the host's included.
     pub(crate) fn implicit_wake<'b>(
         &'b self,
         ctx: &'b mut Ctx,
@@ -1797,7 +1848,7 @@ impl Objectives {
     ) -> Res<()> {
         let out = self.implicit_wake_inner(ctx, space, item, reason).await;
         match out {
-            Err(e) if sql::is_storage(&e) => Err(e),
+            Err(e) if e.code == ErrorCode::Unavailable => Err(e),
             _ => Ok(()),
         }
     }
@@ -1810,15 +1861,17 @@ impl Objectives {
         reason: &str,
     ) -> Res<()> {
         let target = self.wake_target_row(item).await?.filter(|t| !t.is_empty());
+        if target.as_deref() == Some(ctx.caller.principal.as_str()) {
+            return Ok(());
+        }
+        let target = match target {
+            Some(target) if self.principal_role(&target, space).await?.is_some() => Some(target),
+            _ => None,
+        };
         match &target {
             None if reason == "comment" => return Ok(()),
             None => {}
             Some(target) => {
-                if *target == ctx.caller.principal
-                    || self.principal_role(target, space).await?.is_none()
-                {
-                    return Ok(());
-                }
                 let state = self.host.endpoint(target).await;
                 if state.is_some_and(|s| s.presence == "online") && reason != "pr" {
                     return Ok(());
@@ -2086,6 +2139,7 @@ impl Objectives {
             .principal(&endpoint_id)
             .await
             .and_then(|p| p.address);
+        let space = self.space_fresh(&chat.space).await?;
         Ok(json!({
             "seq": seq,
             "send": {
@@ -2093,6 +2147,13 @@ impl Objectives {
                 "address": address,
                 "text": body,
                 "thread": format!("chat:{}", chat.id),
+                "obj": {
+                    "space": self.space_address(&space),
+                    "item": chat.item,
+                    "seq": space.row.seq,
+                    "type": "chat",
+                    "chat": chat.id,
+                },
             },
         }))
     }
@@ -2568,19 +2629,22 @@ impl Objectives {
             .exclusive_held(
                 true,
                 Box::pin(async move {
-                    *done_ref = Some(self.sweep_chats_now().await?);
+                    let (stops, purges) = self.sweep_chats_now().await?;
+                    let swept = ObjOutbox {
+                        chats_ended: stops,
+                        purges: purges.into_iter().map(|id| format!("chat:{id}")).collect(),
+                        ..ObjOutbox::default()
+                    };
+                    *self.lock_committing() = Some(swept.clone());
+                    *done_ref = Some(swept);
                     Ok(Value::Null)
                 }),
             )
             .await;
         if out.is_ok()
-            && let Some((stops, purges)) = done
+            && let Some(swept) = done
         {
-            self.enqueue(ObjOutbox {
-                chats_ended: stops,
-                purges: purges.into_iter().map(|id| format!("chat:{id}")).collect(),
-                ..ObjOutbox::default()
-            });
+            self.enqueue(swept);
         }
         drop(gate);
         self.drain().await;
@@ -2949,17 +3013,9 @@ impl Objectives {
         )
         .await?
         .unwrap_or_default();
-        let insert = match self.sql.dialect() {
-            Dialect::Sqlite => {
-                "INSERT OR REPLACE INTO obj_cycle_days (cycle, date, points, completed, started) VALUES (?, ?, ?, ?, ?)"
-            }
-            Dialect::Postgres => {
-                "INSERT INTO obj_cycle_days (cycle, date, points, completed, started) VALUES (?, ?, ?, ?, ?) ON CONFLICT (cycle, date) DO UPDATE SET points = excluded.points, completed = excluded.completed, started = excluded.started"
-            }
-        };
         self.sql
             .all(
-                insert,
+                "INSERT OR IGNORE INTO obj_cycle_days (cycle, date, points, completed, started) VALUES (?, ?, ?, ?, ?)",
                 &sql_args![
                     cycle,
                     date,

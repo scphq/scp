@@ -613,7 +613,7 @@ async function objWatch(client: RelayTransport, obj: ObjectivesClient, call: Obj
 }
 
 /** `obj pr-sync`: reads the space's PR links with the user's own gh, only when the space's pr_source is gh, once or every `interval` s */
-async function objPrSync(obj: ObjectivesClient, space: string, once: boolean, interval: number, asJson: boolean): Promise<number> {
+async function objPrSync(obj: ObjectivesClient, space: string, once: boolean, interval: number, asJson: boolean, pageMax: number | undefined): Promise<number> {
   if ((await prSource(obj, space)) !== "gh")
     throw new RelayUsage(`${space} does not read pull requests: ${CLI_NAME} space set ${space} --pr-source gh turns it on`)
   const gh = (await import("./setup")).whichOnPath("gh", process.env)
@@ -628,7 +628,7 @@ async function objPrSync(obj: ObjectivesClient, space: string, once: boolean, in
       note(`${space} no longer reads pull requests (its pr_source changed); stopping`)
       return 0
     }
-    const report = await prSync(obj, space, view, randomUUID)
+    const report = await prSync(obj, space, view, randomUUID, pageMax)
     if (asJson) out(JSON.stringify(report))
     else {
       for (const row of report.signals) out(`${row.signal}  ${row.url}`)
@@ -1016,7 +1016,7 @@ export function rootReach(error: unknown, me: EndpointView | null | undefined, b
 }
 
 async function runVerb(
-  { client, me, broker, where, bound, harnessPid, capabilities }: Opened,
+  { client, me, broker, where, bound, harnessPid, capabilities, objPageMax: pageMax }: Opened,
   verb: string,
   values: Partial<Record<Option, string | boolean | string[]>>,
   positionals: string[],
@@ -1142,10 +1142,13 @@ async function runVerb(
       const body = values.body === "-" ? await readBody(undefined) : values.body
       const words = objReadsStdin(verb, positionals) ? [...positionals.slice(0, 2), await readBody(undefined), ...positionals.slice(3)] : positionals
       const call = objCall(verb, { ...values, ...(body === undefined ? {} : { body }) }, words, randomUUID)
+      if (call.method === "obj_wake" && !capabilities?.includes("objectives.wake"))
+        throw new RelayError("unavailable", `${where} serves no wakes (objectives.wake)`)
       const obj = new ObjectivesClient((method, params) => client.request(method, params))
-      if (call.method === "obj_pr_sync") return objPrSync(obj, call.params.space as string, call.params.once === true, call.params.interval as number, asJson)
+      if (call.method === "obj_pr_sync")
+        return objPrSync(obj, call.params.space as string, call.params.once === true, call.params.interval as number, asJson, pageMax)
       if (call.method === "obj_import") {
-        const report = await applyImport(importPlan(call.params, cwd), obj, randomUUID)
+        const report = await applyImport(importPlan(call.params, cwd), obj, randomUUID, pageMax)
         if (asJson) json(report)
         else for (const line of reportLines(report)) out(line)
         return report.failed.length ? 1 : 0

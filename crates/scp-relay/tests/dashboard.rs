@@ -24,13 +24,21 @@ impl Drop for Server {
 }
 impl Server {
     async fn new() -> Self {
+        Self::with_auth(|_| None).await
+    }
+    async fn with_auth(
+        auth: impl FnOnce(Arc<dyn RelayStore>) -> Option<scp_relay::AuthChain>,
+    ) -> Self {
         let store = connect("sqlite::memory:").await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mut limits = Limits::default();
         limits.apply("revalidateMs=20").unwrap();
-        let state = AppState::new(store.clone(), url.clone(), limits)
+        let mut state = AppState::new(store.clone(), url.clone(), limits)
             .with_cors_origins(vec!["https://console.example.test".into()]);
+        if let Some(chain) = auth(store.clone()) {
+            state = state.with_auth(chain);
+        }
         let task = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -668,4 +676,513 @@ async fn deep_json_and_an_overflowing_number_are_invalid_params_on_every_path() 
         assert_eq!(answer["error"]["data"]["code"], "invalid_params");
         assert_eq!(answer["error"]["message"], message);
     }
+}
+
+#[tokio::test]
+async fn a_page_on_another_site_cannot_act_through_the_dashboard_routes() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let (token, _) = s.mint("team", true).await;
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"obj_spaces","params":{}});
+    let post = |origin: Option<&str>, content_type: &str| {
+        let mut req = client
+            .post(format!("{}/v1/obj/rpc", s.url))
+            .bearer_auth(&token)
+            .header("content-type", content_type)
+            .body(call.to_string());
+        if let Some(origin) = origin {
+            req = req.header("origin", origin);
+        }
+        req.send()
+    };
+    let refused = post(Some("https://evil.example.test"), "application/json")
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["error"],
+        "bad_origin"
+    );
+    assert_eq!(
+        post(Some("https://evil.example.test"), "text/plain")
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(post(None, "text/plain").await.unwrap().status(), 415);
+    for origin in [
+        None,
+        Some("https://console.example.test"),
+        Some(s.url.as_str()),
+    ] {
+        let response = post(origin, "application/json").await.unwrap();
+        assert_eq!(response.status(), 200, "{origin:?}");
+        assert!(response.json::<Value>().await.unwrap()["result"].is_object());
+    }
+    let cross_site = client
+        .post(format!("{}/v1/dashboard/judge", s.url))
+        .bearer_auth(&token)
+        .header("sec-fetch-site", "cross-site")
+        .header("content-type", "application/json")
+        .body(r#"{"enabled":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), 403);
+    let socket = |origin: &str| {
+        let mut request = format!("{}/v1/dashboard/events?obj=1", s.url.replace("http", "ws"))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+        connect_async(request)
+    };
+    match socket("https://evil.example.test").await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 403)
+        }
+        other => panic!("a foreign page opened the stream: {:?}", other.map(|_| ())),
+    }
+    let (mut ws, _) = socket("https://console.example.test").await.unwrap();
+    let hello: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(hello["type"], "hello");
+    for path in [
+        "/v1/obj/bootstrap",
+        "/obj/bootstrap",
+        "/v1/dashboard/events?obj=1",
+    ] {
+        let get = |header: Option<(&str, &str)>| {
+            let mut req = client.get(format!("{}{path}", s.url)).bearer_auth(&token);
+            if let Some((name, value)) = header {
+                req = req.header(name, value);
+            }
+            req.send()
+        };
+        for header in [
+            ("origin", "https://evil.example.test"),
+            ("sec-fetch-site", "cross-site"),
+        ] {
+            let refused = get(Some(header)).await.unwrap();
+            assert_eq!(refused.status(), 403, "{path} {header:?}");
+            assert_eq!(
+                refused.json::<Value>().await.unwrap()["error"],
+                "bad_origin"
+            );
+        }
+    }
+    for path in ["/v1/obj/bootstrap", "/obj/bootstrap"] {
+        let boot = client
+            .get(format!("{}{path}", s.url))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(boot.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_on_another_site_cannot_reach_the_hub_while_other_clients_can() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let (token, _) = s.mint("team", true).await;
+    let hello = json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","observe":true}});
+    let post = |header: Option<(&str, &str)>| {
+        let mut req = client
+            .post(format!("{}/v1/relay/rpc", s.url))
+            .bearer_auth(&token)
+            .header("content-type", "text/plain")
+            .body(hello.to_string());
+        if let Some((name, value)) = header {
+            req = req.header(name, value);
+        }
+        req.send()
+    };
+    let other_scheme = s.url.replace("http://", "https://");
+    for header in [
+        ("origin", "https://evil.example.test"),
+        ("origin", "null"),
+        ("origin", other_scheme.as_str()),
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-site", "same-site"),
+    ] {
+        let refused = post(Some(header)).await.unwrap();
+        assert_eq!(refused.status(), 403, "{header:?}");
+        assert_eq!(
+            refused.json::<Value>().await.unwrap()["error"],
+            "bad_origin"
+        );
+    }
+    for header in [
+        None,
+        Some(("origin", "https://console.example.test")),
+        Some(("origin", s.url.as_str())),
+        Some(("sec-fetch-site", "same-origin")),
+    ] {
+        let answer: Value = post(header).await.unwrap().json().await.unwrap();
+        assert!(answer.get("result").is_some(), "{header:?}: {answer}");
+    }
+    let socket = |origin: Option<&str>| {
+        let mut request = format!("{}/v1/relay/ws", s.url.replace("http", "ws"))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(origin) = origin {
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+        }
+        connect_async(request)
+    };
+    match socket(Some("https://evil.example.test")).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 403)
+        }
+        other => panic!(
+            "a foreign page opened the hub socket: {:?}",
+            other.map(|_| ())
+        ),
+    }
+    socket(None).await.unwrap();
+    socket(Some(s.url.as_str())).await.unwrap();
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+async fn obj_stream(url: &str, token: &str) -> Socket {
+    let mut request = format!("{}/v1/dashboard/events?obj=1", url.replace("http", "ws"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut ws, _) = connect_async(request).await.unwrap();
+    ws.next().await.unwrap().unwrap();
+    ws
+}
+async fn unread(ws: &mut Socket, want: i64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v["type"] == "obj_inbox" && v["unread"] == want {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no obj_inbox frame with unread {want}"))
+}
+#[tokio::test]
+async fn marking_the_inbox_reaches_the_members_other_streams() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let (owner, _) = s.mint("team", true).await;
+    let (a, m) = admin::member(s.store.as_ref(), "team", "bob", None, Some(Role::Member))
+        .await
+        .unwrap();
+    let (bob, c) = admin::credential(&a, &m, true, "cli".into(), None);
+    s.store.create_credential(c).await.unwrap();
+    let rpc = |token: &str, method: &str, params: Value| {
+        let request = client
+            .post(format!("{}/v1/obj/rpc", s.url))
+            .bearer_auth(token)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
+        let method = method.to_owned();
+        async move {
+            let answer: Value = request.send().await.unwrap().json().await.unwrap();
+            assert!(answer.get("error").is_none(), "{method}: {answer}");
+            answer["result"].clone()
+        }
+    };
+    let me: Value = client
+        .get(format!("{}/v1/obj/bootstrap", s.url))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let me = me["me"]["id"].as_str().unwrap().to_owned();
+    rpc(
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP","access":"org_write"}),
+    )
+    .await;
+    let mut first = obj_stream(&s.url, &owner).await;
+    let mut second = obj_stream(&s.url, &owner).await;
+    rpc(
+        &bob,
+        "obj_create",
+        json!({"space":"team/scp","kind":"issue","title":"for the owner","owner":me}),
+    )
+    .await;
+    unread(&mut first, 1).await;
+    unread(&mut second, 1).await;
+    rpc(&owner, "obj_inbox_mark", json!({"all":true,"read":true})).await;
+    unread(&mut second, 0).await;
+    unread(&mut first, 0).await;
+    rpc(
+        &bob,
+        "obj_create",
+        json!({"space":"team/scp","kind":"issue","title":"another","owner":me}),
+    )
+    .await;
+    unread(&mut first, 1).await;
+    let mut request = format!("{}/v1/relay/ws", s.url.replace("http", "ws"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {owner}").parse().unwrap());
+    let (mut bridge, _) = connect_async(request).await.unwrap();
+    for (id, method, params) in [
+        (
+            1,
+            "hello",
+            json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true}),
+        ),
+        (
+            2,
+            "mirror",
+            json!({"full":true,"endpoints":[{"address":"local/","kind":"human","presence":"online"}]}),
+        ),
+        (
+            3,
+            "obj_forward",
+            json!({"from":"","method":"obj_inbox_mark","params":{"all":true,"read":true}}),
+        ),
+    ] {
+        bridge
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Ok(Message::Text(text))) = bridge.next().await {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    if v["id"] == id {
+                        return v;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(answer.get("error").is_none(), "{method}: {answer}");
+    }
+    unread(&mut first, 0).await;
+    for (id, read) in [(4, false), (5, true)] {
+        bridge
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":id,"method":"obj_forward","params":{"from":"","method":"obj_inbox_mark","params":{"all":true,"read":read}}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+    }
+    unread(&mut first, 2).await;
+    unread(&mut first, 0).await;
+}
+/// A three-entry batch from a fresh browser credential of the account owner: an `obj_ask` that waits, during which `on_ask`
+/// runs, then two updates of the item. Gives the batch's answers and the item's title as it stands after.
+async fn batch_across_a_wait<F, Fut>(s: &Server, on_ask: F) -> (Value, Value)
+where
+    F: FnOnce(Credential) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let client = reqwest::Client::new();
+    let (machine, _) = s.mint("team", true).await;
+    let (a, m) = admin::member(s.store.as_ref(), "team", "owner", None, None)
+        .await
+        .unwrap();
+    let (dash, c) = admin::credential(&a, &m, true, "browser".into(), None);
+    s.store.create_credential(c.clone()).await.unwrap();
+    let mut request = format!("{}/v1/relay/ws", s.url.replace("http", "ws"))
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {machine}").parse().unwrap(),
+    );
+    let (mut bridge, _) = connect_async(request).await.unwrap();
+    for (id, method, params) in [
+        (
+            1,
+            "hello",
+            json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true}),
+        ),
+        (
+            2,
+            "mirror",
+            json!({"full":true,"endpoints":[{"address":"local/","kind":"human","presence":"online"},{"address":"local/impl","kind":"agent","harness":"codex","presence":"online","parent_ep":null,"depth":0}]}),
+        ),
+        (3, "subscribe", json!({"after":0})),
+    ] {
+        bridge
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let v: Value =
+                serde_json::from_str(bridge.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            if v["id"] == id {
+                assert!(v.get("error").is_none(), "{method}: {v}");
+                break;
+            }
+        }
+    }
+    let post = |token: &str, body: Value| {
+        client
+            .post(format!("{}/v1/obj/rpc", s.url))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+    };
+    let call = |token: &str, method: &str, params: Value| {
+        post(
+            token,
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        )
+    };
+    for (method, params) in [
+        ("obj_space_create", json!({"slug":"priv","key":"PRIV"})),
+        (
+            "obj_space_member",
+            json!({"space":"team/priv","principal":"team/desk/impl","role":"member"}),
+        ),
+    ] {
+        let answer: Value = call(&dash, method, params)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(answer.get("error").is_none(), "{method}: {answer}");
+    }
+    let item: Value = call(
+        &dash,
+        "obj_create",
+        json!({"space":"team/priv","kind":"issue","title":"secret","agent":"team/desk/impl"}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let item = item["result"]["id"].as_str().unwrap().to_owned();
+    let batch = post(
+        &dash,
+        json!([
+            {"jsonrpc":"2.0","id":1,"method":"obj_ask","params":{"item":item,"text":"A or B?","wait_s":3}},
+            {"jsonrpc":"2.0","id":2,"method":"obj_update","params":{"item":item,"set":{"title":"taken"}}},
+            {"jsonrpc":"2.0","id":3,"method":"obj_update","params":{"item":item,"set":{"title":"taken again"}}}
+        ]),
+    );
+    let asked = async {
+        loop {
+            let v: Value =
+                serde_json::from_str(bridge.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap_or(Value::Null);
+            if v["method"] == "deliver"
+                && v["params"]["message"]["body"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("A or B?"))
+            {
+                on_ask(c).await;
+                return;
+            }
+        }
+    };
+    let (answers, ()) = tokio::join!(batch, asked);
+    let answers: Value = answers.unwrap().json().await.unwrap();
+    let got: Value = call(&machine, "obj_get", json!({"item":item}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (answers, got["result"]["title"].clone())
+}
+#[tokio::test]
+async fn a_batch_entry_after_a_wait_runs_no_further_once_its_credential_is_revoked() {
+    let s = Server::new().await;
+    let store = s.store.clone();
+    let (answers, title) = batch_across_a_wait(&s, |c| async move {
+        store.revoke_credential(&c.id, now_ms()).await.unwrap();
+    })
+    .await;
+    assert_eq!(
+        answers[1]["error"]["data"]["code"], "unauthorized",
+        "{answers}"
+    );
+    assert_eq!(
+        answers[2]["error"]["data"]["code"], "unauthorized",
+        "{answers}"
+    );
+    assert_eq!(title, "secret");
+}
+#[tokio::test]
+async fn a_batch_entry_whose_credential_cannot_be_checked_again_is_unavailable_and_runs_nothing() {
+    use scp_relay::{AuthChain, AuthOutcome, AuthRequest, RelayAuth, auth::NativeAuth};
+    struct Flaky {
+        native: NativeAuth,
+        down: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl RelayAuth for Flaky {
+        async fn authenticate(&self, request: &AuthRequest) -> AuthOutcome {
+            match self.native.authenticate(request).await {
+                AuthOutcome::Identity(i)
+                    if self.down.lock().unwrap().as_deref() == Some(i.credential.id.as_str()) =>
+                {
+                    AuthOutcome::Unavailable("database offline".into())
+                }
+                outcome => outcome,
+            }
+        }
+    }
+    let down = Arc::new(std::sync::Mutex::new(None));
+    let flag = down.clone();
+    let s = Server::with_auth(|store| {
+        Some(AuthChain(vec![Arc::new(Flaky {
+            native: NativeAuth::new(store),
+            down: flag,
+        })]))
+    })
+    .await;
+    let (answers, title) = batch_across_a_wait(&s, |c| async move {
+        *down.lock().unwrap() = Some(c.id);
+    })
+    .await;
+    assert_eq!(
+        answers[1]["error"]["data"]["code"], "unavailable",
+        "{answers}"
+    );
+    assert_eq!(
+        answers[2]["error"]["data"]["code"], "unavailable",
+        "{answers}"
+    );
+    assert_eq!(title, "secret");
 }

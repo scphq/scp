@@ -117,6 +117,8 @@ pub struct Origin<'a> {
     pub tty: Option<bool>,
     pub unverified: bool,
     pub link: Option<&'a str>,
+    /// an objectives ask or chat turn, which may continue its item's or chat's thread whoever wrote there first
+    pub objectives: bool,
 }
 
 /// a send's or publish's own fields, checked
@@ -481,7 +483,7 @@ impl Core {
             Mode::Human { tty } => Origin {
                 tty: Some(tty),
                 unverified: !tty,
-                link: None,
+                ..Origin::default()
             },
             _ => Origin::default(),
         };
@@ -898,7 +900,11 @@ impl Core {
             )
             .await?
             .is_empty();
-        if existing && parent.is_none() && !self.thread_member(&thread, from).await? {
+        if existing
+            && parent.is_none()
+            && !(origin.objectives && (thread.starts_with("obj:") || thread.starts_with("chat:")))
+            && !self.thread_member(&thread, from).await?
+        {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
                 format!("no thread {thread} to continue"),

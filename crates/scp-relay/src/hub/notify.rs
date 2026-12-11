@@ -729,13 +729,13 @@ impl AccountHub {
         value
     }
     pub(super) async fn push(&self, deliveries: &[Delivery]) -> Result<()> {
-        self.push_with_capacity(deliveries, false).await
+        self.push_with_capacity(deliveries, false).await.map(|_| ())
     }
     pub(super) async fn push_with_capacity(
         &self,
         deliveries: &[Delivery],
         wait: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let endpoints = self.endpoints().await?;
         let everyone = self.all_endpoints().await?;
         let mut messages: HashMap<String, (Value, String)> = HashMap::new();
@@ -754,11 +754,29 @@ impl AccountHub {
         let by_id: HashMap<&str, &Endpoint> =
             endpoints.iter().map(|e| (e.id.as_str(), e)).collect();
         let mut batches: HashMap<String, (super::SocketHandle, Vec<String>)> = HashMap::new();
+        let mut machines = None;
+        let mut serves: HashMap<String, bool> = HashMap::new();
+        let mut sent = 0;
         for d in deliveries {
             let Some(e) = by_id.get(d.endpoint.as_str()).copied() else {
                 continue;
             };
             let (value, from_ep) = &messages[&d.message_id];
+            if !value["obj"].is_null() && !e.machine.is_empty() {
+                if !serves.contains_key(&e.machine) {
+                    if machines.is_none() {
+                        machines = Some(self.store.machines(&self.account_id).await?);
+                    }
+                    let known = machines.as_deref().unwrap_or_default();
+                    serves.insert(
+                        e.machine.clone(),
+                        self.obj_machine(&e.machine, known).await?,
+                    );
+                }
+                if serves.get(&e.machine) == Some(&false) {
+                    continue;
+                }
+            }
             let rendered = self.render_delivery(value.clone(), from_ep, d, &everyone, false);
             let mut pushed = false;
             for (id, c) in self.connections.iter().filter(|(_, c)| {
@@ -783,6 +801,9 @@ impl AccountHub {
                     }
                 }
             }
+            if pushed {
+                sent += 1;
+            }
             if !pushed && e.token_hash.is_none() {
                 let message = rendered;
                 if message["from"]["account"]
@@ -800,6 +821,6 @@ impl AccountHub {
         for (socket, frames) in batches.into_values() {
             socket.send_many(frames);
         }
-        Ok(())
+        Ok(sent)
     }
 }

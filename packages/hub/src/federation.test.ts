@@ -335,6 +335,23 @@ describe("across machines", () => {
     expect(code(() => broker.localTarget("desk/app-main"))).toBe("not_found")
   })
 
+  test("admit keeps the objectives tag the hub put on its message", () => {
+    const { broker, hub } = pair()
+    const local = broker.claim({ handle: "chat-abcdef" })
+    hub.mirror("laptop", [view("local/chat-abcdef")])
+    const human = hub.claimHuman(false)
+    const sent = hub.send(human.id, { to: "laptop/chat-abcdef", body: "a turn", thread: "chat:chat_1" })
+    const tag = { space: "ada/scp", item: "obj_1", seq: 3, type: "chat", chat: "chat_1" }
+    hub.objTag(sent.id, null, tag)
+    broker.admit(local.endpoint.id, delivered(hub, sent.deliveries[0]!.seq))
+    const plain = hub.send(human.id, { to: "laptop/chat-abcdef", body: "plain", thread: "chat:chat_1" })
+    broker.admit(local.endpoint.id, delivered(hub, plain.deliveries[0]!.seq))
+    expect(broker.inbox(local.endpoint.id).map((m) => [m.body.text, m.obj ?? null])).toEqual([
+      ["a turn", tag],
+      ["plain", null],
+    ])
+  })
+
   test("admit keeps the human sender's tty claim and refuses a credential in the body", () => {
     const { broker, hub } = pair()
     const local = broker.claim({ handle: "app-main" })

@@ -238,14 +238,11 @@ impl ObjWait {
         let mut result = self.result.clone();
         let mut caller = self.caller.clone();
         loop {
-            let now = tokio::time::Instant::now();
-            if now >= self.until {
-                break;
-            }
-            tokio::time::sleep((self.until - now).min(Duration::from_millis(250))).await;
-            if tokio::time::Instant::now() >= self.until {
-                break;
-            }
+            let left = self
+                .until
+                .saturating_duration_since(tokio::time::Instant::now());
+            let last = left <= Duration::from_millis(250);
+            tokio::time::sleep(left.min(Duration::from_millis(250))).await;
             caller = self.reauthorized(caller).await?;
             if self.method == "obj_ask" {
                 let ask = result["ask"]["id"].as_str().unwrap_or_default().to_owned();
@@ -271,12 +268,20 @@ impl ObjWait {
                     return Ok(again);
                 }
             }
+            if last {
+                break;
+            }
         }
         Ok(result)
     }
 }
 
 impl ObjWait {
+    #[cfg(test)]
+    pub(super) fn until(&self) -> tokio::time::Instant {
+        self.until
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(
         engine: Arc<Objectives>,
@@ -307,20 +312,25 @@ impl ObjWait {
         self.result = json!({"pending":true,"ask":{"id":"cmt_none"}});
     }
 
+    #[cfg(test)]
+    pub(super) fn set_ask(&mut self, ask: &str) {
+        self.result = json!({"pending":true,"ask":{"id":ask}});
+    }
+
     /// The caller as it stands now: a member's role read again, and a caller that is gone ends the wait.
     pub(super) async fn reauthorized(&self, mut caller: ObjCaller) -> Result<ObjCaller> {
         match caller.kind {
             ObjCallerKind::Member => {
-                let name = caller.principal.strip_prefix("mb_").unwrap_or_default();
+                let id = caller.principal.strip_prefix("mb_").unwrap_or_default();
                 let member = self
                     .store
                     .members(&self.account_id)
                     .await?
                     .into_iter()
-                    .find(|m| m.name == name);
+                    .find(|m| m.id == id);
                 match member {
                     Some(m) => caller.steward = matches!(m.role, Role::Owner | Role::Admin),
-                    None if name == "0" => {}
+                    None if id == "0" => {}
                     None => {
                         return Err(Error::new(
                             "unauthorized",
@@ -369,7 +379,7 @@ pub(super) fn relay_error(e: RelayError) -> Error {
     out
 }
 
-fn role_name(role: Role) -> &'static str {
+pub(super) fn role_name(role: Role) -> &'static str {
     match role {
         Role::Owner => "owner",
         Role::Admin => "admin",
@@ -391,11 +401,11 @@ fn dash_caller(member: &str, role: Option<&str>) -> ObjCaller {
     }
 }
 
-/// Seconds an objectives call asks to wait, as a number or a numeric string, capped at 25.
-pub(super) fn wait_ms(wait: Option<&Value>) -> u64 {
+/// Seconds an objectives call asks to wait, as a number or a numeric string, capped at the transport's `max_s`.
+pub(super) fn wait_ms(wait: Option<&Value>, max_s: u64) -> u64 {
     let n = wait.map_or(0.0, scp_objectives::engine::js_to_number);
     if n > 0.0 {
-        (n.min(25.0) * 1000.0) as u64
+        (n.min(max_s as f64) * 1000.0) as u64
     } else {
         0
     }
@@ -413,10 +423,18 @@ const NOT_OVER_HTTP: &[&str] = &[
 /// The member a signed-in HTTP request acts as.
 #[derive(Clone, Debug)]
 pub struct ObjMember {
-    /// its name, which its principal `mb_<name>` carries
+    /// its member id, which its principal `mb_<id>` carries
+    pub id: String,
     pub name: String,
     pub role: Role,
     pub scoped: bool,
+}
+
+/// What a fresh check of a signed-in request's credential found before a later batch entry.
+pub enum SignedIn {
+    Holds,
+    Ended,
+    Undecided,
 }
 
 impl AccountHub {
@@ -446,6 +464,7 @@ impl AccountHub {
             out: std::sync::Mutex::default(),
             failed: failed.clone(),
             skew: std::sync::atomic::AtomicI64::new(0),
+            directory: std::sync::Mutex::default(),
         });
         let engine_sql: Arc<dyn ObjSql> = Arc::new(HostSql {
             inner: sql.clone(),
@@ -456,7 +475,11 @@ impl AccountHub {
                 .filter(|m| !m.is_empty()),
             failed,
         });
-        let engine = Arc::new(Objectives::new(engine_sql, host.clone(), None));
+        let engine = Arc::new(Objectives::new(
+            engine_sql,
+            host.clone(),
+            Some(self.limits.objectives()),
+        ));
         engine.migrate().await.map_err(relay_error)?;
         let (big, serial) = match sql.dialect() {
             scp_objectives::engine::Dialect::Sqlite => {
@@ -506,7 +529,7 @@ impl AccountHub {
     }
 
     /// Whether a machine serves objectives: a client machine, or one whose bridge said `objectives`.
-    async fn obj_machine(&self, machine: &str, machines: &[Machine]) -> Result<bool> {
+    pub(super) async fn obj_machine(&self, machine: &str, machines: &[Machine]) -> Result<bool> {
         if machine.is_empty() {
             return Ok(false);
         }
@@ -578,6 +601,10 @@ impl AccountHub {
     ) -> Result<Value> {
         let home = self.obj_home().await?;
         home.host.refresh(self.all_endpoints().await?);
+        home.host.refresh_directory(super::obj_host::Directory {
+            members: self.store.members(&self.account_id).await?,
+            machines: self.store.machines(&self.account_id).await?,
+        });
         match Box::pin(home.engine.call(caller, method, params)).await {
             Ok(value) => Ok(value),
             Err(e) => {
@@ -624,12 +651,12 @@ impl AccountHub {
                 read_only: false,
             },
             _ => {
-                let actor = self.obj_member_name(&g.actor_id).await?;
+                let actor = self.obj_member(&g.actor_id).await?;
                 self.obj_member_caller(
-                    actor.as_deref(),
-                    Some(g.role),
+                    actor.as_ref().map(|m| m.id.as_str()),
+                    Some(actor.as_ref().map_or(g.role, |m| m.role)),
                     me.is_none() || g.scoped,
-                    actor.as_deref(),
+                    actor.as_ref().map(|m| m.name.as_str()),
                 )
                 .await?
             }
@@ -638,7 +665,12 @@ impl AccountHub {
             Some(e) => e.id.clone(),
             None => self.obj_human().await?,
         };
-        self.obj_call(id, conn.clone(), caller, method, p, &from)
+        let max_s = if conn.socket.is_some() {
+            LIMITS.wait_max_s
+        } else {
+            self.limits.duration("httpWaitS", 25)
+        };
+        self.obj_call(id, conn.clone(), caller, method, p, &from, max_s)
             .await
     }
 
@@ -675,10 +707,15 @@ impl AccountHub {
                 .find(|m| m.name == c.machine)
                 .map(|m| m.actor_id)
                 .unwrap_or_default();
-            let actor = self.obj_member_name(&bound).await?;
+            let actor = self.obj_member(&bound).await?;
             let full = c.grant.as_ref().is_some_and(|g| !g.scoped);
-            self.obj_member_caller(actor.as_deref(), None, !full || narrow, actor.as_deref())
-                .await?
+            self.obj_member_caller(
+                actor.as_ref().map(|m| m.id.as_str()),
+                actor.as_ref().map(|m| m.role),
+                !full || narrow,
+                actor.as_ref().map(|m| m.name.as_str()),
+            )
+            .await?
         } else {
             ObjCaller {
                 principal: sender.id.clone(),
@@ -696,52 +733,56 @@ impl AccountHub {
             machine: c.machine.clone(),
             ..Connection::default()
         };
-        self.obj_call(id, origin, caller, &method, &params, &sender.id)
-            .await
+        self.obj_call(
+            id,
+            origin,
+            caller,
+            &method,
+            &params,
+            &sender.id,
+            LIMITS.wait_max_s,
+        )
+        .await
     }
 
-    /// A member's name, which its principal `mb_<name>` carries: names are unique in an account and never change.
-    async fn obj_member_name(&self, member: &str) -> Result<Option<String>> {
+    /// The account member with this id as the account holds it now, with its current role; a member who left is `unauthorized`.
+    async fn obj_member(&self, member: &str) -> Result<Option<scp_relay_store::Member>> {
         if member.is_empty() {
             return Ok(None);
         }
-        Ok(self
-            .store
+        self.store
             .members(&self.account_id)
             .await?
             .into_iter()
             .find(|m| m.id == member)
-            .map(|m| m.name))
+            .map(Some)
+            .ok_or_else(|| Error::new("unauthorized", "the member is no longer in the account"))
     }
 
     /// The state change that hands a reply on an ask's thread to objectives, written with the reply itself so the handoff is
-    /// never lost: the answer is taken from it until it is recorded.
+    /// never lost: the answer is taken from it until it is recorded. Each ask has a key of its own, so replies to different asks
+    /// that commit together never overwrite each other's.
     pub(super) async fn obj_answer_handoff(
         &self,
         message: &str,
         from: &str,
         body: &str,
     ) -> Result<(String, Option<String>)> {
+        let key = format!("{OBJ_ANSWERS}{message}");
         let mut pending: Vec<Value> = self
             .store
-            .state(&self.account_id, OBJ_ANSWERS)
+            .state(&self.account_id, &key)
             .await?
             .and_then(|v| serde_json::from_str(&v).ok())
             .unwrap_or_default();
         pending.push(json!({"message":message,"from":from,"body":body}));
-        Ok((
-            OBJ_ANSWERS.to_owned(),
-            Some(Value::Array(pending).to_string()),
-        ))
+        Ok((key, Some(Value::Array(pending).to_string())))
     }
 
-    /// Records the answers replies handed over, keeping those that could not be recorded yet.
-    pub(super) async fn obj_answers(&mut self) {
-        let Ok(Some(raw)) = self.store.state(&self.account_id, OBJ_ANSWERS).await else {
-            return;
-        };
-        let pending: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
-        if pending.is_empty() {
+    /// Records the answers replies handed over under these keys, or under those of every ask still open, keeping what could not
+    /// be recorded yet.
+    pub(super) async fn obj_answers(&mut self, keys: Option<Vec<String>>) {
+        if keys.as_ref().is_some_and(Vec::is_empty) {
             return;
         }
         let Ok(home) = self.obj_home().await else {
@@ -750,36 +791,98 @@ impl AccountHub {
             );
             return;
         };
-        let mut kept = Vec::new();
-        for answer in pending {
-            let done = home
+        let keys = match keys {
+            Some(keys) => keys,
+            None => match home
                 .engine
-                .host_answered(
-                    answer["message"].as_str().unwrap_or_default(),
-                    answer["from"].as_str().unwrap_or_default(),
-                    answer["body"].as_str().unwrap_or_default(),
-                )
-                .await;
-            if let Err(e) = done {
-                tracing::warn!(error = %e, "objectives: a reply waits to answer its ask");
-                kept.push(answer);
+                .sql()
+                .all("SELECT message FROM obj_asks", &[])
+                .await
+            {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter_map(|row| row.str("message").ok())
+                    .map(|message| format!("{OBJ_ANSWERS}{message}"))
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "objectives: open asks unreadable for their answers");
+                    return;
+                }
+            },
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let Ok(held) = self.store.states(&self.account_id, &keys).await else {
+            tracing::warn!("objectives: handed over answers unreadable until the next flush");
+            return;
+        };
+        if held.is_empty() {
+            return;
+        }
+        for (key, raw) in held {
+            let pending: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+            let mut recorded = true;
+            for answer in pending {
+                let done = home
+                    .engine
+                    .host_answered(
+                        answer["message"].as_str().unwrap_or_default(),
+                        answer["from"].as_str().unwrap_or_default(),
+                        answer["body"].as_str().unwrap_or_default(),
+                    )
+                    .await;
+                if let Err(e) = done {
+                    tracing::warn!(error = %e, "objectives: a reply waits to answer its ask");
+                    recorded = false;
+                    break;
+                }
+            }
+            if recorded
+                && self
+                    .store
+                    .put_state(&self.account_id, &key, None)
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(
+                    "objectives: recorded answers stay handed over until the next flush"
+                );
             }
         }
-        let value = (!kept.is_empty()).then(|| Value::Array(kept).to_string());
-        if self
-            .store
-            .put_state(&self.account_id, OBJ_ANSWERS, value.as_deref())
-            .await
-            .is_err()
+        self.obj_flush().await;
+    }
+
+    /// Hands the open items of retired agents to their spawn parents (SPEC 21.6), once their retirement committed.
+    pub(super) async fn obj_release(&mut self, agents: &[String]) {
+        if agents.is_empty()
+            || !self.obj_served()
+            || (self.obj.is_none()
+                && !self
+                    .obj_stores
+                    .exists(&self.account_id)
+                    .await
+                    .unwrap_or(false))
         {
-            tracing::warn!("objectives: recorded answers stay handed over until the next flush");
+            return;
+        }
+        let Ok(home) = self.obj_home().await else {
+            tracing::warn!("objectives: retired agents keep their items: the store is unavailable");
+            return;
+        };
+        home.host
+            .refresh(self.all_endpoints().await.unwrap_or_default());
+        for agent in agents {
+            if let Err(e) = home.engine.release(agent, Some("parent")).await {
+                tracing::warn!(error = %e, "objectives: a retired agent keeps its items");
+            }
         }
         self.obj_flush().await;
     }
 
     /// A request its judge's rounds gave up on: its committed ask or turn is no longer being sent.
-    pub(super) fn obj_abandon(&mut self, connection: &str) {
-        if let Some((_, Some(key))) = self.obj_kept.remove(connection) {
+    pub(super) fn obj_abandon(&mut self, request: &str) {
+        if let Some((_, Some(key))) = self.obj_kept.remove(request) {
             self.obj_sending.remove(&key);
         }
     }
@@ -796,6 +899,7 @@ impl AccountHub {
 
     /// One `obj_*` call as a caller the hub authenticated. An ask or a chat turn then goes out through the hub's send path from
     /// `from`, and its deliveries, events and chats go out once it committed.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn obj_call(
         &mut self,
         id: &str,
@@ -804,6 +908,7 @@ impl AccountHub {
         method: &str,
         params: &Value,
         from: &str,
+        wait_max_s: u64,
     ) -> Result<xacct::Dispatch> {
         let mut local = params.as_object().cloned().unwrap_or_default();
         local.remove("home");
@@ -815,8 +920,9 @@ impl AccountHub {
             .as_ref()
             .filter(|_| sends)
             .map(|key| format!("{}\u{0}{key}", caller.principal));
+        let request = self.obj_request.clone().unwrap_or_else(|| id.to_owned());
         let kept = if sends && self.obj_retry {
-            self.obj_kept.remove(id).map(|(kept, _)| kept)
+            self.obj_kept.remove(&request).map(|(kept, _)| kept)
         } else {
             None
         };
@@ -902,7 +1008,7 @@ impl AccountHub {
                         result = sent;
                     }
                     Err(error) if self.judge.has_pending() => {
-                        self.obj_kept.insert(id.to_owned(), (result, sending));
+                        self.obj_kept.insert(request, (result, sending));
                         return Err(error);
                     }
                     Err(error) => {
@@ -913,7 +1019,24 @@ impl AccountHub {
             }
         }
         self.obj_flush().await;
-        let wait = wait_ms(wait.as_ref());
+        if matches!(caller.kind, ObjCallerKind::Member)
+            && matches!(method, "obj_inbox_mark" | "obj_batch")
+        {
+            let unread = home
+                .engine
+                .exclusive(
+                    false,
+                    Box::pin(async {
+                        home.engine.unread(&caller.principal).await.map(Value::from)
+                    }),
+                )
+                .await
+                .ok();
+            let mut frame = json!({"type": crate::dashboard::INBOX_CHANGED, "unread": unread});
+            frame[OBJ_AUDIENCE] = json!([caller.principal]);
+            let _ = self.dashboard.send(frame);
+        }
+        let wait = wait_ms(wait.as_ref(), wait_max_s);
         let waits = wait > 0
             && ((method == "obj_ask" && result["pending"] == true)
                 || (method == "obj_chat_messages"
@@ -958,12 +1081,21 @@ impl AccountHub {
             .find(|e| e.id == from)
             .map(|e| e.machine)
             .unwrap_or_default();
+        let chat_turn = method == "obj_chat_send";
         let conn = Connection {
             machine,
             tty: origin.tty,
+            obj_tag: Some((
+                if chat_turn {
+                    Value::Null
+                } else {
+                    spec["via"].clone()
+                },
+                spec["obj"].clone(),
+            )),
             ..Connection::default()
         };
-        if method == "obj_chat_send" {
+        if chat_turn {
             let sent = match &address {
                 None => Err(Error::new("not_found", "the chat's endpoint is gone")),
                 Some(_) => self.judged_send(&conn, from, &send, 0).await,
@@ -977,8 +1109,9 @@ impl AccountHub {
                 Ok(sent) => {
                     let turn = json!({"chat":chat_id,"seq":seq});
                     if let Some(hold) = sent["held"]["hold_id"].as_str() {
+                        let kept = json!({"chat":chat_id,"seq":seq,"obj":spec["obj"]});
                         home.host
-                            .set_state(&format!("hold:{hold}"), Some(&turn.to_string()))
+                            .set_state(&format!("hold:{hold}"), Some(&kept.to_string()))
                             .await
                             .map_err(relay_error)?;
                     } else {
@@ -1000,12 +1133,10 @@ impl AccountHub {
         }
         let comment = spec["comment"].as_str().unwrap_or_default().to_owned();
         let to = spec["to"].as_str().map(str::to_owned);
-        self.obj_tag = Some((spec["via"].clone(), spec["obj"].clone()));
         let sent = match &address {
             None => Err(Error::new("not_found", "the item's agent is gone")),
             Some(_) => self.judged_send(&conn, from, &send, 0).await,
         };
-        self.obj_tag = None;
         match sent {
             Ok(sent) if sent["held"].is_object() => {
                 home.engine
@@ -1083,7 +1214,6 @@ impl AccountHub {
         let Some(kept) = self.obj_held(hold).await else {
             return;
         };
-        self.obj_tag = None;
         let Ok(home) = self.obj_home().await else {
             return;
         };
@@ -1118,9 +1248,7 @@ impl AccountHub {
         }
         let home = self.obj_home().await.ok()?;
         let kept = home.host.state(&format!("hold:{hold}")).await.ok()??;
-        let kept: Value = serde_json::from_str(&kept).ok()?;
-        self.obj_tag = Some((kept["via"].clone(), kept["obj"].clone()));
-        Some(kept)
+        serde_json::from_str(&kept).ok()
     }
 
     /// A held ask or chat turn was released and sent as `message`.
@@ -1170,7 +1298,7 @@ impl AccountHub {
             tracing::warn!("objectives store unavailable for its sweep");
             return;
         };
-        self.obj_answers().await;
+        self.obj_answers(None).await;
         home.host
             .refresh(self.all_endpoints().await.unwrap_or_default());
         if let Err(e) = home.engine.sweep_chats().await {
@@ -1632,7 +1760,7 @@ impl AccountHub {
                     .members(&self.account_id)
                     .await?
                     .into_iter()
-                    .map(|m| (format!("mb_{}", m.name), Some(role_name(m.role).to_owned())))
+                    .map(|m| (format!("mb_{}", m.id), Some(role_name(m.role).to_owned())))
                     .collect(),
             );
         }
@@ -1773,7 +1901,7 @@ impl AccountHub {
         };
         let caller = self
             .obj_member_caller(
-                Some(member.name.as_str()).filter(|a| !a.is_empty()),
+                Some(member.id.as_str()).filter(|a| !a.is_empty()),
                 Some(member.role),
                 member.scoped,
                 Some(&member.name),
@@ -1784,7 +1912,8 @@ impl AccountHub {
             tty: true,
             ..Connection::default()
         };
-        self.obj_call(id, origin, caller, method, &params, &from)
+        let max_s = self.limits.duration("httpWaitS", 25);
+        self.obj_call(id, origin, caller, method, &params, &from, max_s)
             .await
     }
 
@@ -1792,24 +1921,32 @@ impl AccountHub {
     pub(super) async fn obj_bootstrap(&mut self, member: &ObjMember) -> Result<Value> {
         let caller = self
             .obj_member_caller(
-                Some(member.name.as_str()).filter(|a| !a.is_empty()),
+                Some(member.id.as_str()).filter(|a| !a.is_empty()),
                 Some(member.role),
                 member.scoped,
                 Some(&member.name),
             )
             .await?;
         let spaces = self.obj_engine(&caller, "obj_spaces", json!({})).await?;
-        let views = self
-            .obj_engine(
-                &caller,
-                "obj_records",
-                json!({"type":"view","space":null,"limit":200}),
-            )
-            .await?;
+        let home = self.obj_home().await?;
+        let mut views = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let mut params =
+                json!({"type":"view","space":null,"limit":home.engine.limits.obj_page_max});
+            if !cursor.is_null() {
+                params["cursor"] = cursor;
+            }
+            let page = self.obj_engine(&caller, "obj_records", params).await?;
+            views.extend(page["records"].as_array().into_iter().flatten().cloned());
+            cursor = page["cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
         let inbox = self
             .obj_engine(&caller, "obj_inbox", json!({"limit":1}))
             .await?;
-        let home = self.obj_home().await?;
         let me =
             scp_objectives::engine::ObjHost::principal(home.host.as_ref(), &caller.principal).await;
         let mut capabilities = vec![json!("objectives")];
@@ -1818,7 +1955,7 @@ impl AccountHub {
             "me": me,
             "member": {"id": caller.principal, "name": member.name, "role": role_name(member.role)},
             "spaces": spaces["spaces"],
-            "views": views["records"],
+            "views": views,
             "unread": inbox["unread"],
             "limits": home.engine.limits,
             "capabilities": capabilities,
@@ -1851,7 +1988,7 @@ async fn event_for(
 }
 
 /// The hub state holding the replies handed to objectives as answers and not yet recorded.
-const OBJ_ANSWERS: &str = "obj_answers";
+const OBJ_ANSWERS: &str = "obj_answer:";
 
 /// The internal key of a dashboard frame that names the members who may see it; the stream strips it.
 pub(crate) const OBJ_AUDIENCE: &str = "_obj_audience";
@@ -1873,17 +2010,71 @@ impl Hub {
         member: &ObjMember,
         body: Value,
     ) -> Value {
+        self.obj_rpc_while(account, member, body, || async { SignedIn::Holds })
+            .await
+    }
+
+    /// [`Hub::obj_rpc`] whose batch entries after the first run only once `signed_in` confirms the request's credential
+    /// still holds: one it ended is `unauthorized`, and one it cannot decide `unavailable`, for that entry and every later one.
+    pub async fn obj_rpc_while<F, Fut>(
+        &self,
+        account: &scp_relay_store::Account,
+        member: &ObjMember,
+        body: Value,
+        signed_in: F,
+    ) -> Value
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = SignedIn>,
+    {
         let hub = self.account_by_id(&account.id, &account.handle).await;
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let halted = std::sync::Mutex::new(None::<Value>);
+        let (ran, signed_in, halted) = (&ran, &signed_in, &halted);
         let one = |request: Value| {
             let hub = hub.clone();
             async move {
-                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let id = request
+                    .get("id")
+                    .filter(|id| id.is_string() || id.is_number())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if request["jsonrpc"] != "2.0"
+                    || request
+                        .get("id")
+                        .is_some_and(|raw| !raw.is_null() && id.is_null())
+                {
+                    let mut error = invalid("invalid request").wire();
+                    error["code"] = json!(-32600);
+                    return json!({"jsonrpc":"2.0","id":id,"error":error});
+                }
                 let method = request
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
+                if ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let stopped = halted.lock().unwrap().clone();
+                    let error = match stopped {
+                        Some(error) => Some(error),
+                        None => match signed_in().await {
+                            SignedIn::Holds => None,
+                            SignedIn::Ended => Some(
+                                Error::new("unauthorized", "the credential or session ended")
+                                    .wire(),
+                            ),
+                            SignedIn::Undecided => Some(
+                                Error::new("unavailable", "the credential could not be checked")
+                                    .wire(),
+                            ),
+                        },
+                    };
+                    if let Some(error) = error {
+                        *halted.lock().unwrap() = Some(error.clone());
+                        return json!({"jsonrpc":"2.0","id":id,"error":error});
+                    }
+                }
                 match self.obj_execute(&hub, member, &method, &params).await {
                     Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                     Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e.wire()}),

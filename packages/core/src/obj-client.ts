@@ -116,6 +116,7 @@ export class ObjectivesClient {
     const fetchFn = options.fetch ?? fetch
     let id = 0
     return new ObjectivesClient(async (method, params) => {
+      const want = ++id
       const res = await fetchFn(`${options.base.replace(/\/+$/, "")}/v1/obj/rpc`, {
         method: "POST",
         headers: {
@@ -123,14 +124,20 @@ export class ObjectivesClient {
           ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
           ...options.headers,
         },
-        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: want, method, params }),
       })
       if (!res.ok) throw new RelayError(res.status === 401 ? "unauthorized" : "unavailable", `the objectives route answered ${res.status}`)
-      const body = (await res.json()) as {
+      const invalid = () => new RelayError("unavailable", "the objectives route answered something that is not a JSON-RPC response")
+      const body = (await res.json().catch(() => null)) as {
+        jsonrpc?: unknown
+        id?: unknown
         result?: unknown
         error?: { message?: string; data?: { code?: string; retry_after?: number; [k: string]: unknown } }
-      }
-      if (body.error) {
+      } | null
+      if (!body || typeof body !== "object" || Array.isArray(body) || body.jsonrpc !== "2.0" || body.id !== want) throw invalid()
+      if ("result" in body === "error" in body) throw invalid()
+      if ("error" in body) {
+        if (!body.error || typeof body.error !== "object" || Array.isArray(body.error)) throw invalid()
         const { code, retry_after: retry, ...detail } = body.error.data ?? {}
         throw new RelayError((code ?? "unavailable") as ErrorCode, body.error.message ?? "refused", retry, detail)
       }

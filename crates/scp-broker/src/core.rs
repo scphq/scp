@@ -617,6 +617,14 @@ impl Core {
             return out;
         }
         if matches!(method.as_str(), "subscribe" | "unsubscribe" | "mute")
+            && crate::objectives::org_obj_topic(&params).is_some()
+        {
+            return Box::pin(crate::objectives::org_subscription(
+                shared, guard, conn, &method, &params,
+            ))
+            .await;
+        }
+        if matches!(method.as_str(), "subscribe" | "unsubscribe" | "mute")
             && guard.obj.external.is_some()
             && crate::objectives::obj_topic(&params).is_some()
         {

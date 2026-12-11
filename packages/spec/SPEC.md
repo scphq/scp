@@ -896,7 +896,7 @@ This RPC grants nothing beyond a transient hook claim with the same derived data
 
 ### 9.1 Grants
 
-`grant` mints a single-use bearer token that places a new endpoint.
+`grant` mints a single-use bearer token that places a new endpoint. An observer session that names a lineage but binds no endpoint only reads, and issues none: its `grant` is `unauthorized`.
 
 | Parameter | Meaning |
 | --- | --- |
@@ -1288,7 +1288,7 @@ Peek lets an authorised viewer read a short, redacted digest of an agent's recen
 - A hub serves one account. It holds the account's machines, the endpoints mirrored from them, deliveries between machines, a cross-account inbox, contacts and the hosted judge with its hold queue.
 - Transports: a WebSocket (reference path `/v1/relay/ws`), one JSON-RPC request per text frame of at most 262144 bytes (larger frames close the socket with 1009; a binary frame is answered with error -32600, `data.code` `invalid_params` "text frames required", and the socket stays open); and an HTTP endpoint (reference path `/v1/relay/rpc`) that takes one request or a batch run in order. A hub MAY also serve a remote MCP endpoint (reference path `/mcp`, section 14.9). Long polls are capped at 25 s over HTTP, at `mcpWaitS` (50 s) on the remote MCP endpoint and at `LIMITS.waitMaxS` over WebSocket. A bridge MUST use the WebSocket; a bridge `hello` over HTTP is `invalid_params`.
 - Each HTTP request, single or batch, is its own connection: it MUST begin with `hello` (a `resume` hello rebinds an agent that an earlier `claim` received a token for), and any other first call is refused `unauthorized` ("call hello first"). A batch answers with an array of responses in request order.
-- Authentication: the client presents an account bearer credential in the HTTP request that opens the WebSocket, or in each HTTP request, as the header `Authorization: Bearer <credential>`. No other carrier (query parameter, subprotocol or cookie) is accepted. A request without a valid credential is answered before any JSON-RPC with HTTP 401 and a JSON body `{error, message?}`, where `error` is `unauthorized` (none presented), `invalid`, `revoked` or `expired`. The credential is checked first: a request to the WebSocket path without `Upgrade: websocket` is 426 `{error: "upgrade_required", message}`, and a non-`POST` request to the HTTP path is 405 `{error: "method_not_allowed", message}`, only when its credential is valid. The hub revalidates the credential every 300 s and closes the socket when it is revoked (1008, after a `revoked {reason}` notification) or expired (4001, after which a client MAY reconnect with a fresh credential); a revoked credential is refused for 3600 s.
+- Authentication: the client presents an account bearer credential in the HTTP request that opens the WebSocket, or in each HTTP request, as the header `Authorization: Bearer <credential>`. No other carrier (query parameter, subprotocol or cookie) is accepted. A request without a valid credential is answered before any JSON-RPC with HTTP 401 and a JSON body `{error, message?}`, where `error` is `unauthorized` (none presented), `invalid`, `revoked` or `expired`. A browser request from a page on another site, one whose `Origin` is neither the hub's own nor an origin it allows, or that carries no `Origin` and a `Sec-Fetch-Site` other than `same-origin` or `none`, is refused before the credential is checked with HTTP 403 `{error: "bad_origin", message}`, so a credential a proxy in front of the hub adds for the browser cannot act for that page; a client that is not a browser sends neither header. The credential is checked next: a request to the WebSocket path without `Upgrade: websocket` is 426 `{error: "upgrade_required", message}`, and a non-`POST` request to the HTTP path is 405 `{error: "method_not_allowed", message}`, only when its credential is valid. The hub revalidates the credential every 300 s and closes the socket when it is revoked (1008, after a `revoked {reason}` notification) or expired (4001, after which a client MAY reconnect with a fresh credential); a revoked credential is refused for 3600 s.
 - Credentials are opaque to clients and at most 128 characters. A hub SHOULD give the credentials it issues a prefix the credential scanner recognises (section 7.8). How a client obtains one is up to the hub; the hosted-relay profile (device login, `scp_d_` device credentials and `scp_t_` API tokens) is described in `IMPLEMENTATION.md`.
 - A credential MAY carry labels. The hub sets them on every endpoint the credential claims, resumes or mirrors, over the client's own labels for the same keys, so a client can neither change nor drop them; the merged set is held to the usual label limits. On the remote MCP endpoint the hub also forces `client=<label>`, the label the host gave the request, over the credential's own `client` label (section 14.9).
 - `hello` takes `protocol: "scp/1"`, `machine`, and one of `bridge: true`, `human: true` with `tty`, `observe: true`, `claim` or `resume`: a hello with more than one, or a `resume` that is not a string, is `invalid_params`. `machine` is optional with `observe`, and `human` needs a full login. It returns `{account, capabilities, server_time, limits, machine?}`; a human or agent also receives `endpoint` and `preamble`, and a new claim its `token`; a bridge also receives `machine`, `endpoints` (every other machine's endpoints but the agents no peer can reach, historic (section 11.4), offline, not hibernated and with no wake or a `hook:` one, as views of section 11.3 plus `machine` and, for agents, the mirrored fields of section 14.2, with addresses rendered `<account>/<machine>/<handle>`, a human's `<account>/<machine>/`) and `others`, the names of the machines another member of the org bound (section 6.3). A bridge hello MAY carry `parts: true`, saying the bridge takes endpoint lists in parts (section 14.2, Endpoint parts); a hub that serves them lists `endpoint_parts` in `capabilities`. To such a bridge, when `endpoints` would not fit one part, the hub answers with whole machines while they fit one part and names every other listed machine in `follow`, a list of machine names; right after the response, before any other frame on that socket, it sends each of them as a full `endpoints` notification; an announcement made while the response is not yet out follows them. A bridge that does not say `parts` gets every machine in `endpoints`, as one list. A bridge or `claim` hello without a valid `machine` is `invalid_params`. A bridge hello MAY carry `yield: true`: it then binds only while no other bridge holds the machine, and is refused `unavailable` otherwise, leaving that bridge connected. Hook (transient) hellos are refused.
@@ -1878,7 +1878,7 @@ Objectives are a work tracker for humans and agents together: spaces of initiati
   - an endpoint id (`ep_…`, section 6.1): an agent, or the broker's human. On a hub this is the hub's own id for the endpoint, mirrored or direct.
   - on a hub only, an account member: `mb_<member id>`, and `mb_0` for a personal account's owner. A hub maps a machine's human (`<org>/<machine>/me`) and the account human (`<org>/`) to the member who bound the machine or holds the credential, so one person is one principal on every device. A hub never stores a machine-human endpoint id as an owner.
 - **Owner and agent.** Every item has an `owner`, a human principal (a broker's human endpoint, or a member), and an `agent`, the agent endpoint working on it now. Either may be null. An agent is never an owner.
-- **Principal input.** A principal is given as an id, an endpoint address (resolved as in section 6.3), `me` (the caller) or, on a hub, `member:<name>`. An unknown one is `not_found`.
+- **Principal input.** A principal is given as an id, an endpoint address (resolved as in section 6.3), `me` (the caller) or, on a hub, `member:<name>`. A hub resolves `member:<name>` and `mb_<member id>` against the account's members as they stand at the call, including a member who never made an objectives call; one no longer in the account is unknown. An unknown one is `not_found`.
 - **Principal views.** Results name principals by id and carry a `principals` map of the ids they name: `{id, kind: "agent" | "human" | "member" | "system", address: string | null, name, presence?, harness?, status?}`. `presence`, `harness` and `status` are an agent's (sections 6.1 and 11.1). A retired endpoint renders `{address: null, name: "gone"}`.
 - **Spaces.** A space has a `slug` `^[a-z0-9][a-z0-9-]{0,31}$`, not `local`, `me`, `relay`, `inbox`, `views` or `all`, and a `key` `^[A-Z][A-Z0-9]{0,9}$`. Both are unique in their home and never change.
 - **Numbers and short ids.** Every item gets the next number of its space's single counter, which initiatives, projects and issues share. Numbers are never reused. Its short id is `<KEY>-<number>`, for example `SCP-142`. A bare short id resolves in a broker's local spaces first, then on its hub.
@@ -2057,7 +2057,7 @@ String values never contain U+0000 or unpaired surrogates, in any parameter, key
 - In `obj_batch`, a parameter written `"$<i>"` or `"$<i>.<field>"` takes the value of op `i`'s result (field `id` by default). A batch takes no `obj_ask`, `obj_chat_send` or host method.
 - `obj_claim` makes the calling agent the item's agent. It works when the item has no agent, or with `steal: true` when the caller may edit the item. With `release: true`, an agent that holds the item gives it up. Only agents claim.
 - `obj_subscribe` with `principal` subscribes another principal that has a role in the space. That needs a space admin, or an agent with authority over that principal.
-- **Consistency.** A change runs in one transaction. A read runs its access checks and the data they guard against one view of the store: on a store several servers share, one snapshot (PostgreSQL: `REPEATABLE READ READ ONLY`), so a revocation committed during the read hides nothing it already checked and shows nothing written after it.
+- **Consistency.** A change runs in one transaction. A read runs its access checks and the data they guard against one view of the store: on a store several servers share, one snapshot (PostgreSQL: `REPEATABLE READ READ ONLY`), so a revocation committed during the read hides nothing it already checked and shows nothing written after it. Daily upkeep a read finds due (cycle rollover and history) commits in a transaction of its own after the read, which then runs again; a host's write inside a read likewise commits on its own, whatever the read then answers, on every store.
 - **Errors.** A space, item or record the caller cannot see is `not_found`, with the same text a missing one gets (section 10.8). A visible one the caller may not change is `scope_refused`. A mutation from a session that only reads is `unauthorized`. `conflict` (-32000): `if_version` is not the item's version, and `data.version` carries the current one. The other codes are those of Appendix C.
 
 ### 21.4 Listing, filters and search
@@ -2067,7 +2067,7 @@ String values never contain U+0000 or unpaired surrogates, in any parameter, key
 - `space?` or `spaces?` (default: every space the caller sees);
 - `view?`: a view id, or `my`, `my_agents` or `decisions`;
 - `filter?`, `q?`, `sort?` (at most 3 `{field, dir}`) and `cursor?`;
-- `limit?`: default 50, at most `objPageMax`;
+- `limit?`: default 50 or `objPageMax` when lower, at most `objPageMax`;
 - `include_archived?` (an archived item is otherwise left out, unless the filter names `archived`);
 - `fields?`: `["body"]` adds bodies;
 - `count?`: a `total` up to 10000, else null;
@@ -2080,14 +2080,14 @@ Filter := {and: [Filter…]} | {or: [Filter…]} | {not: Filter} | {field, op, v
 op     := eq | neq | in | nin | lt | lte | gt | gte | null | not_null | under | has | has_any | has_all
 ```
 
-A filter has at most `objFilterNodes` nodes, nests at most 8 deep, and holds lists of at most 500 values. The fields:
+A filter has at most `objFilterNodes` nodes, nests at most 8 deep, and holds lists of at most 500 values. `not` matches every item its operand does not, an item without the field included. The fields:
 
 | Field | Values and ops |
 | --- | --- |
 | `kind`, `state`, `state_category`, `status` | strings; `eq`, `neq`, `in`, `nin` |
 | `priority` | 0 to 4 or the names. Comparisons go by urgency, with none last, so `lte high` is urgent or high. |
 | `estimate` | numbers |
-| `due`, `start_on`, `target_on` | dates, `today`, `±<n>d`, `±<n>w` |
+| `due`, `start_on`, `target_on` | dates, `today`, `±<n>d`, `±<n>w`; a relative date in each item's space time zone |
 | `created_at`, `updated_at`, `completed_at` | times, `-<n>h`, `-<n>d`, `-<n>w` |
 | `owner`, `agent`, `creator` | principals. `me` is the caller; on `agent`, `me` from a human means the agents it counts as its own (`my_agents`: its spawn subtree, or the agents on machines its member bound, or every agent of its broker). |
 | `labels`, `members` | `has`, `has_any`, `has_all`, `null`, `not_null`; labels by id or name |
@@ -2109,7 +2109,8 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 
 - A comma is OR, `~` is `under`, and a leading `-` negates a term. Terms AND together.
 - `label`, `member`, `ext`, `assignee`, `lead` and `category` alias `labels`, `members`, `ext_key`, `agent`, `owner` and `state_category`.
-- `ext:` with a value of the form `<system>:<id>` (a system name, a colon, an id) also matches external entries: `ext:v1,v2` with any such value is `{field: "external", op: "in", value: ["key:v1", "key:v2", …the values of that form]}`, so `ext:ledger:4` finds both the item whose `ext_key` is `ledger:4` and the one whose `ledger` entry is `4`. Any other `ext:` term stays an `ext_key` condition.
+- `ext:` with a value of the form `<system>:<id>` (a system name, a colon, an id) also matches external entries: `ext:v1,v2` with any such value is `{field: "external", op: "in", value: ["key:v1", "key:v2", …the values of that form]}`, leaving out a `key:` value whose `v` is no valid `ext_key`, so `ext:ledger:4` finds both the item whose `ext_key` is `ledger:4` and the one whose `ledger` entry is `4`. Any other `ext:` term stays an `ext_key` condition. `ext:` values are always text: `ext:007` is the key `007`, never a number.
+- A comparison with several values is any of them: `project:~A,B` is `{or: [{field: "project", op: "under", value: "A"}, {field: "project", op: "under", value: "B"}]}`.
 - `is:mine` is an owner or agent of `me`.
 - Words and phrases are search text.
 
@@ -2121,7 +2122,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 
 **Search** (`q`).
 
-- At most 16 lowercased word tokens of 2 or more characters, ANDed. Each matches a word prefix in a title or a body.
+- At most 16 lowercased word tokens of 2 or more characters, ANDed. Each matches a word prefix in a title or anywhere in a body.
 - Ranking: an exact short id first (or a number, within one space), then items with every token in the title, then the rest. Ties go by `updated_at`, newest first.
 - An explicit sort wins: the call's `sort`, else a saved view's. The ranking applies only with search text and no sort.
 - A number in text-filter syntax that overflows a double is `invalid_params`.
@@ -2137,7 +2138,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   3. with an unread mention or review notification for the caller (`mention`);
   4. owned, started and with no agent (`unassigned`).
 
-  Within a group, items go by priority, then due date, then oldest change. A view's filter is ANDed with the call's, and its search text is added to the call's.
+  Within a group, items go by priority, then due date, then oldest change. A view's filter is ANDed with the call's, and its search text is added to the call's. A view with a `space` lists only that space's items, among the spaces the call names (none when it names others); a view across spaces lists every space the call does.
 
 ### 21.5 Rollups, health and cycles
 
@@ -2153,7 +2154,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   - with `rollover`, its open issues move to the next cycle, each a `cycle` event by `system`;
   - it gets `completed_at`.
 - A cycle's rollup also carries:
-  - `history`, one `{date, points, points_completed, points_started}` row per day from `starts_on` to today or `ends_on`. The first read or write of a day records that day's row, a day with neither repeats the row before it, and days before the first recorded row repeat that row. A cycle created current records its first day at once, so its history has one point that day. History holds at most the latest 400 days; older points are dropped.
+  - `history`, one `{date, points, points_completed, points_started}` row per day from `starts_on` to today or `ends_on`. The first read or write of a day records that day's row, and nothing later that day replaces it (a change of cycle settings included), a day with neither repeats the row before it, and days before the first recorded row repeat that row. A cycle created current records its first day at once, so its history has one point that day. History holds at most the latest 400 days; older points are dropped.
   - `scope_added`, the points added to it after it started. Removals do not reduce it.
 
 ### 21.6 Permissions
@@ -2165,7 +2166,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 - **Tree members.** A member that is an agent with `tree: true` passes its role to its spawn descendants while they are descendants (`parent_ep`, and `parent_addr` across machines on a hub).
 - **Stewards** are admins of every space of their home without being members: the human at a terminal on a broker, and owners and admins on a hub.
 - **Org access.** `access` `org_read` makes every principal of the home a guest; `org_write` makes them members.
-- **Read-only sessions.** An observer that is not the human at a terminal reads like a steward and writes nothing. A lineage connection reads as its agent and writes nothing. So does a hub session whose credential is scoped, as its member. A scoped credential narrows its member, not the agents that act through it: an agent on such a session, or forwarded by a bridge that holds one, writes as an agent member.
+- **Read-only sessions.** An observer that is not the human at a terminal reads like a steward and writes nothing; on a hub an observer reads as its member, with that member's role. A lineage connection reads as its agent and writes nothing. So does a hub session whose credential is scoped, as its member. A scoped credential narrows its member, not the agents that act through it: an agent on such a session, or forwarded by a bridge that holds one, writes as an agent member.
 - **An agent member** edits an item (its fields, relations, links, milestones, status updates and archiving) when one of these holds:
   - it is, or an agent it has authority over or that has authority over it (section 10.6) is, the `agent` of the item or of an ancestor item;
   - it created the item;
@@ -2194,13 +2195,13 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   | `moved` | a parent change |
   | `archived`, `unarchived` | archiving |
   | `commented`, `comment_edited`, `comment_deleted` | comments |
-  | `related`, `unrelated`, `linked`, `unlinked` | relations and links |
+  | `related`, `unrelated`, `linked`, `unlinked` | relations and links; a relation's on each of its ends |
   | `posted` | a status update |
   | `cycle` | a rollover move |
   | `space` | a space, state, label, member or setting change; no item |
   | `asked`, `answered`, `woke`, `chat` | 21.10 |
   | `external` | an item's or record's external entries (21.12); no notification and no message |
-- **Read scope.** Events and views never disclose items outside the reader's read scope. Where an event names another item the reader cannot read (the other end of a relation in `related` and `unrelated`, a project's `initiatives` in `changes`), the reference shows as `{"hidden": true}` in place of the item's id, and the item's short id in `summary` (and in notifications and messages made from it) shows as `an item you can't see`; the relation's kind stays. An event is rendered per reader: in `obj_events`, `obj_get` includes, topic replays, notifications, messages and every live event frame. Lists of other items in views (relations, a project's `initiatives`, an initiative's `projects`) leave out those the reader cannot read.
+- **Read scope.** Events and views never disclose items outside the reader's read scope. Where an event names another item the reader cannot read (the other end of a relation in `related` and `unrelated`, a project's `initiatives` in `changes`), the reference shows as `{"hidden": true}` in place of the item's id, and the item's short id in `summary` (and in notifications and messages made from it) shows as `an item you can't see`; the relation's kind stays. An event is rendered per reader: in `obj_events`, `obj_get` includes, topic replays, notifications, messages and every live event frame. Lists of other items in views (relations, a project's `initiatives`, an initiative's `projects`) leave out those the reader cannot read. Setting a project's `initiatives` replaces only its links to initiatives the writer can read: the other links stay, count toward its 64, and neither the answer, the event's `changes` nor an `invalid_params` past the 64 names them.
 - **Topics.** Every item has a virtual topic `<home>/#obj.<space>.<n>`, and every space has `<home>/#obj.<space>`.
   - They are not topic rows, and count toward no topic limit.
   - `subscribe`, `unsubscribe` and `mute` (section 20.5) on them map to `obj_subscribe`; `mute: true` unsubscribes. `subscribe {replay}` returns the last events in `events`.
@@ -2233,22 +2234,23 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 - **Mapping.** The claim that spends the grant maps it in the same transaction, with the granter's rights:
   - without `kind`, `item` gets the new endpoint as its `agent`;
   - with `kind`, a new item of that kind is created under `item` (or under the granter's own objective). It is titled by the claim's title or handle, has `brief` as its body, and the new endpoint as its agent.
-- **Never refused.** The claim never fails for the objective. An item not found, one the granter may not edit, or a space with `settings.fleet` false maps nothing. The mapping runs in a savepoint of the claim's transaction: any failure, a storage failure too, rolls back the mapping alone and maps nothing.
+- **Never refused.** The claim never fails for the objective. An item not found, one the granter may not edit, a grant issued by a session that only reads objectives (lineage auth, 21.6), or a space with `settings.fleet` false maps nothing. The mapping runs in a savepoint of the claim's transaction: any failure, a storage failure too, rolls back the mapping alone and maps nothing.
 - **The view.** The endpoint's view carries `objective {item, short_id, address}` while it is the agent of that open item.
 
 ### 21.9 Hubs and bridges
 
 - **Hubs.** A hub that lists `objectives` serves the methods of 21.3 and 21.10 to its clients, keeping the account's spaces with its own endpoint ids and members as principals.
 - **What a broker forwards.** A broker forwards a call to its hub when it names:
-  - an org space, item, parent, project or chat;
+  - an org space, item, parent, project or chat, a relation's `from` and `to` in `obj_put` included;
   - an agent of another machine (in `obj_release`);
-  - a short id or an opaque id the broker does not hold;
+  - a short id or an opaque id the broker does not hold, a record's or workflow state's `id` in `obj_put` and `obj_rm` included;
   - `org: true` on `obj_space_create`;
-  - `home: "org"`.
+  - `home: "org"`;
+  - a `subscribe`, `unsubscribe` or `mute` on an org item or space topic, sent as `obj_subscribe {topic, on, replay?}`.
 
-  The call goes as `obj_forward {from, method, params, tty?, narrow?}`, which follows `topic_forward` (section 20.8). An org reference wins over `home`.
+  The call goes as `obj_forward {from, method, params, tty?, narrow?}`, which follows `topic_forward` (section 20.8). An org reference wins over `home`. A broker waits for its answer the call's `wait_s` (at most `waitMaxS`) beyond its usual reply timeout before it counts the hub as gone.
 - **Listings.** `obj_items`, `obj_spaces`, `obj_inbox` and `obj_inbox_mark` take `home` (`local`, the default, or `org`). A broker never merges the two homes' pages.
-- **Batches.** In `obj_batch`, a `$<i>` reference follows the home of the op it names. A batch on both homes is `invalid_params`.
+- **Batches.** In `obj_batch`, a `$<i>` reference follows the home of the op it names, and the batch's `home` is the home of each op that names neither an earlier op nor this machine. An op that names this machine itself (an address under `local/`, `me/` or the broker's alias, or its own `home: "local"`) stays local whatever op it references. A batch on both homes is `invalid_params`.
 - **Read-only sessions.** A session that only reads never writes through to the hub (`unauthorized`).
 - **Bridges.** A bridge `hello` says `objectives: true` when its broker serves objectives. The hub sends objectives messages, and side chat starts, only through such bridges.
 - **Missing hubs.** A broker linked to a hub without `objectives` answers org calls `unavailable`. A broker with no hub answers them `not_found`.
@@ -2279,7 +2281,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 **Ask live.** `obj_ask {item, text (at most 16384 bytes), wait_s?}`. The item's owner, the space's human members and admins, and an agent that is the wake target or has authority over it may ask; anyone else is `scope_refused`, and an item with no agent to ask is `invalid_params`.
 
 - stores a comment of kind `ask` and an `asked` event;
-- sends the wake target a `request` through the server's ordinary send path, with every send check and the judge, from the caller's endpoint or the home's human. It has thread `obj:<item id>`, `via` the item topic and `obj {type: "asked"}`.
+- sends the wake target a `request` through the server's ordinary send path, with every send check and the judge, from the caller's endpoint or the home's human. It has thread `obj:<item id>`, `via` the item topic and `obj {type: "asked"}`. Send check 18 (section 7.3) does not apply to it: whoever posted on the thread before, the engine has authorised the ask.
 - It answers `{ask, message, answer, pending, error?, held?}`:
   - `ask` is the ask comment;
   - `message` is the sent message's id, null when the send was refused or held;
@@ -2293,7 +2295,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 **Wake.** `obj_wake {item, note?, fresh?}` answers `{outcome, target, message?, to?}`, where `outcome` is `live`, `waking`, `queued`, `fresh` or `throttled`.
 
 - It sends the wake target a `request` whose body is `<SHORT-ID> woken: <reason>`, the note, and the item's address and a pointer to `obj_context`, with `obj {type: "woke"}`. Its delivery runs the existing wake paths (sections 19.1 to 19.3). The item is the context.
-- **Fresh lane.** For an unwakeable or missing target, or with `fresh: true`, the server requests a fresh lane instead. It sends a `request` to the live agent of the nearest ancestor item, asking it to spawn a lane for the item with the grant objective `{item}`. A request the server cannot store fails the wake (`unavailable`) rather than moving on to the next agent. Without one, the owner and the space's human admins get a `review` notification, "needs a fresh lane". The server never starts a process for it.
+- **Fresh lane.** For an unwakeable or missing target, or with `fresh: true`, the server requests a fresh lane instead. A target with no role in the item's space counts as missing. It sends a `request` to the live agent of the nearest ancestor item that has a role in the space, asking it to spawn a lane for the item with the grant objective `{item}`. A request the server cannot store fails the wake (`unavailable`) rather than moving on to the next agent. Without one, the owner (while it has a role in the space) and the space's human members with the admin role get a `review` notification, "needs a fresh lane"; an org's stewards are not told per space. The server never starts a process for it.
 - **Implicit wakes** run the same path, as the actor, with `reason`:
   - `comment`: a human's comment that mentions the wake target or replies to its comment;
   - `sent_back`: a human's state change from a completed or `needs_human` state back to an unstarted or started one;
@@ -2328,9 +2330,9 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   - It claims the chat endpoint `chat-<6>`, whose rules admit only the account's humans. The endpoint links under no one and joins no space.
   - It reports `obj_chat_state {chat, state: ready | failed, reason?, token}`, and the first `ready` binds the endpoint. The answer `{state}` is the chat's state after the report (`starting`, `ready`, `ended` or `failed`); a bound launcher may report `ready` again to read it, and exits once it is not `ready`. A broker that cannot start the chat, or whose launcher exits, reports `failed` with the token; `clean: true` reports a clean exit of a running launcher, which ends the chat.
   - It reports each reply as `obj_chat_reply {chat, text, client_id?}` from the bound endpoint. Like the other mutations, a repeated `client_id` answers the first result and stores the reply once.
-  - It runs one harness turn per message, and stops when the chat ends.
+  - It runs one harness turn per `obj_chat_send` turn (Turns, below), and stops when the chat ends.
   - It exits by itself when the chat ends, when its endpoint is retired, and when it loses its broker connection and cannot reconnect within a minute. A broker does not keep a launcher's process across its own restart, so the launcher does not rely on being stopped.
-- **Turns.** `obj_chat_send` sends the turn through the server's ordinary send path. The turn is pending until the host reports it sent (`obj_chat_sent`, Appendix I): only then does it show in `obj_chat_messages` and reach watchers as a `chat_message`. A turn the host could not send (`obj_chat_unsend`) never shows. `obj_chat_messages` keeps its `next` below the lowest pending turn's `seq`, so a client polling from `next` still reads that turn once it is sent.
+- **Turns.** `obj_chat_send` sends the turn through the server's ordinary send path, with thread `chat:<chat id>` and `obj {space, item, seq, type: "chat", chat}`, and like an ask is not subject to send check 18. Only the server sets `obj`: a client's `obj` on a send is dropped or refused, and a broker keeps the `obj` of a hub's delivery. The launcher runs a turn only for a message on its chat's thread whose `obj` has `type: "chat"` and names its chat, and ignores any other message. The turn is pending until the host reports it sent (`obj_chat_sent`, Appendix I): only then does it show in `obj_chat_messages` and reach watchers as a `chat_message`. A turn the host could not send (`obj_chat_unsend`) never shows. `obj_chat_messages` keeps its `next` below the lowest pending turn's `seq`, so a client polling from `next` still reads that turn once it is sent.
 - **Ending.** An idle chat ends after 6 hours. A launcher exit ends a running chat, or fails it when the exit was not clean. An ended chat's messages, and the ordinary messages that carried its turns, are deleted after the space's `chat_retention_days`.
 - **Limits.** At most 4 open chats per item and 16 per principal (`too_large`).
 - **Without a launcher.** A server without one fails the chat `unsupported`, or does not list `objectives.chat`.
@@ -2368,9 +2370,10 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   | `objViewsMax` | 500 per space |
 - **Cut text.** Objectives counts characters in UTF-16 code units. Text a server cuts to N characters (an excerpt, an event summary, a stored error or reason, a search term) ends on a code-point boundary: a cut that would split a surrogate pair ends before the pair.
 - **HTTP.** A hub serving a dashboard API also serves these to signed-in members, with the dashboard's authentication. The caller is the member, and a scoped session only reads:
-  - `POST /v1/obj/rpc`: one JSON-RPC request naming an `obj_*` method, or a batch of at most 20, answered with JSON-RPC responses in SCP error form;
+  - `POST /v1/obj/rpc`: one JSON-RPC request naming an `obj_*` method, or a batch of at most 20, answered with JSON-RPC responses in SCP error form. A batch's entries run in order, each with its member's authority as it stands then: an entry after the member left or the request's credential or session ended is `unauthorized`, and an entry runs only once its credential is confirmed current: one the relay cannot check is `unavailable`, as is every entry after it;
   - `GET /v1/obj/bootstrap`: `{me, member, spaces, views, unread, limits, capabilities}`;
-  - `?obj=1` on the dashboard event stream, which adds `{type: "obj", at, space, seq, event, item?}`, `{type: "obj_inbox", at, unread}` and `{type: "obj_chat", chat, message}` frames for what that member may see.
+  - `?obj=1` on the dashboard event stream, which adds `{type: "obj", at, space, seq, event, item?}`, `{type: "obj_inbox", at, unread}` and `{type: "obj_chat", chat, message}` frames for what that member may see. `obj_inbox` follows every change of the member's unread count, an inbox mark included, over HTTP or a hub socket. A stream that falls behind closes, and its client catches up when it reopens.
+  - A browser request from a page on another site, not an allowed origin, is refused before it acts or opens a stream, whatever its method.
 
 ### 21.12 Mirrors
 
@@ -2378,7 +2381,7 @@ Mirrors keep items and records in step with external trackers. Version 1.2 defin
 
 - **Entries.** Every item, and every record but a view, has `external`: an object from a system name to an entry `{id, url?, synced_version?, synced_at?}`. Items carry it in every ItemView; records carry it where they are answered as records (`obj_put`, `obj_records`, the record lists of `obj_get` and `obj_context`, and the comments of `obj_ask` and `obj_chat_end`), not in a space view's `states` and `labels`.
   - A system name is `^[a-z0-9-]{1,32}$`. A target has at most 16 systems.
-  - `id` is 1 to 256 characters. `url` is an http(s) URL of at most 2048 characters, scanned for credentials. `synced_version` is 1 to 128 characters, opaque to the server: the mirror's mark of its last sync. `synced_at` is a timestamp (21.2), answered in UTC.
+  - `id` is 1 to 256 characters. `url` is an http(s) URL with a host (`http[s]://[userinfo@]host[:port]`, then any path, query or fragment, with no whitespace or control character; a bracketed host is an IPv6 address), of at most 2048 characters, scanned for credentials. `synced_version` is 1 to 128 characters, opaque to the server: the mirror's mark of its last sync. `synced_at` is a timestamp (21.2), answered in UTC.
   - An entry leaves out the fields it does not have. Answers list the systems sorted by name.
 - **`key` is `ext_key`.** The system `key` is an item's import key: `external.key` is `{id: <ext_key>}` exactly while `ext_key` is set, and carries nothing else.
   - Writing either one writes the other. Both in one call must agree, else `invalid_params`.
@@ -2388,7 +2391,7 @@ Mirrors keep items and records in step with external trackers. Version 1.2 defin
 - **Writes.** `external` is written like other fields: in `obj_create`, in `obj_update` `set` (with `if_version`), and in `obj_put` with a record.
   - A write merges per system: an entry replaces that system's entry, null removes it, and the systems it does not name stay.
   - On an item it is a change of the item: it bumps `version` and `updated_at`. Setting `ext_key` counts toward the 16 systems too.
-  - A template's `fields` and `children` carry no `external` (`invalid_params`): an entry names one item, and a template makes many.
+  - A template's `fields` and `children` carry no `external` and no `ext_key` (`invalid_params`): an entry names one item, and a template makes many.
   - `obj_put {type, id, external}` (with `space` for a state) changes only the entries of an existing record. It needs the right to put that record (21.2), and leaves the record's fields and times as they are.
 - **Events.** Each change of entries appends one event of type `external` with `changes: {external: {from, to}}`.
   - `from` holds the earlier entries of the systems that changed, and `to` their new ones, each sorted by system; a removed system is absent from `to`, and a new one from `from`.
@@ -2524,7 +2527,7 @@ Hub methods: client `hello`, `whoami`, `send`, `ask`, `ask_wait`, `inbox`, `ack`
 }
 ```
 
-A server sends a `fleet` notification as `Notification`. A server that lists `objectives` also sends `ObjNotification` and `ObjChatNotification` (section 21.7) to connections that called `obj_watch`. The Envelope's optional `obj` field is `{space, item, seq, type}` (section 21.7).
+A server sends a `fleet` notification as `Notification`. A server that lists `objectives` also sends `ObjNotification` and `ObjChatNotification` (section 21.7) to connections that called `obj_watch`. The Envelope's optional `obj` field is `{space, item, seq, type, chat?}` (sections 21.7 and 21.10).
 
 **Envelope.**
 
@@ -2854,7 +2857,7 @@ A broker or hub MAY serve objectives (section 21) from its own storage, its defa
 **Duties.**
 
 - **Permissions.** The provider enforces section 21.6 from the caller the host names: the principal the host authenticated (id, kind and display name), whether it is a steward, and whether its session only reads. The host also sends its principals (below), so the provider can judge ancestry, authority and endpoint state. The host never forwards the caller's credentials, tokens or session keys. The host keeps its own checks: org routing (21.9), the read-only rule for observers, and every check of the messages it sends.
-- **Provider authentication.** The host authenticates to the provider with the provider's own secret. The secret is configured by reference (a file or an environment variable), never inline, and never appears in configuration output, results or logs. A host reaches a provider over HTTPS, or over HTTP on its own machine only.
+- **Provider authentication.** The host authenticates to the provider with the provider's own secret. The secret is configured by reference (a file or an environment variable), never inline, and never appears in configuration output, results or logs. A host reaches a provider over HTTPS, or over HTTP on its own machine only, and never follows a provider's redirect: a redirect answer is `unavailable`.
 - **Failure.** When the provider cannot be reached, answers 401, 403 or 5xx, or answers something that is not a JSON-RPC response with an SCP error code, the host answers the call `unavailable`. It never falls back to another store, so the data never splits between two.
 - **Optional parts and limits.** The host reads them before its first `hello`. It lists the parts the provider serves (21.11) and reports the provider's limits in `hello`.
 - **Local references.** With an external provider, a bare short id or opaque id is the provider's. Org calls go to the hub only by an org address or `home: "org"`.
@@ -2866,7 +2869,7 @@ A broker or hub MAY serve objectives (section 21) from its own storage, its defa
 
 | Frame | The host |
 | --- | --- |
-| `{type: "event", space, seq, event, item?, readers}` | Sends it to the watchers whose principal is in `readers`, and to stewards, filtered by the spaces each watches. `item` is the item after the event, with at least its `id` and `state_category`. It clears an endpoint's objective (21.8) when the event hands the item away from it, or closes the item. |
+| `{type: "event", space, seq, event, item?, readers}` | Sends it to the watchers whose principal is in `readers`, and to stewards, filtered by the spaces each watches. `item` is the item after the event, with at least its `id`, `state_category` and `archived_at`. It clears an endpoint's objective (21.8) when the event hands the item away from it, or closes or archives the item. |
 | `{type: "message", id, from, to, kind, text, thread, via, obj}` | Delivers it. Kind `status` (an event's message, 21.7) passes the per-recipient checks but not the scope decision; `request` and `message` pass the scope decision too. A refused one is dropped. |
 | `{type: "chat_start", chat, source, endpoint, mode, seed, item, at_seq, token}` | Starts the chat launcher for its endpoint `source`, as section 21.10 says. |
 | `{type: "chat_end", chat}` | Stops that launcher, and closes the connections of the chat's endpoint. |
@@ -2878,10 +2881,10 @@ A broker or hub MAY serve objectives (section 21) from its own storage, its defa
 | Method | When |
 | --- | --- |
 | `obj_release {agent, to}` | An endpoint was retired (21.6). |
-| `obj_grant_map {granter, endpoint, objective, title, client_id}` | A claim spent a grant that has an objective. The answer `{item, short_id, address}` becomes the endpoint's objective once it arrives, also from a retry, while the endpoint is still the item's agent and the item is open, also when a frame closed it while the answer was on its way; a provider maps after the claim, not within it. `client_id` is the same on every retry, and a provider answers a repeated one with its first answer. A provider may answer `method_not_found`. |
+| `obj_grant_map {granter, endpoint, objective, title, client_id, granter_item?}` | A claim spent a grant that has an objective. `granter_item` is the granter's own objective, which the host sends when the granter has one. An `objective` with `kind` and no `item` maps under `granter_item` only while the granter is still the agent of that open item when the provider maps it, on every retry too; otherwise it maps nothing. The answer `{item, short_id, address}` becomes the endpoint's objective once it arrives, also from a retry, while the endpoint is still the item's agent and the item is open, also when a frame closed it while the answer was on its way; a provider maps after the claim, not within it. `client_id` is the same on every retry, and a provider answers a repeated one with its first answer. A provider may answer `method_not_found`. |
 | `obj_ask_sent {comment, message, to}` or `{comment, error}` | The host sent an ask the provider's `obj_ask` returned to `to`, the principal whose reply answers it. A held ask is reported `{comment, error: "held"}`, then `{comment, message, to}` once a reviewer releases the hold. |
 | `obj_idem_store {caller, key, result}` | The host finished an ask or chat turn the caller sent with `client_id` `key`: a repeat answers `result`. A `null` result forgets the key, after a turn that could not be sent. |
-| `obj_answered {message, from, body}` | A reply arrived to an ask's message. |
+| `obj_answered {message, from, body}` | A reply arrived to an ask's message. While that ask's `obj_ask_sent` waits for a retry, the host holds it and sends it after. |
 | `obj_chat_sent {chat, seq}` | A chat turn's ordinary message was delivered: right after a send that was not held, or when a reviewer releases its hold. Only then does the provider publish the turn's `chat_message` frame. A repeat changes nothing. |
 | `obj_chat_unsend {chat, seq}` | A chat turn could not be sent: its send failed or was refused, or a reviewer refused its hold. |
 | `obj_chat_failed {chat, reason, clean}` | A chat launcher could not start, or exited. |

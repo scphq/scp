@@ -37,17 +37,19 @@ pub struct PostgresObjStore {
     gate: Mutex<()>,
     id: usize,
     lock: i64,
-    /// savepoints whose work was dropped before it ended: rolled back before the transaction's next statement or end
-    abandoned: std::sync::Mutex<Vec<String>>,
 }
 
+/// Savepoints of one transaction whose work was dropped before it ended: rolled back before that transaction's next statement
+/// or end. Each transaction keeps its own, so a closed connection's names never reach another.
+type Abandoned = Arc<std::sync::Mutex<Vec<String>>>;
+
 /// A savepoint whose work has not ended. Dropped before then, it leaves its name to be rolled back.
-struct Pending<'a> {
-    abandoned: &'a std::sync::Mutex<Vec<String>>,
+struct Pending {
+    abandoned: Abandoned,
     name: Option<String>,
 }
 
-impl Drop for Pending<'_> {
+impl Drop for Pending {
     fn drop(&mut self) {
         if let Some(name) = self.name.take() {
             self.abandoned
@@ -73,6 +75,7 @@ static SAVEPOINTS: AtomicUsize = AtomicUsize::new(0);
 struct TxConn {
     conn: Option<PoolConnection<Postgres>>,
     clean: bool,
+    abandoned: Abandoned,
 }
 
 impl TxConn {
@@ -307,7 +310,6 @@ impl PostgresObjStore {
             gate: Mutex::new(()),
             id: STORES.fetch_add(1, Ordering::Relaxed),
             lock: LOCK_KEY,
-            abandoned: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -341,13 +343,14 @@ impl PostgresObjStore {
         work: TxWork<'a>,
     ) -> Result<Value, RelayError> {
         let name = format!("obj_sp{}", SAVEPOINTS.fetch_add(1, Ordering::Relaxed));
-        {
+        let abandoned = {
             let mut begin = tx.lock().await;
             self.settle(&mut begin).await?;
             begin.run(&format!("SAVEPOINT {name}")).await?;
-        }
+            begin.abandoned.clone()
+        };
         let mut pending = Pending {
-            abandoned: &self.abandoned,
+            abandoned,
             name: Some(name.clone()),
         };
         let out = work.await;
@@ -366,11 +369,8 @@ impl PostgresObjStore {
         let tx = Arc::new(Mutex::new(TxConn {
             conn: Some(self.pool.acquire().await.map_err(storage)?),
             clean: false,
+            abandoned: Abandoned::default(),
         }));
-        self.abandoned
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         {
             let mut begin = tx.lock().await;
             begin.run("BEGIN").await?;
@@ -403,7 +403,7 @@ impl PostgresObjStore {
     /// A name leaves the list only once its rollback returned: while one is left, every later statement and `COMMIT` fails.
     async fn settle(&self, tx: &mut TxConn) -> Result<(), RelayError> {
         loop {
-            let next = self
+            let next = tx
                 .abandoned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -412,7 +412,7 @@ impl PostgresObjStore {
             let Some(name) = next else { return Ok(()) };
             tx.run(&format!("ROLLBACK TO SAVEPOINT {name}")).await?;
             tx.run(&format!("RELEASE SAVEPOINT {name}")).await?;
-            self.abandoned
+            tx.abandoned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|n| *n != name);
@@ -467,6 +467,7 @@ impl ObjSql for PostgresObjStore {
         let tx = Arc::new(Mutex::new(TxConn {
             conn: Some(self.pool.acquire().await.map_err(storage)?),
             clean: false,
+            abandoned: Abandoned::default(),
         }));
         tx.lock()
             .await

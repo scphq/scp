@@ -302,6 +302,19 @@ export type Opened = {
   harnessPid?: number | undefined
   /** what the broker or hub said it serves in `hello` */
   capabilities?: string[] | undefined
+  /**
+   * the page size objectives listings ask for: the `objPageMax` a hub's `hello` reported, at most 200; none through a broker, which may
+   * forward a listing to a hub with a lower one, so listings leave `limit` out and follow the cursor
+   */
+  objPageMax?: number | undefined
+  /** the limits `hello` reported */
+  limits?: Record<string, unknown> | undefined
+}
+
+/** the page size objectives listings ask for under the limits a `hello` reported */
+export function objPageMax(limits: Record<string, unknown> | null | undefined): number {
+  const max = limits?.objPageMax
+  return typeof max === "number" && Number.isInteger(max) && max >= 1 ? Math.min(max, 200) : 200
 }
 
 /** an --as handle: a local handle, with a leading `local/` or `me/` dropped */
@@ -459,7 +472,16 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
         )
       }
     }
-    return { client, me: hello.endpoint, broker: hello.broker, where: brokerLine(hello.broker), bound, harnessPid, capabilities: hello.capabilities }
+    return {
+      client,
+      me: hello.endpoint,
+      broker: hello.broker,
+      where: brokerLine(hello.broker),
+      bound,
+      harnessPid,
+      capabilities: hello.capabilities,
+      limits: hello.limits ?? undefined,
+    }
   } catch (error) {
     client.close()
     if (unread && error instanceof RelayError && error.code === "unauthorized")

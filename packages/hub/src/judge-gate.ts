@@ -28,7 +28,8 @@ import type { FederatedCore } from "./federation"
 
 export type JudgeClientFactory = (model: JudgeModelConfig, key: () => Promise<string>) => JudgeClient
 /** `machine`: the hub machine a direct client's unqualified addresses resolve on */
-export type Origin = { tty?: boolean; unverified?: boolean; machine?: string | null }
+/** where a send came from; `obj` is the objectives envelope an ask's message is stored with, before it is routed */
+export type Origin = { tty?: boolean; unverified?: boolean; machine?: string | null; obj?: { via: string | null; obj: unknown }; objectives?: boolean }
 /** sends as `from` through the same path an unjudged send takes, waking recipients */
 export type Deliver = (from: string, params: SendParams, origin: Origin) => Promise<SendResult>
 

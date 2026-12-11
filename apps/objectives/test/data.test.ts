@@ -232,6 +232,115 @@ describe("review fixes", () => {
     expect(raw.relation).toBe("blocks");
   });
 
+  test("a detail read that succeeds is kept when a newer one fails, and never replaces a newer one that landed", async () => {
+    const server = new MockServer({});
+    const base = createRpcSource(server);
+    const gates: (() => void)[] = [];
+    const plan: ("slow" | "fail" | "fast")[] = ["slow", "fail", "slow", "fast"];
+    const source = {
+      ...base,
+      detail: async (id: string) => {
+        const step = plan.shift();
+        const n = 4 - plan.length;
+        if (step === "fail") throw new Error("The objectives server answered 503.");
+        const d = await base.detail(id);
+        if (step === "slow") await new Promise<void>((r) => gates.push(r));
+        return { ...d, body: `${step} ${n}` };
+      },
+    };
+    const store = new Store(source);
+    await store.start();
+    const id = store.index.ws.issues[0]!.id;
+    const first = store.loadDetail(id);
+    while (!gates.length) await Bun.sleep(1);
+    await expect(store.loadDetail(id)).rejects.toThrow("503");
+    gates.shift()!();
+    await first;
+    expect(store.detail(id)?.body).toBe("slow 1");
+    const older = store.loadDetail(id);
+    while (!gates.length) await Bun.sleep(1);
+    await store.loadDetail(id);
+    expect(store.detail(id)?.body).toBe("fast 4");
+    gates.shift()!();
+    await older;
+    expect(store.detail(id)?.body).toBe("fast 4");
+  });
+
+  test("an older reconciliation never restores a view a newer one removed", async () => {
+    const server = new MockServer();
+    const space = (await server.bootstrap()).spaces[0]!.address;
+    const shared = await call<{ id: string }>(server, "obj_put", { type: "view", space, name: "shared", shared: true });
+    let hold: Promise<void> | null = null;
+    let release = () => {};
+    let held = false;
+    const slow = {
+      bootstrap: () => server.bootstrap(),
+      events: (l: Parameters<MockServer["events"]>[0]) => server.events(l),
+      batch: async (c: Parameters<MockServer["batch"]>[0]) => {
+        const out = await server.batch(c);
+        if (hold && !held && c.some((x) => x.method === "obj_records" && (x.params as { type?: string }).type === "view")) {
+          held = true;
+          await hold;
+        }
+        return out;
+      },
+    };
+    const store = new Store(createRpcSource(slow));
+    await store.start();
+    expect(store.index.ws.views.some((v) => v.id === shared.id)).toBe(true);
+    hold = new Promise<void>((r) => (release = r));
+    await call(server, "obj_put", { type: "label", space, name: "first" });
+    for (let i = 0; i < 100 && !held; i++) await Bun.sleep(5);
+    expect(held).toBe(true);
+    await call(server, "obj_rm", { type: "view", id: shared.id });
+    await call(server, "obj_put", { type: "label", space, name: "second" });
+    await Bun.sleep(50);
+    release();
+    for (let i = 0; i < 40; i++) await Bun.sleep(5);
+    expect(store.index.ws.views.some((v) => v.id === shared.id)).toBe(false);
+  });
+
+  test("a space that becomes visible across a reconnect whose snapshot fails once still loads", async () => {
+    const server = new MockServer();
+    const hidden = (await server.bootstrap()).spaces.at(-1)!.address;
+    let granted = false;
+    let failing = false;
+    const visible = <T extends { address: string }>(spaces: T[]) => (granted ? spaces : spaces.filter((sp) => sp.address !== hidden));
+    const gated = {
+      bootstrap: async () => {
+        const b = await server.bootstrap();
+        return { ...b, spaces: visible(b.spaces) };
+      },
+      events: (l: Parameters<MockServer["events"]>[0]) => server.events(l),
+      batch: async (c: Parameters<MockServer["batch"]>[0]) => {
+        const out = await server.batch(c);
+        return out.map((r, k) => {
+          const x = c[k]!;
+          if (failing && x.method === "obj_items" && (x.params as { space?: string }).space === hidden) {
+            failing = false;
+            return { error: { code: -32603, message: "unavailable" } };
+          }
+          if (x.method === "obj_spaces" && "result" in r) {
+            const res = r.result as { spaces: { address: string }[] };
+            return { result: { ...res, spaces: visible(res.spaces) } };
+          }
+          return r;
+        });
+      },
+    };
+    const store = new Store(createRpcSource(gated));
+    await store.start();
+    const spaceId = server.db.spaces.find((sp) => sp.address === hidden)!.id;
+    expect(store.index.ws.spaces.some((sp) => sp.id === spaceId)).toBe(false);
+    granted = true;
+    failing = true;
+    store.receive({ kind: "status", open: false });
+    store.receive({ kind: "status", open: true });
+    for (let i = 0; i < 60 && !store.index.ws.issues.some((x) => x.spaceId === spaceId); i++) await Bun.sleep(50);
+    expect(store.index.ws.spaces.some((sp) => sp.id === spaceId)).toBe(true);
+    expect(store.index.ws.issues.some((x) => x.spaceId === spaceId)).toBe(true);
+  });
+
   test("an older server view never overwrites a newer one", async () => {
     const { store } = await started();
     const issue = store.index.ws.issues[5]!;
@@ -535,6 +644,27 @@ describe("review fixes", () => {
     expect(["obj", "obj_inbox", "obj_chat", "presence"].map((type) => isObjFrame({ type }))).toEqual([true, true, true, false]);
   });
 
+  test("an older detail read never replaces a newer one", async () => {
+    const server = new MockServer();
+    const source = createRpcSource(server);
+    const store = new Store(source);
+    await store.start();
+    const id = store.index.ws.issues[0]!.id;
+    const real = source.detail.bind(source);
+    let first = true;
+    source.detail = async (x) => {
+      const d = await real(x);
+      if (first) {
+        first = false;
+        await Bun.sleep(40);
+        return { ...d, comments: [] };
+      }
+      return { ...d, comments: [{ id: "cmt_newest" } as never] };
+    };
+    await Promise.all([store.loadDetail(id), store.loadDetail(id)]);
+    expect(store.detail(id)!.comments.map((c) => c.id)).toEqual(["cmt_newest"]);
+  });
+
   test("an older decision context read never replaces a newer one", async () => {
     const server = new MockServer();
     const source = createRpcSource(server);
@@ -749,6 +879,32 @@ describe("pluggable review fixes", () => {
     }
   });
 
+  test("a failed or stale CSRF token is fetched again, once, when a call is refused for it", async () => {
+    const tokens = [new Error("offline"), "c1", "c2"];
+    let accepted = "c1";
+    const fake = (async (url: string, init: RequestInit) => {
+      if (url.includes("session")) {
+        const next = tokens.shift();
+        if (next instanceof Error) throw next;
+        return Response.json({ csrf: next });
+      }
+      if ((init.headers as Record<string, string>)["x-csrf-token"] !== accepted) return Response.json({ error: "bad_csrf" }, { status: 403 });
+      return Response.json([{ jsonrpc: "2.0", id: JSON.parse(String(init.body))[0].id, result: { ok: true } }]);
+    }) as unknown as typeof fetch;
+    const g = globalThis as { location?: unknown };
+    const had = g.location;
+    g.location = { href: "https://app.example/", origin: "https://app.example" };
+    try {
+      const { httpTransport } = await import("../src/data/http-transport");
+      const t = httpTransport({ base: "https://app.example", session: "https://app.example/session", fetch: fake });
+      expect(await call(t, "obj_items", {})).toEqual({ ok: true });
+      accepted = "c2";
+      expect(await call(t, "obj_items", {})).toEqual({ ok: true });
+    } finally {
+      g.location = had;
+    }
+  });
+
   test("without a stream, changes arrive by polling obj_events", async () => {
     const server = new MockServer();
     const quiet = wrap(server, undefined, (l) => {
@@ -877,5 +1033,294 @@ describe("pluggable review fixes", () => {
     await store.start();
     await expect(store.mutate({ op: "agent.wake", issueId: store.index.ws.issues[0]!.id })).rejects.toThrow();
     expect(store.index.caps.has("objectives.wake")).toBe(false);
+  });
+  test("label toggles from two members on one issue both land", async () => {
+    const server = new MockServer();
+    let raced = false;
+    const racy = wrap(server, async (c, real) => {
+      const write = c.find((x) => x.method === "obj_update" && (x.params.set as { labels?: unknown }).labels);
+      if (write && !raced) {
+        raced = true;
+        const other = server.db.spaces[0]!.labels[1]!.id;
+        await call(server, "obj_update", { item: write.params.item, set: { labels: [other] } });
+      }
+      return real(c);
+    });
+    const store = new Store(createRpcSource(racy));
+    await store.start();
+    const space = store.index.ws.spaces[0]!;
+    const issue = store.index.ws.issues.find((i) => i.spaceId === space.id && i.labelIds.length === 0)!;
+    const mine = server.db.spaces[0]!.labels[0]!.id;
+    const other = server.db.spaces[0]!.labels[1]!.id;
+    await store.mutate({ op: "issue.update", ids: [issue.id], patch: { labelToggle: { id: mine, on: true } } });
+    expect(raced).toBe(true);
+    expect([...server.db.items.get(issue.id)!.labels].sort()).toEqual([mine, other].sort());
+    expect([...store.index.issue.get(issue.id)!.labelIds].sort()).toEqual([mine, other].sort());
+    await store.mutate({ op: "issue.update", ids: [issue.id], patch: { labelToggle: { id: other, on: false } } });
+    expect(server.db.items.get(issue.id)!.labels).toEqual([mine]);
+  });
+
+  test("a view saved in a space is still listed after a reload, beside the cross-space ones", async () => {
+    const { store } = await started();
+    const space = store.index.ws.spaces[1]!;
+    const before = store.index.ws.views.length;
+    const d = await store.mutate({
+      op: "view.save",
+      view: { name: "Space view", spaceId: space.id, shared: true, layout: "list", filter: null, group: "state", sort: [], showCompleted: "all" },
+    });
+    await store.reload();
+    expect(store.index.ws.views.length).toBe(before + 1);
+    expect(store.index.ws.views.find((v) => v.id === d.id)?.spaceId).toBe(space.id);
+  });
+
+  test("a saved filter on external entries matches by system and id", async () => {
+    const { store } = await started();
+    const ix = store.index;
+    const issue = ix.ws.issues[2]!;
+    store.apply({
+      issues: [
+        {
+          ...issue,
+          version: issue.version + 1,
+          external: [
+            { system: "key", id: "imp-1" },
+            { system: "ledger", id: "4" },
+          ],
+        },
+      ],
+    });
+    const ids = (f: WireFilter) => query(store.index, f).map((i) => i.id);
+    expect(ids({ field: "external", op: "eq", value: "ledger:4" })).toEqual([issue.id]);
+    expect(ids({ field: "external", op: "in", value: ["key:imp-1", "ledger:9"] })).toEqual([issue.id]);
+    expect(ids({ field: "external", op: "has", value: "ledger" })).toEqual([issue.id]);
+    expect(ids({ field: "external", op: "eq", value: "ledger:5" })).toEqual([]);
+    expect(ids({ field: "external", op: "not_null" })).toContain(issue.id);
+  });
+
+  test("a saved filter on ext_key matches the item's import key", async () => {
+    const { store } = await started();
+    const issue = store.index.ws.issues[2]!;
+    store.apply({ issues: [{ ...issue, version: issue.version + 1, external: [{ system: "key", id: "ledger:42" }] }] });
+    const ids = (f: WireFilter) => query(store.index, f).map((i) => i.id);
+    expect(ids({ field: "ext_key", op: "eq", value: "ledger:42" })).toEqual([issue.id]);
+    expect(ids({ field: "ext_key", op: "in", value: ["ledger:41", "ledger:42"] })).toEqual([issue.id]);
+    expect(ids({ field: "ext_key", op: "eq", value: "ledger:4" })).toEqual([]);
+  });
+
+  test("a saved filter for the import key me matches that key, not the signed-in member", async () => {
+    const { store } = await started();
+    const issue = store.index.ws.issues[2]!;
+    store.apply({ issues: [{ ...issue, version: issue.version + 1, external: [{ system: "key", id: "me" }] }] });
+    const ids = (f: WireFilter) => query(store.index, f).map((i) => i.id);
+    expect(ids({ field: "ext_key", op: "eq", value: "me" })).toEqual([issue.id]);
+    expect(ids({ field: "ext_key", op: "in", value: ["me"] })).toEqual([issue.id]);
+    expect(ids({ field: "owner", op: "eq", value: "me" }).length).toBeGreaterThan(0);
+  });
+
+  test("a space the member gains while the app is open appears with its issues", async () => {
+    const server = new MockServer();
+    const hidden = server.db.spaces.splice(2, 1)[0]!;
+    const { store } = { store: new Store(createRpcSource(server)) };
+    await store.start();
+    expect(store.index.ws.spaces.map((s) => s.key)).toEqual(["SCP", "HUB"]);
+    server.db.spaces.push(hidden);
+    await call(server, "obj_put", { type: "state", space: hidden.address, name: "Parked", category: "backlog" });
+    for (let k = 0; k < 50 && store.index.ws.spaces.length < 3; k++) await Bun.sleep(10);
+    expect(store.index.ws.spaces.map((s) => s.key)).toEqual(["SCP", "HUB", "WEB"]);
+    expect(store.index.ws.issues.some((i) => i.spaceId === hidden.id)).toBe(true);
+  });
+
+  test("a space the member gains while the app is open brings its cycles, milestones and status updates", async () => {
+    const server = new MockServer();
+    const projectSpace = (id: string) => server.db.items.get(id)?.space;
+    const k = server.db.spaces.findIndex((s) => server.db.milestones.some((m) => projectSpace(m.project) === s.address));
+    const hidden = server.db.spaces.splice(k, 1)[0]!;
+    const store = new Store(createRpcSource(server));
+    await store.start();
+    expect(store.index.ws.cycles.some((c) => c.spaceId === hidden.id)).toBe(false);
+    server.db.spaces.push(hidden);
+    await call(server, "obj_put", { type: "state", space: server.db.spaces[0]!.address, name: "Parked", category: "backlog" });
+    for (let n = 0; n < 50 && !store.index.ws.spaces.some((s) => s.id === hidden.id); n++) await Bun.sleep(10);
+    const ws = store.index.ws;
+    const projects = new Set(ws.projects.filter((p) => p.spaceId === hidden.id).map((p) => p.id));
+    expect(ws.cycles.filter((c) => c.spaceId === hidden.id).length).toBe(server.db.cycles.filter((c) => c.space === hidden.address).length);
+    expect(ws.milestones.filter((m) => projects.has(m.projectId)).length).toBe(
+      server.db.milestones.filter((m) => projectSpace(m.project) === hidden.address).length,
+    );
+    expect(ws.updates.filter((u) => projects.has(u.targetId)).length).toBe(server.db.updates.filter((u) => projects.has(u.item)).length);
+    expect(ws.milestones.some((m) => projects.has(m.projectId))).toBe(true);
+  });
+
+  test("a space whose first snapshot failed is loaded again on the next reconciliation", async () => {
+    const server = new MockServer();
+    const hidden = server.db.spaces.splice(2, 1)[0]!;
+    let failed = 0;
+    const flaky = wrap(server, async (c, real) => {
+      const out = await real(c);
+      return c.map((x, k) =>
+        x.method === "obj_items" && x.params.space === hidden.address && failed++ === 0
+          ? { error: { code: -32010, message: "The hub is busy.", data: { error: "unavailable" } } }
+          : out[k]!,
+      );
+    });
+    const store = new Store(createRpcSource(flaky, { spacesMs: 20 }));
+    await store.start();
+    server.db.spaces.push(hidden);
+    const has = () => store.index.ws.issues.some((i) => i.spaceId === hidden.id);
+    for (let n = 0; n < 60 && !has(); n++) await Bun.sleep(10);
+    expect(failed).toBeGreaterThan(1);
+    expect(has()).toBe(true);
+    store.stop();
+  });
+
+  test("a blocked issue names a blocker its relations list on a later page", async () => {
+    const server = new MockServer();
+    const blocked = [...server.db.items.values()].find((i) => server.db.relations.some((r) => r.type === "blocks" && r.to === i.id))!;
+    const other = [...server.db.items.values()].find((i) => i.id !== blocked.id && i.kind === "issue" && i.space === blocked.space)!;
+    await call(server, "obj_put", { type: "relation", item: blocked.id, to: other.id, relation: "related" });
+    const paged = wrap(server, async (c, real) => {
+      const out = await real(c);
+      return c.map((x, k) => {
+        const r = out[k]! as { result?: { records: { relation: string }[]; cursor: string | null } };
+        if (x.method !== "obj_records" || x.params.type !== "relation" || !r.result) return out[k]!;
+        const list = [...r.result.records].sort((a, b) => Number(a.relation === "blocked_by") - Number(b.relation === "blocked_by"));
+        const at = Number(x.params.cursor ?? 0);
+        return { result: { ...r.result, records: list.slice(at, at + 1), cursor: at + 1 < list.length ? String(at + 1) : null } };
+      });
+    });
+    const store = new Store(createRpcSource(paged));
+    await store.start();
+    const expected = server.db.relations.filter((r) => r.type === "blocks" && r.to === blocked.id).map((r) => server.db.items.get(r.from)!.short_id);
+    expect(store.index.issue.get(blocked.id)!.blockedBy?.sort()).toEqual(expected.sort());
+  });
+
+  test("an archived saved view stays out of the list on load and on reconciliation", async () => {
+    const server = new MockServer();
+    const archived = { ...server.db.views[0]!, id: "viw_archived", name: "Gone", owner: server.db.me, archived_at: "2026-12-01T00:00:00Z" };
+    const withArchived = {
+      ...wrap(server, async (c, real) => {
+        const out = await real(c);
+        return c.map((x, k) => {
+          const r = out[k]! as { result?: { records: unknown[] } };
+          if (x.method !== "obj_records" || x.params.type !== "view" || !r.result) return out[k]!;
+          return { result: { ...r.result, records: [...r.result.records, { ...archived, space: x.params.space ?? null }] } };
+        });
+      }),
+      bootstrap: async () => {
+        const boot = await server.bootstrap();
+        return { ...boot, views: [...boot.views, { ...archived, space: null }] };
+      },
+    };
+    const store = new Store(createRpcSource(withArchived));
+    await store.start();
+    expect(store.index.ws.views.some((v) => v.id === archived.id)).toBe(false);
+    const hidden = server.db.spaces.splice(2, 1)[0]!;
+    server.db.spaces.push(hidden);
+    await call(server, "obj_put", { type: "state", space: server.db.spaces[0]!.address, name: "Parked", category: "backlog" });
+    await Bun.sleep(100);
+    expect(store.index.ws.views.some((v) => v.id === archived.id)).toBe(false);
+    await store.reload();
+    expect(store.index.ws.views.some((v) => v.id === archived.id)).toBe(false);
+  });
+
+  test("an open stream still drops a space the member lost, though no event says so", async () => {
+    const server = new MockServer();
+    const store = new Store(createRpcSource(server, { spacesMs: 20 }));
+    await store.start();
+    const lost = server.db.spaces[0]!;
+    expect(store.index.ws.issues.some((i) => i.spaceId === lost.id)).toBe(true);
+    server.db.spaces.splice(0, 1);
+    for (let n = 0; n < 60 && store.index.ws.spaces.some((s) => s.id === lost.id); n++) await Bun.sleep(10);
+    expect(store.index.ws.spaces.some((s) => s.id === lost.id)).toBe(false);
+    expect(store.index.ws.issues.some((i) => i.spaceId === lost.id)).toBe(false);
+    store.stop();
+  });
+
+  test("a server whose objPageMax is below the default page still loads, every listing asking within it", async () => {
+    const server = new MockServer();
+    const over: string[] = [];
+    const small = {
+      bootstrap: async () => ({ ...(await server.bootstrap()), limits: { objPageMax: 20, objBatchOps: 100, objFilterNodes: 64 } }),
+      events: (l: Parameters<MockServer["events"]>[0]) => server.events(l),
+      batch: (c: Parameters<MockServer["batch"]>[0]) => {
+        const paged = ["obj_items", "obj_records", "obj_inbox"];
+        const bad = c.map((x) => paged.includes(x.method) && !(typeof x.params.limit === "number" && x.params.limit <= 20));
+        for (const [n, x] of c.entries()) if (bad[n]) over.push(`${x.method} ${String(x.params.type ?? "")}`);
+        return server
+          .batch(c)
+          .then((rs) => rs.map((r, n) => (bad[n] ? { error: { code: -32602, message: "limit is 1 to 20", data: { code: "invalid_params" } } } : r)));
+      },
+    };
+    const store = new Store(createRpcSource(small));
+    await store.start();
+    expect(over).toEqual([]);
+    expect(store.index.ws.milestones.length).toBe(server.db.milestones.length);
+    expect(store.index.ws.updates.length).toBe(server.db.updates.length);
+    await store.loadDetail(store.index.ws.issues[0]!.id);
+    expect(over).toEqual([]);
+  });
+
+  test("polling drops a space the member lost and keeps following the others", async () => {
+    const server = new MockServer();
+    const quiet = wrap(server, undefined, (l) => {
+      queueMicrotask(() => l({ type: "closed" }));
+      return () => {};
+    });
+    const store = new Store(createRpcSource(quiet, { pollMs: 20 }));
+    await store.start();
+    const lost = server.db.spaces[0]!;
+    server.db.spaces.splice(0, 1);
+    const issue = store.index.ws.issues.find((i) => i.spaceId === server.db.spaces[1]!.id)!;
+    await call(server, "obj_update", { item: issue.id, set: { title: "seen past a lost space" } });
+    for (let k = 0; k < 60 && store.index.issue.get(issue.id)!.title !== "seen past a lost space"; k++) await Bun.sleep(10);
+    expect(store.index.issue.get(issue.id)!.title).toBe("seen past a lost space");
+    expect(store.index.ws.spaces.some((s) => s.id === lost.id)).toBe(false);
+    expect(store.index.ws.issues.some((i) => i.spaceId === lost.id)).toBe(false);
+    store.stop();
+  });
+
+  test("chat reads follow the server's next past a held turn and read every page", async () => {
+    const server = new MockServer();
+    const msg = (seq: number) => ({ seq, from: "chat" as const, by: "x", text: `m${seq}`, at: "t" });
+    const asked: number[] = [];
+    let released = false;
+    const paged = wrap(server, async (c, real) => {
+      const out = await real(c);
+      return c.map((x, k) => {
+        if (x.method !== "obj_chat_messages") return out[k]!;
+        const after = Number(x.params.after ?? 0);
+        asked.push(after);
+        const all = [...Array.from({ length: 10 }, (_, n) => msg(n + 1)), ...(released ? [msg(11)] : []), msg(12)];
+        const page = all.filter((m) => m.seq > after).slice(0, 4);
+        const shown = released ? page : page.filter((m) => m.seq < 11);
+        return { result: { messages: page, next: shown.at(-1)?.seq ?? after, state: "ready" } };
+      });
+    });
+    const store = new Store(createRpcSource(paged));
+    await store.start();
+    await store.loadChat("chat_x");
+    expect(store.chatMessages("chat_x").map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]);
+    released = true;
+    asked.length = 0;
+    await store.loadChat("chat_x");
+    expect(store.chatMessages("chat_x").map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  });
+
+  test("every listing asks for at most the server's objPageMax", async () => {
+    const server = new MockServer({ issues: 120 });
+    const limits: number[] = [];
+    const boot = server.bootstrap.bind(server);
+    const small = {
+      ...wrap(server, async (c, real) => {
+        for (const x of c) if (typeof x.params.limit === "number" && x.method !== "obj_events") limits.push(x.params.limit);
+        return real(c);
+      }),
+      bootstrap: async () => ({ ...(await boot()), limits: { objPageMax: 50, objBatchOps: 100 } }),
+    };
+    const store = new Store(createRpcSource(small));
+    await store.start();
+    expect(limits.length).toBeGreaterThan(0);
+    expect(Math.max(...limits)).toBe(50);
+    expect(store.index.ws.issues.length).toBe(160);
   });
 });

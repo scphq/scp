@@ -4,7 +4,7 @@ import { CLI_NAME, type Claim, type EndpointView, parsePolicy, PROTOCOL, RelayEr
 import { MACHINE_NAME } from "@scp-dev/hub"
 import { type BridgeConfig, relaySocketUrl, thisHostname } from "@scp-dev/broker"
 import { activeRelay, checkRelayUrl, configDir, relayCredential, writePrivateJson } from "./relay"
-import { RelayUsage } from "./common"
+import { objPageMax, RelayUsage } from "./common"
 import { note, printTable } from "./term"
 
 type Env = Record<string, string | undefined>
@@ -125,14 +125,14 @@ export async function openCloud(options: {
   claim?: Claim
   tty: boolean
   observe?: boolean
-}): Promise<{ client: CloudRelayClient; me: EndpointView | null; where: string; capabilities?: string[] | undefined }> {
+}): Promise<{ client: CloudRelayClient; me: EndpointView | null; where: string; capabilities?: string[] | undefined; objPageMax: number }> {
   const machine = machineName(options.machine)
   const { url } = activeRelay()
   const { token, problem } = relayCredential(process.env, url)
   if (!token) throw new CloudUsage(problem!)
   const client = await CloudRelayClient.connect(url, token)
   try {
-    const hello = await client.request<{ account: string; endpoint?: EndpointView; capabilities?: string[] }>(
+    const hello = await client.request<{ account: string; endpoint?: EndpointView; capabilities?: string[]; limits?: Record<string, unknown> }>(
       "hello",
       options.handle
         ? { protocol: PROTOCOL, machine, claim: options.claim }
@@ -140,7 +140,13 @@ export async function openCloud(options: {
           ? { protocol: PROTOCOL, observe: true, machine }
           : { protocol: PROTOCOL, machine, human: true, tty: options.tty },
     )
-    return { client, me: hello.endpoint ?? null, where: `the relay at ${url}, account ${hello.account}, machine ${machine}`, capabilities: hello.capabilities }
+    return {
+      client,
+      me: hello.endpoint ?? null,
+      where: `the relay at ${url}, account ${hello.account}, machine ${machine}`,
+      capabilities: hello.capabilities,
+      objPageMax: objPageMax(hello.limits),
+    }
   } catch (error) {
     client.close()
     throw error

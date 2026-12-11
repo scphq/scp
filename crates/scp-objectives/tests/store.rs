@@ -1067,6 +1067,139 @@ async fn postgres_decodes_values_like_sqlite() {
 
 const CANCEL_TABLE: &str = "CREATE TABLE IF NOT EXISTS cancel_t (tag TEXT NOT NULL)";
 const CANCEL_INSERT: &str = "INSERT INTO cancel_t (tag) VALUES (?)";
+/// A write inside a read commits in a transaction of its own: it stays when the read then fails, a refused write rolls
+/// back alone, and work dropped before it ends leaves nothing.
+async fn writes_inside_a_read(sql: &dyn ObjSql) {
+    sql.all("CREATE TABLE t_rd (n BIGINT NOT NULL)", &[])
+        .await
+        .unwrap();
+    let insert = "INSERT INTO t_rd (n) VALUES (?)";
+    let failed = sql
+        .read(Box::pin(async move {
+            sql.transaction(Box::pin(async move {
+                sql.all(insert, &[i(1)]).await?;
+                Ok(Value::Null)
+            }))
+            .await?;
+            sql.all("SELECT n FROM t_rd", &[]).await?;
+            Err::<Value, _>(RelayError::new(ErrorCode::InvalidParams, "after"))
+        }))
+        .await;
+    assert_eq!(failed.unwrap_err().message, "after");
+    let seen = sql
+        .read(Box::pin(async move {
+            let refused = sql
+                .transaction(Box::pin(async move {
+                    sql.all(insert, &[i(2)]).await?;
+                    Err::<Value, _>(RelayError::new(ErrorCode::InvalidParams, "no"))
+                }))
+                .await;
+            assert_eq!(refused.unwrap_err().message, "no");
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(100),
+                sql.transaction(Box::pin(async move {
+                    sql.all(insert, &[i(3)]).await?;
+                    std::future::pending::<()>().await;
+                    Ok(Value::Null)
+                })),
+            )
+            .await;
+            assert!(dropped.is_err());
+            Ok(Value::from(sql.all("SELECT n FROM t_rd", &[]).await?.len()))
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen, Value::from(1));
+    let ns: Vec<i64> = sql
+        .all("SELECT n FROM t_rd ORDER BY n", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.int("n").unwrap())
+        .collect();
+    assert_eq!(ns, [1]);
+    for n in 1..100 {
+        let row = 100 + n as i64;
+        let finished = sql
+            .read(Box::pin(async move {
+                let done = cut(
+                    n,
+                    sql.transaction(Box::pin(async move {
+                        sql.all(insert, &[i(row)]).await?;
+                        Ok(Value::Null)
+                    })),
+                )
+                .await;
+                sql.all("SELECT n FROM t_rd", &[]).await?;
+                Ok(Value::from(done.is_some()))
+            }))
+            .await
+            .unwrap();
+        let kept = sql
+            .all("SELECT n FROM t_rd WHERE n = ?", &[i(row)])
+            .await
+            .unwrap()
+            .len();
+        if finished.as_bool() == Some(true) {
+            assert_eq!(kept, 1, "a write that finished at poll {n} is kept");
+            break;
+        }
+    }
+    let nested = sql
+        .read(Box::pin(async move {
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(100),
+                sql.transaction(Box::pin(async move {
+                    sql.transaction(Box::pin(async move {
+                        sql.all(insert, &[i(4)]).await?;
+                        std::future::pending::<()>().await;
+                        Ok(Value::Null)
+                    }))
+                    .await
+                })),
+            )
+            .await;
+            assert!(dropped.is_err());
+            Ok(Value::from(
+                sql.all("SELECT n FROM t_rd WHERE n = 4", &[]).await?.len(),
+            ))
+        }))
+        .await
+        .unwrap();
+    assert_eq!(nested, Value::from(0));
+    for _ in 0..2 {
+        sql.read(Box::pin(async move {
+            sql.all("SELECT n FROM t_rd", &[]).await?;
+            Ok(Value::Null)
+        }))
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sqlite_writes_inside_a_read_commit_on_their_own() {
+    let memory = SqliteObjStore::open(":memory:").await.unwrap();
+    writes_inside_a_read(&memory).await;
+    let dir = std::env::temp_dir().join(format!("objt-read-write-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = SqliteObjStore::open(dir.join("obj.db").to_str().unwrap())
+        .await
+        .unwrap();
+    writes_inside_a_read(&file).await;
+    file.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn postgres_writes_inside_a_read_commit_on_their_own() {
+    let Some(pg) = pg("read_write").await else {
+        return;
+    };
+    writes_inside_a_read(&pg).await;
+    pg.close().await;
+}
+
 const LOCK_KEY: i64 = 0x6f62_6a5f_7478;
 
 /// Polls `fut` until it is ready or has been pending `n` times, then drops it.

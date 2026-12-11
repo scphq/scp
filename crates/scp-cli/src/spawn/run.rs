@@ -517,6 +517,7 @@ impl Worker<'_> {
                 .env
                 .get("SCP_OBJECTIVES_FLEET")
                 .is_none_or(|v| v != "0");
+        let page_max = opened.obj_page_max;
         let client = self.spawn.local(opened)?;
         let code = i64::from(exit.code.min(255));
         let output = exit.output.clone();
@@ -570,6 +571,7 @@ impl Worker<'_> {
                         output,
                         random_uuid(),
                         known.as_deref(),
+                        page_max,
                     )
                     .await
                 },

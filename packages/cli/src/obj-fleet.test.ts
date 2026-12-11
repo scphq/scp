@@ -116,3 +116,33 @@ describe("the fleet mapping against the reference objectives engine", () => {
     expect(after.comments.records).toHaveLength(2)
   })
 })
+
+describe("links a hand-back names again", () => {
+  test("keep the title and meta the item's link already has", async () => {
+    const home = objHome()
+    await home.human.spaceCreate({ slug: "scp", key: "SCP" })
+    const issue = await home.human.create({ space: "scp", kind: "issue", title: "fix it" })
+    const url = "https://github.com/a/b/pull/9"
+    await home.human.put("link", { item: issue.id, url, kind: "pr", title: "the fix", meta: { imported: "ledger.md", number: 9 } })
+    const worker = home.core.claim({ handle: "w", harness: "codex" }).endpoint
+    const exited = { endpoint: { id: worker.id, address: worker.address, objective: { item: issue.id } } }
+    expect(await fleetHandback(home.human, exited, 0, `opened ${url} and https://github.com/a/b/pull/10`, () => "c1")).toBe(issue.id)
+    const links = (await home.human.records("link", { item: issue.id }, { limit: 200 })).records as unknown as {
+      url: string
+      title: string
+      meta: Record<string, unknown>
+    }[]
+    expect(links.find((link) => link.url === url)).toMatchObject({ title: "the fix", meta: { imported: "ledger.md", number: 9 } })
+    expect(links.map((link) => link.url).sort()).toEqual(["https://github.com/a/b/pull/10", url])
+  })
+
+  test("are read in pages within a home's lower objPageMax", async () => {
+    const home = objHome({ objPageMax: 50 })
+    await home.human.spaceCreate({ slug: "scp", key: "SCP" })
+    const issue = await home.human.create({ space: "scp", kind: "issue", title: "fix it" })
+    const worker = home.core.claim({ handle: "w", harness: "codex" }).endpoint
+    const exited = { endpoint: { id: worker.id, address: worker.address, objective: { item: issue.id } } }
+    expect(await fleetHandback(home.human, exited, 0, "opened https://github.com/a/b/pull/10", () => "c1", undefined, 50)).toBe(issue.id)
+    expect((await home.human.get(issue.id)).state).toBe("in_review")
+  })
+})

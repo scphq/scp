@@ -94,7 +94,7 @@ import { findSecret, redactSecrets } from "./scrub"
 import { one, type Sql, type SqlValue } from "./sql"
 import { utf8Bytes } from "./utf8"
 import { isTopicAddress, narrowsAccess, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
-import type { ObjCaller, ObjEvent, ObjPrincipalView } from "./obj-types"
+import type { ObjCaller, ObjEvent, ObjLimits, ObjPrincipalView } from "./obj-types"
 import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
 
 const GENERIC_SQL = `harness IN (${[...GENERIC_HARNESSES].map((h) => `'${h}'`).join(", ")})`
@@ -1537,7 +1537,10 @@ export class RelayCore {
             row = undefined
             settled = true
           }
-        } else if (
+        }
+        if (
+          held &&
+          !settled &&
           held.kind === "agent" &&
           held.connections === 0 &&
           !revivable(held) &&
@@ -1622,7 +1625,10 @@ export class RelayCore {
         row = held
         joined = true
         live = presenceOf(held, now) !== "offline"
-      } else if (
+      }
+      if (
+        held &&
+        !row &&
         held.kind === "agent" &&
         held.connections === 0 &&
         !revivable(held) &&
@@ -3643,6 +3649,7 @@ export class RelayCore {
     now: number,
     addressed: string[],
     about: { topic?: string } = {},
+    objectives = false,
   ): { thread: string; hop: number } {
     const from = sender.id
     const thread = parent?.thread ?? requestedThread ?? newId("thr", now)
@@ -3665,7 +3672,8 @@ export class RelayCore {
       )
     }
     const inThread = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM messages WHERE thread = ?`, thread)!.n
-    if (inThread > 0 && !parent && !this.member(thread, from)) throw new RelayError("not_found", `no thread ${thread} to continue`)
+    if (inThread > 0 && !parent && !(objectives && (thread.startsWith("obj:") || thread.startsWith("chat:"))) && !this.member(thread, from))
+      throw new RelayError("not_found", `no thread ${thread} to continue`)
     if (inThread >= this.rates.threadMax)
       throw this.refuse(from, "loop_guard", `thread ${thread} reached ${this.rates.threadMax} messages`, undefined, {
         to: addressed,
@@ -3733,7 +3741,7 @@ export class RelayCore {
     return { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments }
   }
 
-  send(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self" } = {}): SendResult {
+  send(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean } = {}): SendResult {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
 
@@ -3816,7 +3824,7 @@ export class RelayCore {
       }
     }
     const addressed = [...recipients.map((row) => this.address(row)), ...pending.map((p) => p.address)]
-    const { thread, hop } = this.chain(sender, senderTty, parent, requestedThread, now, addressed)
+    const { thread, hop } = this.chain(sender, senderTty, parent, requestedThread, now, addressed, {}, origin.objectives === true)
 
     for (const recipient of recipients) {
       const refusal = this.recipientRefusal(sender, recipient, kind, parent, now)
@@ -4938,12 +4946,21 @@ export class RelayCore {
     this.settleRevived(now)
     this.retireEndpoints(now)
     this.objectives.sweepChats()
-    this.sql.all(
-      `DELETE FROM endpoints WHERE kind = 'agent' AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
-       AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL)
-       AND id NOT IN (SELECT spawner FROM spawn_via) AND NOT (${this.purgeKeeps()})`,
-      now - LIMITS.handleBoundS * 1000,
-    )
+    const unreferenced = this.sql
+      .all<{ id: string }>(
+        `SELECT id FROM endpoints WHERE kind = 'agent' AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
+         AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL)
+         AND id NOT IN (SELECT spawner FROM spawn_via) AND NOT (${this.purgeKeeps()})`,
+        now - LIMITS.handleBoundS * 1000,
+      )
+      .map((r) => r.id)
+    for (let i = 0; i < unreferenced.length; i += 50) {
+      const chunk = unreferenced.slice(i, i + 50)
+      this.tx(() => {
+        for (const id of chunk) this.objRelease(id)
+        this.sql.all(`DELETE FROM endpoints WHERE id IN (${chunk.map(() => "?").join(", ")})`, ...chunk)
+      })
+    }
     this.sql.all(`DELETE FROM audit WHERE at <= ${SQL_NOW_MS} - ${LIMITS.auditKeepS * 1000}`)
     this.sql.all(
       `DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE event IN (${NOISE_SQL}) AND at <= ${SQL_NOW_MS} - ${NOISE_KEEP_S * 1000} LIMIT ${NOISE_PRUNE_ROWS})`,
@@ -5793,7 +5810,8 @@ export class RelayCore {
     if (p.spawn !== undefined && typeof p.spawn !== "boolean") throw new RelayError("invalid_params", "spawn is true or false")
     if (p.no_push !== undefined && typeof p.no_push !== "boolean") throw new RelayError("invalid_params", "no_push is true or false")
     if (p.prompt !== undefined && typeof p.prompt !== "string") throw new RelayError("invalid_params", "prompt is a string")
-    const objective = this.objectiveParam(p.objective)
+    const asked = this.objectiveParam(p.objective)
+    const objective = actor.kind === "endpoint" && actor.auth === "lineage" && asked !== "false" ? null : asked
     const digested = p.peek === "local" && p.prompt ? digestText(p.prompt) : ""
     const prompt = digested.trim() ? digested : null
     const expanded = expandRules(this.ruleParams(p), this.defaults().symmetric)
@@ -8390,8 +8408,13 @@ export class RelayCore {
 
   /** this core's objectives engine: local spaces on a broker, the org's on a hub */
   get objectives(): Objectives {
-    if (!this.objEngine) this.objEngine = new Objectives(this.sql, this.tx, this.objHost())
+    if (!this.objEngine) this.objEngine = new Objectives(this.sql, this.tx, this.objHost(), this.objLimits())
     return this.objEngine
+  }
+
+  /** the objectives limits this host configured over the defaults */
+  protected objLimits(): Partial<ObjLimits> {
+    return {}
   }
 
   /** what objectives renders as its home: `local` on a broker, the account handle on a hub */
@@ -8424,12 +8447,17 @@ export class RelayCore {
   }
 
   protected objResolve(input: string): string | null {
-    return this.lookup(input)?.id ?? null
+    return this.byId(input)?.id ?? this.lookup(input)?.id ?? null
   }
 
   /** whether a principal is a steward of the home: here the human */
   protected objSteward(principal: string): boolean {
     return this.byId(principal)?.kind === "human"
+  }
+
+  /** the spawn ancestors objectives passes a tree member's role down from (SPEC 21.6) */
+  protected objAncestors(row: EndpointRow): string[] {
+    return this.ancestorsOf(row)
   }
 
   protected objMyAgents(_caller: ObjCaller): string[] | "all" {
@@ -8446,7 +8474,7 @@ export class RelayCore {
       resolve: (input) => this.objResolve(input),
       ancestors: (ep) => {
         const row = this.byId(ep)
-        return row ? this.ancestorsOf(row) : []
+        return row ? this.objAncestors(row) : []
       },
       authority: (a, b) => {
         const w = this.byId(a)
@@ -8670,7 +8698,7 @@ export class RelayCore {
    * instead of to the local engine
    */
   objExternal: {
-    mapGrant(d: { granter: string; endpoint: string; objective: unknown; title: string }): void
+    mapGrant(d: { granter: string; endpoint: string; objective: unknown; title: string; granter_item?: string }): void
     release(agent: string, parent: string | null): void
     answered(message: string, from: string, body: string): void
   } | null = null
@@ -8695,16 +8723,23 @@ export class RelayCore {
     this.sql.all(`DELETE FROM obj_host_jobs WHERE kind = ? AND json_extract(payload, '$.caller') = ? AND json_extract(payload, '$.key') = ?`, kind, caller, key)
   }
 
+  /** whether an ask's `obj_ask_sent` waits for a retry: its answer goes to the provider only after it */
+  objAskRegistering(message: string): boolean {
+    this.objHostTable()
+    return !!one(this.sql, `SELECT 1 FROM obj_host_jobs WHERE kind = 'obj_ask_sent' AND json_extract(payload, '$.message') = ?`, message)
+  }
+
   /** whether a queued host call is still queued, not dropped by a newer one */
   objJobLive(id: number): boolean {
     return !!one(this.sql, `SELECT 1 FROM obj_host_jobs WHERE id = ?`, id)
   }
 
+  /** the due host calls, oldest first, answers after the rest so the registrations they wait for always run first */
   objJobsDue(limit = 50): { id: number; kind: string; payload: unknown; attempts: number }[] {
     this.objHostTable()
     return this.sql
       .all<{ id: number; kind: string; payload: string; attempts: number }>(
-        `SELECT id, kind, payload, attempts FROM obj_host_jobs WHERE next_at <= ? ORDER BY id LIMIT ?`,
+        `SELECT id, kind, payload, attempts FROM obj_host_jobs WHERE next_at <= ? ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?`,
         this.now(),
         limit,
       )
@@ -8796,7 +8831,10 @@ export class RelayCore {
    * the principals an external provider needs to enforce section 21.6 (Appendix I, principals): this host's endpoints with their spawn parent,
    * tree, groups and the trees and groups they administer, presence and wake state
    */
-  /** changes when the principal records may have: an endpoint came, went, moved or was renamed, or a group membership or an admin grant changed */
+  /**
+   * changes when the principal records may have: an endpoint came, went, moved or was renamed, its harness session moved, or a group membership
+   * or an admin grant changed
+   */
   objPrincipalStamp(): string {
     const row = one<{ n: number; at: number | null; g: number; a: number; ids: string | null }>(
       this.sql,
@@ -8805,10 +8843,11 @@ export class RelayCore {
               (SELECT group_concat(name || '=' || COALESCE(id, ''), ',') FROM groups) AS ids`,
     )
     const shape = this.sql
-      .all<{ id: string; handle: string; parent_ep: string | null; tree: string | null }>(
-        `SELECT id, handle, parent_ep, tree FROM endpoints WHERE kind IN ('agent', 'human') ORDER BY id`,
+      .all<{ id: string; handle: string; parent_ep: string | null; tree: string | null; session: string | null }>(
+        `SELECT id, handle, parent_ep, tree, json_array(harness, harness_session, harness_transcript, cwd, wake_ref) AS session
+         FROM endpoints WHERE kind IN ('agent', 'human') ORDER BY id`,
       )
-      .map((r) => `${r.id}/${r.handle}/${r.parent_ep ?? ""}/${r.tree ?? ""}`)
+      .map((r) => `${r.id}/${r.handle}/${r.parent_ep ?? ""}/${r.tree ?? ""}/${r.session ?? ""}`)
       .concat(
         this.sql
           .all<{ subject: string; scope_kind: string; scope: string; scope_id: string | null }>(
@@ -8918,22 +8957,33 @@ export class RelayCore {
       return
     }
     if (spec === false) return
-    if (this.objExternal) {
+    const objective = spec
+    try {
+      const granter = this.byId(grant.issuer)
       const row = this.byId(endpoint)
-      this.objExternal.mapGrant({ granter: grant.issuer, endpoint, objective: spec, title: row?.title ?? row?.handle ?? "worker" })
-      return
-    }
-    const granter = this.byId(grant.issuer)
-    const row = this.byId(endpoint)
-    if (!granter || !row) return
-    const mapped = this.objectives.mapObjective(
-      granter.kind === "agent" ? { principal: granter.id, kind: "agent", steward: false } : { principal: this.humanId(), kind: "human", steward: true },
-      endpoint,
-      spec,
-      row.title ?? row.handle,
-      granter.objective ? (JSON.parse(granter.objective) as { item: string }).item : null,
-    )
-    if (mapped) this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ?`, JSON.stringify(mapped), endpoint)
+      const granterItem = granter?.objective ? (JSON.parse(granter.objective) as { item: string }).item : null
+      if (this.objExternal) {
+        this.objExternal.mapGrant({
+          granter: grant.issuer,
+          endpoint,
+          objective,
+          title: row?.title ?? row?.handle ?? "worker",
+          ...(granterItem ? { granter_item: granterItem } : {}),
+        })
+        return
+      }
+      if (!granter || !row) return
+      this.tx(() => {
+        const mapped = this.objectives.mapObjective(
+          granter.kind === "agent" ? { principal: granter.id, kind: "agent", steward: false } : { principal: this.humanId(), kind: "human", steward: true },
+          endpoint,
+          objective,
+          row.title ?? row.handle,
+          granterItem,
+        )
+        if (mapped) this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ?`, JSON.stringify(mapped), endpoint)
+      })
+    } catch {}
   }
 
   /** the objective a grant carries: `{item?, kind?, brief?}` or `false`, checked and stored as JSON */

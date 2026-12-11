@@ -186,7 +186,9 @@ pub trait ObjSql: Send + Sync {
     async fn transaction<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError>;
 
     /// Runs a read: a store shared by several engines reads in one snapshot, so a role check and the data it guards see
-    /// the same commits. A `transaction` inside it runs as a transaction of its own, which the snapshot does not see.
+    /// the same commits. A `transaction` inside it commits in a transaction of its own, whatever the read then returns.
+    /// PostgreSQL runs it on a second connection beside the snapshot; one SQLite connection ends the read's transaction
+    /// for it and reads on in a new one, which sees the write.
     async fn read<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
         work.await
     }

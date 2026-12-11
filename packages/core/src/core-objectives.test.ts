@@ -7,12 +7,13 @@ const HUMAN: ScopeActor = { kind: "human", tty: true }
 
 let db: Database
 
-function setup(failOn?: () => boolean) {
+function setup(failOn?: () => boolean, failObjective?: () => boolean) {
   db = new Database(":memory:")
   const core = new RelayCore(
     {
       all: <T>(query: string, ...params: (string | number | null)[]) => {
         if (failOn?.() && query.startsWith("INSERT INTO audit") && params.includes("scope_place")) throw new Error("disk full")
+        if (failObjective?.() && query.startsWith("UPDATE endpoints SET objective")) throw new Error("disk full")
         return db.query(query).all(...params) as T[]
       },
     },
@@ -34,6 +35,51 @@ test("a claim that rolls back takes back the objectives events its grant mapping
   fail = true
   expect(() => core.claim({ handle: "w", harness: "codex", grant: token } as never)).toThrow()
   expect(core.takeObjOutbox()).toEqual({ deliveries: [], events: [], chats: [] })
+})
+
+test("a grant mapping whose endpoint write fails maps nothing and the claim still succeeds", () => {
+  let fail = false
+  const core = setup(undefined, () => fail)
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  core.objCall(HUMAN, "obj_space_create", { slug: "scp", key: "SCP" })
+  core.objCall(HUMAN, "obj_space_member", { space: "scp", principal: "local/lead", role: "member", tree: true })
+  const lane = core.objCall(HUMAN, "obj_create", { space: "scp", kind: "project", title: "lane", agent: "local/lead" }) as { id: string }
+  core.takeObjOutbox()
+  const { token } = core.grant({ kind: "endpoint", id: lead, auth: "session" }, { name: "w", objective: { item: lane.id, kind: "issue" } })
+  fail = true
+  const w = core.claim({ handle: "w", harness: "codex", grant: token } as never).endpoint
+  fail = false
+  expect(w.objective).toBeUndefined()
+  expect((core.objCall(HUMAN, "obj_items", { space: "scp" }) as { items: { title: string }[] }).items.map((i) => i.title)).toEqual(["lane"])
+  expect(core.takeObjOutbox()).toEqual({ deliveries: [], events: [], chats: [] })
+})
+
+test("a grant mapping whose endpoint lookup fails maps nothing and the claim still succeeds", () => {
+  const core = setup()
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  core.objCall(HUMAN, "obj_space_create", { slug: "scp", key: "SCP" })
+  core.objCall(HUMAN, "obj_space_member", { space: "scp", principal: "local/lead", role: "member", tree: true })
+  const lane = core.objCall(HUMAN, "obj_create", { space: "scp", kind: "project", title: "lane", agent: "local/lead" }) as { id: string }
+  const { token } = core.grant({ kind: "endpoint", id: lead, auth: "session" }, { name: "w", objective: { item: lane.id, kind: "issue" } })
+  const hooks = core as unknown as { objMapGrant(grant: unknown, endpoint: string): void; byId(id: string): unknown }
+  const map = hooks.objMapGrant.bind(core)
+  const byId = hooks.byId.bind(core)
+  let mapping = false
+  hooks.objMapGrant = (grant, endpoint) => {
+    mapping = true
+    try {
+      map(grant, endpoint)
+    } finally {
+      mapping = false
+    }
+  }
+  hooks.byId = (id) => {
+    if (mapping) throw new Error("disk full")
+    return byId(id)
+  }
+  const w = core.claim({ handle: "w", harness: "codex", grant: token } as never).endpoint
+  expect(w.objective).toBeUndefined()
+  expect((core.objCall(HUMAN, "obj_items", { space: "scp" }) as { items: { title: string }[] }).items.map((i) => i.title)).toEqual(["lane"])
 })
 
 test("an endpoint shows its objective only while it works on the open item", () => {
@@ -71,6 +117,20 @@ test("a provider's frames are delivered once by id, a status frame skips the sco
   expect((db.query(`SELECT objective FROM endpoints WHERE id = ?`).get(lead) as { objective: string | null }).objective).not.toBeNull()
   core.objClearObjective("it_1", null)
   expect((db.query(`SELECT objective FROM endpoints WHERE id = ?`).get(lead) as { objective: string | null }).objective).toBeNull()
+})
+
+test("due provider jobs put answers after the rest, so registrations queued after many answers still run", () => {
+  const core = setup()
+  for (let i = 0; i < 60; i++) core.objJobAdd("obj_answered", { message: `msg_${i}`, reply: `r_${i}` }, 0)
+  for (let i = 0; i < 60; i++) core.objJobAdd("obj_ask_sent", { comment: `cmt_${i}`, message: `msg_${i}` }, 0)
+  const due = core.objJobsDue()
+  expect(due).toHaveLength(50)
+  expect(due.every((j) => j.kind === "obj_ask_sent")).toBe(true)
+  for (const job of due) core.objJobDone(job.id, false, 0)
+  expect(core.objJobsDue().map((j) => `${j.kind}:${(j.payload as { message: string }).message}`)).toEqual([
+    ...Array.from({ length: 10 }, (_, i) => `obj_ask_sent:msg_${50 + i}`),
+    ...Array.from({ length: 40 }, (_, i) => `obj_answered:msg_${i}`),
+  ])
 })
 
 test("provider jobs wait for their time, back off on a retry and go once done; the provider cursor persists", () => {

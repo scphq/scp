@@ -61,6 +61,14 @@ pub(super) struct RelayHost {
     pub failed: Arc<std::sync::atomic::AtomicBool>,
     /// milliseconds the engine's clock runs ahead of the relay's, for tests
     pub skew: std::sync::atomic::AtomicI64,
+    /// the account's members and machine bindings as the running call sees them, refreshed with the endpoints; none before the first
+    pub directory: std::sync::Mutex<Option<Arc<Directory>>>,
+}
+
+/// The account's members and the machines they bound.
+pub(super) struct Directory {
+    pub members: Vec<scp_relay_store::Member>,
+    pub machines: Vec<scp_relay_store::Machine>,
 }
 
 pub(super) fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -81,6 +89,53 @@ impl RelayHost {
 
     pub fn refresh(&self, rows: Vec<Endpoint>) {
         *locked(&self.rows) = Arc::new(rows);
+    }
+
+    pub fn refresh_directory(&self, directory: Directory) {
+        *locked(&self.directory) = Some(Arc::new(directory));
+    }
+
+    fn directory(&self) -> Option<Arc<Directory>> {
+        locked(&self.directory).clone()
+    }
+
+    /// A member principal as the account lists it now, with its current name and role; before the directory is read, as the hub
+    /// last noted it.
+    async fn listed(&self, id: &str) -> Option<MemberRow> {
+        let directory = self.directory().filter(|_| id != "mb_0");
+        let Some(directory) = directory else {
+            return self.member(id).await;
+        };
+        let member = id.strip_prefix("mb_")?;
+        directory
+            .members
+            .iter()
+            .find(|m| m.id == member)
+            .map(|m| MemberRow {
+                id: id.to_owned(),
+                name: m.name.clone(),
+                role: Some(super::obj::role_name(m.role).to_owned()),
+            })
+    }
+
+    /// A machine's human as the member who bound the machine (SPEC 21.1).
+    fn machine_member(&self, row: &Endpoint) -> Option<Option<String>> {
+        if row.kind != "human" || row.machine.is_empty() {
+            return None;
+        }
+        let directory = self.directory()?;
+        let actor = directory
+            .machines
+            .iter()
+            .find(|m| m.name == row.machine)
+            .map(|m| m.actor_id.clone());
+        Some(actor.and_then(|actor| {
+            directory
+                .members
+                .iter()
+                .any(|m| m.id == actor)
+                .then(|| format!("mb_{actor}"))
+        }))
     }
 
     /// Stages work in the objectives store: inside a change, in its transaction.
@@ -391,7 +446,7 @@ impl ObjHost for RelayHost {
 
     async fn principal(&self, id: &str) -> Option<ObjPrincipalView> {
         if id.starts_with("mb_") {
-            let row = self.member(id).await?;
+            let row = self.listed(id).await?;
             return Some(ObjPrincipalView {
                 id: id.to_owned(),
                 kind: ObjPrincipalKind::Member,
@@ -441,6 +496,15 @@ impl ObjHost for RelayHost {
     }
 
     async fn resolve(&self, input: &str) -> Option<String> {
+        if let Some(name) = input.strip_prefix("member:")
+            && let Some(directory) = self.directory()
+        {
+            return directory
+                .members
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| format!("mb_{}", m.id));
+        }
         if let Some(name) = input.strip_prefix("member:") {
             let rows = logged(
                 "resolve",
@@ -454,20 +518,41 @@ impl ObjHost for RelayHost {
             return rows.into_iter().next()?.str("id").ok();
         }
         if input.starts_with("mb_") {
-            return self.member(input).await.map(|m| m.id);
+            return self.listed(input).await.map(|m| m.id);
         }
-        if let Some(row) = self.by_id(input) {
-            return Some(row.id);
+        let row = self.by_id(input).or_else(|| self.lookup(input))?;
+        match self.machine_member(&row) {
+            Some(member) => member,
+            None => Some(row.id),
         }
-        self.lookup(input).map(|e| e.id)
     }
 
     async fn ancestors(&self, endpoint: &str) -> Vec<String> {
         let rows = self.rows();
-        rows.iter()
-            .find(|e| e.id == endpoint)
-            .map(|row| scope::ancestors(row, &rows))
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        let mut row = rows.iter().find(|e| e.id == endpoint);
+        while let Some(at) = row {
+            let mut up = scope::ancestors(at, &rows);
+            let top = up
+                .last()
+                .and_then(|id| rows.iter().find(|e| &e.id == id))
+                .unwrap_or(at);
+            if up.iter().any(|id| id == endpoint || out.contains(id)) {
+                break;
+            }
+            out.append(&mut up);
+            row = fields(top)["parent_addr"].as_str().and_then(|key| {
+                rows.iter()
+                    .find(|e| format!("{}/{}", e.machine, e.handle) == key)
+            });
+            if let Some(next) = row {
+                if next.id == endpoint || out.contains(&next.id) || out.len() > 512 {
+                    break;
+                }
+                out.push(next.id.clone());
+            }
+        }
+        out
     }
 
     async fn authority(&self, a: &str, b: &str) -> bool {
@@ -484,7 +569,7 @@ impl ObjHost for RelayHost {
     async fn steward(&self, principal: &str) -> bool {
         if principal.starts_with("mb_") {
             return self
-                .member(principal)
+                .listed(principal)
                 .await
                 .and_then(|m| m.role)
                 .is_some_and(|r| r == "owner" || r == "admin");
@@ -492,8 +577,43 @@ impl ObjHost for RelayHost {
         false
     }
 
-    async fn my_agents(&self, _caller: &ObjCaller) -> MyAgents {
-        MyAgents::All
+    /// A member's agents are those on the machines it bound, an agent's its spawn subtree.
+    async fn my_agents(&self, caller: &ObjCaller) -> MyAgents {
+        let rows = self.rows();
+        let agents = rows.iter().filter(|e| e.kind == "agent");
+        match caller.kind {
+            scp_objectives::types::ObjCallerKind::Agent => {
+                let mut mine = Vec::new();
+                for e in agents {
+                    if e.id == caller.principal
+                        || self.ancestors(&e.id).await.contains(&caller.principal)
+                    {
+                        mine.push(e.id.clone());
+                    }
+                }
+                MyAgents::Some(mine)
+            }
+            scp_objectives::types::ObjCallerKind::Member => {
+                let Some(directory) = self.directory() else {
+                    return MyAgents::All;
+                };
+                let actor = caller.principal.strip_prefix("mb_").unwrap_or_default();
+                let actor = if actor == "0" { "" } else { actor };
+                let machines: std::collections::HashSet<&str> = directory
+                    .machines
+                    .iter()
+                    .filter(|m| m.actor_id == actor)
+                    .map(|m| m.name.as_str())
+                    .collect();
+                MyAgents::Some(
+                    agents
+                        .filter(|e| machines.contains(e.machine.as_str()))
+                        .map(|e| e.id.clone())
+                        .collect(),
+                )
+            }
+            _ => MyAgents::All,
+        }
     }
 
     fn secret(&self, text: &str) -> Option<String> {

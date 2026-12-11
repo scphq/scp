@@ -77,8 +77,6 @@ pub const SORT_FIELDS: &[&str] = &[
 
 const MAX_DEPTH: usize = 8;
 
-pub const TERMS_MAX: usize = 2000;
-
 fn alias(name: &str) -> Option<&'static str> {
     match name {
         "ext" => Some("ext_key"),
@@ -469,38 +467,48 @@ pub fn parse_obj_query(text: &str) -> Result<ObjQuery, RelayError> {
                     break;
                 }
             }
-            let mut typed: Vec<Value> = value
+            let values: Vec<String> = value
                 .split(',')
                 .filter(|v| !v.is_empty())
-                .map(|v| scalar(&v.replace('"', "")))
-                .collect::<Result<_, _>>()?;
-            if typed.is_empty() {
+                .map(|v| v.replace('"', ""))
+                .collect();
+            if values.is_empty() {
                 return Err(invalid(format!("{head}: needs a value")));
             }
+            let mut typed: Vec<Value> = if field == "ext_key" {
+                values.iter().map(|v| Value::from(v.as_str())).collect()
+            } else {
+                values.iter().map(|v| scalar(v)).collect::<Result<_, _>>()?
+            };
             let set = field == "labels" || field == "members";
-            let pairs: Vec<Value> = typed
+            let pairs: Vec<Value> = values
                 .iter()
-                .filter(|v| v.as_str().is_some_and(external_pair))
-                .cloned()
+                .filter(|v| external_pair(v))
+                .map(|v| Value::from(v.as_str()))
                 .collect();
             if head == "ext" && op == ObjOp::Eq && !pairs.is_empty() {
-                let mut values: Vec<Value> = typed
+                let mut keys: Vec<Value> = values
                     .iter()
-                    .map(|v| Value::from(format!("key:{}", super::js_string(v))))
+                    .filter(|v| super::items::ext_key_ok(v))
+                    .map(|v| Value::from(format!("key:{v}")))
                     .collect();
-                values.extend(pairs);
-                cond("external", ObjOp::In, Some(Value::Array(values)))
+                keys.extend(pairs);
+                cond("external", ObjOp::In, Some(Value::Array(keys)))
             } else if typed.len() > 1 {
-                if op != ObjOp::Eq {
-                    return Err(invalid(format!(
-                        "{head}:{rest}: a comparison takes one value"
-                    )));
+                if op == ObjOp::Eq {
+                    cond(
+                        field,
+                        if set { ObjOp::HasAny } else { ObjOp::In },
+                        Some(Value::Array(typed)),
+                    )
+                } else {
+                    ObjFilter::Or {
+                        or: typed
+                            .into_iter()
+                            .map(|v| cond(field, op, Some(v)))
+                            .collect(),
+                    }
                 }
-                cond(
-                    field,
-                    if set { ObjOp::HasAny } else { ObjOp::In },
-                    Some(Value::Array(typed)),
-                )
             } else if set {
                 cond(field, ObjOp::Has, typed.pop())
             } else {
@@ -891,7 +899,7 @@ pub fn check_sort(sort: &Value) -> Result<Vec<ObjSort>, RelayError> {
 static WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{L}\p{N}]{2,}").expect("a valid pattern"));
 
-/// A text's search terms: lowercased word runs of at least 2 characters, deduplicated, capped.
+/// A text's search terms: lowercased word runs of at least 2 characters, deduplicated.
 pub fn terms_of(text: &str) -> Vec<String> {
     let norm: String = text.to_lowercase().nfkc().collect();
     let mut seen = HashSet::new();
@@ -900,9 +908,6 @@ pub fn terms_of(text: &str) -> Vec<String> {
         let term = super::js_slice(m.as_str(), 64);
         if seen.insert(term.clone()) {
             out.push(term);
-        }
-        if out.len() >= TERMS_MAX {
-            break;
         }
     }
     out

@@ -16,56 +16,29 @@ use crate::fleet::view::table;
 use crate::{Done, Fail, Host, term, usage};
 use scp_core::protocol::{CLI_NAME, revive_record};
 use scp_mcp::client::CallError;
-use scp_mcp::obj_client::with_objectives;
 use scp_mcp::ps::Env;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 const WAKE_PROMPT: &str = "You were woken by an SCP message: read it with relay_inbox.";
-const WAKE_CONTEXT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// reads an item's decision context from the broker as an observer, which reads every space and writes nothing
-async fn broker_obj_context(env: &Env, item: &str) -> Option<serde_json::Value> {
-    let dir = scp_mcp::client::relay_dir(env);
-    let client = scp_mcp::client::connect_or_start(&dir, None).await.ok()?;
-    let mut hello = serde_json::Map::new();
-    hello.insert("observe".into(), serde_json::Value::Bool(true));
-    let context = match client.hello(hello).await {
-        Ok(_) => {
-            let client = &client;
-            with_objectives(
-                |method, params| async move { client.request(&method, params).await },
-                |objectives| async move {
-                    let mut params = serde_json::Map::new();
-                    params.insert("item".into(), item.into());
-                    objectives.call_raw("obj_context", params).await.ok()
-                },
-            )
-            .await
-        }
-        Err(_) => None,
-    };
-    client.close();
-    context
-}
-
-/// the prompt a woken lane resumes with: for a wake about an objectives item (its thread `obj:<item>`), the item's context, its
-/// question and its last hand-back come with it, so the lane starts from the item; without one, or when the broker cannot say, the
-/// plain wake prompt
-pub async fn wake_prompt(env: &Env) -> String {
-    let Some(item) = env
+/// the prompt a woken lane resumes with: a wake about an objectives item (its thread `obj:<item>`) names the item, which the lane reads
+/// with its own rights, since the thread is the sender's to choose; any other wake gets the plain wake prompt
+pub fn wake_prompt(env: &Env) -> String {
+    let item = env
         .get("SCP_WAKE_THREAD")
         .and_then(|thread| thread.strip_prefix("obj:"))
-        .filter(|item| !item.is_empty())
-    else {
-        return WAKE_PROMPT.to_owned();
-    };
-    match tokio::time::timeout(WAKE_CONTEXT, broker_obj_context(env, item)).await {
-        Ok(Some(context)) => format!(
-            "{WAKE_PROMPT} The wake is about this item, as it stands:\n\n{}",
-            scp_mcp::objectives::obj_context_text(&context)
+        .filter(|item| {
+            (1..=128).contains(&item.len())
+                && item
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        });
+    match item {
+        Some(item) => format!(
+            "{WAKE_PROMPT} Its thread names objectives item {item}: read the item with the obj tool (action show)."
         ),
-        _ => WAKE_PROMPT.to_owned(),
+        None => WAKE_PROMPT.to_owned(),
     }
 }
 
@@ -658,7 +631,7 @@ async fn wake_run(env: &Env, host: &Host) -> i32 {
     if !directory || transcript_gone(env, &reference) {
         return decline("gone");
     }
-    let prompt = wake_prompt(env).await;
+    let prompt = wake_prompt(env);
     let mut args = vec!["--bg", "--resume", &reference];
     if let Some(name) = state.name().filter(|name| safe_name(name)) {
         args.extend(["--name", name]);

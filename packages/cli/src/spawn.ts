@@ -1440,6 +1440,7 @@ async function spawnExit(
           output,
           randomUUID,
           handedTo.get(token),
+          opened.objPageMax,
         )
           .then((item) => item && handedTo.set(token, item))
           .catch((error) => note(`${CLI_NAME} spawn: could not hand ${name} back onto its item: ${error instanceof Error ? error.message : String(error)}`))

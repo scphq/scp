@@ -30,6 +30,8 @@ export interface ReferenceProvider {
   dropHostAnswers: boolean;
   /** while set, the event stream answers no frames, as a stream that lags */
   holdFrames: boolean;
+  /** milliseconds a host call of each named method waits before the engine runs it */
+  hostDelays: Record<string, number>;
   stop(): void;
 }
 
@@ -111,7 +113,9 @@ export function startReferenceProvider(options: { port?: number; secret: string;
     },
     emit: (e) => {
       const readers = [...principals.keys()].filter((id) => engine.sees(callerOf(id), e.space));
-      const state = e.item ? (db.query("SELECT state_cat FROM obj_items WHERE id = ?").get(e.item) as { state_cat: string } | null) : null;
+      const state = e.item
+        ? (db.query("SELECT state_cat, archived_at FROM obj_items WHERE id = ?").get(e.item) as { state_cat: string; archived_at: number | null } | null)
+        : null;
       const groups = new Map<string, { event: typeof e.event; readers: string[] }>();
       for (const id of readers) {
         const event = engine.eventFor(callerOf(id), e.event);
@@ -128,7 +132,15 @@ export function startReferenceProvider(options: { port?: number; secret: string;
           seq: e.seq,
           event: group.event,
           readers: group.readers,
-          ...(state ? { item: { id: e.item, state_category: state.state_cat } as never } : {}),
+          ...(state
+            ? {
+                item: {
+                  id: e.item,
+                  state_category: state.state_cat,
+                  archived_at: state.archived_at === null ? null : new Date(state.archived_at).toISOString(),
+                } as never,
+              }
+            : {}),
         });
     },
     startChat: (c) =>
@@ -158,6 +170,7 @@ export function startReferenceProvider(options: { port?: number; secret: string;
   );
   engine.migrate();
   const control = { failPrincipals: false, failHostCalls: false, dropHostAnswers: false, holdFrames: false };
+  const hostDelays: Record<string, number> = {};
   const sweeper = setInterval(() => engine.sweepChats(), 60_000);
   sweeper.unref?.();
   const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -223,6 +236,8 @@ export function startReferenceProvider(options: { port?: number; secret: string;
         steward: caller.steward,
         ...(caller.read_only ? { readOnly: true } : {}),
       };
+      const delay = caller.principal === "system" ? hostDelays[String(body.method)] : undefined;
+      if (delay) await new Promise((r) => setTimeout(r, delay));
       try {
         const { wait_s: _, ...params } = (body.params ?? {}) as Record<string, unknown>;
         const result = engine.call(asked, String(body.method), params);
@@ -242,6 +257,7 @@ export function startReferenceProvider(options: { port?: number; secret: string;
     url: `http://127.0.0.1:${server.port}`,
     secret: options.secret,
     sweep: () => engine.sweepChats(),
+    hostDelays,
     get failPrincipals() {
       return control.failPrincipals;
     },

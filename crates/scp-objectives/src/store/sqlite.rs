@@ -125,6 +125,8 @@ async fn recover(conn: &mut Conn) -> Result<(), RelayError> {
 
 tokio::task_local! {
     static IN_TX: usize;
+    /// set inside [`ObjSql::read`]: its transaction only reads
+    static IN_READ: usize;
 }
 
 pub(crate) fn query<'a>(
@@ -206,6 +208,10 @@ impl SqliteObjStore {
         IN_TX.try_with(|k| *k == self.key()).unwrap_or(false)
     }
 
+    fn reading(&self) -> bool {
+        IN_READ.try_with(|k| *k == self.key()).unwrap_or(false)
+    }
+
     /// Runs a savepoint statement unprepared: each savepoint has a name of its own, which would otherwise push the
     /// engine's statements out of the statement cache.
     async fn exec(&self, statement: &str) -> Result<(), RelayError> {
@@ -233,6 +239,66 @@ impl SqliteObjStore {
         }
         self.exec(&format!("RELEASE {name}")).await?;
         pending.name = None;
+        out
+    }
+
+    /// A write inside a read, committed in a transaction of its own as a store with a connection beside the read's would.
+    /// The read only read, so its transaction ends first; the write runs in a savepoint of its own `BEGIN IMMEDIATE` that
+    /// stays pending until its `COMMIT` returned, so a write dropped at any point is rolled back before the read's next
+    /// statement; the read then goes on in a new transaction.
+    async fn beside_read(&self, work: TxWork<'_>) -> Result<Value, RelayError> {
+        {
+            let mut conn = self.shared.conn.lock().await;
+            settle(&self.shared, &mut conn).await?;
+            sqlx::query("COMMIT")
+                .execute(&mut conn.raw)
+                .await
+                .map_err(storage)?;
+            if let Err(e) = sqlx::query("BEGIN IMMEDIATE").execute(&mut conn.raw).await {
+                sqlx::query("BEGIN DEFERRED")
+                    .execute(&mut conn.raw)
+                    .await
+                    .map_err(storage)?;
+                return Err(storage(e));
+            }
+        }
+        let name = format!("obj_sp{}", SAVEPOINTS.fetch_add(1, Ordering::Relaxed));
+        self.exec(&format!("SAVEPOINT {name}")).await?;
+        let mut pending = Pending {
+            shared: &self.shared,
+            name: Some(name.clone()),
+        };
+        let out = IN_READ.scope(0, work).await;
+        let mut conn = self.shared.conn.lock().await;
+        let mut ended = settle(&self.shared, &mut conn).await;
+        if ended.is_ok() && out.is_err() {
+            ended = sqlx::query(&format!("ROLLBACK TO {name}"))
+                .persistent(false)
+                .execute(&mut conn.raw)
+                .await
+                .map(|_| ())
+                .map_err(storage);
+        }
+        if ended.is_ok() {
+            ended = sqlx::query("COMMIT")
+                .execute(&mut conn.raw)
+                .await
+                .map(|_| ())
+                .map_err(storage);
+        }
+        let out = match ended {
+            Ok(()) => out,
+            Err(e) => {
+                recover(&mut conn).await?;
+                Err(e)
+            }
+        };
+        pending.name = None;
+        conn.dirty = true;
+        sqlx::query("BEGIN DEFERRED")
+            .execute(&mut conn.raw)
+            .await
+            .map_err(storage)?;
         out
     }
 
@@ -272,6 +338,9 @@ impl ObjSql for SqliteObjStore {
     }
 
     async fn transaction<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
+        if self.reading() {
+            return self.beside_read(work).await;
+        }
         if self.inside() {
             return self.savepoint(work).await;
         }
@@ -333,7 +402,9 @@ impl ObjSql for SqliteObjStore {
                 .await
                 .map_err(storage)?;
         }
-        let out = IN_TX.scope(self.key(), work).await;
+        let out = IN_TX
+            .scope(self.key(), IN_READ.scope(self.key(), work))
+            .await;
         let mut conn = self.shared.conn.lock().await;
         if out.is_err() {
             recover(&mut conn).await?;
@@ -347,6 +418,9 @@ impl ObjSql for SqliteObjStore {
         }
         match sqlx::query("COMMIT").execute(&mut conn.raw).await {
             Ok(_) => conn.dirty = false,
+            Err(sqlx::Error::Database(e)) if e.message().contains("no transaction is active") => {
+                conn.dirty = false;
+            }
             Err(e) => {
                 recover(&mut conn).await?;
                 unsettled.0 = None;
@@ -407,5 +481,30 @@ mod tests {
             .unwrap();
         let ns: Vec<i64> = rows.iter().map(|r| r.int("n").unwrap()).collect();
         assert_eq!(ns, [2]);
+    }
+
+    #[tokio::test]
+    async fn a_write_inside_a_write_still_joins_it_as_a_savepoint() {
+        let store = SqliteObjStore::open(":memory:").await.unwrap();
+        store
+            .all("CREATE TABLE t_rd (n INTEGER NOT NULL)", &[])
+            .await
+            .unwrap();
+        let s = &store;
+        store
+            .transaction(Box::pin(async move {
+                s.read(Box::pin(async move {
+                    s.transaction(Box::pin(async move {
+                        s.all("INSERT INTO t_rd (n) VALUES (?)", &[SqlValue::Int(2)])
+                            .await?;
+                        Ok(Value::Null)
+                    }))
+                    .await
+                }))
+                .await
+            }))
+            .await
+            .unwrap();
+        assert_eq!(store.all("SELECT n FROM t_rd", &[]).await.unwrap().len(), 1);
     }
 }

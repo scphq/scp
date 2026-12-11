@@ -60,8 +60,8 @@ impl Drop for Sending {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Home {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Home {
     Org,
     Local,
 }
@@ -97,12 +97,15 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-/// `^(obj|spc|chat)_` or a short id `^[A-Z][A-Z0-9]{0,9}-\d{1,9}$`
+/// the id prefixes of items, spaces, chats, records and workflow states
+const ID_PREFIXES: [&str; 13] = [
+    "obj_", "spc_", "chat_", "cmt_", "rel_", "lnk_", "lbl_", "cyc_", "ms_", "viw_", "tpl_", "upd_",
+    "st_",
+];
+
+/// an id of [`ID_PREFIXES`] or a short id `^[A-Z][A-Z0-9]{0,9}-\d{1,9}$`
 pub(super) fn org_shaped(text: &str) -> bool {
-    if ["obj_", "spc_", "chat_"]
-        .iter()
-        .any(|p| text.starts_with(p))
-    {
+    if ID_PREFIXES.iter().any(|p| text.starts_with(p)) {
         return true;
     }
     let Some((key, number)) = text.split_once('-') else {
@@ -388,6 +391,15 @@ async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, Rp
         ));
     }
     if core.obj.external.is_some()
+        && core
+            .obj_state(&format!("hubchat:{text}"), None)
+            .await?
+            .as_deref()
+            == Some("1")
+    {
+        return Ok(Some(Home::Org));
+    }
+    if core.obj.external.is_some()
         || core
             .lend(core.obj.engine.for_host().has_ref(text))
             .await
@@ -395,21 +407,78 @@ async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, Rp
     {
         return Ok(Some(Home::Local));
     }
-    Ok(Some(if org_shaped(text) && hub(core) {
+    Ok(Some(if org_shaped(text) {
         Home::Org
     } else {
         Home::Local
     }))
 }
 
-/// whether the broker's hub serves objectives
-fn hub(core: &Core) -> bool {
-    core.bridge()
-        .is_some_and(|bridge| bridge.objectives() && bridge.connected())
+/// the references that decide an `obj_*` call's home, a relation's ends among them
+fn call_refs(method: &str, params: &Map<String, Value>) -> Vec<Option<Value>> {
+    let mut keys = vec!["space", "item", "parent", "project", "chat"];
+    if method == "obj_release" {
+        keys.push("agent");
+    }
+    if method == "obj_put" || method == "obj_rm" {
+        keys.push("id");
+    }
+    if method == "obj_put" && params.get("type") == Some(&json!("relation")) {
+        keys.extend(["from", "to"]);
+    }
+    let mut refs: Vec<Option<Value>> = keys
+        .into_iter()
+        .map(|key| params.get(key).cloned())
+        .collect();
+    if let Some(Value::Array(spaces)) = params.get("spaces") {
+        refs.extend(spaces.iter().cloned().map(Some));
+    }
+    refs
+}
+
+/// a reference that names this machine by its home segment
+fn local_ref(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|text| {
+            text.find('/')
+                .filter(|s| *s > 0)
+                .map(|slash| &text[..slash])
+        })
+        .is_some_and(|user| ["local", "me", super::HUMAN_NAME].contains(&user))
+}
+
+/// the ops a batch op's `$<i>` references name
+fn batch_refs(value: &Value, refs: &mut Vec<usize>) {
+    match value {
+        Value::String(text) => {
+            if let Some(index) = text
+                .strip_prefix('$')
+                .map(|rest| {
+                    rest.split_once('.')
+                        .map_or((rest, None), |(i, f)| (i, Some(f)))
+                })
+                .filter(|(i, f)| {
+                    !i.is_empty()
+                        && i.bytes().all(|b| b.is_ascii_digit())
+                        && f.is_none_or(|f| {
+                            !f.is_empty() && f.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                        })
+                })
+                .and_then(|(i, _)| i.parse().ok())
+            {
+                refs.push(index);
+            }
+        }
+        Value::Array(values) => values.iter().for_each(|v| batch_refs(v, refs)),
+        Value::Object(map) => map.values().for_each(|v| batch_refs(v, refs)),
+        _ => {}
+    }
 }
 
 /// where an `obj_*` call goes: `home: "org"`, an org space, item, parent or chat, or `org: true` on a space create send it to the hub
-fn call_home<'a>(
+pub(super) fn call_home<'a>(
     core: &'a Core,
     method: &'a str,
     params: &'a Map<String, Value>,
@@ -436,12 +505,39 @@ fn call_home<'a>(
                 let name = op
                     .get("method")
                     .map_or_else(|| "undefined".to_owned(), scp_objectives::engine::js_string);
-                let empty = Map::new();
-                let inner = op
+                let mut inner = op
                     .get("params")
                     .and_then(Value::as_object)
-                    .unwrap_or(&empty);
-                homes.push(call_home(core, &name, inner).await?);
+                    .cloned()
+                    .unwrap_or_default();
+                let mut refs = Vec::new();
+                batch_refs(&Value::Object(inner.clone()), &mut refs);
+                let named: Vec<Option<Home>> = refs
+                    .into_iter()
+                    .map(|i| homes.get(i).copied().flatten())
+                    .collect();
+                if let Some(home) = home
+                    && !inner.contains_key("home")
+                    && named.is_empty()
+                    && !call_refs(&name, &inner)
+                        .iter()
+                        .any(|value| local_ref(value.as_ref()))
+                {
+                    inner.insert("home".to_owned(), home.clone());
+                }
+                let own = call_home(core, &name, &inner).await?;
+                let local = own == Some(Home::Local)
+                    && (inner.get("home") == Some(&json!("local"))
+                        || call_refs(&name, &inner)
+                            .iter()
+                            .any(|value| local_ref(value.as_ref())));
+                homes.push(
+                    if own == Some(Home::Org) || (named.contains(&Some(Home::Org)) && !local) {
+                        Some(Home::Org)
+                    } else {
+                        own.or_else(|| named.into_iter().flatten().next())
+                    },
+                );
             }
             if homes.contains(&Some(Home::Org)) && homes.contains(&Some(Home::Local)) {
                 return Err(RpcError::invalid_params(
@@ -456,18 +552,9 @@ fn call_home<'a>(
                 None
             });
         }
-        let mut keys = vec!["space", "item", "parent", "project", "chat"];
-        if method == "obj_release" {
-            keys.push("agent");
-        }
         let mut homes = Vec::new();
-        for key in keys {
-            homes.push(ref_home(core, params.get(key)).await?);
-        }
-        if let Some(Value::Array(spaces)) = params.get("spaces") {
-            for space in spaces {
-                homes.push(ref_home(core, Some(space)).await?);
-            }
+        for value in call_refs(method, params) {
+            homes.push(ref_home(core, value.as_ref()).await?);
         }
         if homes.contains(&Some(Home::Org)) {
             return Ok(Some(Home::Org));
@@ -540,8 +627,8 @@ async fn forward(
     bridge.obj_forward(request).await
 }
 
-/// `SCP_TEST_ASK_REGISTER_DELAY_MS` (with `SCP_TEST_HOOKS=1`): a pause between an ask's send and its registration, so a test
-/// can show a reply never lands between them
+/// `SCP_TEST_ASK_REGISTER_DELAY_MS` (with `SCP_TEST_HOOKS=1`): a pause between an ask's send and its registration or held
+/// report, so a test can show a reply or a hold release never lands between them
 async fn register_delay() {
     if let Some(ms) =
         super::test_hook("SCP_TEST_ASK_REGISTER_DELAY_MS").and_then(|v| v.parse::<u64>().ok())
@@ -681,19 +768,9 @@ impl Sink {
     }
 }
 
-/// a send as the connection's endpoint or the human through the policy, every send check and the judge, judged off the core
-async fn judged_send(
-    shared: &SharedCore,
-    conn: ConnectionId,
-    params: Map<String, Value>,
-) -> Result<Value, RpcError> {
-    judged_send_held(shared, conn, params)
-        .await
-        .map(|(sent, _)| sent)
-}
-
-/// [`judged_send`], answering the core it holds once the send is written, so what the send registers lands before another
-/// request (a reply to it) takes the core
+/// a send as the connection's endpoint or the human through the policy, every send check and the judge, judged off the core,
+/// answering the core it holds once the send is written, so what the send registers lands before another request (a reply to it,
+/// an inbox read) takes the core
 async fn judged_send_held(
     shared: &SharedCore,
     conn: ConnectionId,
@@ -711,8 +788,12 @@ async fn judged_send_held(
             tty: Some(tty),
             unverified: !tty,
             link: None,
+            objectives: true,
         },
-        _ => Origin::default(),
+        _ => Origin {
+            objectives: true,
+            ..Origin::default()
+        },
     };
     let mut round = 0;
     let mut charged = Vec::new();
@@ -831,6 +912,10 @@ async fn send(
     body.insert("thread".into(), spec["thread"].clone());
     let mut final_ = out.clone();
     if method == "obj_chat_send" {
+        let obj = spec.get("obj").cloned().unwrap_or(Value::Null);
+        let chat = params
+            .get("chat")
+            .map_or_else(|| "undefined".to_owned(), scp_objectives::engine::js_string);
         let sent = match &address {
             None => Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -838,24 +923,29 @@ async fn send(
             )),
             Some(to) => {
                 body.insert("to".into(), json!(to));
-                judged_send(shared, conn, body).await
+                async {
+                    let (sent, guard) = judged_send_held(shared, conn, body).await?;
+                    match sent["held"]["hold_id"].as_str() {
+                        Some(hold) => {
+                            let turn = json!({"chat": chat, "seq": out["seq"], "obj": obj});
+                            guard
+                                .obj_state(&format!("hold:{hold}"), Some(&turn.to_string()))
+                                .await?;
+                        }
+                        None => {
+                            let id = sent["id"].as_str().unwrap_or_default();
+                            guard.obj_tag(id, None, &obj).await?;
+                        }
+                    }
+                    Ok::<Value, RpcError>(sent)
+                }
+                .await
             }
         };
-        let chat = params
-            .get("chat")
-            .map_or_else(|| "undefined".to_owned(), scp_objectives::engine::js_string);
         match sent {
             Ok(sent) => {
-                match sent["held"]["hold_id"].as_str() {
-                    Some(hold) => {
-                        let turn = json!({"chat": chat, "seq": out["seq"]});
-                        shared
-                            .lock()
-                            .await
-                            .obj_state(&format!("hold:{hold}"), Some(&turn.to_string()))
-                            .await?;
-                    }
-                    None => sink.chat_sent(shared, &chat, &out["seq"]).await?,
+                if !sent["held"].is_object() {
+                    sink.chat_sent(shared, &chat, &out["seq"]).await?;
                 }
                 final_["id"] = sent["id"].clone();
             }
@@ -906,11 +996,21 @@ async fn send(
                 final_["message"] = json!(id);
                 None
             }
-            other => Some(other.map(|(sent, _)| sent)),
+            Ok((sent, guard)) => {
+                let hold = sent["held"]["hold_id"].as_str().unwrap_or_default();
+                let kept = json!({"comment": comment, "to": to, "via": via, "obj": obj});
+                guard
+                    .obj_state(&format!("hold:{hold}"), Some(&kept.to_string()))
+                    .await?;
+                drop(guard);
+                register_delay().await;
+                Some(Ok(()))
+            }
+            Err(error) => Some(Err(error)),
         };
         match sent {
             None => {}
-            Some(Ok(sent)) => {
+            Some(Ok(())) => {
                 sink.ask_sent(
                     shared,
                     &comment,
@@ -919,13 +1019,6 @@ async fn send(
                     },
                 )
                 .await?;
-                let hold = sent["held"]["hold_id"].as_str().unwrap_or_default();
-                let kept = json!({"comment": comment, "to": to, "via": via, "obj": obj});
-                shared
-                    .lock()
-                    .await
-                    .obj_state(&format!("hold:{hold}"), Some(&kept.to_string()))
-                    .await?;
                 final_["message"] = Value::Null;
                 final_["pending"] = json!(false);
                 final_["held"] = json!(true);
@@ -1187,6 +1280,57 @@ pub(crate) fn obj_topic(params: &Map<String, Value>) -> Option<(String, String)>
         .then(|| (address.trim().to_owned(), named.name))
 }
 
+/// an objectives topic of the org's hub (`<org>/#obj.<space>[.<n>]`) a subscribe, unsubscribe or mute names
+pub(crate) fn org_obj_topic(params: &Map<String, Value>) -> Option<String> {
+    let address = params.get("topic").and_then(Value::as_str)?;
+    let named = scp_core::topic::parse(address, &["me", "local", super::HUMAN_NAME])?;
+    (named.name.starts_with("obj.") && named.org.is_some()).then(|| address.trim().to_owned())
+}
+
+/// a subscribe, unsubscribe or mute on an objectives topic of the org's hub, forwarded as `obj_subscribe`
+pub(crate) async fn org_subscription(
+    shared: SharedCore,
+    mut guard: OwnedMutexGuard<Core>,
+    conn: ConnectionId,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    guard.admit_call(conn, method).await?;
+    let Some(topic) = org_obj_topic(params) else {
+        return Err(RpcError::internal());
+    };
+    let muted = muted_param(method, params)?;
+    let mut target = Map::new();
+    target.insert("topic".into(), json!(topic));
+    let on = match (method, muted) {
+        ("subscribe", _) => true,
+        ("unsubscribe", _) => false,
+        (_, muted) => !muted.unwrap_or(false),
+    };
+    let replay = params.get("replay").filter(|_| method == "subscribe");
+    let answer = forward(
+        guard,
+        conn,
+        "obj_subscribe",
+        &subscribe_params(&target, on, replay),
+    )
+    .await?;
+    let out = match (method, muted) {
+        ("subscribe", _) => {
+            let events = if replay_count(replay) == 0 {
+                Vec::new()
+            } else {
+                answer["events"].as_array().cloned().unwrap_or_default()
+            };
+            subscribed(&topic, events)
+        }
+        ("unsubscribe", _) => json!({"unsubscribed": !truthy(&answer["subscribed"])}),
+        (_, muted) => json!({"topic": topic, "muted": muted.unwrap_or(false)}),
+    };
+    shared.lock().await.obj_flush().await;
+    Ok(out)
+}
+
 fn subscribe_params(
     target: &Map<String, Value>,
     on: bool,
@@ -1344,25 +1488,27 @@ impl Core {
         let Some(kept) = self.obj_state(&format!("hold:{hold}"), None).await? else {
             return Ok(());
         };
-        let turn: Value = serde_json::from_str(&kept).unwrap_or(Value::Null);
-        let Some(chat) = turn["chat"].as_str() else {
+        if kept.is_empty() {
             return Ok(());
-        };
-        match self.obj.external.clone() {
-            Some(external) => {
-                external
-                    .job_held(
-                        self,
-                        "obj_chat_unsend",
-                        json!({"chat": chat, "seq": turn["seq"]}),
-                    )
-                    .await;
-            }
-            None => {
-                let seq = turn["seq"].as_f64().unwrap_or(f64::NAN);
-                self.lend(self.obj.engine.for_host().chat_unsend(chat, seq))
-                    .await
-                    .map_err(rpc)?;
+        }
+        let turn: Value = serde_json::from_str(&kept).unwrap_or(Value::Null);
+        if let Some(chat) = turn["chat"].as_str() {
+            match self.obj.external.clone() {
+                Some(external) => {
+                    external
+                        .job_held(
+                            self,
+                            "obj_chat_unsend",
+                            json!({"chat": chat, "seq": turn["seq"]}),
+                        )
+                        .await;
+                }
+                None => {
+                    let seq = turn["seq"].as_f64().unwrap_or(f64::NAN);
+                    self.lend(self.obj.engine.for_host().chat_unsend(chat, seq))
+                        .await
+                        .map_err(rpc)?;
+                }
             }
         }
         self.obj_state(&format!("hold:{hold}"), Some("")).await?;
@@ -1384,6 +1530,7 @@ impl Core {
         };
         let ask: Value = serde_json::from_str(&kept).unwrap_or(Value::Null);
         if let Some(chat) = ask["chat"].as_str() {
+            self.obj_tag(id, None, &ask["obj"]).await?;
             let seq = &ask["seq"];
             match self.obj.external.clone() {
                 Some(external) => {

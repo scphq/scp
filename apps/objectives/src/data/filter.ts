@@ -23,8 +23,10 @@ function relDate(v: string, today: string): string {
   return new Date(Date.parse(today) + n * DAY).toISOString().slice(0, 10);
 }
 
+const PRINCIPAL_FIELDS = new Set(["owner", "agent", "creator", "members"]);
+
 function norm(field: string, v: unknown, ctx: FilterCtx): unknown {
-  if (v === "me") return ctx.me;
+  if (v === "me" && PRINCIPAL_FIELDS.has(field)) return ctx.me;
   if (field === "priority" && typeof v === "string" && v in PRIORITY_WORDS) return PRIORITY_WORDS[v];
   if ((field === "due" || field === "start_on" || field === "target_on") && typeof v === "string") return relDate(v, ctx.today);
   return v;
@@ -56,6 +58,8 @@ function cond(c: Cond, ctx: FilterCtx): boolean {
     case "not_null":
       return many ? many.length > 0 : raw != null;
     case "has":
+      if (c.field === "external") return !!many && many.some((x) => list.some((sys) => String(x).startsWith(`${String(sys)}:`)));
+      return !!many && many.some((x) => list.includes(x));
     case "has_any":
       return !!many && many.some((x) => list.includes(x));
     case "has_all":

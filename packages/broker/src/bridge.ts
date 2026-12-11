@@ -179,7 +179,7 @@ type Frame = {
   method?: string
   params?: unknown
   result?: unknown
-  error?: { message: string; data?: { code?: RelayError["code"]; retry_after?: number } }
+  error?: { message: string; data?: { code?: RelayError["code"]; retry_after?: number; op?: unknown; version?: unknown } }
 }
 
 const CONNECT_TIMEOUT_MS = 15_000
@@ -286,7 +286,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     setState(false, error)
   }
 
-  function request<T>(method: string, params: object = {}): Promise<T> {
+  /** a request whose answer may take `waitMs` past the usual reply timeout before the hub counts as gone */
+  function request<T>(method: string, params: object = {}, waitMs = 0): Promise<T> {
     const socket = ws
     if (socket?.readyState !== 1) return Promise.reject(new RelayError("unavailable", "the hub is not connected"))
     const id = nextId++
@@ -299,7 +300,7 @@ export function startBridge(options: BridgeOptions): Bridge {
           connected = false
           socket.close(1000, "the hub stopped answering")
         }
-      }, replyTimeoutMs)
+      }, replyTimeoutMs + waitMs)
       pending.set(id, {
         resolve: (value) => {
           clearTimeout(timer)
@@ -739,7 +740,12 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (!waiter) return
     pending.delete(frame.id!)
     if (!frame.error) return waiter.resolve(frame.result)
-    const error = new RelayError(frame.error.data?.code ?? "unavailable", frame.error.message, frame.error.data?.retry_after)
+    const data = frame.error.data
+    const detail = {
+      ...(Number.isInteger(data?.op) ? { op: data?.op } : {}),
+      ...(Number.isInteger(data?.version) ? { version: data?.version } : {}),
+    }
+    const error = new RelayError(data?.code ?? "unavailable", frame.error.message, data?.retry_after, Object.keys(detail).length ? detail : undefined)
     fromHub.add(error)
     waiter.reject(error)
   }
@@ -1305,13 +1311,18 @@ export function startBridge(options: BridgeOptions): Bridge {
       )
     if (!connected) throw unavailable()
     if (flushing) await flushing
-    return request("obj_forward", {
-      from: handle,
-      method,
-      params,
-      ...(origin.tty === undefined ? {} : { tty: origin.tty }),
-      ...(origin.narrow ? { narrow: true } : {}),
-    })
+    const waitS = Math.min(Math.max(Number(params.wait_s ?? 0) || 0, 0), LIMITS.waitMaxS)
+    return request(
+      "obj_forward",
+      {
+        from: handle,
+        method,
+        params,
+        ...(origin.tty === undefined ? {} : { tty: origin.tty }),
+        ...(origin.narrow ? { narrow: true } : {}),
+      },
+      waitS * 1000,
+    )
   }
 
   return {

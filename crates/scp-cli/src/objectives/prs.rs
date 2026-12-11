@@ -147,23 +147,39 @@ pub fn pr_signal(old: Option<&Value>, now: &Value) -> Option<&'static str> {
     None
 }
 
+/// the meta fields `obj pr-sync` owns; a link's other meta, such as `imported`, is someone else's
+const PR_KEYS: [&str; 8] = [
+    "number",
+    "state",
+    "checks",
+    "review",
+    "sha",
+    "updated_at",
+    "comments",
+    "reviews",
+];
+
 /// whether two metas say the same, so an unchanged PR writes nothing
 pub fn same_meta(old: Option<&Value>, now: &Value) -> bool {
     let Some(old) = old.filter(|old| old.is_object()) else {
         return false;
     };
-    [
-        "number",
-        "state",
-        "checks",
-        "review",
-        "sha",
-        "updated_at",
-        "comments",
-        "reviews",
-    ]
-    .iter()
-    .all(|key| old.get(key) == now.get(key))
+    PR_KEYS.iter().all(|key| old.get(key) == now.get(key))
+}
+
+/// a link's meta with the fields sync owns replaced by `now`, the rest kept
+fn merged_meta(old: Option<&Value>, now: &Value) -> Value {
+    let mut out: Map<String, Value> = old
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !PR_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    for (key, value) in now.as_object().into_iter().flatten() {
+        out.insert(key.clone(), value.clone());
+    }
+    Value::Object(out)
 }
 
 #[derive(Debug, Default)]
@@ -206,12 +222,52 @@ where
         .map(str::to_owned))
 }
 
-/// one pass over a space's PR links: reads each with `gh`, puts what changed, with a signal for a new review, comment or failed check
+/// every link of an item, page by page
+async fn links_of<F, R>(ask: &mut F, item: &str, page_max: Option<u64>) -> Result<Vec<Value>, Fail>
+where
+    F: FnMut(&'static str, Map<String, Value>) -> R,
+    R: std::future::Future<Output = Result<Value, Fail>>,
+{
+    let mut records: Vec<Value> = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut listed = params(json!({ "type": "link", "item": item }));
+        if let Some(limit) = page_max {
+            listed.insert("limit".into(), Value::from(limit));
+        }
+        if let Some(after) = &after {
+            listed.insert("cursor".into(), Value::from(after.as_str()));
+        }
+        let page = ask("obj_records", listed).await?;
+        records.extend(
+            page.get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        after = text(&page, "cursor").map(str::to_owned);
+        if after.is_none() {
+            return Ok(records);
+        }
+    }
+}
+
+fn fail_text(fail: &Fail) -> String {
+    match fail {
+        Fail::Usage(message) => message.clone(),
+        Fail::Call(error) => error.message().to_owned(),
+    }
+}
+
+/// one pass over a space's PR links: reads each with `gh`, puts what changed by the link's id and its item's address (which routes the
+/// read and the put to the item's home), with a signal for a new review, comment or failed check; the link's title and the meta fields sync does not own stay, read again after `gh` answers so a change made
+/// meanwhile is kept
 pub async fn pr_sync<F, R>(
     mut ask: F,
     space: &str,
     gh: &dyn Fn(&str) -> Result<Value, String>,
     client_id: &mut dyn FnMut() -> String,
+    page_max: Option<u64>,
 ) -> Result<SyncReport, Fail>
 where
     F: FnMut(&'static str, Map<String, Value>) -> R,
@@ -220,7 +276,10 @@ where
     let mut report = SyncReport::default();
     let mut cursor: Option<String> = None;
     loop {
-        let mut query = params(json!({ "space": space, "limit": 200 }));
+        let mut query = params(json!({ "space": space }));
+        if let Some(limit) = page_max {
+            query.insert("limit".into(), Value::from(limit));
+        }
         if let Some(cursor) = &cursor {
             query.insert("cursor".into(), Value::from(cursor.as_str()));
         }
@@ -241,25 +300,12 @@ where
             if linked == 0.0 {
                 continue;
             }
-            let mut records: Vec<Value> = Vec::new();
-            let mut after: Option<String> = None;
-            loop {
-                let mut listed = params(json!({ "type": "link", "item": id, "limit": 200 }));
-                if let Some(after) = &after {
-                    listed.insert("cursor".into(), Value::from(after.as_str()));
-                }
-                let page = ask("obj_records", listed).await?;
-                records.extend(
-                    page.get("records")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-                after = text(&page, "cursor").map(str::to_owned);
-                if after.is_none() {
-                    break;
-                }
-            }
+            let item_ref = item
+                .get("address")
+                .and_then(Value::as_str)
+                .filter(|address| !address.is_empty())
+                .unwrap_or(id);
+            let records = links_of(&mut ask, item_ref, page_max).await?;
             for link in records.iter().filter(|link| {
                 link.get("kind").and_then(Value::as_str) == Some("pr")
                     && link
@@ -277,14 +323,37 @@ where
                     }
                 };
                 let meta = pr_meta(&pr);
-                let old = link.get("meta");
+                if same_meta(link.get("meta"), &meta) {
+                    continue;
+                }
+                let link_id = link.get("id").and_then(Value::as_str);
+                let latest = match links_of(&mut ask, item_ref, page_max).await {
+                    Ok(latest) => latest,
+                    Err(fail) => {
+                        report.failed.push((url.to_owned(), fail_text(&fail)));
+                        continue;
+                    }
+                };
+                let Some(latest) = latest.iter().find(|record| match link_id {
+                    Some(link_id) => record.get("id").and_then(Value::as_str) == Some(link_id),
+                    None => record.get("url").and_then(Value::as_str) == Some(url),
+                }) else {
+                    continue;
+                };
+                let old = latest.get("meta");
                 if same_meta(old, &meta) {
                     continue;
                 }
                 let signal = pr_signal(old, &meta);
-                let mut put = params(
-                    json!({ "type": "link", "item": id, "url": url, "kind": "pr", "meta": meta }),
-                );
+                let meta = merged_meta(old, &meta);
+                let mut put = match link_id {
+                    Some(link_id) => params(
+                        json!({ "type": "link", "id": link_id, "item": item_ref, "meta": meta }),
+                    ),
+                    None => params(
+                        json!({ "type": "link", "item": item_ref, "url": url, "kind": "pr", "meta": meta }),
+                    ),
+                };
                 if let Some(signal) = signal {
                     put.insert("signal".into(), Value::from(signal));
                 }
@@ -296,13 +365,7 @@ where
                             report.signals.push((id.to_owned(), url.to_owned(), signal));
                         }
                     }
-                    Err(fail) => {
-                        let message = match &fail {
-                            Fail::Usage(message) => message.clone(),
-                            Fail::Call(error) => error.message().to_owned(),
-                        };
-                        report.failed.push((url.to_owned(), message));
-                    }
+                    Err(fail) => report.failed.push((url.to_owned(), fail_text(&fail))),
                 }
             }
         }

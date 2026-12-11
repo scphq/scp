@@ -542,6 +542,16 @@ impl Core {
         {
             return Err(bad("via"));
         }
+        if let Some(obj) = message.get("obj").filter(|o| !o.is_null()) {
+            let field = |key: &str| {
+                obj[key]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty() && v.len() <= 128)
+            };
+            if !(field("space") && field("item") && field("type") && obj["seq"].is_i64()) {
+                return Err(bad("obj"));
+            }
+        }
         let (Some(created), Some(expires)) = (
             parse_time(message.get("created_at")),
             parse_time(message.get("expires_at")),
@@ -745,7 +755,7 @@ impl Core {
             if text(&sender, "remote").is_some_and(is_foreign) {
                 self.check_foreign_in(&sender, &recipient, parent.as_ref())
                     .await?;
-            } else {
+            } else if !obj_status(message) {
                 self.check_scope(
                     &sender,
                     &recipient,
@@ -953,9 +963,13 @@ impl Core {
         };
         let require = message["require_reply"] == true && message["kind"] == "request";
         let opt = |v: &Value| v.as_str().map_or(SqlValue::Null, sv);
+        let obj = match &message["obj"] {
+            obj @ Value::Object(_) => sv(obj.to_string()),
+            _ => SqlValue::Null,
+        };
         self.store
             .all(
-                "INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, via, obj) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
                     sv(&id),
                     opt(&message["thread"]),
@@ -973,6 +987,7 @@ impl Core {
                     tty,
                     if require { SqlValue::Int(1) } else { SqlValue::Null },
                     opt(&message["via"]),
+                    obj,
                 ],
             )
             .await?;
@@ -1104,6 +1119,16 @@ fn cross_account(params: &Map<String, Value>, targets: usize) -> Result<(), RpcE
         ));
     }
     Ok(())
+}
+
+/// a status message the hub's objectives sent: its item event in `obj`, from an objectives topic; its recipients are gated by
+/// space membership, not scope
+fn obj_status(message: &Value) -> bool {
+    message["kind"] == "status"
+        && message["obj"].is_object()
+        && message["via"]
+            .as_str()
+            .is_some_and(|via| via.contains("#obj."))
 }
 
 #[cfg(test)]

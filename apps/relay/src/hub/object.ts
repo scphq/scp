@@ -1,8 +1,19 @@
 import { LIMITS, parseFrame, RelayError, sha256Hex, type Sql, type SqlValue, stripControl } from "@scp-dev/core";
-import { emptyHubStats, GRAPH_MINUTES, type HubConn, type HubLimits, type HubSocket, parseHubLimits, RelayHub, STATS_WEEKS_MAX, WEEK_MS } from "@scp-dev/hub";
+import {
+  type AccountMember,
+  emptyHubStats,
+  GRAPH_MINUTES,
+  type HubConn,
+  type HubLimits,
+  type HubSocket,
+  parseHubLimits,
+  RelayHub,
+  STATS_WEEKS_MAX,
+  WEEK_MS,
+} from "@scp-dev/hub";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
-import { DASH_HEADER, GRANT_HEADER, grantChecker, ORG_HEADER, parseGrant } from "./grant";
+import { DASH_BINDING_HEADER, DASH_HEADER, GRANT_HEADER, grantChecker, ORG_HEADER, parseGrant } from "./grant";
 import { JUDGE_HEADER, judgeSetup } from "./judge";
 
 export const HUB_TAG = "hub";
@@ -24,19 +35,80 @@ export const NO_LIMITS: Partial<HubLimits> = {
 /** the header the Worker names the signed-in member with on `/obj/*` and `/dash?obj=1`: `{member, name, role, scoped}` as JSON */
 export const OBJ_CALLER_HEADER = "x-scp-obj-caller";
 
-/** a dashboard socket's attachment: its member, and with `?obj=1` the objectives caller and its last unread count */
-type DashAttachment = { dash: string; obj?: { member: string; role: "owner" | "admin" | "member" | null; unread: number } };
+/**
+ * a dashboard socket's attachment: its member, what it ends with (the sign-in session's hash or the credential's id, and when it
+ * expires), and with `?obj=1` the objectives caller and its last unread count
+ */
+type DashAttachment = {
+  dash: string;
+  session?: string;
+  token?: string;
+  expires?: number;
+  obj?: { member: string; role: "owner" | "admin" | "member" | null; unread: number };
+};
+
+function dashBinding(request: Request): Pick<DashAttachment, "session" | "token" | "expires"> {
+  try {
+    const raw = JSON.parse(request.headers.get(DASH_BINDING_HEADER) ?? "") as Record<string, unknown>;
+    return {
+      ...(typeof raw.session === "string" ? { session: raw.session } : {}),
+      ...(typeof raw.token === "string" ? { token: raw.token } : {}),
+      ...(typeof raw.expires === "number" ? { expires: raw.expires } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** the dashboard sockets still open, closing those whose sign-in or credential expired */
+function liveDash(sockets: WebSocket[], now: number): { ws: WebSocket; att: DashAttachment | null }[] {
+  const out: { ws: WebSocket; att: DashAttachment | null }[] = [];
+  for (const ws of sockets) {
+    const att = ws.deserializeAttachment() as DashAttachment | null;
+    if (att?.expires !== undefined && att.expires <= now) {
+      try {
+        ws.close(4001, "session ended");
+      } catch {}
+      continue;
+    }
+    out.push({ ws, att });
+  }
+  return out;
+}
 
 /** the objectives caller the Worker vouches for, or null */
-function objCaller(request: Request): { member: string; name: string; role: "owner" | "admin" | "member" | null; scoped: boolean } | null {
+function objCaller(
+  request: Request,
+): { member: string; name: string; role: "owner" | "admin" | "member" | null; scoped: boolean; credential?: string; expires?: number } | null {
   try {
     const raw = JSON.parse(request.headers.get(OBJ_CALLER_HEADER) ?? "") as Record<string, unknown>;
     if (typeof raw.member !== "string" || !/^mb_[A-Za-z0-9_-]{1,64}$/.test(raw.member)) return null;
     const role = raw.role === "owner" || raw.role === "admin" || raw.role === "member" ? raw.role : null;
-    return { member: raw.member, name: typeof raw.name === "string" ? raw.name.slice(0, 128) : raw.member, role, scoped: raw.scoped !== false };
+    return {
+      member: raw.member,
+      name: typeof raw.name === "string" ? raw.name.slice(0, 128) : raw.member,
+      role,
+      scoped: raw.scoped !== false,
+      ...(typeof raw.credential === "string" ? { credential: raw.credential } : {}),
+      ...(typeof raw.expires === "number" && Number.isFinite(raw.expires) ? { expires: raw.expires } : {}),
+    };
   } catch {
     return null;
   }
+}
+
+/** the most members an org's objectives directory lists */
+export const DIRECTORY_MAX = 10_000;
+
+/** an org's members as objectives names them (`mb_<user id>`, by email, with the org role), read from D1 for each objectives call */
+export async function orgMembers(db: D1Database, handle: string): Promise<AccountMember[]> {
+  const { results } = await db
+    .prepare(
+      "SELECT m.user_id AS id, u.email AS name, m.role AS role FROM memberships m JOIN orgs o ON o.id = m.org_id JOIN users u ON u.id = m.user_id WHERE o.handle = ? ORDER BY m.created_at, m.user_id LIMIT ?",
+    )
+    .bind(handle, DIRECTORY_MAX)
+    .all<AccountMember>();
+  return results;
 }
 
 /** each socket's hub view, rebuilt from its attachment once per instance */
@@ -113,18 +185,25 @@ export class OrgHub extends DurableObject<Env> {
       },
       dashboard: (event) => {
         const text = JSON.stringify(event);
-        for (const ws of ctx.getWebSockets(DASH_TAG)) {
+        for (const { ws } of liveDash(ctx.getWebSockets(DASH_TAG), Date.now())) {
           try {
             ws.send(text);
           } catch {}
         }
       },
+      objDirectory: () => orgMembers(env.DB, this.org ?? ""),
       objDashboard: (frame, sees, render) => {
         const text = JSON.stringify(frame);
-        for (const ws of ctx.getWebSockets(DASH_TAG)) {
-          const att = ws.deserializeAttachment() as DashAttachment | null;
+        for (const { ws, att } of liveDash(ctx.getWebSockets(DASH_TAG), Date.now())) {
           if (!att?.obj || !sees({ member: att.obj.member, role: att.obj.role })) continue;
           try {
+            if (frame.type === "obj_inbox") {
+              if (frame.unread !== att.obj.unread) {
+                ws.serializeAttachment({ ...att, obj: { ...att.obj, unread: frame.unread } });
+                ws.send(text);
+              }
+              continue;
+            }
             ws.send(render ? JSON.stringify(render({ member: att.obj.member, role: att.obj.role })) : text);
             if (frame.type === "obj") {
               const unread = this.hub.objUnread(att.obj.member);
@@ -171,15 +250,28 @@ export class OrgHub extends DurableObject<Env> {
       };
       if (!match.tokenId && !match.actorId) return error(400, "invalid_request", "Name a tokenId or an actorId.");
       let shut = 0;
-      if (match.actorId)
-        for (const ws of this.ctx.getWebSockets(DASH_TAG)) {
-          if ((ws.deserializeAttachment() as { dash?: string } | null)?.dash !== match.actorId) continue;
-          ws.close(4003, "membership ended");
-          shut++;
-        }
+      for (const ws of this.ctx.getWebSockets(DASH_TAG)) {
+        const att = ws.deserializeAttachment() as DashAttachment | null;
+        if (match.actorId && att?.dash === match.actorId) ws.close(4003, "membership ended");
+        else if (match.tokenId && att?.token === match.tokenId) ws.close(4003, "credential revoked");
+        else continue;
+        shut++;
+      }
       if (!(await this.ready())) return Response.json({ closed: shut });
       const closed = this.hub.revoke(match) + shut;
       await this.arm();
+      return Response.json({ closed });
+    }
+    if (request.method === "POST" && url.pathname === "/dash/close") {
+      const body = (await request.json().catch(() => null)) as { session?: unknown } | null;
+      if (typeof body?.session !== "string") return error(400, "invalid_request", "Name the session.");
+      let closed = 0;
+      for (const ws of this.ctx.getWebSockets(DASH_TAG)) {
+        if ((ws.deserializeAttachment() as DashAttachment | null)?.session !== body.session) continue;
+        ws.close(4001, "session ended");
+        closed++;
+      }
+      this.hub.endCredential(body.session);
       return Response.json({ closed });
     }
     if (request.method === "POST" && url.pathname === "/judge") {
@@ -210,7 +302,11 @@ export class OrgHub extends DurableObject<Env> {
       const [client, server] = [pair[0], pair[1]];
       this.ctx.acceptWebSocket(server, [DASH_TAG]);
       const caller = url.searchParams.get("obj") === "1" ? (objCaller(request) ?? { member: `mb_${user}`, role: null }) : null;
-      server.serializeAttachment({ dash: user, ...(caller ? { obj: { member: caller.member, role: caller.role, unread: -1 } } : {}) } satisfies DashAttachment);
+      server.serializeAttachment({
+        dash: user,
+        ...dashBinding(request),
+        ...(caller ? { obj: { member: caller.member, role: caller.role, unread: -1 } } : {}),
+      } satisfies DashAttachment);
       server.send(JSON.stringify({ type: "hello", at: new Date().toISOString() }));
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -223,7 +319,7 @@ export class OrgHub extends DurableObject<Env> {
         this.org = org;
       }
       if (!(await this.ready())) return error(404, "not_found", "This org has no hub yet.");
-      if (url.pathname === "/obj/bootstrap" && request.method === "GET") return Response.json(this.hub.objBootstrap(caller));
+      if (url.pathname === "/obj/bootstrap" && request.method === "GET") return Response.json(await this.hub.objBootstrap(caller));
       if (url.pathname === "/obj/rpc" && request.method === "POST") {
         const parsed = parseFrame(await request.text());
         if ("refusal" in parsed) return Response.json(parsed.refusal);

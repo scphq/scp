@@ -52,6 +52,57 @@ pub(crate) fn system_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// An http(s) URL with a host: `http[s]://[userinfo@]host[:port][/?#…]`, no whitespace or control characters.
+pub(crate) fn http_url(url: &str) -> bool {
+    let rest = if url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else if url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else {
+        return false;
+    };
+    if url.chars().any(|c| c <= ' ' || c == '\u{7f}') {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if hostport.starts_with('[') {
+        match hostport.find(']') {
+            Some(end) => (&hostport[..=end], &hostport[end + 1..]),
+            None => return false,
+        }
+    } else {
+        match hostport.split_once(':') {
+            Some((h, _)) => (h, &hostport[h.len()..]),
+            None => (hostport, ""),
+        }
+    };
+    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(inner) => inner.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
+        }
+    };
+    let port_ok = match port.strip_prefix(':') {
+        None => port.is_empty(),
+        Some(p) => {
+            (1..=5).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| n <= 65535)
+        }
+    };
+    host_ok && port_ok
+}
+
 /// An external filter value, `<system>:<id>`, as its parts.
 pub(crate) fn external_value(v: Option<&Value>) -> Option<(&str, &str)> {
     let (system, id) = v?.as_str()?.split_once(':')?;
@@ -159,14 +210,7 @@ pub(crate) fn external_input(v: &Value, item: bool) -> Res<ExternalInput> {
         };
         let url = match e.get("url") {
             None | Some(Value::Null) => None,
-            Some(Value::String(u))
-                if u.encode_utf16().count() <= 2048
-                    && (u
-                        .get(..7)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-                        || u.get(..8)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))) =>
-            {
+            Some(Value::String(u)) if u.encode_utf16().count() <= 2048 && http_url(u) => {
                 Some(u.clone())
             }
             _ => {

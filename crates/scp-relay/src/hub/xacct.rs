@@ -1085,6 +1085,7 @@ impl Hub {
         method: &str,
         p: &Value,
     ) -> Result<Value> {
+        let request = crate::random("req_");
         let mut hub = account.lock().await;
         let mut charged = Vec::new();
         let mut round = 0;
@@ -1092,18 +1093,20 @@ impl Hub {
         loop {
             hub.judge.begin_round(true, std::mem::take(&mut charged));
             hub.audience = audience.take();
+            hub.obj_request = Some(request.clone());
             let step = hub.dispatch(connection, method, p, round == 0).await;
+            hub.obj_request = None;
             audience = hub.audience.take();
             charged = hub.judge.take_charged();
             let calls = hub.judge.take_pending();
             hub.judge.end_round();
             if calls.is_empty() {
-                hub.obj_abandon(connection);
+                hub.obj_abandon(&request);
                 drop(hub);
                 return self.complete(account, step?).await;
             }
             if round + 1 >= 3 {
-                hub.obj_abandon(connection);
+                hub.obj_abandon(&request);
                 hub.judge.abandon(calls);
                 hub.judge.refund(charged);
                 return Err(Error::new(

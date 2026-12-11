@@ -147,11 +147,15 @@ export class HttpObjectivesProvider implements ObjectivesProvider {
     const headers: Record<string, string> = { authorization: `Bearer ${await this.options.secret()}` }
     if (init.body) headers["content-type"] = "application/json"
     if (caller) headers[CALLER_HEADER] = JSON.stringify(caller)
+    let res: Response
     try {
-      return await this.fetchFn(this.base(path), { ...init, headers, signal: AbortSignal.timeout(timeoutMs) })
+      res = await this.fetchFn(this.base(path), { ...init, headers, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) })
     } catch {
       throw new RelayError("unavailable", `the objectives provider at ${new URL(this.options.url).origin} cannot be reached`, 5)
     }
+    if (res.status >= 300 && res.status < 400)
+      throw new RelayError("unavailable", `the objectives provider answered a redirect (${res.status}), which is not followed`)
+    return res
   }
 
   /** reads the provider's parts and limits once; calls wait for it */

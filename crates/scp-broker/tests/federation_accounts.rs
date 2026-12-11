@@ -287,3 +287,45 @@ async fn a_send_to_another_account_is_checked_against_the_relay_policy() {
     drop(core);
     let _ = tokio::fs::remove_dir_all(dir).await;
 }
+
+#[tokio::test]
+async fn a_hub_delivery_keeps_the_objectives_tag_the_hub_put_on_it() {
+    let (mut core, _dir) = fixture(None).await;
+    let alice = claim(&mut core, "alice").await;
+    call(
+        &mut core,
+        alice,
+        "rules_set",
+        json!({"in": ["acct:otherco"]}),
+    )
+    .await
+    .expect("rules");
+    let tag = json!({"space": "otherco/scp", "item": "obj_1", "seq": 3, "type": "chat", "chat": "chat_1"});
+    let mut tagged = envelope("msg_tagged0001", "otherco/mac/bob", "message", None);
+    tagged["obj"] = tag.clone();
+    assert_eq!(inject(&mut core, tagged).await, "admitted");
+    assert_eq!(
+        inject(
+            &mut core,
+            envelope("msg_plain00001", "otherco/mac/bob", "message", None)
+        )
+        .await,
+        "admitted"
+    );
+    let stored = |row: &std::collections::BTreeMap<String, SqlValue>| match row.get("obj") {
+        Some(SqlValue::Text(obj)) => serde_json::from_str::<Value>(obj).expect("obj"),
+        _ => Value::Null,
+    };
+    let rows = core
+        .store
+        .all(
+            "SELECT id, obj FROM messages WHERE id IN ('msg_tagged0001', 'msg_plain00001') ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("messages");
+    assert_eq!(
+        rows.iter().map(stored).collect::<Vec<_>>(),
+        [Value::Null, tag]
+    );
+}

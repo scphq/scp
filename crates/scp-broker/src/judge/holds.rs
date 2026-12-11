@@ -134,6 +134,7 @@ impl Core {
                     tty: origin["tty"].as_bool(),
                     unverified: origin["unverified"] == true,
                     link: origin["link"].as_str().map(|_| "session"),
+                    objectives: origin["objectives"] == true,
                 },
             )
             .await;
@@ -230,6 +231,9 @@ impl Core {
             self.audit("judge_expire", Some(from), Some(id), detail)
                 .await?;
             self.judge_notice(from,&format!("relay: your message held for review as {id} expired without review and was not delivered")).await?;
+            if let Err(error) = Box::pin(self.obj_hold_refused(id)).await {
+                tracing::warn!(%error, "an expired hold's chat turn was not taken back");
+            }
         }
         self.store.all("DELETE FROM judge_holds WHERE state IN ('released','refused','expired') AND resolved_at <= ?",&[SqlValue::Int(now-self.limits.get("auditKeepS").unwrap_or(2_592_000) as i64*1000)]).await?;
         self.store

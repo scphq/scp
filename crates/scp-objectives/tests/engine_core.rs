@@ -145,6 +145,55 @@ async fn a_private_space_is_not_found_to_an_agent_that_is_not_a_member_and_tree_
 }
 
 #[tokio::test]
+async fn an_agent_creates_a_project_only_under_one_even_when_agents_edit_all() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let other = w.agent("ep_other");
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_other", "role": "member"}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_space_update",
+        json!({"space": "scp", "set": {"settings": {"agents_edit": "all"}}}),
+    )
+    .await;
+    assert_eq!(
+        w.code(
+            &other,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "Top level"}),
+        )
+        .await,
+        "scope_refused"
+    );
+    let p = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "lane"}),
+        )
+        .await;
+    let sub = w
+        .ok(
+            &other,
+            "obj_create",
+            json!({"parent": p["id"], "kind": "project", "title": "sub"}),
+        )
+        .await;
+    assert_eq!(sub["parent"], p["id"]);
+    w.ok(
+        &other,
+        "obj_create",
+        json!({"space": "scp", "kind": "initiative", "title": "goal"}),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn an_agent_edits_only_items_its_tree_works_on_or_that_it_created_and_never_sets_an_owner() {
     let (w, _) = World::seeded().await;
     let h = human();
@@ -1251,6 +1300,47 @@ async fn a_grant_maps_its_objective_onto_the_endpoint_or_answers_null() {
 }
 
 #[tokio::test]
+async fn a_kind_only_grant_maps_under_the_granter_item_only_while_the_granter_holds_it_open() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    for id in ["ep_lead", "ep_new", "ep_other"] {
+        w.agent(id);
+        w.ok(
+            &h,
+            "obj_space_member",
+            json!({"space": "scp", "principal": id, "role": "member"}),
+        )
+        .await;
+    }
+    w.set_parent("ep_new", "ep_lead");
+    let p = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "p", "agent": "ep_lead"}),
+        )
+        .await;
+    let map = json!({"granter": "ep_lead", "endpoint": "ep_new", "objective": {"kind": "issue"}, "granter_item": p["id"]});
+    let child = w
+        .ok(&Ctx::system().caller, "obj_grant_map", map.clone())
+        .await;
+    assert_match(
+        &w.ok(&h, "obj_get", json!({"item": child["item"]})).await,
+        json!({"agent": "ep_new", "parent": p["id"]}),
+    );
+    w.ok(
+        &h,
+        "obj_update",
+        json!({"item": p["id"], "set": {"agent": "ep_other"}}),
+    )
+    .await;
+    assert_eq!(
+        w.ok(&Ctx::system().caller, "obj_grant_map", map).await,
+        Value::Null
+    );
+}
+
+#[tokio::test]
 async fn space_updates_validate_every_field_and_record_what_changed() {
     let (w, _) = World::seeded().await;
     let h = human();
@@ -1578,4 +1668,42 @@ async fn references_that_name_nothing_visible_are_not_found() {
     assert!(!w.obj.has_key("SCP").await.unwrap());
     assert!(!w.obj.objective_open("obj_x", "ep_w").await.unwrap());
     assert!(!w.obj.sees(&h, "spc_x").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_explicit_project_slug_is_stored_as_given_and_a_title_is_normalized_only_for_a_default_slug()
+ {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let p = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "Build Tools", "slug": "build--tools"}),
+        )
+        .await;
+    assert_eq!(p["slug"], "build--tools");
+    assert_eq!(
+        w.ok(&h, "obj_get", json!({"item": "local/scp/build--tools"}))
+            .await["id"],
+        p["id"]
+    );
+    assert_eq!(
+        w.ok(
+            &h,
+            "obj_update",
+            json!({"item": p["id"], "set": {"slug": "tools-"}})
+        )
+        .await["slug"],
+        "tools-"
+    );
+    assert_eq!(
+        w.ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "Build  Tools!"})
+        )
+        .await["slug"],
+        "build-tools"
+    );
 }

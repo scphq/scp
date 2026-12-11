@@ -2,9 +2,9 @@ import { APP_FILE, shell } from "../../objectives/scripts/shell";
 import { authenticate } from "./credentials";
 import type { Env, User } from "./env";
 import { ORG_HEADER } from "./hub/grant";
-import { hubStub, INTERNAL } from "./hub/routes";
+import { type DashBinding, hubEvents, hubStub, INTERNAL } from "./hub/routes";
 import { requireMember } from "./orgs";
-import { HttpError, json } from "./util";
+import { corsOrigins, foreignPage, HttpError, json } from "./util";
 import { type Ctx, checkCsrf, checkOrigin, loadCtx } from "./web";
 
 /** the header the org hub reads the caller of an objectives call from */
@@ -16,9 +16,14 @@ export interface ObjCaller {
   name: string;
   role: "owner" | "admin" | "member";
   scoped: boolean;
+  /** the device credential or browser session the call came with, so that the hub ends a batch it revokes */
+  credential?: string;
+  /** when that credential or session ends, in Unix milliseconds; a batch entry after it is refused */
+  expires?: number;
 }
 
 const RPC_BODY_MAX = 2 * 1024 * 1024;
+const OPEN_ENDED_MS = 365 * 86_400_000;
 
 /** a signed-in member as the hub's objectives see them */
 export function memberCaller(user: User, role: ObjCaller["role"]): ObjCaller {
@@ -53,10 +58,18 @@ async function readLimited(req: Request, max: number): Promise<ArrayBuffer> {
   return out.buffer;
 }
 
-/** a signed-in browser for `?org=`, or a device credential for its own org */
-async function caller(req: Request, env: Env, url: URL): Promise<{ orgId: string; handle: string; caller: ObjCaller }> {
+/** a signed-in browser for `?org=`, or a device credential for its own org; `stream` checks a browser's origin on a GET too */
+async function caller(
+  req: Request,
+  env: Env,
+  url: URL,
+  stream = false,
+): Promise<{ orgId: string; handle: string; caller: ObjCaller; userId: string; binding: DashBinding }> {
+  if (foreignPage(req, env)) throw new HttpError(403, "bad_origin", "This request came from another site.");
   const header = req.headers.get("authorization");
   let user: User;
+  let binding: DashBinding;
+  let ends: number | undefined;
   let handle = url.searchParams.get("org") ?? "";
   if (header !== null) {
     const auth = await authenticate(env.DB, header);
@@ -65,18 +78,70 @@ async function caller(req: Request, env: Env, url: URL): Promise<{ orgId: string
     if (handle && handle !== auth.grant.org) throw new HttpError(404, "not_found", "No such organization.");
     handle = auth.grant.org;
     user = { id: auth.grant.userId, email: auth.grant.email };
+    binding = { token: auth.grant.credentialId, expires: auth.grant.expiresAt ?? Date.now() + OPEN_ENDED_MS };
+    ends = auth.grant.expiresAt ?? undefined;
   } else {
     const ctx: Ctx = await loadCtx(req, env);
-    if (!ctx.user) throw new HttpError(401, "signed_out", "Your session ended. Sign in again.");
-    if (req.method !== "GET" && req.method !== "HEAD") {
+    if (!ctx.user || !ctx.sessionHash) throw new HttpError(401, "signed_out", "Your session ended. Sign in again.");
+    if (stream) checkOrigin(ctx);
+    else if (req.method !== "GET" && req.method !== "HEAD") {
       checkOrigin(ctx);
       checkCsrf(ctx, req.headers.get("x-csrf-token"));
     }
     user = ctx.user;
+    binding = { session: ctx.sessionHash, expires: ctx.sessionExpires ?? ctx.now };
+    ends = binding.expires;
   }
   if (!handle) throw new HttpError(400, "invalid_params", "Name the org with ?org=.");
   const m = await requireMember(env.DB, handle, user.id);
-  return { orgId: m.org.id, handle: m.org.handle, caller: memberCaller(user, m.role) };
+  const credential = binding.token ?? binding.session;
+  return {
+    orgId: m.org.id,
+    handle: m.org.handle,
+    caller: { ...memberCaller(user, m.role), ...(credential ? { credential } : {}), ...(ends !== undefined ? { expires: ends } : {}) },
+    userId: user.id,
+    binding,
+  };
+}
+
+/** the origins a separately hosted app may call the objectives routes from with a bearer: `CORS_ORIGINS`, comma separated */
+function corsOrigin(req: Request, env: Env): string | null {
+  const origin = req.headers.get("origin");
+  if (!origin || origin === "null") return null;
+  return corsOrigins(env).includes(origin) ? origin : null;
+}
+
+function withCors(res: Response, origin: string | null): Response {
+  const out = new Response(res.body, res);
+  out.headers.append("vary", "origin");
+  if (origin) {
+    out.headers.set("access-control-allow-origin", origin);
+    out.headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+    out.headers.set("access-control-allow-headers", "authorization, content-type");
+    out.headers.set("access-control-max-age", "600");
+  }
+  return out;
+}
+
+/** `/v1/obj/*` with CORS for the configured origins: a preflight answers here, the call itself below */
+export async function objRoutes(req: Request, env: Env, url: URL): Promise<Response> {
+  const origin = corsOrigin(req, env);
+  if (req.method === "OPTIONS") return withCors(new Response(null, { status: 204, headers: { "cache-control": "no-store" } }), origin);
+  try {
+    return withCors(await objApi(req, env, url), origin);
+  } catch (e) {
+    if (!(e instanceof HttpError)) throw e;
+    return withCors(json({ error: e.code, message: e.message }, e.status), origin);
+  }
+}
+
+/** `GET /v1/dashboard/events?org=&obj=1`: the org's dashboard event stream for a signed-in browser or a device credential */
+export async function dashboardEvents(req: Request, env: Env, url: URL): Promise<Response> {
+  if (req.method !== "GET") throw new HttpError(405, "method_not_allowed", "The event stream is a GET.");
+  if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") throw new HttpError(426, "upgrade_required", "The event stream is a WebSocket.");
+  const { orgId, handle, caller: who, userId, binding } = await caller(req, env, url, true);
+  const obj = url.searchParams.get("obj") === "1" ? { caller: JSON.stringify(who), org: handle } : undefined;
+  return hubEvents(env, orgId, userId, binding, obj);
 }
 
 /** `GET /v1/obj/bootstrap` and `POST /v1/obj/rpc`: authenticated here, answered by the org's hub */
@@ -85,9 +150,10 @@ export async function objApi(req: Request, env: Env, url: URL): Promise<Response
   if (!(route === "bootstrap" && req.method === "GET") && !(route === "rpc" && req.method === "POST")) throw new HttpError(404, "not_found", "Not found.");
   if (route === "rpc" && !(req.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json"))
     throw new HttpError(415, "bad_content_type", "POST a JSON-RPC body.");
-  const { orgId, handle, caller: who } = await caller(req, env, url);
-  const headers = { [OBJ_CALLER_HEADER]: JSON.stringify(who), [ORG_HEADER]: handle, "content-type": "application/json" };
+  let { orgId, handle, caller: who } = await caller(req, env, url);
   const body = route === "rpc" ? await readLimited(req, RPC_BODY_MAX) : undefined;
+  if (body) ({ orgId, handle, caller: who } = await caller(req, env, url));
+  const headers = { [OBJ_CALLER_HEADER]: JSON.stringify(who), [ORG_HEADER]: handle, "content-type": "application/json" };
   const res = await hubStub(env, orgId).fetch(`${INTERNAL}/obj/${route}`, { method: req.method, headers, ...(body ? { body } : {}) });
   if (res.status === 404) {
     await res.body?.cancel();
@@ -113,6 +179,7 @@ export async function objPage(ctx: Ctx, user: User, handle: string): Promise<Res
     base: `${base}/objectives`,
     events: `${base}/events`,
     csrf: ctx.csrf,
+    session: "/v1/session",
     org: handle,
     signIn: "/sign-in",
   });
