@@ -148,8 +148,12 @@ describe("objectives on the hosted relay", () => {
         body: "[]",
       });
     for (let i = 0; i < 100; i++) {
-      expect((await post({})).status).toBe(403);
-      expect((await post({ "x-csrf-token": csrf })).status).toBe(200);
+      const refused = await post({});
+      const ok = await post({ "x-csrf-token": csrf });
+      expect(refused.status).toBe(403);
+      expect(((await refused.json()) as { error: string }).error).toBe("bad_csrf");
+      expect(ok.status).toBe(200);
+      expect(((await ok.json()) as { body: unknown }).body).toEqual([]);
     }
   });
 
