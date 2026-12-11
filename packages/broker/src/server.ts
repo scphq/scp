@@ -209,6 +209,8 @@ const PRESENCE_MS = 60_000
 /** how long a broker wake's run holds what it was offered: past the time its harness takes to queue it */
 const TICKET_HOLD_S = 180
 const OWNERSHIP_MS = 2_000
+/** how long a stopping broker lets its connections take the output queued for them before it cuts them */
+const STOP_FLUSH_MS = 2_000
 /** superseded tool surfaces the broker keeps refusing, newest kept */
 const SUPERSEDED_KEPT = 1024
 const INSTANCE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
@@ -796,8 +798,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return s.data.writer.pending + s.unsent
   }
 
-  function flush(s: Conn<Connection>) {
-    if (!s.data.closed) s.data.writer.flush((bytes) => s.write(bytes))
+  /** writes what the socket takes of a connection's queue; the bytes left in it */
+  function flush(s: Conn<Connection>): number {
+    if (s.data.closed) return 0
+    s.data.writer.flush((bytes) => s.write(bytes))
+    return s.data.writer.pending
   }
 
   const runners = runnerService(core, options.runnersPath ?? process.env.SCP_RUNNERS_FILE ?? join(dirname(policyFile), "runners.json"))
@@ -1107,7 +1112,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (partialLineMs <= 0) return
     s.data.lineTimer = setTimeout(() => {
       s.data.lineTimer = undefined
-      if (s.data.closed || !s.data.reader.buffered) return
+      if (closing || s.data.closed || !s.data.reader.buffered) return
       if (s.data.queueHead < s.data.queue.length) return armLineTimer(s)
       write(s, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "the request line was not finished in time", data: { code: "invalid_params" } } })
       s.end()
@@ -2834,7 +2839,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const deadline = Date.now() + 2000
       while (pending > 0 && Date.now() < deadline) await sleep(5)
       await Promise.race([judge.settled(), sleep(Math.max(0, deadline - Date.now()))])
-      for (const s of connections) s.end()
+      await Promise.all([...connections].map((s) => s.finish(() => flush(s), STOP_FLUSH_MS)))
       // closing a listener unlinks its path, which another broker may own by now
       if (ownsSocket()) {
         listener.close()

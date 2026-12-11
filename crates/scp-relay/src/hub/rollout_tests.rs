@@ -91,3 +91,110 @@ async fn a_link_that_closed_or_went_stale_frees_its_slot() {
     let (fresh, _) = hello_bridge(&hub, &g, "box-c").await;
     assert!(fresh["error"].is_null(), "{fresh}");
 }
+
+type Client = WebSocketStream<tokio::io::DuplexStream>;
+
+/// A socket whose writer holds the answer to request 1, which the 64 byte transport does not take whole, with the answers to
+/// requests 2 to 8 waiting in its queue.
+async fn socket_with_queued_answers() -> (Arc<Hub>, Grant, Client, tokio::task::JoinHandle<()>) {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (hub, g) = fixture().await;
+    let (near, far) = tokio::io::duplex(64);
+    let served = WebSocketStream::from_raw_socket(near, Role::Server, None).await;
+    let mut client = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
+    let request = crate::AuthRequest {
+        method: axum::http::Method::GET,
+        path: "/".into(),
+        headers: axum::http::HeaderMap::new(),
+        peer: "127.0.0.1:1".parse().unwrap(),
+        tls_client_cert_der: None,
+    };
+    let serving = tokio::spawn(hub.clone().websocket(
+        g.clone(),
+        served,
+        262_144,
+        300_000,
+        crate::AuthChain(Vec::new()),
+        request,
+    ));
+    for id in 1..=8 {
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":"whoami","params":{}});
+        client
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+    }
+    let account = hub.account(&g).await;
+    let mut queued = 0;
+    for _ in 0..150 {
+        queued = account
+            .lock()
+            .await
+            .connections
+            .values()
+            .filter_map(|c| c.socket.as_ref())
+            .map(|socket| socket.texts.max_capacity() - socket.texts.capacity())
+            .sum::<usize>();
+        if queued == 7 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(queued, 7);
+    (hub, g, client, serving)
+}
+
+/// What the client reads until the socket ends: the ids answered, the rollout notices, and the close code.
+async fn read_out(
+    client: &mut Client,
+    serving: tokio::task::JoinHandle<()>,
+) -> (Vec<u64>, usize, Option<u16>) {
+    use futures_util::StreamExt;
+    let (mut answered, mut notices, mut code) = (Vec::new(), 0, None);
+    while let Some(Ok(message)) = client.next().await {
+        match message {
+            Message::Text(text) => {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["method"] == "rollout" {
+                    notices += 1;
+                } else {
+                    assert_eq!(notices, 0, "an answer after the notice: {frame}");
+                    answered.push(frame["id"].as_u64().unwrap());
+                }
+            }
+            Message::Close(frame) => code = frame.map(|frame| u16::from(frame.code)),
+            _ => {}
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .expect("the socket task ended")
+        .unwrap();
+    (answered, notices, code)
+}
+
+#[tokio::test]
+async fn a_stopping_hub_sends_a_socket_its_queued_frames_before_the_rollout_notice() {
+    let (hub, _g, mut client, serving) = socket_with_queued_answers().await;
+    hub.shutdown();
+    let (answered, notices, code) = read_out(&mut client, serving).await;
+    assert_eq!(answered, (1..=8).collect::<Vec<u64>>());
+    assert_eq!(notices, 1);
+    assert_eq!(code, Some(scp_core::rollout::ROLLOUT_CLOSE));
+}
+
+#[tokio::test]
+async fn a_stopping_hub_sends_nothing_more_to_a_socket_it_already_closed() {
+    let (hub, g, mut client, serving) = socket_with_queued_answers().await;
+    for connection in hub.account(&g).await.lock().await.connections.values() {
+        if let Some(socket) = &connection.socket {
+            socket.close(4001, "the token grant expired, reconnect");
+        }
+    }
+    hub.shutdown();
+    let (answered, notices, code) = read_out(&mut client, serving).await;
+    assert_eq!(answered, vec![1]);
+    assert_eq!(notices, 0);
+    assert_eq!(code, Some(4001));
+}

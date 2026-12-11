@@ -1,0 +1,8 @@
+---
+"@scp-dev/broker": patch
+"@scp-dev/cli": patch
+"@scp-dev/spec": patch
+"scp-relay": patch
+---
+
+A broker that stops no longer cuts short a reply still queued for a connection. The TypeScript broker ended each socket and exited before the bytes left the process, so a large reply arrived truncated at a `swarm daemon restart` or an upgrade; it now gives each connection up to 2 s to take what is queued before it exits. The self-hosted Rust relay sends a socket the frames queued for it before the rollout notice on SIGTERM, instead of dropping them.

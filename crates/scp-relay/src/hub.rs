@@ -34,6 +34,10 @@ pub struct Grant {
     pub expires_at: i64,
     pub account: String,
 }
+/// How long after a shutdown began the hub keeps sending a socket the frames queued for it, before the rollout notice.
+const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
+/// How long one frame may take to reach a socket.
+const FRAME_SEND: Duration = Duration::from_secs(2);
 /// Bounded socket output handle. A full queue requests closure with 1013.
 #[derive(Clone)]
 pub struct SocketHandle {
@@ -534,6 +538,7 @@ pub struct Hub {
     store: Arc<dyn RelayStore>,
     limits: crate::http::Limits,
     shutdown: watch::Sender<bool>,
+    flush_until: std::sync::OnceLock<tokio::time::Instant>,
     active: AtomicUsize,
     drained: Notify,
     gate: Arc<dyn xacct::Gate>,
@@ -577,6 +582,7 @@ impl Hub {
             store,
             limits,
             shutdown,
+            flush_until: std::sync::OnceLock::new(),
             active: AtomicUsize::new(0),
             drained: Notify::new(),
             gate: Arc::new(xacct::PassGate),
@@ -1041,9 +1047,18 @@ impl Hub {
     pub(crate) fn dashboard_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown.subscribe()
     }
-    /// Signal all socket writer tasks to send the rollout notice and close with 4012.
+    /// Signal all socket writer tasks to send what is queued, then the rollout notice, and close with 4012.
     pub fn shutdown(&self) {
+        let _ = self
+            .flush_until
+            .set(tokio::time::Instant::now() + SHUTDOWN_FLUSH);
         self.shutdown.send_replace(true);
+    }
+    /// How long a stopping hub still sends queued frames.
+    fn flush_left(&self) -> Duration {
+        self.flush_until.get().map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(tokio::time::Instant::now())
+        })
     }
     /// Whether a graceful shutdown has begun.
     pub fn stopping(&self) -> bool {
@@ -1102,8 +1117,20 @@ impl Hub {
         let draining = self.clone();
         let mut writer = tokio::spawn(async move {
             loop {
+                let mut limit = FRAME_SEND;
                 let output = tokio::select! { biased;
-                    _ = shutdown.wait_for(|v| *v) => Some(Output::Close(draining.drain_closure())),
+                    _ = shutdown.wait_for(|v| *v) => {
+                        let left = draining.flush_left();
+                        let requested = closing.borrow().clone();
+                        match (requested, rx.try_recv()) {
+                            (Some(closure), _) => Some(Output::Close(closure)),
+                            (None, Ok(text)) if !left.is_zero() => {
+                                limit = limit.min(left);
+                                Some(Output::Text(text))
+                            }
+                            _ => Some(Output::Close(draining.drain_closure())),
+                        }
+                    },
                     changed = closing.changed() => {
                         if changed.is_err() { break; }
                         let value = closing.borrow().clone();
@@ -1121,11 +1148,8 @@ impl Hub {
                         let mut sent = true;
                         for line in lines {
                             if !matches!(
-                                tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    sink.send(Message::Text(line.into()))
-                                )
-                                .await,
+                                tokio::time::timeout(limit, sink.send(Message::Text(line.into())))
+                                    .await,
                                 Ok(Ok(()))
                             ) {
                                 sent = false;
@@ -1160,8 +1184,9 @@ impl Hub {
                         )
                     }
                 };
+                let limit = if terminal { FRAME_SEND } else { limit };
                 if !matches!(
-                    tokio::time::timeout(Duration::from_secs(2), sink.send(message)).await,
+                    tokio::time::timeout(limit, sink.send(message)).await,
                     Ok(Ok(()))
                 ) {
                     break;
