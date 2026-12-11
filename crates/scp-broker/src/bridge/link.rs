@@ -2644,10 +2644,16 @@ mod tests {
         assert_eq!(refused.data.map(|d| d.code), Some(ErrorCode::TooLarge));
     }
 
-    async fn insert_agent(core: &Core, handle: &str, active: i64, asleep: bool, parent: Option<&str>) {
+    async fn insert_agent(
+        core: &Core,
+        handle: &str,
+        active: i64,
+        asleep: bool,
+        parent: Option<&str>,
+    ) {
         core.store
             .all(
-                "INSERT INTO endpoints (id, handle, kind, harness, created_at, last_seen, connections, hibernate, parent) VALUES (?, ?, 'agent', 'claude-code', ?, ?, ?, ?, ?)",
+                "INSERT INTO endpoints (id, handle, kind, harness, created_at, last_seen, connections, hibernate, parent_ep) VALUES (?, ?, 'agent', 'claude-code', ?, ?, ?, ?, ?)",
                 &[
                     crate::store::SqlValue::Text(handle.into()),
                     crate::store::SqlValue::Text(handle.into()),
@@ -2674,7 +2680,9 @@ mod tests {
 
     async fn mirrored(sent: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Value> {
         let mut views = Vec::new();
-        while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(300), sent.recv()).await {
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(300), sent.recv()).await
+        {
             let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             if frame["method"] == "mirror" {
                 views.extend(
@@ -2693,11 +2701,15 @@ mod tests {
     const OLD: i64 = 2 * WAKEABLE_MIRROR_MS;
 
     #[tokio::test]
-    async fn the_hibernate_barrier_sends_a_sleeper_asleep_for_over_a_day_offline_once_and_never_hibernated() {
+    async fn the_hibernate_barrier_sends_a_sleeper_asleep_for_over_a_day_offline_once_and_never_hibernated()
+     {
         let mut core = core().await;
         insert_agent(&core, "napper", now_ms() - OLD, true, None).await;
         insert_agent(&core, "dozer", now_ms() - OLD, true, None).await;
-        let bridge = Bridge::attach(BridgeConfig::new("http://localhost:7", "laptop", None), &mut core);
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
         let _sent = linked(&bridge, &["napper"]);
         let views = bridge
             .mirror_views(&core, vec!["napper".into(), "dozer".into()])
@@ -2706,14 +2718,22 @@ mod tests {
         assert_eq!(views[0]["address"], "local/napper");
         assert_eq!(views[0]["presence"], "offline");
         assert!(!bridge.link().known.contains("napper"));
-        assert!(bridge.mirror_views(&core, vec!["napper".into()]).await.is_empty());
+        assert!(
+            bridge
+                .mirror_views(&core, vec!["napper".into()])
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
     async fn reconcile_sends_a_known_sleeper_that_aged_past_a_day_offline_once() {
         let mut core = core().await;
         insert_agent(&core, "napper", now_ms() - OLD, true, None).await;
-        let bridge = Bridge::attach(BridgeConfig::new("http://localhost:7", "laptop", None), &mut core);
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
         let mut sent = linked(&bridge, &["napper"]);
         let core: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
         bridge.reconcile(&core).await;
@@ -2727,12 +2747,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_full_mirror_retires_a_known_sleeper_past_a_day_and_sends_a_kept_parent_asleep_that_long_offline() {
+    async fn a_full_mirror_retires_a_known_sleeper_past_a_day_and_sends_a_kept_parent_asleep_that_long_offline()
+     {
         let mut core = core().await;
         insert_agent(&core, "napper", now_ms() - OLD, true, None).await;
         insert_agent(&core, "lead", now_ms() - OLD, true, None).await;
         insert_agent(&core, "app", now_ms(), false, Some("lead")).await;
-        let bridge = Bridge::attach(BridgeConfig::new("http://localhost:7", "laptop", None), &mut core);
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
         let _sent = linked(&bridge, &["napper"]);
         let frames = bridge.full_mirror(&mut core).await.unwrap();
         let views: Vec<Value> = frames
