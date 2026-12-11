@@ -322,7 +322,10 @@ impl AccountHub {
             .map(|m| m.thread.clone())
             .or_else(|| requested_thread.as_str().map(str::to_owned))
             .unwrap_or_else(|| validation::new_id("thr_"));
+        let objectives_thread =
+            c.obj_tag.is_some() && (thread.starts_with("obj:") || thread.starts_with("chat:"));
         if !notice
+            && !objectives_thread
             && !self
                 .store
                 .messages(&self.account_id, Some(&thread), 0, 1)
@@ -367,12 +370,12 @@ impl AccountHub {
         if p["require_reply"] == true {
             envelope["require_reply"] = json!(true);
         }
-        if let Some((via, obj)) = self.obj_tag.take() {
+        if let Some((via, obj)) = &c.obj_tag {
             if !via.is_null() {
-                envelope["via"] = via;
+                envelope["via"] = via.clone();
             }
             if !obj.is_null() {
-                envelope["obj"] = obj;
+                envelope["obj"] = obj.clone();
             }
         }
         let mut result = json!({"id":id,"thread":thread,"hop":hop,"deliveries":recipients.iter().map(|e|{
@@ -434,13 +437,14 @@ impl AccountHub {
                 }
             }
         }
+        let mut answers = Vec::new();
         if let Some(ask) = parent
             .as_ref()
             .filter(|m| kind == "reply" && m.thread.starts_with("obj:") && self.obj_served())
         {
-            changes
-                .states
-                .push(self.obj_answer_handoff(&ask.id, from, body).await?);
+            let handoff = self.obj_answer_handoff(&ask.id, from, body).await?;
+            answers.push(handoff.0.clone());
+            changes.states.push(handoff);
         }
         let paused_pair = changes
             .states
@@ -473,7 +477,7 @@ impl AccountHub {
                 changes,
             )
             .await?;
-        self.obj_answers().await;
+        self.obj_answers(Some(answers)).await;
         self.observe(from, now);
         for e in &recipients {
             self.observe(&e.id, now);

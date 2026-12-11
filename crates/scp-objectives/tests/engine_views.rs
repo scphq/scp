@@ -990,3 +990,248 @@ async fn an_excerpt_cut_inside_a_supplementary_character_ends_before_it() {
     let mine = w.ok(&h, "obj_items", json!({"view": "my"})).await;
     assert_eq!(mine["items"][0]["excerpt"], "a".repeat(199));
 }
+
+#[tokio::test]
+async fn a_saved_view_lists_its_own_spaces_items_and_a_view_across_spaces_lists_every_spaces() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    w.ok(&h, "obj_space_create", json!({"slug": "ops", "key": "OPS"}))
+        .await;
+    w.ok(
+        &h,
+        "obj_create",
+        json!({"space": "scp", "kind": "issue", "title": "a"}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_create",
+        json!({"space": "ops", "kind": "issue", "title": "b"}),
+    )
+    .await;
+    let own = w
+        .ok(
+            &h,
+            "obj_put",
+            json!({"type": "view", "space": "scp", "name": "own"}),
+        )
+        .await;
+    let across = w
+        .ok(
+            &h,
+            "obj_put",
+            json!({"type": "view", "space": null, "name": "across"}),
+        )
+        .await;
+    for (mut params, want) in [
+        (json!({"view": own["id"]}), vec!["a"]),
+        (json!({"view": own["id"], "space": "ops"}), vec![]),
+        (
+            json!({"view": own["id"], "spaces": ["scp", "ops"]}),
+            vec!["a"],
+        ),
+        (json!({"view": across["id"]}), vec!["a", "b"]),
+    ] {
+        params["sort"] = json!([{"field": "title", "dir": "asc"}]);
+        let got = ids(&w.ok(&h, "obj_items", params.clone()).await, "title");
+        assert_eq!(got, want, "{params}");
+    }
+}
+
+#[tokio::test]
+async fn a_negated_filter_term_keeps_the_items_that_lack_the_field() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let dated = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "dated", "due": "2026-12-10"}),
+        )
+        .await;
+    let undated = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "undated"}),
+        )
+        .await;
+    for (filter, want) in [
+        (json!("-due:2026-12-10"), &undated),
+        (
+            json!({"not": {"field": "due", "op": "lt", "value": "2026-12-11"}}),
+            &undated,
+        ),
+        (
+            json!({"not": {"not": {"field": "due", "op": "eq", "value": "2026-12-10"}}}),
+            &dated,
+        ),
+    ] {
+        let page = w
+            .ok(&h, "obj_items", json!({"space": "scp", "filter": filter}))
+            .await;
+        assert_eq!(ids(&page, "id"), [want["id"].as_str().unwrap()]);
+    }
+}
+
+#[tokio::test]
+async fn search_finds_a_word_anywhere_in_a_body_past_its_first_2000_words() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let words: Vec<String> = (0..2000).map(|n| format!("w{n}")).collect();
+    let body = format!("{} quasarneedle", words.join(" "));
+    w.ok(
+        &h,
+        "obj_create",
+        json!({"space": "scp", "kind": "issue", "title": "long", "body": body}),
+    )
+    .await;
+    let r = w
+        .ok(
+            &h,
+            "obj_items",
+            json!({"space": "scp", "q": "quasarneedle"}),
+        )
+        .await;
+    assert_eq!(ids(&r, "title"), ["long"]);
+}
+
+#[tokio::test]
+async fn changing_cycle_settings_keeps_the_days_first_history_point() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    w.ok(
+        &h,
+        "obj_space_update",
+        json!({"space": "scp", "set": {"cycles": {"weeks": 1, "starts_on": "2026-12-09"}}}),
+    )
+    .await;
+    let cycles = w
+        .ok(&h, "obj_records", json!({"type": "cycle", "space": "scp"}))
+        .await;
+    let current = cycles["records"][0]["id"].clone();
+    w.ok(
+        &h,
+        "obj_create",
+        json!({"space": "scp", "kind": "issue", "title": "x", "cycle": current, "estimate": 1}),
+    )
+    .await;
+    w.advance(3_600_000);
+    w.ok(
+        &h,
+        "obj_space_update",
+        json!({"space": "scp", "set": {"cycles": {"weeks": 1, "starts_on": "2026-12-09", "rollover": false}}}),
+    )
+    .await;
+    let after = w
+        .ok(&h, "obj_records", json!({"type": "cycle", "space": "scp"}))
+        .await;
+    assert_eq!(after["records"][0]["id"], current);
+    assert_eq!(
+        after["records"][0]["rollup"]["history"],
+        json!([{"date": "2026-12-09", "points": 0, "points_completed": 0, "points_started": 0}])
+    );
+}
+
+#[tokio::test]
+async fn a_relative_date_over_several_spaces_sharing_one_time_zone_resolves_in_that_zone() {
+    let w = World::new().await;
+    let h = human();
+    let now = w.state.lock().unwrap().now;
+    let today = |zone: &str| scp_objectives::engine::query::today_in(zone, now).unwrap();
+    let zone = ["Pacific/Kiritimati", "Etc/GMT+12"]
+        .into_iter()
+        .find(|zone| today(zone) != today("UTC"))
+        .unwrap();
+    for n in 0..2 {
+        let slug = format!("tz{n}");
+        w.ok(
+            &h,
+            "obj_space_create",
+            json!({"slug": slug, "key": format!("TZ{n}"), "name": slug, "timezone": zone}),
+        )
+        .await;
+        w.ok(
+            &h,
+            "obj_create",
+            json!({"space": slug, "kind": "issue", "title": slug, "due": today(zone)}),
+        )
+        .await;
+    }
+    let found = w.ok(&h, "obj_items", json!({"filter": "due:today"})).await;
+    assert_eq!(found["items"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_relative_date_over_several_spaces_resolves_in_each_items_own_space_time_zone() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let now = w.state.lock().unwrap().now;
+    let mut want = Vec::new();
+    for (n, zone) in ["Pacific/Kiritimati", "Pacific/Pago_Pago"]
+        .into_iter()
+        .enumerate()
+    {
+        let slug = format!("tz{n}");
+        w.ok(
+            &h,
+            "obj_space_create",
+            json!({"slug": slug, "key": format!("TZ{n}"), "name": slug, "timezone": zone}),
+        )
+        .await;
+        let due = scp_objectives::engine::query::today_in(zone, now).unwrap();
+        let item = w
+            .ok(
+                &h,
+                "obj_create",
+                json!({"space": slug, "kind": "issue", "title": slug, "due": due}),
+            )
+            .await;
+        want.push(item["id"].as_str().unwrap().to_owned());
+    }
+    let mut found = ids(
+        &w.ok(&h, "obj_items", json!({"filter": "due:today"})).await,
+        "id",
+    );
+    found.sort();
+    want.sort();
+    assert_eq!(found, want);
+    let overdue = w
+        .ok(
+            &h,
+            "obj_items",
+            json!({"filter": {"field": "due", "op": "lt", "value": "today"}}),
+        )
+        .await;
+    assert_eq!(overdue["items"], json!([]));
+}
+
+#[tokio::test]
+async fn a_relative_filter_date_is_measured_from_the_hosts_clock_not_the_machines() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    w.state.lock().unwrap().now = 1_767_268_800_000;
+    let item = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "x", "due": "2026-01-02"}),
+        )
+        .await;
+    for (value, want) in [("+1d", json!([item["id"]])), ("today", json!([]))] {
+        let page = w
+            .ok(
+                &h,
+                "obj_items",
+                json!({"space": "scp", "filter": {"field": "due", "op": "eq", "value": value}}),
+            )
+            .await;
+        let ids: Vec<Value> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].clone())
+            .collect();
+        assert_eq!(json!(ids), want, "{value}");
+    }
+}

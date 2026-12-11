@@ -39,6 +39,14 @@ function sessionOnly(actor: Actor): void {
   if (actor.orgId) throw new HttpError(403, "forbidden", "This needs a signed-in browser session.");
 }
 
+/** `GET /v1/session`: the signed-in browser's current CSRF token, for a page whose embedded one a sign-in elsewhere made stale */
+async function sessionCsrf(req: Request, env: Env): Promise<Response> {
+  const ctx = await loadCtx(req, env);
+  checkOrigin(ctx);
+  if (!ctx.user) throw new HttpError(401, "signed_out", "Your session ended. Sign in again.");
+  return json({ csrf: ctx.csrf });
+}
+
 /** `GET /v1/whoami`: what a bearer is, for `swarm login --token` and the hub */
 async function whoami(req: Request, env: Env): Promise<Response> {
   const auth = await authenticate(env.DB, req.headers.get("authorization"));
@@ -61,6 +69,7 @@ export async function api(req: Request, env: Env, url: URL): Promise<Response> {
   const method = req.method;
   const now = Date.now();
   if (parts[0] === "whoami" && parts.length === 1 && method === "GET") return whoami(req, env);
+  if (parts[0] === "session" && parts.length === 1 && method === "GET") return sessionCsrf(req, env);
 
   const actor = await actorOf(req, env);
   if (parts[0] === "orgs" && parts.length === 1) {

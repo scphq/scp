@@ -234,6 +234,25 @@ describe("bridge", () => {
     expect(await code(app.request("send", { to: "b/lead", body: "x" }))).toBe("not_found")
   })
 
+  test("on a broker a tree role passes only down local spawn links, not to an agent linked under another machine's member", async () => {
+    const fake = hubServer()
+    const a = await machine(fake, "a")
+    const b = await machine(fake, "b")
+    await agent(b, "lead")
+    await waitFor(() => a.core.list({ all: true }).find((v) => v.address === "ada/b/lead"), "b/lead on a")
+    const human = await RelayClient.connect(a.socket)
+    cleanups.push(() => human.close())
+    await human.hello({ human: true, tty: true })
+    await human.request("obj_space_create", { slug: "priv", key: "PRIV", name: "priv" })
+    await human.request("obj_space_member", { space: "priv", principal: "b/lead", role: "member", tree: true })
+    const item = await human.request<{ id: string }>("obj_create", { space: "priv", kind: "issue", title: "secret" })
+    const side = await RelayClient.connect(a.socket)
+    cleanups.push(() => side.close())
+    const joined = await side.hello({ claim: { handle: "side", harness: "claude-code", session: "s-side", under: "b/lead" } })
+    expect(joined.endpoint?.parent).toBe("ada/b/lead")
+    expect(await code(side.request("obj_get", { item: item.id }))).toBe("not_found")
+  })
+
   test("a broker linked again under a new machine name relabels its endpoints, mirrors them there, and the old name leaves nothing behind", async () => {
     const fake = hubServer()
     const root = mkdtempSync(join(tmpdir(), "relay-bridge-rename-"))

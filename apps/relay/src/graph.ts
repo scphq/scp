@@ -130,7 +130,8 @@ export async function eventsRoute(ctx: Ctx, user: User, handle: string): Promise
   checkOrigin(ctx);
   const m = await requireMember(ctx.env.DB, handle, user.id);
   const obj = ctx.url.searchParams.get("obj") === "1" ? { caller: JSON.stringify(memberCaller(user, m.role)), org: m.org.handle } : undefined;
-  return hubEvents(ctx.env, m.org.id, user.id, obj);
+  const binding = { ...(ctx.sessionHash ? { session: ctx.sessionHash } : {}), expires: ctx.sessionExpires ?? ctx.now };
+  return hubEvents(ctx.env, m.org.id, user.id, binding, obj);
 }
 
 export const GRAPH_CSS = `

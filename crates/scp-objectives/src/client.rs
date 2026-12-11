@@ -169,9 +169,25 @@ impl ObjTransport for HttpTransport {
                 "the objectives route answered something that is not JSON",
             )
         })?;
-        if let Some(error) = body.get("error").filter(|e| truthy(e)) {
-            let empty = Map::new();
-            let error = error.as_object().unwrap_or(&empty);
+        let invalid = || {
+            RelayError::new(
+                ErrorCode::Unavailable,
+                "the objectives route answered something that is not a JSON-RPC response",
+            )
+        };
+        let Value::Object(mut body) = body else {
+            return Err(invalid());
+        };
+        if body.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || body.get("id").and_then(Value::as_f64) != Some(id as f64)
+            || body.contains_key("result") == body.contains_key("error")
+        {
+            return Err(invalid());
+        }
+        if let Some(error) = body.get("error") {
+            let Value::Object(error) = error else {
+                return Err(invalid());
+            };
             return Err(rpc_error(
                 error,
                 "refused",
@@ -180,7 +196,7 @@ impl ObjTransport for HttpTransport {
                 None,
             ));
         }
-        Ok(body.get("result").cloned().unwrap_or(Value::Null))
+        Ok(body.remove("result").unwrap_or(Value::Null))
     }
 }
 

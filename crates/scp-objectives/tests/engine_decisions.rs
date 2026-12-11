@@ -499,6 +499,51 @@ async fn a_released_item_keeps_its_lane_as_last_agent_and_wakes_it_not_the_paren
 }
 
 #[tokio::test]
+async fn a_retired_current_agent_hands_the_wake_target_back_to_the_previous_agent() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    for a in ["ep_a", "ep_b"] {
+        w.agent(a);
+        set_ep(&w, a, ep(|_| {}));
+        add_member(&w, a).await;
+    }
+    let item = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "t", "agent": "ep_a"}),
+        )
+        .await;
+    for set in [json!({"agent": "ep_b"}), json!({"state": "done"})] {
+        w.ok(&h, "obj_update", json!({"item": item["id"], "set": set}))
+            .await;
+    }
+    let target = |v: Value| v["agent"]["principal"]["id"].clone();
+    assert_eq!(
+        target(w.ok(&h, "obj_context", json!({"item": item["id"]})).await),
+        "ep_b"
+    );
+    set_ep(&w, "ep_b", ep(|s| s.retired = true));
+    assert_eq!(
+        target(w.ok(&h, "obj_context", json!({"item": item["id"]})).await),
+        "ep_a"
+    );
+    w.state.lock().unwrap().requests.clear();
+    let out = w.ok(&h, "obj_wake", json!({"item": item["id"]})).await;
+    assert_eq!(out["outcome"], "live");
+    assert_eq!(out["target"], "ep_a");
+    let to: Vec<String> = w
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|r| r.to.clone())
+        .collect();
+    assert_eq!(to, ["ep_a"]);
+}
+
+#[tokio::test]
 async fn an_unwakeable_lane_gets_a_fresh_lane_from_the_nearest_live_ancestor_agent() {
     let (w, _, _) = lane().await;
     let p = w
@@ -2225,7 +2270,7 @@ async fn a_chat_seed_before_a_deleted_lanes_release_and_a_later_assignment_still
 }
 
 #[tokio::test]
-async fn a_lane_no_longer_in_the_space_is_never_woken_and_a_removed_members_unread_leaves_the_space_out()
+async fn a_lane_no_longer_in_the_space_is_never_woken_but_its_owner_hears_and_a_removed_members_unread_leaves_the_space_out()
  {
     let (w, _, item) = lane().await;
     w.ok(
@@ -2248,6 +2293,16 @@ async fn a_lane_no_longer_in_the_space_is_never_woken_and_a_removed_members_unre
     )
     .await;
     assert_eq!(requests(&w), 0);
+    let inbox = w.ok(&human(), "obj_inbox", json!({})).await;
+    assert!(
+        inbox["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["item"]["id"] == item["id"]
+                && n["reason"] == "review"
+                && n["summary"] == "needs a fresh lane")
+    );
     add_member(&w, "ep_bob").await;
     w.ok(&bob(), "obj_subscribe", json!({"item": item["id"]}))
         .await;
@@ -2432,6 +2487,55 @@ async fn a_chat_seed_from_an_earlier_event_lists_only_the_initiatives_its_caller
         .await;
     let started = serde_json::to_string(&w.state.lock().unwrap().chats_started).unwrap();
     assert!(!started.contains(ini["id"].as_str().unwrap()), "{started}");
+}
+
+#[tokio::test]
+async fn an_earlier_chat_seed_keeps_the_initiative_links_a_later_writer_could_not_see() {
+    let (w, _, _) = lane().await;
+    let h = human();
+    add_member(&w, "ep_bob").await;
+    w.ok(
+        &h,
+        "obj_space_create",
+        json!({"slug": "priv", "key": "PRV", "name": "Private", "access": "private"}),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (space, title) in [("priv", "hidden"), ("scp", "seen"), ("scp", "other")] {
+        let made = w
+            .ok(
+                &h,
+                "obj_create",
+                json!({"space": space, "kind": "initiative", "title": title}),
+            )
+            .await;
+        ids.push(made["id"].as_str().unwrap().to_owned());
+    }
+    let p = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "p", "agent": "ep_w", "initiatives": [ids[0], ids[1]]}),
+        )
+        .await;
+    let events = w
+        .ok(&h, "obj_events", json!({"space": "scp", "item": p["id"]}))
+        .await;
+    let at = events["events"].as_array().unwrap().last().unwrap()["seq"].clone();
+    w.ok(
+        &bob(),
+        "obj_update",
+        json!({"item": p["id"], "set": {"initiatives": [ids[2]]}}),
+    )
+    .await;
+    w.ok(&h, "obj_chat_start", json!({"item": p["id"], "at": at}))
+        .await;
+    let mut got: Vec<String> =
+        serde_json::from_value(last_seed(&w)["context"]["item"]["initiatives"].clone()).unwrap();
+    got.sort();
+    let mut want = vec![ids[0].clone(), ids[1].clone()];
+    want.sort();
+    assert_eq!(got, want);
 }
 
 #[tokio::test]
@@ -2685,6 +2789,86 @@ async fn a_chats_next_stays_below_its_lowest_pending_turn() {
 }
 
 #[tokio::test]
+async fn a_wake_never_reaches_an_agent_that_lost_its_role_as_target_or_fresh_lane_ancestor() {
+    let (w, _, item) = lane().await;
+    let p = w
+        .ok(
+            &human(),
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "p", "agent": "ep_lead"}),
+        )
+        .await;
+    w.ok(
+        &human(),
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_lead", "remove": true}),
+    )
+    .await;
+    let fresh = w
+        .ok(
+            &human(),
+            "obj_create",
+            json!({"parent": p["id"], "kind": "issue", "title": "private plan"}),
+        )
+        .await;
+    w.state.lock().unwrap().requests.clear();
+    let out = w
+        .ok(
+            &human(),
+            "obj_wake",
+            json!({"item": fresh["id"], "fresh": true}),
+        )
+        .await;
+    assert_eq!(out["outcome"], "fresh");
+    let out = w
+        .ok(&human(), "obj_wake", json!({"item": item["id"]}))
+        .await;
+    assert_eq!(out["outcome"], "fresh");
+    assert!(w.state.lock().unwrap().requests.is_empty());
+}
+
+#[tokio::test]
+async fn an_implicit_wake_the_host_cannot_store_fails_the_change_that_triggered_it() {
+    let (w, _, _) = lane().await;
+    w.agent("ep_down");
+    set_ep(
+        &w,
+        "ep_down",
+        ep(|s| {
+            s.presence = "hibernated".into();
+            s.revivable = true;
+        }),
+    );
+    add_member(&w, "ep_down").await;
+    let item = w
+        .ok(
+            &human(),
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "sleepy", "agent": "ep_down"}),
+        )
+        .await;
+    w.ok(
+        &human(),
+        "obj_update",
+        json!({"item": item["id"], "set": {"state": "done"}}),
+    )
+    .await;
+    assert_eq!(
+        w.code(
+            &human(),
+            "obj_update",
+            json!({"item": item["id"], "set": {"state": "todo"}})
+        )
+        .await,
+        "unavailable"
+    );
+    assert_eq!(
+        w.ok(&human(), "obj_get", json!({"item": item["id"]})).await["state"],
+        "done"
+    );
+}
+
+#[tokio::test]
 async fn a_fresh_lane_request_the_host_cannot_store_fails_the_wake_instead_of_asking_the_next_agent()
  {
     let (w, _, _) = lane().await;
@@ -2826,5 +3010,333 @@ async fn a_chat_seed_as_of_an_event_shows_the_items_external_entries_then_never_
     assert_eq!(
         last_seed(&w)["context"]["item"]["external"],
         json!({"key": {"id": "imp:1"}, "tracker": {"id": "A-1"}})
+    );
+}
+
+#[tokio::test]
+async fn a_guest_who_owns_an_item_may_ask_its_agent_but_never_wake_it() {
+    let (w, _, _) = lane().await;
+    let h = human();
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_bob", "role": "guest"}),
+    )
+    .await;
+    let mine = w
+        .ok(
+            &bob(),
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "report"}),
+        )
+        .await;
+    assert_eq!(mine["owner"], "ep_bob");
+    w.ok(
+        &h,
+        "obj_update",
+        json!({"item": mine["id"], "set": {"agent": "ep_w"}}),
+    )
+    .await;
+    let asked = w
+        .ok(
+            &bob(),
+            "obj_ask",
+            json!({"item": mine["id"], "text": "any news?"}),
+        )
+        .await;
+    assert_eq!(asked["ask"]["kind"], "ask");
+    assert_eq!(asked["send"]["to"], "ep_w");
+    assert_eq!(
+        w.code(&bob(), "obj_wake", json!({"item": mine["id"]}))
+            .await,
+        "scope_refused"
+    );
+    let theirs = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "other", "agent": "ep_w"}),
+        )
+        .await;
+    assert_eq!(
+        w.code(
+            &bob(),
+            "obj_ask",
+            json!({"item": theirs["id"], "text": "hi"})
+        )
+        .await,
+        "scope_refused"
+    );
+}
+
+#[tokio::test]
+async fn a_guest_agent_with_authority_over_the_wake_target_may_ask_it_but_never_wake_it() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let sup = w.agent("ep_sup");
+    w.agent("ep_wk");
+    w.set_parent("ep_wk", "ep_sup");
+    for (principal, role) in [("ep_sup", "guest"), ("ep_wk", "member")] {
+        w.ok(
+            &h,
+            "obj_space_member",
+            json!({"space": "scp", "principal": principal, "role": role}),
+        )
+        .await;
+    }
+    let item = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "work", "agent": "ep_wk"}),
+        )
+        .await;
+    let asked = w
+        .ok(
+            &sup,
+            "obj_ask",
+            json!({"item": item["id"], "text": "status?"}),
+        )
+        .await;
+    assert_eq!(asked["ask"]["kind"], "ask");
+    assert_eq!(asked["send"]["to"], "ep_wk");
+    assert_eq!(
+        w.code(&sup, "obj_wake", json!({"item": item["id"]})).await,
+        "scope_refused"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_may_ask_through_its_own_item_but_never_wake_its_own_lane_fresh_or_not() {
+    let (w, worker, item) = lane().await;
+    w.ok(
+        &human(),
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_w", "role": "member"}),
+    )
+    .await;
+    let asked = w
+        .ok(
+            &worker,
+            "obj_ask",
+            json!({"item": item["id"], "text": "note to self"}),
+        )
+        .await;
+    assert_eq!(asked["send"]["to"], "ep_w");
+    let before = requests(&w);
+    for params in [
+        json!({"item": item["id"], "fresh": true}),
+        json!({"item": item["id"]}),
+    ] {
+        assert_eq!(w.code(&worker, "obj_wake", params).await, "scope_refused");
+    }
+    assert_eq!(requests(&w), before);
+}
+
+/// A store whose next transaction, once armed, commits (mode 1) or rolls back (mode 2) and then never returns, as a unit
+/// dropped while it commits.
+struct Interrupted {
+    inner: std::sync::Arc<dyn ObjSql>,
+    mode: std::sync::atomic::AtomicU8,
+}
+
+#[async_trait::async_trait]
+impl ObjSql for Interrupted {
+    fn dialect(&self) -> scp_objectives::engine::Dialect {
+        self.inner.dialect()
+    }
+    async fn all(
+        &self,
+        query: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<scp_objectives::engine::Row>, scp_core::protocol::RelayError> {
+        self.inner.all(query, params).await
+    }
+    async fn transaction<'a>(
+        &'a self,
+        work: scp_objectives::engine::sql::TxWork<'a>,
+    ) -> Result<Value, scp_core::protocol::RelayError> {
+        match self.mode.swap(0, std::sync::atomic::Ordering::SeqCst) {
+            0 => self.inner.transaction(work).await,
+            1 => {
+                let _ = self.inner.transaction(work).await;
+                std::future::pending().await
+            }
+            _ => {
+                let failing: scp_objectives::engine::sql::TxWork<'a> = Box::pin(async move {
+                    work.await?;
+                    Err(scp_core::protocol::RelayError::new(
+                        scp_core::protocol::ErrorCode::Unavailable,
+                        "rolled back",
+                    ))
+                });
+                let _ = self.inner.transaction(failing).await;
+                std::future::pending().await
+            }
+        }
+    }
+    async fn read<'a>(
+        &'a self,
+        work: scp_objectives::engine::sql::TxWork<'a>,
+    ) -> Result<Value, scp_core::protocol::RelayError> {
+        self.inner.read(work).await
+    }
+    fn snapshots(&self) -> bool {
+        self.inner.snapshots()
+    }
+    fn in_transaction(&self) -> Option<bool> {
+        self.inner.in_transaction()
+    }
+}
+
+/// `lane()` on an [`Interrupted`] store, with bob a member and a chat of his ready on the item.
+async fn interrupted_chat() -> (World, std::sync::Arc<Interrupted>, Value) {
+    let base = World::new().await;
+    let store = std::sync::Arc::new(Interrupted {
+        inner: store().await,
+        mode: std::sync::atomic::AtomicU8::new(0),
+    });
+    let obj = scp_objectives::engine::Objectives::new(
+        store.clone(),
+        std::sync::Arc::new(Host(base.state.clone())),
+        None,
+    );
+    obj.migrate().await.unwrap();
+    let w = World {
+        obj,
+        state: base.state,
+    };
+    w.ok(
+        &human(),
+        "obj_space_create",
+        json!({"slug": "scp", "key": "SCP", "name": "SCP"}),
+    )
+    .await;
+    w.agent("ep_lead");
+    w.agent("ep_w");
+    w.set_parent("ep_w", "ep_lead");
+    w.ok(
+        &human(),
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_lead", "role": "member", "tree": true}),
+    )
+    .await;
+    set_ep(&w, "ep_lead", ep(|_| {}));
+    set_ep(
+        &w,
+        "ep_w",
+        ep(|s| {
+            s.presence = "hibernated".into();
+            s.revivable = true;
+        }),
+    );
+    add_member(&w, "ep_bob").await;
+    let item = w
+        .ok(
+            &human(),
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "decide", "agent": "ep_w"}),
+        )
+        .await;
+    let (chat, _) = ready_chat(&w, &item).await;
+    (w, store, chat)
+}
+
+#[tokio::test]
+async fn a_chat_turn_whose_confirmation_rolled_back_while_dropped_is_never_published() {
+    let (w, store, chat) = interrupted_chat().await;
+    let id = chat["id"].as_str().unwrap();
+    let turn = w
+        .ok(&bob(), "obj_chat_send", json!({"chat": id, "text": "held"}))
+        .await;
+    w.state.lock().unwrap().chat_messages.clear();
+    store.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let confirm = w.obj.host_chat_sent(id, turn["seq"].as_f64().unwrap());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), confirm)
+            .await
+            .is_err()
+    );
+    w.obj.flush().await;
+    assert!(w.state.lock().unwrap().chat_messages.is_empty());
+    assert_eq!(
+        w.ok(&bob(), "obj_chat_messages", json!({"chat": id})).await["messages"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn a_chat_sweep_dropped_after_its_commit_still_publishes_its_purges() {
+    let (w, store, chat) = interrupted_chat().await;
+    let id = chat["id"].as_str().unwrap();
+    w.ok(&bob(), "obj_chat_end", json!({"chat": id})).await;
+    w.advance(31 * DAY);
+    w.state.lock().unwrap().purged.clear();
+    store.mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), w.obj.sweep_chats())
+            .await
+            .is_err()
+    );
+    w.obj.flush().await;
+    assert_eq!(w.state.lock().unwrap().purged, [format!("chat:{id}")]);
+}
+
+#[tokio::test]
+async fn a_chat_sweep_that_rolled_back_while_dropped_publishes_nothing() {
+    let (w, store, chat) = interrupted_chat().await;
+    let id = chat["id"].as_str().unwrap();
+    w.ok(&bob(), "obj_chat_end", json!({"chat": id})).await;
+    w.advance(31 * DAY);
+    w.state.lock().unwrap().purged.clear();
+    store.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), w.obj.sweep_chats())
+            .await
+            .is_err()
+    );
+    w.obj.flush().await;
+    assert!(w.state.lock().unwrap().purged.is_empty());
+    w.obj.sweep_chats().await.unwrap();
+    assert_eq!(w.state.lock().unwrap().purged, [format!("chat:{id}")]);
+}
+
+#[tokio::test]
+async fn a_send_back_wake_replaces_every_message_of_its_update_to_the_target_the_assignments_too() {
+    let (w, _, item) = lane().await;
+    w.agent("ep_w2");
+    w.set_parent("ep_w2", "ep_lead");
+    set_ep(
+        &w,
+        "ep_w2",
+        ep(|s| {
+            s.presence = "hibernated".into();
+            s.revivable = true;
+        }),
+    );
+    w.ok(
+        &human(),
+        "obj_update",
+        json!({"item": item["id"], "set": {"state": "in_review"}}),
+    )
+    .await;
+    {
+        let mut s = w.state.lock().unwrap();
+        s.requests.clear();
+        s.delivered.clear();
+    }
+    w.ok(
+        &human(),
+        "obj_update",
+        json!({"item": item["id"], "set": {"state": "todo", "agent": "ep_w2"}}),
+    )
+    .await;
+    let s = w.state.lock().unwrap();
+    let to: Vec<&str> = s.requests.iter().map(|r| r.to.as_str()).collect();
+    assert_eq!(to, ["ep_w2"]);
+    assert!(
+        !s.delivered
+            .iter()
+            .any(|d| d.to.iter().any(|t| t == "ep_w2"))
     );
 }

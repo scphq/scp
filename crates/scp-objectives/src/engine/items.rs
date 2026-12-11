@@ -240,13 +240,25 @@ impl Objectives {
         };
         let id = if t == "me" {
             Some(ctx.caller.principal.clone())
-        } else if self.host.principal(&t).await.is_some() {
-            Some(t.clone())
         } else {
-            self.host.resolve(&t).await
+            match self.host.resolve(&t).await {
+                Some(id) => Some(id),
+                None if self.host.principal(&t).await.is_some() => Some(t.clone()),
+                None => None,
+            }
         };
-        match id {
-            Some(id) if self.host.principal(&id).await.is_some() => Ok(id),
+        let view = match &id {
+            Some(id) => self.host.principal(id).await,
+            None => None,
+        };
+        match (id, view) {
+            (Some(_), Some(view))
+                if ctx.caller.kind == ObjCallerKind::Member
+                    && view.kind == ObjPrincipalKind::Human =>
+            {
+                Ok(ctx.caller.principal.clone())
+            }
+            (Some(id), Some(_)) => Ok(id),
             _ => Err(err(ErrorCode::NotFound, format!("no principal {t}"))),
         }
     }
@@ -602,15 +614,11 @@ impl Objectives {
         if ctx.caller.read_only || (role == ObjRole::Guest && kind != ObjKind::Issue) {
             return Err(err(ErrorCode::ScopeRefused, "a guest only files issues"));
         }
-        if ctx.caller.kind == ObjCallerKind::Agent
-            && kind != ObjKind::Issue
-            && space.set.agents_edit != ObjAgentsEdit::All
-        {
+        if ctx.caller.kind == ObjCallerKind::Agent && kind != ObjKind::Issue {
             let works_on = match &parent {
-                Some(par) if kind != ObjKind::Initiative => {
-                    self.can_edit(ctx, role, &space, par).await?
-                }
-                _ => false,
+                _ if kind == ObjKind::Initiative => space.set.agents_edit == ObjAgentsEdit::All,
+                Some(par) => self.can_edit(ctx, role, &space, par).await?,
+                None => false,
             };
             if !works_on {
                 return Err(err(
@@ -951,16 +959,18 @@ impl Objectives {
         let mut raw = raw.trim_matches('-').to_owned();
         raw.truncate(48);
         let raw = raw.trim_end_matches('-');
-        let base = if project_slug_ok(raw) {
-            raw.to_owned()
-        } else {
-            "project".to_owned()
-        };
         if explicit && !project_slug_ok(&text) {
             return Err(invalid(
                 "a project slug is lowercase letters, digits and '-', at most 48",
             ));
         }
+        let base = if explicit {
+            text
+        } else if project_slug_ok(raw) {
+            raw.to_owned()
+        } else {
+            "project".to_owned()
+        };
         if !self.slug_taken(space, parent, &base, skip).await? {
             return Ok(base);
         }
@@ -1493,6 +1503,14 @@ impl Objectives {
             for i in initiatives {
                 ids.insert(self.item(ctx, i, "initiatives").await?.item.id);
             }
+            for i in self.initiatives_of(&row.id).await? {
+                if !self.readable(&ctx.caller, &i).await? {
+                    ids.insert(i);
+                }
+            }
+            if ids.len() > 64 {
+                return Err(invalid("initiatives is a list of at most 64 initiatives"));
+            }
             self.sql
                 .all(
                     "DELETE FROM obj_initiative_projects WHERE project = ?",
@@ -1520,7 +1538,7 @@ impl Objectives {
         let mut all = title.clone();
         all.extend(terms_of(&row.body));
         let (in_title, in_body): (Vec<&String>, Vec<&String>) =
-            all.iter().take(2000).partition(|t| title.contains(*t));
+            all.iter().partition(|t| title.contains(*t));
         for (terms, flag) in [(in_title, 1i64), (in_body, 0)] {
             if terms.is_empty() {
                 continue;
@@ -1659,7 +1677,13 @@ impl Objectives {
                         .remove(&item.id)
                         .unwrap_or_default()
                 } else {
-                    self.initiatives_of(&item.id).await?
+                    let mut seen = Vec::new();
+                    for i in self.initiatives_of(&item.id).await? {
+                        if self.readable(&ctx.caller, &i).await? {
+                            seen.push(i);
+                        }
+                    }
+                    seen
                 };
                 let after = match set.get(k) {
                     Some(Value::Array(list)) if k == "initiatives" => {
@@ -1798,6 +1822,7 @@ impl Objectives {
                 .collect();
             (!o.is_empty()).then_some(o)
         };
+        let mut sent_back = false;
         if let Some(st) = pick(&["state", "status"]) {
             let to = if after.kind == ObjKind::Issue {
                 self.state_of(space, &after.state.clone().map_or(Value::Null, Value::from))?
@@ -1825,16 +1850,12 @@ impl Objectives {
                         .iter()
                         .find(|x| Some(&x.id) == item.state.as_ref())
                         .is_some_and(|x| x.needs_human));
-            if was_human
+            sent_back = was_human
                 && matches!(
                     fresh.state_cat,
                     ObjCategory::Unstarted | ObjCategory::Started
                 )
-                && ctx.caller.kind != ObjCallerKind::Agent
-            {
-                let fresh_space = self.space_fresh(&space.row.id).await?;
-                Box::pin(self.implicit_wake(ctx, &fresh_space, &fresh, "sent_back")).await?;
-            }
+                && ctx.caller.kind != ObjCallerKind::Agent;
         }
         if let Some(asg) = pick(&["owner", "agent"]) {
             let mut parts = Vec::new();
@@ -1927,6 +1948,10 @@ impl Objectives {
                 Some(&by),
             ))
             .await?;
+        }
+        if sent_back {
+            let fresh_space = self.space_fresh(&space.row.id).await?;
+            Box::pin(self.implicit_wake(ctx, &fresh_space, &fresh, "sent_back")).await?;
         }
         Ok(fresh)
     }
@@ -2512,7 +2537,9 @@ impl Objectives {
         let target = match spec.get("item").filter(|v| !v.is_null()) {
             Some(v) => v.clone(),
             None => match (kind, granter_item) {
-                (Some(_), Some(g)) => Value::from(g),
+                (Some(_), Some(g)) if self.objective_open(g, &ctx.caller.principal).await? => {
+                    Value::from(g)
+                }
                 _ => Value::Null,
             },
         };
@@ -2575,7 +2602,7 @@ impl Objectives {
         }))
     }
 
-    /// Whether a reference names an item, space or chat of this home.
+    /// Whether a reference names an item, space, chat, record or workflow state of this home.
     pub async fn has_ref(&self, reference: &str) -> Res<bool> {
         if reference.starts_with("obj_") {
             return Ok(self.item_row(reference).await?.is_some());
@@ -2592,6 +2619,33 @@ impl Objectives {
         }
         if reference.starts_with("chat_") {
             return probe("SELECT 1 FROM obj_chats WHERE id = ?").await;
+        }
+        if reference.starts_with("cmt_") {
+            return probe("SELECT 1 FROM obj_comments WHERE id = ?").await;
+        }
+        if reference.starts_with("rel_") {
+            return probe("SELECT 1 FROM obj_relations WHERE id = ?").await;
+        }
+        if reference.starts_with("lnk_") {
+            return probe("SELECT 1 FROM obj_links WHERE id = ?").await;
+        }
+        if ["lbl_", "cyc_", "ms_", "viw_", "tpl_", "upd_"]
+            .iter()
+            .any(|p| reference.starts_with(p))
+        {
+            return probe("SELECT 1 FROM obj_records WHERE id = ?").await;
+        }
+        if reference.starts_with("st_") {
+            for row in self.sql.all("SELECT states FROM obj_spaces", &[]).await? {
+                let states: Value = serde_json::from_str(&row.str("states")?).unwrap_or_default();
+                if states
+                    .as_array()
+                    .is_some_and(|states| states.iter().any(|s| s["id"] == reference))
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         if short_id_parts(reference).is_some() {
             return Ok(self.by_short_id(reference).await?.is_some());

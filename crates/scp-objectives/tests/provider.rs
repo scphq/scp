@@ -439,7 +439,7 @@ async fn principals_are_posted_and_a_refusal_is_unavailable() {
 
 #[tokio::test]
 async fn the_typed_client_keeps_an_errors_details_and_sends_its_bearer() {
-    let (url, seen) = serve(handler(|_| async { (200, json!({"error": {"message": "stale", "data": {"code": "conflict", "version": 7, "op": 1}}}).to_string()) })).await;
+    let (url, seen) = serve(handler(|s| async move { reply(&s, json!({"error": {"message": "stale", "data": {"code": "conflict", "version": 7, "op": 1}}})) })).await;
     let client = ObjectivesClient::http(HttpClientOptions {
         base: format!("{url}/"),
         token: Some("t".into()),
@@ -465,10 +465,7 @@ async fn the_typed_client_keeps_an_errors_details_and_sends_its_bearer() {
         client.get("x", &[]).await.unwrap_err().code,
         ErrorCode::Unauthorized
     );
-    let (url, _) = serve(handler(|_| async {
-        (200, json!({"error": "boom"}).to_string())
-    }))
-    .await;
+    let (url, _) = serve(handler(|s| async move { reply(&s, json!({"error": {}})) })).await;
     let client = ObjectivesClient::http(HttpClientOptions {
         base: url,
         ..Default::default()
@@ -478,4 +475,94 @@ async fn the_typed_client_keeps_an_errors_details_and_sends_its_bearer() {
         (error.code, error.message.as_str()),
         (ErrorCode::Unavailable, "refused")
     );
+}
+
+#[tokio::test]
+async fn the_typed_client_takes_only_the_json_rpc_response_to_its_own_request() {
+    let cases: Vec<(Handler, &str)> = vec![
+        (
+            handler(|s| async move {
+                let other = s.body["id"].as_u64().unwrap() + 1;
+                (
+                    200,
+                    json!({"jsonrpc": "2.0", "id": other, "result": {"id": "other"}}).to_string(),
+                )
+            }),
+            "unavailable",
+        ),
+        (
+            handler(|_| async { (200, json!({}).to_string()) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { (200, json!({"id": s.body["id"], "result": 1}).to_string()) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"result": 1, "error": {"message": "x"}})) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"error": "boom"})) }),
+            "unavailable",
+        ),
+        (
+            handler(|s| async move { reply(&s, json!({"result": null})) }),
+            "ok",
+        ),
+    ];
+    for (n, (answer, want)) in cases.into_iter().enumerate() {
+        let (url, _) = serve(answer).await;
+        let client = ObjectivesClient::http(HttpClientOptions {
+            base: url,
+            ..Default::default()
+        });
+        let got = match client.call_raw("obj_update", Map::new()).await {
+            Ok(_) => "ok".to_owned(),
+            Err(e) => e.code.as_str().to_owned(),
+        };
+        assert_eq!(got, want, "case {n}");
+    }
+}
+
+#[tokio::test]
+async fn a_provider_redirect_is_never_followed() {
+    let (elsewhere, hits) = serve(handler(|s| async move {
+        reply(&s, json!({"result": {"ok": true}}))
+    }))
+    .await;
+    let to = format!("{elsewhere}/rpc");
+    let app = Router::new().fallback(move |req: Request| {
+        let to = to.clone();
+        async move {
+            if req.uri().path() == "/capabilities" {
+                return (
+                    StatusCode::OK,
+                    [("content-type", "application/json".to_owned())],
+                    json!({"capabilities": []}).to_string(),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [("location", to)],
+                String::new(),
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let p = provider(&url, None);
+    assert_eq!(
+        code(
+            &p,
+            "obj_update",
+            json!({"item": "x", "set": {"body": "private text"}})
+        )
+        .await,
+        "unavailable"
+    );
+    assert!(hits.lock().unwrap().is_empty());
 }

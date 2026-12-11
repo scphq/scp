@@ -1450,7 +1450,7 @@ impl Core {
             Mode::Human { tty } => Origin {
                 tty: Some(tty),
                 unverified: !tty,
-                link: None,
+                ..Origin::default()
             },
             _ => Origin::default(),
         };

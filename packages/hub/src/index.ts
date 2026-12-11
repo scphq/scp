@@ -1,6 +1,7 @@
 export {
   FederatedCore,
   MACHINE_NAME,
+  type AccountMember,
   type Delivery,
   type FederatedOptions,
   type MirrorCaps,

@@ -667,6 +667,62 @@ impl Core {
     /// there: `held` is a root only `--as` claims held (a resume token, no trace of a harness session's hooks, process or waker, unplaced, no
     /// child on another machine nor worker there), released and of a fitting harness, and the claim's own placement puts it under that agent
     /// (placed) or nowhere, from where it links under it or the claim is refused
+    /// whether a session's hooks row may take a held handle back: the outer test of the hooks claim loop
+    async fn claimable_back(
+        &self,
+        held: &Row,
+        scope: &Scope,
+        harness: &str,
+        hooks: &Row,
+    ) -> Result<bool, RpcError> {
+        Ok((!revivable(held)
+            || self
+                .grant_revives(held, scope, harness, Some(hooks))
+                .await?)
+            && self.released(held).await
+            && harness_fits(text(held, "harness"), harness))
+    }
+
+    /// renames a connectionless, unrevivable agent row idle past the handle bound out of the way, freeing its handle and
+    /// releasing its items (SPEC 6.4 rule 3)
+    async fn retire_stale(&self, held: &Row) -> Result<bool, RpcError> {
+        let bound_ms = i64::try_from(
+            self.limits
+                .get("handleBoundS")
+                .unwrap_or(scp_core::protocol::LIMITS.handle_bound_s),
+        )
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+        let seen = integer(held, "last_seen")
+            .or_else(|| integer(held, "created_at"))
+            .unwrap_or(0);
+        let Some(id) = text(held, "id").filter(|_| {
+            text(held, "kind") == Some("agent")
+                && integer(held, "connections").unwrap_or(0) == 0
+                && !revivable(held)
+                && seen < now_ms().saturating_sub(bound_ms)
+        }) else {
+            return Ok(false);
+        };
+        self.store
+            .all(
+                "UPDATE endpoints SET handle = ?, peek = NULL WHERE id = ?",
+                &[
+                    opt(Some(&format!("{}{id}", crate::world::GONE))),
+                    opt(Some(id)),
+                ],
+            )
+            .await?;
+        self.store
+            .all(
+                "DELETE FROM peek_turns WHERE endpoint = ?",
+                &[opt(Some(id))],
+            )
+            .await?;
+        Box::pin(self.obj_release(id)).await?;
+        Ok(true)
+    }
+
     async fn rehomes(
         &self,
         held: &Row,
@@ -939,37 +995,36 @@ impl Core {
                 1000
             } {
                 let handle = suffixed(&scope.handle, n);
-                let held = self.by_handle(&handle).await?;
-                if let Some(held) = held {
-                    if (!revivable(&held)
-                        || self
-                            .grant_revives(&held, scope, harness, Some(&hooks))
-                            .await?)
-                        && self.released(&held).await
-                        && harness_fits(text(&held, "harness"), harness)
-                        && self
-                            .proven(&held, n, scope, fields, harness, Some(&hooks))
-                            .await?
-                        && self
-                            .returns(
-                                &held,
-                                self.placement(scope, None, Some(&hooks))
-                                    .await?
-                                    .parent
-                                    .as_ref(),
-                                scope,
-                                fields,
-                                harness,
-                                None,
-                            )
-                            .await?
-                    {
-                        moved_hooks = Some(hooks.clone());
-                        row = Some(held);
-                        returned = true;
-                        break;
+                let free = match self.by_handle(&handle).await? {
+                    None => true,
+                    Some(held) => {
+                        if self.claimable_back(&held, scope, harness, &hooks).await?
+                            && self
+                                .proven(&held, n, scope, fields, harness, Some(&hooks))
+                                .await?
+                            && self
+                                .returns(
+                                    &held,
+                                    self.placement(scope, None, Some(&hooks))
+                                        .await?
+                                        .parent
+                                        .as_ref(),
+                                    scope,
+                                    fields,
+                                    harness,
+                                    None,
+                                )
+                                .await?
+                        {
+                            moved_hooks = Some(hooks.clone());
+                            row = Some(held);
+                            returned = true;
+                            break;
+                        }
+                        self.retire_stale(&held).await?
                     }
-                } else {
+                };
+                if free {
                     self.store
                         .all(
                             "UPDATE endpoints SET handle = ? WHERE id = ?",
@@ -1067,7 +1122,7 @@ impl Core {
                         && !scope.exact
                         && scope.subagent.is_none(),
                 );
-                if text(&held, "kind") == Some("agent")
+                let retired = if text(&held, "kind") == Some("agent")
                     && (!revivable(&held)
                         || (!transient && self.grant_revives(&held, scope, harness, None).await?))
                     && (self.released(&held).await || (!transient && outlived))
@@ -1108,6 +1163,7 @@ impl Core {
                         own = mine;
                         break;
                     }
+                    self.retire_stale(&held).await?
                 } else if exact
                     && text(&held, "kind") == Some("agent")
                     && text(&held, "process").is_none()
@@ -1122,6 +1178,15 @@ impl Core {
                     live = presence(&held, now_ms()) != "offline";
                     row = Some(held);
                     joined = true;
+                    break;
+                } else {
+                    self.retire_stale(&held).await?
+                };
+                if retired {
+                    let id = token("ep");
+                    self.store.all("INSERT INTO endpoints (id,handle,kind,harness,labels,created_at) VALUES (?,?,'agent',?,'{}',?)",&[opt(Some(&id)),opt(Some(&handle)),opt(Some(harness)),SqlValue::Int(now_ms())]).await?;
+                    row = self.by_id(&id).await?;
+                    created = true;
                     break;
                 }
             }

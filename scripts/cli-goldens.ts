@@ -831,6 +831,7 @@ async function importGoldens() {
         }
       }),
       () => `c${++n}`,
+      200,
     );
     runs.push({
       name,

@@ -7,8 +7,10 @@ type Listener = () => void;
 
 /** how long the first load waits for the event stream, so nothing between snapshot and stream is lost; after that it loads and catches up on open */
 const STREAM_WAIT_MS = 2500;
+const RELOAD_RETRY_MS = 1000;
+const RELOAD_RETRY_MAX_MS = 30_000;
 
-const LISTS = ["projects", "initiatives", "updates", "views", "states", "labels", "notifications", "actors"] as const;
+const LISTS = ["projects", "initiatives", "milestones", "updates", "cycles", "views", "states", "labels", "notifications", "actors"] as const;
 
 function patchIssue(issue: Issue, p: IssuePatch): Issue {
   const next = { ...issue };
@@ -16,6 +18,10 @@ function patchIssue(issue: Issue, p: IssuePatch): Issue {
     if (p[k] !== undefined) (next as Record<string, unknown>)[k] = p[k];
   if (p.parentId !== undefined) next.parentId = p.parentId;
   if (p.projectId !== undefined) next.projectId = p.projectId;
+  if (p.labelToggle) {
+    const { id, on } = p.labelToggle;
+    next.labelIds = on ? [...new Set([...next.labelIds, id])] : next.labelIds.filter((x) => x !== id);
+  }
   next.updatedAt = new Date().toISOString();
   return next;
 }
@@ -32,6 +38,8 @@ export class Store {
   private contexts = new Map<Id, DecisionContext>();
   private ctxWanted = new Set<Id>();
   private ctxSeq = new Map<Id, number>();
+  private detailSeq = new Map<Id, number>();
+  private detailApplied = new Map<Id, number>();
   private chats = new Map<Id, ChatMessage[]>();
   private chatListeners = new Map<Id, Set<Listener>>();
   private detailListeners = new Map<Id, Set<Listener>>();
@@ -121,6 +129,15 @@ export class Store {
       ws.projects = ws.projects.filter((p) => !gone.has(p.id));
       ws.initiatives = ws.initiatives.filter((p) => !gone.has(p.id));
     }
+    if (d.spaces) {
+      const keep = new Set(d.spaces.map((s) => s.id));
+      ws.spaces = d.spaces;
+      ws.issues = ws.issues.filter((i) => keep.has(i.spaceId));
+      ws.projects = ws.projects.filter((p) => keep.has(p.spaceId));
+      ws.initiatives = ws.initiatives.filter((p) => keep.has(p.spaceId));
+      ws.cycles = ws.cycles.filter((c) => keep.has(c.spaceId));
+    }
+    if (d.views) ws.views = d.views;
     if (d.issues?.length) {
       const at = new Map(ws.issues.map((i, k) => [i.id, k]));
       const issues = [...ws.issues];
@@ -264,6 +281,20 @@ export class Store {
     this.emit();
   }
 
+  /** a reload after a reconnect, retried while the stream stays open and no newer reload started, so a failed read never leaves the store behind */
+  private async reloadLive(): Promise<void> {
+    for (let wait = RELOAD_RETRY_MS; ; wait = Math.min(wait * 2, RELOAD_RETRY_MAX_MS)) {
+      const mine = this.loads + 1;
+      try {
+        await this.reload();
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, wait));
+        if (!this.live || this.loads !== mine) return;
+      }
+    }
+  }
+
   receive(e: LiveEvent): void {
     if (e.kind === "status") {
       this.onStatus?.(e.open);
@@ -273,7 +304,7 @@ export class Store {
       if (e.open) this.dropped = false;
       this.live = e.open;
       this.emit();
-      if (reconnect) void this.reload();
+      if (reconnect) void this.reloadLive();
       return;
     }
     if (e.kind === "decisions") {
@@ -349,7 +380,11 @@ export class Store {
   }
 
   async loadDetail(id: Id): Promise<void> {
+    const mine = (this.detailSeq.get(id) ?? 0) + 1;
+    this.detailSeq.set(id, mine);
     const d = await this.source.detail(id);
+    if ((this.detailApplied.get(id) ?? 0) > mine) return;
+    this.detailApplied.set(id, mine);
     this.details.set(id, d);
     this.touch(id);
   }

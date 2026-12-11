@@ -23,7 +23,11 @@ async function appDir(extra: [string, string][] = []): Promise<string> {
 }
 
 beforeAll(async () => {
-  relay = await startRelay({ entry: join(import.meta.dir, "worker/obj-entry.ts"), assets: await appDir() });
+  relay = await startRelay({
+    entry: join(import.meta.dir, "worker/obj-entry.ts"),
+    assets: await appDir(),
+    bindings: { CORS_ORIGINS: "https://app.example.test" },
+  });
 });
 
 afterAll(async () => {
@@ -80,6 +84,59 @@ describe("objectives on the hosted relay", () => {
     const ok = await post({ "x-csrf-token": csrf });
     expect(ok.status).toBe(200);
     expect(((await ok.json()) as { body: unknown }).body).toEqual([call]);
+  });
+
+  test("a page whose CSRF token a sign-in elsewhere made stale reads the current one from its session route", async () => {
+    const { html, csrf } = await member("obj-again@example.com", "objagain");
+    expect(html).toContain('data-session="/v1/session"');
+    const again = new Browser(relay);
+    await again.signIn("obj-again@example.com");
+    const cookie = [...again.jar].map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("; ");
+    const post = (token: string) =>
+      relay.fetch("/v1/obj/rpc?org=objagain", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json", origin: relay.origin, "x-csrf-token": token },
+        body: JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "obj_items", params: {} }]),
+      });
+    const stale = await post(csrf);
+    expect(stale.status).toBe(403);
+    expect(((await stale.json()) as { error: string }).error).toBe("bad_csrf");
+    const session = await relay.fetch("/v1/session", { headers: { cookie, "sec-fetch-site": "same-origin" } });
+    expect(session.status).toBe(200);
+    expect(session.headers.get("cache-control")).toBe("no-store");
+    const fresh = ((await session.json()) as { csrf: string }).csrf;
+    expect(fresh).not.toBe(csrf);
+    expect((await post(fresh)).status).toBe(200);
+    expect((await relay.fetch("/v1/session", { headers: { cookie, origin: "https://evil.example" } })).status).toBe(403);
+    expect((await relay.fetch("/v1/session", { headers: { cookie, "sec-fetch-site": "cross-site" } })).status).toBe(403);
+    expect((await relay.fetch("/v1/session", { headers: { "sec-fetch-site": "same-origin" } })).status).toBe(401);
+  });
+
+  test("a preflight from a configured origin is answered, and the call gets its CORS headers", async () => {
+    for (const [origin, allowed] of [
+      ["https://app.example.test", true],
+      ["https://other.example.test", false],
+    ] as const) {
+      const pre = await relay.fetch("/v1/obj/rpc", {
+        method: "OPTIONS",
+        headers: { origin, "access-control-request-method": "POST", "access-control-request-headers": "authorization, content-type" },
+      });
+      expect(pre.status).toBe(204);
+      expect(pre.headers.get("access-control-allow-origin")).toBe(allowed ? origin : null);
+      expect(pre.headers.get("access-control-allow-credentials")).toBeNull();
+      if (allowed) expect(pre.headers.get("access-control-allow-headers")).toBe("authorization, content-type");
+    }
+    const { cookie } = await member("obj-cors@example.com", "objcors");
+    const boot = await relay.fetch("/v1/obj/bootstrap?org=objcors", { headers: { cookie, origin: "https://app.example.test" } });
+    expect(boot.status).toBe(200);
+    expect(boot.headers.get("access-control-allow-origin")).toBe("https://app.example.test");
+    const refused = await relay.fetch("/v1/obj/rpc", {
+      method: "POST",
+      headers: { origin: "https://app.example.test", "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("access-control-allow-origin")).toBe("https://app.example.test");
   });
 
   test("another org's objectives are not found, and signed-out calls are refused", async () => {

@@ -305,6 +305,7 @@ export interface ViewView {
   show_completed: "all" | "week" | "none";
   columns: string[] | null;
   position: number;
+  archived_at?: string | null;
 }
 
 export interface ItemRef {

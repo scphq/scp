@@ -274,6 +274,9 @@ async fn graph(
             })?,
     ))
 }
+/// A hub frame that tells a member's streams its unread count as an inbox change no event announced left it, or, without the
+/// count, asks them to read it again.
+pub(crate) const INBOX_CHANGED: &str = "obj_inbox_changed";
 /// What a dashboard stream sends for one hub frame: an objectives frame only to a member who may see it (with `?obj=1`), and after an
 /// event the member's unread count when it changed.
 struct ObjStream {
@@ -298,9 +301,17 @@ impl ObjStream {
             return Vec::new();
         }
         let obj = value["type"] == "obj";
-        let mut out = vec![value];
-        if obj
-            && let Some(unread) = s.hub.obj_unread(&i.account, member).await
+        let inbox = value["type"] == INBOX_CHANGED;
+        let carried = value["unread"].as_i64().filter(|_| inbox);
+        let mut out = if inbox { Vec::new() } else { vec![value] };
+        if !(obj || inbox) {
+            return out;
+        }
+        let unread = match carried {
+            Some(unread) => Some(unread),
+            None => s.hub.obj_unread(&i.account, member).await,
+        };
+        if let Some(unread) = unread
             && unread != self.unread
         {
             self.unread = unread;
@@ -318,7 +329,7 @@ async fn events(
     let i = identity(&s, &request).await?;
     let mut obj = ObjStream {
         member: (query.get("obj").is_some_and(|v| v == "1") && s.hub.objectives_served())
-            .then(|| format!("mb_{}", i.member.name)),
+            .then(|| format!("mb_{}", i.member.id)),
         unread: -1,
     };
     let mut receiver = s.hub.dashboard_events(&i.account).await;
@@ -350,7 +361,10 @@ async fn events(
                     },
                     value = receiver.recv() => match value {
                         Ok(value) => outgoing.extend(obj.frames(&s, &i, value).await.into_iter().map(|v| Message::Text(v.to_string().into()))),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), sink.send(Message::Close(Some(CloseFrame { code:4008, reason:"lagged".into() })))).await;
+                            break;
+                        },
                         Err(_) => break,
                     },
                     value = stream.next() => match value {
@@ -383,7 +397,6 @@ async fn events(
                     _ = revalidate.tick() => if matches!(valid(&s, &request, &i).await, Validation::Invalid) { return None; },
                     value = receiver.recv() => match value {
                         Ok(value) => queue.extend(obj.frames(&s, &i, value).await),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                         Err(_) => return None,
                     }
                 }
@@ -405,6 +418,7 @@ async fn events(
 /// The member a signed-in request acts as in objectives.
 fn obj_member(i: &Identity) -> crate::hub::ObjMember {
     crate::hub::ObjMember {
+        id: i.member.id.clone(),
         name: i.member.name.clone(),
         role: i.member.role,
         scoped: i.scoped,
@@ -422,6 +436,16 @@ async fn obj_rpc(
     RequestAuth(request): RequestAuth,
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
+    if request
+        .headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|ct| !json_type(ct))
+    {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            json!({"error":"bad_content_type","message":"POST a JSON-RPC body"}),
+        ));
+    }
     let i = identity(&s, &request).await?;
     if !s.hub.objectives_served() {
         return Err(no_objectives());
@@ -431,7 +455,18 @@ async fn obj_rpc(
             &body,
         ))));
     };
-    Ok(Json(s.hub.obj_rpc(&i.account, &obj_member(&i), body).await))
+    let signed_in = || async {
+        match valid(&s, &request, &i).await {
+            Validation::Valid => crate::hub::SignedIn::Holds,
+            Validation::Invalid => crate::hub::SignedIn::Ended,
+            Validation::Unavailable => crate::hub::SignedIn::Undecided,
+        }
+    };
+    Ok(Json(
+        s.hub
+            .obj_rpc_while(&i.account, &obj_member(&i), body, signed_in)
+            .await,
+    ))
 }
 /// `GET /v1/obj/bootstrap`: what the objectives app paints first.
 async fn obj_bootstrap(
@@ -448,11 +483,55 @@ async fn obj_bootstrap(
         .map(Json)
         .map_err(hub_error)
 }
+fn json_type(value: &axum::http::HeaderValue) -> bool {
+    value
+        .to_str()
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+}
+/// Whether two URLs share a scheme, host and port.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+        _ => false,
+    }
+}
+/// Whether a browser sent this request from a page this relay neither serves nor allows: such a request must not act with the
+/// browser's ambient credentials (a cookie-backed identity proxy in front of the relay).
+pub(crate) fn foreign_page(s: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(origin) => {
+            let allowed = s
+                .cors_origins
+                .iter()
+                .any(|a| a != "*" && a != "null" && a == origin)
+                || same_origin(origin, &s.public_url);
+            !allowed
+        }
+        None => headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v != "same-origin" && v != "none"),
+    }
+}
 async fn headers(
     State(s): State<AppState>,
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    let acting = request.method() == Method::POST
+        || path.starts_with("/v1/obj/")
+        || path.starts_with("/obj/")
+        || path == "/v1/dashboard/events"
+        || request
+            .headers()
+            .get(header::UPGRADE)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|h| h.eq_ignore_ascii_case("websocket"));
+    let foreign = acting && foreign_page(&s, request.headers());
     let origin = request
         .headers()
         .get(header::ORIGIN)
@@ -479,6 +558,12 @@ async fn headers(
     };
     let mut response = if request.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
+    } else if foreign {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            json!({"error":"bad_origin","message":"this request came from another site"}),
+        )
+        .into_response()
     } else {
         next.run(request).await
     };
@@ -558,6 +643,93 @@ pub(crate) fn routes(router: Router<AppState>, state: &AppState) -> Router<AppSt
 }
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+    #[tokio::test]
+    async fn a_stream_that_falls_behind_closes_so_the_client_catches_up() {
+        let store = scp_relay_store::connect("sqlite::memory:").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = crate::http::AppState::new(store.clone(), url.clone(), Default::default());
+        let hub = state.hub.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                crate::http::router(state)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let account = crate::admin::account(store.as_ref(), "team").await.unwrap();
+        let (a, m) = crate::admin::member(store.as_ref(), "team", "owner", None, None)
+            .await
+            .unwrap();
+        let (secret, c) = crate::admin::credential(&a, &m, false, "cli".into(), None);
+        store.create_credential(c).await.unwrap();
+        let mut request = format!("{}/v1/dashboard/events", url.replace("http", "ws"))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {secret}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let hello = ws.next().await.unwrap().unwrap();
+        assert!(hello.to_text().unwrap().contains("hello"));
+        let flood = (0..600)
+            .map(|n| serde_json::json!({"type":"activity","n":n}))
+            .collect();
+        hub.dashboard_send(&account, flood).await;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Close(frame))) => return frame.map(|f| u16::from(f.code)),
+                    Some(Ok(_)) => continue,
+                    _ => return None,
+                }
+            }
+        })
+        .await
+        .expect("the stream closes");
+        assert_eq!(closed, Some(4008));
+    }
+
+    #[tokio::test]
+    async fn an_inbox_change_reports_the_count_it_carries_in_order() {
+        let store = scp_relay_store::connect("sqlite::memory:").await.unwrap();
+        let state = crate::http::AppState::new(
+            store.clone(),
+            "http://localhost".into(),
+            Default::default(),
+        );
+        crate::admin::account(store.as_ref(), "team").await.unwrap();
+        let (a, m) = crate::admin::member(store.as_ref(), "team", "owner", None, None)
+            .await
+            .unwrap();
+        let (_, c) = crate::admin::credential(&a, &m, false, "cli".into(), None);
+        let i: crate::Identity = scp_relay_store::Identity {
+            account: a,
+            member: m,
+            credential: c,
+        }
+        .into();
+        let mut obj = super::ObjStream {
+            member: Some("mb_x".into()),
+            unread: 0,
+        };
+        let mut seen = Vec::new();
+        for unread in [1, 0, 0] {
+            let mut frame = serde_json::json!({"type": super::INBOX_CHANGED, "unread": unread});
+            frame[crate::hub::OBJ_AUDIENCE] = serde_json::json!(["mb_x"]);
+            for out in obj.frames(&state, &i, frame).await {
+                assert_eq!(out["type"], "obj_inbox");
+                seen.push(out["unread"].as_i64().unwrap());
+            }
+        }
+        assert_eq!(seen, [1, 0]);
+    }
+
     #[test]
     fn openapi_covers_router() {
         let yaml = include_str!("../../../docs/openapi/relay-dashboard.yaml");

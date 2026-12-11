@@ -14,8 +14,10 @@ import {
   type ChatState,
   chatTurn,
   RECONNECT_MS,
+  PROMPT_BYTES,
   runChat,
   seedText,
+  seedTime,
   stopTurn,
   transcriptTail,
   turnReply,
@@ -43,6 +45,8 @@ async function gone(pid: number): Promise<boolean> {
 
 const line = (fields: Record<string, unknown>) =>
   JSON.stringify({ scp: 1, event: "chat", chat: "chat_0123456789abcdef", endpoint: "chat-abcdef", token: "tok", ...fields })
+
+const turnTag = { space: "local/scp", item: "obj_1", seq: 1, type: "chat", chat: "chat_0123456789abcdef" }
 
 describe("the side-chat launcher", () => {
   test("its stdin line names the chat, its endpoint and token; a fork needs claude and a session, else it runs seeded", () => {
@@ -80,6 +84,16 @@ describe("the side-chat launcher", () => {
     expect(chatTurn(input, state, "", "and then?").argv).toEqual(["claude", "-p", "--resume", "fork1", "--output-format", "json", "and then?"])
   })
 
+  test("a fork's JSON reply is redacted before it leaves the machine", () => {
+    const input = chatInput(line({ harness: "claude-code", session: "orig", mode: "fork" }))
+    const turn = chatTurn(input, { forked: null, turns: [] }, "", "which key?")
+    const key = `sk-ant-api03-${"a".repeat(90)}`
+    const { reply, session } = turnReply(turn, JSON.stringify({ result: `the key is ${key}`, session_id: "fork1" }))
+    expect(reply).toStartWith("the key is ")
+    expect(reply).not.toContain("a".repeat(90))
+    expect(session).toBe("fork1")
+  })
+
   test("a chat's harness runs without the launcher's relay identity and marked off the relay", () => {
     const env = chatEnvironment({ PATH: "/bin", SCP_NAME: "chat-abcdef", SCP_GRANT: "krt_x", HOME: "/h" }, "chat_1")
     expect(env).toEqual({ PATH: "/bin", HOME: "/h", SCP_OBJ_CHAT: "chat_1" })
@@ -95,6 +109,52 @@ describe("the side-chat launcher", () => {
     expect(turn.argv.slice(0, 3)).toEqual(["codex", "exec", "--skip-git-repo-check"])
     const prompt = turn.argv[3]!
     for (const part of ["SCP-1 blocked: which token?", "TAIL", "Person: a?\n\nYou: b.", "Person: c?"]) expect(prompt).toContain(part)
+  })
+
+  test("a seeded chat's transcript tail ends at the time of the event it is seeded at", () => {
+    const at = Date.parse("2026-12-01T10:00:00Z")
+    const seed = JSON.stringify({
+      at_seq: 4,
+      context: {
+        activity: [
+          { seq: 5, at: "2026-12-01T11:00:00Z" },
+          { seq: 4, at: "2026-12-01T10:00:00.000Z" },
+        ],
+      },
+    })
+    expect(seedTime(seed)).toBe(at)
+    expect(seedTime("plain words")).toBeNull()
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-"))
+    const path = join(dir, "t.jsonl")
+    const entry = (minute: number, text: string) =>
+      `${JSON.stringify({ timestamp: new Date(at + (minute - 300) * 60_000).toISOString(), text, pad: "p".repeat(400) })}\n`
+    const lines: string[] = []
+    for (let minute = 0; minute <= 600; minute++)
+      lines.push(entry(minute, minute === 300 ? "AT-DECISION" : minute === 301 ? "AFTER-DECISION" : `turn ${minute}`))
+    writeFileSync(path, `${lines.slice(0, 301).join("")}not json\n${lines.slice(301).join("")}`)
+    const tail = transcriptTail(path, 4096, at)
+    expect(tail).toContain("AT-DECISION")
+    expect(tail).toContain("not json")
+    expect(tail).not.toContain("AFTER-DECISION")
+    expect(tail).not.toContain("turn 600")
+    expect(transcriptTail(path, 4096, at - 600 * 60_000)).toBe("")
+    expect(transcriptTail(path, 4096)).toContain("turn 600")
+    const plain = join(dir, "plain.txt")
+    writeFileSync(plain, "no stamps here\nlast\n")
+    expect(transcriptTail(plain, 4096, at)).toContain("last")
+  })
+
+  test("a seeded chat's prompt stays within one process argument however many turns it had, keeping the newest", () => {
+    const input = chatInput(line({ harness: "codex", seed: "SCP-1 blocked: which token?" }))
+    const turns = Array.from({ length: 12 }, (_, n) => ({ human: `q${n} ${"h".repeat(16_000)}`, chat: `a${n} ${"c".repeat(65_000)}` }))
+    const prompt = chatTurn(input, { forked: null, turns }, "TAIL ".repeat(13_000), "last?").argv[3]!
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(PROMPT_BYTES)
+    expect(PROMPT_BYTES).toBeLessThan(128 * 1024)
+    for (const part of ["SCP-1 blocked: which token?", "Person: q11 ", "You: a11 ", "Person: last?", "earlier turns of this chat are left out"])
+      expect(prompt).toContain(part)
+    expect(prompt).not.toContain("Person: q0 ")
+    const first = chatTurn(input, { forked: null, turns: [] }, "TAIL ".repeat(13_000), "first?").argv[3]!
+    expect(first).toContain("TAIL ".repeat(13_000).trim())
   })
 
   test("the transcript is read, never written, and redacted", () => {
@@ -201,6 +261,30 @@ describe("the side-chat launcher's lifetime", () => {
     expect(calls.at(-1)).toEqual(["hello", { resume: "resume-1" }])
   })
 
+  test("a broker that accepts the reconnect but never answers the resume ends it once the reconnect window is over", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    const first = fakeClient((method) => {
+      if (method !== "inbox") return undefined
+      first.drop()
+      return new Error("closed")
+    }, calls)
+    const silent = fakeClient((method) => (method === "hello" ? new Promise(() => {}) : undefined), calls)
+    const clock = { t: 0 }
+    let tries = 0
+    const started = Date.now()
+    const exit = await runChat(
+      input,
+      deps(async () => {
+        if (++tries === 1) return first
+        clock.t = RECONNECT_MS - 50
+        return silent
+      }, clock),
+    )
+    expect(exit).toBe("broker_lost")
+    expect(silent.closed).toBe(true)
+    expect(Date.now() - started).toBeLessThan(5_000)
+  })
+
   test("a broker's refusal while it stops loses the connection, not the endpoint: the launcher resumes on the restarted broker", async () => {
     const calls: [string, Record<string, unknown>][] = []
     const stopping = () => new RelayError("unauthorized", "the relay broker is stopping")
@@ -244,7 +328,7 @@ describe("the side-chat launcher's lifetime", () => {
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-stop-"))
     const harness = join(dir, "harness")
     writeFileSync(harness, "#!/bin/sh\necho answer\n", { mode: 0o755 })
-    const message = { id: "m3", seq: 3, thread: "chat:chat_0123456789abcdef", body: { text: "why?" }, from: { address: "local/" } }
+    const message = { id: "m3", seq: 3, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "why?" }, from: { address: "local/" } }
     const replies: unknown[] = []
     const first = fakeClient((method, params) => {
       if (method === "inbox") return { messages: [message], next: 3 }
@@ -269,11 +353,39 @@ describe("the side-chat launcher's lifetime", () => {
     expect(replies).toEqual(["chat_0123456789abcdef:m3", "chat_0123456789abcdef:m3"])
   })
 
+  test("a message on the chat's thread runs a turn only when the server tagged it as this chat's turn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-tag-"))
+    const runs = join(dir, "runs")
+    const harness = join(dir, "harness")
+    writeFileSync(harness, `#!/bin/sh\necho run >> ${runs}\necho "the answer"\n`, { mode: 0o755 })
+    const thread = "chat:chat_0123456789abcdef"
+    const from = { address: "local/" }
+    const messages = [
+      { id: "m1", seq: 1, thread, body: { text: "untagged" }, from },
+      { id: "m2", seq: 2, thread, obj: { ...turnTag, chat: "chat_ffffffffffffffff" }, body: { text: "another chat's" }, from },
+      { id: "m3", seq: 3, thread, obj: { ...turnTag, type: "asked" }, body: { text: "an ask" }, from },
+      { id: "m4", seq: 4, thread, obj: turnTag, body: { text: "a real turn" }, from },
+    ]
+    const calls: [string, Record<string, unknown>][] = []
+    let inboxes = 0
+    const client = fakeClient((method, params) => {
+      if (method === "inbox") return ++inboxes === 1 ? { messages, next: 4 } : { messages: [], next: params.after }
+      if (method === "obj_chat_state") return { state: inboxes > 1 ? "ended" : "ready" }
+    }, calls)
+    const logged: string[] = []
+    expect(await runChat({ ...input, harness }, { ...deps(async () => client), log: (line: string) => logged.push(line) })).toBe("ended")
+    expect(readFileSync(runs, "utf8")).toBe("run\n")
+    expect(calls.filter(([method]) => method === "obj_chat_reply").map(([, params]) => params.client_id)).toEqual(["chat_0123456789abcdef:m4"])
+    expect(calls.filter(([method]) => method === "ack").map(([, params]) => params.seqs)).toEqual([[1], [2], [3], [4]])
+    expect(logged).toHaveLength(3)
+    expect(logged[0]).toContain("m1")
+  })
+
   test("a reply the server refuses because the chat is over stops it, after one turn of the harness", async () => {
     const calls: [string, Record<string, unknown>][] = []
     const client = fakeClient((method) => {
       if (method === "inbox")
-        return { messages: [{ seq: 1, thread: "chat:chat_0123456789abcdef", body: { text: "why?" }, from: { address: "local/" } }], next: 1 }
+        return { messages: [{ seq: 1, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "why?" }, from: { address: "local/" } }], next: 1 }
       if (method === "obj_chat_reply") return new RelayError("invalid_params", "the chat is ended")
     }, calls)
     const ran = { ...input, harness: "true-harness" }
@@ -292,7 +404,7 @@ describe("the side-chat launcher's lifetime", () => {
     const harness = join(dir, "harness")
     writeFileSync(harness, `#!/bin/sh\necho run >> ${runs}\necho "the answer"\n`, { mode: 0o755 })
     const calls: [string, Record<string, unknown>][] = []
-    const message = { id: "m7", seq: 7, thread: "chat:chat_0123456789abcdef", body: { text: "why?" }, from: { address: "local/" } }
+    const message = { id: "m7", seq: 7, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "why?" }, from: { address: "local/" } }
     let replies = 0
     const first = fakeClient((method) => {
       if (method === "inbox") return { messages: [message], next: 7 }
@@ -334,7 +446,7 @@ describe("the side-chat launcher's lifetime", () => {
     const client = fakeClient((method) => {
       if (method === "inbox") {
         setTimeout(() => client.drop(), 300)
-        return { messages: [{ seq: 1, thread: "chat:chat_0123456789abcdef", body: { text: "slow?" }, from: { address: "local/" } }], next: 1 }
+        return { messages: [{ seq: 1, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "slow?" }, from: { address: "local/" } }], next: 1 }
       }
     }, calls)
     let tries = 0
@@ -349,6 +461,32 @@ describe("the side-chat launcher's lifetime", () => {
     expect(exit).toBe("broker_lost")
     expect(Date.now() - started).toBeLessThan(15_000)
     for (const name of ["pid", "stubborn"]) expect(await gone(Number(readFileSync(join(dir, name), "utf8")))).toBe(true)
+  }, 20_000)
+
+  test("a chat ended during a turn stops the turn's harness, though the launcher's broker connection stays open", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-ended-"))
+    const harness = join(dir, "harness")
+    writeFileSync(harness, `#!/bin/sh\necho $$ > ${dir}/pid\nsleep 600\n`, { mode: 0o755 })
+    const calls: [string, Record<string, unknown>][] = []
+    let reports = 0
+    let served = false
+    const client = fakeClient((method) => {
+      if (method === "obj_chat_state") return { state: ++reports > 1 ? "ended" : "ready" }
+      if (method === "inbox") {
+        if (served) return { messages: [], next: 1 }
+        served = true
+        return { messages: [{ seq: 1, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "slow?" }, from: { address: "local/" } }], next: 1 }
+      }
+    }, calls)
+    const started = Date.now()
+    const exit = await runChat(
+      { ...input, harness },
+      deps(async () => client),
+    )
+    expect(exit).toBe("ended")
+    expect(Date.now() - started).toBeLessThan(15_000)
+    expect(calls.some(([method]) => method === "obj_chat_reply")).toBe(false)
+    expect(await gone(Number(readFileSync(join(dir, "pid"), "utf8")))).toBe(true)
   }, 20_000)
 
   test("stopping a turn kills its whole process group, a descendant that ignores SIGTERM included, after the leader is gone", async () => {

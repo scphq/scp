@@ -162,6 +162,65 @@ async fn grant_mapping_and_release_outside_a_host_transaction_commit_and_publish
 }
 
 #[tokio::test]
+async fn a_kind_only_grant_creates_under_the_granters_objective_only_while_it_is_the_agent_of_that_open_item()
+ {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let lead = w.agent("ep_lead");
+    w.agent("ep_new");
+    w.set_parent("ep_new", "ep_lead");
+    for principal in ["ep_lead", "ep_new"] {
+        w.ok(
+            &h,
+            "obj_space_member",
+            json!({"space": "scp", "principal": principal, "role": "member"}),
+        )
+        .await;
+    }
+    let project = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "p", "agent": "ep_lead"}),
+        )
+        .await;
+    let other = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "q"}),
+        )
+        .await;
+    let spec = json!({"kind": "issue"});
+    let map = |granter_item: String| {
+        let (w, lead, spec) = (&w, &lead, &spec);
+        async move {
+            w.obj
+                .map_objective(
+                    lead,
+                    "ep_new",
+                    spec.as_object().unwrap(),
+                    "w",
+                    Some(granter_item.as_str()),
+                )
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    let id = |v: &serde_json::Value| v["id"].as_str().unwrap().to_owned();
+    assert_eq!(map(id(&project)).await["short_id"], "SCP-3");
+    w.ok(
+        &h,
+        "obj_update",
+        json!({"item": project["id"], "set": {"status": "completed"}}),
+    )
+    .await;
+    assert!(map(id(&project)).await.is_null());
+    assert!(map(id(&other)).await.is_null());
+}
+
+#[tokio::test]
 async fn a_grant_maps_with_the_granters_own_rights_never_as_a_steward() {
     let w = World::new().await;
     let h = human();
@@ -891,6 +950,48 @@ async fn link_meta_is_at_most_2048_bytes_not_characters() {
 }
 
 #[tokio::test]
+async fn a_listing_without_a_limit_pages_within_an_obj_page_max_below_50() {
+    use scp_objectives::engine::Objectives;
+    use scp_objectives::types::ObjLimits;
+    use std::sync::Arc;
+    let base = World::new().await;
+    let limits = ObjLimits {
+        obj_page_max: 2,
+        ..ObjLimits::default()
+    };
+    let obj = Objectives::new(
+        store().await,
+        Arc::new(Host(base.state.clone())),
+        Some(limits),
+    );
+    obj.migrate().await.unwrap();
+    let w = World {
+        obj,
+        state: base.state,
+    };
+    let h = human();
+    w.ok(&h, "obj_space_create", json!({"slug": "scp", "key": "SCP"}))
+        .await;
+    for n in 0..3 {
+        w.ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": format!("i{n}")}),
+        )
+        .await;
+    }
+    let items = w.ok(&h, "obj_items", json!({"space": "scp"})).await;
+    assert_eq!(items["items"].as_array().unwrap().len(), 2, "{items}");
+    assert!(items["cursor"].is_string(), "{items}");
+    let states = w
+        .ok(&h, "obj_records", json!({"type": "state", "space": "scp"}))
+        .await;
+    assert!(states["records"].is_array(), "{states}");
+    let inbox = w.ok(&h, "obj_inbox", json!({})).await;
+    assert!(inbox["notifications"].is_array(), "{inbox}");
+}
+
+#[tokio::test]
 async fn labels_keep_groups_top_level_count_a_label_brought_back_and_never_block_archiving_on_a_reused_name()
  {
     use scp_objectives::engine::Objectives;
@@ -1248,6 +1349,147 @@ async fn events_and_views_never_disclose_an_item_outside_the_readers_read_scope(
     assert_eq!(
         last["changes"]["initiatives"]["to"],
         json!([{"hidden": true}])
+    );
+}
+
+#[tokio::test]
+async fn the_64_initiative_cap_counts_the_links_a_caller_cannot_read() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    w.ok(
+        &h,
+        "obj_space_create",
+        json!({"slug": "priv", "key": "PRV", "name": "P", "access": "private"}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_bob", "role": "member"}),
+    )
+    .await;
+    let mut hidden = Vec::new();
+    for i in 0..64 {
+        let made = w
+            .ok(
+                &h,
+                "obj_create",
+                json!({"space": "priv", "kind": "initiative", "title": format!("h{i}")}),
+            )
+            .await;
+        hidden.push(made["id"].clone());
+    }
+    let seen = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "initiative", "title": "seen"}),
+        )
+        .await;
+    let p = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "p", "initiatives": hidden}),
+        )
+        .await;
+    assert_eq!(
+        w.code(
+            &bob(),
+            "obj_update",
+            json!({"item": p["id"], "set": {"initiatives": [seen["id"]]}})
+        )
+        .await,
+        "invalid_params"
+    );
+    let count = |v: serde_json::Value| v["initiatives"].as_array().unwrap().len();
+    assert_eq!(
+        count(w.ok(&h, "obj_get", json!({"item": p["id"]})).await),
+        64
+    );
+}
+
+#[tokio::test]
+async fn setting_initiatives_keeps_the_links_its_caller_cannot_read_and_never_names_them() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    w.ok(
+        &h,
+        "obj_space_create",
+        json!({"slug": "priv", "key": "PRV", "name": "P", "access": "private"}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_bob", "role": "member"}),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (space, title) in [("priv", "secret"), ("scp", "seen"), ("scp", "other")] {
+        let made = w
+            .ok(
+                &h,
+                "obj_create",
+                json!({"space": space, "kind": "initiative", "title": title}),
+            )
+            .await;
+        ids.push(made["id"].as_str().unwrap().to_string());
+    }
+    let [secret, seen, other] = <[String; 3]>::try_from(ids).unwrap();
+    let p = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "project", "title": "p", "initiatives": [secret, seen]}),
+        )
+        .await;
+    let view = w
+        .ok(
+            &bob(),
+            "obj_update",
+            json!({"item": p["id"], "set": {"initiatives": [other]}}),
+        )
+        .await;
+    assert_eq!(view["initiatives"], json!([other]));
+    assert!(!view.to_string().contains(&secret));
+    assert_eq!(
+        w.ok(&bob(), "obj_get", json!({"item": p["id"]})).await["initiatives"],
+        json!([other])
+    );
+    let mut all: Vec<String> = serde_json::from_value(
+        w.ok(&h, "obj_get", json!({"item": p["id"]})).await["initiatives"].clone(),
+    )
+    .unwrap();
+    all.sort();
+    let mut want = vec![secret.clone(), other.clone()];
+    want.sort();
+    assert_eq!(all, want);
+    let events = w
+        .ok(&h, "obj_events", json!({"space": "scp", "item": p["id"]}))
+        .await;
+    let last = events["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        last["changes"]["initiatives"],
+        json!({"from": [seen], "to": [other]})
+    );
+    let theirs = w
+        .ok(
+            &bob(),
+            "obj_events",
+            json!({"space": "scp", "item": p["id"]}),
+        )
+        .await;
+    assert!(!theirs.to_string().contains(&secret));
+    w.ok(
+        &bob(),
+        "obj_update",
+        json!({"item": p["id"], "set": {"initiatives": []}}),
+    )
+    .await;
+    assert_eq!(
+        w.ok(&h, "obj_get", json!({"item": p["id"]})).await["initiatives"],
+        json!([secret])
     );
 }
 

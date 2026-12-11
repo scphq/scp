@@ -204,6 +204,9 @@ fn bare_references_that_look_like_the_orgs() {
         "obj_1",
         "spc_x",
         "chat_y",
+        "cmt_z",
+        "lbl_w",
+        "st_x",
         "SCP-12",
         "A1-1",
         "ABCDEFGHIJ-123456789",
@@ -354,7 +357,11 @@ async fn principals_are_the_brokers_endpoints() {
         core.obj_resolve("local/").await.expect("resolve"),
         Some(human.clone())
     );
-    assert_eq!(core.obj_resolve(&human).await.expect("resolve"), None);
+    assert_eq!(
+        core.obj_resolve(&human).await.expect("resolve"),
+        Some(human.clone())
+    );
+    assert_eq!(core.obj_resolve("ep_none").await.expect("resolve"), None);
     assert_eq!(
         core.obj_resolve("local/nobody").await.expect("resolve"),
         None
@@ -389,6 +396,66 @@ async fn the_principal_stamp_moves_with_memberships() {
         .await
         .expect("member");
     assert_ne!(core.obj_principal_stamp().await.expect("stamp"), before);
+}
+
+#[tokio::test]
+async fn the_principal_stamp_moves_with_a_harness_session() {
+    let (_dir, core) = core().await;
+    let human = core.human_id().await.expect("human").expect("human id");
+    let before = core.obj_principal_stamp().await.expect("stamp");
+    core.store
+        .all(
+            "UPDATE endpoints SET harness_session = 'sess-late' WHERE id = ?",
+            &[SqlValue::Text(human)],
+        )
+        .await
+        .expect("session");
+    assert_ne!(core.obj_principal_stamp().await.expect("stamp"), before);
+}
+
+#[tokio::test]
+async fn due_host_jobs_put_answers_after_the_registrations_they_wait_for() {
+    let (_dir, core) = core().await;
+    for i in 0..60 {
+        core.obj_job_add(
+            "obj_answered",
+            &json!({"message": format!("msg_{i}"), "reply": format!("r_{i}")}),
+            0,
+        )
+        .await
+        .expect("job");
+    }
+    for i in 0..60 {
+        core.obj_job_add(
+            "obj_ask_sent",
+            &json!({"comment": format!("cmt_{i}"), "message": format!("msg_{i}")}),
+            0,
+        )
+        .await
+        .expect("job");
+    }
+    let due = core.obj_jobs_due(50).await.expect("due");
+    assert_eq!(due.len(), 50);
+    assert!(due.iter().all(|(_, kind, _, _)| kind == "obj_ask_sent"));
+    for (id, _, _, _) in &due {
+        core.obj_job_done(*id, false, 0, 30_000)
+            .await
+            .expect("done");
+    }
+    let next: Vec<String> = core
+        .obj_jobs_due(50)
+        .await
+        .expect("due")
+        .iter()
+        .map(|(_, kind, payload, _)| {
+            format!("{kind}:{}", payload["message"].as_str().unwrap_or_default())
+        })
+        .collect();
+    let expected: Vec<String> = (50..60)
+        .map(|i| format!("obj_ask_sent:msg_{i}"))
+        .chain((0..40).map(|i| format!("obj_answered:msg_{i}")))
+        .collect();
+    assert_eq!(next, expected);
 }
 
 #[tokio::test]
@@ -1154,6 +1221,49 @@ async fn an_answer_poll_reads_a_bounded_number_of_pages_syncing_principals_befor
 }
 
 #[tokio::test]
+async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
+    let (_dir, mut core) = core().await;
+    let human = core.human_id().await.expect("human").expect("human id");
+    let external = Arc::new(super::external::External::new(fake(), None));
+    core.store
+        .all(
+            "UPDATE endpoints SET objective = ? WHERE id = ?",
+            &[
+                SqlValue::Text(
+                    json!({"item": "obj_1", "short_id": "SCP-1", "address": "local/scp/SCP-1"})
+                        .to_string(),
+                ),
+                SqlValue::Text(human.clone()),
+            ],
+        )
+        .await
+        .expect("objective");
+    let frame = serde_json::from_value::<scp_objectives::ObjProviderFrame>(json!({
+        "type": "event",
+        "space": "local/scp",
+        "seq": 2,
+        "event": {"id": "evt_2", "space": "spc_1", "seq": 2, "at": "2026-12-10T00:00:00.000Z", "actor": human, "item": "obj_1", "type": "archived", "changes": null, "record": null, "summary": "archived"},
+        "item": {"id": "obj_1", "state_category": "started", "archived_at": "2026-12-10T00:00:00.000Z"},
+        "readers": [],
+    }))
+    .expect("frame");
+    assert!(
+        external
+            .process(&mut core, super::external::Event::Frame(0, Box::new(frame)))
+            .await
+    );
+    let rows = core
+        .store
+        .all(
+            "SELECT objective FROM endpoints WHERE id = ?",
+            &[SqlValue::Text(human)],
+        )
+        .await
+        .expect("row");
+    assert_eq!(text(&rows[0], "objective"), None);
+}
+
+#[tokio::test]
 async fn a_failed_provider_frame_keeps_the_cursor_before_it() {
     let (_dir, failing, mut core) = failing_core().await;
     let external = Arc::new(super::external::External::new(fake(), None));
@@ -1556,4 +1666,477 @@ async fn a_reply_inside_a_change_tells_the_provider_its_answer_only_once_the_cha
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(answered(), 1);
+}
+
+#[tokio::test]
+async fn a_grant_mapping_whose_endpoint_write_fails_maps_nothing_and_does_not_fail() {
+    let (_dir, failing, core) = failing_core().await;
+    let steward = core
+        .obj_caller(Some(&crate::authority::Actor::Human { tty: true }))
+        .await
+        .expect("caller");
+    let human = core.human_id().await.expect("human").expect("human id");
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_w', 'w', 'agent', 'codex', 1, '{}')",
+            &[],
+        )
+        .await
+        .expect("agent");
+    core.obj_call(
+        &steward,
+        "obj_space_create",
+        params(json!({"slug": "alpha", "key": "ALP"})),
+    )
+    .await
+    .expect("space");
+    let lane = core
+        .obj_call(
+            &steward,
+            "obj_create",
+            params(json!({"space": "alpha", "kind": "project", "title": "lane"})),
+        )
+        .await
+        .expect("lane");
+    super::locked(&core.obj.outbox).deliveries.clear();
+    super::locked(&core.obj.outbox).events.clear();
+    let grant: crate::store::Row = [
+        ("issuer".to_owned(), SqlValue::Text(human)),
+        (
+            "objective".to_owned(),
+            SqlValue::Text(json!({"item": lane["id"], "kind": "issue"}).to_string()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    failing.arm(Some("UPDATE endpoints SET objective"));
+    core.obj_map_grant(&grant, "ep_w")
+        .await
+        .expect("the mapping never fails the claim");
+    failing.arm(None);
+    let items = core
+        .store
+        .all("SELECT COUNT(*) AS n FROM obj_items", &[])
+        .await
+        .expect("items");
+    assert_eq!(integer(&items[0], "n"), Some(1));
+    assert!(super::locked(&core.obj.outbox).events.is_empty());
+    let row = core.must_endpoint("ep_w").await.expect("row");
+    assert_eq!(text(&row, "objective"), None);
+}
+
+#[tokio::test]
+async fn a_grant_mapping_whose_granter_lookup_fails_maps_nothing_and_does_not_fail() {
+    let (_dir, failing, core) = failing_core().await;
+    let steward = core
+        .obj_caller(Some(&crate::authority::Actor::Human { tty: true }))
+        .await
+        .expect("caller");
+    let human = core.human_id().await.expect("human").expect("human id");
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_w', 'w', 'agent', 'codex', 1, '{}')",
+            &[],
+        )
+        .await
+        .expect("agent");
+    core.obj_call(
+        &steward,
+        "obj_space_create",
+        params(json!({"slug": "alpha", "key": "ALP"})),
+    )
+    .await
+    .expect("space");
+    let lane = core
+        .obj_call(
+            &steward,
+            "obj_create",
+            params(json!({"space": "alpha", "kind": "project", "title": "lane"})),
+        )
+        .await
+        .expect("lane");
+    let grant: crate::store::Row = [
+        ("issuer".to_owned(), SqlValue::Text(human)),
+        (
+            "objective".to_owned(),
+            SqlValue::Text(json!({"item": lane["id"], "kind": "issue"}).to_string()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    failing.arm(Some("SELECT * FROM endpoints WHERE handle"));
+    core.obj_map_grant(&grant, "ep_w")
+        .await
+        .expect("the mapping never fails the claim");
+    failing.arm(None);
+    let items = core
+        .store
+        .all("SELECT COUNT(*) AS n FROM obj_items", &[])
+        .await
+        .expect("items");
+    assert_eq!(integer(&items[0], "n"), Some(1));
+    let row = core.must_endpoint("ep_w").await.expect("row");
+    assert_eq!(text(&row, "objective"), None);
+}
+
+#[tokio::test]
+async fn a_reply_to_an_ask_whose_registration_waits_for_a_retry_reaches_the_provider_after_it() {
+    let (_dir, mut core) = core().await;
+    let provider = fake();
+    let external = Arc::new(super::external::External::new(provider.clone(), None));
+    core.obj.external = Some(external.clone());
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    let _ = shared.lock().await.obj.shared.set(Arc::downgrade(&shared));
+    let answered = || provider.answered.load(std::sync::atomic::Ordering::SeqCst);
+    shared
+        .lock()
+        .await
+        .obj_job_add(
+            "obj_ask_sent",
+            &json!({"comment": "cmt_1", "message": "msg_1"}),
+            60_000,
+        )
+        .await
+        .expect("queued");
+    shared
+        .lock()
+        .await
+        .obj_answered("msg_1", "ep_h", "yes")
+        .await
+        .expect("answered");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    external.jobs(&shared).await;
+    assert_eq!(answered(), 0);
+    shared
+        .lock()
+        .await
+        .store
+        .all(
+            "UPDATE obj_host_jobs SET next_at = 0 WHERE kind = 'obj_ask_sent'",
+            &[],
+        )
+        .await
+        .expect("due");
+    external.jobs(&shared).await;
+    assert_eq!(answered(), 1);
+}
+
+#[tokio::test]
+async fn a_hub_chat_started_here_is_the_orgs_while_a_provider_serves_this_machines_spaces() {
+    let (_dir, mut core) = core().await;
+    core.obj.external = Some(Arc::new(super::external::External::new(fake(), None)));
+    let report = params(json!({"chat": "chat_hub000001", "state": "ready", "token": "tok-1"}));
+    let before = super::calls::call_home(&core, "obj_chat_state", &report)
+        .await
+        .expect("home");
+    assert_eq!(before, Some(super::calls::Home::Local));
+    core.obj_state("hubchat:chat_hub000001", Some("1"))
+        .await
+        .expect("state");
+    let after = super::calls::call_home(&core, "obj_chat_state", &report)
+        .await
+        .expect("home");
+    assert_eq!(after, Some(super::calls::Home::Org));
+}
+
+/// a provider whose `obj_get` waits, once it has said it is reading, until the test lets it answer
+struct GateProvider {
+    reading: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl scp_objectives::ObjectivesProvider for GateProvider {
+    fn name(&self) -> String {
+        "gate".into()
+    }
+    fn capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn limits(&self) -> serde_json::Map<String, Value> {
+        serde_json::Map::new()
+    }
+    async fn call(
+        &self,
+        _caller: &scp_objectives::ObjProviderCaller,
+        method: &str,
+        _params: serde_json::Map<String, Value>,
+    ) -> Result<Value, scp_core::protocol::RelayError> {
+        match method {
+            "obj_grant_map" => {
+                Ok(json!({"item": "obj_1", "short_id": "ALP-1", "address": "local/alpha/ALP-1"}))
+            }
+            "obj_get" => {
+                self.reading.notify_one();
+                self.go.notified().await;
+                Ok(json!({"agent": "ep_w", "state_category": "started", "archived_at": null}))
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+    async fn sync_principals(
+        &self,
+        _records: Vec<serde_json::Map<String, Value>>,
+    ) -> Result<(), scp_core::protocol::RelayError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_item_archived_while_its_grant_mapping_is_checked_never_becomes_the_endpoints_objective()
+{
+    let (_dir, mut core) = core().await;
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_w', 'w', 'agent', 'codex', 1, '{}')",
+            &[],
+        )
+        .await
+        .expect("agent");
+    let provider = Arc::new(GateProvider {
+        reading: tokio::sync::Notify::new(),
+        go: tokio::sync::Notify::new(),
+    });
+    let external = Arc::new(super::external::External::new(provider.clone(), None));
+    core.obj.external = Some(external.clone());
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    let _ = shared.lock().await.obj.shared.set(Arc::downgrade(&shared));
+    external.map_grant(
+        Some(shared.clone()),
+        json!({"endpoint": "ep_w", "granter": "ep_h", "objective": {"item": "obj_1"}, "title": "w"}),
+    );
+    provider.reading.notified().await;
+    let held = shared.lock().await;
+    provider.go.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(held);
+    {
+        let core = shared.lock().await;
+        core.store
+            .all(
+                "UPDATE endpoints SET objective = NULL WHERE id = 'ep_w'",
+                &[],
+            )
+            .await
+            .expect("cleared");
+        core.obj_state("rev:obj_1", Some("1"))
+            .await
+            .expect("closed");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let row = shared
+        .lock()
+        .await
+        .must_endpoint("ep_w")
+        .await
+        .expect("row");
+    assert_eq!(text(&row, "objective"), None);
+}
+
+/// a provider frame for an event on `obj_1`, the item open and unarchived
+fn item_frame(kind: &str, changes: Value) -> scp_objectives::provider::ObjProviderEvent {
+    serde_json::from_value(json!({
+        "space": "spc_1",
+        "seq": 1,
+        "event": {
+            "id": "evt_1", "space": "spc_1", "seq": 1, "at": "2026-01-01T00:00:00.000Z", "actor": "ep_h",
+            "item": "obj_1", "type": kind, "changes": changes, "record": null, "summary": "",
+        },
+        "item": {"id": "obj_1", "state_category": "started", "archived_at": null},
+        "readers": [],
+    }))
+    .expect("frame")
+}
+
+/// a provider whose first `obj_get` waits until the test lets it answer and reads the item as `ep_x`'s; later reads find it `ep_w`'s
+struct FlipProvider {
+    reading: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl scp_objectives::ObjectivesProvider for FlipProvider {
+    fn name(&self) -> String {
+        "flip".into()
+    }
+    fn capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn limits(&self) -> serde_json::Map<String, Value> {
+        serde_json::Map::new()
+    }
+    async fn call(
+        &self,
+        _caller: &scp_objectives::ObjProviderCaller,
+        method: &str,
+        _params: serde_json::Map<String, Value>,
+    ) -> Result<Value, scp_core::protocol::RelayError> {
+        match method {
+            "obj_grant_map" => {
+                Ok(json!({"item": "obj_1", "short_id": "ALP-1", "address": "local/alpha/ALP-1"}))
+            }
+            "obj_get" if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+                self.reading.notify_one();
+                self.go.notified().await;
+                Ok(json!({"agent": "ep_x", "state_category": "started", "archived_at": null}))
+            }
+            "obj_get" => {
+                Ok(json!({"agent": "ep_w", "state_category": "started", "archived_at": null}))
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+    async fn sync_principals(
+        &self,
+        _records: Vec<serde_json::Map<String, Value>>,
+    ) -> Result<(), scp_core::protocol::RelayError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_grant_mapping_checked_across_a_reassignment_and_back_still_maps() {
+    let (_dir, mut core) = core().await;
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_w', 'w', 'agent', 'codex', 1, '{}')",
+            &[],
+        )
+        .await
+        .expect("agent");
+    let provider = Arc::new(FlipProvider {
+        reading: tokio::sync::Notify::new(),
+        go: tokio::sync::Notify::new(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let external = Arc::new(super::external::External::new(provider.clone(), None));
+    core.obj.external = Some(external.clone());
+    external
+        .event(
+            &mut core,
+            item_frame("assigned", json!({"agent": {"from": "ep_h", "to": "ep_w"}})),
+        )
+        .await
+        .expect("mapped");
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    let _ = shared.lock().await.obj.shared.set(Arc::downgrade(&shared));
+    external.clone().map_grant(
+        Some(shared.clone()),
+        json!({"endpoint": "ep_w", "granter": "ep_h", "objective": {"item": "obj_1"}, "title": "w"}),
+    );
+    provider.reading.notified().await;
+    {
+        let mut core = shared.lock().await;
+        for (from, to) in [("ep_w", "ep_x"), ("ep_x", "ep_w")] {
+            external
+                .event(
+                    &mut core,
+                    item_frame("assigned", json!({"agent": {"from": from, "to": to}})),
+                )
+                .await
+                .expect("assigned");
+        }
+    }
+    provider.go.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let row = shared
+        .lock()
+        .await
+        .must_endpoint("ep_w")
+        .await
+        .expect("row");
+    assert!(text(&row, "objective").is_some());
+}
+
+/// a provider that records the host calls it gets
+#[derive(Default)]
+struct RecordingProvider {
+    calls: std::sync::Mutex<Vec<(String, Value)>>,
+}
+
+#[async_trait::async_trait]
+impl scp_objectives::ObjectivesProvider for RecordingProvider {
+    fn name(&self) -> String {
+        "recording".into()
+    }
+    fn capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn limits(&self) -> serde_json::Map<String, Value> {
+        serde_json::Map::new()
+    }
+    async fn call(
+        &self,
+        _caller: &scp_objectives::ObjProviderCaller,
+        method: &str,
+        params: serde_json::Map<String, Value>,
+    ) -> Result<Value, scp_core::protocol::RelayError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((method.to_owned(), Value::Object(params)));
+        Ok(Value::Null)
+    }
+    async fn sync_principals(
+        &self,
+        _records: Vec<serde_json::Map<String, Value>>,
+    ) -> Result<(), scp_core::protocol::RelayError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_held_chat_turn_whose_hold_expires_unreviewed_is_taken_back() {
+    let (_dir, mut core) = core().await;
+    let provider = Arc::new(RecordingProvider::default());
+    core.obj.external = Some(Arc::new(super::external::External::new(
+        provider.clone(),
+        None,
+    )));
+    core.obj_state(
+        "hold:hld_1",
+        Some(&json!({"chat": "chat_1", "seq": 3}).to_string()),
+    )
+    .await
+    .expect("kept");
+    core.store
+        .all(
+            "INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state) VALUES ('hld_1', 'ep_gone', ?, '{}', '{}', 1, 2, 'held')",
+            &[SqlValue::Text(json!({"to": "local/w", "body": "turn"}).to_string())],
+        )
+        .await
+        .expect("hold");
+    core.judge_sweep().await.expect("sweep");
+    let calls = provider.calls.lock().expect("calls").clone();
+    assert_eq!(
+        calls,
+        vec![(
+            "obj_chat_unsend".to_owned(),
+            json!({"chat": "chat_1", "seq": 3})
+        )]
+    );
+    assert_eq!(
+        core.obj_state("hold:hld_1", None).await.expect("state"),
+        Some(String::new())
+    );
+}
+
+#[tokio::test]
+async fn a_refused_ask_hold_forgets_what_it_kept() {
+    let (_dir, mut core) = core().await;
+    core.obj_state(
+        "hold:hld_1",
+        Some(&json!({"comment": "cmt_1", "to": "ep_a", "obj": {}}).to_string()),
+    )
+    .await
+    .expect("kept");
+    core.obj_hold_refused("hld_1").await.expect("refused");
+    assert_eq!(
+        core.obj_state("hold:hld_1", None)
+            .await
+            .expect("state")
+            .as_deref(),
+        Some("")
+    );
 }

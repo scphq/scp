@@ -12,6 +12,8 @@ use std::{str::FromStr, time::Duration};
 /// In-memory stores use one connection. File stores permit concurrent readers.
 pub struct SqliteStore {
     db: Database,
+    /// an in-memory store's database lives while a connection to it is open: this one keeps it when the pool closes its own
+    _keep: Option<std::sync::Mutex<sqlx::SqliteConnection>>,
 }
 /// PostgreSQL backend using a connection pool and transactional migrations.
 pub struct PostgresStore {
@@ -22,8 +24,57 @@ enum Database {
     Postgres(sqlx::PgPool),
 }
 enum Transaction {
-    Sqlite(sqlx::Transaction<'static, sqlx::Sqlite>),
-    Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+    Sqlite(Tx<sqlx::Sqlite>),
+    Postgres(Tx<sqlx::Postgres>),
+}
+/// A transaction on a pooled connection. Dropped before its `COMMIT` returned, as when the call running it is cancelled, it
+/// closes the connection instead of returning it to the pool, so the database rolls the transaction back and releases its
+/// locks, and no later caller is handed a connection with the transaction still open.
+struct Tx<DB: sqlx::Database> {
+    conn: sqlx::pool::PoolConnection<DB>,
+    open: bool,
+}
+macro_rules! tx_impl {
+    ($db:ty) => {
+        impl Tx<$db> {
+            async fn begin(pool: &sqlx::Pool<$db>, statement: &'static str) -> Result<Self> {
+                let mut tx = Self {
+                    conn: pool.acquire().await.map_err(err)?,
+                    open: true,
+                };
+                sqlx::query(statement)
+                    .execute(&mut *tx.conn)
+                    .await
+                    .map_err(err)?;
+                Ok(tx)
+            }
+            async fn commit(mut self) -> std::result::Result<(), sqlx::Error> {
+                sqlx::query("COMMIT").execute(&mut *self.conn).await?;
+                self.open = false;
+                Ok(())
+            }
+        }
+    };
+}
+tx_impl!(sqlx::Sqlite);
+tx_impl!(sqlx::Postgres);
+impl<DB: sqlx::Database> std::ops::Deref for Tx<DB> {
+    type Target = DB::Connection;
+    fn deref(&self) -> &DB::Connection {
+        &self.conn
+    }
+}
+impl<DB: sqlx::Database> std::ops::DerefMut for Tx<DB> {
+    fn deref_mut(&mut self) -> &mut DB::Connection {
+        &mut self.conn
+    }
+}
+impl<DB: sqlx::Database> Drop for Tx<DB> {
+    fn drop(&mut self) {
+        if self.open {
+            self.conn.close_on_drop();
+        }
+    }
 }
 enum DataRow {
     Sqlite(sqlx::sqlite::SqliteRow),
@@ -201,10 +252,10 @@ impl Database {
     async fn begin(&self, key: &str) -> Result<Transaction> {
         match self {
             Self::Sqlite(p) => Ok(Transaction::Sqlite(
-                p.begin_with("BEGIN IMMEDIATE").await.map_err(err)?,
+                Tx::<sqlx::Sqlite>::begin(p, "BEGIN IMMEDIATE").await?,
             )),
             Self::Postgres(p) => {
-                let mut t = Transaction::Postgres(p.begin().await.map_err(err)?);
+                let mut t = Transaction::Postgres(Tx::<sqlx::Postgres>::begin(p, "BEGIN").await?);
                 t.rows(
                     "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                     args![key],
@@ -892,6 +943,13 @@ impl SqliteStore {
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
+        let keep = if memory {
+            Some(std::sync::Mutex::new(
+                sqlx::ConnectOptions::connect(&options).await.map_err(err)?,
+            ))
+        } else {
+            None
+        };
         let pool = SqlitePoolOptions::new()
             .max_connections(if memory { 1 } else { 8 })
             .connect_with(options)
@@ -899,7 +957,7 @@ impl SqliteStore {
             .map_err(err)?;
         let db = Database::Sqlite(pool);
         db.migrate().await?;
-        Ok(Self { db })
+        Ok(Self { db, _keep: keep })
     }
 }
 impl PostgresStore {

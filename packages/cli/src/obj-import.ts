@@ -183,6 +183,10 @@ export type PlannedItem = {
   health: string | null
   source: string
   line: number
+  /** the key an earlier import may have given the same row: a lane's key once spelled each UTF-16 unit outside the key's characters as `-` */
+  legacy_key?: string
+  /** with a legacy key, the lane the row stands for: an item under either key is the row's own only when its title names this lane */
+  lane?: string
   /** the import's fingerprint of what it writes: title, body and progress */
   sha: string
   /** and of its links and health */
@@ -318,7 +322,9 @@ export function planImport(
   if (roster) {
     const parsed = parseRoster(roster.text)
     const key = keyer()
+    const legacyKey = keyer()
     const initiative = key("roster:init")
+    legacyKey("roster:init")
     const open = parsed.rows.some((row) => row.progress.status !== "completed")
     items.push(
       item(opts.rosterSpace, {
@@ -344,9 +350,12 @@ export function planImport(
         ...(repo ? [...new Set(prs)].map((n) => `https://github.com/${repo}/pull/${n}`) : []),
         ...(/^[A-Za-z0-9._/-]+$/.test(row.branch) && row.branch.includes("/") ? [`scp:branch/${row.branch}`] : []),
       ]
+      const ext_key = key(`roster:${row.lane.replace(/[^A-Za-z0-9._:/#-]/gu, "-")}`)
+      const legacy = legacyKey(`roster:${row.lane.replace(/[^A-Za-z0-9._:/#-]/g, "-")}`)
       items.push(
         item(opts.rosterSpace, {
-          ext_key: key(`roster:${row.lane.replace(/[^A-Za-z0-9._:/#-]/g, "-")}`),
+          ext_key,
+          ...(legacy !== ext_key ? { legacy_key: legacy, lane: row.lane } : {}),
           kind: "project",
           title: cutTitle(`${row.lane}: ${row.slice}`),
           text: `- slice: ${row.slice}\n- branch: ${row.branch}\n- status: ${row.status}`,
@@ -431,7 +440,7 @@ async function ensureSpace(obj: ObjectivesClient, space: string): Promise<{ labe
 }
 
 /** the items of `space` that carry one of `keys`, by ext_key */
-async function lookup(obj: ObjectivesClient, space: string, keys: string[]): Promise<Map<string, Existing>> {
+async function lookup(obj: ObjectivesClient, space: string, keys: string[], pageMax?: number): Promise<Map<string, Existing>> {
   const found = new Map<string, Existing>()
   for (let at = 0; at < keys.length; at += LOOKUP_KEYS) {
     const chunk = keys.slice(at, at + LOOKUP_KEYS)
@@ -442,7 +451,7 @@ async function lookup(obj: ObjectivesClient, space: string, keys: string[]): Pro
         filter: { field: "ext_key", op: "in", value: chunk },
         fields: ["body"],
         include_archived: true,
-        limit: 200,
+        ...(pageMax ? { limit: pageMax } : {}),
         ...(cursor ? { cursor } : {}),
       })
       for (const row of page.items as unknown as Existing[]) if (row.ext_key) found.set(row.ext_key, row)
@@ -452,30 +461,103 @@ async function lookup(obj: ObjectivesClient, space: string, keys: string[]): Pro
   return found
 }
 
-/** what an import writes beside an item: its links, and a status update with its health */
-function besides(row: PlannedItem, item: string): { method: string; params: Record<string, unknown> }[] {
+/** what an import writes beside an item: the links it does not have yet (`present`), and a status update with its health */
+function besides(row: PlannedItem, item: string, present: ReadonlySet<string> = new Set()): { method: string; params: Record<string, unknown> }[] {
   return [
-    ...row.links.map((url) => ({ method: "obj_put", params: { type: "link", item, url, kind: linkKind(url), meta: { imported: row.source } } })),
+    ...row.links
+      .filter((url) => !present.has(url))
+      .map((url) => ({ method: "obj_put", params: { type: "link", item, url, kind: linkKind(url), meta: { imported: row.source } } })),
     ...(row.health ? [{ method: "obj_put", params: { type: "update", item, health: row.health, body: `imported from ${row.source}` } }] : []),
   ]
 }
 
-/** writes a plan: creates what is missing, updates what only this import changed, leaves a person's edits and reports them as conflicts */
-export async function applyImport(plan: ImportPlan, obj: ObjectivesClient, clientId: () => string): Promise<ImportReport> {
+/** what an import cannot tell apart: entries that share a key (the first and its `.2`, `.3`... repeats) once one of them would change */
+export const AMBIGUOUS = "entries that share this key changed, moved or were added before it, so which item is which is unclear; left for a person"
+
+/** what an import cannot tell apart: a lane whose current and earlier keys hold two items, both or neither of which name the lane */
+export const TWO_KEYS =
+  "this lane's key and its earlier key hold two items, and both or neither name the lane, so which is its item is unclear; left for a person"
+
+/** whether an item's title names a lane, as an import titles it: `<lane>: <slice>`, cut to the title's length */
+function namesLane(title: string, lane: string): boolean {
+  const named = `${lane.replace(/\s+/g, " ").trim()}:`
+  return title.startsWith(named) || (title.endsWith("...") && named.startsWith(title.slice(0, -3)))
+}
+
+/**
+ * the space and key of every planned row in a repeated group whose items cannot be matched to its entries: a repeat's key follows the
+ * order of its entries, so when any member's imported text differs from the entry planned under its key, the entries may have moved.
+ * A lone row counts as a group when an item of its `.2` repeat exists (`repeated`): an entry before it may have gone.
+ */
+function ambiguousRepeats(plan: ImportPlan, existing: Map<string, Existing>, repeated: ReadonlySet<string>): Set<string> {
+  const planned = new Set(plan.items.map((row) => `${row.space} ${row.ext_key}`))
+  const groups = new Map<string, PlannedItem[]>()
+  for (const row of plan.items) {
+    const base = /^(.+)\.([2-9]|[1-9][0-9]+)$/.exec(row.ext_key)?.[1]
+    const group = `${row.space} ${base !== undefined && planned.has(`${row.space} ${base}`) ? base : row.ext_key}`
+    groups.set(group, [...(groups.get(group) ?? []), row])
+  }
+  const out = new Set<string>()
+  for (const rows of groups.values()) {
+    if (rows.length < 2 && !repeated.has(`${rows[0]!.space} ${rows[0]!.ext_key}`)) continue
+    const moved = rows.some((row) => {
+      const had = existing.get(`${row.space} ${row.ext_key}`)
+      return had !== undefined && splitImportBody(had.body ?? "").sha !== row.sha
+    })
+    if (moved) for (const row of rows) out.add(`${row.space} ${row.ext_key}`)
+  }
+  return out
+}
+
+/**
+ * writes a plan: creates what is missing, updates what only this import changed, leaves a person's edits and reports them as conflicts,
+ * and leaves repeated entries it cannot match to their items as conflicts too
+ */
+export async function applyImport(plan: ImportPlan, obj: ObjectivesClient, clientId: () => string, pageMax?: number): Promise<ImportReport> {
   const report: ImportReport = { created: [], updated: [], unchanged: [], conflicts: [], failed: [] }
   const ids = new Map<string, string>()
   const existing = new Map<string, Existing>()
+  const repeated = new Set<string>()
+  const undecided = new Set<string>()
+  const planned = new Set(plan.items.map((row) => `${row.space} ${row.ext_key}`))
   for (const space of [...new Set(plan.items.map((row) => row.space))]) {
     const { labels } = await ensureSpace(obj, space)
     const wanted = [...new Set(plan.items.filter((row) => row.space === space).flatMap((row) => row.labels))]
     for (const name of wanted.filter((name) => !labels.includes(name.toLowerCase()))) await obj.put("label", { space, name, client_id: clientId() })
-    const keys = plan.items.filter((row) => row.space === space).map((row) => row.ext_key)
-    for (const [key, row] of await lookup(obj, space, keys)) existing.set(`${space} ${key}`, row)
+    const rows = plan.items.filter((row) => row.space === space)
+    const lone = rows.filter((row) => !planned.has(`${space} ${row.ext_key}.2`))
+    const siblings = (row: PlannedItem) => [`${row.ext_key}.2`, ...(row.legacy_key ? [`${row.legacy_key}.2`] : [])]
+    const keys = [...rows.map((row) => row.ext_key), ...rows.flatMap((row) => (row.legacy_key ? [row.legacy_key] : [])), ...lone.flatMap(siblings)]
+    const found = await lookup(obj, space, keys, pageMax)
+    for (const row of rows) {
+      const current = found.get(row.ext_key)
+      const earlier = row.legacy_key ? found.get(row.legacy_key) : undefined
+      let had = current ?? earlier
+      if (current && earlier && current.id !== earlier.id) {
+        const named = [current, earlier].filter((candidate) => namesLane(candidate.title, row.lane ?? ""))
+        had = named.length === 1 ? named[0] : undefined
+        if (!had) undecided.add(`${space} ${row.ext_key}`)
+      }
+      if (had) existing.set(`${space} ${row.ext_key}`, had)
+    }
+    for (const row of lone) if (siblings(row).some((key) => found.has(key))) repeated.add(`${space} ${row.ext_key}`)
   }
+  const ambiguous = ambiguousRepeats(plan, existing, repeated)
   for (const row of plan.items) {
     const progress = row.kind === "issue" ? { state: row.progress.state } : { status: row.progress.status }
     const had = existing.get(`${row.space} ${row.ext_key}`)
     try {
+      if (undecided.has(`${row.space} ${row.ext_key}`)) {
+        report.failed.push({ ext_key: row.ext_key, error: TWO_KEYS })
+        continue
+      }
+      if (ambiguous.has(`${row.space} ${row.ext_key}`)) {
+        if (had) {
+          ids.set(row.ext_key, had.id)
+          report.conflicts.push({ ext_key: row.ext_key, item: had.id })
+        } else report.failed.push({ ext_key: row.ext_key, error: AMBIGUOUS })
+        continue
+      }
       if (had) {
         ids.set(row.ext_key, had.id)
         const { text, sha, links } = splitImportBody(had.body ?? "")
@@ -493,10 +575,20 @@ export async function applyImport(plan: ImportPlan, obj: ObjectivesClient, clien
             ? { body: `${text}${row.body.slice(row.body.lastIndexOf("\n\n<!-- scp-import "))}` }
             : { title: row.title, body: row.body, ...progress, ...(row.labels.length ? { labels: row.labels } : {}) }
         const stale: { method: string; params: Record<string, unknown> }[] = []
+        const present = new Set<string>()
+        if (row.links.length || links !== row.links_sha) {
+          let cursor: string | null = null
+          do {
+            const page = await obj.records("link", { item: had.id }, { ...(pageMax ? { limit: pageMax } : {}), ...(cursor ? { cursor } : {}) })
+            for (const link of page.records as { id: string; url: string; meta?: { imported?: string } }[]) {
+              present.add(link.url)
+              if (links !== row.links_sha && link.meta?.imported === row.source && !row.links.includes(link.url))
+                stale.push({ method: "obj_rm", params: { type: "link", id: link.id } })
+            }
+            cursor = page.cursor ?? null
+          } while (cursor)
+        }
         if (links !== row.links_sha) {
-          const { records } = await obj.records("link", { item: had.id }, { limit: 200 })
-          for (const link of records as { id: string; url: string; meta?: { imported?: string } }[])
-            if (link.meta?.imported === row.source && !row.links.includes(link.url)) stale.push({ method: "obj_rm", params: { type: "link", id: link.id } })
           if (row.health === null && had.health)
             stale.push({ method: "obj_put", params: { type: "update", item: had.id, health: "on_track", body: `imported from ${row.source}` } })
         }
@@ -504,7 +596,7 @@ export async function applyImport(plan: ImportPlan, obj: ObjectivesClient, clien
           [
             { method: "obj_update", params: { item: had.id, set, ...(had.version !== undefined ? { if_version: had.version } : {}) } },
             ...stale,
-            ...besides(row, had.id),
+            ...besides(row, had.id, present),
           ],
           clientId(),
         )

@@ -70,6 +70,8 @@ export interface HelloResult {
   subagent?: true
   created?: true
   capabilities: string[]
+  /** the limits the broker reports, objectives' among them */
+  limits?: Record<string, number | null>
   preamble: string
   broker: BrokerInfo
 }

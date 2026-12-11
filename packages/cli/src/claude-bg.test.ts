@@ -1132,38 +1132,20 @@ describe("acting on a changed worker", () => {
 })
 
 describe("a wake about an objectives item", () => {
-  test("resumes the removed lane with the item's context, question and last hand-back; any other wake keeps the plain prompt", async () => {
+  test("names the item for the lane to read with its own rights, reads nothing from the broker, and any other wake keeps the plain prompt", async () => {
     const f = fixture()
     f.save([])
     f.state({ cwd: f.home })
-    const context = {
-      item: { short_id: "SCP-7", title: "pick a token", kind: "issue", state: "blocked", address: "local/scp/SCP-7", body: "the brief" },
-      question: { text: "which token?", kind: "question", by: "ep_w" },
-      last_update: { kind: "handback", text: "blocked: no token", by: "ep_w" },
-      principals: { ep_w: { address: "local/w1" } },
+    const env = { ...f.env, SCP_WAKE_REF: sessionId }
+    expect(await claudeWakeCommand({ ...env, SCP_WAKE_THREAD: "obj:obj_7" }, { stdout: () => {} })).toBe(0)
+    expect(f.calls().at(-1)!.argv[5]).toBe(
+      "You were woken by an SCP message: read it with relay_inbox. Its thread names objectives item obj_7: read the item with the obj tool (action show).",
+    )
+    for (const thread of ["t-1", "obj:", "obj:two words"]) {
+      f.save([])
+      expect(await claudeWakeCommand({ ...env, SCP_WAKE_THREAD: thread }, { stdout: () => {} })).toBe(0)
+      expect(f.calls().at(-1)!.argv[5]).toBe("You were woken by an SCP message: read it with relay_inbox.")
     }
-    const read: string[] = []
-    const deps = {
-      stdout: () => {},
-      objContext: async (item: string) => {
-        read.push(item)
-        return context
-      },
-    }
-    expect(await claudeWakeCommand({ ...f.env, SCP_WAKE_REF: sessionId, SCP_WAKE_THREAD: "obj:obj_7" }, deps)).toBe(0)
-    expect(read).toEqual(["obj_7"])
-    const prompt = f.calls().at(-1)!.argv[5]!
-    expect(prompt).toStartWith("You were woken by an SCP message: read it with relay_inbox. The wake is about this item, as it stands:")
-    for (const part of ["SCP-7 pick a token (issue, blocked) local/scp/SCP-7", "open question from local/w1: which token?", "blocked: no token", "the brief"])
-      expect(prompt).toContain(part)
-    f.save([])
-    expect(await claudeWakeCommand({ ...f.env, SCP_WAKE_REF: sessionId, SCP_WAKE_THREAD: "t-1" }, deps)).toBe(0)
-    expect(f.calls().at(-1)!.argv[5]).toBe("You were woken by an SCP message: read it with relay_inbox.")
-    f.save([])
-    const failing = { stdout: () => {}, objContext: async () => Promise.reject(new Error("no broker")) }
-    expect(await claudeWakeCommand({ ...f.env, SCP_WAKE_REF: sessionId, SCP_WAKE_THREAD: "obj:obj_7" }, failing)).toBe(0)
-    expect(f.calls().at(-1)!.argv[5]).toBe("You were woken by an SCP message: read it with relay_inbox.")
-    expect(read).toEqual(["obj_7"])
   })
 })
 

@@ -1,5 +1,5 @@
 import { HOP_FLOOR_MAX, parseLimits, RATE_DURATIONS, RATE_LIMITS, ROLLOUT_CLOSE, type RolloutNotice, wireLimits } from "@scp-dev/core"
-import { OBJ_PARTS, type ObjCaller, parseFrame } from "@scp-dev/core"
+import { OBJ_LIMITS, OBJ_PARTS, type ObjCaller, type ObjLimits, parseFrame } from "@scp-dev/core"
 import { MCP_PROTOCOLS, REMOTE_TOOLS, type ToolResult, ToolInputError, str as mcpString, text as mcpText, validHandle } from "@scp-dev/core"
 import { remoteTool, type McpCall } from "./mcp-tools"
 import {
@@ -67,8 +67,8 @@ import {
   xlimits,
 } from "@scp-dev/core"
 import { endpointParts, PART_BYTES, renameGroup, PART_VIEWS, SYNC_ENDPOINTS, SYNC_PARTS, SyncTracker, syncPart } from "./parts"
-import { FederatedCore, MACHINE_NAME, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
-import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits } from "./judge-gate"
+import { type AccountMember, FederatedCore, MACHINE_NAME, MEMBER_ENDED, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
+import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, type Origin } from "./judge-gate"
 import { countLocal, type HubStats, hubStatsSql, migrateStats } from "./stats"
 
 export interface McpRequest {
@@ -250,6 +250,11 @@ export interface HubDeps {
   /** whether the hub serves objectives (default true); without them it answers as a hub from before objectives */
   objectives?: boolean
   /**
+   * the account's members as they stand now, read before each objectives call so that `member:<name>` and `mb_<id>` name a member who never
+   * called objectives; without it objectives knows only the members it has seen
+   */
+  objDirectory?: () => readonly AccountMember[] | Promise<readonly AccountMember[]>
+  /**
    * an objectives frame for the dashboards of members who may see it: `sees` says whether a member does, given its id and role. The frame is
    * `{type: "obj", ...}`, `{type: "obj_inbox", member, unread}` or `{type: "obj_chat", ...}`
    */
@@ -327,6 +332,7 @@ export const HUB_LIMITS = {
   refusalsPerMinute: 10,
   bridgeHandshakes: 8,
   historicAfterS: LIMITS.historicAfterS,
+  ...OBJ_LIMITS,
 } as const
 
 export type HubLimits = { [K in keyof typeof HUB_LIMITS]: number }
@@ -368,6 +374,8 @@ const REVALIDATE_RETRY_MS = 30_000
 const REVALIDATE_ERROR = "revalidate_error:"
 const DENIED = "denied:"
 const TOUCH_MS = 10_000
+/** how long the hub remembers an ended credential, well past the time an objectives call takes from its Worker's check to the hub */
+const ENDED_CREDENTIAL_MS = 10 * 60_000
 /** a bridge link still counts against `bridgeHandshakes` this long without finishing its first full mirror */
 const HANDSHAKE_MS = 60_000
 /** the link spread a refused bridge gets per round of `bridgeHandshakes` bridges, and its bounds */
@@ -515,6 +523,12 @@ export class RelayHub {
   private readonly mcpSockets = new Set<HubSocket>()
   private readonly transient = new Set<HubSocket>()
   private readonly gone = new Set<string>()
+  /** the credentials of objectives calls over HTTP still running, each with whether it has since been revoked */
+  private readonly objCredentials = new Set<{ credential: string; ended: boolean }>()
+  /** the credentials ended lately, with when, so that a call the Worker vouched for just before is still refused once it arrives */
+  private readonly endedCredentials = new Map<string, number>()
+  /** the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait */
+  private readonly objSending = new Set<string>()
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
   private readonly syncs = new SyncTracker()
   /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
@@ -582,6 +596,11 @@ export class RelayHub {
       endpointRetireS: Number.POSITIVE_INFINITY,
       historicAfterS: this.limits.historicAfterS,
       objectivesHub: this.deps.objectives !== false,
+      objLimits: Object.fromEntries(Object.keys(OBJ_LIMITS).map((key) => [key, this.limits[key as keyof ObjLimits]])) as Partial<ObjLimits>,
+      objBinder: (machine) => {
+        const bound = this.boundBy(machine)
+        return bound && { actor: bound.actor_id ?? null }
+      },
     })
     this.tx(() => {
       for (const statement of HUB_MIGRATION) this.deps.sql.all(statement)
@@ -662,8 +681,7 @@ export class RelayHub {
     } else if (kept && typeof released.id === "string") {
       const core = this.relay
       core.objState(`hold:${id}`, "")
-      const ask = JSON.parse(kept) as { comment: string; to?: string; via: string | null; obj: unknown }
-      core.objTag(released.id, ask.via, ask.obj)
+      const ask = JSON.parse(kept) as { comment: string; to?: string }
       core.objectives.askSent(ask.comment, { message: released.id, to: ask.to })
       this.objFlush()
     }
@@ -978,6 +996,8 @@ export class RelayHub {
       closed++
     }
     if (closed) this.relay.record("revoke", null, null, { sockets: closed })
+    if (match.actorId !== undefined && match.tokenId === undefined && this.deps.objectives !== false) this.relay.endMember(`mb_${match.actorId}`)
+    if (match.tokenId !== undefined) this.endCredential(match.tokenId)
     const columns = match.tokenId !== undefined ? [["token_id", match.tokenId]] : keys.map(([key, value]) => [key === "userId" ? "user_id" : "actor_id", value])
     const where = columns.map(([column]) => `${column} = ?`).join(" AND ")
     const now = this.now()
@@ -1275,7 +1295,8 @@ export class RelayHub {
     if (method === "hello") return this.hello(socket, params)
     if (socket.conn.role === "new") throw new RelayError("unauthorized", "call hello first")
     if (socket.conn.role === "bridge") return this.bridgeMethod(socket, method, params)
-    if (socket.conn.role === "observer" && !OBSERVER_METHODS.has(method)) {
+    const objRead = method.startsWith("obj_") && method !== "obj_forward" && this.deps.objectives !== false
+    if (socket.conn.role === "observer" && !OBSERVER_METHODS.has(method) && !objRead) {
       if (CLIENT_METHODS.has(method)) throw new RelayError("unauthorized", "this connection only observes: say hello as an agent or the human")
       throw new RelayError("method_not_found", `no method ${method}`)
     }
@@ -1310,7 +1331,11 @@ export class RelayHub {
         ...(this.deps.objectives === false ? [] : ["objectives", ...OBJ_PARTS]),
       ],
       server_time: new Date(this.now()).toISOString(),
-      limits: wireLimits({ ...LIMITS, ...this.limits }),
+      limits: wireLimits(
+        this.deps.objectives === false
+          ? Object.fromEntries(Object.entries({ ...LIMITS, ...this.limits }).filter(([key]) => !(key in OBJ_LIMITS)))
+          : { ...LIMITS, ...this.limits },
+      ),
     }
     if (observe) {
       if (bridge || human || params.claim !== undefined || params.resume !== undefined)
@@ -1499,7 +1524,7 @@ export class RelayHub {
       const caller: ObjCaller = human
         ? this.memberCaller(conn.grant.actorId, conn.grant.role, !me || !fullLogin(conn.grant))
         : { principal: me!, kind: "agent", steward: false }
-      return this.objCall(caller, method, params, me ?? core.humanId())
+      return this.objCall(caller, method, params, me ?? core.humanId(), false, this.waitCapS(socket))
     }
     if (!me) throw new RelayError("unauthorized", "this connection has no endpoint")
     switch (method) {
@@ -1553,7 +1578,11 @@ export class RelayHub {
       case "mute":
       case "publish":
         if (this.deps.topics === false) break
-        return this.topicCall(conn.machine, me, method, params, conn.tty === undefined ? {} : { tty: conn.tty })
+        return this.topicCall(conn.machine, me, method, params, conn.tty === undefined ? {} : { tty: conn.tty }, false, () =>
+          core.whoami(me).kind === "human"
+            ? this.memberCaller(conn.grant.actorId, conn.grant.role, !fullLogin(conn.grant))
+            : { principal: me, kind: "agent", steward: false },
+        )
       case "inbox": {
         const query = { after: params.after as number | undefined, limit: params.limit as number | undefined }
         const deadline = Date.now() + this.waitMs(socket, params.wait_s)
@@ -1635,12 +1664,14 @@ export class RelayHub {
         const sender = core.remoteEndpoint(machine, params.from)
         if (typeof params.method !== "string" || !params.method.startsWith("obj_") || params.method === "obj_forward" || params.method === "obj_watch")
           throw new RelayError("invalid_params", "method is an objectives method")
-        const row = core.whoami(sender)
-        const caller: ObjCaller =
-          row.kind === "human"
-            ? this.memberCaller(this.machineActor(machine), null, !fullLogin(conn.grant) || params.narrow === true)
-            : { principal: sender, kind: "agent", steward: false, ...(params.narrow === true ? { readOnly: true } : {}) }
-        return this.objCall(caller, params.method, object(params.params, "params"), sender)
+        return this.objCall(
+          this.bridgeObjCaller(conn, machine, sender, params.narrow === true),
+          params.method,
+          object(params.params, "params"),
+          sender,
+          false,
+          this.waitCapS(socket),
+        )
       }
       case "topic_forward": {
         if (this.deps.topics === false) break
@@ -1653,7 +1684,9 @@ export class RelayHub {
           throw new RelayError("invalid_params", "hop_floor is a hop count")
         const floor = Math.min(asked as number, core.rates.hopMax + 1)
         if (params.method === "publish" && floor > 0) core.markReceived(sender, floor - 1)
-        return this.topicCall(machine, sender, params.method, object(params.params, "params"), { tty: params.tty === true }, params.narrow === true)
+        return this.topicCall(machine, sender, params.method, object(params.params, "params"), { tty: params.tty === true }, params.narrow === true, () =>
+          this.bridgeObjCaller(conn, machine, sender, params.narrow === true),
+        )
       }
       case "subscribe": {
         const after = params.after ?? 0
@@ -1665,9 +1698,19 @@ export class RelayHub {
         let replayed = 0
         for (;;) {
           const page = core.pending(machine, Math.max(cursor, after as number), 200, cursor)
-          for (const delivery of page)
-            this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq: delivery.seq, endpoint: delivery.endpoint, message: delivery.message } })
-          replayed += page.length
+          const serves = this.objMachine(machine)
+          for (const delivery of page) {
+            if (!serves && (delivery.message as { obj?: unknown }).obj != null) continue
+            if (this.gone.has(socket.conn.id)) throw new RelayError("unavailable", "connection closed")
+            try {
+              socket.send(
+                JSON.stringify({ jsonrpc: "2.0", method: "deliver", params: { seq: delivery.seq, endpoint: delivery.endpoint, message: delivery.message } }),
+              )
+            } catch {
+              throw new RelayError("unavailable", "connection closed")
+            }
+            replayed++
+          }
           if (page.length) cursor = page[page.length - 1]!.seq
           if (page.length < 200) break
         }
@@ -2333,11 +2376,12 @@ export class RelayHub {
   }
 
   /** a send of this account as it runs unjudged: room for the body, the core send on the sender's machine, then push */
-  private deliverOn(machine: string | null, from: string, send: SendParams, origin: { tty?: boolean }): SendResult {
+  private deliverOn(machine: string | null, from: string, send: SendParams, { obj, ...origin }: Origin): SendResult {
     const core = this.relay
     const bytes = this.room(from, send.body)
-    const result = core.within(machine, () => core.send(from, send, origin))
+    const result = core.within(machine, () => core.send(from, send, obj ? { ...origin, objectives: true } : origin))
     if (!result.duplicate) this.stash(bytes)
+    if (!result.duplicate && obj) core.objTag(result.id, obj.via, obj.obj)
     if (!result.duplicate) this.delivered(from, result, send.kind ?? "message")
     return result
   }
@@ -2385,43 +2429,73 @@ export class RelayHub {
    * one `obj_*` call as a caller the hub authenticated; an ask or a chat turn is then sent through the hub's ordinary send path from `from`
    * (the caller's endpoint, or the account human for a member), and its deliveries, events and chats go out
    */
-  async objCall(caller: ObjCaller, method: string, params: Params, from: string): Promise<unknown> {
+  async objCall(caller: ObjCaller, method: string, params: Params, from: string, listed = false, waitCapS: number = this.limits.httpWaitS): Promise<unknown> {
     const core = this.relay
+    if (!listed) await this.objListMembers()
     const { home: _, wait_s: wait, ...local } = params
+    const sends = method === "obj_ask" || method === "obj_chat_send"
+    const sending = sends && typeof params.client_id === "string" ? `${caller.principal}\u0000${params.client_id}` : null
+    if (sending !== null && this.objSending.has(sending)) throw new RelayError("unavailable", "a call with this client_id is still being sent: retry", 1)
     let result = core.objCallAs(caller, method, local) as Record<string, unknown>
-    if (method === "obj_ask" || method === "obj_chat_send") {
+    if (sends) {
       if (result.duplicate) {
         const { duplicate: _d, send: _s, ...cached } = result
         result = cached
       } else {
+        if (sending !== null) this.objSending.add(sending)
         try {
           result = await this.objSend(method, result, from, params.chat)
         } catch (error) {
           core.objectives.idemStore(caller.principal, params.client_id, null)
           throw error
+        } finally {
+          if (sending !== null) this.objSending.delete(sending)
         }
         core.objectives.idemStore(caller.principal, params.client_id, result)
       }
     }
     this.objFlush()
-    const waitMs = Math.min(Number(wait ?? 0) || 0, 25) * 1000
+    if (caller.kind === "member" && (method === "obj_inbox_mark" || method === "obj_batch"))
+      this.deps.objDashboard?.(
+        { type: "obj_inbox", at: new Date(this.now()).toISOString(), unread: this.objUnread(caller.principal) },
+        (m) => m.member === caller.principal,
+      )
+    const waitMs = Math.min(Number(wait ?? 0) || 0, waitCapS) * 1000
     if (waitMs > 0 && method === "obj_ask" && result.pending) {
       const until = Date.now() + waitMs
-      while (Date.now() < until) {
-        await new Promise((r) => setTimeout(r, 250))
-        const answer = core.objectives.askAnswer(caller, (result.ask as { id: string }).id)
+      for (;;) {
+        await new Promise((r) => setTimeout(r, Math.max(0, Math.min(until - Date.now(), 250))))
+        const answer = core.objectives.askAnswer(this.stillCaller(caller), (result.ask as { id: string }).id)
         if (answer) return { ...result, answer, pending: false }
+        if (Date.now() >= until) break
       }
     }
     if (waitMs > 0 && method === "obj_chat_messages" && !(result.messages as unknown[]).length) {
       const until = Date.now() + waitMs
-      while (Date.now() < until) {
-        await new Promise((r) => setTimeout(r, 250))
-        const again = core.objCallAs(caller, method, local) as { messages: unknown[]; state: string }
-        if (again.messages.length || again.state === "ended" || again.state === "failed") return again
+      for (;;) {
+        await new Promise((r) => setTimeout(r, Math.max(0, Math.min(until - Date.now(), 250))))
+        const again = core.objCallAs(this.stillCaller(caller), method, local) as { messages: unknown[]; state: string }
+        if (again.messages.length || again.state === "ended" || again.state === "failed" || Date.now() >= until) return again
       }
     }
     return result
+  }
+
+  /** reads the account's members from the host, when it lists them, for the objectives call about to run */
+  private async objListMembers(): Promise<void> {
+    if (this.deps.objDirectory) this.relay.setObjDirectory(await this.deps.objDirectory())
+  }
+
+  /** a waiting caller as it stands now: a member's role read again, and a member whose membership ended, or a retired endpoint, ends the wait */
+  private stillCaller(caller: ObjCaller): ObjCaller {
+    const core = this.relay
+    if (caller.kind !== "member") {
+      if (!core.objEndpointLive(caller.principal)) throw new RelayError("unauthorized", "endpoint released")
+      return caller
+    }
+    const role = core.memberRole(caller.principal)
+    if (role === MEMBER_ENDED) throw new RelayError("unauthorized", "the member is no longer in the account")
+    return role === undefined ? caller : { ...caller, steward: role === "owner" || role === "admin" }
   }
 
   private async objSend(method: string, result: Record<string, unknown>, from: string, chat: unknown): Promise<Record<string, unknown>> {
@@ -2432,7 +2506,8 @@ export class RelayHub {
     const send = { to: spec.address ?? "", body: spec.text, thread: spec.thread, ...(method === "obj_ask" ? { kind: "request" as const } : {}) } as SendParams
     const gate = this.judgeGate()
     const machine = core.machineOf(from)
-    const go = () => (gate ? gate.send(from, send, { machine }, this.deliverJudged) : Promise.resolve(this.deliverOn(machine, from, send, {})))
+    const tag = spec.obj ? { obj: { via: spec.via ?? null, obj: spec.obj } } : {}
+    const go = () => (gate ? gate.send(from, send, { machine, ...tag }, this.deliverJudged) : Promise.resolve(this.deliverOn(machine, from, send, tag)))
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
@@ -2454,7 +2529,6 @@ export class RelayHub {
         core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ comment: spec.comment, to: spec.to, via: spec.via ?? null, obj: spec.obj ?? null }))
         return { ...out, message: null, pending: false, held: true }
       }
-      core.objTag(sent.id, spec.via ?? null, spec.obj)
       core.objectives.askSent(spec.comment!, { message: sent.id, to: spec.to })
       return { ...out, message: sent.id }
     } catch (error) {
@@ -2539,17 +2613,55 @@ export class RelayHub {
     })
   }
 
-  /** `POST /obj/rpc` for a signed-in member: one JSON-RPC request or a batch of at most 20, answered in kind */
-  async objRpc(member: { member: string; name: string; role: HubRole | null; scoped: boolean }, body: unknown): Promise<unknown> {
+  /** a credential that ended (a revoked device or token, a signed-out session): an objectives call over HTTP it carries runs no further entry */
+  endCredential(credential: string): void {
+    const now = this.now()
+    for (const [id, at] of this.endedCredentials) if (at <= now - ENDED_CREDENTIAL_MS) this.endedCredentials.delete(id)
+    this.endedCredentials.set(credential, now)
+    for (const c of this.objCredentials) if (c.credential === credential) c.ended = true
+  }
+
+  /**
+   * `POST /obj/rpc` for a signed-in member: one JSON-RPC request or a batch of at most 20, answered in kind; `credential` is what
+   * signed it in and `expires` when it ends
+   */
+  async objRpc(
+    member: { member: string; name: string; role: HubRole | null; scoped: boolean; credential?: string; expires?: number },
+    body: unknown,
+  ): Promise<unknown> {
+    const signedIn = {
+      credential: member.credential ?? "",
+      ended: member.credential !== undefined && this.endedCredentials.has(member.credential),
+      expires: member.expires,
+    }
+    if (member.credential === undefined) return this.objRpcAs(member, body, signedIn)
+    this.objCredentials.add(signedIn)
+    try {
+      return await this.objRpcAs(member, body, signedIn)
+    } finally {
+      this.objCredentials.delete(signedIn)
+    }
+  }
+
+  private async objRpcAs(
+    member: { member: string; name: string; role: HubRole | null; scoped: boolean },
+    body: unknown,
+    signedIn: { ended: boolean; expires: number | undefined },
+  ): Promise<unknown> {
+    await this.objListMembers()
     const caller = this.memberCaller(
       member.member.replace(/^mb_/, "") === "0" ? null : member.member.replace(/^mb_/, ""),
       member.role,
       member.scoped,
       member.name,
     )
+    let ran = false
     const one1 = async (request: unknown) => {
       const r = (request ?? {}) as Request
-      const id = r.id ?? null
+      const valid = !!request && typeof request === "object" && !Array.isArray(request)
+      const id = valid && (typeof r.id === "string" || typeof r.id === "number") ? r.id : null
+      if (!valid || r.jsonrpc !== "2.0" || (r.id !== undefined && r.id !== null && id === null))
+        return { jsonrpc: "2.0", id, error: { code: -32600, message: "invalid request", data: { code: "invalid_params" } } }
       try {
         if (
           typeof r.method !== "string" ||
@@ -2558,7 +2670,12 @@ export class RelayHub {
         )
           throw new RelayError("method_not_found", "an objectives method")
         const params = r.params === undefined ? {} : object(r.params, "params")
-        return { jsonrpc: "2.0", id, result: await this.objCall(caller, r.method, params, this.relay.humanId()) }
+        if (signedIn.ended || (signedIn.expires !== undefined && signedIn.expires <= this.now()))
+          throw new RelayError("unauthorized", "the credential or session ended")
+        const now = ran ? this.stillCaller(caller) : caller
+        ran = true
+        const result = await this.objCall(now, r.method, params, this.relay.humanId(), true)
+        return { jsonrpc: "2.0", id, result }
       } catch (error) {
         return { jsonrpc: "2.0", id, error: rpcError(error) }
       }
@@ -2578,7 +2695,8 @@ export class RelayHub {
   }
 
   /** `GET /obj/bootstrap`: what the app paints first, for a member */
-  objBootstrap(member: { member: string; name: string; role: HubRole | null; scoped: boolean }): Record<string, unknown> {
+  async objBootstrap(member: { member: string; name: string; role: HubRole | null; scoped: boolean }): Promise<Record<string, unknown>> {
+    await this.objListMembers()
     const core = this.relay
     const caller = this.memberCaller(
       member.member.replace(/^mb_/, "") === "0" ? null : member.member.replace(/^mb_/, ""),
@@ -2587,13 +2705,24 @@ export class RelayHub {
       member.name,
     )
     const spaces = core.objCallAs(caller, "obj_spaces", {}) as { spaces: unknown[]; principals: unknown }
-    const views = core.objCallAs(caller, "obj_records", { type: "view", space: null, limit: 200 }) as { records: unknown[] }
+    const views: unknown[] = []
+    let cursor: string | null = null
+    do {
+      const page = core.objCallAs(caller, "obj_records", {
+        type: "view",
+        space: null,
+        limit: core.objectives.limits.objPageMax,
+        ...(cursor === null ? {} : { cursor }),
+      }) as { records: unknown[]; cursor: string | null }
+      views.push(...page.records)
+      cursor = page.cursor ?? null
+    } while (cursor)
     const inbox = core.objCallAs(caller, "obj_inbox", { limit: 1 }) as { unread: number }
     return {
       me: core.objPrincipal(caller.principal),
       member: { id: member.member, name: member.name, role: member.role },
       spaces: spaces.spaces,
-      views: views.records,
+      views,
       unread: inbox.unread,
       limits: core.objectives.limits,
       capabilities: ["objectives", ...OBJ_PARTS],
@@ -2608,8 +2737,31 @@ export class RelayHub {
   }
 
   /** a topic method as `me` on `machine`: a client's own call, or one a bridge forwarded for its endpoint */
-  private async topicCall(machine: string | null, me: string, method: string, params: Params, origin: { tty?: boolean }, narrow = false): Promise<unknown> {
+  /** who a bridge's forwarded objectives call acts as: its machine's human as the member who bound the machine, an agent as itself */
+  private bridgeObjCaller(conn: HubConn, machine: string, sender: string, narrow: boolean): ObjCaller {
+    if (this.relay.whoami(sender).kind !== "human") return { principal: sender, kind: "agent", steward: false, ...(narrow ? { readOnly: true } : {}) }
+    const actor = this.machineActor(machine)
+    return this.memberCaller(actor, (conn.grant.actorId ?? null) === actor ? conn.grant.role : null, !fullLogin(conn.grant) || narrow)
+  }
+
+  private async topicCall(
+    machine: string | null,
+    me: string,
+    method: string,
+    params: Params,
+    origin: { tty?: boolean },
+    narrow = false,
+    objCaller?: () => ObjCaller,
+  ): Promise<unknown> {
     const core = this.relay
+    const name = typeof params.topic === "string" ? params.topic.slice(params.topic.lastIndexOf("#") + 1) : ""
+    if (this.deps.objectives !== false && objCaller && name.startsWith("obj.")) {
+      if (method !== "subscribe" && method !== "unsubscribe" && method !== "mute")
+        throw new RelayError("invalid_params", "an objectives topic takes subscribe, unsubscribe and mute only")
+      const on = method === "subscribe" || (method === "mute" && params.muted === false)
+      const replay = method === "subscribe" && params.replay !== undefined ? { replay: params.replay } : {}
+      return this.objCall(objCaller(), "obj_subscribe", { topic: params.topic, on, ...replay }, me)
+    }
     const row = core.whoami(me)
     const actor: ScopeActor =
       row.kind === "human" ? { kind: "human", tty: origin.tty === true && !narrow } : { kind: "endpoint", id: me, auth: narrow ? "lineage" : "session" }
@@ -2763,6 +2915,7 @@ export class RelayHub {
     const delivery = this.relay.delivery(seq)
     if (!delivery?.endpoint || !delivery.mirrored) return
     const machine = delivery.endpoint.slice(0, delivery.endpoint.indexOf("/"))
+    if ((delivery.message as { obj?: unknown }).obj != null && !this.objMachine(machine)) return
     let pushed = false
     for (const socket of this.deps.sockets()) {
       if (socket.conn.role === "bridge" && socket.conn.subscribed && socket.conn.machine === machine) {
@@ -3273,10 +3426,12 @@ export class RelayHub {
   private waitMs(socket: HubSocket, value: unknown): number {
     if (value === undefined) return 0
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new RelayError("invalid_params", "wait_s must be a number of seconds")
-    return (
-      Math.min(value, this.mcpSockets.has(socket) ? Math.min(50, this.limits.mcpWaitS) : this.transient.has(socket) ? this.limits.httpWaitS : LIMITS.waitMaxS) *
-      1000
-    )
+    return Math.min(value, this.waitCapS(socket)) * 1000
+  }
+
+  /** the longest wait a call on this socket may ask for: its transport's long-poll cap (SPEC 14.1) */
+  private waitCapS(socket: HubSocket): number {
+    return this.mcpSockets.has(socket) ? Math.min(50, this.limits.mcpWaitS) : this.transient.has(socket) ? this.limits.httpWaitS : LIMITS.waitMaxS
   }
 
   private wake(endpoint: string): void {

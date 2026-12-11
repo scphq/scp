@@ -123,7 +123,7 @@ mod notify;
 mod obj;
 mod obj_host;
 pub(crate) use obj::OBJ_AUDIENCE;
-pub use obj::{ObjBackend, ObjMember};
+pub use obj::{ObjBackend, ObjMember, SignedIn};
 mod own;
 mod receipts;
 mod scope;
@@ -151,6 +151,8 @@ struct Connection {
     tty: bool,
     /// a bridge that said in hello it takes endpoint lists in parts
     parts: bool,
+    /// the `via` and `obj` an ask or chat turn the hub sends on an objectives thread carries
+    obj_tag: Option<(Value, Value)>,
 }
 #[derive(Clone)]
 struct SyncState {
@@ -203,10 +205,8 @@ pub struct AccountHub {
     obj_stores: Arc<obj::ObjStores>,
     /// the account's objectives engine, once opened
     obj: Option<Arc<obj::ObjHome>>,
-    /// the item topic and event the send being made for an ask carries
-    obj_tag: Option<(Value, Value)>,
-    /// an ask's or chat turn's committed result by connection, with its caller's client_id, kept while the judge's rounds send
-    /// it again
+    /// an ask's or chat turn's committed result by request, with its caller's client_id, kept while the judge's rounds send it
+    /// again
     obj_kept: HashMap<String, (Value, Option<String>)>,
     /// the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait
     obj_sending: std::collections::HashSet<String>,
@@ -215,6 +215,8 @@ pub struct AccountHub {
     obj_unsettled: HashMap<String, Value>,
     /// the request runs again with its judge's answers
     obj_retry: bool,
+    /// the socket request being dispatched, which keys what its judge's rounds keep
+    obj_request: Option<String>,
 }
 impl AccountHub {
     async fn initialize(&mut self) -> Result<()> {
@@ -323,7 +325,7 @@ impl AccountHub {
             }
         }
         if self.topics
-            && let Some(step) = self.topic_step(conn, method, p).await?
+            && let Some(step) = self.topic_step(id, conn, method, p).await?
         {
             return Ok(step);
         }
@@ -377,8 +379,13 @@ impl AccountHub {
     /// Retires the rows of a machine that is released or expires: each leaves the machine under the
     /// handle `_gone_<id>`, offline and without its resume token, keeping its id, the messages it sent
     /// and the deliveries it read. With `queue`, its unread deliveries go, and each of their messages
-    /// that no other delivery, reply or request keeps.
-    fn retire(rows: Vec<Endpoint>, queue: bool, changes: &mut HubWrite) {
+    /// that no other delivery, reply or request keeps. Answers the retired agents, whose lanes are released once the write commits.
+    fn retire(rows: Vec<Endpoint>, queue: bool, changes: &mut HubWrite) -> Vec<String> {
+        let agents = rows
+            .iter()
+            .filter(|e| e.kind == "agent")
+            .map(|e| e.id.clone())
+            .collect();
         for mut e in rows {
             let mut f = fields(&e);
             f["presence"] = json!("offline");
@@ -394,6 +401,7 @@ impl AccountHub {
             }
             changes.endpoints.push(e);
         }
+        agents
     }
     fn account_name(&self) -> &str {
         &self.handle
@@ -422,6 +430,16 @@ fn audit(
 const SWEEP_MS: i64 = 10 * 60_000;
 /// The handle prefix of a retired row.
 const GONE: &str = "_gone_";
+/// A request that may wait: it runs beside the socket's reader, so the reader takes the frames that answer it meanwhile.
+fn long_poll(body: &Value) -> bool {
+    let waits =
+        |p: &Value| obj::wait_ms(p.get("wait_s"), scp_core::protocol::LIMITS.wait_max_s) > 0;
+    match string(body, "method") {
+        "inbox" | "ask" | "ask_wait" => body["params"]["wait_s"].as_f64().is_some_and(|s| s > 0.0),
+        "obj_forward" => waits(&body["params"]["params"]),
+        method => method.starts_with("obj_") && waits(&body["params"]),
+    }
+}
 fn retired(e: &Endpoint) -> bool {
     e.machine.is_empty() && e.handle.starts_with(GONE)
 }
@@ -716,11 +734,11 @@ impl Hub {
                         hub_credentials: std::collections::HashSet::new(),
                         obj_stores: self.objectives.clone(),
                         obj: None,
-                        obj_tag: None,
                         obj_kept: HashMap::new(),
                         obj_sending: std::collections::HashSet::new(),
                         obj_unsettled: HashMap::new(),
                         obj_retry: false,
+                        obj_request: None,
                     })
                 })
             })
@@ -1191,7 +1209,7 @@ impl Hub {
                             Ok(body) => body,
                             Err(_) => {handle.send(unparsable(&text).to_string());continue;}
                         };
-                        if matches!(string(&body,"method"),"inbox"|"ask"|"ask_wait") && body["params"]["wait_s"].as_f64().is_some_and(|s|s>0.0) {
+                        if long_poll(&body) {
                             if polls.len() >= 32 {handle.close(1013,"too many pending requests");break;}
                             let hub = self.clone();let account = account.clone();let id = socket_id.clone();let output = handle.clone();
                             polls.spawn(async move {let response=hub.call(&account,&id,body,false).await;if !response.is_null() && output.send(response.to_string()) {hub.ack_response(&account,&id,&response).await;}});

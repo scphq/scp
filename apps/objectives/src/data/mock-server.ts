@@ -146,7 +146,7 @@ export class MockServer implements Transport {
       me,
       member: { id: me.id.slice(3), name: me.name, role: "owner" as const },
       spaces: this.db.spaces.map((s) => this.spaceView(s)),
-      views: this.db.views,
+      views: this.db.views.filter((v) => v.space === null),
       unread: this.unread(),
       limits: { objPageMax: 200, objBatchOps: 100, objFilterNodes: 64 },
     });
@@ -1281,8 +1281,10 @@ export class MockServer implements Transport {
         records = list;
       } else if (type === "link") records = this.db.links.filter((l) => l.item === item);
       else records = this.db.relations.filter((r) => r.from === item || r.to === item).map((r) => this.relationView(r, item));
-    } else if (type === "view") records = this.db.views;
-    else if (type === "label") records = p.space ? this.space(p.space).labels : this.db.spaces.flatMap((s) => s.labels);
+    } else if (type === "view") {
+      const space = p.space === undefined || p.space === null ? null : this.space(p.space).address;
+      records = this.db.views.filter((v) => v.space === space && (space === null ? v.owner === this.db.me : v.shared || v.owner === this.db.me));
+    } else if (type === "label") records = p.space ? this.space(p.space).labels : this.db.spaces.flatMap((s) => s.labels);
     else if (type === "state") records = p.space ? this.space(p.space).states : this.db.spaces.flatMap((s) => s.states);
     else throw invalid(`obj_records type ${String(type)} is not in the mock.`);
     return { records, cursor: null, principals: this.principalsOf(ids) };

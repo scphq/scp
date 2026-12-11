@@ -728,8 +728,8 @@ export interface Envelope {
   for?: { address: string; subagent: string }
   /** the topic a published message came through, `local/#<name>` or `<org>/#<name>`; `from` is the publisher */
   via?: string
-  /** an objectives event this message tells of: its space, item, the space's event seq and the event type */
-  obj?: { space: string; item: string; seq: number; type: string }
+  /** an objectives event this message tells of: its space, item, the space's event seq and the event type; a side chat's turn also names its chat */
+  obj?: { space: string; item: string; seq: number; type: string; chat?: string }
 }
 
 /** a message in a thread the caller sent or got a message in, as `message` with `member` finds it: enough to reply to it, never its body */

@@ -30,6 +30,8 @@ export async function externalCases(call: ObjCall, space: string): Promise<void>
   expect(await code("obj_create", { space, kind: "issue", title: "b", external: { tracker: { id: "L-1" } } })).toBe("invalid_params");
   expect(await code("obj_create", { space, kind: "issue", title: "b", external: { key: { id: "imp:1" } } })).toBe("invalid_params");
   expect(await code("obj_create", { space, kind: "issue", title: "b", external: { "Not-A-System": { id: "1" } } })).toBe("invalid_params");
+  for (const url of ["https://", "http:///x", "https://host:99999/", "https://ho st/", "https://[zz]/"])
+    expect(await code("obj_create", { space, kind: "issue", title: "u", external: { web: { id: "U-1", url } } }), url).toBe("invalid_params");
   const b = await ok("obj_create", { space, kind: "issue", title: "b", external: { key: { id: "imp:2" } } });
   expect(b.ext_key).toBe("imp:2");
 
@@ -58,6 +60,17 @@ export async function externalCases(call: ObjCall, space: string): Promise<void>
   expect(await ids({ field: "external", op: "has", value: "tracker" })).toEqual([a.id]);
   expect(await ids({ field: "external", op: "eq", value: "key:imp:2" })).toEqual([b.id]);
   expect(await ids("-ext:tracker:L-1")).toEqual([b.id]);
+  const many = ["tracker:L-1", ...Array.from({ length: 499 }, (_, n) => `tracker:none-${n}`)];
+  expect(await ids({ field: "external", op: "in", value: many })).toEqual([a.id]);
+  expect(await ids({ field: "external", op: "nin", value: many })).toEqual([b.id]);
+  const zeros = await ok("obj_create", { space, kind: "issue", title: "zeros", ext_key: "0007" });
+  const seven = await ok("obj_create", { space, kind: "issue", title: "seven", ext_key: "7" });
+  expect(await ids("ext:0007")).toEqual([zeros.id]);
+  expect(await ids("ext:0007,tracker:missing")).toEqual([zeros.id]);
+  expect(await ids("ext:7")).toEqual([seven.id]);
+  const long = "x".repeat(256);
+  const far = await ok("obj_create", { space, kind: "issue", title: "far", external: { desk: { id: long } } });
+  expect(await ids(`ext:desk:${long}`)).toEqual([far.id]);
 
   const c = await ok("obj_put", { type: "comment", item: a.id, body: "synced", external: { tracker: { id: "C-1" } } });
   expect(c.external).toEqual({ tracker: { id: "C-1" } });

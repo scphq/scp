@@ -81,14 +81,22 @@ export function prSignal(old: PrMeta | undefined, now: PrMeta): PrSignal | undef
   return undefined
 }
 
+/** the meta fields `obj pr-sync` owns; a link's other meta, such as `imported`, is someone else's */
+const PR_KEYS: (keyof PrMeta)[] = ["number", "state", "checks", "review", "sha", "updated_at", "comments", "reviews"]
+
 /** whether two metas say the same, so an unchanged PR writes nothing */
 export function sameMeta(a: PrMeta | undefined, b: PrMeta): boolean {
   if (!a) return false
-  const keys: (keyof PrMeta)[] = ["number", "state", "checks", "review", "sha", "updated_at", "comments", "reviews"]
-  return keys.every((key) => a[key] === b[key])
+  return PR_KEYS.every((key) => a[key] === b[key])
 }
 
-type Link = { id?: string; item?: string; url: string; kind?: string; meta?: PrMeta }
+/** a link's meta with the fields sync owns replaced by `now`, the rest kept */
+function mergedMeta(old: Record<string, unknown> | undefined, now: PrMeta): Record<string, unknown> {
+  const kept = Object.fromEntries(Object.entries(old ?? {}).filter(([key]) => !(PR_KEYS as string[]).includes(key)))
+  return { ...kept, ...now }
+}
+
+type Link = { id?: string; item?: string; url: string; kind?: string; meta?: PrMeta & Record<string, unknown> }
 export type SyncReport = {
   checked: number
   written: number
@@ -103,28 +111,47 @@ export async function prSource(obj: ObjectivesClient, space: string): Promise<st
   return typeof source === "string" ? source : undefined
 }
 
-/** one pass over a space's PR links: reads each with `gh`, puts what changed, with a signal for a new review, comment or failed check */
-export async function prSync(obj: ObjectivesClient, space: string, gh: (url: string) => Promise<GhPr>, clientId: () => string): Promise<SyncReport> {
+/** every link of an item, page by page */
+async function linksOf(obj: ObjectivesClient, item: string, pageMax?: number): Promise<Link[]> {
+  const records: Link[] = []
+  let after: string | null = null
+  do {
+    const listed = await obj.records("link", { item }, { ...(pageMax ? { limit: pageMax } : {}), ...(after ? { cursor: after } : {}) })
+    records.push(...(listed.records as unknown as Link[]))
+    after = listed.cursor ?? null
+  } while (after)
+  return records
+}
+
+/**
+ * one pass over a space's PR links: reads each with `gh`, puts what changed by the link's id and its item's address (which routes the
+ * read and the put to the item's home), with a signal for a new review, comment or failed check; the link's title and the meta fields sync does not own stay, read again after `gh` answers so a change made meanwhile is kept
+ */
+export async function prSync(
+  obj: ObjectivesClient,
+  space: string,
+  gh: (url: string) => Promise<GhPr>,
+  clientId: () => string,
+  pageMax?: number,
+): Promise<SyncReport> {
   const report: SyncReport = { checked: 0, written: 0, signals: [], failed: [] }
   let cursor: string | null = null
   do {
-    const page = await obj.items({ space, limit: 200, ...(cursor ? { cursor } : {}) })
+    const page = await obj.items({ space, ...(pageMax ? { limit: pageMax } : {}), ...(cursor ? { cursor } : {}) })
     for (const item of page.items) {
       if (!item.links_count) continue
-      const records: Link[] = []
-      let after: string | null = null
-      do {
-        const listed = await obj.records("link", { item: item.id }, { limit: 200, ...(after ? { cursor: after } : {}) })
-        records.push(...(listed.records as unknown as Link[]))
-        after = listed.cursor ?? null
-      } while (after)
+      const ref = item.address || item.id
+      const records = await linksOf(obj, ref, pageMax)
       for (const link of records.filter((record) => record.kind === "pr" && /^https:\/\/github\.com\//.test(record.url))) {
         report.checked++
         try {
           const meta = prMeta(await gh(link.url))
           if (sameMeta(link.meta, meta)) continue
-          const signal = prSignal(link.meta, meta)
-          await obj.put("link", { item: item.id, url: link.url, kind: "pr", meta, ...(signal ? { signal } : {}), client_id: clientId() })
+          const latest = (await linksOf(obj, ref, pageMax)).find((record) => (link.id ? record.id === link.id : record.url === link.url))
+          if (!latest || sameMeta(latest.meta, meta)) continue
+          const signal = prSignal(latest.meta, meta)
+          const target = link.id ? { id: link.id, item: ref } : { item: ref, url: link.url, kind: "pr" }
+          await obj.put("link", { ...target, meta: mergedMeta(latest.meta, meta), ...(signal ? { signal } : {}), client_id: clientId() })
           report.written++
           if (signal) report.signals.push({ item: item.id, url: link.url, signal })
         } catch (error) {

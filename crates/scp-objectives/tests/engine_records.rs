@@ -1759,3 +1759,148 @@ async fn a_large_membership_filter_binds_one_parameter_per_list() {
         .await;
     assert_eq!(items["items"], json!([]));
 }
+
+#[tokio::test]
+async fn fresh_lane_review_notifications_keep_the_inbox_within_its_cap() {
+    let w = with_limits(|l| l.obj_inbox_max = 1).await;
+    let h = human();
+    w.ok(&h, "obj_space_create", json!({"slug": "scp", "key": "SCP"}))
+        .await;
+    for title in ["a", "b"] {
+        let item = issue(&w, title).await;
+        let out = w.ok(&h, "obj_wake", json!({"item": item["id"]})).await;
+        assert_eq!(out["outcome"], "fresh");
+    }
+    let inbox = w.ok(&h, "obj_inbox", json!({})).await;
+    let notifications = inbox["notifications"].as_array().unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["summary"], "needs a fresh lane");
+}
+
+#[tokio::test]
+async fn a_fresh_lane_review_skips_an_owner_who_lost_the_space_and_leaves_their_inbox_alone() {
+    let w = with_limits(|l| l.obj_inbox_max = 1).await;
+    let h = human();
+    let bob = scp_objectives::ObjCaller {
+        principal: "ep_bob".into(),
+        kind: scp_objectives::ObjCallerKind::Human,
+        steward: false,
+        read_only: false,
+    };
+    for (slug, key) in [("scp", "SCP"), ("other", "OTH")] {
+        w.ok(&h, "obj_space_create", json!({"slug": slug, "key": key}))
+            .await;
+        w.ok(
+            &h,
+            "obj_space_member",
+            json!({"space": slug, "principal": "ep_bob", "role": "member"}),
+        )
+        .await;
+    }
+    let hidden = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "hidden", "owner": "ep_bob"}),
+        )
+        .await;
+    w.ok(
+        &h,
+        "obj_create",
+        json!({"space": "other", "kind": "issue", "title": "seen", "owner": "ep_bob"}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "scp", "principal": "ep_bob", "remove": true}),
+    )
+    .await;
+    let out = w.ok(&h, "obj_wake", json!({"item": hidden["id"]})).await;
+    assert_eq!(out["outcome"], "fresh");
+    let inbox = w.ok(&bob, "obj_inbox", json!({})).await;
+    assert_eq!(inbox["notifications"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn removing_a_relation_records_unrelated_on_both_ends_each_redacted_for_its_readers() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let bob = scp_objectives::ObjCaller {
+        principal: "ep_bob".into(),
+        kind: scp_objectives::ObjCallerKind::Human,
+        steward: false,
+        read_only: false,
+    };
+    w.ok(
+        &h,
+        "obj_space_create",
+        json!({"slug": "other", "key": "OTH", "name": "O", "access": "private"}),
+    )
+    .await;
+    w.ok(
+        &h,
+        "obj_space_member",
+        json!({"space": "other", "principal": "ep_bob", "role": "member"}),
+    )
+    .await;
+    let a = issue(&w, "a").await;
+    let b = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "other", "kind": "issue", "title": "b"}),
+        )
+        .await;
+    let rel = w
+        .ok(
+            &h,
+            "obj_put",
+            json!({"type": "relation", "item": a["id"], "relation": "blocks", "to": b["id"]}),
+        )
+        .await;
+    assert_eq!(
+        w.ok(&bob, "obj_get", json!({"item": b["id"]})).await["blocked"],
+        true
+    );
+    w.ok(&h, "obj_rm", json!({"type": "relation", "id": rel["id"]}))
+        .await;
+    assert_eq!(
+        w.ok(&bob, "obj_get", json!({"item": b["id"]})).await["blocked"],
+        false
+    );
+    let events = w
+        .ok(
+            &bob,
+            "obj_events",
+            json!({"space": "other", "item": b["id"]}),
+        )
+        .await;
+    let gone = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "unrelated")
+        .cloned()
+        .expect("an unrelated event on the destination");
+    assert_eq!(
+        gone["changes"]["relation"],
+        json!({"from": {"type": "blocks", "from": {"hidden": true}}, "to": null})
+    );
+    assert_eq!(
+        gone["summary"],
+        "no longer blocked by an item you can't see"
+    );
+    let mine = w
+        .ok(&h, "obj_events", json!({"space": "scp", "item": a["id"]}))
+        .await;
+    assert_eq!(
+        mine["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "unrelated")
+            .count(),
+        1
+    );
+}

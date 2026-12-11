@@ -19,7 +19,12 @@ import type {
 
 export type IssuePatch = Partial<
   Pick<Issue, "title" | "stateId" | "priority" | "estimate" | "due" | "labelIds" | "ownerId" | "agentId" | "parentId" | "projectId" | "milestoneId" | "cycleId">
-> & { body?: string; rank?: { before?: Id; after?: Id } };
+> & {
+  body?: string;
+  rank?: { before?: Id; after?: Id };
+  /** one label on or off, applied to the labels as stored rather than replacing them */
+  labelToggle?: { id: Id; on: boolean };
+};
 
 export type Mutation =
   | { op: "issue.create"; spaceId: Id; title: string; set?: IssuePatch }
@@ -46,7 +51,13 @@ export interface Delta {
   issues?: Issue[];
   /** archived items, gone from every list */
   removed?: { id: Id; version: number }[];
-  workspace?: Partial<Pick<Workspace, "projects" | "initiatives" | "updates" | "views" | "states" | "labels" | "notifications" | "unread" | "actors">>;
+  /** the whole list of visible spaces: items of a space no longer in it leave */
+  spaces?: Workspace["spaces"];
+  /** the whole list of saved views the caller sees */
+  views?: Workspace["views"];
+  workspace?: Partial<
+    Pick<Workspace, "projects" | "initiatives" | "milestones" | "updates" | "cycles" | "views" | "states" | "labels" | "notifications" | "unread" | "actors">
+  >;
 }
 
 /** a change pushed by the server */

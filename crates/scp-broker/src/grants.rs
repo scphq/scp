@@ -135,6 +135,7 @@ impl Core {
         let prompt = prompt.filter(|_| peek.is_some()).and_then(prompt_digest);
         let objective = Core::objective_param(params.get("objective"))?;
         let actor = self.actor_of(conn)?;
+        let objective = objective.filter(|o| o == "false" || actor.auth() != "lineage");
         let (caps, groups) = self.grant_scope(&actor, &me, params).await?;
         let caps = caps.as_array().cloned().unwrap_or_default();
         let groups = groups.as_array().cloned().unwrap_or_default();

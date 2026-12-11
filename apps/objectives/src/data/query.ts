@@ -117,6 +117,10 @@ export function matches(ix: Index, i: Issue, f: WireFilter | null): boolean {
           return i.createdAt;
         case "completed_at":
           return i.completedAt;
+        case "external":
+          return (i.external ?? []).map((e) => `${e.system}:${e.id}`);
+        case "ext_key":
+          return (i.external ?? []).find((e) => e.system === "key")?.id ?? null;
         default:
           return (i as unknown as Record<string, unknown>)[field] ?? null;
       }

@@ -239,6 +239,10 @@ function account(name: string): Account {
     fetch: globalThis.fetch,
     ...(values["no-topics"] ? { topics: false } : {}),
     wake,
+    objDirectory: () =>
+      credentials
+        .query("SELECT member AS id, member AS name, role FROM tokens WHERE account = ? AND member IS NOT NULL GROUP BY member ORDER BY MIN(rowid)")
+        .all(name) as { id: string; name: string; role: "owner" | "member" }[],
     dashboard: (event) => {
       for (const listener of dashboardListeners.get(name) ?? []) listener(event);
     },

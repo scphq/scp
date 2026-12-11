@@ -384,6 +384,22 @@ describe("bridges", () => {
     expect(again.pushes("deliver").map((p) => p.message.id)).toEqual([sent.id])
   })
 
+  test("a replay the socket refuses to write fails rather than counting the frame as replayed", async () => {
+    const { bridge, connect, ok, fails, disconnect } = setup()
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
+    disconnect(desk)
+    await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "while you were away" } })
+    const again = connect()
+    await ok(again, "hello", { protocol: PROTOCOL, machine: "desk", bridge: true })
+    const send = again.send.bind(again)
+    again.send = (text: string) => {
+      if (text.includes('"method":"deliver"')) throw new Error("the socket is full")
+      send(text)
+    }
+    expect(await fails(again, "subscribe", { after: 0 })).toBe("unavailable")
+  })
+
   test("a duplicate client_id forwards once", async () => {
     const { bridge, ok } = setup()
     const laptop = await bridge("laptop", [{ address: "local/impl" }])

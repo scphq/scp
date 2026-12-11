@@ -103,12 +103,6 @@ fn is_digits(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn wall_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 fn constant(d: Dialect, value: bool) -> &'static str {
     match (d, value) {
         (Dialect::Sqlite, true) => "1",
@@ -690,7 +684,7 @@ impl Objectives {
     }
 
     async fn items_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
-        let spaces: Vec<(Space, ObjRole)> = if let Some(s) = p.get("space") {
+        let mut spaces: Vec<(Space, ObjRole)> = if let Some(s) = p.get("space") {
             vec![self.space(ctx, s).await?]
         } else if let Some(list) = p.get("spaces") {
             let Value::Array(list) = list.clone() else {
@@ -709,7 +703,7 @@ impl Objectives {
             self.visible_spaces(&caller, false).await?
         };
         let max = self.limits.obj_page_max;
-        let limit = page_limit(p.get("limit"), 50.0, max)
+        let limit = page_limit(p.get("limit"), (max as f64).min(50.0), max)
             .ok_or_else(|| invalid(format!("limit is 1 to {max}")))?;
         if spaces.is_empty() {
             return Ok(json!({"items": [], "cursor": null, "total": 0, "principals": {}}));
@@ -744,6 +738,14 @@ impl Objectives {
                 }
                 _ => {
                     let v = self.record_row(ctx, ObjRecordType::View, view).await?;
+                    if let Some(own) = &v.space {
+                        spaces.retain(|(s, _)| &s.row.id == own);
+                        if spaces.is_empty() {
+                            return Ok(
+                                json!({"items": [], "cursor": null, "total": 0, "principals": {}}),
+                            );
+                        }
+                    }
                     let data = json_stored(Some(&v.data), json!({"filter": null, "sort": []}))?;
                     if let Some(f) = data.get("filter").filter(|f| truthy(f)) {
                         filters.push(check_filter(f, nodes)?);
@@ -1208,6 +1210,8 @@ struct Compiler<'a> {
     dialect: Dialect,
     /// the one instant every relative condition of the filter is measured from
     now: i64,
+    /// the time zone relative dates resolve in while a condition is compiled for the spaces of one zone
+    zone: Option<String>,
 }
 
 fn is_list_op(op: ObjOp) -> bool {
@@ -1232,38 +1236,43 @@ impl<'a> Compiler<'a> {
     fn external(&mut self, c: &ObjCond) -> Res<String> {
         use super::external::{external_value, system_ok};
         let dialect = self.dialect;
-        let mut one = |v: Option<&Value>| -> Res<String> {
-            let Some((system, id)) = external_value(v) else {
-                return Err(invalid("external takes <system>:<id>"));
-            };
-            if system == "key" {
-                self.args.push(id.into());
-                return Ok("(i.ext_key IS NOT NULL AND i.ext_key = ?)".into());
+        let mut matches = |values: Vec<Option<Value>>| -> Res<String> {
+            let mut keys = Vec::new();
+            let mut others = Vec::new();
+            for v in &values {
+                let Some((system, id)) = external_value(v.as_ref()) else {
+                    return Err(invalid("external takes <system>:<id>"));
+                };
+                if system == "key" {
+                    keys.push(format!("key:{id}"));
+                } else {
+                    others.push(format!("{system}:{id}"));
+                }
             }
-            self.args.push(system.into());
-            self.args.push(id.into());
-            Ok("i.id IN (SELECT x.target FROM obj_external x WHERE x.system = ? AND x.ext_id = ? AND x.kind = 'item')".into())
+            let mut parts = Vec::new();
+            if !keys.is_empty() {
+                self.args.push(SqlValue::json_list(&keys));
+                parts.push(
+                    "(i.ext_key IS NOT NULL AND i.ext_key IN (SELECT substr(value, 5) FROM json_each(?)))",
+                );
+            }
+            if !others.is_empty() {
+                self.args.push(SqlValue::json_list(&others));
+                parts.push(match dialect {
+                    Dialect::Sqlite => "i.id IN (SELECT x.target FROM json_each(?) v JOIN obj_external x ON x.system = substr(v.value, 1, instr(v.value, ':') - 1) AND x.ext_id = substr(v.value, instr(v.value, ':') + 1) WHERE x.kind = 'item')",
+                    Dialect::Postgres => "i.id IN (SELECT x.target FROM json_each(?) v JOIN obj_external x ON x.system = split_part(v.value, ':', 1) AND x.ext_id = substr(v.value, strpos(v.value, ':') + 1) WHERE x.kind = 'item')",
+                });
+            }
+            Ok(if parts.is_empty() {
+                constant(dialect, false).to_owned()
+            } else {
+                format!("({})", parts.join(" OR "))
+            })
         };
         let any = "(i.ext_key IS NOT NULL OR EXISTS (SELECT 1 FROM obj_external x WHERE x.target = i.id AND x.kind = 'item'))";
         match c.op {
-            ObjOp::Eq => one(c.value.as_ref()),
-            ObjOp::Neq => Ok(format!("NOT {}", one(c.value.as_ref())?)),
-            ObjOp::In | ObjOp::Nin => {
-                let mut parts = Vec::new();
-                for v in list(c) {
-                    parts.push(one(v.as_ref())?);
-                }
-                let sql = if parts.is_empty() {
-                    constant(dialect, false).to_owned()
-                } else {
-                    format!("({})", parts.join(" OR "))
-                };
-                Ok(if c.op == ObjOp::In {
-                    sql
-                } else {
-                    format!("NOT {sql}")
-                })
-            }
+            ObjOp::Eq | ObjOp::In => matches(list(c)),
+            ObjOp::Neq | ObjOp::Nin => Ok(format!("NOT {}", matches(list(c))?)),
             ObjOp::Has => {
                 let Some(system) = c
                     .value
@@ -1292,13 +1301,15 @@ impl<'a> Compiler<'a> {
             spaces,
             args: Vec::new(),
             dialect: obj.sql.dialect(),
-            now: wall_now(),
+            now: obj.host.now(),
+            zone: None,
         }
     }
 
     fn tz(&self) -> &str {
-        match self.spaces {
-            [one] => &one.row.timezone,
+        match (&self.zone, self.spaces) {
+            (Some(zone), _) => zone,
+            (None, [one]) => &one.row.timezone,
             _ => "UTC",
         }
     }
@@ -1326,7 +1337,11 @@ impl<'a> Compiler<'a> {
                     }
                     Ok(format!("({})", parts.join(" OR ")))
                 }
-                ObjFilter::Not { not } => Ok(format!("NOT {}", self.filter(not).await?)),
+                ObjFilter::Not { not } => Ok(format!(
+                    "NOT COALESCE({}, {})",
+                    self.filter(not).await?,
+                    constant(self.dialect, false)
+                )),
                 ObjFilter::Cond(c) => self.cond(c).await,
             }
         })
@@ -1467,7 +1482,48 @@ impl<'a> Compiler<'a> {
             }
             "estimate" => self.scalar("i.estimate", c, Conv::Estimate, now).await,
             "due" | "start_on" | "target_on" => {
-                self.scalar(&format!("i.{field}"), c, Conv::Date, now).await
+                let col = format!("i.{field}");
+                let spaces = self.spaces;
+                let values = list(c);
+                let mut groups: indexmap::IndexMap<Vec<String>, (&str, Vec<&str>)> =
+                    indexmap::IndexMap::new();
+                let mut plain = None;
+                for s in spaces {
+                    let zone = s.row.timezone.as_str();
+                    let key = values
+                        .iter()
+                        .map(|v| date_value(&or_undefined(v.as_ref()), zone, now))
+                        .collect::<Res<Vec<String>>>();
+                    let Ok(key) = key else {
+                        plain = Some(zone);
+                        break;
+                    };
+                    groups
+                        .entry(key)
+                        .or_insert_with(|| (zone, Vec::new()))
+                        .1
+                        .push(s.row.id.as_str());
+                }
+                if plain.is_some() || groups.len() < 2 {
+                    self.zone = plain
+                        .or_else(|| groups.first().map(|(_, (zone, _))| *zone))
+                        .map(str::to_owned);
+                    let cond = self.scalar(&col, c, Conv::Date, now).await;
+                    self.zone = None;
+                    return cond;
+                }
+                let mut parts = Vec::with_capacity(groups.len());
+                for (zone, ids) in groups.into_values() {
+                    self.args.push(SqlValue::json_list(&ids));
+                    self.zone = Some(zone.to_owned());
+                    let cond = self.scalar(&col, c, Conv::Date, now).await;
+                    self.zone = None;
+                    parts.push(format!(
+                        "(i.space IN (SELECT value FROM json_each(?)) AND {})",
+                        cond?
+                    ));
+                }
+                Ok(format!("({})", parts.join(" OR ")))
             }
             "created_at" | "updated_at" | "completed_at" => {
                 self.scalar(&format!("i.{field}"), c, Conv::Time, now).await

@@ -102,3 +102,40 @@ test("a held chat turn whose hold expires unreviewed is taken back, as a refused
   expect(kind()).toBe("unsent")
   expect(kept()).toEqual([])
 })
+
+test("a broker restarted after a side chat went idle ends the chat at startup and starts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "relay-obj-send-"))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const clock = { now: Date.now() }
+  const options = {
+    dir: join(root, "state"),
+    policyPath: join(root, "policy.json"),
+    idleMs: 0,
+    now: () => clock.now,
+    objChatCommand: ["sh", "-c", "cat > /dev/null"],
+  }
+  const first = await startBroker(options)
+  const human = await RelayClient.connect(first.socket)
+  await human.hello({ human: true, tty: true })
+  const lead = await RelayClient.connect(first.socket)
+  await lead.hello({ claim: { handle: "lead", harness: "codex" } })
+  await human.request("obj_space_create", { slug: "scp", key: "SCP" })
+  await human.request("obj_space_member", { space: "local/scp", principal: "local/lead", role: "member" })
+  const item = await human.request<{ id: string; agent: string }>("obj_create", { space: "local/scp", kind: "issue", title: "decide", agent: "local/lead" })
+  const db = new Database(join(root, "state", "relay.db"))
+  db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(item.agent)
+  const chat = await human.request<{ id: string }>("obj_chat_start", { item: item.id })
+  db.query("UPDATE obj_chats SET state = 'ready' WHERE id = ?").run(chat.id)
+  db.close()
+  human.close()
+  lead.close()
+  await first.stop()
+  clock.now += 7 * 3_600_000
+  const second = await startBroker(options)
+  cleanups.push(() => second.stop())
+  const again = await RelayClient.connect(second.socket)
+  cleanups.push(() => again.close())
+  await again.hello({ human: true, tty: true })
+  const { chats } = await again.request<{ chats: { id: string; state: string }[] }>("obj_chats", { item: item.id })
+  expect(chats.find((c) => c.id === chat.id)?.state).toBe("ended")
+})

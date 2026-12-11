@@ -71,13 +71,20 @@ export type HandbackItem = { id: string; kind?: string; state_category?: string 
 export type ObjOp = { method: string; params: Record<string, unknown> }
 
 /**
- * what a worker's hand-back writes to its item: a comment with the output, its GitHub links, a state move (in_review, or blocked),
- * then the item goes back to the spawn parent. A completed or canceled item keeps its state.
+ * what a worker's hand-back writes to its item: a comment with the output, the GitHub links it names that the item does not have yet
+ * (`linked`), a state move (in_review, or blocked), then the item goes back to the spawn parent. A completed or canceled item keeps its state.
  */
-export function handbackOps(item: HandbackItem, worker: { id: string; address: string }, code: number, output: string): ObjOp[] {
+export function handbackOps(
+  item: HandbackItem,
+  worker: { id: string; address: string },
+  code: number,
+  output: string,
+  linked: ReadonlySet<string> = new Set(),
+): ObjOp[] {
   const body = cutBytes(`${worker.address} handed back (exit ${code})${output.trim() ? `\n\n${output}` : ""}`, OBJ_TEXT_BYTES, true)
   const ops: ObjOp[] = [{ method: "obj_put", params: { type: "comment", kind: "handback", item: item.id, body } }]
-  for (const url of handbackLinks(output)) ops.push({ method: "obj_put", params: { type: "link", item: item.id, url, kind: linkKind(url) } })
+  for (const url of handbackLinks(output))
+    if (!linked.has(url)) ops.push({ method: "obj_put", params: { type: "link", item: item.id, url, kind: linkKind(url) } })
   const settled = item.state_category === "completed" || item.state_category === "canceled"
   const blocked = handbackBlocked(code, output)
   if (!settled && item.kind === "issue") ops.push({ method: "obj_update", params: { item: item.id, set: { state: blocked ? "blocked" : "in_review" } } })
@@ -103,11 +110,21 @@ export async function fleetHandback(
   output: string,
   clientId: () => string,
   known?: string,
+  pageMax?: number,
 ): Promise<string | undefined> {
   const endpoint = exited.endpoint
   const wanted = endpoint?.objective?.item ?? known
   if (!wanted || !endpoint?.id) return undefined
   const item: HandbackItem = await obj.get(wanted)
-  await obj.batch(handbackOps(item, { id: endpoint.id, address: endpoint.address ?? endpoint.id }, code, output), clientId())
+  const linked = new Set<string>()
+  if (handbackLinks(output).length) {
+    let cursor: string | null = null
+    do {
+      const page = await obj.records("link", { item: item.id }, { ...(pageMax ? { limit: pageMax } : {}), ...(cursor ? { cursor } : {}) })
+      for (const link of page.records as { url?: unknown }[]) if (typeof link.url === "string") linked.add(link.url)
+      cursor = page.cursor ?? null
+    } while (cursor)
+  }
+  await obj.batch(handbackOps(item, { id: endpoint.id, address: endpoint.address ?? endpoint.id }, code, output, linked), clientId())
   return item.id
 }

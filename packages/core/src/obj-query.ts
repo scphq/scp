@@ -37,6 +37,8 @@ export const OBJ_FIELDS = new Set([
 
 /** an external filter value: `<system>:<id>` */
 export const EXTERNAL_VALUE = /^([a-z0-9-]{1,32}):(.+)$/s
+/** an import key */
+export const EXT_KEY = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/
 
 const OPS = new Set<ObjOp>(["eq", "neq", "in", "nin", "lt", "lte", "gt", "gte", "null", "not_null", "under", "has", "has_any", "has_all"])
 const FLAGS = new Set(["blocked", "blocking", "subscribed", "archived", "needs_human", "mine"])
@@ -152,19 +154,20 @@ export function parseObjQuery(text: string): { filter: ObjFilter | null; q: stri
         .filter((v) => v !== "")
         .map((v) => v.replaceAll('"', ""))
       if (!values.length) throw new RelayError("invalid_params", `${head}: needs a value`)
-      const typed = values.map(scalar)
-      if (typed.length > 1) {
-        if (op !== "eq") throw new RelayError("invalid_params", `${head}:${rest}: a comparison takes one value`)
-        cond = { field, op: field === "labels" || field === "members" ? "has_any" : "in", value: typed }
-      } else if (field === "labels" || field === "members") {
-        cond = { field, op: "has", value: typed[0] }
-      } else cond = { field, op, value: typed[0] }
-      if (head === "ext" && op === "eq" && typed.some((v) => typeof v === "string" && EXTERNAL_VALUE.test(v)))
+      const typed = field === "ext_key" ? values : values.map(scalar)
+      const pairs = values.filter((v) => EXTERNAL_VALUE.test(v))
+      if (head === "ext" && op === "eq" && pairs.length)
         cond = {
           field: "external",
           op: "in",
-          value: [...typed.map((v) => `key:${String(v)}`), ...typed.filter((v): v is string => typeof v === "string" && EXTERNAL_VALUE.test(v))],
+          value: [...values.filter((v) => EXT_KEY.test(v)).map((v) => `key:${v}`), ...pairs],
         }
+      else if (typed.length > 1) {
+        const set = field === "labels" || field === "members"
+        cond = op === "eq" ? { field, op: set ? "has_any" : "in", value: typed } : { or: typed.map((value) => ({ field, op, value })) }
+      } else if (field === "labels" || field === "members") {
+        cond = { field, op: "has", value: typed[0] }
+      } else cond = { field, op, value: typed[0] }
     }
     conds.push(neg ? { not: cond } : cond)
   }
@@ -187,7 +190,7 @@ const PRIORITY_NAMES: Record<string, number> = { none: 0, urgent: 1, high: 2, me
 
 /** a priority as 0..4, from a number or a name */
 export function priorityOf(value: unknown): number {
-  if (typeof value === "string" && value in PRIORITY_NAMES) return PRIORITY_NAMES[value]!
+  if (typeof value === "string" && Object.hasOwn(PRIORITY_NAMES, value)) return PRIORITY_NAMES[value]!
   if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 4) return value
   throw new RelayError("invalid_params", "priority is 0 to 4 or none, urgent, high, medium, low")
 }
@@ -261,7 +264,6 @@ export function checkSort(sort: unknown): ObjSort[] {
 }
 
 const WORD = /[\p{L}\p{N}]{2,}/gu
-export const TERMS_MAX = 2000
 
 /** the first `n` UTF-16 code units of `s`, one fewer where the cut would split a surrogate pair */
 export function cut(s: string, n: number): string {
@@ -269,12 +271,11 @@ export function cut(s: string, n: number): string {
   return code >= 0xdc00 && code <= 0xdfff && n > 0 ? s.slice(0, n - 1) : s.slice(0, n)
 }
 
-/** a text's search terms: lowercased word runs of at least 2 characters, deduplicated, capped */
+/** a text's search terms: lowercased word runs of at least 2 characters, deduplicated */
 export function termsOf(text: string): string[] {
   const out = new Set<string>()
   for (const m of text.toLowerCase().normalize("NFKC").matchAll(WORD)) {
     out.add(cut(m[0], 64))
-    if (out.size >= TERMS_MAX) break
   }
   return [...out]
 }

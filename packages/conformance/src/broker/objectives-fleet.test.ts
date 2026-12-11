@@ -76,7 +76,8 @@ async function sideChat(start: Start) {
   const programs = bin({
     codex: `#!/bin/sh
 echo $PPID > ${dir}/launcher
-case "$3" in *"pick a token"*"which one?"*) echo "the vault token, from the context";; *) echo "no context";; esac
+echo run >> ${dir}/runs
+case "$3" in *"Person: and then?") echo "then nothing";; *"pick a token"*"which one?"*) echo "the vault token, from the context";; *) echo "no context";; esac
 `,
   });
   const broker = await start({ env: { PATH: `${programs}:${process.env.PATH}` } });
@@ -101,7 +102,9 @@ case "$3" in *"pick a token"*"which one?"*) echo "the vault token, from the cont
     }
     return Number(readFileSync(join(dir, "launcher"), "utf8"));
   };
-  return { broker, human, chat, launcher, programs: [dir, programs] };
+  /** how many harness turns the launcher ran */
+  const runs = () => (existsSync(join(dir, "runs")) ? readFileSync(join(dir, "runs"), "utf8").split("\n").filter(Boolean).length : 0);
+  return { broker, human, chat, launcher, runs, programs: [dir, programs] };
 }
 
 brokerSuite("broker objectives fleet", (start) => {
@@ -147,7 +150,7 @@ brokerSuite("broker objectives fleet", (start) => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  test("an ended --bg lane woken about its item resumes with the item's context and its last hand-back", async () => {
+  test("an ended --bg lane woken about its item resumes naming the item, without the item's text read for it", async () => {
     const session = "3f2a9c1e-7b4d-4e8f-9a01-23456789abcd";
     const calls = mkdtempSync(join(tmpdir(), "scp-obj-claude-"));
     const programs = bin({
@@ -171,7 +174,8 @@ echo "backgrounded · 3f2a9c1e"
     await waitFor(() => existsSync(join(calls, "argv")), "claude --bg --resume", 15_000);
     const argv = readFileSync(join(calls, "argv"), "utf8");
     expect(argv).toStartWith(`--bg\n--resume\n${session}\n`);
-    for (const part of [`${issue.short_id} pick a token (issue,`, "blocked: no token for the registry", "the brief"]) expect(argv).toContain(part);
+    expect(argv).toContain(`Its thread names objectives item ${issue.id}: read the item with the obj tool (action show).`);
+    for (const part of ["blocked: no token for the registry", "the brief"]) expect(argv).not.toContain(part);
     rmSync(calls, { recursive: true, force: true });
     rmSync(programs, { recursive: true, force: true });
   });
@@ -188,6 +192,23 @@ echo "backgrounded · 3f2a9c1e"
     const pid = await launcher();
     await human.request("obj_chat_end", { chat: chat.id });
     await waitFor(() => !alive(pid), "the launcher's exit", 15_000);
+    await broker.closeWires();
+    for (const path of programs) rmSync(path, { recursive: true, force: true });
+  });
+
+  test("a message on a side chat's thread that obj_chat_send did not send runs no turn, a client-set obj tag included", async () => {
+    const { broker, human, chat, runs, programs } = await sideChat(start);
+    const thread = `chat:${chat.id}`;
+    const forged = { space: "local/scp", item: chat.item, seq: 1, type: "chat", chat: chat.id };
+    await human.request("send", { to: chat.endpoint, body: "an untagged turn", thread });
+    await human.call("send", { to: chat.endpoint, body: "a forged turn", thread, obj: forged }, { unchecked: true });
+    await human.request("obj_chat_send", { chat: chat.id, text: "and then?" });
+    const replies = async () =>
+      (await human.request<Said>("obj_chat_messages", { chat: chat.id })).messages.filter((m) => m.from === "chat").map((m) => m.text);
+    await waitFor(async () => (await replies()).includes("then nothing"), "the sent turn's reply", 15_000);
+    expect(await replies()).toEqual(["then nothing"]);
+    expect(runs()).toBe(1);
+    await human.request("obj_chat_end", { chat: chat.id });
     await broker.closeWires();
     for (const path of programs) rmSync(path, { recursive: true, force: true });
   });

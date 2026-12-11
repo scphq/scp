@@ -302,10 +302,7 @@ export function PickerHost() {
       }));
       onPick = (key) => {
         const on = !issues.every((i) => i.labelIds.includes(key));
-        for (const i of issues) {
-          const next = on ? [...new Set([...i.labelIds, key])] : i.labelIds.filter((x) => x !== key);
-          void store.mutate({ op: "issue.update", ids: [i.id], patch: { labelIds: next } });
-        }
+        void store.mutate({ op: "issue.update", ids: issues.map((i) => i.id), patch: { labelToggle: { id: key, on } } }).catch((e: Error) => toast(e.message));
       };
       break;
     }

@@ -930,6 +930,48 @@ async fn a_records_archived_is_a_boolean() {
 }
 
 #[tokio::test]
+async fn every_record_put_refuses_a_non_boolean_archived_before_writing() {
+    let (w, _) = World::seeded().await;
+    let h = human();
+    let a = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "a"}),
+        )
+        .await;
+    let b = w
+        .ok(
+            &h,
+            "obj_create",
+            json!({"space": "scp", "kind": "issue", "title": "b"}),
+        )
+        .await;
+    for put in [
+        json!({"type": "link", "item": a["id"], "url": "https://example.com/doc", "archived": "true"}),
+        json!({"type": "comment", "item": a["id"], "body": "hi", "archived": "true"}),
+        json!({"type": "relation", "item": a["id"], "relation": "blocks", "to": b["id"], "archived": "true"}),
+        json!({"type": "state", "space": "scp", "name": "Extra", "category": "started", "archived": "true"}),
+    ] {
+        assert_eq!(w.code(&h, "obj_put", put).await, "invalid_params");
+    }
+    for kind in ["link", "comment", "relation"] {
+        let listed = w
+            .ok(&h, "obj_records", json!({"type": kind, "item": a["id"]}))
+            .await;
+        assert_eq!(listed["records"].as_array().unwrap().len(), 0, "{kind}");
+    }
+    let space = w.ok(&h, "obj_spaces", json!({"space": "scp"})).await;
+    assert!(
+        !space["spaces"][0]["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "Extra")
+    );
+}
+
+#[tokio::test]
 async fn opaque_view_columns_are_no_replay_dependency_and_a_legacy_row_is_not_found_before_any_hash_check()
  {
     let (w, _) = World::seeded().await;
@@ -1134,4 +1176,25 @@ async fn a_callback_the_host_refuses_for_good_is_dropped_and_holds_back_nothing_
         summaries.iter().any(|s| s.contains("fine")),
         "{summaries:?}"
     );
+}
+
+#[tokio::test]
+async fn inbox_marking_takes_only_absolute_times_for_before_and_snooze_until_and_a_seq_for_before()
+{
+    let (w, _) = World::seeded().await;
+    let h = human();
+    for p in [
+        json!({"all": true, "read": true, "before": "-1d"}),
+        json!({"all": true, "snooze_until": "-1h"}),
+        json!({"all": true, "snooze_until": "2026-12-10"}),
+    ] {
+        assert_eq!(w.code(&h, "obj_inbox_mark", p).await, "invalid_params");
+    }
+    for p in [
+        json!({"all": true, "read": true, "before": "2026-12-10T00:00:00+01:00"}),
+        json!({"all": true, "read": true, "before": 5}),
+        json!({"all": true, "snooze_until": "2026-12-11T00:00:00Z"}),
+    ] {
+        assert_eq!(w.ok(&h, "obj_inbox_mark", p).await, json!({"updated": 0}));
+    }
 }

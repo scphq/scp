@@ -122,8 +122,7 @@ impl AccountHub {
                             200,
                         )
                         .await?;
-                    self.push_with_capacity(&page, true).await?;
-                    replayed += page.len();
+                    replayed += self.push_with_capacity(&page, true).await?;
                     if let Some(d) = page.last() {
                         cursor = d.seq;
                     }

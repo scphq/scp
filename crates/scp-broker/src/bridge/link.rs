@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use scp_core::protocol::{ErrorCode, PROTOCOL};
+use scp_core::protocol::{ErrorCode, LIMITS, PROTOCOL};
 use scp_core::rollout::{
     ROLLOUT_CLOSE, ROLLOUT_PATH, RolloutNotice, RolloutState, RolloutStatus, jitter,
     rollout_notice, rollout_status,
@@ -297,8 +297,15 @@ fn hub_error(error: &Value) -> RpcError {
         .and_then(|c| c.parse::<ErrorCode>().ok())
         .unwrap_or(ErrorCode::Unavailable);
     let mut out = RpcError::new(code, message);
-    if let (Some(data), Some(retry)) = (out.data.as_mut(), error["data"].get("retry_after")) {
-        data.extra.insert("retry_after".into(), retry.clone());
+    if let Some(data) = out.data.as_mut() {
+        if let Some(retry) = error["data"].get("retry_after") {
+            data.extra.insert("retry_after".into(), retry.clone());
+        }
+        for key in ["op", "version"] {
+            if let Some(value) = error["data"].get(key).filter(|v| v.is_u64()) {
+                data.extra.insert(key.into(), value.clone());
+            }
+        }
     }
     out
 }
@@ -805,15 +812,18 @@ impl Bridge {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, Failure> {
-        self.request_until(method, params, None).await
+        self.request_until(method, params, None, Duration::ZERO)
+            .await
     }
 
-    /// a request whose wait for the answer also ends at `deadline`; a full [`REPLY_TIMEOUT`] without one hangs up the socket
+    /// a request whose wait for the answer also ends at `deadline`; a full [`REPLY_TIMEOUT`] past `wait` without one hangs up
+    /// the socket
     async fn request_until(
         &self,
         method: &str,
         params: Value,
         deadline: Option<tokio::time::Instant>,
+        wait: Duration,
     ) -> Result<Value, Failure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -839,7 +849,7 @@ impl Bridge {
             generation
         };
         let _waiting = Waiting { bridge: self, id };
-        let full = tokio::time::Instant::now() + REPLY_TIMEOUT;
+        let full = tokio::time::Instant::now() + REPLY_TIMEOUT + wait;
         let until = deadline.map_or(full, |deadline| deadline.min(full));
         match tokio::time::timeout_at(until, rx).await {
             Ok(reply) => reply.unwrap_or_else(|_| Err(Failure::link("the hub connection closed"))),
@@ -850,7 +860,7 @@ impl Bridge {
                 self.hang_up(generation);
                 Err(Failure::link(format!(
                     "the hub did not answer {method} within {} s",
-                    REPLY_TIMEOUT.as_secs()
+                    (REPLY_TIMEOUT + wait).as_secs()
                 )))
             }
         }
@@ -918,7 +928,7 @@ impl Bridge {
         let mut tries = 0;
         loop {
             match self
-                .request_until("forward", request.clone(), Some(deadline))
+                .request_until("forward", request.clone(), Some(deadline), Duration::ZERO)
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -958,7 +968,8 @@ impl Bridge {
 
     /// an `obj_*` call on the org's spaces; never call it holding the core
     pub async fn obj_forward(&self, request: Value) -> Result<Value, RpcError> {
-        self.request("obj_forward", request)
+        let wait = forward_wait(&request["params"]["wait_s"]);
+        self.request_until("obj_forward", request, None, wait)
             .await
             .map_err(|f| f.error)
     }
@@ -2120,6 +2131,11 @@ impl Bridge {
                 Inbound::ObjChat(params) => self.obj_chat(&guard, params).await,
                 Inbound::ObjChatEnd(params) => {
                     if let Some(chat) = params.get("chat").and_then(Value::as_str) {
+                        let key = format!("hubchat:{chat}");
+                        if guard.obj_state(&key, None).await.ok().flatten().as_deref() == Some("1")
+                        {
+                            let _ = guard.obj_state(&key, Some("")).await;
+                        }
                         guard.obj_chat_stop(chat, params.get("endpoint").and_then(Value::as_str));
                     }
                 }
@@ -2139,6 +2155,11 @@ impl Bridge {
             Some(endpoint) => core.obj_local_source(endpoint).await.ok().flatten(),
             None => None,
         };
+        if core.obj.external.is_some()
+            && let Err(error) = core.obj_state(&format!("hubchat:{chat}"), Some("1")).await
+        {
+            tracing::warn!(error = %error.message, "objectives: a hub side chat's home was not kept");
+        }
         let (bridge, id, key) = (self.clone(), chat.to_owned(), token.to_owned());
         let report: crate::objectives::Report = Arc::new(move |reason: String, clean: bool| {
             let mut state = json!({"chat": id, "state": "failed", "reason": reason, "token": key});
@@ -2325,9 +2346,31 @@ async fn link_pending(core: &mut Core, sync: bool) -> bool {
     sync && !retried.linked.is_empty()
 }
 
+/// the time a forwarded objectives call may wait at the hub beyond the usual reply timeout: its `wait_s` read as the hub reads it,
+/// at most `waitMaxS`
+fn forward_wait(wait_s: &Value) -> Duration {
+    let wait = scp_objectives::engine::js_to_number(wait_s);
+    Duration::from_secs_f64(if wait > 0.0 {
+        wait.min(LIMITS.wait_max_s as f64)
+    } else {
+        0.0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forwarded_wait_reads_numeric_text_as_the_hub_does() {
+        let max = Duration::from_secs(LIMITS.wait_max_s);
+        assert_eq!(forward_wait(&json!("40")), Duration::from_secs(40));
+        assert_eq!(forward_wait(&json!(40)), Duration::from_secs(40));
+        assert_eq!(forward_wait(&json!("1e9")), max);
+        for none in [json!(null), json!("x"), json!(-3), json!(""), json!({})] {
+            assert_eq!(forward_wait(&none), Duration::ZERO);
+        }
+    }
 
     #[test]
     fn the_socket_url_follows_the_hub_origin() {

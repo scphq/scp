@@ -206,6 +206,7 @@ async fn open_adopt_human(call: &Call<'_>) -> Result<Opened, Fail> {
         harness_pid: None,
         hub: None,
         capabilities: crate::open::capabilities(&hello),
+        obj_page_max: None,
     })
 }
 

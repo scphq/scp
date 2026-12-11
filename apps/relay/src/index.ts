@@ -11,7 +11,7 @@ import { activityPage, overviewPage, sessionsPage, topicsPage } from "./dashboar
 import { acceptPost, invitePage, newOrgPage, orgPage, orgsPage, orgsPost } from "./orgs";
 import { eventsRoute, GRAPH_CSS, graphPage, graphScript, graphTabPage } from "./graph";
 import { APP_JS } from "./overview";
-import { objApi, objAsset, objPage } from "./obj";
+import { dashboardEvents, objAsset, objPage, objRoutes } from "./obj";
 import { tokensPage, tokensPost } from "./tokens";
 import { DAY, HttpError, json } from "./util";
 import { back, type Ctx, loadCtx, toSignIn } from "./web";
@@ -117,7 +117,8 @@ const handler = {
       if (url.pathname === "/v1/device/token" && req.method === "POST") return await deviceToken(req, env.DB, url.origin, Date.now());
       if (url.pathname === "/v1/relay/ws") return await hubRoute(req, env, "ws");
       if (url.pathname === "/v1/relay/rpc") return await hubRoute(req, env, "rpc");
-      if (url.pathname.startsWith("/v1/obj/")) return await objApi(req, env, url);
+      if (url.pathname.startsWith("/v1/obj/")) return await objRoutes(req, env, url);
+      if (url.pathname === "/v1/dashboard/events") return await dashboardEvents(req, env, url);
       if (url.pathname.startsWith("/objectives/")) return await objAsset(req, env, url);
       if (url.pathname.startsWith("/v1/")) return await api(req, env, url);
       return await pages(await loadCtx(req, env));

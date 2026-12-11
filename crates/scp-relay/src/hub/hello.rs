@@ -36,6 +36,11 @@ impl AccountHub {
         {
             list.push(json!("topics"));
         }
+        if !self.obj_served()
+            && let Some(limits) = info["limits"].as_object_mut()
+        {
+            limits.retain(|key, _| !key.starts_with("obj"));
+        }
         if self.obj_served()
             && let Some(list) = info["capabilities"].as_array_mut()
         {

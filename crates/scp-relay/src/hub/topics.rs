@@ -1292,6 +1292,7 @@ impl AccountHub {
     /// A call on a contact account's topic: the sender this connection acts as, checked here, then the step that reaches that account.
     pub(super) async fn topic_step(
         &mut self,
+        id: &str,
         conn: &Connection,
         method: &str,
         p: &Value,
@@ -1321,6 +1322,32 @@ impl AccountHub {
         } else {
             return Ok(None);
         };
+        let name = params["topic"]
+            .as_str()
+            .map(|t| t.rsplit_once('#').map_or(t, |(_, n)| n))
+            .unwrap_or_default();
+        if self.obj_served() && name.starts_with("obj.") {
+            if !matches!(method.as_str(), "subscribe" | "unsubscribe" | "mute") {
+                return Err(invalid(
+                    "an objectives topic takes subscribe, unsubscribe and mute only",
+                ));
+            }
+            let on = method == "subscribe" || (method == "mute" && params["muted"] == false);
+            let mut call = json!({"topic":params["topic"],"on":on});
+            if method == "subscribe"
+                && let Some(replay) = params.get("replay")
+            {
+                call["replay"] = replay.clone();
+            }
+            return if conn.role == "bridge" {
+                let forward = json!({"from":sender.handle,"method":"obj_subscribe","params":call,"narrow":p["narrow"]});
+                self.obj_forward(id, conn, &forward).await.map(Some)
+            } else {
+                self.obj_client(id, conn, "obj_subscribe", &call)
+                    .await
+                    .map(Some)
+            };
+        }
         if method == "publish" || method == "topics" {
             return Ok(None);
         }

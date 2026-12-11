@@ -87,8 +87,9 @@ impl AccountHub {
             rows.iter()
                 .map(|e| (e.id.clone(), e.machine.clone(), e.handle.clone())),
         );
-        Self::retire(rows, true, &mut changes);
+        let agents = Self::retire(rows, true, &mut changes);
         self.write_bound(changes).await?;
+        self.obj_release(&agents).await;
         let keys:Vec<_>=self.connections.iter().filter(|(key,c)|key.as_str()!=id&&c.machine==name&&(c.role=="bridge"||!c.endpoint.is_empty())).map(|(key,c)|{if let Some(s)=&c.socket{s.finish(Closure{code:1008,reason:"machine released".into(),notification:Some(json!({"jsonrpc":"2.0","method":"revoked","params":{"reason":"machine released"}}).to_string())});}key.clone()}).collect();
         for key in keys {
             self.connections.remove(&key);

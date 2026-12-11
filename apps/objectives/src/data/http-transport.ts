@@ -40,8 +40,21 @@ export function httpTransport(o: HttpOptions = {}): Transport {
       csrf = f(o.session, { credentials: credsFor(o.session), cache: "no-store", headers: { accept: "application/json" } })
         .then((r) => r.json() as Promise<{ csrf?: string }>)
         .then((d) => d.csrf)
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .then((t) => {
+          if (!t) csrf = null;
+          return t;
+        });
     return csrf ?? Promise.resolve(undefined);
+  };
+  /** whether a POST was refused for its CSRF token, which a sign-in elsewhere or a failed session read leaves stale */
+  const staleCsrf = async (res: Response): Promise<boolean> => {
+    if (res.status !== 403 || o.token || !o.session) return false;
+    const body = (await res
+      .clone()
+      .json()
+      .catch(() => null)) as { error?: unknown } | null;
+    return body?.error === "bad_csrf";
   };
   const json = async (res: Response) => {
     if (res.status === 401) {
@@ -57,16 +70,26 @@ export function httpTransport(o: HttpOptions = {}): Transport {
     },
     async batch(calls: Call[]): Promise<CallResult[]> {
       const body = calls.map((c) => ({ jsonrpc: "2.0", id: ++id, method: c.method, params: c.params }));
-      const t = await token();
-      const res = (await json(
-        await f(`${base}/v1/obj/rpc${org}`, {
+      const post = async () => {
+        const t = await token();
+        return f(`${base}/v1/obj/rpc${org}`, {
           method: "POST",
           credentials,
           cache: "no-store",
           headers: { accept: "application/json", "content-type": "application/json", ...auth, ...(t ? { "x-csrf-token": t } : {}) },
           body: JSON.stringify(body),
-        }),
-      )) as { id: number; result?: unknown; error?: CallResult extends infer R ? (R extends { error: infer E } ? E : never) : never }[];
+        });
+      };
+      let sent = await post();
+      if (await staleCsrf(sent)) {
+        csrf = null;
+        sent = await post();
+      }
+      const res = (await json(sent)) as {
+        id: number;
+        result?: unknown;
+        error?: CallResult extends infer R ? (R extends { error: infer E } ? E : never) : never;
+      }[];
       const byId = new Map(res.map((r) => [r.id, r]));
       return body.map((b) => {
         const r = byId.get(b.id);

@@ -85,9 +85,20 @@ impl Default for Limits {
             .into_iter()
             .chain(rates)
             .map(|(k, v)| (k.into(), v))
+            .chain(obj_defaults())
             .collect(),
         )
     }
+}
+/// The objectives limits (SPEC 21.11) at their defaults, by their wire names.
+fn obj_defaults() -> Vec<(String, Option<u64>)> {
+    serde_json::to_value(scp_objectives::types::OBJ_LIMITS)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k, v.as_u64()))
+        .collect()
 }
 impl Limits {
     /// Apply key=value; zero, null or Infinity disables caps, while zero or null keeps a
@@ -172,6 +183,18 @@ impl Limits {
         self.0.get(key).copied().flatten().unwrap_or(fallback)
     }
     /// Read a cap; None disables it.
+    /// The objectives limits as configured; a lifted one has no practical cap.
+    pub fn objectives(&self) -> scp_objectives::types::ObjLimits {
+        let mut value = serde_json::to_value(scp_objectives::types::OBJ_LIMITS).unwrap_or_default();
+        if let Some(map) = value.as_object_mut() {
+            for (key, limit) in map.iter_mut() {
+                if self.0.contains_key(key) {
+                    *limit = json!(self.cap(key).unwrap_or(u64::from(u32::MAX)));
+                }
+            }
+        }
+        serde_json::from_value(value).unwrap_or(scp_objectives::types::OBJ_LIMITS)
+    }
     pub fn cap(&self, key: &str) -> Option<u64> {
         self.0.get(key).copied().flatten()
     }
@@ -576,12 +599,23 @@ pub(crate) async fn device_token(
         json!({"access_token":secret,"token_type":"Bearer","credential_id":c.id,"org":identity.account.handle,"email":member.email,"label":code.label,"relay":s.public_url}),
     ))
 }
+/// A page of another site must not reach the hub with a credential a proxy in front of the relay adds for the browser.
+fn refuse_foreign_page(s: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    if crate::dashboard::foreign_page(s, headers) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            json!({"error":"bad_origin","message":"this request came from another site"}),
+        ));
+    }
+    Ok(())
+}
 async fn rpc(
     State(s): State<AppState>,
     RequestAuth(request): RequestAuth,
     method: Method,
     body: axum::body::Body,
 ) -> ApiResult<Response> {
+    refuse_foreign_page(&s, &request.headers)?;
     let i = authenticate(&s, &request).await?;
     if method != Method::POST {
         return Ok((
@@ -615,6 +649,7 @@ async fn ws(
     headers: HeaderMap,
     mut request: Request,
 ) -> ApiResult<Response> {
+    refuse_foreign_page(&s, &headers)?;
     let i = authenticate(&s, &auth_request).await?;
     if !headers
         .get("upgrade")

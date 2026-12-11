@@ -7,6 +7,8 @@ export const GRANT_HEADER = "x-scp-hub-grant";
 export const ORG_HEADER = "x-scp-hub-org";
 /** the member a dashboard event stream is opened for */
 export const DASH_HEADER = "x-scp-dash-user";
+/** what a dashboard stream was opened with, set by the Worker only: `{session?, token?, expires}`, the sign-in or credential it ends with */
+export const DASH_BINDING_HEADER = "x-scp-dash-binding";
 
 const ROLES = new Set(["owner", "admin", "member"]);
 /** a credential without an expiry gets a far bound; the hub still revalidates it every few minutes */

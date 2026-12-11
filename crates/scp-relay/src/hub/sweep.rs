@@ -87,8 +87,9 @@ impl AccountHub {
                 remove_machines: vec![m.name.clone()],
                 ..HubWrite::default()
             };
-            Self::retire(rows, false, &mut changes);
+            let agents = Self::retire(rows, false, &mut changes);
             self.store.hub_write(&self.account_id, changes).await?;
+            self.obj_release(&agents).await;
             self.announce(&m.name, vec![], true, true).await?;
         }
         for tomb in self.store.tombstones(&self.account_id).await? {
@@ -114,8 +115,9 @@ impl AccountHub {
                 )],
                 ..HubWrite::default()
             };
-            Self::retire(endpoints, true, &mut changes);
+            let agents = Self::retire(endpoints, true, &mut changes);
             self.store.hub_write(&self.account_id, changes).await?;
+            self.obj_release(&agents).await;
             self.announce(&tomb.name, vec![], true, true).await?;
         }
         self.buckets.retain(|_, b| !b.full(now));

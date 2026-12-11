@@ -1,12 +1,33 @@
-use super::tests::{fixture, fixture_limits, request};
+use super::tests::{fixture, fixture_at, fixture_judged, fixture_limits, request};
 use super::*;
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
 
 fn member(id: &str, role: Role, scoped: bool) -> ObjMember {
     ObjMember {
+        id: id.into(),
         name: id.into(),
         role,
         scoped,
+    }
+}
+
+/// Lists a test's member in the account, with its name as its id, unless another account already lists that id.
+async fn enlist(hub: &Hub, a: &scp_relay_store::Account, m: &ObjMember) {
+    if hub.store.member(&a.id, &m.name).await.unwrap().is_none() {
+        let _ = hub
+            .store
+            .ensure_member(
+                scp_relay_store::Member {
+                    id: m.id.clone(),
+                    account_id: a.id.clone(),
+                    name: m.name.clone(),
+                    email: None,
+                    role: m.role,
+                    created_at: crate::now_ms(),
+                },
+                false,
+            )
+            .await;
     }
 }
 
@@ -21,6 +42,7 @@ async fn call(
     method: &str,
     params: Value,
 ) -> std::result::Result<Value, String> {
+    enlist(hub, a, m).await;
     let r = hub
         .obj_rpc(
             a,
@@ -1061,7 +1083,7 @@ async fn a_chat_may_start_from_an_agent_its_objectives_machine_knows() {
 }
 
 #[tokio::test]
-async fn a_reply_on_an_asks_thread_answers_the_ask() {
+async fn a_reply_on_an_asks_thread_answers_the_ask_even_within_a_waits_last_interval() {
     let (hub, g) = fixture().await;
     let a = account(&hub, &g).await;
     let (laptop, lid, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
@@ -1116,6 +1138,18 @@ async fn a_reply_on_an_asks_thread_answers_the_ask() {
         )
         .await;
     assert!(reply.get("error").is_none(), "{reply}");
+    let home = laptop.lock().await.obj_home().await.unwrap();
+    let mut wait = obj::ObjWait::for_test(
+        home.engine.clone(),
+        hub.store.clone(),
+        &g.user_id,
+        "mb_member",
+    );
+    wait.set_deadline(tokio::time::Instant::now() + Duration::from_millis(200));
+    wait.set_ask(asked["ask"]["id"].as_str().unwrap());
+    let waited = wait.run().await.unwrap();
+    assert_eq!(waited["pending"], false, "{waited}");
+    assert!(waited["answer"].is_object(), "{waited}");
     let events = call(
         &hub,
         &a,
@@ -1195,11 +1229,11 @@ async fn a_wait_reads_its_callers_authority_again_and_ends_when_it_is_gone() {
 
 #[test]
 fn a_wait_reads_its_seconds_as_javascript_numbers() {
-    assert_eq!(obj::wait_ms(Some(&json!([1]))), 1000);
-    assert_eq!(obj::wait_ms(Some(&json!("0x1"))), 1000);
-    assert_eq!(obj::wait_ms(Some(&json!("Infinity"))), 25_000);
-    assert_eq!(obj::wait_ms(Some(&json!(-3))), 0);
-    assert_eq!(obj::wait_ms(Some(&json!("x"))), 0);
+    assert_eq!(obj::wait_ms(Some(&json!([1])), 25), 1000);
+    assert_eq!(obj::wait_ms(Some(&json!("0x1")), 25), 1000);
+    assert_eq!(obj::wait_ms(Some(&json!("Infinity")), 25), 25_000);
+    assert_eq!(obj::wait_ms(Some(&json!(-3)), 25), 0);
+    assert_eq!(obj::wait_ms(Some(&json!("x")), 25), 0);
 }
 
 fn delivers_of(rx: &mut mpsc::Receiver<String>) -> Vec<Value> {
@@ -1353,7 +1387,7 @@ async fn a_staged_wake_routes_again_from_its_stored_message_and_is_stored_for_a_
 }
 
 #[tokio::test]
-async fn a_reply_handed_to_objectives_is_answered_from_the_hub_state() {
+async fn replies_to_different_asks_handed_over_together_each_answer_their_ask() {
     let (hub, g) = fixture().await;
     let a = account(&hub, &g).await;
     let (laptop, _, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
@@ -1376,24 +1410,28 @@ async fn a_reply_handed_to_objectives_is_answered_from_the_hub_state() {
     )
     .await
     .unwrap();
-    let item = call(
-        &hub,
-        &a,
-        &owner,
-        "obj_create",
-        json!({"space":"acme/scp","kind":"issue","title":"decide","agent":"acme/laptop/impl"}),
-    )
-    .await
-    .unwrap();
-    let asked = call(
-        &hub,
-        &a,
-        &owner,
-        "obj_ask",
-        json!({"item":item["id"],"text":"A or B?"}),
-    )
-    .await
-    .unwrap();
+    let mut asks = Vec::new();
+    for title in ["decide", "choose"] {
+        let item = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_create",
+            json!({"space":"acme/scp","kind":"issue","title":title,"agent":"acme/laptop/impl"}),
+        )
+        .await
+        .unwrap();
+        let asked = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_ask",
+            json!({"item":item["id"],"text":"A or B?"}),
+        )
+        .await
+        .unwrap();
+        asks.push((item, asked));
+    }
     let impl_id = {
         let local = laptop.lock().await;
         local
@@ -1407,42 +1445,52 @@ async fn a_reply_handed_to_objectives_is_answered_from_the_hub_state() {
     };
     {
         let mut local = laptop.lock().await;
-        let (key, value) = local
-            .obj_answer_handoff(asked["message"].as_str().unwrap(), &impl_id, "B")
-            .await
-            .unwrap();
-        local
-            .store
-            .put_state(&local.account_id, &key, value.as_deref())
-            .await
-            .unwrap();
+        let mut handoffs = Vec::new();
+        for (_, asked) in &asks {
+            handoffs.push(
+                local
+                    .obj_answer_handoff(asked["message"].as_str().unwrap(), &impl_id, "B")
+                    .await
+                    .unwrap(),
+            );
+        }
+        for (key, value) in &handoffs {
+            local
+                .store
+                .put_state(&local.account_id, key, value.as_deref())
+                .await
+                .unwrap();
+        }
         local.obj_sweep().await;
+        let keys: Vec<String> = handoffs.into_iter().map(|(key, _)| key).collect();
         assert!(
             local
                 .store
-                .state(&local.account_id, "obj_answers")
+                .states(&local.account_id, &keys)
                 .await
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
     }
-    let events = call(
-        &hub,
-        &a,
-        &owner,
-        "obj_events",
-        json!({"space":"acme/scp","item":item["id"]}),
-    )
-    .await
-    .unwrap();
-    assert!(
-        events["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["type"] == "answered"),
-        "{events}"
-    );
+    for (item, _) in &asks {
+        let events = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_events",
+            json!({"space":"acme/scp","item":item["id"]}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["type"] == "answered"),
+            "{events}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1690,4 +1738,904 @@ async fn a_watcher_sees_a_human_chat_turn() {
         .map(|m| m["text"].clone())
         .collect();
     assert_eq!(texts, vec![json!("first")]);
+}
+
+/// The `deliver` frames a bridge was sent on one thread, in order.
+fn thread_delivers(rx: &mut mpsc::Receiver<String>, thread: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    while let Ok(text) = rx.try_recv() {
+        for line in text.lines() {
+            let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            if v["method"] == "deliver" && v["params"]["message"]["thread"] == thread {
+                out.push(v["params"]["message"].clone());
+            }
+        }
+    }
+    out
+}
+
+/// A side chat on `item` whose launcher on the laptop reported ready.
+async fn ready_chat(
+    hub: &Hub,
+    a: &scp_relay_store::Account,
+    owner: &ObjMember,
+    (laptop, lid, rx): (&Arc<Mutex<AccountHub>>, &str, &mut mpsc::Receiver<String>),
+    item: &Value,
+) -> Value {
+    let chat = call(hub, a, owner, "obj_chat_start", json!({"item":item["id"]}))
+        .await
+        .unwrap();
+    let mut token = None;
+    while let Ok(text) = rx.try_recv() {
+        for line in text.lines() {
+            let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            if v["method"] == "obj_chat" && v["params"]["chat"] == chat["id"] {
+                token = v["params"]["token"].as_str().map(str::to_owned);
+            }
+        }
+    }
+    let token = token.expect("the bridge was told to start the chat");
+    let endpoint = chat["endpoint"].as_str().unwrap_or_default().to_owned();
+    let mirror = hub
+        .call(
+            laptop,
+            lid,
+            request(
+                31,
+                "mirror",
+                json!({"endpoints":[{"address":format!("local/{endpoint}"),"kind":"agent","harness":"codex","presence":"online","parent_ep":null,"depth":0}]}),
+            ),
+            false,
+        )
+        .await;
+    assert!(mirror.get("error").is_none(), "{mirror}");
+    let ready = hub
+        .call(
+            laptop,
+            lid,
+            request(
+                32,
+                "obj_forward",
+                json!({"from":endpoint,"method":"obj_chat_state","params":{"chat":chat["id"],"state":"ready","token":token}}),
+            ),
+            false,
+        )
+        .await;
+    assert!(ready.get("error").is_none(), "{ready}");
+    chat
+}
+
+#[test]
+fn a_chat_turn_carries_its_chat_tag_and_an_ordinary_message_on_a_chat_thread_none() {
+    deep(a_chat_turn_carries_its_chat_tag());
+}
+
+async fn a_chat_turn_carries_its_chat_tag() {
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let (laptop, lid, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let (_, did, _drx) = objectives_bridge(&hub, &g, "desk", true).await;
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"acme/laptop/impl","role":"member"}),
+    )
+    .await
+    .unwrap();
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"decide","agent":"acme/laptop/impl"}),
+    )
+    .await
+    .unwrap();
+    let probed = ready_chat(&hub, &a, &owner, (&laptop, &lid, &mut rx), &item).await;
+    let thread = format!("chat:{}", probed["id"].as_str().unwrap());
+    let to = format!("acme/laptop/{}", probed["endpoint"].as_str().unwrap());
+    let forged =
+        json!({"space":"acme/scp","item":item["id"],"seq":1,"type":"chat","chat":probed["id"]});
+    for (n, params) in [
+        json!({"to":to,"body":"untagged","thread":thread}),
+        json!({"to":to,"body":"forged","thread":thread,"obj":forged}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        hub.call(
+            &laptop,
+            &did,
+            request(40 + n as i64, "forward", json!({"from":"","params":params})),
+            false,
+        )
+        .await;
+    }
+    let ordinary = thread_delivers(&mut rx, &thread);
+    assert!(
+        ordinary.iter().any(|m| m["body"]["text"] == "untagged"),
+        "{ordinary:?}"
+    );
+    assert!(ordinary.iter().all(|m| m["obj"].is_null()), "{ordinary:?}");
+    let chat = ready_chat(&hub, &a, &owner, (&laptop, &lid, &mut rx), &item).await;
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_chat_send",
+        json!({"chat":chat["id"],"text":"a real turn"}),
+    )
+    .await
+    .unwrap();
+    let turns = thread_delivers(&mut rx, &format!("chat:{}", chat["id"].as_str().unwrap()));
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(turns[0]["body"]["text"], "a real turn");
+    assert_eq!(turns[0]["obj"]["type"], "chat");
+    assert_eq!(turns[0]["obj"]["chat"], chat["id"]);
+    assert_eq!(turns[0]["obj"]["item"], item["id"]);
+}
+
+#[test]
+fn a_chat_turn_goes_out_when_someone_else_wrote_on_its_thread_first() {
+    deep(a_chat_turn_after_another_writer());
+}
+
+async fn a_chat_turn_after_another_writer() {
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let (laptop, lid, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let (_, did, _drx) = objectives_bridge(&hub, &g, "desk", true).await;
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"acme/laptop/impl","role":"member"}),
+    )
+    .await
+    .unwrap();
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"decide","agent":"acme/laptop/impl"}),
+    )
+    .await
+    .unwrap();
+    let chat = ready_chat(&hub, &a, &owner, (&laptop, &lid, &mut rx), &item).await;
+    let thread = format!("chat:{}", chat["id"].as_str().unwrap());
+    let to = format!("acme/laptop/{}", chat["endpoint"].as_str().unwrap());
+    let first = hub
+        .call(
+            &laptop,
+            &did,
+            request(
+                40,
+                "forward",
+                json!({"from":"","params":{"to":to,"body":"first","thread":thread}}),
+            ),
+            false,
+        )
+        .await;
+    assert!(first.get("result").is_some(), "{first}");
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_chat_send",
+        json!({"chat":chat["id"],"text":"a real turn"}),
+    )
+    .await
+    .unwrap();
+    let turns: Vec<_> = thread_delivers(&mut rx, &thread)
+        .into_iter()
+        .filter(|m| m["obj"]["type"] == "chat")
+        .collect();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(turns[0]["body"]["text"], "a real turn");
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_json_rpc_2_0_changes_nothing() {
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let owner = member("ana", Role::Owner, false);
+    for body in [
+        json!({"jsonrpc":"1.0","id":1,"method":"obj_space_create","params":{"slug":"one","key":"ONE"}}),
+        json!({"id":2,"method":"obj_space_create","params":{"slug":"two","key":"TWO"}}),
+        json!({"jsonrpc":"2.0","id":{"x":1},"method":"obj_space_create","params":{"slug":"three","key":"THR"}}),
+    ] {
+        let r = hub.obj_rpc(&a, &owner, body.clone()).await;
+        assert_eq!(r["error"]["code"], -32600, "{r}");
+        let batch = hub.obj_rpc(&a, &owner, json!([body])).await;
+        assert_eq!(batch[0]["error"]["code"], -32600, "{batch}");
+    }
+    let spaces = call(&hub, &a, &owner, "obj_spaces", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(spaces["spaces"], json!([]));
+}
+
+#[tokio::test]
+async fn a_machines_human_is_its_member_as_the_account_lists_it_now() {
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let owner = member("member", Role::Owner, false);
+    for space in [
+        json!({"slug":"priv","key":"PRIV"}),
+        json!({"slug":"open","key":"OPEN","access":"org_write"}),
+    ] {
+        call(&hub, &a, &owner, "obj_space_create", space)
+            .await
+            .unwrap();
+    }
+    let bo = member("bo", Role::Member, false);
+    enlist(&hub, &a, &bo).await;
+    let grant = Grant {
+        actor_id: "bo".into(),
+        role: Role::Member,
+        ..g.clone()
+    };
+    let (bridge, bid, _rx) = objectives_bridge(&hub, &grant, "bo-box", true).await;
+    let home = bridge.lock().await.obj_home().await.unwrap();
+    home.host
+        .note_member("mb_bo", "bo", Some("admin"))
+        .await
+        .unwrap();
+    let forward = |n, from: &str, method: &str, params: Value| {
+        request(
+            n,
+            "obj_forward",
+            json!({"from":from,"method":method,"params":params}),
+        )
+    };
+    let spaces = hub
+        .call(
+            &bridge,
+            &bid,
+            forward(10, "", "obj_spaces", json!({})),
+            false,
+        )
+        .await;
+    let slugs: Vec<&str> = spaces["result"]["spaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["slug"].as_str())
+        .collect();
+    assert_eq!(slugs, ["open"], "{spaces}");
+    let owned = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/open","kind":"issue","title":"owned","owner":"acme/bo-box/me"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(owned["owner"], "mb_bo");
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/open","kind":"issue","title":"bo's","agent":"acme/bo-box/impl"}),
+    )
+    .await
+    .unwrap();
+    let titles = |r: &Value| -> Vec<String> {
+        r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["title"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let theirs = hub
+        .call(
+            &bridge,
+            &bid,
+            forward(
+                11,
+                "",
+                "obj_items",
+                json!({"space":"acme/open","view":"my_agents"}),
+            ),
+            false,
+        )
+        .await;
+    assert_eq!(titles(&theirs["result"]), ["bo's"], "{theirs}");
+    let mine = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_items",
+        json!({"space":"acme/open","view":"my_agents"}),
+    )
+    .await
+    .unwrap();
+    assert!(titles(&mine).is_empty(), "{mine}");
+}
+
+#[tokio::test]
+async fn a_member_is_named_by_its_id_and_by_its_name_before_its_first_call() {
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    hub.store
+        .ensure_member(
+            scp_relay_store::Member {
+                id: "mem_dee".into(),
+                account_id: a.id.clone(),
+                name: "dee".into(),
+                email: None,
+                role: Role::Member,
+                created_at: crate::now_ms(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"member:dee","role":"member"}),
+    )
+    .await
+    .unwrap();
+    let assigned = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"for dee","owner":"member:dee"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(assigned["owner"], "mb_mem_dee", "{assigned}");
+    let dee = ObjMember {
+        id: "mem_dee".into(),
+        name: "dee".into(),
+        role: Role::Member,
+        scoped: false,
+    };
+    let item = call(
+        &hub,
+        &a,
+        &dee,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"by dee"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item["owner"], "mb_mem_dee");
+    let boot = hub.obj_bootstrap(&a, &dee).await.unwrap();
+    assert_eq!(boot["me"]["id"], "mb_mem_dee");
+    assert_eq!(boot["member"]["name"], "dee");
+}
+
+#[tokio::test]
+async fn the_objectives_limits_are_configured_with_the_hubs_and_hello_reports_them() {
+    let (hub, g) = fixture_limits(&["objPageMax=50"]).await;
+    let a = account(&hub, &g).await;
+    let local = hub.account(&g).await;
+    let id = crate::random("socket_");
+    local.lock().await.connections.insert(
+        id.clone(),
+        Connection {
+            grant: Some(g.clone()),
+            ..Connection::default()
+        },
+    );
+    let hello = hub
+        .call(
+            &local,
+            &id,
+            request(1, "hello", json!({"protocol":"scp/1","observe":true})),
+            false,
+        )
+        .await;
+    assert_eq!(hello["result"]["limits"]["objPageMax"], 50, "{hello}");
+    assert_eq!(hello["result"]["limits"]["objBatchOps"], 100, "{hello}");
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_items",
+            json!({"space":"acme/scp","limit":60})
+        )
+        .await
+        .unwrap_err(),
+        "invalid_params"
+    );
+    let boot = hub.obj_bootstrap(&a, &owner).await.unwrap();
+    assert_eq!(boot["views"], json!([]), "{boot}");
+}
+
+#[tokio::test]
+async fn an_objectives_wait_over_a_socket_runs_to_the_websocket_limit_and_over_http_to_25_seconds()
+{
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let (laptop, lid, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"acme/laptop/impl","role":"member"}),
+    )
+    .await
+    .unwrap();
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"decide","agent":"acme/laptop/impl"}),
+    )
+    .await
+    .unwrap();
+    let mut account = laptop.lock().await;
+    let conn = account.connections[&lid].clone();
+    let started = tokio::time::Instant::now();
+    let step = account
+        .obj_forward(
+            "wait",
+            &conn,
+            &json!({"from":"","method":"obj_ask","params":{"item":item["id"],"text":"A or B?","wait_s":40}}),
+        )
+        .await
+        .unwrap();
+    let xacct::Dispatch::ObjWait(wait) = step else {
+        panic!("the ask does not wait");
+    };
+    assert!(wait.until() >= started + Duration::from_secs(40));
+    let step = account
+        .obj_member_request(
+            "http",
+            &owner,
+            "obj_ask",
+            &json!({"item":item["id"],"text":"C or D?","wait_s":40}),
+        )
+        .await
+        .unwrap();
+    let xacct::Dispatch::ObjWait(wait) = step else {
+        panic!("the ask does not wait");
+    };
+    assert!(wait.until() < tokio::time::Instant::now() + Duration::from_secs(26));
+}
+
+#[tokio::test]
+async fn a_bridge_that_serves_no_objectives_counts_as_replayed_only_what_it_was_sent() {
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let (desk, did, _drx) = objectives_bridge(&hub, &g, "desk", false).await;
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"acme/desk/impl","role":"member"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"assigned","agent":"acme/desk/impl"}),
+    )
+    .await
+    .unwrap();
+    let queued = hub
+        .store
+        .pending_machine_x(&a.id, "desk", 0, 0, crate::now_ms(), 200)
+        .await
+        .unwrap();
+    let r = hub
+        .call(
+            &desk,
+            &did,
+            request(9, "subscribe", json!({"after":0})),
+            false,
+        )
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert!(!queued.is_empty());
+    assert_eq!(r["result"]["replayed"], 0, "{r}");
+}
+
+#[tokio::test]
+async fn a_human_endpoint_named_as_an_owner_by_id_or_as_the_account_human_is_stored_as_its_member()
+{
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let (laptop, _, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP","access":"org_write"}),
+    )
+    .await
+    .unwrap();
+    let humans: Vec<String> = laptop
+        .lock()
+        .await
+        .all_endpoints()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "human")
+        .map(|e| e.id)
+        .collect();
+    assert!(humans.len() > 1, "{humans:?}");
+    for input in humans.iter().map(String::as_str).chain(["acme/"]) {
+        let item = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_create",
+            json!({"space":"acme/scp","kind":"issue","title":input,"owner":input}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(item["owner"], "mb_member", "{input}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_linked_under_a_tree_member_across_machines_inherits_its_role() {
+    let (hub, g) = fixture().await;
+    let a = account(&hub, &g).await;
+    let (_laptop, _, _lrx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let (desk, did, _drx) = objectives_bridge(&hub, &g, "desk", true).await;
+    let mirror = hub
+        .call(
+            &desk,
+            &did,
+            request(
+                20,
+                "mirror",
+                json!({"endpoints":[{"address":"local/sub","kind":"agent","harness":"codex","presence":"online","parent_ep":null,"depth":0,"parent_addr":"laptop/impl"}]}),
+            ),
+            false,
+        )
+        .await;
+    assert!(mirror.get("error").is_none(), "{mirror}");
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"priv","key":"PRIV"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"priv","principal":"acme/laptop/impl","role":"member","tree":true}),
+    )
+    .await
+    .unwrap();
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/priv","kind":"issue","title":"secret"}),
+    )
+    .await
+    .unwrap();
+    let got = hub
+        .call(
+            &desk,
+            &did,
+            request(
+                21,
+                "obj_forward",
+                json!({"from":"sub","method":"obj_get","params":{"item":item["id"]}}),
+            ),
+            false,
+        )
+        .await;
+    assert_eq!(got["result"]["title"], "secret", "{got}");
+}
+
+struct GatedJudge {
+    gate: Arc<tokio::sync::Semaphore>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl scp_core::judge::provider::JudgeClient for GatedJudge {
+    async fn judge(
+        &self,
+        _: &str,
+    ) -> std::result::Result<String, scp_core::judge::provider::ProviderError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.gate.acquire().await.expect("gate").forget();
+        Ok(json!({"verdict":"pass","categories":[],"reason":"ok","redactions":[]}).to_string())
+    }
+}
+
+#[tokio::test]
+async fn judged_asks_running_at_once_on_one_connection_each_send_their_own_message() {
+    let judge = Arc::new(GatedJudge {
+        gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (hub, g) = fixture_judged(
+        &[],
+        Some(JudgeSetup::with_client("openai/test-judge", judge.clone())),
+    )
+    .await;
+    let a = account(&hub, &g).await;
+    hub.store
+        .set_judge_enabled(&a.id, true, crate::now_ms())
+        .await
+        .unwrap();
+    let (laptop, lid, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let owner = member("ana", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    for principal in ["acme/laptop/impl", "mb_member"] {
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_space_member",
+            json!({"space":"scp","principal":principal,"role":"member"}),
+        )
+        .await
+        .unwrap();
+    }
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"decide","agent":"acme/laptop/impl"}),
+    )
+    .await
+    .unwrap();
+    let asking = ["first", "second"].map(|text| {
+        let (hub, laptop, lid) = (hub.clone(), laptop.clone(), lid.clone());
+        let params = json!({"from":"","method":"obj_ask","params":{"item":item["id"],"text":text,"client_id":text}});
+        tokio::spawn(async move {
+            hub.call(&laptop, &lid, request(30, "obj_forward", params), false)
+                .await
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while judge.calls.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both asks reach the judge");
+    judge.gate.add_permits(16);
+    let mut asks = Vec::new();
+    for task in asking {
+        let answer = task.await.unwrap();
+        assert!(answer.get("error").is_none(), "{answer}");
+        asks.push(answer["result"]["ask"]["id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(asks[0], asks[1]);
+    let mut texts: Vec<String> = obj_delivers(&mut rx)
+        .iter()
+        .filter_map(|d| d["message"]["body"]["text"].as_str().map(str::to_owned))
+        .filter(|t| t.contains("first") || t.contains("second"))
+        .collect();
+    texts.sort();
+    texts.dedup();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+}
+
+#[test]
+fn a_waiting_ask_dropped_at_any_point_leaves_both_stores_free() {
+    deep(async {
+        let dir = std::env::temp_dir().join(&crate::random("scp-obj-dropped-")[..40]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("sqlite://{}", dir.join("relay.db").display());
+        for url in [file.as_str(), "sqlite::memory:"] {
+            a_waiting_ask_dropped_at_any_point(url).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+async fn a_waiting_ask_dropped_at_any_point(url: &str) {
+    let (hub, g) = fixture_at(url, crate::http::Limits::default(), None).await;
+    let a = account(&hub, &g).await;
+    let (laptop, _, _lrx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let (_, did, _drx) = objectives_bridge(&hub, &g, "desk", true).await;
+    let owner = member("member", Role::Owner, false);
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"acme/laptop/impl","role":"member"}),
+    )
+    .await
+    .unwrap();
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"decide","agent":"acme/laptop/impl"}),
+    )
+    .await
+    .unwrap();
+    let mut finished = false;
+    for polls in 1..2000 {
+        let mut ask = Box::pin(call(
+            &hub,
+            &a,
+            &owner,
+            "obj_ask",
+            json!({"item":item["id"],"text":format!("ask {polls}"),"wait_s":1}),
+        ));
+        let mut left = polls;
+        let done = std::future::poll_fn(|cx| {
+            if left == 0 {
+                return std::task::Poll::Ready(false);
+            }
+            left -= 1;
+            ask.as_mut().poll(cx).map(|_| true)
+        })
+        .await;
+        drop(ask);
+        let started = tokio::time::Instant::now();
+        let updated = tokio::time::timeout(
+            Duration::from_secs(30),
+            call(
+                &hub,
+                &a,
+                &owner,
+                "obj_update",
+                json!({"item":item["id"],"set":{"title":format!("decide {polls}")}}),
+            ),
+        )
+        .await;
+        let objectives = started.elapsed();
+        assert!(matches!(updated, Ok(Ok(_))), "{url}: {updated:?}");
+        let started = tokio::time::Instant::now();
+        let probe = hub
+            .store
+            .create_member(scp_relay_store::Member {
+                id: format!("probe{polls}"),
+                account_id: a.id.clone(),
+                name: format!("probe{polls}"),
+                email: None,
+                role: Role::Member,
+                created_at: crate::now_ms(),
+            })
+            .await;
+        assert!(
+            probe.is_ok(),
+            "{url}: a relay store write after an ask dropped at poll {polls}: {probe:?} in {:?}",
+            started.elapsed()
+        );
+        let started = tokio::time::Instant::now();
+        let plain = tokio::time::timeout(
+            Duration::from_secs(30),
+            hub.call(
+                &laptop,
+                &did,
+                request(
+                    50,
+                    "forward",
+                    json!({"from":"","params":{"to":"acme/laptop/impl","body":format!("plain {polls}")}}),
+                ),
+                false,
+            ),
+        )
+        .await;
+        let relay = started.elapsed();
+        assert!(
+            plain.as_ref().is_ok_and(|p| p.get("error").is_none()),
+            "{url}: a forward after an ask dropped at poll {polls}: {plain:?} in {:?}",
+            started.elapsed()
+        );
+        assert!(
+            objectives < Duration::from_secs(2) && relay < Duration::from_secs(2),
+            "{url}: after an ask dropped at poll {polls} the objectives store answered in {objectives:?} and the relay store in {relay:?}"
+        );
+        if done {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "{url}");
 }

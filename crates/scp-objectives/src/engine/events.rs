@@ -1,5 +1,5 @@
 //! Subscriptions, events, notifications and the inbox.
-use super::query::{decode_cursor, encode_cursor, time_value};
+use super::query::{decode_cursor, encode_cursor, timestamp_ms};
 use super::views::{cursor_arg, done, number_arg, page_limit, to_json};
 use super::*;
 use crate::sql_args;
@@ -163,6 +163,11 @@ impl Objectives {
         let Some(Value::String(topic)) = p.get("topic") else {
             return self.subscribe_to(ctx, p).await;
         };
+        let home = topic.rsplit_once('#').map_or("", |(h, _)| h);
+        let home = home.strip_suffix('/').unwrap_or(home);
+        if !home.is_empty() && !self.host.is_home(home) {
+            return Err(err(ErrorCode::NotFound, format!("no topic {topic}")));
+        }
         let name = topic.rsplit_once('#').map_or(topic.as_str(), |(_, n)| n);
         let caller = ctx.caller.clone();
         let Some(target) = self.topic_target(&caller, name).await? else {
@@ -522,6 +527,28 @@ impl Objectives {
         ))
     }
 
+    /// keeps a principal's inbox within `objInboxMax`, dropping read notifications first, then the oldest
+    pub(crate) async fn trim_inbox(&self, principal: &str) -> Res<()> {
+        let count = sql::one(
+            self.sql(),
+            "SELECT COUNT(*) AS n FROM obj_notifs WHERE principal = ?",
+            &sql_args![principal],
+        )
+        .await?
+        .ok_or_else(|| sql::storage("no count"))?
+        .int("n")?;
+        let over = count - self.limits.obj_inbox_max as i64;
+        if over > 0 {
+            self.sql
+                .all(
+                    "DELETE FROM obj_notifs WHERE id IN (SELECT id FROM obj_notifs WHERE principal = ? ORDER BY read_at IS NULL, created_at, id LIMIT ?)",
+                    &sql_args![principal, over],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn event_now(
         &self,
@@ -619,23 +646,7 @@ impl Objectives {
                     ],
                 )
                 .await?;
-            let count = sql::one(
-                self.sql(),
-                "SELECT COUNT(*) AS n FROM obj_notifs WHERE principal = ?",
-                &sql_args![principal],
-            )
-            .await?
-            .ok_or_else(|| sql::storage("no count"))?
-            .int("n")?;
-            let over = count - self.limits.obj_inbox_max as i64;
-            if over > 0 {
-                self.sql
-                    .all(
-                        "DELETE FROM obj_notifs WHERE id IN (SELECT id FROM obj_notifs WHERE principal = ? ORDER BY read_at IS NULL, created_at, id LIMIT ?)",
-                        &sql_args![principal, over],
-                    )
-                    .await?;
-            }
+            self.trim_inbox(principal).await?;
             if (loud || *reason == ObjReason::Mention)
                 && self
                     .host
@@ -777,7 +788,7 @@ impl Objectives {
 
     pub(crate) async fn inbox(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         let max = self.limits.obj_page_max;
-        let limit = page_limit(p.get("limit"), 50.0, max)
+        let limit = page_limit(p.get("limit"), (max as f64).min(50.0), max)
             .ok_or_else(|| invalid(format!("limit is 1 to {max}")))?;
         let now = self.host.now();
         let archived = p.get("archived") == Some(&Value::Bool(true));
@@ -996,7 +1007,7 @@ impl Objectives {
         } else {
             let until = match p.get("snooze_until") {
                 Some(Value::Null) | None => SqlValue::Null,
-                Some(v) => SqlValue::Int(time_value(v, now)?),
+                Some(v) => SqlValue::Int(instant(v)?),
             };
             set_args.push(until);
             "snoozed_until = ?"
@@ -1021,7 +1032,7 @@ impl Objectives {
                 }
                 Some(v) => {
                     where_.push("created_at <= ?");
-                    args.push(SqlValue::Int(time_value(v, now)?));
+                    args.push(SqlValue::Int(instant(v)?));
                 }
             }
         } else {
@@ -1061,4 +1072,14 @@ impl Objectives {
         }
         Ok(json!({ "updated": rows.len() }))
     }
+}
+
+/// A timestamp parameter: RFC 3339 with an offset, never a relative form.
+fn instant(value: &Value) -> Res<i64> {
+    value.as_str().and_then(timestamp_ms).ok_or_else(|| {
+        invalid(format!(
+            "{} is not a time: RFC 3339 with an offset",
+            js_string(value)
+        ))
+    })
 }

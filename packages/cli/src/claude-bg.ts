@@ -15,7 +15,7 @@ import {
 } from "node:fs"
 import { basename, join } from "node:path"
 import { type BrokerTask, type BrokerTaskContext, connectBroker, privateDir, readOwnedFile, relayDir } from "@scp-dev/broker"
-import { CLI_NAME, LIMITS, type LocalAgent, objContextText, type ReviveRecord, reviveRecord } from "@scp-dev/core"
+import { CLI_NAME, LIMITS, type LocalAgent, type ReviveRecord, reviveRecord } from "@scp-dev/core"
 import { BACKGROUNDED, bgDir, CLAUDE_MCP, LAUNCHER_IDENTITY } from "./claude"
 import { RelayUsage, terminalAttached } from "./common"
 import { goneCommand, mcpMount, mcpWords, mountVars, pinMode } from "./native"
@@ -674,41 +674,21 @@ export interface ClaudeBgDeps {
   ancestors?: () => Promise<Set<number> | null>
   now?: () => number
   log?: (line: string) => void
-  /** the decision context of the item a wake is about (`obj_context`); by default read from the broker as an observer */
-  objContext?: (item: string) => Promise<unknown>
 }
 
 type Claude = { bin: string; env: Env; exec: Exec }
 
-const WAKE_CONTEXT_MS = 5_000
-
-/** reads an item's decision context from the broker as an observer, which reads every space and writes nothing; the connection closes by the deadline */
-async function brokerObjContext(env: Env, item: string): Promise<unknown> {
-  const client = await connectBroker(relayDir(env as NodeJS.ProcessEnv), undefined, WAKE_CONTEXT_MS)
-  const timer = setTimeout(() => client.close(), WAKE_CONTEXT_MS)
-  try {
-    await client.hello({ observe: true })
-    return await client.request("obj_context", { item })
-  } finally {
-    clearTimeout(timer)
-    client.close()
-  }
-}
+const OBJ_ITEM_ID = /^[A-Za-z0-9_.:-]{1,128}$/
 
 /**
- * the prompt a woken lane resumes with: for a wake about an objectives item (its thread `obj:<item>`), the item's context, its question
- * and its last hand-back come with it, so the lane starts from the item; without one, or when the broker cannot say, the plain wake prompt
+ * the prompt a woken lane resumes with: a wake about an objectives item (its thread `obj:<item>`) names the item, which the lane reads
+ * with its own rights, since the thread is the sender's to choose; any other wake gets the plain wake prompt
  */
-export async function wakePrompt(env: Env, deps: ClaudeBgDeps = {}): Promise<string> {
+export function wakePrompt(env: Env): string {
   const thread = env.SCP_WAKE_THREAD ?? ""
-  if (!thread.startsWith("obj:") || thread.length <= 4) return WAKE_PROMPT
-  const item = thread.slice(4)
-  try {
-    const context = await (deps.objContext ?? ((id: string) => brokerObjContext(env, id)))(item)
-    return `${WAKE_PROMPT} The wake is about this item, as it stands:\n\n${objContextText(context)}`
-  } catch {
-    return WAKE_PROMPT
-  }
+  const item = thread.startsWith("obj:") ? thread.slice(4) : ""
+  if (!OBJ_ITEM_ID.test(item)) return WAKE_PROMPT
+  return `${WAKE_PROMPT} Its thread names objectives item ${item}: read the item with the obj tool (action show).`
 }
 
 function claudeOf(env: Env, deps: ClaudeBgDeps): Claude | undefined {
@@ -1841,7 +1821,7 @@ export async function claudeWakeCommand(env: Env = process.env, deps: ClaudeBgDe
     dir = statSync(state.cwd).isDirectory()
   } catch {}
   if (!dir || transcriptGone(env, ref)) return decline(out, "gone")
-  const prompt = await wakePrompt(env, deps)
+  const prompt = wakePrompt(env)
   const run = await claude.exec(
     claude.bin,
     [

@@ -99,6 +99,7 @@ pub async fn open_hub(hello: Map<String, Value>, hub: Hub, env: &Env) -> Result<
             hub.machine
         )),
         capabilities: crate::open::capabilities(&hello.to_value()),
+        obj_page_max: Some(crate::open::obj_page_max(&hello.to_value())),
     })
 }
 

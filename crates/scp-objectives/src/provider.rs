@@ -304,14 +304,20 @@ mod http {
 
     impl HttpObjectivesProvider {
         pub fn new(options: HttpProviderOptions) -> Result<Self, RelayError> {
-            Self::with_client(options, reqwest::Client::new())
+            Self::with_client(options, reqwest::Client::builder())
         }
 
+        /// A provider over a client built from `http`, which never follows a redirect: a request stays on the
+        /// provider's own connection.
         pub fn with_client(
             options: HttpProviderOptions,
-            http: reqwest::Client,
+            http: reqwest::ClientBuilder,
         ) -> Result<Self, RelayError> {
             let bad = |m: &str| RelayError::new(ErrorCode::InvalidParams, m);
+            let http = http
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| bad("the objectives provider's HTTP client does not build"))?;
             let url = reqwest::Url::parse(&options.url)
                 .map_err(|_| bad("the objectives provider URL does not parse"))?;
             let host = url.host_str().unwrap_or("");
@@ -360,7 +366,7 @@ mod http {
                     serde_json::to_string(caller).unwrap_or_default(),
                 );
             }
-            req.send().await.map_err(|_| {
+            let res = req.send().await.map_err(|_| {
                 RelayError::new(
                     ErrorCode::Unavailable,
                     format!(
@@ -369,7 +375,17 @@ mod http {
                     ),
                 )
                 .with_retry(5)
-            })
+            })?;
+            if res.status().is_redirection() {
+                return Err(RelayError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "the objectives provider answered a redirect ({}), which is not followed",
+                        res.status().as_u16()
+                    ),
+                ));
+            }
+            Ok(res)
         }
 
         async fn start(&self) -> Result<&Started, RelayError> {

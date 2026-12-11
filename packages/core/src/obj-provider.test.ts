@@ -92,8 +92,49 @@ test("the event stream resumes from the stored cursor and stores the next one af
 })
 
 test("the typed client keeps an error's details", async () => {
-  const fetchFn = (async () => Response.json({ error: { message: "stale", data: { code: "conflict", version: 7, op: 1 } } })) as unknown as typeof fetch
+  const fetchFn = (async (_: unknown, init: RequestInit) =>
+    reply(init, { error: { message: "stale", data: { code: "conflict", version: 7, op: 1 } } })) as unknown as typeof fetch
   const client = ObjectivesClient.http({ base: "http://127.0.0.1:9", token: "t", fetch: fetchFn })
   const error = await client.get("x").catch((e) => e as RelayError)
   expect(error).toMatchObject({ code: "conflict", detail: { version: 7, op: 1 } })
+})
+
+test("the typed client takes only the JSON-RPC response to its own request", async () => {
+  const client = (answer: (init: RequestInit) => Response) =>
+    ObjectivesClient.http({ base: "http://127.0.0.1:9", fetch: (async (_: unknown, init: RequestInit) => answer(init)) as unknown as typeof fetch })
+  const id = (init: RequestInit) => JSON.parse(String(init.body)).id as number
+  expect(await code(client((init) => Response.json({ jsonrpc: "2.0", id: id(init) + 1, result: { id: "other" } })).call("obj_update", {}))).toBe("unavailable")
+  expect(await code(client(() => Response.json({})).call("obj_get", {}))).toBe("unavailable")
+  expect(await code(client((init) => Response.json({ id: id(init), result: 1 })).call("obj_get", {}))).toBe("unavailable")
+  expect(await code(client((init) => reply(init, { result: 1, error: { message: "x" } })).call("obj_get", {}))).toBe("unavailable")
+  expect(await code(client((init) => reply(init, { error: "boom" })).call("obj_get", {}))).toBe("unavailable")
+  expect(await code(client((init) => reply(init, { result: null })).call("obj_get", {}))).toBe("ok")
+})
+
+test("a provider's redirect is never followed: the call stays on the provider's connection", async () => {
+  const hits: string[] = []
+  const elsewhere = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      hits.push(await req.text())
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { ok: true } })
+    },
+  })
+  const redirecting = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (req) =>
+      new URL(req.url).pathname === "/capabilities"
+        ? Response.json({ capabilities: [] })
+        : new Response(null, { status: 307, headers: { location: `http://127.0.0.1:${elsewhere.port}/rpc` } }),
+  })
+  try {
+    const p = new HttpObjectivesProvider({ url: `http://127.0.0.1:${redirecting.port}`, secret: async () => "s3cret" })
+    expect(await code(p.call(CALLER, "obj_update", { item: "x", set: { body: "private text" } }))).toBe("unavailable")
+    expect(hits).toEqual([])
+  } finally {
+    elsewhere.stop(true)
+    redirecting.stop(true)
+  }
 })

@@ -724,7 +724,8 @@ impl Objectives {
         *self.lock_committing() = Some(ctx.outbox_copy());
     }
 
-    /// Whether an uncertain unit committed: its first event, or its first chat message, is stored.
+    /// Whether an uncertain unit committed: its first event is stored, its first chat message stored as shown, or else its first
+    /// stopped chat ended or its first purged chat marked purged.
     async fn committed(&self, out: &ObjOutbox) -> Res<bool> {
         if let Some(e) = out.events.first() {
             return Ok(sql::one(
@@ -739,8 +740,27 @@ impl Objectives {
             let seq = m.message.get("seq").and_then(Value::as_i64).unwrap_or(-1);
             return Ok(sql::one(
                 self.sql(),
-                "SELECT 1 AS one FROM obj_chat_messages WHERE chat = ? AND seq = ?",
+                "SELECT 1 AS one FROM obj_chat_messages WHERE chat = ? AND seq = ? AND from_kind IN ('human', 'chat')",
                 &sql_args![&m.chat, seq],
+            )
+            .await?
+            .is_some());
+        }
+        if let Some(stop) = out.chats_ended.first() {
+            return Ok(sql::one(
+                self.sql(),
+                "SELECT 1 AS one FROM obj_chats WHERE id = ? AND ended_at IS NOT NULL",
+                &sql_args![&stop.chat],
+            )
+            .await?
+            .is_some());
+        }
+        if let Some(thread) = out.purges.first() {
+            let chat = thread.strip_prefix("chat:").unwrap_or(thread);
+            return Ok(sql::one(
+                self.sql(),
+                "SELECT 1 AS one FROM obj_chats WHERE id = ? AND purged_at IS NOT NULL",
+                &sql_args![chat],
             )
             .await?
             .is_some());
@@ -1424,7 +1444,13 @@ impl Objectives {
         map.in_tx = true;
         map.touched = ctx.touched.take();
         let out = self
-            .map_objective_run(&mut map, endpoint, objective, &title, None)
+            .map_objective_run(
+                &mut map,
+                endpoint,
+                objective,
+                &title,
+                p.get("granter_item").and_then(Value::as_str),
+            )
             .await;
         ctx.touched = map.touched.take();
         ctx.events.append(&mut map.events);

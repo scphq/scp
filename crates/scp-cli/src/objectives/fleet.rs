@@ -7,6 +7,7 @@ use scp_mcp::objectives::link_kind;
 use scp_mcp::ps::Env;
 use scp_mcp::tools::js_trim;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 
 pub const OBJ_TEXT_BYTES: usize = 65536;
 const LINKS_MAX: usize = 16;
@@ -163,13 +164,15 @@ fn op(method: &str, params: Value) -> Value {
     json!({ "method": method, "params": params })
 }
 
-/// what a worker's hand-back writes to its item: a comment, its GitHub links, a state move, then the item goes back to the spawn parent
+/// what a worker's hand-back writes to its item: a comment, the GitHub links it names that the item does not have yet (`linked`), a state
+/// move, then the item goes back to the spawn parent
 pub fn handback_ops(
     item: &Value,
     worker_id: &str,
     worker_address: &str,
     code: i64,
     output: &str,
+    linked: &HashSet<String>,
 ) -> Vec<Value> {
     let id = item.get("id").cloned().unwrap_or(Value::Null);
     let shown = if js_trim(output).is_empty() {
@@ -186,7 +189,10 @@ pub fn handback_ops(
         "obj_put",
         json!({ "type": "comment", "kind": "handback", "item": id, "body": body }),
     )];
-    for url in handback_links(output) {
+    for url in handback_links(output)
+        .into_iter()
+        .filter(|url| !linked.contains(url))
+    {
         let kind = link_kind(&url);
         ops.push(op(
             "obj_put",
@@ -236,6 +242,7 @@ pub async fn fleet_handback<F, R>(
     output: &str,
     client_id: String,
     known: Option<&str>,
+    page_max: Option<u64>,
 ) -> Result<Option<Value>, Fail>
 where
     F: FnMut(&'static str, Map<String, Value>) -> R,
@@ -262,10 +269,47 @@ where
     let mut get = Map::new();
     get.insert("item".into(), Value::from(wanted));
     let item = ask("obj_get", get).await?;
+    let mut linked = HashSet::new();
+    if !handback_links(output).is_empty() {
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query = Map::new();
+            query.insert("type".into(), Value::from("link"));
+            query.insert(
+                "item".into(),
+                item.get("id").cloned().unwrap_or(Value::Null),
+            );
+            if let Some(limit) = page_max {
+                query.insert("limit".into(), Value::from(limit));
+            }
+            if let Some(cursor) = &cursor {
+                query.insert("cursor".into(), Value::from(cursor.as_str()));
+            }
+            let page = ask("obj_records", query).await?;
+            for link in page
+                .get("records")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(url) = link.get("url").and_then(Value::as_str) {
+                    linked.insert(url.to_owned());
+                }
+            }
+            cursor = page
+                .get("cursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
     let mut batch = Map::new();
     batch.insert(
         "ops".into(),
-        Value::Array(handback_ops(&item, worker, address, code, output)),
+        Value::Array(handback_ops(&item, worker, address, code, output, &linked)),
     );
     batch.insert("client_id".into(), Value::from(client_id));
     ask("obj_batch", batch).await?;

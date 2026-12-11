@@ -11,10 +11,54 @@ import { navigate, useLocation } from "./router";
 
 type Field = "space" | "state" | "priority" | "owner" | "agent" | "labels" | "project" | "due" | "estimate";
 
+/** what a guest may set on a new issue (SPEC 21.6); its state is the space's triage state */
+const GUEST_FIELDS = new Set<Field>(["priority", "labels", "project", "due", "estimate"]);
+
 export function CreateDialog() {
   const open = useUi((s) => s.create.open);
+  const ix = useIndex();
   if (!open) return null;
-  return <CreateBody />;
+  return ix.ws.spaces.length ? <CreateBody /> : <NoSpace />;
+}
+
+function NoSpace() {
+  const close = () => setUi({ create: { open: false } });
+  const ok = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    ok.current?.focus();
+    return () => prev?.focus?.();
+  }, []);
+  return (
+    <>
+      <div className="scrim" onMouseDown={close} />
+      <div
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Create issue"
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === "Escape") close();
+        }}
+      >
+        <div className="dialog-head">
+          <span>New issue</span>
+          <button type="button" className="icon-btn" style={{ marginLeft: "auto" }} onClick={close} aria-label="Close">
+            <I.close size={14} />
+          </button>
+        </div>
+        <div className="dialog-body">
+          <p className="hint">There is no space to file an issue in yet. Ask an admin to create one or to add you to one.</p>
+        </div>
+        <div className="dialog-foot">
+          <button type="button" className="btn primary" style={{ marginLeft: "auto" }} onClick={close} ref={ok}>
+            Close
+          </button>
+        </div>
+      </div>
+    </>
+  );
 }
 
 function CreateBody() {
@@ -45,7 +89,9 @@ function CreateBody() {
     return () => prev?.focus?.();
   }, []);
 
-  const space = ix.ws.spaces.find((s) => s.id === spaceId)!;
+  const space = ix.ws.spaces.find((s) => s.id === spaceId) ?? ix.ws.spaces[0]!;
+  const guest = space.role === "guest";
+  const allowed = (f: Field) => !guest || GUEST_FIELDS.has(f);
   const states = ix.ws.states
     .filter((s) => s.spaceId === spaceId)
     .sort((a, b) => CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category) || a.position - b.position);
@@ -60,10 +106,21 @@ function CreateBody() {
       titleRef.current?.focus();
       return;
     }
-    const d = await store.mutate({ op: "issue.create", spaceId, title: title.trim(), set: { ...set, ...(body ? { body } : {}) } }).catch((e: Error) => {
-      toast(e.message);
-      return null;
-    });
+    const fields: IssuePatch = guest
+      ? {
+          ...(set.priority ? { priority: set.priority } : {}),
+          ...(set.labelIds?.length ? { labelIds: set.labelIds } : {}),
+          ...(set.estimate != null ? { estimate: set.estimate } : {}),
+          ...(set.due ? { due: set.due } : {}),
+          ...(set.parentId ? { parentId: set.parentId } : set.projectId ? { projectId: set.projectId } : {}),
+        }
+      : set;
+    const d = await store
+      .mutate({ op: "issue.create", spaceId: space.id, title: title.trim(), set: { ...fields, ...(body ? { body } : {}) } })
+      .catch((e: Error) => {
+        toast(e.message);
+        return null;
+      });
     if (!d?.id) return;
     const created = ix.issue.get(d.id) ?? store.index.issue.get(d.id);
     toast(`Created ${created?.key ?? "issue"}`);
@@ -158,16 +215,17 @@ function CreateBody() {
       setSet((s) => ({ ...s, labelIds: s.labelIds?.includes(key) ? s.labelIds.filter((x) => x !== key) : [...(s.labelIds ?? []), key] }));
     else if (f === "due") setSet((s) => ({ ...s, due: none ? null : dueFromText(key === "typed" ? q : key) }));
   };
-  const chip = (f: Field, content: React.ReactNode, on: boolean, label: string) => (
-    <button
-      type="button"
-      className={`chip${on ? "" : " dashed"}`}
-      aria-label={label}
-      onClick={(e) => setPicking({ field: f, el: e.currentTarget.getBoundingClientRect() })}
-    >
-      {content}
-    </button>
-  );
+  const chip = (f: Field, content: React.ReactNode, on: boolean, label: string) =>
+    allowed(f) && (
+      <button
+        type="button"
+        className={`chip${on ? "" : " dashed"}`}
+        aria-label={label}
+        onClick={(e) => setPicking({ field: f, el: e.currentTarget.getBoundingClientRect() })}
+      >
+        {content}
+      </button>
+    );
 
   return (
     <>

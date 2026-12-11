@@ -130,8 +130,11 @@ impl Core {
         }))
     }
 
-    /// a principal from an address or a handle, never an endpoint id
+    /// a principal from an endpoint id, an address or a handle; an id wins over a handle that spells it
     pub(crate) async fn obj_resolve(&self, input: &str) -> Result<Option<String>, RpcError> {
+        if let Some(row) = self.by_id(input).await? {
+            return Ok(text(&row, "id").map(str::to_owned));
+        }
         Ok(self
             .lookup(input)
             .await
@@ -436,7 +439,7 @@ impl Core {
     }
 
     /// writes that stand or fall together: under a savepoint inside the broker's open transaction, else in a transaction of their own
-    async fn obj_atomic(
+    pub(super) async fn obj_atomic(
         &self,
         work: impl std::future::Future<Output = Result<(), RpcError>>,
     ) -> Result<(), RpcError> {
@@ -474,8 +477,8 @@ impl Core {
         Ok(())
     }
 
-    /// changes when the principal records may have: an endpoint came, went, moved or was renamed, or a group membership or an admin
-    /// grant changed
+    /// changes when the principal records may have: an endpoint came, went, moved or was renamed, its harness session moved, or a
+    /// group membership or an admin grant changed
     pub(crate) async fn obj_principal_stamp(&self) -> Result<String, RpcError> {
         let row = self.store.all(
             "SELECT (SELECT COUNT(*) FROM endpoints) AS n, (SELECT MAX(created_at) FROM endpoints) AS at, (SELECT COUNT(*) FROM group_members) AS g, (SELECT COUNT(*) FROM admins WHERE revoked_at IS NULL) AS a, (SELECT group_concat(name || '=' || COALESCE(id, ''), ',') FROM groups) AS ids",
@@ -484,18 +487,19 @@ impl Core {
         let mut shape: Vec<String> = self
             .store
             .all(
-                "SELECT id, handle, parent_ep, tree FROM endpoints WHERE kind IN ('agent', 'human') ORDER BY id",
+                "SELECT id, handle, parent_ep, tree, json_array(harness, harness_session, harness_transcript, cwd, wake_ref) AS session FROM endpoints WHERE kind IN ('agent', 'human') ORDER BY id",
                 &[],
             )
             .await?
             .iter()
             .map(|r| {
                 format!(
-                    "{}/{}/{}/{}",
+                    "{}/{}/{}/{}/{}",
                     text(r, "id").unwrap_or_default(),
                     text(r, "handle").unwrap_or_default(),
                     text(r, "parent_ep").unwrap_or_default(),
-                    text(r, "tree").unwrap_or_default()
+                    text(r, "tree").unwrap_or_default(),
+                    text(r, "session").unwrap_or_default()
                 )
             })
             .collect();

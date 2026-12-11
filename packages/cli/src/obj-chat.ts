@@ -107,17 +107,35 @@ export function chatEnvironment(env: NodeJS.ProcessEnv, chat: string): Record<st
   return { ...spawnEnvironment(env, {}, undefined), SCP_OBJ_CHAT: chat }
 }
 
-/** a seeded chat's prompt: the rules, the item's context as of the decision, the transcript's tail, the turns so far and the new question */
+/** the most a seeded chat's prompt holds: one process argument, under the smallest per-argument limit of the systems it runs on */
+export const PROMPT_BYTES = 120 * 1024
+const CONTEXT_BYTES = 24 * 1024
+
+const size = (text: string) => Buffer.byteLength(text, "utf8")
+
+/**
+ * a seeded chat's prompt: the rules, the item's context as of the decision, the transcript's tail, the turns so far and the new question,
+ * within {@link PROMPT_BYTES}: the newest turns come first, older ones are left out, and the tail takes the room that is left
+ */
 export function seededPrompt(input: ChatInput, tail: string, state: ChatState, text: string): string {
-  const context = seedText(input.seed)
-  const parts = [
-    CHAT_RULES,
-    context ? `Context:\n${context}` : "",
-    tail ? `The working agent's transcript, its last part (read-only, redacted):\n${tail}` : "",
-    ...state.turns.map((turn) => `Person: ${turn.human}\n\nYou: ${turn.chat}`),
-    `Person: ${text}`,
-  ]
-  return parts.filter(Boolean).join("\n\n")
+  const context = cutBytes(seedText(input.seed), CONTEXT_BYTES)
+  const ask = `Person: ${text}`
+  const head = [CHAT_RULES, context ? `Context:\n${context}` : ""].filter(Boolean)
+  let room = PROMPT_BYTES - size(head.join("\n\n")) - size(ask) - 4
+  const turns: string[] = []
+  for (let at = state.turns.length - 1; at >= 0; at--) {
+    const turn = `Person: ${state.turns[at]!.human}\n\nYou: ${state.turns[at]!.chat}`
+    const fits = turns.length ? turn : cutBytes(turn, Math.max(0, room - 2))
+    if (size(fits) + 2 > room) break
+    turns.unshift(fits)
+    room -= size(fits) + 2
+  }
+  const left = state.turns.length - turns.length
+  const note = left ? `(${left} earlier turns of this chat are left out.)` : ""
+  room -= note ? size(note) + 2 : 0
+  const label = "The working agent's transcript, its last part (read-only, redacted):\n"
+  const kept = tail && room > size(label) + 2 ? cutBytes(tail, room - size(label) - 2, true) : ""
+  return [...head, kept ? `${label}${kept}` : "", note, ...turns, ask].filter(Boolean).join("\n\n")
 }
 
 /**
@@ -146,13 +164,13 @@ export function chatTurn(input: ChatInput, state: ChatState, tail: string, text:
   return { argv: headless(seededPrompt(input, tail, state, text)), json: false }
 }
 
-/** a turn's reply and, for a fork, its session id */
+/** a turn's reply, cleaned and redacted on this machine as a hand-back is, and, for a fork, its session id */
 export function turnReply(turn: ChatTurn, stdout: string): { reply: string; session: string | null } {
   if (!turn.json) return { reply: handbackOutput(stdout, false, Number.MAX_SAFE_INTEGER), session: null }
   try {
     const parsed = JSON.parse(stdout) as { result?: unknown; session_id?: unknown }
     return {
-      reply: typeof parsed.result === "string" ? parsed.result : "",
+      reply: typeof parsed.result === "string" ? handbackOutput(parsed.result, false, Number.MAX_SAFE_INTEGER) : "",
       session: typeof parsed.session_id === "string" ? parsed.session_id : null,
     }
   } catch {
@@ -160,15 +178,73 @@ export function turnReply(turn: ChatTurn, stdout: string): { reply: string; sess
   }
 }
 
-/** the transcript's last `bytes`, read without writing it, cleaned and redacted as a hand-back is */
-export function transcriptTail(path: string | null, bytes = TRANSCRIPT_BYTES): string {
+/** the time of the event a seed is as of: its `at_seq` event in the seed's activity; null when the seed does not carry it */
+export function seedTime(seed: string): number | null {
+  try {
+    const parsed = JSON.parse(seed) as { at_seq?: unknown; context?: { activity?: { seq?: unknown; at?: unknown }[] } }
+    const event = parsed.context?.activity?.find((e) => e.seq === parsed.at_seq)
+    const at = typeof event?.at === "string" ? Date.parse(event.at) : Number.NaN
+    return Number.isFinite(at) ? at : null
+  } catch {
+    return null
+  }
+}
+
+/** a transcript line's own time: the `timestamp` of a JSON line, as harness transcripts stamp their entries */
+function lineStamp(line: string): number | null {
+  if (!line.startsWith("{")) return null
+  try {
+    const stamp = (JSON.parse(line) as { timestamp?: unknown }).timestamp
+    const at = typeof stamp === "string" ? Date.parse(stamp) : Number.NaN
+    return Number.isFinite(at) ? at : null
+  } catch {
+    return null
+  }
+}
+
+const CUT_CHUNK = 64 * 1024
+
+/** where a transcript stood at `until`: the start of the first line stamped later, read from the end back to a line stamped no later */
+function cutAt(fd: number, size: number, until: number): number {
+  let cut = size
+  let pos = size
+  let carried = Buffer.alloc(0)
+  while (pos > 0) {
+    const start = Math.max(0, pos - CUT_CHUNK)
+    const chunk = Buffer.alloc(pos - start)
+    readSync(fd, chunk, 0, chunk.length, start)
+    const buffer = Buffer.concat([chunk, carried])
+    let end = buffer.length
+    for (;;) {
+      const newline = end > 0 ? buffer.lastIndexOf(0x0a, end - 1) : -1
+      if (newline < 0 && start > 0) break
+      const stamp = lineStamp(buffer.subarray(newline + 1, end).toString("utf8"))
+      if (stamp !== null) {
+        if (stamp <= until) return cut
+        cut = start + newline + 1
+      }
+      if (newline < 0) return cut
+      end = newline
+    }
+    carried = buffer.subarray(0, end)
+    pos = start
+  }
+  return cut
+}
+
+/**
+ * the transcript's last `bytes`, read without writing it, cleaned and redacted as a hand-back is; with `until`, a transcript whose lines
+ * carry timestamps is cut before its first line stamped after that time
+ */
+export function transcriptTail(path: string | null, bytes = TRANSCRIPT_BYTES, until: number | null = null): string {
   if (!path) return ""
   let fd: number | undefined
   try {
     fd = openSync(path, "r")
     const size = fstatSync(fd).size
-    const start = Math.max(0, size - bytes)
-    const buffer = Buffer.alloc(size - start)
+    const end = until === null ? size : cutAt(fd, size, until)
+    const start = Math.max(0, end - bytes)
+    const buffer = Buffer.alloc(end - start)
     readSync(fd, buffer, 0, buffer.length, start)
     return handbackOutput(buffer.toString("utf8"), start > 0, bytes)
   } catch {
@@ -193,6 +269,8 @@ function over(error: unknown): boolean {
 
 const KILL_GRACE_MS = 5_000
 const WATCH_MS = 1_000
+/** how many watch ticks of a running turn pass between checks that the chat still runs */
+const STATE_TICKS = 5
 
 /**
  * stops a turn's harness and everything it started: its process group gets SIGTERM, then SIGKILL after a grace whether or not the group's
@@ -297,6 +375,31 @@ function runTurn(
   })
 }
 
+/** `promise`'s value, or undefined once `ms` passed first; a value that comes after that goes to `late` */
+function within<T>(promise: Promise<T>, ms: number, late: (value: T) => void): Promise<{ value: T } | undefined> {
+  return new Promise((resolve, reject) => {
+    let expired = false
+    const timer = setTimeout(
+      () => {
+        expired = true
+        resolve(undefined)
+      },
+      Math.max(0, ms),
+    )
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        if (expired) late(value)
+        else resolve({ value })
+      },
+      (error: unknown) => {
+        clearTimeout(timer)
+        if (!expired) reject(error)
+      },
+    )
+  })
+}
+
 export type ChatDeps = {
   /** a broker connection; throws BrokerUnavailable while there is none */
   connect: () => Promise<RelayClient>
@@ -305,6 +408,7 @@ export type ChatDeps = {
   sleep?: (ms: number) => Promise<void>
   /** stop the running turn's harness and exit when the broker stops the launcher */
   signals?: boolean
+  log?: (line: string) => void
 }
 
 /**
@@ -315,6 +419,7 @@ export type ChatDeps = {
 export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExit> {
   const now = deps.now ?? Date.now
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  const log = deps.log ?? ((line: string) => void process.stderr.write(`${line}\n`))
   let client = await deps.connect()
   const state = (s: "ready" | "failed", reason?: string) =>
     client.request<{ state?: string }>("obj_chat_state", { chat: input.chat, state: s, token: input.token, ...(reason ? { reason } : {}) })
@@ -356,14 +461,20 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     while (now() < deadline) {
       let next: RelayClient
       try {
-        next = await deps.connect()
+        const connected = await within(deps.connect(), deadline - now(), (late) => late.close())
+        if (!connected) return "broker_lost"
+        next = connected.value
       } catch (error) {
         if (!(error instanceof BrokerUnavailable)) throw error
         await sleep(1000)
         continue
       }
       try {
-        await next.hello({ resume })
+        const resumed = await within(next.hello({ resume }), deadline - now(), () => undefined)
+        if (!resumed) {
+          next.close()
+          return "broker_lost"
+        }
       } catch (error) {
         next.close()
         if (over(error)) return "retired"
@@ -381,7 +492,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     client.close()
     return true
   }
-  const tail = input.mode === "seeded" ? transcriptTail(input.transcript) : ""
+  const tail = input.mode === "seeded" ? transcriptTail(input.transcript, TRANSCRIPT_BYTES, seedTime(input.seed)) : ""
   const turns: ChatState = { forked: null, turns: [] }
   const running: { child: ChildProcess | null } = { child: null }
   const thread = `chat:${input.chat}`
@@ -445,12 +556,16 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
       let handled = true
       for (const message of messages) {
         const text = message.body?.text ?? ""
-        if (message.thread === thread && text.trim()) {
+        const turn = message.thread === thread && text.trim() !== ""
+        const tagged = message.obj?.type === "chat" && message.obj.chat === input.chat
+        if (turn && !tagged) log(`obj-chat ${input.chat}: message ${message.id} on the chat's thread is not a turn the server sent, ignored`)
+        if (turn && tagged) {
           let answer: string | null = pending && pending.seq === message.seq ? pending.text : null
           if (answer === null) {
             const turn = chatTurn(input, turns, tail, text)
+            let ticks = 0
             const run = await runTurn(turn, input, deps.env, running, async () => {
-              if (!client.closed) return false
+              if (!client.closed) return ++ticks % STATE_TICKS === 0 && !(await chatRuns().catch(() => true))
               finished = await recover()
               return finished !== null
             })

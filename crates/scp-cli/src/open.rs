@@ -104,11 +104,24 @@ pub struct Opened {
     pub hub: Option<String>,
     /// what the broker or hub said it serves in `hello`
     pub capabilities: Vec<String>,
+    /// the page size objectives listings ask for: the `objPageMax` a hub's `hello` reported, at most 200; none through a broker, which
+    /// may forward a listing to a hub with a lower one, so listings leave `limit` out and follow the cursor
+    pub obj_page_max: Option<u64>,
 }
 
 /// the capabilities a `hello` answered
 pub fn capabilities(hello: &Value) -> Vec<String> {
     scp_mcp::render::strings(get(hello, "capabilities"))
+}
+
+/// the page size objectives listings ask for under the limits a `hello` reported
+pub fn obj_page_max(hello: &Value) -> u64 {
+    let max = crate::objectives::import::PAGE_MAX;
+    get(hello, "limits")
+        .and_then(|limits| limits.get("objPageMax"))
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= 1)
+        .map_or(max, |n| n.min(max))
 }
 
 impl Opened {
@@ -700,6 +713,7 @@ pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
         harness_pid: plan.harness_pid,
         hub: None,
         capabilities: capabilities(&hello),
+        obj_page_max: None,
     })
 }
 

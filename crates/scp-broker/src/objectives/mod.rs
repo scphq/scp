@@ -23,7 +23,9 @@ use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
-pub(crate) use calls::{execute, obj_topic, provider_subscription};
+pub(crate) use calls::{
+    execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
+};
 pub(crate) use external::Report;
 pub use external::provider_from_env;
 
@@ -521,7 +523,8 @@ impl Core {
         Ok(open.then_some(objective))
     }
 
-    /// hands a retired agent's items to its spawn parent, in the local engine or through the external provider
+    /// hands a retired agent's items to its spawn parent, in the local engine or through the external provider; the provider's
+    /// call is a host job written with the caller's change, so a change that rolls back releases nothing
     pub(crate) async fn obj_release(&self, agent: &str) -> Result<(), RpcError> {
         let Some(external) = self.obj.external.clone() else {
             let holds = self
@@ -543,12 +546,18 @@ impl Core {
             None => None,
         };
         let payload = json!({"agent": agent, "to": parent.unwrap_or_else(|| "none".into())});
-        self.obj_spawn_job(external, "obj_release", payload);
+        self.obj_job_add("obj_release", &payload, 0).await?;
+        let shared = self.obj.core();
+        tokio::spawn(async move {
+            if let Some(shared) = shared {
+                external.jobs(&shared).await;
+            }
+        });
         Ok(())
     }
 
     /// a reply to an ask's message, stored as its answer by the local engine or the external provider; inside the broker's open
-    /// transaction the provider's copy waits as a host job that commits with the reply
+    /// transaction, or while the ask's own registration waits for a retry, the provider's copy waits as a host job
     pub(crate) async fn obj_answered(
         &self,
         message: &str,
@@ -556,8 +565,11 @@ impl Core {
         body: &str,
     ) -> Result<(), RpcError> {
         let payload = json!({"message": message, "from": from, "body": body});
+        let registering = self.obj.external.is_some() && self.obj_ask_registering(message).await?;
         match self.obj.external.clone() {
-            Some(external) if crate::store::active(self.store.as_ref()).is_some() => {
+            Some(external)
+                if registering || crate::store::active(self.store.as_ref()).is_some() =>
+            {
                 self.obj_job_add("obj_answered", &payload, 0).await?;
                 let shared = self.obj.core();
                 tokio::spawn(async move {
@@ -590,61 +602,72 @@ impl Core {
             return Ok(());
         };
         let issuer = text(grant, "issuer").unwrap_or_default();
-        let row = self.by_id(endpoint).await?;
-        let title = row
-            .as_ref()
-            .and_then(|r| text(r, "title").or_else(|| text(r, "handle")))
-            .unwrap_or("worker")
-            .to_owned();
-        if let Some(external) = self.obj.external.clone() {
-            let job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec, "title": title, "client_id": format!("grant:{endpoint}")});
-            external.map_grant(self.obj.core(), job);
-            return Ok(());
-        }
-        let (Some(granter), Some(_)) = (self.by_id(issuer).await?, row) else {
-            return Ok(());
-        };
-        let granter_item = text(&granter, "objective")
-            .and_then(|o| serde_json::from_str::<Value>(o).ok())
-            .and_then(|o| o["item"].as_str().map(str::to_owned));
-        let caller = if text(&granter, "kind") == Some("agent") {
-            ObjCaller {
-                principal: text(&granter, "id").unwrap_or_default().to_owned(),
-                kind: ObjCallerKind::Agent,
-                steward: false,
-                read_only: false,
+        let marks = locked(&self.obj.outbox).marks();
+        let mapping = async {
+            let row = self.by_id(endpoint).await?;
+            let granter = self.by_id(issuer).await?;
+            let granter_item = granter
+                .as_ref()
+                .and_then(|g| text(g, "objective"))
+                .and_then(|o| serde_json::from_str::<Value>(o).ok())
+                .and_then(|o| o["item"].as_str().map(str::to_owned));
+            let title = row
+                .as_ref()
+                .and_then(|r| text(r, "title").or_else(|| text(r, "handle")))
+                .unwrap_or("worker")
+                .to_owned();
+            if let Some(external) = self.obj.external.clone() {
+                let mut job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec, "title": title, "client_id": format!("grant:{endpoint}")});
+                if let Some(item) = &granter_item {
+                    job["granter_item"] = json!(item);
+                }
+                external.map_grant(self.obj.core(), job);
+                return Ok(());
             }
-        } else {
-            ObjCaller {
-                principal: self.human_id().await?.ok_or_else(RpcError::internal)?,
-                kind: ObjCallerKind::Human,
-                steward: true,
-                read_only: false,
-            }
-        };
-        let mapped = match self
-            .lend(self.obj.engine.for_host().map_objective(
-                &caller,
-                endpoint,
-                &spec,
-                &title,
-                granter_item.as_deref(),
-            ))
+            let (Some(granter), Some(_)) = (granter, row) else {
+                return Ok(());
+            };
+            let caller = if text(&granter, "kind") == Some("agent") {
+                ObjCaller {
+                    principal: text(&granter, "id").unwrap_or_default().to_owned(),
+                    kind: ObjCallerKind::Agent,
+                    steward: false,
+                    read_only: false,
+                }
+            } else {
+                ObjCaller {
+                    principal: self.human_id().await?.ok_or_else(RpcError::internal)?,
+                    kind: ObjCallerKind::Human,
+                    steward: true,
+                    read_only: false,
+                }
+            };
+            self.obj_atomic(async {
+                let mapped = self
+                    .lend(self.obj.engine.for_host().map_objective(
+                        &caller,
+                        endpoint,
+                        &spec,
+                        &title,
+                        granter_item.as_deref(),
+                    ))
+                    .await
+                    .map_err(rpc)?;
+                if mapped.is_object() {
+                    self.store
+                        .all(
+                            "UPDATE endpoints SET objective = ? WHERE id = ?",
+                            &[s(mapped.to_string()), s(endpoint)],
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
             .await
-        {
-            Ok(mapped) => mapped,
-            Err(error) if scp_objectives::engine::sql::is_storage(&error) => {
-                return Err(rpc(error));
-            }
-            Err(_) => Value::Null,
         };
-        if mapped.is_object() {
-            self.store
-                .all(
-                    "UPDATE endpoints SET objective = ? WHERE id = ?",
-                    &[s(mapped.to_string()), s(endpoint)],
-                )
-                .await?;
+        if let Err(error) = mapping.await {
+            locked(&self.obj.outbox).rollback(marks);
+            tracing::warn!(error = %error.message, "objectives: a spawn grant's mapping failed and maps nothing");
         }
         Ok(())
     }

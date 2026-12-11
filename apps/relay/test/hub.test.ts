@@ -72,7 +72,10 @@ async function agent(broker: Broker, handle: string): Promise<RelayClient> {
 
 type Grant = { tokenId: string; userId: string; actorId: string; expiresAt: number; scoped: boolean; role: string };
 interface WorkerModules {
-  authenticate(db: unknown, header: string): Promise<{ ok: true; grant: { orgId: string; userId: string } } | { ok: false; reason: string }>;
+  authenticate(
+    db: unknown,
+    header: string,
+  ): Promise<{ ok: true; grant: { orgId: string; userId: string; credentialId: string } } | { ok: false; reason: string }>;
   hubGrant(cred: unknown, now: number): Grant;
   grantValid(db: unknown, grant: Grant, now: number): Promise<boolean>;
   grantChecker(db: unknown, now: number): (grant: Grant) => Promise<boolean>;
@@ -267,6 +270,38 @@ describe("org hub", () => {
     expect(res.status).toBe(401);
     const bad = await relay.fetch("/v1/relay/rpc", { method: "POST", ...bearer("scp_t_nope"), body: "{}" });
     expect(bad.status).toBe(401);
+  });
+
+  test("a page of another site cannot reach the hub even with a credential, while a client that is not a browser and the relay's own page can", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("site-owner@example.com");
+    await owner.post("/orgs", { handle: "siteco" });
+    await owner.get("/orgs/siteco");
+    await owner.get("/orgs/siteco/tokens");
+    const token = /scp_t_[A-Za-z0-9_-]{43}/.exec(await (await owner.post("/orgs/siteco/tokens", { name: "site" })).text())![0];
+    const auth = bearer(token).headers as Record<string, string>;
+    const call = (headers: Record<string, string>) =>
+      relay.fetch("/v1/relay/rpc", {
+        method: "POST",
+        headers: { ...auth, "content-type": "text/plain", ...headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { protocol: PROTOCOL, observe: true } }),
+      });
+    for (const headers of [
+      { origin: "https://evil.example.test" },
+      { origin: "null" },
+      { "sec-fetch-site": "cross-site" },
+      { "sec-fetch-site": "same-site" },
+    ]) {
+      const refused = await call(headers);
+      expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([403, "bad_origin"]);
+    }
+    const socket = await relay.fetch("/v1/relay/ws", { headers: { ...auth, upgrade: "websocket", origin: "https://evil.example.test" } });
+    expect(socket.status).toBe(403);
+    for (const headers of [{}, { origin: relay.origin }, { "sec-fetch-site": "same-origin" }, { "sec-fetch-site": "none" }]) {
+      const res = await call(headers);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { result?: unknown }).result).toBeDefined();
+    }
   });
 });
 
@@ -566,5 +601,264 @@ describe("org overview", () => {
     await waitFor(() => frames.map((f) => JSON.parse(f)).find((f) => f.type === "presence" && f.presence === "offline"), "the laptop going offline");
     for (const leak of ["private plan", "private note", "body"]) expect(frames.join("\n")).not.toContain(leak);
     ws.close();
+  });
+  test("a dashboard stream ends with the sign-in that opened it, and the standard event route serves the same stream", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("signout-owner@example.com");
+    await owner.post("/orgs", { handle: "signoutco" });
+    await owner.get("/orgs/signoutco");
+    const cookie = [...owner.jar].map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("; ");
+    const open = async (path: string) => {
+      const res = (await relay.fetch(path, { headers: { upgrade: "websocket", origin: relay.origin, cookie } })) as Response & { webSocket: WebSocket | null };
+      expect(res.status).toBe(101);
+      const ws = res.webSocket!;
+      const seen = { hello: false, closed: 0 };
+      ws.addEventListener("message", (e) => {
+        if (String(e.data).includes('"hello"')) seen.hello = true;
+      });
+      ws.addEventListener("close", (e) => {
+        seen.closed = (e as CloseEvent).code;
+      });
+      (ws as unknown as { accept(): void }).accept();
+      await waitFor(() => seen.hello, `the hello on ${path}`);
+      return seen;
+    };
+    expect(
+      (await relay.fetch("/v1/dashboard/events?org=signoutco&obj=1", { headers: { upgrade: "websocket", origin: "https://evil.test", cookie } })).status,
+    ).toBe(403);
+    expect((await relay.fetch("/v1/dashboard/events?org=signoutco&obj=1", { headers: { upgrade: "websocket", origin: relay.origin } })).status).toBe(401);
+    const tab = await open("/orgs/signoutco/events?obj=1");
+    const standard = await open("/v1/dashboard/events?org=signoutco&obj=1");
+    expect((await owner.post("/sign-out", {})).status).toBe(303);
+    await waitFor(() => tab.closed === 4001 && standard.closed === 4001, "both streams closing on sign-out");
+  });
+
+  test("a page of another site cannot open the dashboard stream or call objectives with a device credential", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("bearer-site@example.com");
+    await owner.post("/orgs", { handle: "bearersite" });
+    await owner.get("/orgs/bearersite");
+    const auth = bearer(await deviceLogin(owner, "proxy")).headers as Record<string, string>;
+    const rpc = (headers: Record<string, string>) =>
+      relay.fetch("/v1/obj/rpc", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json", ...headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "obj_spaces", params: {} }),
+      });
+    for (const headers of [{ origin: "https://evil.example.test" }, { "sec-fetch-site": "cross-site" }]) {
+      const stream = await relay.fetch("/v1/dashboard/events?obj=1", { headers: { ...auth, upgrade: "websocket", ...headers } });
+      expect([stream.status, ((await stream.json()) as { error: string }).error]).toEqual([403, "bad_origin"]);
+      const call = await rpc(headers);
+      expect([call.status, ((await call.json()) as { error: string }).error]).toEqual([403, "bad_origin"]);
+    }
+    const stream = await relay.fetch("/v1/dashboard/events?obj=1", { headers: { ...auth, upgrade: "websocket" } });
+    expect(stream.status).toBe(101);
+    const ws = (stream as Response & { webSocket: WebSocket | null }).webSocket!;
+    (ws as unknown as { accept(): void }).accept();
+    ws.close();
+    expect((await rpc({})).status).not.toBe(403);
+  });
+
+  test("an inbox mark reaches the member's open objectives streams without an event", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("inbox-owner@example.com");
+    await owner.post("/orgs", { handle: "inboxco" });
+    const page = await (await owner.get("/orgs/inboxco")).text();
+    const csrf = /name="csrf" value="([^"]+)"/.exec(page)![1]!;
+    const cookie = [...owner.jar].map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("; ");
+    const rpc = async (method: string, params: Record<string, unknown>) => {
+      const res = await relay.fetch("/v1/obj/rpc?org=inboxco", {
+        method: "POST",
+        headers: { cookie, origin: relay.origin, "content-type": "application/json", "x-csrf-token": csrf },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      const out = (await res.json()) as { result?: unknown; error?: unknown };
+      expect(out.error).toBeUndefined();
+      return out.result;
+    };
+    await rpc("obj_space_create", { slug: "scp", key: "SCP" });
+    const res = (await relay.fetch("/orgs/inboxco/events?obj=1", { headers: { upgrade: "websocket", origin: relay.origin, cookie } })) as Response & {
+      webSocket: WebSocket | null;
+    };
+    const ws = res.webSocket!;
+    const frames: { type: string; unread?: number }[] = [];
+    ws.addEventListener("message", (e) => frames.push(JSON.parse(String(e.data))));
+    (ws as unknown as { accept(): void }).accept();
+    await waitFor(() => frames.some((f) => f.type === "hello"), "the hello");
+    await rpc("obj_inbox_mark", { all: true, read: true });
+    await waitFor(() => frames.find((f) => f.type === "obj_inbox" && f.unread === 0), "an obj_inbox frame");
+    ws.close();
+  });
+
+  test("a batch entry after a wait runs no further once the device credential that sent it is revoked, the member staying", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("revoke-owner@example.com");
+    await owner.post("/orgs", { handle: "revokeco" });
+    await owner.get("/orgs/revokeco/tokens");
+    const token = /scp_t_[A-Za-z0-9_-]{43}/.exec(await (await owner.post("/orgs/revokeco/tokens", { name: "box" })).text())![0];
+    const impl = await agent(await machine(await relay.listening(), "box", token), "impl");
+    type Answer = { result?: { id: string; title: string }; error?: { data?: { code?: string } } };
+    const rpc = async (auth: Record<string, string>, body: unknown): Promise<unknown> =>
+      (await relay.fetch("/v1/obj/rpc", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+    const call = (auth: Record<string, string>, method: string, params: Record<string, unknown>) =>
+      rpc(auth, { jsonrpc: "2.0", id: 1, method, params }) as Promise<Answer>;
+    const dash = bearer(await deviceLogin(owner, "dash")).headers as Record<string, string>;
+    expect((await call(dash, "obj_space_create", { slug: "priv", key: "PRIV" })).error).toBeUndefined();
+    await waitFor(
+      async () => !(await call(dash, "obj_space_member", { space: "revokeco/priv", principal: "revokeco/box/impl", role: "member" })).error,
+      "the agent joining the space",
+    );
+    const item = (await call(dash, "obj_create", { space: "revokeco/priv", kind: "issue", title: "secret", agent: "revokeco/box/impl" })).result!;
+    const batch = rpc(dash, [
+      { jsonrpc: "2.0", id: 1, method: "obj_ask", params: { item: item.id, text: "A or B?", wait_s: 3 } },
+      { jsonrpc: "2.0", id: 2, method: "obj_update", params: { item: item.id, set: { title: "taken" } } },
+    ]) as Promise<Answer[]>;
+    await waitFor(async () => (await impl.request<Inbox>("inbox", { wait_s: 1 })).messages.some((m) => m.body.text?.includes("A or B?")), "the ask");
+    const device = /\/orgs\/revokeco\/devices\/([^/"]+)\/revoke/.exec(await (await owner.get("/orgs/revokeco/tokens")).text())![1]!;
+    expect((await owner.post(`/orgs/revokeco/devices/${device}/revoke`, {})).status).toBe(303);
+    const [, update] = await batch;
+    expect(update!.error?.data?.code).toBe("unauthorized");
+    const check = bearer(await deviceLogin(owner, "check")).headers as Record<string, string>;
+    expect((await call(check, "obj_get", { item: item.id })).result?.title).toBe("secret");
+  });
+
+  test("a batch entry after a wait runs no further once the device credential that sent it expires", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("expire-owner@example.com");
+    await owner.post("/orgs", { handle: "expireco" });
+    await owner.get("/orgs/expireco/tokens");
+    const token = /scp_t_[A-Za-z0-9_-]{43}/.exec(await (await owner.post("/orgs/expireco/tokens", { name: "box" })).text())![0];
+    const impl = await agent(await machine(await relay.listening(), "box", token), "impl");
+    type Answer = { result?: { id: string; title: string }; error?: { data?: { code?: string } } };
+    const rpc = async (auth: Record<string, string>, body: unknown): Promise<unknown> =>
+      (await relay.fetch("/v1/obj/rpc", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+    const call = (auth: Record<string, string>, method: string, params: Record<string, unknown>) =>
+      rpc(auth, { jsonrpc: "2.0", id: 1, method, params }) as Promise<Answer>;
+    const secret = await deviceLogin(owner, "dash");
+    const dash = bearer(secret).headers as Record<string, string>;
+    expect((await call(dash, "obj_space_create", { slug: "priv", key: "PRIV" })).error).toBeUndefined();
+    await waitFor(
+      async () => !(await call(dash, "obj_space_member", { space: "expireco/priv", principal: "expireco/box/impl", role: "member" })).error,
+      "the agent joining the space",
+    );
+    const item = (await call(dash, "obj_create", { space: "expireco/priv", kind: "issue", title: "secret", agent: "expireco/box/impl" })).result!;
+    const { authenticate } = await workerModules();
+    const db = await relay.mf.getD1Database("DB");
+    const auth = await authenticate(db, `Bearer ${secret}`);
+    if (!auth.ok) throw new Error(auth.reason);
+    await db
+      .prepare("UPDATE device_credentials SET expires_at = ? WHERE id = ?")
+      .bind(Date.now() + 1_500, auth.grant.credentialId)
+      .run();
+    const batch = rpc(dash, [
+      { jsonrpc: "2.0", id: 1, method: "obj_ask", params: { item: item.id, text: "A or B?", wait_s: 3 } },
+      { jsonrpc: "2.0", id: 2, method: "obj_update", params: { item: item.id, set: { title: "taken" } } },
+    ]) as Promise<Answer[]>;
+    await waitFor(async () => (await impl.request<Inbox>("inbox", { wait_s: 1 })).messages.some((m) => m.body.text?.includes("A or B?")), "the ask");
+    const [ask, update] = await batch;
+    expect(ask!.error).toBeUndefined();
+    expect(update!.error?.data?.code).toBe("unauthorized");
+    const check = bearer(await deviceLogin(owner, "check")).headers as Record<string, string>;
+    expect((await call(check, "obj_get", { item: item.id })).result?.title).toBe("secret");
+  });
+
+  test("an objectives call whose device credential is revoked while its body is still arriving reaches no hub", async () => {
+    const { authenticate } = await workerModules();
+    const path = "../src/obj";
+    const { objApi } = (await import(path)) as { objApi(req: Request, env: unknown, url: URL): Promise<Response> };
+    const owner = new Browser(relay);
+    await owner.signIn("slow-owner@example.com");
+    await owner.post("/orgs", { handle: "slowco" });
+    await owner.get("/orgs/slowco");
+    const secret = await deviceLogin(owner, "dash");
+    const db = await relay.mf.getD1Database("DB");
+    const auth = await authenticate(db, `Bearer ${secret}`);
+    if (!auth.ok) throw new Error(auth.reason);
+    let reached = 0;
+    const env = {
+      DB: db,
+      HUB: {
+        idFromName: (name: string) => name,
+        get: () => ({
+          fetch: async () => {
+            reached++;
+            return Response.json([]);
+          },
+        }),
+      },
+    };
+    const body = new TextEncoder().encode(JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "obj_list", params: {} }]));
+    let reading!: () => void;
+    const started = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (sent === 0) {
+          sent = 1;
+          controller.enqueue(body.slice(0, 8));
+          return;
+        }
+        reading();
+        await released;
+        controller.enqueue(body.slice(8));
+        controller.close();
+      },
+    });
+    const url = new URL("https://relay.example.test/v1/obj/rpc");
+    const req = new Request(url.href, {
+      method: "POST",
+      headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body: stream,
+      duplex: "half",
+    } as never);
+    const answer = objApi(req, env, url).then(
+      (res) => res.status,
+      (e: { status?: number }) => e.status,
+    );
+    await started;
+    await db.prepare("UPDATE device_credentials SET revoked_at = ? WHERE id = ?").bind(Date.now(), auth.grant.credentialId).run();
+    release();
+    expect(await answer).toBe(401);
+    expect(reached).toBe(0);
+  });
+
+  test("objectives names the org's members as they stand at each call: one who joined and never called, and not one who left", async () => {
+    const owner = new Browser(relay);
+    await owner.signIn("dir-owner@example.com");
+    await owner.post("/orgs", { handle: "dirco" });
+    const page = await (await owner.get("/orgs/dirco")).text();
+    const csrf = /name="csrf" value="([^"]+)"/.exec(page)![1]!;
+    const cookie = [...owner.jar].map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("; ");
+    const call = async (method: string, params: Record<string, unknown>) => {
+      const res = await relay.fetch("/v1/obj/rpc?org=dirco", {
+        method: "POST",
+        headers: { cookie, origin: relay.origin, "content-type": "application/json", "x-csrf-token": csrf },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return (await res.json()) as { result?: Record<string, unknown>; error?: { data?: { code?: string } } };
+    };
+    expect((await call("obj_space_create", { slug: "team", key: "TEAM" })).error).toBeUndefined();
+    const add = { space: "dirco/team", principal: "member:dir-member@example.com", role: "member" };
+    expect((await call("obj_space_member", add)).error?.data?.code).toBe("not_found");
+    const since = relay.mails.length;
+    await owner.post("/orgs/dirco/invites", { email: "dir-member@example.com", role: "member" });
+    const invite = /\/invites\/([A-Za-z0-9_-]+)/.exec((await relay.mailTo("dir-member@example.com", since)).text)![1]!;
+    const member = new Browser(relay);
+    await member.signIn("dir-member@example.com");
+    await member.get(`/invites/${invite}`);
+    await member.post("/invites/accept", { token: invite });
+    const memberId = /\/orgs\/dirco\/members\/(usr_[A-Za-z0-9_-]+)\/remove/.exec(await (await owner.get("/orgs/dirco/members")).text())![1]!;
+    expect((await call("obj_space_member", add)).error).toBeUndefined();
+    const made = await call("obj_create", { space: "dirco/team", kind: "issue", title: "theirs", owner: `mb_${memberId}` });
+    expect(made.result).toMatchObject({ owner: `mb_${memberId}` });
+    await owner.post(`/orgs/dirco/members/${memberId}/remove`, {});
+    expect((await call("obj_update", { item: "TEAM-1", set: { owner: "member:dir-member@example.com" } })).error?.data?.code).toBe("not_found");
+    expect((await call("obj_create", { space: "dirco/team", kind: "issue", title: "gone", owner: `mb_${memberId}` })).error?.data?.code).toBe("not_found");
   });
 });

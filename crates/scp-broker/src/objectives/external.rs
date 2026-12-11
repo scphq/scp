@@ -87,6 +87,8 @@ pub(crate) struct External {
     /// principal syncs run one after another, so an older snapshot never lands after a newer one
     sync: Mutex<()>,
     running: AtomicBool,
+    /// a pass was asked for while one ran: the running pass reads the due calls again before it ends
+    again: AtomicBool,
     pub retry_ms: u64,
     cursor: Shared<Option<String>>,
     subscription: std::sync::Mutex<Option<Subscription>>,
@@ -129,6 +131,7 @@ impl External {
             stamp: std::sync::Mutex::default(),
             sync: Mutex::new(()),
             running: AtomicBool::new(false),
+            again: AtomicBool::new(false),
             retry_ms: retry_ms.unwrap_or(RETRY_MS),
             cursor: Arc::default(),
             subscription: std::sync::Mutex::default(),
@@ -350,11 +353,13 @@ impl External {
 
     /// retries the host calls that are due, one pass at a time
     pub async fn jobs(&self, shared: &SharedCore) {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return;
+        self.again.store(true, Ordering::SeqCst);
+        while self.again.load(Ordering::SeqCst) && !self.running.swap(true, Ordering::SeqCst) {
+            while self.again.swap(false, Ordering::SeqCst) {
+                self.jobs_due(shared).await;
+            }
+            self.running.store(false, Ordering::SeqCst);
         }
-        self.jobs_due(shared).await;
-        self.running.store(false, Ordering::SeqCst);
     }
 
     async fn jobs_due(&self, shared: &SharedCore) {
@@ -371,6 +376,12 @@ impl External {
                 {
                     let core = shared.lock().await;
                     if !core.obj_job_live(id).await? {
+                        return Ok(());
+                    }
+                    if kind == "obj_answered"
+                        && let Some(message) = payload["message"].as_str()
+                        && core.obj_ask_registering(message).await?
+                    {
                         return Ok(());
                     }
                     if !core.obj_idem_current(&kind, &payload).await? {
@@ -460,16 +471,11 @@ impl External {
             }))
             .await?
         };
-        let marks = || async move {
-            let core = shared.lock().await;
-            Ok::<_, RpcError>(format!(
-                "{:?}|{:?}",
-                core.obj_state(&format!("closed:{item}"), None).await?,
-                core.obj_state(&format!("agent:{item}"), None).await?
-            ))
-        };
         for _ in 0..5 {
-            let before = marks().await?;
+            let before = {
+                let core = shared.lock().await;
+                grant_marks(&core, item).await?
+            };
             let mut params = Map::new();
             params.insert("item".into(), json!(item));
             let now = match self.provider.call(&caller, "obj_get", params).await {
@@ -480,19 +486,17 @@ impl External {
             if self.closing() {
                 return Ok(());
             }
-            if marks().await? != before {
+            let core = shared.lock().await;
+            if grant_marks(&core, item).await? != before {
                 continue;
             }
             let category = now["state_category"].as_str();
             if now["agent"].as_str() == Some(endpoint)
                 && category != Some("completed")
                 && category != Some("canceled")
+                && now["archived_at"].is_null()
             {
-                shared
-                    .lock()
-                    .await
-                    .obj_set_objective(endpoint, Some(mapped))
-                    .await?;
+                core.obj_set_objective(endpoint, Some(mapped)).await?;
             }
             return Ok(());
         }
@@ -595,34 +599,53 @@ impl External {
         Ok(())
     }
 
-    async fn event(&self, core: &mut Core, frame: ObjProviderEvent) -> Result<(), RpcError> {
+    pub(super) async fn event(
+        &self,
+        core: &mut Core,
+        frame: ObjProviderEvent,
+    ) -> Result<(), RpcError> {
         let event = frame.event.as_ref();
         let item = event.and_then(|e| e.item.clone());
         let agent = event
             .and_then(|e| e.changes.as_ref())
             .and_then(|c| c.get("agent"));
+        let mut moved = false;
         if let (Some(item), Some(agent)) = (&item, agent) {
             if let Some(from) = agent.from.as_str() {
                 core.obj_clear_objective(item, Some(from)).await?;
             }
-            let to = agent.to.as_str().unwrap_or_default();
-            core.obj_state(&format!("agent:{item}"), Some(to)).await?;
+            moved = true;
         }
         let category = frame
             .item
             .as_ref()
             .and_then(|i| i.get("state_category"))
             .and_then(Value::as_str);
+        let archived = frame
+            .item
+            .as_ref()
+            .and_then(|i| i.get("archived_at"))
+            .is_some_and(|a| !a.is_null());
         if let (Some(item), Some(category)) = (&item, category.filter(|c| !c.is_empty())) {
-            let closed = category == "completed" || category == "canceled";
+            let closed = category == "completed" || category == "canceled" || archived;
             if closed {
                 core.obj_clear_objective(item, None).await?;
             }
             let key = format!("closed:{item}");
-            if closed || core.obj_state(&key, None).await?.as_deref() == Some("1") {
+            if closed != (core.obj_state(&key, None).await?.as_deref() == Some("1")) {
                 core.obj_state(&key, Some(if closed { "1" } else { "" }))
                     .await?;
+                moved = true;
             }
+        }
+        if let Some(item) = item.as_ref().filter(|_| moved) {
+            let key = format!("rev:{item}");
+            let rev = core
+                .obj_state(&key, None)
+                .await?
+                .and_then(|r| r.parse::<u64>().ok())
+                .unwrap_or(0);
+            core.obj_state(&key, Some(&(rev + 1).to_string())).await?;
         }
         for (conn, watch) in core.obj_watchers() {
             if let Watch::Spaces(set) = &watch
@@ -699,6 +722,19 @@ impl Core {
         Ok(())
     }
 
+    /// whether an ask's `obj_ask_sent` waits for a retry: its answer goes to the provider only after it
+    pub(crate) async fn obj_ask_registering(&self, message: &str) -> Result<bool, RpcError> {
+        self.obj_host_table().await?;
+        Ok(!self
+            .store
+            .all(
+                "SELECT 1 AS y FROM obj_host_jobs WHERE kind = 'obj_ask_sent' AND json_extract(payload, '$.message') = ?",
+                &[s(message)],
+            )
+            .await?
+            .is_empty())
+    }
+
     pub(crate) async fn obj_job_live(&self, id: i64) -> Result<bool, RpcError> {
         Ok(!self
             .store
@@ -710,6 +746,7 @@ impl Core {
             .is_empty())
     }
 
+    /// the due host calls, oldest first, answers after the rest so the registrations they wait for always run first
     pub(crate) async fn obj_jobs_due(
         &self,
         limit: i64,
@@ -718,7 +755,7 @@ impl Core {
         Ok(self
             .store
             .all(
-                "SELECT id, kind, payload, attempts FROM obj_host_jobs WHERE next_at <= ? ORDER BY id LIMIT ?",
+                "SELECT id, kind, payload, attempts FROM obj_host_jobs WHERE next_at <= ? ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?",
                 &[SqlValue::Int(now_ms()), SqlValue::Int(limit)],
             )
             .await?
@@ -1063,4 +1100,9 @@ impl Core {
             read_only: caller.read_only,
         })
     }
+}
+
+/// how many frames have moved an item's agent or opened or closed it: a grant mapping is written only while it is unchanged
+async fn grant_marks(core: &Core, item: &str) -> Result<Option<String>, RpcError> {
+    core.obj_state(&format!("rev:{item}"), None).await
 }

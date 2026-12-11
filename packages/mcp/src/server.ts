@@ -696,6 +696,8 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         const request = objToolCall(args, clientId)
         await ensure()
         if (!served.includes("objectives")) throw new RelayError("unavailable", "the relay broker serves no objectives: update it")
+        if (request.method === "obj_wake" && !served.includes("objectives.wake"))
+          throw new RelayError("unavailable", "the relay broker serves no wakes (objectives.wake)")
         const result = await new ObjectivesClient((method, params) => call<unknown>(method, params)).call(request.method, request.params)
         return { ...text(objLines(request.method, result).join("\n")), structuredContent: result as Record<string, unknown> }
       }

@@ -16,13 +16,14 @@ afterEach(async () => {
   for (const c of closers.splice(0)) await c()
 })
 
-async function start() {
+async function start(limits?: Record<string, unknown>) {
   const calls: { method: string; params: unknown }[] = []
   const link = {
     async request<T>(method: string, params: object = {}): Promise<T> {
       calls.push({ method, params })
       if (method === "obj_spaces") return { spaces: [{ id: "spc_1", address: "local/scp" }] } as T
-      if (method === "obj_records") return { records: [{ id: "viw_1" }] } as T
+      if (method === "obj_records" && "cursor" in params) return { records: [{ id: "viw_2" }], cursor: null } as T
+      if (method === "obj_records") return { records: [{ id: "viw_1" }], cursor: "next" } as T
       if (method === "obj_inbox") return { unread: 3, notifications: [] } as T
       if (method === "obj_ask") throw new RelayError("not_found", "No such item.")
       return { echoed: method, params } as T
@@ -33,6 +34,7 @@ async function start() {
     link,
     me: { id: "ep_human", address: "local/laptop/me", name: "You" },
     capabilities: ["objectives", "objectives.chat", "local_addresses"],
+    limits,
     appDir,
   })
   const port = await d.listen("127.0.0.1", 0)
@@ -60,7 +62,13 @@ test("serves the app with its config route, and the API only with the run's secr
   expect(boot.me).toEqual({ id: "ep_human", kind: "human", address: "local/laptop/me", name: "You" })
   expect(boot.capabilities).toEqual(["objectives.chat"])
   expect(boot.unread).toBe(3)
-  expect(boot.views).toEqual([{ id: "viw_1" }])
+  expect(boot.views).toEqual([{ id: "viw_1" }, { id: "viw_2" }])
+})
+
+test("bootstrap reports the broker's limits, so the app pages and batches within them", async () => {
+  const { base, auth } = await start({ objPageMax: 50, objBatchOps: 20 })
+  const boot = (await (await fetch(`${base}/v1/obj/bootstrap`, { headers: auth })).json()) as { limits: Record<string, unknown> }
+  expect(boot.limits).toMatchObject({ objPageMax: 50, objBatchOps: 20 })
 })
 
 test("rpc forwards obj_* calls to the broker, one by one, and keeps internals out", async () => {

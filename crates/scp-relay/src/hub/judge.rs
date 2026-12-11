@@ -685,16 +685,18 @@ impl AccountHub {
             redactions = Some(json!({"n":applied.n,"kinds":applied.kinds}));
         }
         let origin = parsed(&hold.origin)?;
+        let ask = self.obj_held(id).await;
         let conn = Connection {
             machine: string(&origin, "machine").into(),
             tty: origin["tty"] == true,
+            obj_tag: ask
+                .as_ref()
+                .map(|kept| (kept["via"].clone(), kept["obj"].clone())),
             ..Connection::default()
         };
-        let ask = self.obj_held(id).await;
         let sent = self
             .send_message(&conn, &hold.from_ep, &sent, 0, false)
             .await;
-        self.obj_tag = None;
         let mut result = match sent {
             Ok(result) => {
                 if let Some(ask) = &ask {
