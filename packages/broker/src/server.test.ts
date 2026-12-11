@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { Server } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { LIMITS, RelayError, type StopNudge } from "@scp-dev/core"
@@ -605,14 +606,65 @@ describe("broker, framing and connection limits", () => {
       policyPath: join(root, "none.json"),
       log: (line) => logged.push(line),
     })
-    await agent(broker, "a")
+    const a = await agent(broker, "a")
     const finish = spyOn(Conn.prototype, "finish").mockImplementation(() => {
       throw new Error("no finish")
     })
     cleanups.push(() => finish.mockRestore())
     await broker.stop()
     await broker.stopped
+    for (let i = 0; i < 100 && !a.client.closed; i++) await Bun.sleep(10)
+    expect(a.client.closed).toBe(true)
     expect(logged).toEqual(["relay broker: the stop did not run to its end: no finish"])
+    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+    expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+  }, 20_000)
+
+  test("a stop does not wait past its 2 s for a link that never stops, and outlives one whose stop fails", async () => {
+    const links: [() => Promise<void>, string[]][] = [
+      [() => new Promise<void>(() => {}), []],
+      [() => Promise.reject(new Error("no stop")), ["relay broker: the link did not stop: no stop"]],
+    ]
+    for (const [stop, said] of links) {
+      const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+      const logged: string[] = []
+      const dir = join(root, "state")
+      const link = new Proxy({ stop }, { get: (target, key) => (key === "stop" ? target.stop : () => undefined) })
+      const broker = await startBroker({
+        env: { XDG_CONFIG_HOME: join(root, "config") },
+        dir,
+        idleMs: 0,
+        policyPath: join(root, "none.json"),
+        log: (line) => logged.push(line),
+        link: () => link as never,
+      })
+      const began = Date.now()
+      await Promise.race([broker.stop(), Bun.sleep(4000)])
+      expect(Date.now() - began).toBeLessThan(3500)
+      expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+      expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+      expect(logged).toEqual(said)
+    }
+  }, 20_000)
+
+  test("a stop whose listener does not close still removes the socket path", async () => {
+    const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    const dir = join(root, "state")
+    const broker = await startBroker({ env: { XDG_CONFIG_HOME: join(root, "config") }, dir, idleMs: 0, policyPath: join(root, "none.json") })
+    const real = Server.prototype.close
+    let listener: Server | undefined
+    const close = spyOn(Server.prototype, "close").mockImplementation(function (this: Server) {
+      listener = this
+      throw new Error("no close")
+    })
+    cleanups.push(() => {
+      close.mockRestore()
+      if (listener) real.call(listener)
+    })
+    await broker.stop()
+    expect(listener).toBeDefined()
     expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
     expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
   }, 20_000)

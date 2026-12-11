@@ -406,10 +406,13 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     try {
       return await first.request<T>(method, params)
     } catch (error) {
-      if ((error instanceof RelayError && !brokerStopping(error)) || stopped) throw error
+      const refused = brokerStopping(error)
+      if ((error instanceof RelayError && !refused) || stopped) throw error
       if (client === first) {
         client = undefined
-        first.close()
+        // a stopping broker still answers the connection's other calls before it closes it
+        if (refused) setTimeout(() => first.close(), RETIRED_CLOSE_MS).unref?.()
+        else first.close()
       }
       return (await ensure()).request<T>(method, params)
     }
@@ -935,6 +938,9 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
 }
 
 const RETRY_MAX_MS = 300_000
+
+/** how long a connection a stopping broker refused a call over stays open for the answers still due on it */
+const RETIRED_CLOSE_MS = 5_000
 
 /**
  * the channel poll's pause after its `failures`-th failure in a row: a refusal (a refused claim or grant) doubles up to RETRY_MAX_MS; a

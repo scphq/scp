@@ -1171,13 +1171,15 @@ impl Hub {
                             if left.is_zero() {
                                 continue 'next;
                             }
-                            if !matches!(
-                                tokio::time::timeout(left, sink.send(Message::Text(line.into())))
-                                    .await,
-                                Ok(Ok(()))
-                            ) {
-                                sent = false;
-                                break;
+                            match tokio::time::timeout(left, sink.send(Message::Text(line.into())))
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Err(_) if draining.stopping() => continue 'next,
+                                _ => {
+                                    sent = false;
+                                    break;
+                                }
                             }
                         }
                         if !sent {
@@ -1216,11 +1218,10 @@ impl Hub {
                 if !terminal && limit.is_zero() {
                     continue;
                 }
-                if !matches!(
-                    tokio::time::timeout(limit, sink.send(message)).await,
-                    Ok(Ok(()))
-                ) {
-                    break;
+                match tokio::time::timeout(limit, sink.send(message)).await {
+                    Ok(Ok(())) => {}
+                    Err(_) if !terminal && draining.stopping() => continue,
+                    _ => break,
                 }
                 if terminal {
                     break;

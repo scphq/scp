@@ -104,6 +104,9 @@ const ASK_WAIT_DEFAULT_S: u64 = 30;
 const RETRY_MAX_MS: u64 = 300_000;
 const SESSION_INBOX_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// how long a connection a stopping broker refused a call over stays open for the answers still due on it
+const RETIRED_CLOSE: Duration = Duration::from_secs(5);
+
 /// the channel poll's pause after its `failures`-th failure in a row: a refusal (a refused claim or grant) doubles up to five minutes; a
 /// stopping broker's refusal is a lost connection
 pub fn channel_retry_ms(error: &CallError, failures: u32) -> u64 {
@@ -647,11 +650,18 @@ impl Shim {
             Ok(result) => Ok(result),
             Err(error) if self.stopped.get() => Err(error),
             Err(error) if error.is_relay() && !error.is_broker_stopping() => Err(error),
-            Err(_) => {
+            Err(error) => {
                 let current = self.client.borrow().clone();
                 if current.is_some_and(|c| Rc::ptr_eq(&c, &first)) {
                     self.client.borrow_mut().take();
-                    first.close();
+                    if error.is_broker_stopping() {
+                        tokio::task::spawn_local(async move {
+                            tokio::time::sleep(RETIRED_CLOSE).await;
+                            first.close();
+                        });
+                    } else {
+                        first.close();
+                    }
                 }
                 self.ensure().await?.request(method, params).await
             }
@@ -2143,6 +2153,46 @@ mod tests {
         let text = out[1]["result"]["content"][0]["text"].as_str();
         assert!(text.is_some_and(|text| text.starts_with("address: local/kept\n")));
         assert_eq!(connections.get(), 2);
+    }
+
+    #[test]
+    fn a_connection_a_stopping_broker_refused_a_call_over_stays_open_for_its_other_answers() {
+        let open_at_retry = Rc::new(Cell::new(None));
+        let (seen, closed, opened) = (
+            open_at_retry.clone(),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(0)),
+        );
+        let connect: Connect = Rc::new(move || {
+            let (seen, closed, at) = (seen.clone(), closed.clone(), opened.get());
+            opened.set(at + 1);
+            let (client, mut requests, feed) = Client::framed();
+            tokio::task::spawn_local(async move {
+                while let Some(line) = requests.recv().await {
+                    let request: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+                    let reply = match (at, request["method"].as_str().unwrap_or_default()) {
+                        (0, "whoami") => json!({
+                            "id": request["id"],
+                            "error": { "message": BROKER_STOPPING, "data": { "code": "unauthorized" } },
+                        }),
+                        (_, "whoami") => {
+                            seen.set(Some(!closed.get()));
+                            json!({ "id": request["id"], "result": { "address": "local/kept" } })
+                        }
+                        _ => json!({ "id": request["id"], "result": {} }),
+                    };
+                    feed.message(reply.to_string().as_bytes());
+                }
+                if at == 0 {
+                    closed.set(true);
+                }
+            });
+            Box::pin(async move { Ok(client) })
+        });
+        let out = serve_each(connect, Map::new(), &[INITIALIZE, WHOAMI]);
+        let text = out[1]["result"]["content"][0]["text"].as_str();
+        assert!(text.is_some_and(|text| text.starts_with("address: local/kept\n")));
+        assert_eq!(open_at_retry.get(), Some(true));
     }
 
     #[test]

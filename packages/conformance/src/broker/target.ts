@@ -138,10 +138,14 @@ export class BrokerTarget {
     this.stopping ??= (async () => {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
       const timer = setTimeout(() => {
-        const pid = lockPid(this.dir);
-        const own = pid !== undefined && pid !== child.pid && parentOf(pid) === child.pid;
-        child.kill("SIGKILL");
-        if (own) signal(pid, "SIGKILL");
+        let started: number | undefined;
+        try {
+          const pid = lockPid(this.dir);
+          if (pid !== undefined && pid !== child.pid && parentOf(pid) === child.pid) started = pid;
+        } finally {
+          child.kill("SIGKILL");
+        }
+        if (started !== undefined) signal(started, "SIGKILL");
       }, waitMs);
       const code = await child.exited.finally(() => clearTimeout(timer));
       this.child = undefined;
@@ -176,8 +180,8 @@ function lockPid(dir: string): number | undefined {
 }
 
 function parentOf(pid: number): number | undefined {
-  const result = spawnSync("ps", ["-p", String(pid), "-o", "ppid="], { encoding: "utf8" });
-  const parent = Number(result.stdout.trim());
+  const result = spawnSync("ps", ["-p", String(pid), "-o", "ppid="], { encoding: "utf8", timeout: 2000 });
+  const parent = Number((result.stdout ?? "").trim());
   return result.status === 0 && Number.isInteger(parent) && parent > 0 ? parent : undefined;
 }
 

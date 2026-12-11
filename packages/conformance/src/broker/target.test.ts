@@ -58,6 +58,25 @@ test("the kill leaves a process alone that the broker lock names but the engine 
   }
 }, 30_000);
 
+test("the kill ends the engine when the process the lock names cannot be looked up", async () => {
+  const target = new DeafTarget();
+  const bystander = Bun.spawn(["sleep", "30"]);
+  const path = process.env.PATH;
+  try {
+    await target.start();
+    writeFileSync(join(target.dir, "broker.lock"), `${bystander.pid}:0`);
+    process.env.PATH = target.dir;
+    const began = Date.now();
+    await target.stop(100).catch(() => {});
+    expect(Date.now() - began).toBeLessThan(1000);
+    expect(target.running).toBe(false);
+  } finally {
+    process.env.PATH = path;
+    bystander.kill("SIGKILL");
+    await target.dispose();
+  }
+}, 30_000);
+
 test("stopping a broker that exits on SIGTERM with a failure code fails", async () => {
   const target = new DeafTarget(["--exit", "143"]);
   try {

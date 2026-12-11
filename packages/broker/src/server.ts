@@ -2836,15 +2836,21 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         clearInterval(ownership)
         tasks.stop()
         wakers?.stop()
-        await bridge?.stop()
+        const unlinked = Promise.resolve(bridge?.stop()).catch((error: unknown) => log(`relay broker: the link did not stop: ${(error as Error).message}`))
         if (idleTimer) clearTimeout(idleTimer)
         for (const set of [...waiters.values()]) for (const fn of [...set]) fn()
         const deadline = Date.now() + 2000
         while (pending > 0 && Date.now() < deadline) await sleep(5)
-        await Promise.race([judge.settled(), sleep(Math.max(0, deadline - Date.now()))])
+        await Promise.race([Promise.all([judge.settled(), unlinked]), sleep(Math.max(0, deadline - Date.now()))])
         await Promise.all([...connections].map((s) => s.finish(() => flush(s), STOP_FLUSH_MS)))
       } catch (error) {
         log(`relay broker: the stop did not run to its end: ${(error as Error).message}`)
+        for (const s of [...connections]) {
+          try {
+            if (s.socket) s.socket.destroy()
+            else s.end()
+          } catch {}
+        }
       } finally {
         releaseState()
       }
@@ -2854,15 +2860,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** gives up the socket path, the database and the lock, each whatever became of the others */
   function releaseState() {
+    // closing a listener unlinks its path, which another broker may own by now
+    let owned = false
+    try {
+      owned = ownsSocket()
+    } catch {}
     const steps = [
+      () => (owned ? listener.close() : listener.unref()),
       () => {
-        // closing a listener unlinks its path, which another broker may own by now
-        if (ownsSocket()) {
-          listener.close()
-          try {
-            unlinkSync(socket)
-          } catch {}
-        } else listener.unref()
+        if (owned) unlinkSync(socket)
       },
       () => {
         if (socket !== join(dir, "relay.sock")) rmdirSync(dirname(socket))

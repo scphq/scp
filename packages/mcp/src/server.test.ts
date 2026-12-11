@@ -694,6 +694,39 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     }
   })
 
+  test.skipIf(native)("a call a stopping broker refuses leaves the connection's other calls to their answers", async () => {
+    let armed = false
+    let statuses = 0
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (armed && method === "whoami") {
+          armed = false
+          throw new RelayError("unauthorized", BROKER_STOPPING)
+        }
+        if (method === "status" && (params as { note?: string }).note === "sibling") {
+          statuses++
+          await Bun.sleep(100)
+        }
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const a = shim(broker, { handle: "stop-sibling", connect })
+    try {
+      await a.call("relay_whoami")
+      armed = true
+      const [sibling, refused] = await Promise.all([a.call("relay_set_status", { state: "blocked", note: "sibling" }), a.call("relay_whoami")])
+      expect(textOf(refused)).toContain("address: local/stop-sibling")
+      expect(textOf(sibling)).toContain('blocked: "sibling"')
+      expect(statuses).toBe(1)
+    } finally {
+      a.close()
+      await a.done
+    }
+  })
+
   test("status shows in the broker, bad input is an isError result, and the shim announces itself working", async () => {
     const a = shim(broker, { handle: "status-mcp" })
     try {

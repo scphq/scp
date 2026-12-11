@@ -206,6 +206,16 @@ async fn a_stopping_hub_sends_nothing_more_to_a_socket_it_already_closed() {
 }
 
 #[tokio::test]
+async fn a_stopping_hub_still_closes_a_socket_that_took_no_frame_in_the_flush_window() {
+    let (hub, _g, mut client, serving) = socket_with_queued_answers().await;
+    hub.shutdown();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (_answered, notices, code) = read_out(&mut client, serving).await;
+    assert_eq!(notices, 1);
+    assert_eq!(code, Some(scp_core::rollout::ROLLOUT_CLOSE));
+}
+
+#[tokio::test]
 async fn a_stopping_hub_cuts_a_batch_its_socket_takes_too_slowly() {
     use futures_util::StreamExt;
     let (hub, g, mut client, serving) = served_socket().await;
