@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { closeSync, openSync, statSync, truncateSync } from "node:fs"
 import { join } from "node:path"
-import { CLI_NAME, type EndpointView, RelayError, type ScopePreset, withoutLocal } from "@scp-dev/core"
+import { brokerStopping, CLI_NAME, type EndpointView, RelayError, type ScopePreset, withoutLocal } from "@scp-dev/core"
 import { type BrokerInfo, BrokerUnavailable, type HelloResult, connectBroker, privateDir, type RelayClient, relayDir } from "@scp-dev/broker"
 import {
   CODEX_THREAD,
@@ -431,13 +431,25 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
   const thread = codexShell(process.env) ? process.env.CODEX_THREAD_ID : undefined
   const lineageClaim = keys.length ? { lineage: keys, ...(thread && CODEX_THREAD.test(thread) ? { harness_session: thread } : {}) } : {}
   const dir = relayDir()
-  const client = await connectShell(dir, "the scp MCP tools (relay_*)")
+  const tool = "the scp MCP tools (relay_*)"
+  let client = await connectShell(dir, tool)
+  /** the hello; a stopping broker's refusal is a lost connection: the broker is connected to again, within the connect budget, and asked once more */
+  const greet = async (params: Parameters<RelayClient["hello"]>[0]): Promise<HelloResult> => {
+    try {
+      return await client.hello(params)
+    } catch (error) {
+      if (!brokerStopping(error)) throw error
+      client.close()
+      client = await connectShell(dir, tool)
+      return client.hello(params)
+    }
+  }
   try {
     let bound: Bound | null
     let hello: HelloResult
     if (handle) {
       bound = "as"
-      hello = await client.hello({
+      hello = await greet({
         claim: {
           handle,
           exact: true,
@@ -453,14 +465,14 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
         brief: true,
       })
     } else if (grant) {
-      hello = await client.hello({ observe: true, ...lineageClaim, ...(self.length ? { self } : {}), grant, cwd, brief: true })
+      hello = await greet({ observe: true, ...lineageClaim, ...(self.length ? { self } : {}), grant, cwd, brief: true })
       if (!hello.grant_bound) throw new RelayUsage(`the running ${CLI_NAME} broker does not check spawn-env grants: let it exit (it stops when idle) and retry`)
       bound = "lineage"
     } else if (values.human || tty) {
-      hello = await client.hello({ human: true, tty, cwd, brief: true, ...lineageClaim })
+      hello = await greet({ human: true, tty, cwd, brief: true, ...lineageClaim })
       bound = hello.endpoint?.kind === "human" ? "human" : "lineage"
     } else {
-      hello = await client.hello({ observe: true, ...lineageClaim, ...(self.length ? { self } : {}), cwd, brief: true })
+      hello = await greet({ observe: true, ...lineageClaim, ...(self.length ? { self } : {}), cwd, brief: true })
       bound = hello.endpoint ? "lineage" : null
       if (!hello.endpoint && !OBSERVE.has(verb)) {
         if (unread) throw new RelayUsage(`${CLI_NAME} ${verb}: ${PS_UNREAD}, or pass --as HANDLE or --human`)
@@ -484,7 +496,7 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
     }
   } catch (error) {
     client.close()
-    if (unread && error instanceof RelayError && error.code === "unauthorized")
+    if (unread && error instanceof RelayError && error.code === "unauthorized" && !brokerStopping(error))
       throw new RelayError(error.code, `${error.message}; ${PS_UNREAD}`, error.retryAfterS, error.detail)
     throw error
   }

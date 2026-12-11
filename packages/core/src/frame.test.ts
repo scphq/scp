@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { parseFrame } from "./protocol"
+import { BROKER_STOPPING, brokerStopping, parseFrame, RelayError } from "./protocol"
 
 const nested = (levels: number, id: number | string = 9) =>
   `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"method":"obj_create","params":{"title":${"[".repeat(levels - 2)}"x"${"]".repeat(levels - 2)}}}`
@@ -45,4 +45,13 @@ test("a text too deep for the runtime's parser is still refused under its id", (
   } finally {
     parse.mockRestore()
   }
+})
+
+test("only an unauthorized refusal with the stopping broker's exact text is its refusal", () => {
+  expect(BROKER_STOPPING).toBe("the relay broker is stopping")
+  expect(brokerStopping(new RelayError("unauthorized", BROKER_STOPPING))).toBe(true)
+  expect(brokerStopping(new RelayError("unauthorized", "the wake ticket is unknown or spent"))).toBe(false)
+  expect(brokerStopping(new RelayError("unauthorized", `${BROKER_STOPPING}.`))).toBe(false)
+  expect(brokerStopping(new RelayError("unavailable", BROKER_STOPPING))).toBe(false)
+  expect(brokerStopping(new Error(BROKER_STOPPING))).toBe(false)
 })

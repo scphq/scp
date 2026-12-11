@@ -161,6 +161,14 @@ export class RelayError extends Error {
   }
 }
 
+/** the message of the `unauthorized` refusal a stopping broker gives a pending or arriving request (SPEC section 5.1) */
+export const BROKER_STOPPING = "the relay broker is stopping"
+
+/** whether `error` is that refusal: the connection is going, not the endpoint, session, claim or grant, so a client reconnects */
+export function brokerStopping(error: unknown): boolean {
+  return error instanceof RelayError && error.code === "unauthorized" && error.message === BROKER_STOPPING
+}
+
 /** how deep a request's JSON may nest, each array or object one level (SPEC 5.2) */
 export const JSON_DEPTH_MAX = 127
 

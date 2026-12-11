@@ -35,6 +35,7 @@ import { connect as connectSocket } from "node:net"
 import { isAbsolute } from "node:path"
 import {
   type AskResult,
+  brokerStopping,
   type Claim,
   CLI_NAME,
   deliveryText,
@@ -302,7 +303,8 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
 
   /**
    * a claim's hello. A wake ticket is good once: the shim drops it once a claim took it, or the broker refused it (spent, or its endpoint no
-   * longer hibernated, as when a revived session's shim restarts) and the claim went on without it
+   * longer hibernated, as when a revived session's shim restarts) and the claim went on without it. A stopping broker's refusal is a lost
+   * connection: the ticket stays for the next one
    */
   async function claimHello(next: RelayClient, claim: Claim): Promise<HelloResult> {
     const cwd = { ...(instance === undefined ? {} : { instance }), ...(claim.cwd === undefined ? {} : { cwd: claim.cwd }) }
@@ -318,7 +320,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       spend()
       return hello
     } catch (error) {
-      if (!(error instanceof RelayError) || error.code !== "unauthorized") throw error
+      if (!(error instanceof RelayError) || error.code !== "unauthorized" || brokerStopping(error)) throw error
       log(`${CLI_NAME} mcp: the wake ticket was refused (${error.message}); claiming without it`)
     }
     spend()
@@ -398,13 +400,13 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     return connecting
   }
 
-  /** a broker call; a dropped connection is reopened (resume, else the same claim) and the call tried once more */
+  /** a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call tried once more */
   async function call<T>(method: string, params: object = {}): Promise<T> {
     const first = await ensure()
     try {
       return await first.request<T>(method, params)
     } catch (error) {
-      if (error instanceof RelayError || stopped) throw error
+      if ((error instanceof RelayError && !brokerStopping(error)) || stopped) throw error
       if (client === first) {
         client = undefined
         first.close()
@@ -751,7 +753,8 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       return await tool(String(name), args as Json)
     } catch (error) {
       if (error instanceof ToolInputError) return text(`invalid_params: ${error.message}`, true)
-      if (error instanceof RelayError) return text(`${error.code}: ${error.message}${error.retryAfterS ? ` (retry in ${error.retryAfterS} s)` : ""}`, true)
+      if (error instanceof RelayError && !brokerStopping(error))
+        return text(`${error.code}: ${error.message}${error.retryAfterS ? ` (retry in ${error.retryAfterS} s)` : ""}`, true)
       return text(`unavailable: the relay broker cannot be reached (${error instanceof Error ? error.message : String(error)})`, true)
     }
   }
@@ -933,9 +936,12 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
 
 const RETRY_MAX_MS = 300_000
 
-/** the channel poll's pause after its `failures`-th failure in a row: a refusal (a refused claim or grant) doubles up to RETRY_MAX_MS */
+/**
+ * the channel poll's pause after its `failures`-th failure in a row: a refusal (a refused claim or grant) doubles up to RETRY_MAX_MS; a
+ * stopping broker's refusal is a lost connection
+ */
 export function channelRetryMs(error: unknown, failures: number): number {
-  if (!(error instanceof RelayError)) return 1000
+  if (!(error instanceof RelayError) || brokerStopping(error)) return 1000
   if (error.code !== "unauthorized") return 5000
   return Math.min(5000 * 2 ** Math.min(failures, 16), RETRY_MAX_MS)
 }
