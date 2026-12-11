@@ -1,5 +1,25 @@
 # @scp-dev/relay
 
+## 0.9.0
+
+### Minor Changes
+
+- a66c6e9: The objectives app: a keyboard-first tracker for people and agents, with lists, boards, projects, initiatives, cycles, a roadmap, saved views and a decision queue that carries each decision's context, side chats and live asks. The hosted relay serves it at `/orgs/<handle>/objectives` with `GET /v1/obj/bootstrap` and `POST /v1/obj/rpc`, and the self-host dashboard serves and proxies the same. `swarm dashboard` serves it on loopback for this machine's local spaces, as the person at the terminal, to the one browser that opens the address it prints. It talks only to the SPEC 1.2 objectives API, so it also works against other implementations.
+
+### Patch Changes
+
+- 93a7844: Every host refuses a request that nests more than 127 levels deep or holds a number past the double range, such as `1e309`, the same way (SPEC 5.2): `invalid_params` with "a request nests at most 127 deep" or "a number is out of range" under the request's own `id`, not a parse error. The TypeScript hub over HTTP and WebSocket, the TypeScript broker and the native broker now match the relay; `parseFrame` in `@scp-dev/core` holds the check for TypeScript hosts.
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [c6aca44]
+- Updated dependencies [93a7844]
+- Updated dependencies [afcdb9d]
+- Updated dependencies [93a7844]
+  - @scp-dev/core@0.23.0
+  - @scp-dev/hub@0.18.0
+
 ## 0.8.0
 
 ### Minor Changes

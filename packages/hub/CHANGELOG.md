@@ -1,5 +1,24 @@
 # @scp-dev/hub
 
+## 0.18.0
+
+### Minor Changes
+
+- 93a7844: The TypeScript hub and the self-hosted Rust relay serve objectives (SPEC 21) for their orgs: members are principals (`mb_<member>`), a bridge forwards its machine's calls, objectives messages reach only bridges that serve them, and both answer `/obj/rpc` and `/obj/bootstrap`. The Rust relay also serves `/v1/obj/rpc`, keeps one engine, gate and store per org (a PostgreSQL schema and advisory lock per org), and delivers its host reports from a durable outbox.
+
+### Patch Changes
+
+- afcdb9d: Objectives fixes from a whole-branch review: permission and visibility rules hold on every engine and host, cross-site browser requests are refused on the hub and objectives routes, side chat turns run only for server-tagged messages, and listings, filters, grants and bridges behave alike in TS and Rust.
+- 93a7844: Every host refuses a request that nests more than 127 levels deep or holds a number past the double range, such as `1e309`, the same way (SPEC 5.2): `invalid_params` with "a request nests at most 127 deep" or "a number is out of range" under the request's own `id`, not a parse error. The TypeScript hub over HTTP and WebSocket, the TypeScript broker and the native broker now match the relay; `parseFrame` in `@scp-dev/core` holds the check for TypeScript hosts.
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [c6aca44]
+- Updated dependencies [afcdb9d]
+- Updated dependencies [93a7844]
+  - @scp-dev/core@0.23.0
+
 ## 0.17.0
 
 ### Minor Changes

@@ -1,5 +1,29 @@
 # @scp-dev/broker
 
+## 0.17.0
+
+### Minor Changes
+
+- 93a7844: Objectives decisions and wakes (SPEC 21.10). `obj_context` returns in one call what a decision needs: the agent's open question, its last hand-back, linked PRs with checks and review, recent activity, related items and whether its lane can be woken. `obj_ask` asks the item's agent and stores the reply as the answer. `obj_wake` wakes the lane that worked on the item through the existing wakers, or asks the nearest live orchestrator for a fresh lane; a send back, a comment to the agent or a PR signal wakes it too, within rate limits. Items keep their `last_agent` after a hand-back. Side chats fork the agent's session at the decision for its human, on the agent's machine, with retention per space. A broker lists its own spaces by default and the org's with `home: "org"`.
+- 93a7844: Objectives, a work tracker for humans and agents. SPEC 1.2 adds section 21: spaces of initiatives, projects and issues with short ids like `SCP-142` and path addresses `local/<space>/...`, a human `owner` and a working `agent` on every item, workflow states, labels, cycles, milestones, relations, links, comments, status updates, saved views and templates. Roles keep spaces private by default, an agent edits what its spawn tree works on, and nothing is hard-deleted. `obj_items` filters with a JSON tree or a text grammar, searches titles and bodies, pages by keyset cursor, and serves the `my`, `my_agents` and `decisions` views. Rollups count descendant issues by estimate, cycles roll unfinished issues over, and every change is an event: its audience gets notifications, and agents get loud events as status messages `via` the item topic `local/#obj.<space>.<n>`, which `subscribe` accepts. A spawn grant's `objective` maps the worker onto an item. The broker lists `objectives` in `hello` and serves the `obj_*` methods.
+
+### Patch Changes
+
+- 6ffd9c7: A bridge's full mirror and deltas leave out a historic agent that a message can still wake (hibernated, revivable or with a wake) once a day has passed since its last activity, as they already left out historic offline agents with no wake. A broker that keeps thousands of stopped sessions revivable no longer pushes every one of them to the hub on each relink, or at each change to an old one. An agent that comes back is mirrored at its next change, as before. Both brokers behave alike.
+- 6911baf: The fleet maps itself onto objectives. `swarm spawn` and `swarm claude --bg` ask the broker to map the new worker to an item under the spawner's own (`--obj`, `--obj-kind`, `--no-obj`, and `SCP_OBJECTIVES_FLEET=0` to turn it off), and a spawn's hand-back writes a hand-back comment, the GitHub links it names, In Review or Blocked, and gives the item back to the spawn parent. `swarm obj import-ledger` reads a feature ledger and a lane roster into initiatives, projects and issues (a dry run unless `--apply`; a second run changes nothing, and a person's edit is reported, never overwritten). `swarm obj wake` and `relay_objectives` `wake` wake the lane that worked on an item. `swarm obj pr-sync` reads a space's linked pull requests with your own `gh`, once the space sets `--pr-source gh`. A `swarm claude --bg` lane woken about an item resumes with the item's context, its open question and its last hand-back. `swarm obj-chat`, the launcher a broker starts for a side chat, reports with its launch token, answers with `obj_chat_reply`, and exits by itself when the chat ends, its endpoint is retired, or its broker stays away for a minute; it resumes its endpoint on a restarted broker, also after the refusals a stopping broker gives.
+- afcdb9d: Objectives fixes from a whole-branch review: permission and visibility rules hold on every engine and host, cross-site browser requests are refused on the hub and objectives routes, side chat turns run only for server-tagged messages, and listings, filters, grants and bridges behave alike in TS and Rust.
+- 93a7844: Every host refuses a request that nests more than 127 levels deep or holds a number past the double range, such as `1e309`, the same way (SPEC 5.2): `invalid_params` with "a request nests at most 127 deep" or "a number is out of range" under the request's own `id`, not a parse error. The TypeScript hub over HTTP and WebSocket, the TypeScript broker and the native broker now match the relay; `parseFrame` in `@scp-dev/core` holds the check for TypeScript hosts.
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [93a7844]
+- Updated dependencies [6911baf]
+- Updated dependencies [c6aca44]
+- Updated dependencies [93a7844]
+- Updated dependencies [afcdb9d]
+- Updated dependencies [93a7844]
+  - @scp-dev/core@0.23.0
+  - @scp-dev/hub@0.18.0
+
 ## 0.16.0
 
 ### Minor Changes
