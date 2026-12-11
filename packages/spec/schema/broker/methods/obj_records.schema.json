@@ -49,6 +49,9 @@
         "limit": {
           "type": "integer"
         },
+        "removed": {
+          "const": true
+        },
         "home": {
           "enum": [
             "local",
@@ -82,6 +85,9 @@
         },
         "principals": {
           "$ref": "../types.schema.json#/$defs/ObjPrincipals"
+        },
+        "removed": {
+          "const": true
         }
       },
       "required": [

@@ -19,6 +19,7 @@ import { BrokerTarget } from "../broker/target";
 import { BrokerWire } from "../broker/wire";
 import { objProviderSecret, objProviderUrl, objTargets, objToken, objUrl } from "../environment";
 import { externalCases } from "./external-cases";
+import { removedCases } from "./removed-cases";
 import { startReferenceProvider } from "./reference-provider";
 
 setDefaultTimeout(30_000);
@@ -126,6 +127,20 @@ for (const target of targets) {
         s.address,
       );
     });
+
+    for (const removed of removedCases)
+      test(removed.name, async () => {
+        const c = await connect(target);
+        const s = await space(c);
+        await removed.run(
+          (method, params) =>
+            c.call(method, params).then(
+              (result) => ({ result }),
+              (error: { code?: string }) => ({ code: String(error.code) }),
+            ),
+          s.address,
+        );
+      });
 
     test("a timestamp parameter needs an RFC 3339 offset", async () => {
       const c = await connect(target);

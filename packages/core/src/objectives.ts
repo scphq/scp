@@ -3133,6 +3133,10 @@ export class Objectives {
   private records(ctx: Ctx, p: Params): unknown {
     const type = p.type as ObjRecordType
     if (!RECORD_TYPES.has(type)) throw new RelayError("invalid_params", `type is ${[...RECORD_TYPES].join(", ")}`)
+    const removed = p.removed !== undefined
+    if (removed && (p.removed !== true || (type !== "link" && type !== "relation")))
+      throw new RelayError("invalid_params", "removed is true, with type link or relation")
+    const gone = (r: { removed_at: number | null }): Params => (r.removed_at === null ? {} : { removed_at: iso(r.removed_at) })
     const limit = p.limit === undefined ? Math.min(50, this.limits.objPageMax) : Number(p.limit)
     if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.objPageMax)
       throw new RelayError("invalid_params", `limit is 1 to ${this.limits.objPageMax}`)
@@ -3181,9 +3185,9 @@ export class Objectives {
       }
       if (type === "relation") {
         const seen = JSON.stringify(this.visibleSpaces(ctx.caller, true).map((v) => v.space.id))
-        const rows = this.sql.all<Parameters<Objectives["relationView"]>[0]>(
+        const rows = this.sql.all<Parameters<Objectives["relationView"]>[0] & { removed_at: number | null }>(
           `SELECT r.* FROM obj_relations r JOIN obj_items o ON o.id = CASE WHEN r.src = ? THEN r.dst ELSE r.src END
-           WHERE (r.src = ? OR r.dst = ?) AND r.removed_at IS NULL AND o.space IN (SELECT value FROM json_each(?))
+           WHERE (r.src = ? OR r.dst = ?)${removed ? "" : " AND r.removed_at IS NULL"} AND o.space IN (SELECT value FROM json_each(?))
            ${keyset.replaceAll("created_at", "r.created_at").replaceAll("id >", "r.id >")} ORDER BY r.created_at, r.id LIMIT ?`,
           item.id,
           item.id,
@@ -3196,15 +3200,16 @@ export class Objectives {
         for (const r of list) principals.add(r.created_by)
         return {
           records: this.withExternal(
-            list.map((r) => this.relationView(r, item.id) as Params & { id: string }),
+            list.map((r) => ({ ...this.relationView(r, item.id), ...gone(r) }) as Params & { id: string }),
             "relation",
           ),
           cursor,
           principals: this.principalMap(principals),
+          ...(removed ? { removed: true } : {}),
         }
       }
-      const rows = this.sql.all<Parameters<Objectives["linkView"]>[0]>(
-        `SELECT * FROM obj_links WHERE item = ? AND removed_at IS NULL ${keyset} ORDER BY created_at, id LIMIT ?`,
+      const rows = this.sql.all<Parameters<Objectives["linkView"]>[0] & { removed_at: number | null }>(
+        `SELECT * FROM obj_links WHERE item = ?${removed ? "" : " AND removed_at IS NULL"} ${keyset} ORDER BY created_at, id LIMIT ?`,
         item.id,
         ...keyArgs,
         limit + 1,
@@ -3213,11 +3218,12 @@ export class Objectives {
       for (const r of list) principals.add(r.created_by)
       return {
         records: this.withExternal(
-          list.map((r) => this.linkView(r) as Params & { id: string }),
+          list.map((r) => ({ ...this.linkView(r), ...gone(r) }) as Params & { id: string }),
           "link",
         ),
         cursor,
         principals: this.principalMap(principals),
+        ...(removed ? { removed: true } : {}),
       }
     }
     let rows: RecordRow[]

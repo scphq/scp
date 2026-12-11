@@ -4,6 +4,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { waitFor } from "../targets";
 import { externalCases } from "../objectives/external-cases";
+import { removedCases } from "../objectives/removed-cases";
 import { type BrokerFixture, brokerSuite, test } from "./suite";
 import { type BrokerWire, refusal, WireError } from "./wire";
 
@@ -72,6 +73,23 @@ brokerSuite("broker objectives", (start) => {
       "local/scp",
     );
   });
+
+  for (const removed of removedCases)
+    test(removed.name, async () => {
+      const broker = await start();
+      const { human } = await setup(broker);
+      await removed.run(
+        (method, params, invalid) =>
+          human.request(method, params, { unchecked: invalid === true }).then(
+            (result) => ({ result }),
+            (error) => {
+              if (error instanceof WireError) return { code: String(error.code) };
+              throw error;
+            },
+          ),
+        "local/scp",
+      );
+    });
 
   test("a private space is not_found to an agent outside it, and a tree member's spawned workers inherit its role", async () => {
     const broker = await start();

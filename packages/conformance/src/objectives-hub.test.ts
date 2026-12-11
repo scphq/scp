@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { enabled, ProcessTarget, type Target, targetNames } from "./targets";
 import { externalCases } from "./objectives/external-cases";
+import { removedCases } from "./objectives/removed-cases";
 import { Wire } from "./wire";
 
 /** the hubs that serve objectives */
@@ -117,4 +118,16 @@ describe.each(targetNames)("%s hub objectives", (name) => {
       }, `${account}/ext`);
     });
   });
+
+  for (const removed of removedCases)
+    test(removed.name, async () => {
+      await fixture(target, async ({ account, bridge }) => {
+        const a = await bridge("a", [human]);
+        await obj(a, "", "obj_space_create", { slug: "gone", key: "GONE" });
+        await removed.run(async (method, params) => {
+          const frame = (await a.call("obj_forward", { from: "", method, params })) as { result?: unknown; error?: { data?: { code?: string } } };
+          return frame.error ? { code: frame.error.data?.code ?? "unknown" } : { result: frame.result };
+        }, `${account}/gone`);
+      });
+    });
 });

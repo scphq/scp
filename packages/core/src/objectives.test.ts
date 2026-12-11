@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite"
 import { expect, spyOn, test } from "bun:test"
+import { ObjectivesClient } from "./obj-client"
 import type { ObjCaller, ObjItemView, ObjPrincipalView } from "./obj-types"
 import { cut, encodeCursor, parseObjQuery, rankAfter, rankBetween, todayIn } from "./obj-query"
 import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
@@ -2674,4 +2675,125 @@ test("a relative filter date is measured from the host's clock, not the machine'
     w.call(w.human, "obj_items", { space: "scp", filter: { field: "due", op: "eq", value } }).items.map((i: { id: string }) => i.id)
   expect(ids("+1d")).toEqual([item.id])
   expect(ids("today")).toEqual([])
+})
+
+test("obj_records removed: true adds an item's removed links, each with removed_at and its entries", () => {
+  const { w } = seeded()
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "i" })
+  const link = (n: number, external?: Record<string, unknown>) => {
+    w.clock.now += 1
+    return w.call(w.human, "obj_put", { type: "link", item: i.id, url: `https://x.test/${n}`, ...(external ? { external } : {}) })
+  }
+  const first = link(1)
+  const gone = link(2, { tracker: { id: "att-2" } })
+  const last = link(3)
+  w.clock.now += 1000
+  const removedAt = new Date(w.clock.now).toISOString()
+  w.call(w.human, "obj_rm", { type: "link", id: gone.id })
+
+  const plain = w.call(w.human, "obj_records", { type: "link", item: i.id })
+  expect(plain.records).toEqual([first, last])
+  expect(Object.keys(plain)).toEqual(["records", "cursor", "principals"])
+
+  const all = w.call(w.human, "obj_records", { type: "link", item: i.id, removed: true })
+  expect(all.records).toEqual([first, { ...gone, removed_at: removedAt }, last])
+  expect(all.removed).toBe(true)
+  expect("removed_at" in all.records[0]).toBe(false)
+
+  const ids: string[] = []
+  let cursor: string | null = null
+  do {
+    const page = w.call(w.human, "obj_records", { type: "link", item: i.id, removed: true, limit: 1, ...(cursor ? { cursor } : {}) })
+    expect(page.records).toHaveLength(1)
+    ids.push(page.records[0].id)
+    cursor = page.cursor
+  } while (cursor)
+  expect(ids).toEqual([first.id, gone.id, last.id])
+
+  w.call(w.human, "obj_put", { type: "link", id: gone.id, external: { tracker: { id: "att-9", synced_version: "7" } } })
+  const after = w.call(w.human, "obj_records", { type: "link", item: i.id, removed: true }).records[1]
+  expect(after).toMatchObject({ id: gone.id, removed_at: removedAt, external: { tracker: { id: "att-9", synced_version: "7" } } })
+  expect(w.call(w.human, "obj_records", { type: "link", item: i.id }).records).toEqual([first, last])
+
+  w.call(w.human, "obj_put", { type: "link", item: i.id, url: "https://x.test/2" })
+  const restored = w.call(w.human, "obj_records", { type: "link", item: i.id, removed: true }).records[1]
+  expect(restored.id).toBe(gone.id)
+  expect("removed_at" in restored).toBe(false)
+})
+
+test("obj_records removed: true lists a removed relation from either end, and hides one whose other end the caller cannot see", () => {
+  const { w } = seeded()
+  w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV" })
+  const member = w.agent("ep_a")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_a", role: "member" })
+  const a = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "a" })
+  const b = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "b" })
+  const c = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "c" })
+  const hidden = w.call(w.human, "obj_create", { space: "priv", kind: "issue", title: "h" })
+  const blocks = w.call(w.human, "obj_put", { type: "relation", item: a.id, relation: "blocks", to: b.id, external: { tracker: { id: "rel-1" } } })
+  w.clock.now += 1
+  const related = w.call(w.human, "obj_put", { type: "relation", item: a.id, relation: "related", to: c.id })
+  w.clock.now += 1
+  const secret = w.call(w.human, "obj_put", { type: "relation", item: a.id, relation: "related", to: hidden.id })
+  w.clock.now += 1000
+  const removedAt = new Date(w.clock.now).toISOString()
+  w.call(w.human, "obj_rm", { type: "relation", id: blocks.id })
+  w.call(w.human, "obj_rm", { type: "relation", id: secret.id })
+
+  expect(w.call(w.human, "obj_records", { type: "relation", item: a.id }).records).toEqual([related])
+  expect(w.call(w.human, "obj_records", { type: "relation", item: b.id }).records).toEqual([])
+
+  const fromA = w.call(w.human, "obj_records", { type: "relation", item: a.id, removed: true })
+  expect(fromA.removed).toBe(true)
+  expect(fromA.records).toEqual([{ ...blocks, removed_at: removedAt }, related, { ...secret, removed_at: removedAt }])
+  const fromB = w.call(w.human, "obj_records", { type: "relation", item: b.id, removed: true })
+  expect(fromB.records).toEqual([{ ...blocks, relation: "blocked_by", removed_at: removedAt }])
+  expect(fromB.records[0].external).toEqual({ tracker: { id: "rel-1" } })
+
+  expect(w.call(member, "obj_records", { type: "relation", item: a.id, removed: true }).records.map((r: { id: string }) => r.id)).toEqual([
+    blocks.id,
+    related.id,
+  ])
+
+  w.call(w.human, "obj_put", { type: "relation", id: blocks.id, external: { tracker: { id: "rel-2" } } })
+  expect(w.call(w.human, "obj_records", { type: "relation", item: b.id, removed: true }).records[0]).toMatchObject({
+    id: blocks.id,
+    removed_at: removedAt,
+    external: { tracker: { id: "rel-2" } },
+  })
+})
+
+test("obj_records refuses removed for any value but true and any type but link and relation", () => {
+  const { w } = seeded()
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "p" })
+  for (const removed of [false, null, 1, "true", {}])
+    for (const type of ["link", "relation"])
+      expect(() => w.call(w.human, "obj_records", { type, item: i.id, removed })).toThrow("removed is true, with type link or relation")
+  for (const type of ["comment", "milestone", "update"])
+    expect(err(() => w.call(w.human, "obj_records", { type, item: i.id, removed: true }))).toBe("invalid_params")
+  for (const type of ["state", "label", "cycle", "view", "template"])
+    expect(err(() => w.call(w.human, "obj_records", { type, space: "scp", removed: true }))).toBe("invalid_params")
+  expect(err(() => w.call(w.human, "obj_records", { type: "link", item: "SCP-404", removed: false }))).toBe("invalid_params")
+})
+
+test("the client's records sends removed only when asked and answers the server's marker", async () => {
+  const { w } = seeded()
+  const sent: Record<string, unknown>[] = []
+  const client = new ObjectivesClient(async (method, params) => {
+    sent.push(params)
+    return w.call(w.human, method, params)
+  })
+  const i = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "i" })
+  const link = w.call(w.human, "obj_put", { type: "link", item: i.id, url: "https://x.test/1" })
+  w.call(w.human, "obj_rm", { type: "link", id: link.id })
+  expect((await client.records("link", { item: i.id })).records).toEqual([])
+  expect((await client.records("link", { item: i.id }, { removed: false, limit: 5 })).removed).toBeUndefined()
+  const page = await client.records("link", { item: i.id }, { removed: true })
+  expect(page.removed).toBe(true)
+  expect(page.records.map((r) => r.id)).toEqual([link.id])
+  expect(sent).toEqual([
+    { type: "link", item: i.id },
+    { type: "link", item: i.id, limit: 5 },
+    { type: "link", item: i.id, removed: true },
+  ])
 })

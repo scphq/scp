@@ -530,6 +530,9 @@ pub struct RecordsPage<T = ObjRecord> {
     pub records: Vec<T>,
     pub cursor: Option<String>,
     pub principals: ObjPrincipals,
+    /// the server listed removed records too; false from a server that predates [`Page::removed`]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -543,6 +546,8 @@ pub struct RecordContainer {
 pub struct Page {
     pub cursor: Option<Option<String>>,
     pub limit: Option<u64>,
+    /// also list an item's removed links or relations, each with `removed_at`
+    pub removed: bool,
 }
 
 wire_enum!(ObjCommentKind, OBJ_COMMENT_KINDS {
@@ -1039,6 +1044,9 @@ impl<T: ObjTransport> ObjectivesClient<T> {
         }
         if let Some(limit) = page.limit {
             params.insert("limit".into(), limit.into());
+        }
+        if page.removed {
+            params.insert("removed".into(), true.into());
         }
         self.call("obj_records", params).await
     }

@@ -59,6 +59,13 @@ impl ObjTransport for Fixture {
                 json!({"messages": [{"seq": 1, "from": "chat", "by": "ep_chat", "text": "hi", "at": "2026-12-09T12:00:00.000Z"}], "next": 2, "state": "running"}),
             ),
             "obj_chats" => Ok(json!({"chats": [{"id": "cht_1"}]})),
+            "removed_links" => Ok(json!({
+                "records": [{"id": "lnk_1", "removed_at": "2026-12-09T12:00:01.000Z", "external": {}}],
+                "cursor": null,
+                "principals": {},
+                "removed": true
+            })),
+            "older_links" => Ok(json!({"records": [], "cursor": null, "principals": {}})),
             "obj_chat_start" | "obj_chat_end" => Ok(json!({"id": "cht_1", "state": "starting"})),
             key => self
                 .views
@@ -251,6 +258,7 @@ async fn every_method_decodes_the_reference_engine_answers() {
             &Page {
                 cursor: Some(None),
                 limit: Some(5),
+                removed: false,
             },
         )
         .await;
@@ -258,6 +266,36 @@ async fn every_method_decodes_the_reference_engine_answers() {
     assert_eq!(
         f.last().1,
         json!({"type": "comment", "space": null, "cursor": null, "limit": 5})
+    );
+
+    let on_item = RecordContainer {
+        space: None,
+        item: Some(item.id.clone()),
+    };
+    let with_removed = Page {
+        removed: true,
+        ..Page::default()
+    };
+    f.answering("removed_links");
+    let links = c
+        .records::<Value>(ObjRecordType::Link, &on_item, &with_removed)
+        .await
+        .unwrap();
+    assert!(links.removed);
+    assert_eq!(links.records[0]["removed_at"], "2026-12-09T12:00:01.000Z");
+    assert_eq!(
+        f.last().1,
+        json!({"type": "link", "item": item.id, "removed": true})
+    );
+    f.answering("older_links");
+    let older = c
+        .records::<Value>(ObjRecordType::Link, &on_item, &with_removed)
+        .await
+        .unwrap();
+    assert!(!older.removed);
+    assert_eq!(
+        serde_json::to_value(&older).unwrap(),
+        json!({"records": [], "cursor": null, "principals": {}})
     );
 
     f.answering("comment");
