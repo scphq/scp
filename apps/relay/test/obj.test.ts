@@ -139,6 +139,24 @@ describe("objectives on the hosted relay", () => {
     expect(refused.headers.get("access-control-allow-origin")).toBe("https://app.example.test");
   });
 
+  test("a call right after a refused POST, whose body the relay never read, still gets through", async () => {
+    const { csrf, cookie } = await member("obj-refused@example.com", "objrefused");
+    const post = (headers: Record<string, string>) =>
+      relay.fetch("/v1/obj/rpc?org=objrefused", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json", origin: relay.origin, ...headers },
+        body: "[]",
+      });
+    for (let i = 0; i < 100; i++) {
+      const refused = await post({});
+      const ok = await post({ "x-csrf-token": csrf });
+      expect(refused.status).toBe(403);
+      expect(((await refused.json()) as { error: string }).error).toBe("bad_csrf");
+      expect(ok.status).toBe(200);
+      expect(((await ok.json()) as { body: unknown }).body).toEqual([]);
+    }
+  });
+
   test("another org's objectives are not found, and signed-out calls are refused", async () => {
     const { cookie } = await member("obj-three@example.com", "objthree");
     expect((await relay.fetch("/v1/obj/bootstrap?org=objtwo", { headers: { cookie } })).status).toBe(404);

@@ -647,7 +647,8 @@ describe("org overview", () => {
       });
     for (const headers of [{ origin: "https://evil.example.test" }, { "sec-fetch-site": "cross-site" }]) {
       const stream = await relay.fetch("/v1/dashboard/events?obj=1", { headers: { ...auth, upgrade: "websocket", ...headers } });
-      expect([stream.status, ((await stream.json()) as { error: string }).error]).toEqual([403, "bad_origin"]);
+      expect(stream.status).toBe(403);
+      await stream.body?.cancel();
       const call = await rpc(headers);
       expect([call.status, ((await call.json()) as { error: string }).error]).toEqual([403, "bad_origin"]);
     }

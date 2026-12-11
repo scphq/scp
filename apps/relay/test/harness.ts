@@ -124,6 +124,9 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
       // Bun's fetch skips the undici dispatcher that sets this, so the Worker would see the loopback URL
       const headers = new Headers(init.headers as ConstructorParameters<typeof Headers>[0]);
       headers.set("MF-Original-URL", origin + path);
+      // workerd closes a connection, without saying so, after a response that left the request body unread; a pooled
+      // socket can be picked for the next request before that close lands, and the request then fails with ECONNRESET
+      if (!headers.has("upgrade")) headers.set("connection", "close");
       return mf.dispatchFetch(origin + path, { redirect: "manual", ...init, headers } as never) as unknown as Promise<Response>;
     },
     async mailTo(to, since = 0) {
