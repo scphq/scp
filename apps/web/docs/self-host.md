@@ -37,12 +37,18 @@ without it, the relay uses its bound HTTP address.
 
 ### Scaling the Rust relay
 
-For live updates to objectives, run **one relay process per store** with SQLite or PostgreSQL.
-To scale across processes, route each org (account) to a single process. Keep that org's writes,
-broker connections, dashboard event streams and background work on the same process.
+Objectives are on by default. While they're on, run **one relay process per store** (SQLite or
+PostgreSQL). Every process sharing a store handles expired asks, idle side chats, held messages and
+machine wakes for every org, but each sends live updates about its changes only to its own
+subscribers, so subscribers on another process can miss changes.
 
-Splitting an org across processes is unsupported for live objectives delivery. Each process publishes
-updates only to its own subscribers, so subscribers can miss changes or see them out of order.
+For messaging only, several processes can share a store if you start each with
+`scp-relay serve --no-objectives`. Short-lived admin commands such as `scp-relay token revoke` and
+`scp-relay holds release` can write to the same store while the relay runs, even with objectives on.
+
+To serve more orgs than one process can handle, run several relays, each with its own store.
+Route each org to the relay whose store holds it. Cross-account contacts and messages between orgs
+require both orgs to be in the same store.
 
 ### On a tailnet
 
