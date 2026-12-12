@@ -1,4 +1,4 @@
-import type { ObjCategory, ObjReviewPolicy, ObjRole, ObjState } from "./obj-types"
+import type { ObjCategory, ObjEvent, ObjReview, ObjReviewPolicy, ObjRole, ObjSpaceSettings, ObjState } from "./obj-types"
 import type { ObjHost } from "./objectives"
 import { RelayError } from "./protocol"
 import { sha256Hex } from "./sha256"
@@ -21,11 +21,19 @@ function urlOrder(a: MaterialLink, b: MaterialLink): number {
   return a.url.length - b.url.length
 }
 
+function reviewHead({ kind, meta }: Pick<MaterialLink, "kind" | "meta">): string | null {
+  return kind === "pr" && typeof meta.sha === "string" && meta.sha ? meta.sha : null
+}
+
+export function linkChangesMaterial(before: Pick<MaterialLink, "kind" | "meta"> | null, after: Pick<MaterialLink, "kind" | "meta">): boolean {
+  return !before || reviewHead(before) !== reviewHead(after)
+}
+
 export function reviewMaterial(item: { title: string; body: string; child_epoch: number }, links: MaterialLink[]): string {
   const heads = links
     .slice()
     .sort(urlOrder)
-    .map(({ url, kind, meta }) => [url, kind === "pr" && typeof meta.sha === "string" && meta.sha ? meta.sha : null])
+    .map((link) => [link.url, reviewHead(link)])
   return sha256Hex(JSON.stringify(["review-v1", item.title, item.body, heads, String(item.child_epoch)]))
 }
 
@@ -100,6 +108,17 @@ export function sendBackState(states: ObjState[]): string | null {
   return started.sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0]?.id ?? null
 }
 
+export function sendBackPatch(kind: string, states: ObjState[]) {
+  if (kind !== "issue") return { status: "in_progress" }
+  const state = sendBackState(states)
+  return state ? { state } : null
+}
+
+export function lifecycleDismissal(archived: boolean, category: ObjCategory): ObjReview["dismissal"] {
+  if (archived) return "space_archived"
+  return category === "canceled" ? "canceled" : null
+}
+
 export function requireApproval(
   policy: ObjReviewPolicy | undefined,
   before: { state_cat: ObjCategory; archived_at: number | null } | null,
@@ -128,4 +147,98 @@ export function reviewPolicy(value: unknown): ObjReviewPolicy {
   if (typeof p.default_reviewer !== "string" || !p.default_reviewer.trim() || p.default_reviewer.trim().startsWith("contact:"))
     throw new RelayError("invalid_params", "default_reviewer names one home principal")
   return { mode: "required", reviewer, default_reviewer: p.default_reviewer.trim() }
+}
+
+export function checkReviewDefaults(settings: ObjSpaceSettings, states: ObjState[]): void {
+  if (settings.review?.mode !== "required") return
+  if (states.some((s) => s.category === "completed" && (s.id === settings.default_state || s.id === settings.triage_state)))
+    throw new RelayError("invalid_params", "default and triage states cannot be completed under required review")
+}
+
+type Lifecycle = { state_cat: ObjCategory; archived_at: number | null }
+
+export function protectCompleted(policy: ObjReviewPolicy | undefined, item: Lifecycle, material: boolean): void {
+  if (policy?.mode === "required" && item.state_cat === "completed" && material)
+    throw new RelayError("scope_refused", "Reopen before changing reviewed work", undefined, { reason: "reopen_first" })
+}
+
+export function checkReviewWrite(policy: ObjReviewPolicy | undefined, before: Lifecycle | null, after: Lifecycle, patch: Record<string, unknown>): void {
+  if (policy?.mode !== "required") return
+  if (after.archived_at !== null && after.state_cat !== "completed" && after.state_cat !== "canceled")
+    throw new RelayError("scope_refused", "Close or cancel before archiving", undefined, { reason: "close_first" })
+  if (before && ("state" in patch || "status" in patch) && ("external" in patch || "ext_key" in patch))
+    throw new RelayError("invalid_params", "sync external fields separately from state or status")
+}
+
+export function reviewChildAdded(before: Lifecycle & { parent: string | null }, after: Lifecycle & { parent: string | null }): boolean {
+  const closed = (item: Lifecycle) => item.state_cat === "completed" || item.state_cat === "canceled"
+  return after.parent !== before.parent || (before.archived_at !== null && after.archived_at === null) || (closed(before) && !closed(after))
+}
+
+export type RoundEvent = Pick<ObjReview, "id" | "state" | "used_version" | "dismissal" | "requested_by" | "reviewer">
+
+export function reviewEvent(before: RoundEvent | null, after: RoundEvent) {
+  const side = ({ id, state, used_version, dismissal }: RoundEvent) => ({ id, state, used_version, dismissal })
+  const summaries = {
+    requested: "Independent review requested",
+    approved: "Independent review approved",
+    changes_requested: "Independent review requested changes",
+    dismissed: "Independent review dismissed",
+  }
+  const used = after.used_version !== null
+  const assigned = after.state === "requested"
+  const verdict = !used && (after.state === "approved" || after.state === "changes_requested")
+  return {
+    changes: { review: { from: before && side(before), to: side(after) } },
+    summary: used ? "Independent review approval used" : summaries[after.state],
+    reviewer: after.reviewer,
+    requester: after.requested_by,
+    assigned,
+    status: assigned ? after.reviewer : verdict ? after.requested_by : null,
+  }
+}
+
+export type HandbackOp = { method: string; params: Record<string, unknown>; result: Record<string, unknown>; events: ObjEvent[] }
+
+export function requestOnHandback(ops: HandbackOp[], release: Record<string, unknown>) {
+  if ((release.to ?? "parent") !== "parent") return null
+  const move = ops.at(-1)
+  if (move?.method !== "obj_update" || move.result.kind !== "issue" || move.result.archived_at !== null) return null
+  const item = move.result.id
+  const change = move.events.find((e) => e.item === item && e.type === "state")?.changes?.state
+  if (change?.to !== "in_review" || typeof item !== "string") return null
+  for (let i = ops.length - 2; i >= 0; i--) {
+    const { method, params, result, events } = ops[i]!
+    if (method !== "obj_put" || result.item !== item) return null
+    if (params.type === "link" && params.archived !== true) continue
+    if (params.type !== "comment" || params.kind !== "handback" || !events.some((e) => e.type === "commented" && e.record?.id === result.id)) return null
+    return { item, from: change.from, comment: result, clientId: params.client_id }
+  }
+  return null
+}
+
+export function handbackReviewer(policy: ObjReviewPolicy | undefined, archived: boolean, states: ObjState[], from: unknown): string | null {
+  if (policy?.mode !== "required" || !policy.default_reviewer || archived) return null
+  const settled = (id: unknown) => states.some((s) => s.id === id && (s.category === "completed" || s.category === "canceled"))
+  return settled(from) || settled("in_review") ? null : policy.default_reviewer
+}
+
+export function handbackNotice(body: string, limit: number): string {
+  const suffix = "\n\nA reviewer must be named."
+  const encoder = new TextEncoder()
+  const { read } = encoder.encodeInto(body, new Uint8Array(limit - encoder.encode(suffix).length))
+  return body.slice(0, read) + suffix
+}
+
+export function peerReviewGroup(enabled: boolean, caller: string) {
+  return enabled ? { sql: "i.id IN (SELECT item FROM obj_reviews WHERE reviewer = ? AND state = 'requested')", args: [caller] } : { sql: "", args: [] }
+}
+
+export function reviewDispatch<T>(send: () => T): T | false {
+  try {
+    return send()
+  } catch (error) {
+    if (!(error instanceof RelayError) || error.code === "unavailable") throw error
+    return false
+  }
 }

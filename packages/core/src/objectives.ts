@@ -24,6 +24,20 @@ import {
 } from "./obj-query"
 import {
   addContributors,
+  checkReviewDefaults,
+  checkReviewWrite,
+  handbackNotice,
+  type HandbackOp,
+  handbackReviewer,
+  protectCompleted,
+  requestOnHandback,
+  reviewChildAdded,
+  reviewDispatch,
+  reviewEvent,
+  lifecycleDismissal,
+  linkChangesMaterial,
+  peerReviewGroup,
+  type RoundEvent,
   homeReviewer,
   independentReviewer,
   type MaterialLink,
@@ -32,7 +46,7 @@ import {
   reviewCandidate,
   reviewMaterial,
   reviewPolicy,
-  sendBackState,
+  sendBackPatch,
 } from "./obj-review"
 import {
   OBJ_LIMITS,
@@ -72,6 +86,9 @@ import {
 import { LIMITS, RelayError } from "./protocol"
 import { one, type Sql, type SqlValue } from "./sql"
 
+// biome-ignore lint/suspicious/noConfusingVoidType: existing hosts deliver without reporting acceptance
+type StatusResult = boolean | void
+
 /** what an engine needs from the broker or hub around it */
 export interface ObjHost {
   /** `local` on a broker, the org handle on a hub */
@@ -100,8 +117,14 @@ export interface ObjHost {
   myAgents(caller: ObjCaller): string[] | "all"
   /** a credential found in text, or null */
   secret(text: string): string | null
-  /** a loud event's inbox message to agents; the host applies its per-recipient checks and never throws */
-  deliver(delivery: { actor: string; to: string[]; text: string; via: string; obj: { space: string; item: string; seq: number; type: ObjEventType } }): void
+  /** A status message to agents. Hosts can return false when all recipients refuse. */
+  deliver(delivery: {
+    actor: string
+    to: string[]
+    text: string
+    via: string
+    obj: { space: string; item: string; seq: number; type: ObjEventType }
+  }): StatusResult
   /** what the host knows of an endpoint for wakes and side chats, null when unknown */
   endpoint(id: string): ObjEndpointState | null
   /**
@@ -900,6 +923,7 @@ export class Objectives {
     if (this.reviewsEnabled) this.reconcileHost()
     else if (OBJ_MUTATING.has(method) && one(this.sql, "SELECT 1 FROM obj_spaces WHERE json_extract(settings, '$.review.mode') = 'required' LIMIT 1"))
       throw new RelayError("unavailable", "this home requires review support")
+    const revision = this.reconciledRevision
     const ctx: Ctx = { caller, events: [], deliveries: [] }
     if (!OBJ_MUTATING.has(method)) {
       try {
@@ -912,6 +936,7 @@ export class Objectives {
     const result = this.tx(() => {
       const out = this.idempotent(ctx, method, params, providerSend)
       this.deliver(ctx)
+      if (revision !== undefined) this.checkIdentityRevision(revision)
       return out
     })
     this.emit(ctx)
@@ -919,7 +944,7 @@ export class Objectives {
   }
 
   /** a mutating method under its caller's `client_id`: a repeat within a day answers the first result */
-  private idempotent(ctx: Ctx, method: string, params: Params, providerSend = false): unknown {
+  private idempotent(ctx: Ctx, method: string, params: Params, providerSend: boolean, onReplay?: () => void): unknown {
     const clientId = params.client_id
     if (clientId === undefined) return this.dispatch(ctx, method, params)
     if (typeof clientId !== "string" || !clientId || clientId.length > 128) throw new RelayError("invalid_params", "client_id is 1 to 128 characters")
@@ -940,6 +965,7 @@ export class Objectives {
       if (seen.payload_hash !== hash) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different call`)
       for (const space of spaces ?? []) ctx.touched?.add(space)
       if (checked && (spaces ?? []).some((space) => !this.sees(ctx.caller, space))) throw new RelayError("not_found", "no such item or space")
+      onReplay?.()
       const cached = JSON.parse(seen.result) as unknown
       if (ctx.caller.principal !== "system") this.readerReplay(ctx.caller, cached)
       if (checked) for (const chat of new Set([...namedIds(rest, "chat"), ...namedIds(cached, "chat")])) this.chatRow(ctx, chat, true)
@@ -1060,7 +1086,11 @@ export class Objectives {
   private deliver(ctx: Ctx): void {
     for (const d of ctx.deliveries.splice(0))
       try {
-        this.host.deliver(d)
+        if (d.obj.type === "updated") {
+          const space = this.spaceById(this.itemRow(d.obj.item)!.space)!
+          d.to = d.to.filter((id) => this.principalRole(id, space))
+          if (d.to.length) reviewDispatch(() => this.host.deliver(d))
+        } else this.host.deliver(d)
       } catch (error) {
         throw new RelayError("unavailable", `the host could not enlist a message: ${error instanceof Error ? error.message : String(error)}`, 1)
       }
@@ -1214,17 +1244,16 @@ export class Objectives {
         }
         const map: Ctx = { caller, events: [], deliveries: [], inTx: true, touched: ctx.touched }
         try {
-          return this.mapInto(
-            map,
-            p.endpoint,
-            p.objective as { item?: string; kind?: "issue" | "project"; brief?: string },
-            String(p.title ?? "worker"),
-            typeof p.granter_item === "string" ? p.granter_item : null,
+          const endpoint = p.endpoint
+          const result = this.tx(() =>
+            this.mapInto(
+              map,
+              endpoint,
+              p.objective as { item?: string; kind?: "issue" | "project"; brief?: string },
+              String(p.title ?? "worker"),
+              typeof p.granter_item === "string" ? p.granter_item : null,
+            ),
           )
-        } catch (error) {
-          if (!(error instanceof RelayError)) throw error
-          return null
-        } finally {
           ctx.events.push(...map.events)
           ctx.deliveries.push(...map.deliveries)
           if (map.chats?.length) {
@@ -1235,6 +1264,10 @@ export class Objectives {
             ctx.chatsEnded ??= []
             ctx.chatsEnded.push(...map.chatsEnded)
           }
+          return result
+        } catch (error) {
+          if (!(error instanceof RelayError) || error.code === "unavailable") throw error
+          return null
         }
       }
     }
@@ -1431,6 +1464,7 @@ export class Objectives {
         out[k] = v
       } else throw new RelayError("invalid_params", `unknown setting ${k}`)
     }
+    checkReviewDefaults(out, states)
     return out
   }
 
@@ -1532,11 +1566,12 @@ export class Objectives {
       const reason = this.reviewText(p.reason, "reason", 1024)
       const before = space.set.review ?? NO_REVIEW
       const review = this.resolvePolicy(ctx, space, reviewPolicy(set.settings.review))
+      checkReviewDefaults({ ...space.set, review }, space.st)
       if (JSON.stringify(before) === JSON.stringify(review)) return this.spaceView(space, role, true)
       this.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", JSON.stringify({ ...space.set, review }), space.id)
       if (before.mode !== review.mode || (before.mode === "required" && review.mode === "required" && before.reviewer !== review.reviewer)) {
         this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, 1) ON CONFLICT(space) DO UPDATE SET generation = generation + 1", space.id)
-        this.reconcileSpace(this.spaceById(space.id)!)
+        this.reconcileSpace(ctx, this.spaceById(space.id)!)
       }
       this.event(
         ctx,
@@ -1577,7 +1612,7 @@ export class Objectives {
       space.id,
     )
     const fresh = this.spaceById(space.id)!
-    if ("access" in cols) this.reconcileSpace(fresh)
+    if ("access" in cols || "archived_at" in cols) this.reconcileSpace(ctx, fresh)
     this.event(ctx, fresh, null, "space", changes, { type: "space", id: space.id }, `changed ${Object.keys(changes).join(", ")}`)
     this.maintain(ctx, this.spaceById(space.id)!)
     return this.spaceView(this.spaceById(space.id)!, this.roleOf(ctx.caller, this.spaceById(space.id)!))
@@ -1593,7 +1628,7 @@ export class Objectives {
       const gone = this.sql.all(`DELETE FROM obj_members WHERE space = ? AND principal = ? RETURNING principal`, space.id, principal)
       if (!gone.length) throw new RelayError("not_found", `${info.address ?? info.name} is not a member of ${this.spaceAddress(space)}`)
       if (!this.principalRole(principal, space)) this.sql.all(`DELETE FROM obj_subs WHERE space = ? AND principal = ?`, space.id, principal)
-      this.reconcileSpace(space)
+      this.reconcileSpace(ctx, space)
       this.event(ctx, space, null, "space", { member: { from: principal, to: null } }, { type: "member", id: principal }, `removed ${info.name}`)
       return this.spaceView(this.spaceById(space.id)!, this.roleOf(ctx.caller, this.spaceById(space.id)!))
     }
@@ -1616,7 +1651,7 @@ export class Objectives {
       ctx.caller.principal,
       now,
     )
-    this.reconcileSpace(space)
+    this.reconcileSpace(ctx, space)
     this.event(
       ctx,
       space,
@@ -1850,31 +1885,39 @@ export class Objectives {
 
   private dismissal(space: Space, item: ItemRow, round: ReviewRow, checkMaterial: boolean): ObjReview["dismissal"] {
     if (space.set.review?.mode !== "required" || round.generation !== this.generation(space)) return "policy_changed"
-    if (item.state_cat === "canceled") return "canceled"
+    const reason = lifecycleDismissal(space.archived_at !== null, item.state_cat)
+    if (reason) return reason
     if (this.eligibleController(space, item, round.reviewer, json(item.review_contributors, [])) !== round.reviewer_controller) return "ineligible"
     if (checkMaterial && round.material !== this.material(item)) return "material_changed"
     return null
   }
 
-  private dismiss(round: ReviewRow, reason: NonNullable<ObjReview["dismissal"]>): void {
-    this.sql.all(
+  private reviewChange(ctx: Ctx, space: Space, item: ItemRow, before: ReviewRow | null, after: RoundEvent): number {
+    const change = reviewEvent(before, after)
+    return this.event(ctx, space, item, "updated", change.changes, null, change.summary, ctx.caller.principal, [], change)
+  }
+
+  private dismiss(ctx: Ctx, space: Space, item: ItemRow, round: ReviewRow, reason: NonNullable<ObjReview["dismissal"]>): void {
+    const dismissed = one<ReviewRow>(
+      this.sql,
       `UPDATE obj_reviews SET state = 'dismissed', dismissal = ?, dismissed_at = ?
-      WHERE id = ? AND used_version IS NULL AND state IN ('requested', 'approved')`,
+      WHERE id = ? AND used_version IS NULL AND state IN ('requested', 'approved') RETURNING *`,
       reason,
       this.host.now(),
       round.id,
     )
+    if (dismissed) this.reviewChange(ctx, space, item, round, dismissed)
   }
 
-  private reconcileItem(space: Space, item: ItemRow): void {
+  private reconcileItem(ctx: Ctx, space: Space, item: ItemRow): void {
     if (space.set.review?.mode !== "required") return
     const round = this.latestReview(item.id)
     if (!outstanding(round)) return
     const why = this.dismissal(space, item, round, true)
-    if (why) this.dismiss(round, why)
+    if (why) this.dismiss(ctx, space, item, round, why)
   }
 
-  private reconcileSpace(space?: Space): void {
+  private reconcileSpace(ctx: Ctx, space?: Space): void {
     let after = ""
     for (;;) {
       const rounds = this.sql.all<ReviewRow>(
@@ -1887,8 +1930,9 @@ export class Objectives {
       for (const round of rounds) {
         const item = this.itemRow(round.item)!
         if (!space) this.saveContributors(item, addContributors(this.host, json(item.review_contributors, []), item, "rebind"))
-        const why = this.dismissal(space ?? this.spaceById(item.space)!, item, round, false)
-        if (why) this.dismiss(round, why)
+        const home = space ?? this.spaceById(item.space)!
+        const why = this.dismissal(home, item, round, false)
+        if (why) this.dismiss(ctx, home, item, round, why)
       }
       if (rounds.length < RELEASE_PAGE) break
       after = rounds.at(-1)!.item
@@ -1899,8 +1943,7 @@ export class Objectives {
   private reconcileHost(): void {
     const revision = this.host.identityRevision?.() ?? 0
     if (this.reconciledRevision === revision) return
-    if (one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1"))
-      this.tx(() => this.reconcileSpace())
+    if (one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1")) this.reconcileAsSystem()
     this.reconciledRevision = revision
   }
 
@@ -1919,12 +1962,27 @@ export class Objectives {
       if (items.length < RELEASE_PAGE) break
       after = items.at(-1)!.id
     }
-    this.reconcileSpace()
+    this.reconcileAsSystem()
   }
 
-  private childAdded(space: Space, parent: string): void {
+  private checkIdentityRevision(expected: number): void {
+    if ((this.host.identityRevision?.() ?? 0) !== expected) throw new RelayError("unavailable", "review identities changed during the transaction")
+  }
+
+  private reconcileAsSystem(): void {
+    const ctx: Ctx = { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: true }
+    const revision = this.host.identityRevision?.() ?? 0
+    this.tx(() => {
+      this.reconcileSpace(ctx)
+      this.checkIdentityRevision(revision)
+    })
+    this.emit(ctx)
+  }
+
+  private childAdded(ctx: Ctx, space: Space, parent: string): void {
+    if (space.set.review?.mode === "required") protectCompleted(space.set.review, this.itemRow(parent)!, true)
     this.sql.all("UPDATE obj_items SET child_epoch = child_epoch + 1 WHERE id = ?", parent)
-    if (space.set.review?.mode === "required") this.reconcileItem(space, this.itemRow(parent)!)
+    if (space.set.review?.mode === "required") this.reconcileItem(ctx, space, this.itemRow(parent)!)
   }
 
   private approval(space: Space, item: ItemRow): string | null {
@@ -1960,6 +2018,7 @@ export class Objectives {
     this.reviewActor(ctx)
     if (role === "guest") throw new RelayError("scope_refused", "only members may write reviews")
     let round: ReviewRow
+    let wake: Params | undefined
     if (request) {
       this.mustEdit(ctx, role, space, item)
       if (p.if_version !== item.version) throw new RelayError("conflict", "item version changed", undefined, { version: item.version })
@@ -1968,7 +2027,7 @@ export class Objectives {
       const latest = this.latestReview(item.id)
       const material = this.material(item)
       if ((latest?.id ?? null) !== p.if_review || material !== p.if_material) staleReview()
-      round = this.requestReview(ctx, space, item, this.reviewerInput(ctx, p.reviewer as string), latest, material, text)
+      round = this.requestReview(ctx, space, item, this.reviewerInput(ctx, p.reviewer as string), latest, material, text) ?? ineligible()
     } else {
       const target = one<ReviewRow>(this.sql, "SELECT * FROM obj_reviews WHERE id = ? AND item = ?", p.review as string, item.id)
       if (!target) throw new RelayError("not_found", "no such review")
@@ -1986,12 +2045,16 @@ export class Objectives {
           text,
           target.id,
         ) ?? staleReview()
+      this.reviewChange(ctx, space, item, target, round)
       if (decision === "changes_requested") {
-        const state = item.kind === "issue" ? sendBackState(space.st) : "in_progress"
-        if (state) this.write(ctx, space, role, item, item.kind === "issue" ? { state } : { status: state }, { skipStateWake: true })
+        const patch = sendBackPatch(item.kind, space.st)
+        const mark = ctx.deliveries.length
+        const sent = patch ? this.write(ctx, space, role, item, patch, { skipStateWake: true }) : item
+        this.withhold(ctx, round.requested_by, item.id, mark)
+        wake = this.implicitWake(ctx, this.spaceById(space.id)!, sent, "sent_back", true)
       }
     }
-    return { review: reviewView(round), principals: this.principalMap([round.requested_by, round.reviewer]) }
+    return { review: reviewView(round), ...(wake ? { wake } : {}), principals: this.principalMap([round.requested_by, round.reviewer]) }
   }
 
   private requestReview(
@@ -2002,16 +2065,23 @@ export class Objectives {
     latest: ReviewRow | undefined,
     material: string,
     note: string | null,
-  ): ReviewRow {
+  ): ReviewRow | null {
     const requester = ctx.caller.principal
     const ids = addContributors(this.host, json(item.review_contributors, []), item, { requester })
     const controller = this.eligibleController(space, item, reviewer, ids)
-    if (!controller) ineligible()
-    if (outstanding(latest)) this.dismiss(latest, "replaced")
+    if (!controller) return null
+    if (outstanding(latest)) this.dismiss(ctx, space, item, latest, "replaced")
     this.saveContributors(item, ids)
     const now = this.host.now()
     const id = newId("rvw", now)
-    const seq = one<{ seq: number }>(this.sql, "UPDATE obj_spaces SET seq = seq + 1 WHERE id = ? RETURNING seq", space.id)!.seq
+    const seq = this.reviewChange(ctx, space, item, null, {
+      id,
+      state: "requested",
+      used_version: null,
+      dismissal: null,
+      requested_by: requester,
+      reviewer,
+    })
     const round = one<ReviewRow>(
       this.sql,
       `INSERT INTO obj_reviews
@@ -2193,6 +2263,7 @@ export class Objectives {
     }
     const after = this.applyFields(ctx, space, role, base, settable, true)
     const ext = external ? this.planExternal(space, "item", after.id, external, after.ext_key === null ? 0 : 1) : null
+    checkReviewWrite(space.set.review, null, after, settable)
     requireApproval(space.set.review, null, after.state_cat, settable, () => null)
     after.review_contributors = JSON.stringify(addContributors(this.host, [], after, "create"))
     this.sql.all(`UPDATE obj_spaces SET next_number = next_number + 1 WHERE id = ?`, space.id)
@@ -2202,7 +2273,7 @@ export class Objectives {
     ext?.apply()
     this.index(after)
     this.bumpAncestors(after.path, after.id, contribution(after))
-    if (after.parent) this.childAdded(space, after.parent)
+    if (after.parent) this.childAdded(ctx, space, after.parent)
     if (after.cycle && after.kind === "issue") this.noteCycleAdd(after.cycle, after.estimate ?? 1, todayIn(space.timezone, now))
     const subs = new Set<string>([after.owner, after.agent].filter((x): x is string => !!x))
     if (p.subscribe !== false) subs.add(ctx.caller.principal)
@@ -2551,6 +2622,8 @@ export class Objectives {
       external || (after.ext_key !== null && item.ext_key === null)
         ? this.planExternal(space, "item", item.id, external ?? new Map(), after.ext_key === null ? 0 : 1)
         : null
+    checkReviewWrite(space.set.review, item, after, given)
+    protectCompleted(space.set.review, item, !!(changes.title || changes.body))
     if (!Object.keys(changes).length && !ext?.changes) return item
     const approved = requireApproval(space.set.review, item, after.state_cat, given, () => this.approval(space, item))
     if (changes.owner || changes.agent) {
@@ -2619,19 +2692,16 @@ export class Objectives {
     if (rest) this.event(ctx, sp(), fresh, "updated", rest, null, `changed ${Object.keys(rest).join(", ")}`, by)
     if (ext?.changes) this.externalEvent(ctx, sp(), fresh, ext.changes, null, by)
     if (approved) {
-      const used = one(
+      const used = one<ReviewRow>(
         this.sql,
-        "UPDATE obj_reviews SET used_version = ? WHERE id = ? AND state = 'approved' AND used_version IS NULL RETURNING id",
+        "UPDATE obj_reviews SET used_version = ? WHERE id = ? AND state = 'approved' AND used_version IS NULL RETURNING *",
         fresh.version,
         approved,
       )
       if (!used) throw new RelayError("unavailable", "approval changed during completion")
-    } else if (changes.title || changes.body || asg || st) this.reconcileItem(space, fresh)
-    if (
-      fresh.parent &&
-      (fresh.parent !== item.parent || (item.archived_at !== null && fresh.archived_at === null) || (DONE.has(item.state_cat) && !DONE.has(fresh.state_cat)))
-    )
-      this.childAdded(space, fresh.parent)
+      this.reviewChange(ctx, space, fresh, { ...used, used_version: null }, used)
+    } else if (changes.title || changes.body || asg || st) this.reconcileItem(ctx, space, fresh)
+    if (fresh.parent && reviewChildAdded(item, fresh)) this.childAdded(ctx, space, fresh.parent)
     if (sentBack && !options.skipStateWake) this.implicitWake(ctx, sp(), fresh, "sent_back")
     return fresh
   }
@@ -2799,7 +2869,7 @@ export class Objectives {
             row.id,
           )
           this.saveContributors(fresh, addContributors(this.host, json(row.review_contributors, []), fresh, { before: row }))
-          this.reconcileItem(space, fresh)
+          this.reconcileItem(ctx, space, fresh)
           if (next) this.sub(row.id, next, space.id)
           this.event(
             ctx,
@@ -3405,20 +3475,22 @@ export class Objectives {
     }
     args.push(...c.args)
     const sortKeys: { expr: string; dir: "asc" | "desc"; args: SqlValue[] }[] = []
+    const peerReviews = decisions && p.reviews === true
     if (decisions) {
       const me = ctx.caller.principal
       const nh = c.needsHuman()
-      const grp = `(CASE WHEN i.owner = ? AND ${nh.sql} THEN 1
+      const { sql: peer, args: peerArgs } = peerReviewGroup(peerReviews, me)
+      const grp = `(CASE ${peer ? `WHEN ${peer} THEN 0` : ""} WHEN i.owner = ? AND ${nh.sql} THEN 1
         WHEN i.owner = ? AND EXISTS (SELECT 1 FROM obj_relations r JOIN obj_items s ON s.id = r.src WHERE r.dst = i.id AND r.type = 'blocks' AND r.removed_at IS NULL
           AND s.state_cat NOT IN ('completed', 'canceled') AND s.agent IS NULL AND s.archived_at IS NULL) THEN 2
         WHEN EXISTS (SELECT 1 FROM obj_notifs n WHERE n.principal = ? AND n.item = i.id AND n.reason IN ('mention', 'review') AND n.read_at IS NULL AND n.archived_at IS NULL) THEN 3
         WHEN i.owner = ? AND i.agent IS NULL AND i.state_cat = 'started' THEN 4 END)`
-      const gargs = [me, ...nh.args, me, me, me]
+      const gargs = [...peerArgs, me, ...nh.args, me, me, me]
       where.push(
-        `(i.owner = ? OR i.id IN (SELECT item FROM obj_notifs WHERE principal = ? AND reason IN ('mention', 'review') AND read_at IS NULL AND archived_at IS NULL))`,
+        `(${peer ? `${peer} OR ` : ""}i.owner = ? OR i.id IN (SELECT item FROM obj_notifs WHERE principal = ? AND reason IN ('mention', 'review') AND read_at IS NULL AND archived_at IS NULL))`,
         `${grp} IS NOT NULL AND i.state_cat NOT IN ('completed', 'canceled') AND i.archived_at IS NULL`,
       )
-      args.push(me, me, ...gargs)
+      args.push(...peerArgs, me, me, ...gargs)
       sortKeys.push({ expr: grp, dir: "asc", args: gargs }, { expr: "i.prio_rank", dir: "asc", args: [] }, { expr: "(i.due IS NULL)", dir: "asc", args: [] })
       sortKeys.push({ expr: "IFNULL(i.due, '')", dir: "asc", args: [] }, { expr: "i.updated_at", dir: "asc", args: [] })
     }
@@ -3462,7 +3534,8 @@ export class Objectives {
     const pageWhere = [baseWhere]
     const pageArgs = [...args]
     if (p.cursor !== undefined && p.cursor !== null) {
-      const values = cursorValues(p.cursor, sortKeys.length)
+      const values = cursorValues(p.cursor, sortKeys.length + (peerReviews ? 1 : 0))
+      if (peerReviews && values.pop() !== "peer_review") throw new RelayError("invalid_params", "invalid review cursor")
       const textKey = (expr: string) => expr === "i.id" || expr === "i.rank" || expr.startsWith("lower(") || expr.startsWith("IFNULL(i.")
       if (!values.every((v, k) => v === null || typeof v === (textKey(sortKeys[k]!.expr) ? "string" : "number")))
         throw new RelayError("invalid_params", "unknown or expired cursor: list again from the start")
@@ -3493,9 +3566,9 @@ export class Objectives {
     const last = page.at(-1)
     const views = this.views(page, ctx.caller, { reviews: p.reviews === true, body: Array.isArray(p.fields) && p.fields.includes("body") })
     if (decisions) {
-      const reasons = ["review", "blocked", "mention", "unassigned"] as const
+      const reasons = ["peer_review", "review", "blocked", "mention", "unassigned"] as const
       page.forEach((r, i) => {
-        views[i]!.decision_reason = reasons[Number(r.k0) - 1] ?? "review"
+        views[i]!.decision_reason = reasons[Number(r.k0)] ?? "review"
       })
     }
     const principals = new Set<string | null>()
@@ -3508,7 +3581,7 @@ export class Objectives {
         .add(v.review?.latest?.requested_by ?? null)
     return {
       items: views,
-      cursor: more && last ? encodeCursor(sortKeys.map((_, i) => last[`k${i}`])) : null,
+      cursor: more && last ? encodeCursor([...sortKeys.map((_, i) => last[`k${i}`]), ...(peerReviews ? ["peer_review"] : [])]) : null,
       total,
       principals: this.principalMap(principals),
     }
@@ -4109,6 +4182,7 @@ export class Objectives {
     if (states.length >= 64 && !existing) throw new RelayError("too_large", "a space has at most 64 states")
     this.scan(next.name, next.description ?? "")
     const list = existing ? states.map((s) => (s.id === next.id ? next : s)) : [...states, next]
+    checkReviewDefaults(space.set, list)
     this.sql.all(`UPDATE obj_spaces SET states = ? WHERE id = ?`, JSON.stringify(list), space.id)
     this.event(
       ctx,
@@ -4301,15 +4375,20 @@ export class Objectives {
     if (!isObj(meta) || bytes(JSON.stringify(meta)) > 2048) throw new RelayError("invalid_params", "meta is an object of at most 2048 bytes")
     this.scan(url, title, JSON.stringify(meta))
     const now = this.host.now()
-    const existing = one<{ id: string; created_by: string; created_at: number; removed_at: number | null }>(
+    const existing = one<{ id: string; created_by: string; created_at: number; removed_at: number | null; kind: string; meta: string }>(
       this.sql,
-      `SELECT id, created_by, created_at, removed_at FROM obj_links WHERE item = ? AND url = ?`,
+      `SELECT id, created_by, created_at, removed_at, kind, meta FROM obj_links WHERE item = ? AND url = ?`,
       item.id,
       url,
     )
     const active = () => one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM obj_links WHERE item = ? AND removed_at IS NULL`, item.id)!.n
     if (existing && existing.removed_at !== null && active() >= this.limits.objLinksMax)
       throw new RelayError("too_large", `objLinksMax: ${this.limits.objLinksMax} links, and this would be ${active() + 1}`)
+    protectCompleted(
+      space.set.review,
+      item,
+      linkChangesMaterial(existing?.removed_at === null ? { kind: existing.kind, meta: json(existing.meta, {}) } : null, { kind, meta }),
+    )
     if (existing) {
       this.sql.all(
         `UPDATE obj_links SET kind = ?, title = ?, meta = ?, updated_at = ?, removed_at = NULL WHERE id = ?`,
@@ -4319,7 +4398,7 @@ export class Objectives {
         now,
         existing.id,
       )
-      this.reconcileItem(space, item)
+      this.reconcileItem(ctx, space, item)
       this.event(ctx, space, item, "linked", { link: { from: null, to: { url, kind, meta } } }, { type: "link", id: existing.id }, `updated link ${title}`)
       return this.linkView({
         id: existing.id,
@@ -4349,7 +4428,7 @@ export class Objectives {
       now,
       now,
     )
-    this.reconcileItem(space, item)
+    this.reconcileItem(ctx, space, item)
     this.event(ctx, space, item, "linked", { link: { from: null, to: { url, kind } } }, { type: "link", id }, `linked ${kind} ${title}`)
     return this.linkView({
       id,
@@ -4719,8 +4798,9 @@ export class Objectives {
       const { item, space, role } = this.hidden("link", l.id, () => this.item(ctx, l.item))
       if (l.removed_at !== null) return { removed: true }
       this.mustEdit(ctx, role, space, item)
+      protectCompleted(space.set.review, item, true)
       this.sql.all(`UPDATE obj_links SET removed_at = ? WHERE id = ?`, now, l.id)
-      this.reconcileItem(space, item)
+      this.reconcileItem(ctx, space, item)
       this.event(ctx, space, item, "unlinked", { link: { from: { url: l.url }, to: null } }, { type: "link", id: l.id }, `unlinked ${l.url}`)
       return { removed: true }
     }
@@ -4887,7 +4967,8 @@ export class Objectives {
     summary: string,
     actor = ctx.caller.principal,
     mentioned: string[] = [],
-  ): void {
+    review?: ReturnType<typeof reviewEvent>,
+  ): number {
     const now = this.host.now()
     const seq = one<{ seq: number }>(this.sql, `UPDATE obj_spaces SET seq = seq + 1 WHERE id = ? RETURNING seq`, space.id)!.seq
     const id = newId("evt", now)
@@ -4918,9 +4999,9 @@ export class Objectives {
       summary: short,
     }
     ctx.events.push({ space: space.id, seq, event, item: item?.id ?? null })
-    if (!item || type === "external") return
-    const audience = this.audience(space, item, type, changes, actor, mentioned)
-    if (!audience.size) return
+    if (!item || type === "external") return seq
+    const audience = this.audience(space, item, type, changes, actor, mentioned, review)
+    if (!audience.size) return seq
     const shortId = this.shortId(space, item)
     const loudTo: string[] = []
     for (const [principal, reason] of audience) {
@@ -4940,7 +5021,7 @@ export class Objectives {
       )
       this.trimInbox(principal)
       const loud = LOUD.has(type) && (type !== "related" || JSON.stringify(changes).includes('"blocks"'))
-      if ((loud || reason === "mention") && this.host.principal(principal)?.kind === "agent") loudTo.push(principal)
+      if ((loud || reason === "mention" || principal === review?.status) && this.host.principal(principal)?.kind === "agent") loudTo.push(principal)
     }
     const texts = new Map<string, string[]>()
     for (const principal of loudTo) {
@@ -4956,6 +5037,7 @@ export class Objectives {
         via: this.itemTopic(space, item),
         obj: { space: this.spaceAddress(space), item: item.id, seq, type },
       })
+    return seq
   }
 
   private audience(
@@ -4965,6 +5047,7 @@ export class Objectives {
     changes: Record<string, { from: unknown; to: unknown }> | null,
     actor: string,
     mentioned: string[],
+    review?: ReturnType<typeof reviewEvent>,
   ): Map<string, ObjReason> {
     const out = new Map<string, ObjReason>()
     const give = (p: string | null | undefined, r: ObjReason) => {
@@ -4991,6 +5074,10 @@ export class Objectives {
           JSON.stringify(above),
         ))
           give(r.owner, "ancestor")
+    }
+    if (review) {
+      give(review.reviewer, review.assigned ? "assigned" : "subscribed")
+      give(review.requester, "subscribed")
     }
     give(item.agent, "agent")
     give(item.owner, reviewState ? "review" : "owner")
@@ -5395,7 +5482,13 @@ export class Objectives {
     ).map((v, i) => ({ ...v, relation: related[i]!.relation }))
     for (const v of [view, ...relatedViews]) principals.add(v.review?.latest?.reviewer ?? null).add(v.review?.latest?.requested_by ?? null)
     const decision = (
-      this.items(ctx, { space: space.id, view: "decisions", filter: { field: "item", op: "eq", value: item.id }, limit: 1 }) as { items: ObjItemView[] }
+      this.items(ctx, {
+        space: space.id,
+        view: "decisions",
+        reviews: !asOf && p.reviews === true,
+        filter: { field: "item", op: "eq", value: item.id },
+        limit: 1,
+      }) as { items: ObjItemView[] }
     ).items[0]
     if (asOf)
       return {
@@ -5665,7 +5758,7 @@ export class Objectives {
    * wakes an item's lane: a request to its wake target through the existing wake paths, or a fresh lane asked of the nearest live ancestor
    * agent when the target cannot be woken; rate-limited per item and caller
    */
-  private wake(ctx: Ctx, space: Space, item: ItemRow, reason: string, note: string, fresh: boolean, explicit: boolean): Params {
+  private wake(ctx: Ctx, space: Space, item: ItemRow, reason: string, note: string, fresh: boolean, explicit: boolean, review = false): Params {
     const now = this.host.now()
     const recent = one<{ minute: number; hour: number; last: number | null }>(
       this.sql,
@@ -5681,6 +5774,7 @@ export class Objectives {
       now - 3_600_000,
     )!.n
     const target = this.wakeTarget(item)
+    if (review && target) this.withhold(ctx, target, item.id)
     const limited = (recent.minute ?? 0) > 0 || recent.hour >= WAKES_PER_HOUR || byCaller >= WAKES_PER_CALLER_HOUR
     this.sql.all(`DELETE FROM obj_wakes WHERE at < ?`, now - 86_400_000)
     if (limited) {
@@ -5698,7 +5792,7 @@ export class Objectives {
         { wake: { from: null, to: { reason, target, outcome: "throttled" } } },
         null,
         `held back a wake (${reason.replace("_", " ")})`,
-        "system",
+        review ? ctx.caller.principal : "system",
       )
       return { outcome: "throttled", target }
     }
@@ -5716,20 +5810,36 @@ export class Objectives {
         outcome = "fresh"
         to = lane ?? undefined
       }
+    } else if (review && wakeable === "awake") {
+      const sent = reviewDispatch(() =>
+        this.host.deliver({
+          actor: ctx.caller.principal,
+          to: [target],
+          text: `${this.shortId(space, item)} sent back for changes`,
+          via: this.itemTopic(space, item),
+          obj: { space: this.spaceAddress(space), item: item.id, seq: space.seq + 1, type: "woke" },
+        }),
+      )
+      outcome = sent === false ? "skipped" : "live"
     } else {
-      const sent = this.host.request({
-        actor: ctx.caller.principal,
-        to: target,
-        kind: "request",
-        text: `${this.shortId(space, item)} woken: ${reason === "explicit" ? `by ${this.nameOf(ctx.caller.principal)}` : reason.replace("_", " ")}${note ? `\n${note}` : ""}\n${this.itemAddress(space, item, space.key)}: read it with obj_context`,
-        thread: `obj:${item.id}`,
-        via: this.itemTopic(space, item),
-        obj: { space: this.spaceAddress(space), item: item.id, seq: space.seq + 1, type: "woke" },
-        strict: explicit,
-      })
-      message = sent.id
-      this.withhold(ctx, target, item.id)
-      outcome = wakeable === "awake" ? "live" : state?.presence === "offline" && !state.wake && !state.revivable ? "queued" : "waking"
+      const send = () =>
+        this.host.request({
+          actor: ctx.caller.principal,
+          to: target,
+          kind: "request",
+          text: `${this.shortId(space, item)} woken: ${reason === "explicit" ? `by ${this.nameOf(ctx.caller.principal)}` : reason.replace("_", " ")}${note ? `\n${note}` : ""}\n${this.itemAddress(space, item, space.key)}: read it with obj_context`,
+          thread: `obj:${item.id}`,
+          via: this.itemTopic(space, item),
+          obj: { space: this.spaceAddress(space), item: item.id, seq: space.seq + 1, type: "woke" },
+          strict: explicit,
+        })
+      const sent = review ? reviewDispatch(send) : send()
+      if (sent === false) outcome = "skipped"
+      else {
+        message = sent.id
+        if (!review) this.withhold(ctx, target, item.id)
+        outcome = wakeable === "awake" ? "live" : state?.presence === "offline" && !state.wake && !state.revivable ? "queued" : "waking"
+      }
     }
     this.sql.all(`INSERT INTO obj_wakes (item, at, by, reason, outcome) VALUES (?, ?, ?, ?, ?)`, item.id, now, ctx.caller.principal, reason, outcome)
     this.event(
@@ -5739,15 +5849,16 @@ export class Objectives {
       "woke",
       { wake: { from: null, to: { reason, target, outcome } } },
       null,
-      `${outcome === "fresh" ? "asked for a fresh lane" : `woke ${target ? this.nameOf(target) : "the lane"}`} (${reason.replace("_", " ")})`,
-      explicit ? ctx.caller.principal : "system",
+      review
+        ? "Independent review sent work back"
+        : `${outcome === "fresh" ? "asked for a fresh lane" : `woke ${target ? this.nameOf(target) : "the lane"}`} (${reason.replace("_", " ")})`,
+      explicit || review ? ctx.caller.principal : "system",
     )
     return { outcome, target, ...(message ? { message } : {}), ...(to ? { to } : {}) }
   }
 
   /** drops a target from this change's pending event messages: a wake held back must not wake it, and one sent already carries the news */
-  private withhold(ctx: Ctx, target: string, item: string): void {
-    const mark = ctx.deliveryMark ?? 0
+  private withhold(ctx: Ctx, target: string, item: string, mark = ctx.deliveryMark ?? 0): void {
     for (const d of ctx.deliveries.slice(mark)) if (d.obj.item === item) d.to = d.to.filter((p) => p !== target)
     ctx.deliveries = [...ctx.deliveries.slice(0, mark), ...ctx.deliveries.slice(mark).filter((d) => d.to.length)]
   }
@@ -5818,27 +5929,19 @@ export class Objectives {
   }
 
   /** an implicit wake after a change; a storage failure fails the change, any other refusal leaves it be */
-  private implicitWake(ctx: Ctx, space: Space, item: ItemRow, reason: string): void {
+  private implicitWake(ctx: Ctx, space: Space, item: ItemRow, reason: string, review = false): Params | undefined {
+    const target = this.wakeTarget(item)
     try {
-      const target = this.wakeTarget(item)
-      if (target !== null && target === ctx.caller.principal) return
-      if (!target || !this.principalRole(target, space)) {
-        if (reason === "comment") return
-      } else {
-        const state = this.host.endpoint(target)
-        if (state?.presence === "online" && reason !== "pr") return
+      if (!review) {
+        if (target === ctx.caller.principal) return
+        if (!target || !this.principalRole(target, space)) {
+          if (reason === "comment") return
+        } else if (this.host.endpoint(target)?.presence === "online" && reason !== "pr") return
       }
-      this.wake(
-        { ...ctx, caller: { principal: ctx.caller.principal, kind: ctx.caller.kind, steward: ctx.caller.steward } },
-        space,
-        item,
-        reason,
-        "",
-        false,
-        false,
-      )
+      const { outcome } = this.wake(ctx, space, item, reason, "", false, false, review)
+      return { target, outcome }
     } catch (error) {
-      if (!(error instanceof RelayError) || error.code === "unavailable") throw error
+      if (review || !(error instanceof RelayError) || error.code === "unavailable") throw error
     }
   }
 
@@ -6168,10 +6271,26 @@ export class Objectives {
 
   // ---------------------------------------------------------------- batch
 
+  private reviewHandback(ctx: Ctx, handback: NonNullable<ReturnType<typeof requestOnHandback>>): void {
+    const item = this.itemRow(handback.item)!
+    const space = this.spaceById(item.space)!
+    const reviewer = handbackReviewer(space.set.review, space.archived_at !== null, space.st, handback.from)
+    if (!reviewer) return
+    this.reviewActor(ctx)
+    if (this.requestReview(ctx, space, item, reviewer, this.latestReview(item.id), this.material(item), null)) return
+    const { comment, clientId } = handback
+    const body = handbackNotice(comment.body as string, BODY_BYTES)
+    this.sql.all("UPDATE obj_comments SET body = ? WHERE id = ?", body, comment.id as string)
+    comment.body = body
+    if (typeof clientId === "string")
+      this.sql.all("UPDATE obj_idem SET result = ? WHERE caller = ? AND client_id = ?", JSON.stringify(comment), ctx.caller.principal, clientId)
+  }
+
   private batch(ctx: Ctx, p: Params): { results: unknown[] } {
     if (!Array.isArray(p.ops) || !p.ops.length) throw new RelayError("invalid_params", "ops is a non-empty list of {method, params}")
     if (p.ops.length > this.limits.objBatchOps) throw new RelayError("too_large", `objBatchOps: at most ${this.limits.objBatchOps} ops in a batch`)
     const results: unknown[] = []
+    const resolved: HandbackOp[] = []
     const resolveRefs = (v: unknown): unknown => {
       if (typeof v === "string") {
         const m = /^\$(\d+)(?:\.([a-z_]+))?$/.exec(v)
@@ -6200,7 +6319,17 @@ export class Objectives {
         )
           throw new RelayError("invalid_params", "review policy must be set outside a batch")
         ctx.deliveryMark = ctx.deliveries.length
-        results.push(this.idempotent(ctx, op.method, params))
+        const mark = ctx.events.length
+        let replay = false
+        const result = this.idempotent(ctx, op.method, params, false, () => {
+          replay = true
+        })
+        results.push(result)
+        if (op.method === "obj_release" && !replay) {
+          const handback = requestOnHandback(resolved, params)
+          if (handback) this.reviewHandback(ctx, handback)
+        }
+        resolved.push({ method: op.method, params, result: isObj(result) ? result : {}, events: ctx.events.slice(mark).map((e) => e.event) })
       } catch (error) {
         if (error instanceof RelayError) throw new RelayError(error.code, `op ${i}: ${error.message}`, error.retryAfterS, { ...error.detail, op: i })
         throw error

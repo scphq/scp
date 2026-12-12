@@ -539,7 +539,12 @@ test("E2 send-back preserves assignment, skips waiting states and leaves unchang
     expect(f.get(row.id).status).toBe("in_progress")
   }
   expect(f.requests).toHaveLength(0)
-  expect(f.db.query("SELECT * FROM obj_wakes").all()).toEqual([])
+  expect(f.db.query("SELECT outcome FROM obj_wakes ORDER BY rowid").all()).toEqual([
+    { outcome: "fresh" },
+    { outcome: "throttled" },
+    { outcome: "fresh" },
+    { outcome: "fresh" },
+  ])
 })
 
 test("E2 guards, text limits, authority, replay visibility and note dependencies", () => {
@@ -958,4 +963,661 @@ test("migration is additive and idempotent and unbound hosts refuse gated writes
   refused(() => f.get(), "invalid_params")
   refused(() => f.call("obj_items", { filter: "review:none" }), "invalid_params")
   refused(f.close, "unavailable")
+})
+
+type Fixture = ReturnType<typeof fixture>
+
+function handback(f: Fixture, body = "Here is the work", state = "in_review") {
+  return [
+    { method: "obj_put", params: { type: "comment", kind: "handback", item: f.id, body } },
+    { method: "obj_put", params: { type: "link", item: "$0.item", ...pr } },
+    { method: "obj_update", params: { item: "$1.item", set: { state } } },
+    { method: "obj_release", params: { agent: f.worker.principal, to: "parent" } },
+  ]
+}
+
+test("E4 hand-back pins the released issue, replaces a round and replays once", () => {
+  const f = fixture()
+  f.change({ ...required, default_reviewer: f.root.principal })
+  const parent = f.agent("ep_parent", f.owner)
+  f.parents.set(f.worker.principal, parent.principal)
+  f.set({ agent: f.worker.principal })
+  const other = f.create({ agent: f.worker.principal, state: "in_review" })
+  f.link()
+  const original = f.decide(f.ask())
+  const stale = f.params()
+  const batch = () => f.call("obj_batch", { ops: handback(f), client_id: "fleet" }, f.worker)
+  const result = batch()
+  const after = f.get()
+  expect(after).toMatchObject({ state: "in_review", agent: parent.principal, version: stale.if_version + 2 })
+  expect(f.list().reviews).toMatchObject([
+    { state: "requested", reviewer: f.root.principal, requested_by: f.worker.principal, version: after.version, material: after.review.material },
+    { id: original.id, state: "dismissed", dismissal: "replaced" },
+  ])
+  expect(f.get(other.id).review.latest).toBeNull()
+  expect(result.results[0].body).toBe("Here is the work")
+  const count = f.emittedSeqs.length
+  expect(batch()).toEqual(result)
+  expect(f.emittedSeqs).toHaveLength(count)
+  refused(() => f.call("obj_review_request", stale), "conflict", undefined, { version: after.version })
+})
+
+test("E4 invalid defaults keep the hand-back and trim the same stored and replayed comment", () => {
+  for (const cause of ["self", "departed", "class", "unbound", "parent"]) {
+    const f = fixture()
+    f.set({ agent: f.worker.principal })
+    f.change({ mode: "required", reviewer: "orchestrator", default_reviewer: cause === "self" ? f.worker.principal : f.root.principal })
+    if (cause === "departed") f.principals.delete(f.root.principal)
+    if (cause === "class") f.principals.get(f.root.principal)!.kind = "human"
+    if (cause === "unbound") f.bindings.set(f.root.principal, null)
+    if (cause === "parent") f.parents.set(f.worker.principal, f.root.principal)
+    const ops = handback(f, "🧪".repeat(16384))
+    const comment = { ...ops[0]!.params, client_id: "comment" }
+    const batch = () => f.call("obj_batch", { ops: [{ method: "obj_put", params: comment }, ...ops.slice(1)], client_id: "batch" })
+    const result = batch()
+    const body = result.results[0].body as string
+    expect(body).toBe(`${"🧪".repeat(16377)}\n\nA reviewer must be named.`)
+    expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(65536)
+    expect(f.call("obj_records", { type: "comment", item: f.id }).records[0].body).toBe(body)
+    expect(f.call("obj_put", comment)).toEqual(result.results[0])
+    expect(batch()).toEqual(result)
+    expect(f.list().reviews).toEqual([])
+    expect(f.get().state).toBe("in_review")
+  }
+})
+
+test("E4 only a fresh contiguous hand-back with a real transition requests review", () => {
+  const f = fixture()
+  const batch = (ops: unknown[]) => f.call("obj_batch", { ops })
+  expect(batch(handback(f)).results[0].body).toBe("Here is the work")
+  f.change({ ...required, default_reviewer: f.peer.principal })
+  batch(handback(f))
+  batch(handback(f, "looks fine", "blocked"))
+  const [comment, link, move, release] = handback(f)
+  batch([comment])
+  batch([{ method: "obj_update", params: { item: f.id, set: { state: "in_review" } } }, release])
+  f.set({ state: "todo" })
+  batch([
+    comment,
+    { method: "obj_put", params: { type: "link", item: f.create().id, ...pr } },
+    { method: "obj_update", params: { item: f.id, set: { state: "in_review" } } },
+    release,
+  ])
+  f.set({ state: "todo" })
+  batch([comment, link, move, { method: "obj_release", params: { agent: f.worker.principal, to: "none" } }])
+  f.set({ state: "canceled" })
+  batch(handback(f))
+  expect(f.list().reviews).toEqual([])
+  f.set({ state: "todo" })
+  batch([comment, { method: "obj_update", params: { item: "$0.item", set: { state: "in_review" } } }, release])
+  expect(f.list().reviews).toHaveLength(1)
+})
+
+test("E4 failed request storage rolls back hand-back, release, link and comment", () => {
+  const f = fixture()
+  f.change({ ...required, default_reviewer: f.peer.principal })
+  f.set({ agent: f.worker.principal })
+  const before = f.get()
+  const count = f.emittedSeqs.length
+  f.db.run("CREATE TRIGGER fail_request BEFORE INSERT ON obj_reviews BEGIN SELECT RAISE(ABORT, 'no storage'); END")
+  expect(() => f.call("obj_batch", { ops: handback(f) })).toThrow("no storage")
+  expect(f.get()).toEqual(before)
+  expect(f.emittedSeqs).toHaveLength(count)
+  expect(f.list().reviews).toEqual([])
+})
+
+function history(f: Fixture, item = f.id) {
+  return f.call("obj_events", { space: f.space.id, item }).events as import("./obj-types").ObjEvent[]
+}
+
+test("E5 defaults and guest triage reject completed configuration, imports and expanded children", () => {
+  const f = fixture(none, "org_read")
+  const space = f.space.id
+  const settings = (settings: Params) => f.call("obj_space_update", { space, set: { settings } })
+  for (const field of ["default_state", "triage_state"]) {
+    settings({ [field]: "done" })
+    refused(() => f.change(required), "invalid_params")
+    settings({ [field]: field === "default_state" ? "backlog" : "triage" })
+  }
+  f.change(required)
+  f.member(f.peer)
+  for (const field of ["default_state", "triage_state"]) {
+    const unsafe = { [field]: "done" }
+    refused(() => settings(unsafe), "invalid_params")
+    refused(() => f.call("obj_space_create", { slug: "bad", key: "BD", settings: { review: required, ...unsafe } }), "invalid_params")
+    const state = f.call("obj_put", { space, type: "state", name: field, category: "unstarted" })
+    settings({ [field]: state.id })
+    refused(() => f.call("obj_put", { space, type: "state", id: state.id, category: "completed" }), "invalid_params")
+    expect(f.create({}, field === "default_state" ? f.admin : f.owner).state).toBe(state.id)
+  }
+  const template = f.call("obj_put", {
+    space,
+    type: "template",
+    kind: "project",
+    name: "Ship",
+    children: [
+      { kind: "issue", title: "A" },
+      { kind: "issue", title: "B", state: "done" },
+    ],
+  })
+  const count = f.emittedSeqs.length
+  refused(() => f.create({ kind: "project", template: template.id }), "scope_refused", "review_required")
+  refused(() => f.create({ state: "done", ext_key: "old-1", created_at: "2020-01-01T00:00:00Z" }), "scope_refused", "review_required")
+  expect(f.emittedSeqs).toHaveLength(count)
+  const imported = f.create({ ext_key: "old-1" })
+  expect(imported.number).toBe(4)
+  f.decide(f.ask(f.peer, f.admin, imported.id), f.peer)
+  expect(f.set({ state: "done" }, imported.id).state).toBe("done")
+})
+
+test("E5 state migration consumes all approvals together or rolls every row back", () => {
+  const f = fixture()
+  const space = f.space.id
+  const state = f.call("obj_put", { type: "state", space, name: "Final check", category: "started" })
+  f.set({ state: state.id })
+  const other = f.create({ state: state.id })
+  f.decide(f.ask())
+  const migrate = () => f.call("obj_rm", { type: "state", space, id: state.id, move_to: "done" })
+  const initial = history(f)
+  refused(() => f.call("obj_put", { type: "state", space, id: state.id, category: "completed" }), "invalid_params")
+  refused(migrate, "scope_refused", "review_required")
+  expect(history(f)).toEqual(initial)
+  expect(f.get()).toMatchObject({ state: state.id, review: { latest: { used_version: null } } })
+  expect(f.get(other.id).state).toBe(state.id)
+  f.decide(f.ask(f.root, f.admin, other.id))
+  migrate()
+  for (const item of [f.id, other.id]) {
+    const done = f.get(item)
+    expect(done.state).toBe("done")
+    expect(history(f, item).at(-1)?.changes?.review?.to).toMatchObject({ state: "approved", used_version: done.version })
+  }
+})
+
+test("E5 archive and restore preserve history, suspend space review and require a fresh approval", () => {
+  const f = fixture(none)
+  const old = f.create({ archived: true })
+  f.change(required)
+  refused(() => f.create({ archived: true }), "scope_refused", "close_first")
+  refused(() => f.set({ archived: true }), "scope_refused", "close_first")
+  refused(() => f.ask(f.root, f.admin, old.id), "invalid_params")
+  refused(() => f.set({ state: "done" }, old.id), "scope_refused", "review_required")
+  f.set({ archived: false }, old.id)
+  const pending = f.ask(f.root, f.admin, old.id)
+  const approved = f.decide(f.ask())
+  const archive = (archived: boolean) => f.call("obj_space_update", { space: f.space.id, set: { archived } })
+  archive(true)
+  for (const round of [pending, approved]) {
+    expect(f.list({ item: round.item }).reviews[0]).toMatchObject({ state: "dismissed", dismissal: "space_archived", decision: round.decision })
+  }
+  refused(() => f.ask(), "invalid_params")
+  f.blocked()
+  archive(false)
+  f.blocked()
+  f.decide(f.ask())
+  const used = f.close().version
+  f.set({ archived: true })
+  refused(() => f.set({ state: "todo" }), "scope_refused", "close_first")
+  f.set({ archived: false })
+  expect(f.get().review.latest.used_version).toBe(used)
+  f.set({ state: "todo" })
+  f.blocked()
+  f.ask()
+  f.call("obj_put", { type: "relation", relation: "duplicate", item: f.id, to: old.id })
+  expect(f.list().reviews[0].dismissal).toBe("canceled")
+  expect(f.set({ archived: true }).state).toBe("canceled")
+})
+
+test("E5 completed material includes link heads and direct child adds, moves, restores and reopens", () => {
+  const f = fixture(none)
+  const child = f.create({ parent: f.id, state: "canceled", archived: true })
+  const other = f.create()
+  const link = f.link()
+  const removed = f.link({ url: `${url}/archived` })
+  f.call("obj_rm", { type: "link", id: removed.id })
+  f.close()
+  f.change(required)
+  const before = f.get()
+  for (const edit of [
+    () => f.set({ title: "changed" }),
+    () => f.set({ body: "changed", state: "todo" }),
+    () => f.link({ meta: { sha: "2" } }),
+    () => f.link({ url: `${url}/more` }),
+    () => f.call("obj_rm", { type: "link", id: link.id }),
+    () => f.call("obj_put", { type: "link", id: link.id, archived: true }),
+    () => f.call("obj_put", { type: "link", id: removed.id, archived: false }),
+    () => f.create({ parent: f.id }),
+    () => f.set({ parent: f.id }, other.id),
+    () => f.set({ archived: false }, child.id),
+  ])
+    refused(edit, "scope_refused", "reopen_first")
+  expect(f.get()).toEqual(before)
+  f.link({ meta: { ...pr.meta, checks: "pass" } })
+  const done = f.call("obj_put", { type: "state", space: f.space.id, name: "Released", category: "completed" })
+  f.set({ priority: 2, state: done.id })
+  expect(f.get().review.material).toBe(before.review.material)
+  f.set({ state: "todo" })
+  f.set({ archived: false }, child.id)
+  f.decide(f.ask())
+  f.close()
+  refused(() => f.set({ state: "todo" }, child.id), "scope_refused", "reopen_first")
+  expect(f.get(child.id).state).toBe("canceled")
+})
+
+test("E5 both grant paths isolate refused children, claim and release recheck the reviewer", () => {
+  const f = fixture()
+  const spec = { item: f.id, kind: "issue" } as const
+  const grant = () => f.obj.mapObjective(f.admin, f.worker.principal, spec, "Task", null)
+  f.decide(f.ask())
+  expect(grant()).toMatchObject({ short_id: "WK-2" })
+  expect(f.list().reviews[0].dismissal).toBe("material_changed")
+  f.decide(f.ask())
+  f.close()
+  const before = f.get()
+  const mark = f.emittedSeqs.length
+  f.db.transaction(() => {
+    expect(grant()).toBeNull()
+    expect(f.db.inTransaction).toBe(true)
+  })()
+  expect(f.call("obj_grant_map", { granter: f.admin.principal, endpoint: f.worker.principal, objective: spec }, { ...f.admin, principal: "system" })).toBeNull()
+  expect(f.emittedSeqs).toHaveLength(mark)
+  expect(f.get()).toEqual(before)
+  expect(f.create().number).toBe(3)
+  f.set({ state: "todo" })
+  f.ask()
+  f.call("obj_claim", { item: f.id }, f.root)
+  expect(f.list().reviews[0].dismissal).toBe("ineligible")
+  f.call("obj_claim", { item: f.id, release: true }, f.root)
+  f.deny(f.root)
+  f.decide(f.ask(f.owner), f.owner)
+  f.call("obj_claim", { item: f.id }, f.root)
+  f.call("obj_release", { agent: f.root.principal, to: f.worker.principal })
+  expect(f.list().reviews[0].dismissal).toBe("ineligible")
+  f.blocked()
+})
+
+test("E5 mirror sync and state changes are separate, including after approval", () => {
+  const f = fixture()
+  f.call("obj_space_update", {
+    space: f.space.id,
+    set: { settings: { mirrors: { tracker: { enabled: true, direction: "both", owns: { state: "external" } } } } },
+  })
+  const external = { tracker: { id: "7", synced_version: "v1" } }
+  f.set({ external })
+  f.blocked()
+  refused(() => f.set({ state: "in_review", external }), "invalid_params")
+  f.decide(f.ask())
+  refused(() => f.set({ state: "done", external }), "invalid_params")
+  const done = f.close()
+  f.set({ external: { tracker: { id: "7", synced_version: String(done.version) } } })
+  expect(f.get().review.latest.used_version).toBe(done.version)
+})
+
+function endpoint(presence: import("./objectives").ObjEndpointState["presence"]) {
+  return {
+    presence,
+    status: null,
+    status_at: null,
+    revivable: false,
+    wake: null,
+    waking: false,
+    declined: null,
+    retired: false,
+    stale: false,
+    title: null,
+    machine: null,
+    harness: null,
+    session: null,
+    transcript: null,
+    cwd: null,
+  }
+}
+
+function sendBack(f: Fixture, review: ObjReview, as = f.root) {
+  return f.call(
+    "obj_review_decide",
+    { item: review.item, review: review.id, decision: "changes_requested", comment: "Please revise this", client_id: `send-${review.id}` },
+    as,
+  )
+}
+
+test("E6 one send-back dispatch on changed or unchanged work for a human or agent verdict, including retries", () => {
+  for (const [presence, outcome] of [
+    ["online", "live"],
+    ["hibernated", "waking"],
+    ["offline", "queued"],
+  ] as const) {
+    for (const same of [true, false]) {
+      const f = fixture()
+      const reviewer = same ? f.root : f.peer
+      const target = f.worker.principal
+      f.endpoints.set(target, endpoint(presence))
+      f.set({ state: same ? "in_progress" : "in_review", agent: target })
+      const review = f.ask(reviewer, f.worker)
+      f.delivered.length = 0
+      const result = sendBack(f, review, reviewer)
+      expect(result.wake).toEqual({ target, outcome })
+      expect(sendBack(f, review, reviewer)).toEqual(result)
+      const events = history(f).filter((e) => e.seq > review.request_seq)
+      expect(events.map((e) => e.type)).toEqual(same ? ["updated", "woke"] : ["updated", "state", "woke"])
+      expect(events.at(-1)).toMatchObject({ actor: reviewer.principal, changes: { wake: { to: { target, outcome, reason: "sent_back" } } } })
+      expect(f.delivered).toHaveLength(presence === "online" ? 1 : 0)
+      expect(f.requests).toHaveLength(presence === "online" ? 0 : 1)
+      if (presence === "online")
+        expect(f.delivered[0]).toMatchObject({ actor: reviewer.principal, to: [target], obj: { seq: events.at(-1)!.seq, type: "woke" } })
+      else
+        expect(f.requests[0]).toMatchObject({
+          actor: reviewer.principal,
+          to: target,
+          kind: "request",
+          strict: false,
+          obj: { seq: events.at(-1)!.seq, type: "woke" },
+        })
+      expect(f.db.query("SELECT by,reason,outcome FROM obj_wakes").all()).toEqual([{ by: reviewer.principal, reason: "sent_back", outcome }])
+    }
+  }
+})
+
+test("E6 last_agent gets one wake after hand-back, throttling suppresses a second", () => {
+  const f = fixture()
+  const target = f.worker.principal
+  f.endpoints.set(target, endpoint("hibernated"))
+  f.parents.set(target, f.agent("ep_parent", f.owner).principal)
+  f.set({ agent: target })
+  f.change({ ...required, default_reviewer: f.root.principal })
+  f.call("obj_batch", { ops: handback(f) })
+  f.delivered.length = 0
+  expect(sendBack(f, f.list().reviews[0]).wake).toEqual({ target, outcome: "waking" })
+  expect(sendBack(f, f.ask()).wake).toEqual({ target, outcome: "throttled" })
+  expect(f.requests.map((r) => r.to)).toEqual([target])
+  expect(f.delivered.filter((d) => d.to.includes(target))).toEqual([])
+  expect(history(f).filter((e) => e.type === "woke")).toHaveLength(2)
+})
+
+test("E6 fresh lane only for absent, missing, retired or roleless targets", () => {
+  for (const cause of ["absent", "missing", "retired", "roleless"]) {
+    const f = fixture(required, "private")
+    f.member(f.peer)
+    f.member(f.worker)
+    const target = cause === "absent" ? null : f.worker.principal
+    f.set({ agent: target, state: "in_review" })
+    if (target && cause !== "missing") f.endpoints.set(target, { ...endpoint("online"), retired: cause === "retired" })
+    if (cause === "roleless") f.call("obj_space_member", { space: f.space.id, principal: target, remove: true })
+    const review = f.ask(f.peer)
+    f.delivered.length = 0
+    expect(sendBack(f, review, f.peer).wake).toEqual({ target, outcome: "fresh" })
+    expect(f.requests).toEqual([])
+    expect(f.delivered).toEqual([])
+    expect(f.db.query("SELECT principal FROM obj_notifs WHERE event = ''").all()).toEqual([{ principal: f.admin.principal }])
+  }
+})
+
+test("E6 refused delivery keeps the verdict and storage failure rolls back every effect", () => {
+  for (const presence of ["online", "hibernated"] as const) {
+    const f = fixture()
+    const target = f.worker.principal
+    f.endpoints.set(target, endpoint(presence))
+    f.set({ agent: target, state: "in_review" })
+    const review = f.ask()
+    const before = f.get()
+    const mark = f.emittedSeqs.length
+    const initial = history(f)
+    f.delivered.length = 0
+    const fail = (): never => {
+      throw new RelayError("unavailable", "store failed")
+    }
+    f.host.request = fail
+    f.host.deliver = fail
+    refused(() => sendBack(f, review), "unavailable")
+    expect(f.get()).toEqual(before)
+    expect(history(f)).toEqual(initial)
+    expect(f.emittedSeqs).toHaveLength(mark)
+    expect(f.db.query("SELECT * FROM obj_wakes").all()).toEqual([])
+    expect(f.delivered).toEqual([])
+    f.host.request = () => {
+      throw new RelayError("policy_refused", "unreachable")
+    }
+    f.host.deliver = () => false
+    const result = sendBack(f, review)
+    expect(result.wake).toEqual({ target, outcome: "skipped" })
+    expect(sendBack(f, review)).toEqual(result)
+    expect(f.get()).toMatchObject({ state: "in_progress", review: { latest: { state: "changes_requested" } } })
+    expect(history(f).filter((e) => e.type === "woke")).toHaveLength(1)
+  }
+})
+
+test("round events have consecutive seq, minimal changes, fixed summaries and temporary audience", () => {
+  const f = fixture()
+  f.set({ agent: f.worker.principal })
+  f.delivered.length = 0
+  const note = "Do not quote this"
+  const first = f.call("obj_review_request", { ...f.params(), request_note: note }, f.worker).review as ObjReview
+  f.decide(first, f.root, { comment: note })
+  expect(f.delivered.map((d) => d.to)).toEqual([[f.root.principal], [f.worker.principal]])
+  expect(JSON.stringify(f.delivered)).not.toContain(note)
+  f.set({ body: "Revision" })
+  f.set({ priority: 1 })
+  const second = f.decide(f.ask())
+  const done = f.close()
+  const events = history(f)
+  expect(events.map((e) => e.seq)).toEqual(events.map((_, i) => i + events[0]!.seq))
+  const reviews = events.filter((e) => e.changes?.review)
+  const side = (id: string, state: string, used_version: number | null = null, dismissal: string | null = null) => ({ id, state, used_version, dismissal })
+  expect(reviews.map((e) => e.changes?.review)).toEqual([
+    { from: null, to: side(first.id, "requested") },
+    { from: side(first.id, "requested"), to: side(first.id, "approved") },
+    { from: side(first.id, "approved"), to: side(first.id, "dismissed", null, "material_changed") },
+    { from: null, to: side(second.id, "requested") },
+    { from: side(second.id, "requested"), to: side(second.id, "approved") },
+    { from: side(second.id, "approved"), to: side(second.id, "approved", done.version) },
+  ])
+  expect(reviews[0]!.seq).toBe(first.request_seq)
+  expect(reviews[3]!.seq).toBe(second.request_seq)
+  for (const e of reviews) expect(e).toMatchObject({ record: null, type: "updated", summary: expect.stringMatching(/^Independent review/) })
+  expect(JSON.stringify(reviews)).not.toContain(note)
+  const inbox = f.call("obj_inbox", {}, f.root).notifications
+  expect(inbox.map((n: { reason: string }) => n.reason)).toEqual(["subscribed", "assigned", "subscribed", "assigned"])
+  expect(JSON.stringify(inbox)).not.toContain(note)
+  expect(f.list({}, f.root).reviews[1].comment).toBe(note)
+})
+
+test("review messages and reads recheck visibility, including queued messages and replay", () => {
+  const f = fixture(required, "private")
+  f.member(f.root)
+  f.member(f.peer)
+  const space = f.space.id
+  const hidden = f.create({ space: f.call("obj_space_create", { slug: "hidden", key: "HD" }).id })
+  f.call("obj_put", { type: "relation", relation: "related", item: f.id, to: hidden.id })
+  const request = { ...f.params(), request_note: hidden.id, client_id: "original" }
+  const first = f.call("obj_review_request", request)
+  const get = () => f.call("obj_get", { item: f.id, include: ["events", "relations"], reviews: true }, f.root)
+  const context = () => f.call("obj_context", { item: f.id, reviews: true }, f.root)
+  for (const view of [get(), context(), f.call("obj_inbox", {}, f.root), f.delivered]) {
+    expect(JSON.stringify(view)).not.toContain(hidden.id)
+    expect(JSON.stringify(view)).not.toContain(hidden.short_id)
+  }
+  expect(JSON.stringify(get().events)).toContain('"hidden":true')
+  expect(context().related).toHaveLength(0)
+  const verdict = { item: f.id, review: first.review.id, decision: "approved", client_id: "vote" }
+  f.call("obj_review_decide", verdict, f.root)
+  f.delivered.length = 0
+  f.call("obj_batch", {
+    ops: [
+      { method: "obj_review_request", params: f.params() },
+      { method: "obj_space_member", params: { space, principal: f.root.principal, remove: true } },
+    ],
+  })
+  expect(f.delivered).toEqual([])
+  expect(f.list().reviews[0].dismissal).toBe("ineligible")
+  for (const read of [get, context, () => f.list({}, f.root), () => f.call("obj_review_decide", verdict, f.root)]) refused(read, "not_found")
+  expect(f.call("obj_inbox", {}, f.root).notifications).toEqual([])
+})
+
+test("peer decisions precede owner review and bind cursors and context to the exact caller", () => {
+  const f = fixture()
+  for (let i = 0; i < 2; i++) f.create({ state: "in_review", owner: f.peer.principal, priority: 1 })
+  const round = f.ask(f.peer)
+  f.call("obj_inbox_mark", { all: true, archived: true }, f.peer)
+  const page = (reviews: boolean, cursor?: string, as = f.peer) => f.call("obj_items", { view: "decisions", reviews, limit: 1, count: true, cursor }, as)
+  const first = page(true)
+  expect(first.total).toBe(3)
+  expect(first.items[0]).toMatchObject({ id: f.id, decision_reason: "peer_review" })
+  expect(page(true, first.cursor).items[0].decision_reason).toBe("review")
+  const legacy = page(false)
+  expect(legacy.total).toBe(2)
+  refused(() => page(false, first.cursor), "invalid_params")
+  refused(() => page(true, legacy.cursor), "invalid_params")
+  expect(page(true, undefined, f.root).total).toBe(0)
+  for (const method of ["obj_get", "obj_context"]) {
+    const reason = (reviews: boolean) => f.call(method, { item: f.id, view: "decision", reviews }, f.peer).reason
+    expect(reason(true)).toBe("peer_review")
+    expect(reason(false)).toBeNull()
+  }
+  f.decide(round, f.peer)
+  expect(page(true).total).toBe(2)
+})
+
+test("E7 competing requests, verdict, edit and close serialize across migration and restart", () => {
+  const f = fixture()
+  const pins = f.params()
+  const round = f.ask()
+  refused(() => f.call("obj_review_request", pins), "scope_refused", "review_stale")
+  f.blocked()
+  f.decide(round)
+  refused(() => sendBack(f, round), "scope_refused", "review_stale")
+  f.set({ body: "After approval" })
+  f.blocked()
+  const next = f.decide(f.ask())
+  const version = f.close().version
+  refused(() => f.set({ body: "After close" }), "scope_refused", "reopen_first")
+  const restarted = f.reopen()
+  restarted.migrate()
+  restarted.migrate()
+  expect(restarted.call(f.admin, "obj_reviews", { item: f.id })).toMatchObject({
+    reviews: [
+      { ...next, used_version: version },
+      { id: round.id, dismissal: "material_changed" },
+    ],
+  })
+  const events = history(f).filter((e) => e.changes?.review)
+  expect(events).toHaveLength(6)
+  expect(events.at(-1)?.changes?.review?.to).toMatchObject({ id: next.id, used_version: version })
+  expect(restarted.call(f.admin, "obj_update", { item: f.id, set: { state: "done" } })).toMatchObject({ version })
+  expect(history(f).filter((e) => e.changes?.review)).toEqual(events)
+})
+
+test("E7 child reopen and parent close each block the other in either batch order", () => {
+  const f = fixture()
+  const child = f.create({ parent: f.id, state: "canceled" })
+  f.decide(f.ask())
+  const close = { method: "obj_update", params: { item: f.id, set: { state: "done" } } }
+  const reopen = { method: "obj_update", params: { item: child.id, set: { state: "todo" } } }
+  const before = history(f)
+  for (const first of [true, false]) {
+    refused(() => f.call("obj_batch", { ops: first ? [close, reopen] : [reopen, close] }), "scope_refused", first ? "reopen_first" : "review_required", {
+      op: 1,
+    })
+    expect(history(f)).toEqual(before)
+    expect(f.get(child.id).state).toBe("canceled")
+    expect(f.get().review.latest.used_version).toBeNull()
+  }
+  f.set({ state: "todo" }, child.id)
+  f.blocked()
+})
+
+test("E7 role loss, host reconciliation and identity changes at commit cannot race an approval", () => {
+  const f = fixture(required, "org_read")
+  f.member(f.peer)
+  f.member(f.root)
+  const pending = f.ask()
+  f.member(f.peer, "guest")
+  refused(() => f.decide(pending), "scope_refused", "review_stale")
+  f.member(f.peer)
+  const next = f.ask()
+  const controller = f.host.controller!
+  const before = history(f)
+  f.host.controller = (id) => {
+    f.identityChanged()
+    return controller(id)
+  }
+  refused(() => f.decide(next), "unavailable")
+  f.host.controller = controller
+  expect(history(f)).toEqual(before)
+  f.decide(next)
+  f.unknown.add(f.root.principal)
+  f.identityChanged()
+  f.blocked()
+  const dismissed = history(f).filter((e) => e.changes?.review && e.actor === "system")
+  expect(dismissed).toHaveLength(1)
+  expect(dismissed[0]!.changes?.review?.to).toMatchObject({ id: next.id, state: "dismissed", dismissal: "ineligible" })
+})
+
+test("E5 host failure after a verdict or a consumed approval leaks no event or notification", () => {
+  const f = fixture()
+  f.set({ agent: f.worker.principal })
+  const request = f.ask(f.root, f.worker)
+  const deliver = f.host.deliver
+  for (const action of [() => f.decide(request), f.close]) {
+    const before = f.get()
+    const seqs = [...f.emittedSeqs]
+    const notes = f.db.query("SELECT * FROM obj_notifs").all()
+    f.host.deliver = () => {
+      throw new Error("storage")
+    }
+    refused(action, "unavailable")
+    expect(f.emittedSeqs).toEqual(seqs)
+    expect(f.db.query("SELECT * FROM obj_notifs").all()).toEqual(notes)
+    expect(f.db.query("SELECT * FROM obj_wakes").all()).toEqual([])
+    expect(f.get()).toEqual(before)
+    f.host.deliver = deliver
+    action()
+  }
+  expect(f.get().review.latest.used_version).toBe(f.get().version)
+})
+
+test("E6 local host rolls back an enlisted live wake when the final write fails", () => {
+  const peer: ObjCaller = { principal: "mb_peer", kind: "member", steward: false }
+  class Local extends RelayCore {
+    protected override objHost() {
+      const host = super.objHost()
+      const principal = host.principal
+      const controller = host.controller!
+      host.principal = (id) => (id === peer.principal ? { id, kind: "member", name: "peer", address: "local/peer" } : principal(id))
+      host.controller = (id) => (id === peer.principal ? id : controller(id))
+      return host
+    }
+  }
+  const db = new Database(":memory:")
+  const core = new Local(
+    { all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] },
+    { hash: (v) => v, transaction: (fn) => db.transaction(fn)(), hostWriteFails: '"outcome":"live"' },
+  )
+  core.migrate()
+  const worker = core.claim({ handle: "worker", harness: "codex" }).endpoint.id
+  const call = (method: string, p: Params) => core.objCall({ kind: "human", tty: true }, method, p) as Params
+  const space = call("obj_space_create", { slug: "work", key: "WK", access: "org_write", settings: { review: required } }).id
+  const item = call("obj_create", { space, kind: "issue", agent: worker, state: "in_review", title: "Work" }).id
+  const { material } = call("obj_reviews", { item })
+  const request = call("obj_review_request", { item, reviewer: peer.principal, if_review: null, if_material: material, if_version: 1 }).review as ObjReview
+  core.takeObjOutbox()
+  const messages = () => db.query("SELECT COUNT(*) AS n FROM messages").get()
+  const before = messages()
+  refused(() => core.objCallAs(peer, "obj_review_decide", { item, review: request.id, decision: "changes_requested", comment: "Revise" }), "unavailable")
+  expect(core.takeObjOutbox()).toEqual({ deliveries: [], events: [], chats: [] })
+  expect(messages()).toEqual(before)
+  expect(db.query("SELECT * FROM obj_wakes").all()).toEqual([])
+  expect(call("obj_get", { item, reviews: true })).toMatchObject({ state: "in_review", review: { latest: { state: "requested" } } })
+})
+
+test("E6 the requesting parent gets one status while the released worker gets the wake", () => {
+  const f = fixture()
+  const lead = f.agent("ep_parent", f.owner)
+  f.parents.set(f.worker.principal, lead.principal)
+  f.endpoints.set(f.worker.principal, endpoint("hibernated"))
+  f.set({ agent: f.worker.principal, state: "in_review" })
+  f.call("obj_release", { agent: f.worker.principal })
+  const request = f.ask(f.root, lead)
+  f.delivered.length = 0
+  expect(sendBack(f, request).wake).toEqual({ target: f.worker.principal, outcome: "waking" })
+  expect(f.delivered).toMatchObject([{ to: [lead.principal], obj: { type: "updated" } }])
+  expect(f.requests.map((r) => r.to)).toEqual([f.worker.principal])
 })

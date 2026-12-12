@@ -9427,7 +9427,7 @@ export class RelayCore {
    * a loud objectives event as one inbox message to each agent: kind `status`, `to` and `via` the item topic, from the actor's endpoint or the
    * human; each recipient passes the per-recipient checks, never the scope decision, and a refused one is skipped
    */
-  private objDeliver(d: Parameters<ObjHost["deliver"]>[0]): void {
+  private objDeliver(d: Parameters<ObjHost["deliver"]>[0]): boolean {
     const sender = this.byId(d.actor) ?? this.byId(this.humanId())!
     const now = this.now()
     const accepted: EndpointRow[] = []
@@ -9437,7 +9437,7 @@ export class RelayCore {
       if (this.recipientRefusal(sender, row, "status", undefined, now)) continue
       accepted.push(row)
     }
-    if (!accepted.length) return
+    if (!accepted.length) return false
     const id = newId("msg", now)
     const expires = now + LIMITS.ttlDefaultS * 1000
     this.sql.all(
@@ -9462,6 +9462,7 @@ export class RelayCore {
       addresses: accepted.map((r) => this.address(r)),
       via: d.via,
     })
+    return true
   }
 
   /** the open item a grant mapped this agent to, while it is still its agent */

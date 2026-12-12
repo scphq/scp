@@ -259,7 +259,7 @@ export interface ObjItemView {
   archived_at: string | null
   version: number
   review?: ObjReviewSummary
-  decision_reason?: "review" | "blocked" | "mention" | "unassigned"
+  decision_reason?: "peer_review" | "review" | "blocked" | "mention" | "unassigned"
 }
 
 export interface ObjEvent {
