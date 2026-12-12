@@ -34,7 +34,7 @@ for (const mode of hookModes)
       for (const fn of cleanups.splice(0).reverse()) await fn()
     })
 
-    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID|SCP_PUSH_WAIT)/
+    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID|SCP_PUSH_WAIT)/
 
     function cleanEnv(extra: Record<string, string>): Record<string, string> {
       const env: Record<string, string> = {}

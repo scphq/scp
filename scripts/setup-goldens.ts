@@ -183,7 +183,7 @@ const EXISTING = [
   "[]",
   '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":5}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"swarm hook claude","timeout":5,"async":true},{"type":"command","command":"swarm hook claude --subagent","timeout":5}]}],"Stop":[{"hooks":[{"type":"command","command":"swarm hook claude --push-wait 0","timeout":5}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":2}]}]},"k":1}',
 ];
-/** Kimi config.toml texts: none, empty, a hook of the user's between other tables, hooks of ours in three spellings, and three that are refused */
+/** Kimi config.toml texts: none, empty, a hook of the user's between other tables, hooks of ours in three spellings, four that are refused, and three kept as they are */
 const KIMI_EXISTING = [
   undefined,
   "",
@@ -193,6 +193,10 @@ const KIMI_EXISTING = [
   'hooks = [{ event = "Stop", command = "x" }]\n',
   "hooks = 1\n",
   "[x",
+  'api_key = "secret"\n[bad\n',
+  "hooks = []\n",
+  "rate = nan\n",
+  '[[hooks]]\nevent = "Stop"\ncommand = "swarm hook kimi"\nmine = 1\n',
 ];
 const contents = (["claude", "codex", "agy", "opencode", "muse", "kimi"] as const).flatMap((kind) =>
   (kind === "opencode" || kind === "muse" ? [undefined] : kind === "kimi" ? KIMI_EXISTING : EXISTING).flatMap((existing) =>
@@ -321,6 +325,11 @@ const SCENARIOS: Scenario[] = [
       { harness: "kimi", write: true, pushWait: 0, env: { KIMI_CODE_HOME: "<root>/elsewhere" } },
       { harness: "kimi", scope: "project" },
     ],
+  },
+  {
+    name: "kimi names no line of a config that is not TOML",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[8]! },
+    runs: [{ harness: "kimi", write: true }],
   },
   {
     name: "kimi refuses an inline hooks array",

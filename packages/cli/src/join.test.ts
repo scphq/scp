@@ -108,7 +108,7 @@ test("join --under in a codex shell with no broker running names relay_join and 
 })
 
 const entry = join(import.meta.dir, "cli.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID|SCP_)/
 /** the router's variables, kept under SCP_CLI_NATIVE=1 so the CLI these tests start hands its verbs to the native swarm */
 const ROUTER = new Set(["SCP_NATIVE", "SCP_SWARM_BIN", "SCP_ROUTE_LOG"])
 

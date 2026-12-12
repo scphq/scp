@@ -13,7 +13,7 @@ const SPAWN_GRANT_TTL_S: i64 = 3600;
 const PRESETS: [&str; 4] = ["open", "tree", "parent", "none"];
 
 /// the spawner's own identity, which the harness it starts must not inherit
-const SPAWNER_IDENTITY: [&str; 20] = [
+const SPAWNER_IDENTITY: [&str; 21] = [
     "CLAUDE_BG_SOURCE",
     "CLAUDE_CODE_SESSION_KIND",
     "CLAUDE_CODE_IS_COWORK",
@@ -34,6 +34,7 @@ const SPAWNER_IDENTITY: [&str; 20] = [
     SPAWN_RUNNER,
     "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
     "SCP_AGY_CONVERSATION_FILE",
+    "KIMI_CODE_SESSION_ID",
 ];
 
 /// a request's parameters in the order the CLI writes them

@@ -24,7 +24,7 @@ export const DEMO_CAPTIONS = {
 export const CLAIMS = {
   harness: {
     title: "Every harness, one network.",
-    line: "Claude Code, Codex, OpenCode, pi, Muse, Agy and Grok message each other.",
+    line: "Claude Code, Codex, OpenCode, pi, Muse, Agy, Grok and Kimi Code message each other.",
     snippet: ['<relay-message from="local/w1" harness="codex">', "parser fixed, 214 tests green", "</relay-message>"],
   },
   sleep: {

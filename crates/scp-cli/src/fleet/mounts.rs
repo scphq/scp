@@ -485,8 +485,11 @@ pub fn gone_clients(harness: &str, file: &str) -> Vec<(String, bool)> {
             return Ok(opencode_client(&text)?.into_iter().collect());
         }
         let config = if harness == "kimi" {
-            let table: toml::Table = text.parse().map_err(|_| ())?;
-            from_toml(&toml::Value::Table(table))
+            let config = crate::setup::files::parse_toml(&text).map_err(|_| ())?;
+            if !matches!(config.get("hooks"), None | Some(Json::Arr(_))) {
+                return Err(());
+            }
+            config
         } else {
             Json::parse(text.as_bytes()).ok_or(())?
         };

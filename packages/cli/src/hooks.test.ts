@@ -49,7 +49,7 @@ for (const mode of hookModes)
     setDefaultTimeout(30_000)
 
     const entry = join(import.meta.dir, "cli.ts")
-    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID)/
+    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID)/
     const SECRET = `ghp_${"A1b2C3d4".repeat(5)}`
 
     function cleanEnv(extra: Record<string, string>): Record<string, string> {

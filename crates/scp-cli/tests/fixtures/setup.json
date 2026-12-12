@@ -1787,7 +1787,7 @@
       "existing": null,
       "blockStop": false,
       "launch": {},
-      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
@@ -1800,14 +1800,14 @@
         ],
         "native": "/opt/scp-hook"
       },
-      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
+      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --no-inject || exec /usr/bin/node /opt/custom.js hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
       "existing": "",
       "blockStop": false,
       "launch": {},
-      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
@@ -1820,14 +1820,14 @@
         ],
         "native": "/opt/scp-hook"
       },
-      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
+      "out": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --no-inject || exec /usr/bin/node /opt/custom.js hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
       "existing": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n",
       "blockStop": false,
       "launch": {},
-      "out": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+      "out": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
@@ -1840,14 +1840,14 @@
         ],
         "native": "/opt/scp-hook"
       },
-      "out": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
+      "out": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --no-inject || exec /usr/bin/node /opt/custom.js hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
       "existing": "[[ hooks ]] # ours\r\nevent = 'Stop'\r\ncommand = 'swarm hook kimi --push-wait 5'\r\n\r\n# next\r\n[a]\r\nb = 1\r\n\r\n[[hooks]]\r\ncommand = \"[ -x /gone/scp-hook ] && exec /gone/scp-hook swarm hook kimi || exec swarm hook kimi\"\r\nevent = \"SessionEnd\"",
       "blockStop": false,
       "launch": {},
-      "out": "\r\n# next\r\n[a]\r\nb = 1\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+      "out": "\r\n# next\r\n[a]\r\nb = 1\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
@@ -1860,14 +1860,14 @@
         ],
         "native": "/opt/scp-hook"
       },
-      "out": "\r\n# next\r\n[a]\r\nb = 1\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
+      "out": "\r\n# next\r\n[a]\r\nb = 1\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --no-inject || exec /usr/bin/node /opt/custom.js hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
       "existing": "[[hooks]]\nevent = \"Stop\"\ncommand = \"/usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread\"\ntimeout = 9\n[[hooks]]\nevent = \"Stop\"\ncommand = \"\"\"\n[x]\n\"\"\"\n",
       "blockStop": false,
       "launch": {},
-      "out": "[[hooks]]\nevent = \"Stop\"\ncommand = \"/usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread\"\ntimeout = 9\n[[hooks]]\nevent = \"Stop\"\ncommand = \"\"\"\n[x]\n\"\"\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+      "out": "[[hooks]]\nevent = \"Stop\"\ncommand = \"/usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread\"\ntimeout = 9\n[[hooks]]\nevent = \"Stop\"\ncommand = \"\"\"\n[x]\n\"\"\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
@@ -1880,7 +1880,7 @@
         ],
         "native": "/opt/scp-hook"
       },
-      "out": "[[hooks]]\nevent = \"Stop\"\ncommand = \"\"\"\n[x]\n\"\"\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
+      "out": "[[hooks]]\nevent = \"Stop\"\ncommand = \"\"\"\n[x]\n\"\"\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --no-inject || exec /usr/bin/node /opt/custom.js hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
     },
     {
       "kind": "kimi",
@@ -1941,6 +1941,86 @@
         "native": "/opt/scp-hook"
       },
       "error": true
+    },
+    {
+      "kind": "kimi",
+      "existing": "api_key = \"secret\"\n[bad\n",
+      "blockStop": false,
+      "launch": {},
+      "error": true
+    },
+    {
+      "kind": "kimi",
+      "existing": "api_key = \"secret\"\n[bad\n",
+      "blockStop": true,
+      "launch": {
+        "launcher": [
+          "/usr/bin/node",
+          "/opt/custom.js"
+        ],
+        "native": "/opt/scp-hook"
+      },
+      "error": true
+    },
+    {
+      "kind": "kimi",
+      "existing": "hooks = []\n",
+      "blockStop": false,
+      "launch": {},
+      "error": true
+    },
+    {
+      "kind": "kimi",
+      "existing": "hooks = []\n",
+      "blockStop": true,
+      "launch": {
+        "launcher": [
+          "/usr/bin/node",
+          "/opt/custom.js"
+        ],
+        "native": "/opt/scp-hook"
+      },
+      "error": true
+    },
+    {
+      "kind": "kimi",
+      "existing": "rate = nan\n",
+      "blockStop": false,
+      "launch": {},
+      "out": "rate = nan\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+    },
+    {
+      "kind": "kimi",
+      "existing": "rate = nan\n",
+      "blockStop": true,
+      "launch": {
+        "launcher": [
+          "/usr/bin/node",
+          "/opt/custom.js"
+        ],
+        "native": "/opt/scp-hook"
+      },
+      "out": "rate = nan\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --no-inject || exec /usr/bin/node /opt/custom.js hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
+    },
+    {
+      "kind": "kimi",
+      "existing": "[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\nmine = 1\n",
+      "blockStop": false,
+      "launch": {},
+      "out": "[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\nmine = 1\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+    },
+    {
+      "kind": "kimi",
+      "existing": "[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\nmine = 1\n",
+      "blockStop": true,
+      "launch": {
+        "launcher": [
+          "/usr/bin/node",
+          "/opt/custom.js"
+        ],
+        "native": "/opt/scp-hook"
+      },
+      "out": "[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\nmine = 1\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --no-inject || exec /usr/bin/node /opt/custom.js hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570 || exec /usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"[ -x /opt/scp-hook ] && exec /opt/scp-hook /usr/bin/node /opt/custom.js hook kimi || exec /usr/bin/node /opt/custom.js hook kimi\"\ntimeout = 2\n"
     }
   ],
   "scenarios": [
@@ -2697,7 +2777,7 @@
           },
           "lines": [
             "# merge into <root>/.kimi-code/config.toml (or rerun with --write)",
-            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2",
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2",
             "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
             "# while workers you started with swarm spawn still run, a stop waits up to 600 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn, and caps the wait at 570 s"
           ],
@@ -2723,7 +2803,7 @@
           ],
           "error": null,
           "files": {
-            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
             ".kimi-code/config.toml.bak-20300102030405": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n"
           },
           "modes": {
@@ -2744,7 +2824,7 @@
           ],
           "error": null,
           "files": {
-            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
             ".kimi-code/config.toml.bak-20300102030405": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n"
           },
           "modes": {
@@ -2769,9 +2849,9 @@
           ],
           "error": null,
           "files": {
-            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
             ".kimi-code/config.toml.bak-20300102030405": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n",
-            ".kimi-code/config.toml.bak-20300102030405-2": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+            ".kimi-code/config.toml.bak-20300102030405-2": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
           },
           "modes": {
             ".kimi-code/config.toml": 384,
@@ -2797,10 +2877,10 @@
           ],
           "error": null,
           "files": {
-            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
             ".kimi-code/config.toml.bak-20300102030405": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n",
-            ".kimi-code/config.toml.bak-20300102030405-2": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
-            "elsewhere/config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 0\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+            ".kimi-code/config.toml.bak-20300102030405-2": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "elsewhere/config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 0\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
           },
           "modes": {
             ".kimi-code/config.toml": 384,
@@ -2818,16 +2898,39 @@
           "lines": [],
           "error": "Kimi reads hooks only from its user config.toml: --scope user",
           "files": {
-            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            ".kimi-code/config.toml": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --block-stop-on-unread --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
             ".kimi-code/config.toml.bak-20300102030405": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n",
-            ".kimi-code/config.toml.bak-20300102030405-2": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
-            "elsewhere/config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 0\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
+            ".kimi-code/config.toml.bak-20300102030405-2": "default_model = \"k\"\n\n[[hooks]]\nevent = \"Stop\" # mine\ncommand = \"say done\"\n\n# keep me\n[mcp]\ndefault_deferred = true\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "elsewhere/config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 0\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n"
           },
           "modes": {
             ".kimi-code/config.toml": 384,
             ".kimi-code/config.toml.bak-20300102030405": 384,
             ".kimi-code/config.toml.bak-20300102030405-2": 384,
             "elsewhere/config.toml": 420
+          },
+          "links": {}
+        }
+      ]
+    },
+    {
+      "name": "kimi names no line of a config that is not TOML",
+      "files": {
+        ".kimi-code/config.toml": "api_key = \"secret\"\n[bad\n"
+      },
+      "runs": [
+        {
+          "run": {
+            "harness": "kimi",
+            "write": true
+          },
+          "lines": [],
+          "error": "<root>/.kimi-code/config.toml: it is not valid TOML; fix it or add the hooks by hand",
+          "files": {
+            ".kimi-code/config.toml": "api_key = \"secret\"\n[bad\n"
+          },
+          "modes": {
+            ".kimi-code/config.toml": 420
           },
           "links": {}
         }
@@ -2860,7 +2963,7 @@
           },
           "lines": [
             "# merge into <root>/.kimi-code/config.toml (or rerun with --write)",
-            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2",
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2",
             "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
             "# while workers you started with swarm spawn still run, a stop waits up to 600 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn, and caps the wait at 570 s"
           ],

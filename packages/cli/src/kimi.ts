@@ -8,6 +8,8 @@ const isObject = (value: unknown): value is Json => typeof value === "object" &&
 const TABLE = /^\s*\[/
 const HOOKS_TABLE = /^\s*\[\[\s*hooks\s*\]\]\s*(#[^\n]*)?$/
 const BLANK = /^\s*(#[^\n]*)?$/
+/** the keys Kimi takes in a hooks table */
+const KEYS = new Set(["event", "matcher", "command", "timeout"])
 
 /** `text` as a TOML basic string */
 const tomlString = (text: string): string =>
@@ -27,13 +29,26 @@ const sorted = (value: unknown): unknown =>
         )
       : value
 
-/** the `[[hooks]]` tables of a Kimi config.toml; throws when the file is not TOML or its hooks key is not a list */
-export function kimiHooks(text: string): unknown[] {
-  const hooks = (parse(text) as Json).hooks
-  if (hooks === undefined) return []
-  if (!Array.isArray(hooks)) throw new Error("its hooks key is not a list of tables")
-  return hooks
+/** a config.toml as parsed; the parser's own message quotes lines of the file, which holds API keys, so it is not passed on */
+function document(text: string): Json {
+  try {
+    return parse(text) as Json
+  } catch {
+    throw new Error("it is not valid TOML")
+  }
 }
+
+function hooksOf(config: Json): unknown[] {
+  if (config.hooks === undefined) return []
+  if (!Array.isArray(config.hooks)) throw new Error("its hooks key is not a list of tables")
+  return config.hooks
+}
+
+/** the `[[hooks]]` tables of a Kimi config.toml; throws when the file is not TOML or its hooks key is not a list */
+export const kimiHooks = (text: string): unknown[] => hooksOf(document(text))
+
+/** whether a hooks table is one setup wrote: our command, and no key Kimi does not take */
+const mine = (rule: unknown, prefixes: readonly string[]): boolean => isObject(rule) && Object.keys(rule).every((key) => KEYS.has(key)) && ours(rule, prefixes)
 
 /**
  * A Kimi config.toml with `rules` as its only hooks of ours: each `[[hooks]]` table of ours is cut from the text, the rest is kept as
@@ -41,8 +56,8 @@ export function kimiHooks(text: string): unknown[] {
  * `hooks = [...]` array no table can follow.
  */
 export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], prefixes: readonly string[] = []): { text: string; removed: number } {
-  const before = parse(existing ?? "") as Json
-  const had = kimiHooks(existing ?? "")
+  const before = document(existing ?? "")
+  const had = hooksOf(before)
   const lines = (existing ?? "").split("\n")
   const kept: string[] = []
   let removed = 0
@@ -55,21 +70,21 @@ export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], p
     while (end < lines.length && !TABLE.test(lines[end]!)) end++
     let last = end
     while (last > at + 1 && BLANK.test(lines[last - 1]!)) last--
-    let mine = false
+    let cut = false
     try {
       const found = kimiHooks(`${lines.slice(at, last).join("\n")}\n`)
-      mine = found.length > 0 && found.every((rule) => ours(rule, prefixes))
+      cut = found.length > 0 && found.every((rule) => mine(rule, prefixes))
     } catch {}
-    if (mine) removed++
-    kept.push(...lines.slice(mine ? last : at, end))
+    if (cut) removed++
+    kept.push(...lines.slice(cut ? last : at, end))
     at = end
   }
   const rest = removed ? kept.join("\n").trimEnd() : (existing ?? "").trimEnd()
   const text = [rest, rules.map(table).join("\n").trimEnd()].filter(Boolean).join("\n\n")
   const next = text ? `${text}\n` : ""
-  const hooks = [...had.filter((rule) => !ours(rule, prefixes)), ...rules]
+  const hooks = [...had.filter((rule) => !mine(rule, prefixes)), ...rules]
   const { hooks: _had, ...others } = before
-  const wanted = hooks.length ? { ...others, hooks } : others
+  const wanted = hooks.length || (before.hooks !== undefined && !had.length) ? { ...others, hooks } : others
   let after: unknown
   try {
     after = parse(next)

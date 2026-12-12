@@ -133,7 +133,7 @@ pub struct KimiRule {
 /// the longest timeout Kimi gives a hook, in seconds
 const KIMI_TIMEOUT_MAX_S: u32 = 600;
 
-/// Kimi awaits every hook; its stop's push wait is cut so its timeout stays within Kimi's 600 s.
+/// Kimi awaits every hook and takes nothing from one after a tool, which so offers none; its stop's push wait is cut so its timeout stays within Kimi's 600 s.
 pub fn kimi_hook_rules(options: &HookOptions) -> Vec<KimiRule> {
     let line = |extra: &[String]| {
         let mut words = vec!["hook".to_owned(), "kimi".to_owned()];
@@ -153,7 +153,7 @@ pub fn kimi_hook_rules(options: &HookOptions) -> Vec<KimiRule> {
     vec![
         rule("SessionStart", line(&[]), HOOK_TIMEOUT_S),
         rule("UserPromptSubmit", line(&[]), HOOK_TIMEOUT_S),
-        rule("PostToolUse", line(&[]), HOOK_TIMEOUT_S),
+        rule("PostToolUse", line(&[NO_INJECT.to_owned()]), HOOK_TIMEOUT_S),
         rule("Stop", line(&stop), timeout),
         rule("SessionEnd", line(&[]), 2),
     ]

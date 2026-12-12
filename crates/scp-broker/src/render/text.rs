@@ -485,9 +485,7 @@ pub fn peek_turn(event: &HookEvent, named: &str, payload: &Json) -> Option<(&'st
     let said = if role == "user" {
         prompt_text(payload.get("prompt"))?
     } else {
-        let last = payload
-            .get("last_assistant_message")
-            .or_else(|| payload.get("response_text"));
+        let last = field(payload, &["last_assistant_message", "response_text"]);
         Cow::Borrowed(as_string(last)?)
     };
     let mut text = take_units(&said, PEEK_RAW_CHARS);

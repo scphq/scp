@@ -6,7 +6,7 @@ import { swarmBinary } from "./test-setup"
 
 setDefaultTimeout(60_000)
 
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|ANTIGRAVITY_|CODEX_|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|KIMI_|ANTIGRAVITY_|CODEX_|SCP_)/
 const THREAD = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 const GRANT = `krt_${"ab".repeat(32)}`
 

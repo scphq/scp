@@ -8,7 +8,7 @@ setDefaultTimeout(180_000)
 
 const entry = join(import.meta.dir, "cli.ts")
 const fake = join(import.meta.dir, "setup-fake-harness.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_|SCP_)/
 const HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"]
 const root = mkdtempSync(join(process.env.HOME!, "setup-native-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -44,6 +44,7 @@ function swarm(engine: Engine, dir: string, args: string[], vars: Vars = {}) {
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !MARKERS.test(key)) env[key] = value
   delete env.CLAUDE_CONFIG_DIR
   delete env.GEMINI_CLI_HOME
+  delete env.KIMI_CODE_HOME
   Object.assign(env, {
     HOME: dir,
     CODEX_HOME: join(dir, ".codex"),

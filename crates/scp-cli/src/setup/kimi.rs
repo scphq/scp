@@ -73,6 +73,21 @@ fn sorted(value: &Json) -> Json {
     }
 }
 
+/// the keys Kimi takes in a hooks table
+const KEYS: [&str; 4] = ["event", "matcher", "command", "timeout"];
+
+/// a config.toml as parsed; the parser's own message is not passed on, since the TypeScript one quotes lines of a file that holds API keys
+fn document(text: &str) -> Result<Json, String> {
+    parse_toml(text).map_err(|_| "it is not valid TOML".to_owned())
+}
+
+/// whether a hooks table is one setup wrote: our command, and no key Kimi does not take
+fn mine(rule: &Json, prefixes: &[String]) -> Result<bool, String> {
+    let known =
+        matches!(rule, Json::Obj(_)) && rule.entries().iter().all(|(key, _)| KEYS.contains(key));
+    Ok(known && ours(rule, prefixes)?)
+}
+
 fn hooks_of(config: &Json) -> Result<Vec<Json>, String> {
     match config.get("hooks") {
         None => Ok(Vec::new()),
@@ -83,7 +98,7 @@ fn hooks_of(config: &Json) -> Result<Vec<Json>, String> {
 
 /// the `[[hooks]]` tables of a Kimi config.toml; an error when the file is not TOML or its hooks key is not a list
 pub fn kimi_hooks(text: &str) -> Result<Vec<Json>, String> {
-    hooks_of(&parse_toml(text)?)
+    hooks_of(&document(text)?)
 }
 
 /// A Kimi config.toml with `rules` as its only hooks of ours, and how many tables of ours were cut: each `[[hooks]]` table of ours is
@@ -95,7 +110,7 @@ pub fn kimi_hooks_toml(
     prefixes: &[String],
 ) -> Result<(String, usize), String> {
     let existing = existing.unwrap_or_default();
-    let before = parse_toml(existing)?;
+    let before = document(existing)?;
     let had = hooks_of(&before)?;
     let lines: Vec<&str> = existing.split('\n').collect();
     let mut kept: Vec<&str> = Vec::new();
@@ -116,7 +131,7 @@ pub fn kimi_hooks_toml(
             last -= 1;
         }
         let mine = kimi_hooks(&format!("{}\n", lines[at..last].join("\n"))).is_ok_and(|found| {
-            !found.is_empty() && found.iter().all(|rule| ours(rule, prefixes) == Ok(true))
+            !found.is_empty() && found.iter().all(|rule| mine(rule, prefixes) == Ok(true))
         });
         if mine {
             removed += 1;
@@ -138,8 +153,9 @@ pub fn kimi_hooks_toml(
         format!("{}\n", parts.join("\n\n"))
     };
     let mut hooks = Vec::new();
+    let empty = before.get("hooks").is_some() && had.is_empty();
     for rule in had {
-        if !ours(&rule, prefixes)? {
+        if !mine(&rule, prefixes)? {
             hooks.push(rule);
         }
     }
@@ -158,10 +174,13 @@ pub fn kimi_hooks_toml(
             .map(|(key, value)| (key.to_owned(), value.clone()))
             .collect(),
     );
-    if !hooks.is_empty() {
+    if !hooks.is_empty() || empty {
         wanted.set("hooks", Json::Arr(hooks));
     }
-    if parse_toml(&next).map(|after| sorted(&after)) != Ok(sorted(&wanted)) {
+    // compared as text, as JSON.stringify compares them: a NaN is not equal to itself
+    if parse_toml(&next).ok().map(|after| sorted(&after).compact())
+        != Some(sorted(&wanted).compact())
+    {
         return Err("its [[hooks]] tables cannot be edited in place".into());
     }
     Ok((next, removed))
@@ -206,5 +225,22 @@ mod tests {
         let (text, _) = kimi_hooks_toml(None, &rules, &[]).unwrap();
         assert!(text.starts_with("[[hooks]]\nevent = \"SessionStart\"\n"));
         assert_eq!(toml_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\u000a\"");
+        assert_eq!(
+            kimi_hooks_toml(Some("hooks = []\n"), &[], &[]),
+            Ok(("hooks = []\n".into(), 0))
+        );
+        assert_eq!(
+            kimi_hooks_toml(Some("rate = nan\n"), &[], &[]),
+            Ok(("rate = nan\n".into(), 0))
+        );
+        assert_eq!(
+            kimi_hooks_toml(Some("api_key = \"secret\"\n[bad\n"), &rules, &[]),
+            Err("it is not valid TOML".into())
+        );
+        let extra = "[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\nmine = 1\n";
+        assert_eq!(
+            kimi_hooks_toml(Some(extra), &[], &[]),
+            Ok((extra.into(), 0))
+        );
     }
 }
