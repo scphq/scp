@@ -1,7 +1,7 @@
 //! Objectives (SPEC 21) on the relay: each account's org spaces in an engine of its own, with the account's members and endpoints as
 //! principals. Owners and admins are stewards; a scoped session only reads. Asks and chat turns go out through the hub's own send
 //! path, objectives messages reach only bridges that serve objectives, and dashboards of members who may see them hear the events.
-use super::obj_host::{Outbox, Queued, RelayHost};
+use super::obj_host::{LiveKey, Outbox, Queued, RelayHost};
 use super::*;
 use scp_core::protocol::{ErrorCode, LIMITS, RelayError};
 use scp_objectives::engine::{AskSent, ObjChatLaunch, ObjSql, Objectives, SqlValue, sql};
@@ -348,6 +348,53 @@ impl ObjHome {
                 false
             }
         }
+    }
+}
+
+pub(super) struct Kept {
+    result: Value,
+    caller: ObjCaller,
+    from: String,
+    client: Option<String>,
+    pub cancelled: Option<watch::Receiver<()>>,
+}
+
+impl Kept {
+    async fn retract(&self, home: &ObjHome) -> std::result::Result<(), RelayError> {
+        let spec = &self.result["send"];
+        let outcome = if let Some(comment) = spec["comment"].as_str() {
+            home.engine
+                .host_ask_sent(
+                    comment,
+                    AskSent::Failed {
+                        error: "unavailable".into(),
+                    },
+                )
+                .await?;
+            let mut out = self.result.clone();
+            if let Some(map) = out.as_object_mut() {
+                map.remove("send");
+            }
+            out["message"] = Value::Null;
+            out["pending"] = json!(false);
+            out["error"] = json!("unavailable");
+            out
+        } else {
+            let (Some(chat), Some(seq)) =
+                (spec["obj"]["chat"].as_str(), self.result["seq"].as_f64())
+            else {
+                return Err(storage("missing chat turn"));
+            };
+            home.host.drop_turn(chat, seq);
+            home.engine.host_chat_unsend(chat, seq).await?;
+            Value::Null
+        };
+        if let Some(client) = &self.client {
+            home.engine
+                .host_idem_store(&self.caller.principal, client, outcome)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -792,7 +839,7 @@ impl AccountHub {
     /// An `obj_*` call from a hub client: its human acts as the member of its grant, its agent as itself.
     pub(super) async fn obj_client(
         &mut self,
-        id: &str,
+        request: &str,
         conn: &Connection,
         method: &str,
         p: &Value,
@@ -848,7 +895,7 @@ impl AccountHub {
         } else {
             self.limits.duration("httpWaitS", 25)
         };
-        self.obj_call(id, conn.clone(), caller, method, p, &from, max_s)
+        self.obj_call(request, conn.clone(), caller, method, p, &from, max_s)
             .await
     }
 
@@ -856,7 +903,7 @@ impl AccountHub {
     /// only reads.
     pub(super) async fn obj_forward(
         &mut self,
-        id: &str,
+        request: &str,
         c: &Connection,
         p: &Value,
     ) -> Result<xacct::Dispatch> {
@@ -915,7 +962,7 @@ impl AccountHub {
             ..Connection::default()
         };
         self.obj_call(
-            id,
+            request,
             origin,
             caller,
             &method,
@@ -1051,8 +1098,11 @@ impl AccountHub {
             tracing::warn!("objectives: retired agents keep their items: the store is unavailable");
             return;
         };
-        home.host
-            .refresh(self.all_endpoints().await.unwrap_or_default());
+        let Ok(rows) = self.all_endpoints().await else {
+            tracing::warn!("objectives: lane release waits for the endpoint directory");
+            return;
+        };
+        home.host.refresh(rows);
         for agent in agents {
             if let Err(e) = home.engine.release(agent, Some("parent")).await {
                 tracing::warn!(error = %e, "objectives: a retired agent keeps its items");
@@ -1061,10 +1111,69 @@ impl AccountHub {
         self.obj_flush().await;
     }
 
-    /// A request its judge's rounds gave up on: its committed ask or turn is no longer being sent.
-    pub(super) fn obj_abandon(&mut self, request: &str) {
-        if let Some((_, Some(key))) = self.obj_kept.remove(request) {
-            self.obj_sending.remove(&key);
+    /// Retired rows keep their ids even if a new machine takes the old name.
+    pub(super) async fn obj_retry_releases(&mut self, gone: std::collections::HashSet<String>) {
+        if gone.is_empty() || (self.obj.is_none() && !self.obj_holds().await.unwrap_or(false)) {
+            return;
+        }
+        let Some(home) = self.obj.clone() else {
+            return;
+        };
+        let Ok(open) = home
+            .engine
+            .sql()
+            .all(
+                "SELECT DISTINCT agent FROM obj_items WHERE agent IS NOT NULL AND archived_at IS NULL AND state_cat NOT IN ('completed', 'canceled')",
+                &[],
+            )
+            .await
+        else {
+            tracing::warn!("objectives: could not read open lanes");
+            return;
+        };
+        let agents: Vec<_> = open
+            .iter()
+            .filter_map(|row| row.str("agent").ok())
+            .filter(|id| gone.contains(id))
+            .collect();
+        self.obj_release(&agents).await;
+    }
+
+    /// Keep the key reserved until both the change and its replay are settled.
+    pub(super) async fn obj_abandon(&mut self, request: &str) {
+        let Some(kept) = self.obj_kept.get_mut(request) else {
+            return;
+        };
+        kept.cancelled = None;
+        let Some(home) = &self.obj else {
+            return;
+        };
+        if let Err(e) = kept.retract(home).await {
+            tracing::warn!(error = %e, "objectives: interrupted send awaits cleanup");
+            return;
+        }
+        if let Some(client) = &kept.client {
+            self.obj_sending
+                .remove(&format!("{}\u{0}{client}", kept.caller.principal));
+        }
+        self.obj_kept.remove(request);
+        self.obj_flush().await;
+    }
+
+    /// A retry can acquire the account before the interrupted judge task does.
+    async fn obj_reap(&mut self) {
+        let abandoned: Vec<_> = self
+            .obj_kept
+            .iter()
+            .filter(|(_, kept)| {
+                kept.cancelled
+                    .as_ref()
+                    .is_none_or(|c| c.has_changed().is_err())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for request in abandoned {
+            self.obj_abandon(&request).await;
         }
     }
 
@@ -1083,7 +1192,7 @@ impl AccountHub {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn obj_call(
         &mut self,
-        id: &str,
+        request: &str,
         origin: Connection,
         caller: ObjCaller,
         method: &str,
@@ -1101,9 +1210,20 @@ impl AccountHub {
             .as_ref()
             .filter(|_| sends)
             .map(|key| format!("{}\u{0}{key}", caller.principal));
-        let request = self.obj_request.clone().unwrap_or_else(|| id.to_owned());
-        let kept = if sends && self.obj_retry {
-            self.obj_kept.remove(&request).map(|(kept, _)| kept)
+        let kept = if sends {
+            if !self.obj_kept.contains_key(request)
+                && sending
+                    .as_ref()
+                    .is_some_and(|key| self.obj_sending.contains(key))
+            {
+                self.obj_reap().await;
+            }
+            if let Some(kept) = self.obj_kept.get(request)
+                && (kept.caller != caller || kept.from != from || kept.client != client_id)
+            {
+                return Err(Error::new("unauthorized", "the sending principal changed"));
+            }
+            self.obj_kept.remove(request).map(|kept| kept.result)
         } else {
             None
         };
@@ -1189,7 +1309,16 @@ impl AccountHub {
                         result = sent;
                     }
                     Err(error) if self.judge.has_pending() => {
-                        self.obj_kept.insert(request, (result, sending));
+                        self.obj_kept.insert(
+                            request.to_owned(),
+                            Kept {
+                                result,
+                                caller,
+                                from: from.to_owned(),
+                                client: client_id,
+                                cancelled: None,
+                            },
+                        );
                         return Err(error);
                     }
                     Err(error) => {
@@ -1479,9 +1608,11 @@ impl AccountHub {
             tracing::warn!("objectives store unavailable for its sweep");
             return;
         };
+        self.obj_reap().await;
         self.obj_answers(None).await;
-        home.host
-            .refresh(self.all_endpoints().await.unwrap_or_default());
+        let rows = self.all_endpoints().await.unwrap_or_default();
+        self.obj_retry_releases(retired_agents(&rows)).await;
+        home.host.refresh(rows);
         if let Err(e) = home.engine.sweep_chats().await {
             tracing::warn!(error = %e, "objectives chat sweep failed");
         }
@@ -1915,6 +2046,11 @@ impl AccountHub {
         let now = crate::now_ms();
         let mut members: Option<Vec<(String, Option<String>)>> = None;
         while let Some(e) = rest.events.first().cloned() {
+            let key = LiveKey::Event(e.space.clone(), e.seq);
+            if self.obj_published.contains(&key) {
+                rest.events.remove(0);
+                continue;
+            }
             let members = self.obj_dash_members(&mut members).await?;
             let mut rendered: Vec<(Value, Vec<String>)> = Vec::new();
             for (member, role) in members {
@@ -1930,14 +2066,27 @@ impl AccountHub {
                     None => rendered.push((event, vec![member.clone()])),
                 }
             }
+            let mut published = false;
             for (event, seen) in rendered {
                 let mut frame = json!({"type":"obj","at":iso(now),"space":e.event.space,"seq":e.seq,"event":event});
                 frame[OBJ_AUDIENCE] = json!(seen);
-                let _ = self.dashboard.send(frame);
+                published |= self.dashboard.send(frame).is_ok();
+            }
+            if published {
+                self.obj_published.record(key);
             }
             rest.events.remove(0);
         }
         while let Some(m) = rest.messages.first().cloned() {
+            let key = m
+                .message
+                .get("seq")
+                .and_then(Value::as_i64)
+                .map(|seq| LiveKey::Chat(m.chat.clone(), seq));
+            if key.as_ref().is_some_and(|k| self.obj_published.contains(k)) {
+                rest.messages.remove(0);
+                continue;
+            }
             let members = self.obj_dash_members(&mut members).await?;
             let mut seen = Vec::new();
             for (member, role) in members {
@@ -1952,7 +2101,11 @@ impl AccountHub {
             }
             let mut frame = json!({"type":"obj_chat","chat":m.chat,"message":m.message});
             frame[OBJ_AUDIENCE] = json!(seen);
-            let _ = self.dashboard.send(frame);
+            if self.dashboard.send(frame).is_ok()
+                && let Some(key) = key
+            {
+                self.obj_published.record(key);
+            }
             rest.messages.remove(0);
         }
         Ok(())
@@ -2099,7 +2252,7 @@ impl AccountHub {
     /// `POST /v1/obj/rpc` for one request of a signed-in member.
     pub(super) async fn obj_member_request(
         &mut self,
-        id: &str,
+        request: &str,
         member: &ObjMember,
         method: &str,
         params: &Value,
@@ -2126,7 +2279,7 @@ impl AccountHub {
             ..Connection::default()
         };
         let max_s = self.limits.duration("httpWaitS", 25);
-        self.obj_call(id, origin, caller, method, &params, &from, max_s)
+        self.obj_call(request, origin, caller, method, &params, &from, max_s)
             .await
     }
 
@@ -2317,39 +2470,13 @@ impl Hub {
         method: &str,
         params: &Value,
     ) -> Result<Value> {
-        let id = crate::random("obj_");
-        let mut hub = account.lock().await;
-        hub.initialize().await?;
-        let mut charged = Vec::new();
-        let mut round = 0;
-        loop {
-            hub.judge.begin_round(true, std::mem::take(&mut charged));
-            hub.obj_retry = round > 0;
-            let step = hub.obj_member_request(&id, member, method, params).await;
-            hub.obj_retry = false;
-            charged = hub.judge.take_charged();
-            let calls = hub.judge.take_pending();
-            hub.judge.end_round();
-            if calls.is_empty() {
-                hub.obj_abandon(&id);
-                drop(hub);
-                return self.complete(account, step?).await;
-            }
-            if round + 1 >= 3 {
-                hub.obj_abandon(&id);
-                hub.judge.abandon(calls);
-                hub.judge.refund(charged);
-                return Err(Error::new(
-                    "unavailable",
-                    "the recipients kept changing while the relay judge ran: send again",
-                ));
-            }
-            drop(hub);
-            let answers = futures_util::future::join_all(calls.iter().map(|call| call.ask())).await;
-            hub = account.lock().await;
-            hub.judge.deposit(calls, answers);
-            round += 1;
-        }
+        self.execute_as(
+            account,
+            xacct::Requester::Member(member.clone()),
+            method,
+            params,
+        )
+        .await
     }
 
     /// `GET /v1/obj/bootstrap` for a member.

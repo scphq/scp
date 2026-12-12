@@ -118,6 +118,11 @@ struct Origin {
     id: Option<String>,
     client_id: Option<String>,
 }
+pub(super) enum Requester {
+    Socket(String),
+    Member(ObjMember),
+}
+
 pub(super) enum Dispatch {
     Done(Value),
     Send(Box<Pending>),
@@ -1075,9 +1080,6 @@ impl Hub {
         .await;
         result.map_err(|e| e.wire())
     }
-    /// Dispatches `method`. A judged send whose judge must ask the model leaves those calls: they run with the account
-    /// released, and the request is dispatched again with their answers, every check read anew, so what commits is judged
-    /// against the state it commits to. Past three rounds of moving recipients it is refused.
     pub(super) async fn execute(
         &self,
         account: &Arc<Mutex<AccountHub>>,
@@ -1085,42 +1087,124 @@ impl Hub {
         method: &str,
         p: &Value,
     ) -> Result<Value> {
+        self.execute_as(
+            account,
+            Requester::Socket(connection.to_owned()),
+            method,
+            p,
+        )
+        .await
+    }
+
+    pub(super) async fn execute_as(
+        &self,
+        account: &Arc<Mutex<AccountHub>>,
+        requester: Requester,
+        method: &str,
+        p: &Value,
+    ) -> Result<Value> {
+        let inner = if method == "obj_forward" {
+            string(p, "method")
+        } else {
+            method
+        };
+        let step = if matches!(inner, "obj_ask" | "obj_chat_send") {
+            // The sender is a drop guard. Let a locked store operation finish, but interrupt
+            // an unlocked judge wait even if the socket task was aborted.
+            let (guard, cancelled) = watch::channel(());
+            let local = account.clone();
+            let method = method.to_owned();
+            let params = p.clone();
+            let result = tokio::spawn(async move {
+                Self::rounds(&local, requester, &method, &params, Some(cancelled)).await
+            })
+            .await
+            .map_err(|_| Error::new("unavailable", "objectives send interrupted"))?;
+            drop(guard);
+            result?
+        } else {
+            Box::pin(Self::rounds(account, requester, method, p, None)).await?
+        };
+        self.complete(account, step).await
+    }
+
+    /// Judge calls run with the account released. Dispatch checks the recipients again
+    /// under the lock, keeping only this request's committed objectives change.
+    async fn rounds(
+        account: &Arc<Mutex<AccountHub>>,
+        requester: Requester,
+        method: &str,
+        p: &Value,
+        mut cancelled: Option<watch::Receiver<()>>,
+    ) -> Result<Dispatch> {
         let request = crate::random("req_");
         let mut hub = account.lock().await;
+        if cancelled.as_ref().is_some_and(|c| c.has_changed().is_err()) {
+            return Err(Error::new("unavailable", "caller disconnected"));
+        }
+        if matches!(&requester, Requester::Member(_)) {
+            hub.initialize().await?;
+        }
         let mut charged = Vec::new();
         let mut round = 0;
         let mut audience = None;
         loop {
             hub.judge.begin_round(true, std::mem::take(&mut charged));
             hub.audience = audience.take();
-            hub.obj_request = Some(request.clone());
-            let step = hub.dispatch(connection, method, p, round == 0).await;
-            hub.obj_request = None;
+            let step = match &requester {
+                Requester::Socket(connection) => {
+                    hub.dispatch(connection, &request, method, p, round == 0)
+                        .await
+                }
+                Requester::Member(member) => {
+                    hub.obj_member_request(&request, member, method, p).await
+                }
+            };
             audience = hub.audience.take();
             charged = hub.judge.take_charged();
             let calls = hub.judge.take_pending();
             hub.judge.end_round();
             if calls.is_empty() {
-                hub.obj_abandon(&request);
-                drop(hub);
-                return self.complete(account, step?).await;
+                hub.obj_abandon(&request).await;
+                return step;
             }
             if round + 1 >= 3 {
-                hub.obj_abandon(&request);
                 hub.judge.abandon(calls);
                 hub.judge.refund(charged);
+                hub.obj_abandon(&request).await;
                 return Err(Error::new(
                     "unavailable",
                     "the recipients kept changing while the relay judge ran: send again",
                 ));
             }
+            if let Some(kept) = hub.obj_kept.get_mut(&request) {
+                kept.cancelled = cancelled.clone();
+            }
             drop(hub);
-            let answers = futures_util::future::join_all(calls.iter().map(|call| call.ask())).await;
+            let asking = futures_util::future::join_all(calls.iter().map(|call| call.ask()));
+            let answers = if let Some(signal) = &mut cancelled {
+                tokio::select! {
+                    _ = signal.changed() => None,
+                    answers = asking => Some(answers),
+                }
+            } else {
+                Some(asking.await)
+            };
             hub = account.lock().await;
-            hub.judge.deposit(calls, answers);
-            round += 1;
+            if let Some(answers) = answers
+                && cancelled.as_ref().is_none_or(|c| c.has_changed().is_ok())
+            {
+                hub.judge.deposit(calls, answers);
+                round += 1;
+            } else {
+                hub.judge.abandon(calls);
+                hub.judge.refund(charged);
+                hub.obj_abandon(&request).await;
+                return Err(Error::new("unavailable", "caller disconnected"));
+            }
         }
     }
+
     pub(super) async fn poll(
         &self,
         account: &Arc<Mutex<AccountHub>>,

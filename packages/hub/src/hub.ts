@@ -532,6 +532,7 @@ export class RelayHub {
   private readonly endedCredentials = new Map<string, number>()
   /** the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait */
   private readonly objSending = new Set<string>()
+  private readonly objPublished = new Set<string>()
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
   private readonly syncs = new SyncTracker()
   /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
@@ -644,6 +645,7 @@ export class RelayHub {
   /** forgets the core and in-memory state after the object's storage was deleted; the next init migrates afresh */
   reset(): void {
     this.core = null
+    this.objPublished.clear()
     this.account = ""
     this.stored = null
     this.denied = null
@@ -2572,6 +2574,15 @@ export class RelayHub {
     }
   }
 
+  /** Remember only completed publications, so the host can retry a failed callback. */
+  private objPublish(kind: "event" | "chat", stream: string, seq: unknown, publish: () => void): void {
+    const key = JSON.stringify([this.account, kind, stream, seq])
+    if (this.objPublished.has(key)) return
+    publish()
+    this.objPublished.add(key)
+    if (this.objPublished.size > 4096) this.objPublished.delete(this.objPublished.values().next().value!)
+  }
+
   /** routes objectives messages to machines that serve objectives, tells dashboards of events and chats, and starts chats on their machines */
   objFlush(): void {
     const core = this.relay
@@ -2585,16 +2596,20 @@ export class RelayHub {
     const emit = this.deps.objDashboard
     for (const e of out.events) {
       const frame = (event: typeof e.event) => ({ type: "obj", at: new Date(this.now()).toISOString(), space: e.event.space, seq: e.seq, event })
-      emit?.(
-        frame(e.event),
-        ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
-        ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
+      this.objPublish("event", e.space, e.seq, () =>
+        emit?.(
+          frame(e.event),
+          ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
+          ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
+        ),
       )
     }
     for (const entry of out.chats) {
       if ("message" in entry)
-        emit?.({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
-          core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+        this.objPublish("chat", entry.message.chat, entry.message.message.seq, () =>
+          emit?.({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
+            core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+          ),
         )
       else if ("start" in entry) this.objChatStart(entry.start)
       else this.objChatEnd(entry.end)

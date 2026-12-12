@@ -133,6 +133,39 @@ test("a broker forwards its agent's calls, its machine's human acts as the membe
   expect(created.at(-1)!.sees({ member: "mb_zed", role: "member" })).toBe(false)
 })
 
+test("a dashboard sees a committed event once per space and a turn once per chat, including after a failed publication", async () => {
+  const { hub, member, call, frames } = setup()
+  const owner = member("ana", "owner")
+  // biome-ignore-start lint/complexity/useLiteralKeys: replay private host callbacks and fail the dashboard once
+  const core = hub["relay"]
+  const host = core["objHost"]()
+  const deps = hub["deps"]
+  // biome-ignore-end lint/complexity/useLiteralKeys: replay private host callbacks and fail the dashboard once
+  const create = async (slug: string) => {
+    await call(owner, "obj_space_create", { slug, key: slug.toUpperCase() })
+    core.objCallAs({ principal: owner.member, kind: "member", steward: true }, "obj_create", { space: slug, kind: "issue", title: slug })
+    return core.takeObjOutbox().events[0]!
+  }
+  const first = await create("one")
+  const second = await create("two")
+  expect(first.seq).toBe(second.seq)
+  frames.length = 0
+  const dashboard = deps.objDashboard!
+  deps.objDashboard = () => {
+    throw new Error("offline")
+  }
+  host.emit(first)
+  expect(() => hub.objFlush()).toThrow("offline")
+  deps.objDashboard = dashboard
+  for (const event of [first, first, second]) {
+    host.emit(event)
+    hub.objFlush()
+  }
+  for (const chat of ["left", "left", "right"]) host.chatMessage({ chat, owner: owner.member, space: first.space, message: { seq: 1 } })
+  hub.objFlush()
+  expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([first.event.space, second.event.space, "left", "right"])
+})
+
 test("a retried ask through the hub returns its first result and sends once", async () => {
   const { bridge, member, call } = setup()
   const laptop = await bridge("laptop", true, "tok_l", "ana")

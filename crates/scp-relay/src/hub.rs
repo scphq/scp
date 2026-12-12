@@ -225,18 +225,14 @@ pub struct AccountHub {
     obj_stores: Arc<obj::ObjStores>,
     /// the account's objectives engine, once opened
     obj: Option<Arc<obj::ObjHome>>,
-    /// an ask's or chat turn's committed result by request, with its caller's client_id, kept while the judge's rounds send it
-    /// again
-    obj_kept: HashMap<String, (Value, Option<String>)>,
+    obj_published: obj_host::Published,
+    /// Committed asks and turns waiting for their own judge round.
+    obj_kept: HashMap<String, obj::Kept>,
     /// the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait
     obj_sending: std::collections::HashSet<String>,
     /// the final result of a send that could not be recorded, by caller and client_id, kept reserved until it is: null when a
     /// refused send's result was not forgotten
     obj_unsettled: HashMap<String, Value>,
-    /// the request runs again with its judge's answers
-    obj_retry: bool,
-    /// the socket request being dispatched, which keys what its judge's rounds keep
-    obj_request: Option<String>,
 }
 impl AccountHub {
     async fn initialize(&mut self) -> Result<()> {
@@ -245,6 +241,7 @@ impl AccountHub {
         }
         let mut changes = HubWrite::default();
         let rows = self.store.endpoints(&self.account_id, None).await?;
+        let gone = retired_agents(&rows);
         if !rows
             .iter()
             .any(|e| e.kind == "human" && e.machine.is_empty())
@@ -261,6 +258,7 @@ impl AccountHub {
         }
         self.store.hub_write(&self.account_id, changes).await?;
         self.recover_holds().await?;
+        self.obj_retry_releases(gone).await;
         self.initialized = true;
         Ok(())
     }
@@ -268,6 +266,7 @@ impl AccountHub {
     async fn dispatch(
         &mut self,
         id: &str,
+        request: &str,
         method: &str,
         p: &Value,
         charge: bool,
@@ -282,17 +281,27 @@ impl AccountHub {
         if charge {
             self.spend(id, &conn, method, p, crate::now_ms()).await?;
         }
-        self.obj_retry = !charge;
         if !p.is_object() {
             return Err(invalid("params must be an object"));
         }
-        let result = self.dispatch_inner(id, &conn, method, p).await?;
+        let result = self.dispatch_request(id, request, &conn, method, p).await?;
         self.surface().await?;
         Ok(result)
     }
     async fn dispatch_inner(
         &mut self,
         id: &str,
+        conn: &Connection,
+        method: &str,
+        p: &Value,
+    ) -> Result<xacct::Dispatch> {
+        self.dispatch_request(id, &crate::random("req_"), conn, method, p)
+            .await
+    }
+    async fn dispatch_request(
+        &mut self,
+        id: &str,
+        request: &str,
         conn: &Connection,
         method: &str,
         p: &Value,
@@ -338,10 +347,10 @@ impl AccountHub {
         }
         if self.obj_served() && method.starts_with("obj_") {
             if conn.role == "bridge" && method == "obj_forward" {
-                return self.obj_forward(id, conn, p).await;
+                return self.obj_forward(request, conn, p).await;
             }
             if conn.role != "bridge" && method != "obj_forward" {
-                return self.obj_client(id, conn, method, p).await;
+                return self.obj_client(request, conn, method, p).await;
             }
         }
         if self.topics
@@ -462,6 +471,12 @@ fn long_poll(body: &Value) -> bool {
 }
 fn retired(e: &Endpoint) -> bool {
     e.machine.is_empty() && e.handle.starts_with(GONE)
+}
+fn retired_agents(rows: &[Endpoint]) -> std::collections::HashSet<String> {
+    rows.iter()
+        .filter(|e| e.kind == "agent" && retired(e))
+        .map(|e| e.id.clone())
+        .collect()
 }
 /// The account's own human endpoint, offline until a human hello claims it.
 fn human_row(now: i64) -> Endpoint {
@@ -756,11 +771,10 @@ impl Hub {
                         hub_credentials: std::collections::HashSet::new(),
                         obj_stores: self.objectives.clone(),
                         obj: None,
+                        obj_published: obj_host::Published::default(),
                         obj_kept: HashMap::new(),
                         obj_sending: std::collections::HashSet::new(),
                         obj_unsettled: HashMap::new(),
-                        obj_retry: false,
-                        obj_request: None,
                     })
                 })
             })

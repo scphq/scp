@@ -3137,7 +3137,11 @@ impl scp_core::judge::provider::JudgeClient for GatedJudge {
         _: &str,
     ) -> std::result::Result<String, scp_core::judge::provider::ProviderError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.gate.acquire().await.expect("gate").forget();
+        self.gate
+            .acquire()
+            .await
+            .map_err(|_| scp_core::judge::provider::ProviderError::Outage)?
+            .forget();
         Ok(json!({"verdict":"pass","categories":[],"reason":"ok","redactions":[]}).to_string())
     }
 }
@@ -3349,4 +3353,496 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
         }
     }
     assert!(finished, "{url}");
+}
+
+fn relay_stores(sqlite: &str) -> impl Iterator<Item = String> {
+    std::iter::once(sqlite.to_owned()).chain(std::env::var("SCP_RELAY_TEST_PG").ok())
+}
+
+/// PostgreSQL tests share the database, so each uses a fresh account and objectives schema.
+async fn relay_fixture(url: &str, judge: Option<JudgeSetup>) -> (Arc<Hub>, Grant) {
+    if url.starts_with("sqlite:") {
+        return fixture_at(url, crate::http::Limits::default(), judge).await;
+    }
+    let store = scp_relay_store::connect(url).await.unwrap();
+    let name = &crate::random("obj")[..24];
+    crate::admin::account(store.as_ref(), name).await.unwrap();
+    let (account, member) = crate::admin::member(store.as_ref(), name, "member", None, None)
+        .await
+        .unwrap();
+    let (_, credential) = crate::admin::credential(&account, &member, true, "test".into(), None);
+    store.create_credential(credential.clone()).await.unwrap();
+    let grant = crate::http::grant(&scp_relay_store::Identity {
+        credential,
+        account,
+        member,
+    });
+    let hub = Hub::new(store, crate::http::Limits::default())
+        .with_judge(judge)
+        .with_objectives(ObjBackend::beside(url));
+    (Arc::new(hub), grant)
+}
+
+fn relay_owner(g: &Grant) -> ObjMember {
+    ObjMember {
+        name: "member".into(),
+        ..member(&g.actor_id, g.role, false)
+    }
+}
+
+#[test]
+fn retired_lanes_are_handed_back_once_at_startup_or_on_sweep() {
+    deep(async {
+        for restart in [true, false] {
+            let dir = std::env::temp_dir().join(&crate::random("scp-lanes-")[..40]);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = format!("sqlite://{}", dir.join("relay.db").display());
+            for url in relay_stores(&file) {
+                retired_lane(&url, restart).await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    });
+}
+
+async fn retired_lane(url: &str, restart: bool) {
+    let (hub, g) = relay_fixture(url, None).await;
+    let a = account(&hub, &g).await;
+    let owner = relay_owner(&g);
+    let (_, _, _parent) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let (local, id, _child) = objectives_bridge(&hub, &g, "desk", true).await;
+    let mirror = hub
+        .call(
+            &local,
+            &id,
+            request(
+                20,
+                "mirror",
+                json!({"endpoints":[{"address":"local/sub","kind":"agent","harness":"codex","presence":"online","parent_ep":null,"depth":0,"parent_addr":"laptop/impl"}]}),
+            ),
+            false,
+        )
+        .await;
+    assert!(mirror.get("error").is_none(), "{mirror}");
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    for agent in ["laptop/impl", "desk/sub"] {
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_space_member",
+            json!({"space":"scp","principal":format!("{}/{agent}", a.handle),"role":"member"}),
+        )
+        .await
+        .unwrap();
+    }
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"scp","kind":"issue","title":"hand back","agent":format!("{}/desk/sub", a.handle)}),
+    )
+    .await
+    .unwrap();
+    let parent = {
+        let mut h = local.lock().await;
+        let parent = h
+            .endpoints()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.machine == "laptop" && e.handle == "impl")
+            .unwrap();
+        let home = h.obj_home().await.unwrap();
+        home.host.failed.store(true, Ordering::SeqCst);
+        let conn = h.connections[&id].clone();
+        h.remove_machine(&id, &conn, &json!({"name":"desk"}))
+            .await
+            .unwrap();
+        assert!(!home.host.failed.load(Ordering::SeqCst));
+        assert!(
+            h.endpoints()
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| e.machine != "desk")
+        );
+        let rows = home
+            .engine
+            .sql()
+            .all("SELECT agent FROM obj_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(json!(rows[0].str("agent").unwrap()), item["agent"]);
+        parent.id
+    };
+    drop(local);
+    let hub = if restart {
+        let store = hub.store.clone();
+        drop(hub);
+        let backend = ObjBackend::beside(url);
+        Arc::new(Hub::new(store, crate::http::Limits::default()).with_objectives(backend))
+    } else {
+        hub
+    };
+    let local = hub.account(&g).await;
+    if restart {
+        local.lock().await.initialize().await.unwrap();
+    } else {
+        local.lock().await.sweep().await.unwrap();
+    }
+    for _ in 0..2 {
+        let got = call(&hub, &a, &owner, "obj_get", json!({"item":item["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(got["agent"], parent, "{got}");
+        assert_eq!(got["last_agent"], item["agent"], "{got}");
+        assert_eq!(got["owner"], item["owner"], "{got}");
+        assert_eq!(
+            got["version"].as_i64().unwrap(),
+            item["version"].as_i64().unwrap() + 1
+        );
+        local.lock().await.sweep().await.unwrap();
+    }
+    let events = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_events",
+        json!({"space":"scp","item":item["id"]}),
+    )
+    .await
+    .unwrap();
+    let moved = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "assigned" && e["changes"]["agent"]["from"] == item["agent"])
+        .count();
+    assert_eq!(moved, 1, "{events}");
+}
+
+#[test]
+fn live_repeats_are_local_to_a_space_or_chat_and_failed_publication_retries() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            live_repeats(&url).await;
+        }
+    });
+}
+
+async fn live_repeats(url: &str) {
+    let (hub, g) = relay_fixture(url, None).await;
+    let a = account(&hub, &g).await;
+    let owner = relay_owner(&g);
+    let account = hub.account(&g).await;
+    let mut events = Vec::new();
+    for (slug, key) in [("one", "ONE"), ("two", "TWO")] {
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_space_create",
+            json!({"slug":slug,"key":key}),
+        )
+        .await
+        .unwrap();
+        let mut local = account.lock().await;
+        let caller = local
+            .obj_member_caller(Some(&owner.id), Some(owner.role), false, None)
+            .await
+            .unwrap();
+        local
+            .obj_engine(
+                &caller,
+                "obj_create",
+                json!({"space":slug,"kind":"issue","title":slug}),
+            )
+            .await
+            .unwrap();
+        let out = local.obj.as_ref().unwrap().host.take();
+        events.push(out.events.into_iter().next().unwrap());
+    }
+    let [first, second] = events.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(first.seq, second.seq);
+    let mut local = account.lock().await;
+    let home = local.obj_home().await.unwrap();
+    let host: &dyn scp_objectives::engine::ObjHost = home.host.as_ref();
+    let mut frames = local.dashboard.subscribe();
+    home.host
+        .out
+        .lock()
+        .unwrap()
+        .unstaged
+        .push(("fail".into(), json!({})));
+    host.emit(first.clone()).await.unwrap();
+    local.obj_flush().await;
+    assert!(frames.try_recv().is_err());
+    home.host.out.lock().unwrap().unstaged.clear();
+    local.obj_flush().await;
+    assert_eq!(frames.try_recv().unwrap()["space"], first.event.space);
+    host.emit(first.clone()).await.unwrap();
+    host.emit(second.clone()).await.unwrap();
+    for chat in ["left", "left", "right"] {
+        host.chat_message(scp_objectives::engine::ObjChatMessageOut {
+            chat: chat.into(),
+            owner: format!("mb_{}", owner.id),
+            space: first.space.clone(),
+            message: serde_json::from_value(json!({"seq":1,"from":"human","text":"hi"})).unwrap(),
+        })
+        .await
+        .unwrap();
+    }
+    local.obj_flush().await;
+    assert_eq!(frames.try_recv().unwrap()["space"], second.event.space);
+    assert_eq!(frames.try_recv().unwrap()["chat"], "left");
+    assert_eq!(frames.try_recv().unwrap()["chat"], "right");
+    assert!(frames.try_recv().is_err());
+}
+
+struct JudgedItem {
+    hub: Arc<Hub>,
+    local: Arc<Mutex<AccountHub>>,
+    id: String,
+    rx: mpsc::Receiver<String>,
+    account: scp_relay_store::Account,
+    owner: ObjMember,
+    item: Value,
+    judge: Arc<GatedJudge>,
+}
+
+impl JudgedItem {
+    async fn new(url: &str) -> Self {
+        let judge = Arc::new(GatedJudge {
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            calls: AtomicUsize::new(0),
+        });
+        let setup = JudgeSetup::with_client("openai/test-judge", judge.clone());
+        let (hub, g) = relay_fixture(url, Some(setup)).await;
+        let account = account(&hub, &g).await;
+        hub.store
+            .set_judge_enabled(&account.id, true, crate::now_ms())
+            .await
+            .unwrap();
+        let (local, id, rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+        let owner = relay_owner(&g);
+        call(
+            &hub,
+            &account,
+            &owner,
+            "obj_space_create",
+            json!({"slug":"scp","key":"SCP"}),
+        )
+        .await
+        .unwrap();
+        let agent = format!("{}/laptop/impl", account.handle);
+        call(
+            &hub,
+            &account,
+            &owner,
+            "obj_space_member",
+            json!({"space":"scp","principal":agent,"role":"member"}),
+        )
+        .await
+        .unwrap();
+        let item = call(
+            &hub,
+            &account,
+            &owner,
+            "obj_create",
+            json!({"space":"scp","kind":"issue","title":"decide","agent":agent}),
+        )
+        .await
+        .unwrap();
+        Self {
+            hub,
+            local,
+            id,
+            rx,
+            account,
+            owner,
+            item,
+            judge,
+        }
+    }
+
+    async fn paused(&self, n: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.judge.calls.load(Ordering::SeqCst) < n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the send reached the judge");
+    }
+
+    fn forward(&self, method: &str, params: Value) -> tokio::task::JoinHandle<Value> {
+        let (hub, local, id) = (self.hub.clone(), self.local.clone(), self.id.clone());
+        let p = json!({"from":"","method":method,"params":params});
+        tokio::spawn(async move {
+            hub.call(&local, &id, request(42, "obj_forward", p), false)
+                .await
+        })
+    }
+
+    async fn check_settled(&self) {
+        let local = self.local.lock().await;
+        assert!(local.obj_kept.is_empty());
+        assert!(local.obj_sending.is_empty());
+        assert!(local.obj_unsettled.is_empty());
+        let sql = local.obj.as_ref().unwrap().engine.sql();
+        let pending = sql
+            .all(
+                "SELECT seq FROM obj_chat_messages WHERE from_kind = 'pending'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(pending.is_empty());
+    }
+}
+
+#[test]
+fn an_interrupted_judged_turn_can_be_retried_over_http() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            interrupted_turn(&url, true).await;
+            interrupted_turn(&url, false).await;
+        }
+    });
+}
+
+async fn interrupted_turn(url: &str, abort: bool) {
+    let mut t = JudgedItem::new(url).await;
+    let chat = ready_chat(
+        &t.hub,
+        &t.account,
+        &t.owner,
+        (&t.local, &t.id, &mut t.rx),
+        &t.item,
+    )
+    .await;
+    let p = json!({"chat":chat["id"],"client_id":"turn","text":"one turn","wait_s":1});
+    let sending = t.forward("obj_chat_send", p.clone());
+    t.paused(1).await;
+    if abort {
+        sending.abort();
+        assert!(sending.await.unwrap_err().is_cancelled());
+        t.judge.gate.add_permits(8);
+    } else {
+        t.local.lock().await.connections.remove(&t.id);
+        t.judge.gate.close();
+        let refused = sending.await.unwrap();
+        assert_eq!(refused["error"]["data"]["code"], "unauthorized", "{refused}");
+    }
+    let retry = call(&t.hub, &t.account, &t.owner, "obj_chat_send", p.clone())
+        .await
+        .unwrap();
+    assert!(retry["id"].is_string(), "{retry}");
+    let again = call(&t.hub, &t.account, &t.owner, "obj_chat_send", p)
+        .await
+        .unwrap();
+    assert_eq!(retry, again);
+    t.check_settled().await;
+    let thread = format!("chat:{}", chat["id"].as_str().unwrap());
+    let sent = t
+        .hub
+        .store
+        .messages(&t.account.id, Some(&thread), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    let shown = call(
+        &t.hub,
+        &t.account,
+        &t.owner,
+        "obj_chat_messages",
+        json!({"chat":chat["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shown["messages"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["messages"][0]["seq"], retry["seq"]);
+}
+
+#[test]
+fn a_cancelled_ask_is_settled_before_the_same_key_replays() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let t = JudgedItem::new(&url).await;
+            let p = json!({"item":t.item["id"],"client_id":"ask","text":"which?","wait_s":1});
+            let asking = t.forward("obj_ask", p.clone());
+            t.paused(1).await;
+            asking.abort();
+            assert!(asking.await.unwrap_err().is_cancelled());
+            let retry = call(&t.hub, &t.account, &t.owner, "obj_ask", p.clone())
+                .await
+                .unwrap();
+            assert_eq!(retry["pending"], false, "{retry}");
+            assert_eq!(retry["error"], "unavailable");
+            assert!(retry.get("send").is_none());
+            assert_eq!(
+                retry,
+                call(&t.hub, &t.account, &t.owner, "obj_ask", p)
+                    .await
+                    .unwrap()
+            );
+            t.check_settled().await;
+        }
+    });
+}
+
+#[test]
+fn cancelling_socket_dispatch_cannot_alias_two_http_judge_rounds() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let t = JudgedItem::new(&url).await;
+            let home = t.local.lock().await.obj_home().await.unwrap();
+            home.engine
+                .exclusive(
+                    false,
+                    Box::pin(async {
+                        let read = request(
+                            42,
+                            "obj_forward",
+                            json!({"from":"impl","method":"obj_spaces"}),
+                        );
+                        let mut socket = Box::pin(t.hub.call(&t.local, &t.id, read, false));
+                        assert!(futures_util::poll!(socket.as_mut()).is_pending());
+                        assert!(t.local.try_lock().is_err());
+                        drop(socket);
+                        Ok(Value::Null)
+                    }),
+                )
+                .await
+                .unwrap();
+            let asks = ["alpha", "beta"].map(|text| {
+                let (hub, a, owner) = (t.hub.clone(), t.account.clone(), t.owner.clone());
+                let p = json!({"item":t.item["id"],"client_id":text,"text":text});
+                tokio::spawn(async move { call(&hub, &a, &owner, "obj_ask", p).await })
+            });
+            t.paused(2).await;
+            assert_eq!(t.local.lock().await.obj_kept.len(), 2);
+            t.judge.gate.close();
+            let [first, second] = asks;
+            let first = first.await.unwrap().unwrap();
+            let second = second.await.unwrap().unwrap();
+            assert!(first["message"].is_string(), "{first}");
+            assert!(second["message"].is_string(), "{second}");
+            assert_ne!(first["message"], second["message"]);
+            assert_ne!(first["ask"]["id"], second["ask"]["id"]);
+            t.check_settled().await;
+        }
+    });
 }
