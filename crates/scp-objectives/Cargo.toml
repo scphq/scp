@@ -22,7 +22,7 @@ http = ["dep:reqwest", "dep:tracing"]
 engine = ["dep:futures-util", "dep:indexmap", "dep:rand", "dep:sqlx", "dep:jiff", "dep:regex", "dep:unicode-normalization", "dep:tracing", "serde_json/float_roundtrip", "serde_json/preserve_order"]
 
 [dependencies]
-scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.0.0" }
+scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.0.1" }
 async-trait.workspace = true
 futures-util = { workspace = true, optional = true }
 indexmap = { workspace = true, optional = true }

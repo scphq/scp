@@ -1,5 +1,13 @@
 # @scp-dev/hub
 
+## 0.18.1
+
+### Patch Changes
+
+- Updated dependencies [ef5189b]
+- Updated dependencies [7a52a74]
+  - @scp-dev/core@0.24.0
+
 ## 0.18.0
 
 ### Minor Changes

@@ -18,7 +18,7 @@ libc.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
 scp-broker = { path = "../scp-broker" }
-scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.0.0" }
+scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.0.1" }
 scp-mcp = { path = "../scp-mcp" }
 scp-objectives = { path = "../scp-objectives", default-features = false }
 serde_json.workspace = true
