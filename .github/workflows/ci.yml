@@ -91,7 +91,7 @@ jobs:
         run: bun run build:packages
 
       - name: Test
-        run: bun run test:parallel
+        run: node scripts/test-watchdog.mts
 
       # Alone, after the parallel suite: it drives a real OpenCode server.
       - name: OpenCode end-to-end
