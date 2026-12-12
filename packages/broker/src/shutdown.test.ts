@@ -61,7 +61,7 @@ async function hello(client: Socket, params: object) {
       .map((text) => JSON.parse(text))
   }
   const write = Conn.prototype.write
-  let connection!: Conn<{ inFlight: number }>
+  let connection!: Conn<{ endpoint?: string; inFlight: number; queue: string[]; queueHead: number }>
   Conn.prototype.write = function (bytes) {
     connection = this
     return write.call(this, bytes)
@@ -169,6 +169,42 @@ test("a pipelined stop_wait with wait_s zero still takes messages after write EO
   })
 })
 
+const key = `pid:${process.pid}:start`
+const claim = { handle: "main", harness: "claude-code", process: key, session: key, harness_session: "session", derived: true }
+
+for (const method of ["stop_wait", "inbox"]) {
+  test(`supersession skips a queued zero-wait ${method} and leaves the message for the next reader`, async () => {
+    await fixture({ maxPending: 1 }, async (broker, lock) => {
+      const worker = await RelayClient.connect(broker.socket)
+      const next = await RelayClient.connect(broker.socket)
+      const client = createConnection(broker.socket)
+      try {
+        const { connection, replies } = await hello(client, { instance: "first", claim })
+        const grant = broker.core.grant({ kind: "endpoint", id: connection.data.endpoint!, auth: "session" }, { name: "worker", spawn: true })
+        await worker.hello({ claim: { handle: "worker", grant: grant.token } })
+        await worker.request("send", { to: "main", body: "ready" })
+        const queued = line(3, method, method === "inbox" ? { wait_s: 0, offer: true } : { wait_s: 0 })
+        client.write(line(2, "inbox", { after: Number.MAX_SAFE_INTEGER, wait_s: 30 }) + queued)
+        while (connection.data.queueHead === connection.data.queue.length) await once(connection.socket, "data")
+        assert.equal(connection.data.inFlight, 1)
+
+        const { endpoint } = await next.hello({ instance: "second", claim })
+        const frames = await replies()
+        assert.deepEqual(
+          frames.map((frame) => frame.id ?? frame.method),
+          [1, "superseded"],
+        )
+        assert.equal(lastReceived(lock, endpoint!.id), null, "the queued request marked a delivery received")
+        assert.deepEqual(texts(await next.request<Page>("inbox", { offer: true })), ["ready"])
+      } finally {
+        client.destroy()
+        worker.close()
+        next.close()
+      }
+    })
+  })
+}
+
 for (const poll of ["inject", "inbox"]) {
   test(`a superseded ${poll} poll leaves a delivery before close for the next reader`, async () => {
     await fixture({}, async (broker, lock) => {
@@ -177,8 +213,6 @@ for (const poll of ["inject", "inbox"]) {
       const client = createConnection({ path: broker.socket, allowHalfOpen: true })
       try {
         await sender.hello({ claim: { handle: "sender" } })
-        const key = `pid:${process.pid}:start`
-        const claim = { handle: "main", harness: "claude-code", process: key, session: key, harness_session: "session", derived: true }
         const { connection, replies } = await hello(client, { instance: "first", claim })
         const read = once(connection.socket, "data")
         client.write(line(2, poll, { wait_s: 30, ...(poll === "inbox" ? { offer: true } : {}) }))

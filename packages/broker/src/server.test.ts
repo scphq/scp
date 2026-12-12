@@ -412,7 +412,7 @@ describe("broker", () => {
 })
 
 describe("broker, state ownership", () => {
-  test("startup clears only stray sockets with a ten-character bind name", async () => {
+  test("startup clears only stray sockets with the broker's temporary bind name", async () => {
     const root = mkdtempSync(join(tmpdir(), "relay-bind-"))
     const dir = join(root, "d".repeat(100))
     const parent = privateDir(dirname(socketPath(dir)))
@@ -420,19 +420,19 @@ describe("broker, state ownership", () => {
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }))
     const source = join(parent, "old.sock")
     const listener = Bun.listen({ unix: source, socket: { data() {} } })
-    const stray = join(parent, "A_z9ab-1Zg")
-    const keep = ["123456789", "12345678901", "12345.6789"]
+    const stray = join(parent, ".scp-A_z9-")
+    const keep = ["A_z9ab-1Zg", ".scp-A_z9", ".scp-A_z9ab", ".scp-A.z9a", "xscp-A_z9a"]
     try {
       for (const path of [stray, ...keep.map((name) => join(parent, name))]) linkSync(source, path)
     } finally {
       listener.stop(true)
     }
-    writeFileSync(join(parent, "abcdefghij"), "")
-    symlinkSync(join(parent, keep[0]!), join(parent, "0123456789"))
+    writeFileSync(join(parent, ".scp-abcde"), "")
+    symlinkSync(join(parent, keep[0]!), join(parent, ".scp-01234"))
     const broker = await startBroker({ dir, policyPath: join(root, "none.json"), idleMs: 0 })
     cleanups.push(() => broker.stop())
+    for (const name of [...keep, ".scp-abcde", ".scp-01234"]) expect(existsSync(join(parent, name)), name).toBe(true)
     expect(existsSync(stray)).toBe(false)
-    for (const name of [...keep, "abcdefghij", "0123456789"]) expect(existsSync(join(parent, name))).toBe(true)
   })
 
   for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
@@ -443,6 +443,7 @@ describe("broker, state ownership", () => {
       try {
         const { broker } = await setup()
         expect(link).toHaveBeenCalledTimes(1)
+        expect(link.mock.calls[0]![0]).toMatch(/\/\.scp-[A-Za-z0-9_-]{5}$/)
         expect(statSync(broker.socket).mode & 0o777).toBe(0o600)
         expect((await agent(broker, "a")).hello.endpoint!.address).toBe("local/a")
         await broker.stop()

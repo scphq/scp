@@ -418,7 +418,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   try {
     const socketDir = privateDir(dirname(socket))
     for (const entry of readdirSync(socketDir, { withFileTypes: true })) {
-      if (!entry.isSocket() || !/^[A-Za-z0-9_-]{10}$/.test(entry.name)) continue
+      if (!entry.isSocket() || !/^\.scp-[A-Za-z0-9_-]{5}$/.test(entry.name)) continue
       try {
         unlinkSync(join(socketDir, entry.name))
       } catch {}
@@ -479,7 +479,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     })
     judge.sweep()
     // Both runtimes can unlink the bind name on close. Give each listener its own name, no longer than relay.sock.
-    const bind = join(socketDir, randomBytes(7).toString("base64url"))
+    const bind = join(socketDir, `.scp-${randomBytes(4).toString("base64url").slice(0, 5)}`)
     const stale = lstatSync(socket, { bigint: true, throwIfNoEntry: false })
     await listen(bind)
     if (stale && sameFile(socket, stale)) unlinkSync(socket)
@@ -1203,7 +1203,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   /** starts queued lines while fewer than maxPending run; reading pauses while any wait */
   function pump(s: Conn<Connection>) {
     const data = s.data
-    while (data.queueHead < data.queue.length && data.inFlight < maxPending && !data.closed) void handleLine(s, data.queue[data.queueHead++]!)
+    while (data.queueHead < data.queue.length && data.inFlight < maxPending && !data.closed && !s.isFinishing) {
+      void handleLine(s, data.queue[data.queueHead++]!)
+    }
     if (data.queueHead === data.queue.length) {
       data.queue = []
       data.queueHead = 0
@@ -1231,7 +1233,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   async function answer(s: Conn<Connection>, line: string) {
-    if (closing) return
+    if (closing || s.isFinishing) return
     const frame = parseFrame(line)
     if ("refusal" in frame) return write(s, frame.refusal)
     const parsed = frame.value
