@@ -259,6 +259,8 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
   /** what the endpoint advertises once initialize said whether the client takes channel pushes; null advertises nothing */
   let wake: Wake | null | undefined
   let advertised: { client: RelayClient; via: Wake } | undefined
+  /** the connections a stopping broker refused a call over, each with the timer that closes it */
+  const retiring = new Map<RelayClient, ReturnType<typeof setTimeout>>()
   /** the claim the shim acts as; undefined while a deferred shim waits for a tools/call */
   let bound: Claim | undefined = options.deferClaim ? undefined : options.claim
   /** whether a call naming another session than the bound one was logged */
@@ -411,8 +413,14 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       if (client === first) {
         client = undefined
         // a stopping broker still answers the connection's other calls before it closes it
-        if (refused) setTimeout(() => first.close(), RETIRED_CLOSE_MS).unref?.()
-        else first.close()
+        if (refused) {
+          const timer = setTimeout(() => {
+            retiring.delete(first)
+            first.close()
+          }, RETIRED_CLOSE_MS)
+          timer.unref?.()
+          retiring.set(first, timer)
+        } else first.close()
       }
       return (await ensure()).request<T>(method, params)
     }
@@ -934,6 +942,11 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     clearInterval(heartbeat)
     client?.close()
     client = undefined
+    for (const [old, timer] of retiring) {
+      clearTimeout(timer)
+      old.close()
+    }
+    retiring.clear()
   }
 }
 

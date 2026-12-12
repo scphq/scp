@@ -594,36 +594,56 @@ describe("broker, framing and connection limits", () => {
     expect(b.lines().map((reply) => reply.id)).toEqual([1])
   }, 20_000)
 
-  test("a stop that fails part way still gives up the socket and the lock", async () => {
-    const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
-    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
-    const logged: string[] = []
-    const dir = join(root, "state")
-    const broker = await startBroker({
-      env: { XDG_CONFIG_HOME: join(root, "config") },
-      dir,
-      idleMs: 0,
-      policyPath: join(root, "none.json"),
-      log: (line) => logged.push(line),
-    })
-    const a = await agent(broker, "a")
-    const finish = spyOn(Conn.prototype, "finish").mockImplementation(() => {
-      throw new Error("no finish")
-    })
-    cleanups.push(() => finish.mockRestore())
-    await broker.stop()
-    await broker.stopped
-    for (let i = 0; i < 100 && !a.client.closed; i++) await Bun.sleep(10)
-    expect(a.client.closed).toBe(true)
-    expect(logged).toEqual(["relay broker: the stop did not run to its end: no finish"])
-    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
-    expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+  test("a stop that fails part way closes what is connected and gives up its socket and lock, whatever was thrown and whatever its log does", async () => {
+    const cases: [unknown, boolean, string[]][] = [
+      [new Error("no finish"), false, ["relay broker: the stop did not run to its end: no finish"]],
+      [null, true, []],
+    ]
+    for (const [thrown, deafLog, said] of cases) {
+      const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+      const logged: string[] = []
+      const dir = join(root, "state")
+      const broker = await startBroker({
+        env: { XDG_CONFIG_HOME: join(root, "config") },
+        dir,
+        idleMs: 0,
+        policyPath: join(root, "none.json"),
+        log: (line) => {
+          if (deafLog) throw new Error("no log")
+          logged.push(line)
+        },
+      })
+      const a = await agent(broker, "a")
+      const finish = spyOn(Conn.prototype, "finish").mockImplementation(() => {
+        throw thrown
+      })
+      try {
+        await broker.stop()
+      } finally {
+        finish.mockRestore()
+      }
+      await broker.stopped
+      for (let i = 0; i < 100 && !a.client.closed; i++) await Bun.sleep(10)
+      expect(a.client.closed).toBe(true)
+      expect(logged).toEqual(said)
+      expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+      expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+    }
   }, 20_000)
 
-  test("a stop does not wait past its 2 s for a link that never stops, and outlives one whose stop fails", async () => {
+  test("a stop does not wait past its 2 s for a link that never stops, and outlives one whose stop rejects or throws", async () => {
     const links: [() => Promise<void>, string[]][] = [
       [() => new Promise<void>(() => {}), []],
       [() => Promise.reject(new Error("no stop")), ["relay broker: the link did not stop: no stop"]],
+      [
+        () => {
+          throw new Error("no stop")
+        },
+        ["relay broker: the link did not stop: no stop"],
+      ],
+      [() => Promise.reject(null), ["relay broker: the link did not stop: null"]],
+      [() => Promise.reject(Object.create(null)), ["relay broker: the link did not stop: a value with no text"]],
     ]
     for (const [stop, said] of links) {
       const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
