@@ -393,6 +393,16 @@ describe("relay setup", () => {
     expect(text).toContain("kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)")
   })
 
+  test("a Kimi config is cut only where a table is wholly ours, and what cannot be read names no line of it", () => {
+    expect(kimiHooksToml("hooks = []\n", [])).toEqual({ text: "hooks = []\n", removed: 0 })
+    expect(kimiHooksToml("rate = nan\n", [])).toEqual({ text: "rate = nan\n", removed: 0 })
+    const extra = '[[hooks]]\nevent = "Stop"\ncommand = "swarm hook kimi"\nmine = 1\n'
+    expect(kimiHooksToml(extra, [])).toEqual({ text: extra, removed: 0 })
+    expect(kimiHooksToml(extra, kimiHookRules()).text).toStartWith(`${extra}\n[[hooks]]\nevent = "SessionStart"`)
+    expect(() => kimiHooksToml('api_key = "secret"\n[bad\n', [])).toThrow(/^it cannot be read as TOML$/)
+    expect(() => kimiHooksToml("hooks = []\n", kimiHookRules())).toThrow("its [[hooks]] tables cannot be edited in place")
+  })
+
   test("a second --write changes nothing and takes no backups", () => {
     const f = fixture()
     expect(setup(f, { write: true, hooks: true }).code).toBe(0)

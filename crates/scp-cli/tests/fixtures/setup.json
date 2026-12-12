@@ -2925,7 +2925,7 @@
             "write": true
           },
           "lines": [],
-          "error": "<root>/.kimi-code/config.toml: it is not valid TOML; fix it or add the hooks by hand",
+          "error": "<root>/.kimi-code/config.toml: it cannot be read as TOML; fix it or add the hooks by hand",
           "files": {
             ".kimi-code/config.toml": "api_key = \"secret\"\n[bad\n"
           },

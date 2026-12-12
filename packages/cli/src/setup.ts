@@ -37,13 +37,12 @@ import {
   mergeHooks,
   musePlugin,
   opencodePlugin,
-  ours,
   shellQuote,
 } from "./hooks"
 import { goneClientLine, goneClients, hooksTarget } from "./install"
 import { gitToplevel } from "./identity"
 import { type Mount, type NativeMode, mountMode, mountVars, mountWith, nativeAsked, nativeHook, nativeMode, nativeSwarm, pinMode } from "./native"
-import { kimiHooks, kimiHooksToml } from "./kimi"
+import { kimiHooks, kimiHooksToml, kimiOurs } from "./kimi"
 import { launcher } from "./launcher"
 import { coworkSetup } from "./cowork"
 import { CLAUDE_DESKTOP_HELP, claudeDesktopSetup, parseClaudeDesktopArgs } from "./mcpb"
@@ -874,7 +873,7 @@ function hasHooks(kind: Hooked, target: string, launch: HookLaunch): boolean {
     const file = resolved(target)
     if (!existsSync(file)) return false
     if (kind === "opencode" || kind === "muse") return true
-    if (kind === "kimi") return kimiHooks(readFileSync(file, "utf8")).some((rule) => ours(rule, launcherPrefixes(launch)))
+    if (kind === "kimi") return kimiHooks(readFileSync(file, "utf8")).some((rule) => kimiOurs(rule, launcherPrefixes(launch)))
     if (kind !== "agy") return hasOurHooks(file, launcherPrefixes(launch))
     return AGY_HOOK_SET in (readJson(file) ?? {})
   } catch {

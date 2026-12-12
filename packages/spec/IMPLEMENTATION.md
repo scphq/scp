@@ -460,7 +460,7 @@ Muse gives neither the shim nor the hooks the launcher's environment, and a sess
 
 Kimi Code reads hooks from the `[[hooks]]` tables of `~/.kimi-code/config.toml` (`$KIMI_CODE_HOME/config.toml`), at user scope only, and MCP servers from `mcp.json` beside it.
 
-- `setup` and `hooks install --harness kimi` edit `config.toml` as text: they cut each `[[hooks]]` table whose command is ours, append the current ones, and leave every other line as written. They refuse a file whose result would not parse back to exactly that, such as one with a `hooks = [...]` array, which no table can follow.
+- `setup` and `hooks install --harness kimi` edit `config.toml` as text: they cut each `[[hooks]]` table whose command is ours and that has no key Kimi does not take, append the current ones, and leave every other line as written. They refuse a file whose result would not parse back to exactly that, such as one with a `hooks = [...]` array, which no table can follow.
 - Kimi has no `mcp add`, so `setup` writes `mcpServers.scp` itself. A mount it adds has `"deferred": false`, so the relay tools are listed without a tool search; one it updates keeps the value it has.
 - Kimi awaits every hook and takes context only from SessionStart and UserPromptSubmit, so PostToolUse reports activity and injects nothing.
 - A stop Kimi is denied starts one continuation turn with the reason as its prompt. The stop of that turn carries `stop_hook_active: true`, and Kimi ignores a second denial, so the hook offers nothing there: a stop is held, or handed a worker's message, once per user turn.

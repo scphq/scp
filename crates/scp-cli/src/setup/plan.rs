@@ -10,12 +10,12 @@ use super::harness::{
     item_file, item_harness, item_kind, last_line, local_type, mounted_entry, muse_installed_file,
     native_vars, redacted, remember, run_command, same_item, shell_words, shown, without_remote,
 };
-use super::hook_cmd::{AGY_HOOK_SET, BLOCK_STOP, HookLaunch, has_our_hooks, merge_hooks, ours};
+use super::hook_cmd::{AGY_HOOK_SET, BLOCK_STOP, HookLaunch, has_our_hooks, merge_hooks};
 use super::hooks_install::{
     HookError, LONE_SURROGATE, desired_hooks, gone_client_line, gone_clients, hooks_target,
     launcher_prefixes, lone_surrogate, mergeable, resolved,
 };
-use super::kimi::{kimi_hooks, kimi_hooks_toml};
+use super::kimi::{kimi_hooks, kimi_hooks_toml, mine};
 use crate::fleet::json::Json;
 use crate::fleet::mounts::{entry_argv, mcp_file};
 use crate::spawn::argv::{Mount, mount_vars, pin_mode};
@@ -814,7 +814,7 @@ fn has_hooks(kind: &str, target: &str, launch: &HookLaunch) -> bool {
                 let prefixes = launcher_prefixes(launch);
                 let mut found = false;
                 for rule in kimi_hooks(&read_text(&file).ok()?).ok()? {
-                    found = found || ours(&rule, &prefixes).ok()?;
+                    found = found || mine(&rule, &prefixes).ok()?;
                 }
                 found
             }

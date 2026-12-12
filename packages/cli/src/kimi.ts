@@ -34,7 +34,7 @@ function document(text: string): Json {
   try {
     return parse(text) as Json
   } catch {
-    throw new Error("it is not valid TOML")
+    throw new Error("it cannot be read as TOML")
   }
 }
 
@@ -48,7 +48,7 @@ function hooksOf(config: Json): unknown[] {
 export const kimiHooks = (text: string): unknown[] => hooksOf(document(text))
 
 /** whether a hooks table is one setup wrote: our command, and no key Kimi does not take */
-const mine = (rule: unknown, prefixes: readonly string[]): boolean => isObject(rule) && Object.keys(rule).every((key) => KEYS.has(key)) && ours(rule, prefixes)
+export const kimiOurs = (rule: unknown, prefixes: readonly string[]): boolean => isObject(rule) && Object.keys(rule).every((key) => KEYS.has(key)) && ours(rule, prefixes)
 
 /**
  * A Kimi config.toml with `rules` as its only hooks of ours: each `[[hooks]]` table of ours is cut from the text, the rest is kept as
@@ -73,7 +73,7 @@ export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], p
     let cut = false
     try {
       const found = kimiHooks(`${lines.slice(at, last).join("\n")}\n`)
-      cut = found.length > 0 && found.every((rule) => mine(rule, prefixes))
+      cut = found.length > 0 && found.every((rule) => kimiOurs(rule, prefixes))
     } catch {}
     if (cut) removed++
     kept.push(...lines.slice(cut ? last : at, end))
@@ -82,7 +82,7 @@ export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], p
   const rest = removed ? kept.join("\n").trimEnd() : (existing ?? "").trimEnd()
   const text = [rest, rules.map(table).join("\n").trimEnd()].filter(Boolean).join("\n\n")
   const next = text ? `${text}\n` : ""
-  const hooks = [...had.filter((rule) => !mine(rule, prefixes)), ...rules]
+  const hooks = [...had.filter((rule) => !kimiOurs(rule, prefixes)), ...rules]
   const { hooks: _had, ...others } = before
   const wanted = hooks.length || (before.hooks !== undefined && !had.length) ? { ...others, hooks } : others
   let after: unknown

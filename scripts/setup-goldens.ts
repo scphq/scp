@@ -183,7 +183,7 @@ const EXISTING = [
   "[]",
   '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":5}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"swarm hook claude","timeout":5,"async":true},{"type":"command","command":"swarm hook claude --subagent","timeout":5}]}],"Stop":[{"hooks":[{"type":"command","command":"swarm hook claude --push-wait 0","timeout":5}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":2}]}]},"k":1}',
 ];
-/** Kimi config.toml texts: none, empty, a hook of the user's between other tables, hooks of ours in three spellings, four that are refused, and three kept as they are */
+/** Kimi config.toml texts: none, empty, a hook of the user's between other tables, hooks of ours in three spellings, five that are refused, a value neither parser compares to itself, and a table of ours with a key Kimi does not take */
 const KIMI_EXISTING = [
   undefined,
   "",

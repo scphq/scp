@@ -78,11 +78,11 @@ const KEYS: [&str; 4] = ["event", "matcher", "command", "timeout"];
 
 /// a config.toml as parsed; the parser's own message is not passed on, since the TypeScript one quotes lines of a file that holds API keys
 fn document(text: &str) -> Result<Json, String> {
-    parse_toml(text).map_err(|_| "it is not valid TOML".to_owned())
+    parse_toml(text).map_err(|_| "it cannot be read as TOML".to_owned())
 }
 
 /// whether a hooks table is one setup wrote: our command, and no key Kimi does not take
-fn mine(rule: &Json, prefixes: &[String]) -> Result<bool, String> {
+pub fn mine(rule: &Json, prefixes: &[String]) -> Result<bool, String> {
     let known =
         matches!(rule, Json::Obj(_)) && rule.entries().iter().all(|(key, _)| KEYS.contains(key));
     Ok(known && ours(rule, prefixes)?)
@@ -235,7 +235,7 @@ mod tests {
         );
         assert_eq!(
             kimi_hooks_toml(Some("api_key = \"secret\"\n[bad\n"), &rules, &[]),
-            Err("it is not valid TOML".into())
+            Err("it cannot be read as TOML".into())
         );
         let extra = "[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\nmine = 1\n";
         assert_eq!(
