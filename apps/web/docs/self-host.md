@@ -35,6 +35,21 @@ on `0.0.0.0:8787`. The native store defaults to `sqlite://relay.db` (`--store` o
 Set `--public-url` or `SCP_RELAY_PUBLIC_URL` to the external relay URL for device verification links;
 without it, the relay uses its bound HTTP address.
 
+### Scaling the Rust relay
+
+Run **one relay process per store** (SQLite or PostgreSQL). With objectives enabled (the default),
+each process handles expired asks, idle side chats, messages the judge held for review and machine
+wakes for every org in the store, but sends live updates only to its own subscribers. Even with
+`--no-objectives`, only the process that holds a bridge connection can push deliveries and endpoint
+announcements to that bridge.
+
+Short-lived admin commands such as `scp-relay token revoke` and `scp-relay holds release` can write
+to the same store while the relay runs. The running relay applies their changes within a second.
+
+To serve more orgs than one process can handle, run several relays, each with its own store.
+Route each org to the relay whose store holds it. For cross-account contacts and messages between
+orgs, both orgs must be on the same relay (the same store).
+
 ### On a tailnet
 
 The CLI needs an `https` relay URL. On a Tailscale tailnet, `tailscale serve` gives the relay HTTPS with the tailnet's certificate, reachable only inside the tailnet. Enable MagicDNS and HTTPS certificates for the tailnet first, then, on a tailnet machine named `relay`, run the relay bound to `127.0.0.1`, so it is reachable only through `serve`:
