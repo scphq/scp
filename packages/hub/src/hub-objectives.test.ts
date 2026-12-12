@@ -133,37 +133,85 @@ test("a broker forwards its agent's calls, its machine's human acts as the membe
   expect(created.at(-1)!.sees({ member: "mb_zed", role: "member" })).toBe(false)
 })
 
-test("a dashboard sees a committed event once per space and a turn once per chat, including after a failed publication", async () => {
+function publications() {
   const { hub, member, call, frames } = setup()
   const owner = member("ana", "owner")
-  // biome-ignore-start lint/complexity/useLiteralKeys: replay private host callbacks and fail the dashboard once
+  // biome-ignore-start lint/complexity/useLiteralKeys: replay private host callbacks and interrupt publication
   const core = hub["relay"]
   const host = core["objHost"]()
   const deps = hub["deps"]
-  // biome-ignore-end lint/complexity/useLiteralKeys: replay private host callbacks and fail the dashboard once
+  // biome-ignore-end lint/complexity/useLiteralKeys: replay private host callbacks and interrupt publication
   const create = async (slug: string) => {
     await call(owner, "obj_space_create", { slug, key: slug.toUpperCase() })
     core.objCallAs({ principal: owner.member, kind: "member", steward: true }, "obj_create", { space: slug, kind: "issue", title: slug })
+    frames.length = 0
     return core.takeObjOutbox().events[0]!
   }
+  const chat = (chat: string, message: Record<string, unknown>) => host.chatMessage({ chat, owner: owner.member, space: "one", message })
+  return { hub, frames, host, deps, create, chat }
+}
+
+test("a dashboard sees a committed event once per space and a turn once per chat", async () => {
+  const { hub, frames, host, create, chat } = publications()
   const first = await create("one")
   const second = await create("two")
   expect(first.seq).toBe(second.seq)
-  frames.length = 0
-  const dashboard = deps.objDashboard!
-  deps.objDashboard = () => {
-    throw new Error("offline")
-  }
-  host.emit(first)
-  expect(() => hub.objFlush()).toThrow("offline")
-  deps.objDashboard = dashboard
   for (const event of [first, first, second]) {
     host.emit(event)
     hub.objFlush()
   }
-  for (const chat of ["left", "left", "right"]) host.chatMessage({ chat, owner: owner.member, space: first.space, message: { seq: 1 } })
+  for (const name of ["left", "left", "right"]) chat(name, { seq: 1 })
   hub.objFlush()
   expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([first.event.space, second.event.space, "left", "right"])
+})
+
+test("a callback offered without a dashboard can still reach one later", async () => {
+  const { hub, frames, host, deps, create, chat } = publications()
+  const event = await create("one")
+  const dashboard = deps.objDashboard!
+  const offer = () => {
+    host.emit(event)
+    chat("left", { seq: 1 })
+    hub.objFlush()
+  }
+  delete deps.objDashboard
+  offer()
+  deps.objDashboard = () => false
+  offer()
+  deps.objDashboard = dashboard
+  offer()
+  expect(frames.map(({ frame }) => frame.type)).toEqual(["obj", "obj_chat"])
+})
+
+test("chat messages without a sequence each reach the dashboard", () => {
+  const { hub, frames, chat } = publications()
+  for (const text of ["first", "second"]) chat("left", { text })
+  hub.objFlush()
+  expect(frames.map(({ frame }) => frame.message)).toEqual([{ text: "first" }, { text: "second" }])
+})
+
+test("a dashboard failure keeps the failed frame and later work ahead of new callbacks", async () => {
+  const { hub, frames, host, deps, create, chat } = publications()
+  const first = await create("one")
+  const second = await create("two")
+  const dashboard = deps.objDashboard!
+  let blocked = second.event.space
+  deps.objDashboard = (frame, sees, render) => {
+    if ((frame.space ?? frame.chat) === blocked) throw new Error("offline")
+    return dashboard(frame, sees, render)
+  }
+  host.emit(first)
+  host.emit(second)
+  for (const name of ["left", "middle", "right"]) chat(name, { text: name })
+  expect(() => hub.objFlush()).toThrow("offline")
+  expect(frames.map(({ frame }) => frame.space)).toEqual([first.event.space])
+  blocked = "middle"
+  expect(() => hub.objFlush()).toThrow("offline")
+  deps.objDashboard = dashboard
+  chat("last", { text: "last" })
+  hub.objFlush()
+  hub.objFlush()
+  expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([first.event.space, second.event.space, "left", "middle", "right", "last"])
 })
 
 test("a retried ask through the hub returns its first result and sends once", async () => {

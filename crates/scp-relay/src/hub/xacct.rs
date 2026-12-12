@@ -123,6 +123,25 @@ pub(super) enum Requester {
     Member(ObjMember),
 }
 
+/// Clears request state before the account unlocks, even if dispatch is cancelled.
+struct JudgeRound<'a> {
+    hub: &'a mut AccountHub,
+}
+
+impl Drop for JudgeRound<'_> {
+    fn drop(&mut self) {
+        self.hub.audience = None;
+        let judge = &mut self.hub.judge;
+        judge.end_round();
+        let charged = judge.take_charged();
+        if judge.has_pending() {
+            let calls = judge.take_pending();
+            judge.abandon(calls);
+            judge.refund(charged);
+        }
+    }
+}
+
 pub(super) enum Dispatch {
     Done(Value),
     Send(Box<Pending>),
@@ -1149,21 +1168,24 @@ impl Hub {
         let mut round = 0;
         let mut audience = None;
         loop {
-            hub.judge.begin_round(true, std::mem::take(&mut charged));
-            hub.audience = audience.take();
+            let guard = JudgeRound { hub: &mut hub };
+            let active = &mut *guard.hub;
+            active.judge.begin_round(true, std::mem::take(&mut charged));
+            active.audience = audience.take();
             let step = match &requester {
                 Requester::Socket(connection) => {
-                    hub.dispatch(connection, &request, method, p, round == 0)
+                    active
+                        .dispatch(connection, &request, method, p, round == 0)
                         .await
                 }
                 Requester::Member(member) => {
-                    hub.obj_member_request(&request, member, method, p).await
+                    active.obj_member_request(&request, member, method, p).await
                 }
             };
-            audience = hub.audience.take();
-            charged = hub.judge.take_charged();
-            let calls = hub.judge.take_pending();
-            hub.judge.end_round();
+            audience = active.audience.take();
+            charged = active.judge.take_charged();
+            let calls = active.judge.take_pending();
+            drop(guard);
             if calls.is_empty() {
                 hub.obj_abandon(&request).await;
                 return step;
@@ -1174,7 +1196,7 @@ impl Hub {
                 hub.obj_abandon(&request).await;
                 return Err(Error::new(
                     "unavailable",
-                    "the recipients kept changing while the relay judge ran: send again",
+                    "the recipients kept changing while the relay judge ran. Send again, using a new client_id for obj_ask.",
                 ));
             }
             if let Some(kept) = hub.obj_kept.get_mut(&request) {

@@ -225,6 +225,7 @@ pub struct AccountHub {
     obj_stores: Arc<obj::ObjStores>,
     /// the account's objectives engine, once opened
     obj: Option<Arc<obj::ObjHome>>,
+    /// recent events and chat turns published to a dashboard
     obj_published: obj_host::Published,
     /// Committed asks and turns waiting for their own judge round.
     obj_kept: HashMap<String, obj::Kept>,

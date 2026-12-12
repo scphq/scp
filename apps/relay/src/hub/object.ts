@@ -194,6 +194,7 @@ export class OrgHub extends DurableObject<Env> {
       objDirectory: () => orgMembers(env.DB, this.org ?? ""),
       objDashboard: (frame, sees, render) => {
         const text = JSON.stringify(frame);
+        let sent = false;
         for (const { ws, att } of liveDash(ctx.getWebSockets(DASH_TAG), Date.now())) {
           if (!att?.obj || !sees({ member: att.obj.member, role: att.obj.role })) continue;
           try {
@@ -201,10 +202,12 @@ export class OrgHub extends DurableObject<Env> {
               if (frame.unread !== att.obj.unread) {
                 ws.serializeAttachment({ ...att, obj: { ...att.obj, unread: frame.unread } });
                 ws.send(text);
+                sent = true;
               }
               continue;
             }
             ws.send(render ? JSON.stringify(render({ member: att.obj.member, role: att.obj.role })) : text);
+            sent = true;
             if (frame.type === "obj") {
               const unread = this.hub.objUnread(att.obj.member);
               if (unread !== att.obj.unread) {
@@ -214,6 +217,7 @@ export class OrgHub extends DurableObject<Env> {
             }
           } catch {}
         }
+        return sent;
       },
     });
   }

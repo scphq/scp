@@ -351,6 +351,7 @@ impl ObjHome {
     }
 }
 
+/// A committed ask or chat turn and the caller allowed to finish sending it after review.
 pub(super) struct Kept {
     result: Value,
     caller: ObjCaller,
@@ -1139,7 +1140,7 @@ impl AccountHub {
         self.obj_release(&agents).await;
     }
 
-    /// Keep the key reserved until both the change and its replay are settled.
+    /// Retracts an interrupted chat turn or marks an ask unavailable, reserving its client_id until cleanup succeeds.
     pub(super) async fn obj_abandon(&mut self, request: &str) {
         let Some(kept) = self.obj_kept.get_mut(request) else {
             return;

@@ -1,5 +1,5 @@
 import { HOP_FLOOR_MAX, parseLimits, RATE_DURATIONS, RATE_LIMITS, ROLLOUT_CLOSE, type RolloutNotice, wireLimits } from "@scp-dev/core"
-import { OBJ_LIMITS, OBJ_PARTS, type ObjCaller, type ObjLimits, parseFrame } from "@scp-dev/core"
+import { OBJ_LIMITS, OBJ_PARTS, type ObjCaller, type ObjLimits, type ObjOutbox, parseFrame } from "@scp-dev/core"
 import { MCP_PROTOCOLS, REMOTE_TOOLS, type ToolResult, ToolInputError, str as mcpString, text as mcpText, validHandle } from "@scp-dev/core"
 import { remoteTool, type McpCall } from "./mcp-tools"
 import {
@@ -258,14 +258,14 @@ export interface HubDeps {
   objDirectory?: () => readonly AccountMember[] | Promise<readonly AccountMember[]>
   /**
    * an objectives frame for the dashboards of members who may see it: `sees` says whether a member does, given its id and role. The frame is
-   * `{type: "obj", ...}`, `{type: "obj_inbox", member, unread}` or `{type: "obj_chat", ...}`
+   * `{type: "obj", ...}`, `{type: "obj_inbox", member, unread}` or `{type: "obj_chat", ...}`. When given, `render` produces the member's view.
+   * Return false if no dashboard received the frame so a later offer can still reach one.
    */
-  /** `frame` to every dashboard member `sees` admits; `render`, when given, is the frame as that member may see it */
   objDashboard?: (
     frame: Record<string, unknown>,
     sees: (member: { member: string; role: string | null }) => boolean,
     render?: (member: { member: string; role: string | null }) => Record<string, unknown>,
-  ) => void
+  ) => unknown
 }
 
 /** machine waker options; `Infinity` disables a per-hour cap or makes a decline hold until it clears */
@@ -532,7 +532,10 @@ export class RelayHub {
   private readonly endedCredentials = new Map<string, number>()
   /** the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait */
   private readonly objSending = new Set<string>()
+  /** recent events and chat turns published to a dashboard */
   private readonly objPublished = new Set<string>()
+  /** live work from the first failed callback onward */
+  private objRetry: Pick<ObjOutbox, "events" | "chats"> | null = null
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
   private readonly syncs = new SyncTracker()
   /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
@@ -646,6 +649,7 @@ export class RelayHub {
   reset(): void {
     this.core = null
     this.objPublished.clear()
+    this.objRetry = null
     this.account = ""
     this.stored = null
     this.denied = null
@@ -2575,10 +2579,12 @@ export class RelayHub {
   }
 
   /** Remember only completed publications, so the host can retry a failed callback. */
-  private objPublish(kind: "event" | "chat", stream: string, seq: unknown, publish: () => void): void {
-    const key = JSON.stringify([this.account, kind, stream, seq])
-    if (this.objPublished.has(key)) return
-    publish()
+  private objPublish(kind: "event" | "chat", stream: string, seq: unknown, publish: (emit: NonNullable<HubDeps["objDashboard"]>) => unknown): void {
+    const emit = this.deps.objDashboard
+    if (!emit) return
+    const key = Number.isSafeInteger(seq) ? JSON.stringify([this.account, kind, stream, seq]) : null
+    if (key && this.objPublished.has(key)) return
+    if (publish(emit) === false || !key) return
     this.objPublished.add(key)
     if (this.objPublished.size > 4096) this.objPublished.delete(this.objPublished.values().next().value!)
   }
@@ -2593,26 +2599,39 @@ export class RelayHub {
         if (machine !== null && !this.objMachine(machine)) return
         this.route(d.seqs[i]!, endpoint)
       })
-    const emit = this.deps.objDashboard
-    for (const e of out.events) {
-      const frame = (event: typeof e.event) => ({ type: "obj", at: new Date(this.now()).toISOString(), space: e.event.space, seq: e.seq, event })
-      this.objPublish("event", e.space, e.seq, () =>
-        emit?.(
-          frame(e.event),
-          ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
-          ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
-        ),
-      )
+    if (this.objRetry) {
+      out.events = this.objRetry.events.concat(out.events)
+      out.chats = this.objRetry.chats.concat(out.chats)
+      this.objRetry = null
     }
-    for (const entry of out.chats) {
-      if ("message" in entry)
-        this.objPublish("chat", entry.message.chat, entry.message.message.seq, () =>
-          emit?.({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
-            core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+    let events = 0
+    let chats = 0
+    try {
+      for (const e of out.events) {
+        const frame = (event: typeof e.event) => ({ type: "obj", at: new Date(this.now()).toISOString(), space: e.event.space, seq: e.seq, event })
+        this.objPublish("event", e.space, e.seq, (emit) =>
+          emit(
+            frame(e.event),
+            ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
+            ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
           ),
         )
-      else if ("start" in entry) this.objChatStart(entry.start)
-      else this.objChatEnd(entry.end)
+        events++
+      }
+      for (const entry of out.chats) {
+        if ("message" in entry)
+          this.objPublish("chat", entry.message.chat, entry.message.message.seq, (emit) =>
+            emit({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
+              core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+            ),
+          )
+        else if ("start" in entry) this.objChatStart(entry.start)
+        else this.objChatEnd(entry.end)
+        chats++
+      }
+    } catch (error) {
+      this.objRetry = { events: out.events.slice(events), chats: out.chats.slice(chats) }
+      throw error
     }
   }
 

@@ -3410,7 +3410,7 @@ async fn retired_lane(url: &str, restart: bool) {
     let a = account(&hub, &g).await;
     let owner = relay_owner(&g);
     let (_, _, _parent) = objectives_bridge(&hub, &g, "laptop", true).await;
-    let (local, id, _child) = objectives_bridge(&hub, &g, "desk", true).await;
+    let (local, id, _child) = super::tests::bridge(&hub, &g, "desk").await;
     let mirror = hub
         .call(
             &local,
@@ -3418,7 +3418,7 @@ async fn retired_lane(url: &str, restart: bool) {
             request(
                 20,
                 "mirror",
-                json!({"endpoints":[{"address":"local/sub","kind":"agent","harness":"codex","presence":"online","parent_ep":null,"depth":0,"parent_addr":"laptop/impl"}]}),
+                json!({"full":true,"endpoints":[{"address":"local/sub","kind":"agent","harness":"codex","presence":"online","parent_ep":null,"depth":0,"parent_addr":"laptop/impl"}]}),
             ),
             false,
         )
@@ -3465,9 +3465,11 @@ async fn retired_lane(url: &str, restart: bool) {
         let home = h.obj_home().await.unwrap();
         home.host.failed.store(true, Ordering::SeqCst);
         let conn = h.connections[&id].clone();
-        h.remove_machine(&id, &conn, &json!({"name":"desk"}))
+        let removed = h
+            .remove_machine(&id, &conn, &json!({"name":"desk"}))
             .await
             .unwrap();
+        assert_eq!(removed["endpoints"], 1);
         assert!(!home.host.failed.load(Ordering::SeqCst));
         assert!(
             h.endpoints()
@@ -3696,6 +3698,28 @@ impl JudgedItem {
         })
     }
 
+    async fn cancel_read(&self) {
+        let home = self.local.lock().await.obj_home().await.unwrap();
+        home.engine
+            .exclusive(
+                false,
+                Box::pin(async {
+                    let read = request(
+                        42,
+                        "obj_forward",
+                        json!({"from":"impl","method":"obj_spaces"}),
+                    );
+                    let mut socket = Box::pin(self.hub.call(&self.local, &self.id, read, false));
+                    assert!(futures_util::poll!(socket.as_mut()).is_pending());
+                    assert!(self.local.try_lock().is_err());
+                    drop(socket);
+                    Ok(Value::Null)
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn check_settled(&self) {
         let local = self.local.lock().await;
         assert!(local.obj_kept.is_empty());
@@ -3804,29 +3828,118 @@ fn a_cancelled_ask_is_settled_before_the_same_key_replays() {
 }
 
 #[test]
+fn a_round_limited_ask_needs_a_new_client_id() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let t = JudgedItem::new(&url).await;
+            let mut p = json!({"item":t.item["id"],"client_id":"ask","text":"which?"});
+            let asking = t.forward("obj_ask", p.clone());
+            for round in 1..=2 {
+                t.paused(round).await;
+                // A new policy invalidates the answer just as a changed recipient would.
+                let mut local = t.local.lock().await;
+                let mut policy = local.judge.policy.clone().unwrap();
+                policy["timeout_s"] = json!(12 + round);
+                local.judge.configure(Some(&policy));
+                t.judge.gate.add_permits(1);
+            }
+            let refused = asking.await.unwrap();
+            let error = &refused["error"];
+            assert_eq!(error["data"]["code"], "unavailable", "{refused}");
+            assert!(
+                string(error, "message").contains("new client_id"),
+                "{refused}"
+            );
+            let replay = call(&t.hub, &t.account, &t.owner, "obj_ask", p.clone())
+                .await
+                .unwrap();
+            assert_eq!(replay["error"], "unavailable", "{replay}");
+            p["client_id"] = json!("fresh");
+            t.judge.gate.add_permits(1);
+            let sent = call(&t.hub, &t.account, &t.owner, "obj_ask", p)
+                .await
+                .unwrap();
+            assert!(sent["message"].is_string(), "{sent}");
+            t.check_settled().await;
+        }
+    });
+}
+
+#[test]
+fn cancelling_a_read_does_not_defer_the_next_inline_judgement() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let t = JudgedItem::new(&url).await;
+            t.cancel_read().await;
+            t.judge.gate.add_permits(1);
+            let to = format!("{}/laptop/impl", t.account.handle);
+            let p = json!({"from":"","params":{"to":to,"body":"after the read"}});
+            let sent = t.hub.poll(&t.local, &t.id, "forward", &p).await.unwrap();
+            assert!(sent["id"].is_string(), "{sent}");
+            assert_eq!(t.judge.calls.load(Ordering::SeqCst), 1);
+            assert!(!t.local.lock().await.judge.has_pending());
+        }
+    });
+}
+
+#[test]
+fn cancelling_a_topic_dispatch_clears_the_judge_and_its_audience() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let t = JudgedItem::new(&url).await;
+            t.hub
+                .store
+                .put_state(&t.account.id, "topic_machine:laptop", Some("true"))
+                .await
+                .unwrap();
+            let topic = format!("{}/#updates", t.account.handle);
+            let forward = |from: &str, method: &str, params: Value| {
+                json!({"from":from,"method":method,"params":params})
+            };
+            for p in [
+                forward("impl", "topic_create", json!({"topic":topic,"open":"org"})),
+                forward("", "subscribe", json!({"topic":topic})),
+            ] {
+                let r = t
+                    .hub
+                    .call(&t.local, &t.id, request(1, "topic_forward", p), false)
+                    .await;
+                assert!(r.get("error").is_none(), "{r}");
+            }
+            let p = forward("", "publish", json!({"topic":topic,"body":"first"}));
+            let publish = request(2, "topic_forward", p);
+            let mut socket = Box::pin(t.hub.call(&t.local, &t.id, publish, false));
+            tokio::select! {
+                r = &mut socket => panic!("publish finished before review: {r}"),
+                _ = t.paused(1) => {}
+            }
+            // The second dispatch restores the first audience before its first store read.
+            t.judge.gate.add_permits(1);
+            assert!(futures_util::poll!(socket.as_mut()).is_pending());
+            assert!(t.local.try_lock().is_err());
+            drop(socket);
+
+            let p = forward("impl", "publish", json!({"topic":topic,"body":"second"}));
+            t.judge.gate.add_permits(1);
+            let sent = t
+                .hub
+                .poll(&t.local, &t.id, "topic_forward", &p)
+                .await
+                .unwrap();
+            assert_eq!(sent["refused"], 0, "{sent}");
+            assert_eq!(sent["reached"], 1, "{sent}");
+            assert_eq!(t.judge.calls.load(Ordering::SeqCst), 2);
+            assert!(!t.local.lock().await.judge.has_pending());
+        }
+    });
+}
+
+#[test]
 fn cancelling_socket_dispatch_cannot_alias_two_http_judge_rounds() {
     deep(async {
         for url in relay_stores("sqlite::memory:") {
             let t = JudgedItem::new(&url).await;
-            let home = t.local.lock().await.obj_home().await.unwrap();
-            home.engine
-                .exclusive(
-                    false,
-                    Box::pin(async {
-                        let read = request(
-                            42,
-                            "obj_forward",
-                            json!({"from":"impl","method":"obj_spaces"}),
-                        );
-                        let mut socket = Box::pin(t.hub.call(&t.local, &t.id, read, false));
-                        assert!(futures_util::poll!(socket.as_mut()).is_pending());
-                        assert!(t.local.try_lock().is_err());
-                        drop(socket);
-                        Ok(Value::Null)
-                    }),
-                )
-                .await
-                .unwrap();
+            t.cancel_read().await;
             let asks = ["alpha", "beta"].map(|text| {
                 let (hub, a, owner) = (t.hub.clone(), t.account.clone(), t.owner.clone());
                 let p = json!({"item":t.item["id"],"client_id":text,"text":text});
