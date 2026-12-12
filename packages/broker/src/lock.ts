@@ -8,7 +8,6 @@ export class BrokerRunning extends Error {}
 export interface BrokerLock {
   path: string
   content: string
-  file: BigIntStats
 }
 
 export function sameFile(path: string, file: BigIntStats): boolean {
@@ -17,7 +16,7 @@ export function sameFile(path: string, file: BigIntStats): boolean {
 }
 
 export function ownsBrokerLock(lock: BrokerLock): boolean {
-  return readLock(lock.path) === lock.content && sameFile(lock.path, lock.file)
+  return readLock(lock.path) === lock.content
 }
 
 const ATTEMPTS = 8
@@ -92,7 +91,7 @@ export function takeBrokerLock(path: string): BrokerLock {
     } finally {
       closeSync(fd)
     }
-    const lock = { path, content, file }
+    const lock = { path, content }
     held.add(lock)
     if (!exitHook) {
       exitHook = true

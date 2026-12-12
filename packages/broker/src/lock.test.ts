@@ -3,7 +3,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BrokerRunning, brokerLockHeld, releaseBrokerLock, takeBrokerLock } from "./lock"
+import { BrokerRunning, brokerLockHeld, ownsBrokerLock, releaseBrokerLock, takeBrokerLock } from "./lock"
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -65,12 +65,13 @@ describe("broker lock", () => {
     expect(existsSync(path)).toBe(true)
   })
 
-  test("releasing leaves a replacement lock even when the pid and start second match", () => {
+  test("a rewritten lock with the same pid and start second is still ours", () => {
     const path = lockPath()
     const lock = takeBrokerLock(path)
     writeFileSync(`${path}.next`, lock.content)
     renameSync(`${path}.next`, path)
+    expect(ownsBrokerLock(lock)).toBe(true)
     releaseBrokerLock(lock)
-    expect(brokerLockHeld(path)).toBe(true)
+    expect(existsSync(path)).toBe(false)
   })
 })

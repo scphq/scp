@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { Server } from "node:net"
 import { tmpdir } from "node:os"
@@ -411,6 +412,75 @@ describe("broker", () => {
 })
 
 describe("broker, state ownership", () => {
+  test("startup clears only stray sockets with a ten-character bind name", async () => {
+    const root = mkdtempSync(join(tmpdir(), "relay-bind-"))
+    const dir = join(root, "d".repeat(100))
+    const parent = privateDir(dirname(socketPath(dir)))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }))
+    const source = join(parent, "old.sock")
+    const listener = Bun.listen({ unix: source, socket: { data() {} } })
+    const stray = join(parent, "A_z9ab-1Zg")
+    const keep = ["123456789", "12345678901", "12345.6789"]
+    try {
+      for (const path of [stray, ...keep.map((name) => join(parent, name))]) linkSync(source, path)
+    } finally {
+      listener.stop(true)
+    }
+    writeFileSync(join(parent, "abcdefghij"), "")
+    symlinkSync(join(parent, keep[0]!), join(parent, "0123456789"))
+    const broker = await startBroker({ dir, policyPath: join(root, "none.json"), idleMs: 0 })
+    cleanups.push(() => broker.stop())
+    expect(existsSync(stray)).toBe(false)
+    for (const name of [...keep, "abcdefghij", "0123456789"]) expect(existsSync(join(parent, name))).toBe(true)
+  })
+
+  for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
+    test(`the broker binds directly when linking the socket fails with ${code}`, async () => {
+      const link = spyOn(fs, "linkSync").mockImplementation(() => {
+        throw Object.assign(new Error(code), { code })
+      })
+      try {
+        const { broker } = await setup()
+        expect(link).toHaveBeenCalledTimes(1)
+        expect(statSync(broker.socket).mode & 0o777).toBe(0o600)
+        expect((await agent(broker, "a")).hello.endpoint!.address).toBe("local/a")
+        await broker.stop()
+        expect(existsSync(broker.socket)).toBe(false)
+      } finally {
+        link.mockRestore()
+      }
+    })
+  }
+
+  test("a directly bound listener leaves a replacement socket in place", async () => {
+    const link = spyOn(fs, "linkSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("no links"), { code: "EPERM" })
+    })
+    let previous: Server | undefined
+    const unref = spyOn(Server.prototype, "unref").mockImplementation(function (this: Server) {
+      previous = this
+      return this
+    })
+    try {
+      const { broker } = await setup()
+      const next = join(dirname(broker.socket), "next.sock")
+      const listener = Bun.listen({ unix: next, socket: { data() {} } })
+      try {
+        fs.renameSync(next, broker.socket)
+        await broker.stop()
+        expect(existsSync(broker.socket)).toBe(true)
+        expect(previous).toBeDefined()
+      } finally {
+        listener.stop(true)
+      }
+    } finally {
+      link.mockRestore()
+      unref.mockRestore()
+      previous?.close()
+    }
+  })
+
   test("a broker whose state directory was wiped stops", async () => {
     const { root, broker } = await setup({ ownershipEveryMs: 20 })
     rmSync(join(root, "state"), { recursive: true, force: true })

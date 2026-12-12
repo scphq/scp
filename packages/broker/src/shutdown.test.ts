@@ -7,9 +7,12 @@ import { dirname, join } from "node:path"
 import { test } from "node:test"
 import { setImmediate as tick } from "node:timers/promises"
 import { brokerNode } from "../../conformance/src/environment"
+import { RelayClient } from "./client"
 import { brokerLockHeld } from "./lock"
+import { MAX_LINE } from "./ndjson"
 import { type Broker, type BrokerOptions, startBroker } from "./server"
 import { Conn } from "./socket"
+import { openDatabase } from "./sqlite"
 
 if (process.versions.bun && brokerNode) {
   const node = brokerNode === "1" ? "node" : brokerNode
@@ -44,6 +47,125 @@ function line(id: number, method: string, params: object = {}) {
   return `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`
 }
 
+/** The broker side of this client's connection, captured on the hello reply. */
+async function hello(client: Socket, params: object) {
+  const chunks: Buffer[] = []
+  client.on("data", (chunk: Buffer) => chunks.push(chunk))
+  const closed = once(client, "close")
+  const replies = async () => {
+    await closed
+    return Buffer.concat(chunks)
+      .toString()
+      .split("\n")
+      .slice(0, -1)
+      .map((text) => JSON.parse(text))
+  }
+  const write = Conn.prototype.write
+  let connection!: Conn<unknown>
+  Conn.prototype.write = function (bytes) {
+    connection = this
+    return write.call(this, bytes)
+  }
+  try {
+    client.write(line(1, "hello", { protocol: "scp/1", ...params }))
+    await once(client, "data")
+    return { connection, replies }
+  } finally {
+    Conn.prototype.write = write
+  }
+}
+
+for (const poll of ["stop_wait", "gather", "inject", "inbox", "ask_wait"]) {
+  test(`write EOF during ${poll} leaves deliveries for the next reader`, async () => {
+    await fixture({}, async (broker, lock) => {
+      const main = await RelayClient.connect(broker.socket)
+      const worker = await RelayClient.connect(broker.socket)
+      const client = createConnection(broker.socket)
+      try {
+        const { token, endpoint } = await main.hello({ claim: { handle: "main" } })
+        const grant = await main.grant({ name: "worker", spawn: true })
+        await worker.hello({ claim: { handle: "worker", grant: grant.token } })
+        if (poll === "gather") {
+          await main.grant({ name: "second", spawn: true })
+          await worker.request("send", { to: "main", body: "before" })
+        }
+        const ask = poll === "ask_wait" ? await main.request<{ id: string }>("ask", { to: "worker", body: "question" }) : undefined
+        const { connection, replies } = await hello(client, { resume: token })
+        const params = poll === "gather" ? { prompts: 0 } : poll === "inbox" ? { offer: true } : { id: ask?.id }
+        const read = once(connection.socket, "data")
+        client.write(line(2, poll === "gather" ? "stop_wait" : poll, { wait_s: 30, ...params }))
+        await read
+        const eof = once(connection.socket, "end")
+        client.end()
+        await eof
+        await worker.request("send", { to: "main", body: "after", ...(ask ? { kind: "reply", reply_to: ask.id } : {}) })
+        if (poll === "gather") await main.request("prompted")
+        const [, reply] = await replies()
+
+        const db = openDatabase(join(dirname(lock), "relay.db"))
+        try {
+          const [row] = db.all<{ last_received_at: number | null }>("SELECT last_received_at FROM endpoints WHERE id = ?", endpoint!.id)
+          assert.equal(row!.last_received_at, null, "the ended poll marked a delivery received")
+        } finally {
+          db.close()
+        }
+        assert.equal(reply.id, 2)
+        type Page = { messages: { body: { text: string } }[] }
+        const texts = (result: Page) => result.messages.map((m) => m.body.text)
+        if (ask) assert.equal(reply.result.pending, true)
+        else {
+          assert.equal(reply.result.hold, null)
+          assert.deepEqual(texts(reply.result), poll === "gather" ? ["before"] : [])
+        }
+        const next = await main.request<Page>("inbox", { offer: true })
+        assert.deepEqual(texts(next), poll === "gather" ? ["before", "after"] : ["after"])
+      } finally {
+        client.destroy()
+        main.close()
+        worker.close()
+      }
+    })
+  })
+}
+
+test("write EOF during a provider poll returns the current page without waiting for the provider", async () => {
+  const polled = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const page = { messages: [], state: "ready" }
+  let calls = 0
+  await fixture(
+    {
+      objectivesProvider: {
+        name: "test",
+        capabilities: () => ["objectives.chat"],
+        limits: () => ({}),
+        async call(_caller, method) {
+          if (method === "obj_chat_messages" && ++calls === 2) {
+            polled.resolve()
+            await release.promise
+          }
+          return page
+        },
+      },
+    },
+    async (broker) => {
+      const client = createConnection(broker.socket)
+      try {
+        const { replies } = await hello(client, { human: true })
+        client.write(line(2, "obj_chat_messages", { chat: "test", wait_s: 30 }))
+        await polled.promise
+        client.end()
+        const frames = await replies()
+        assert.equal(frames.length, 2, "the current page was lost at EOF")
+        assert.deepEqual(frames[1].result, page)
+      } finally {
+        release.resolve()
+        client.destroy()
+      }
+    },
+  )
+})
+
 /** Two replies larger than the socket buffer, with one more request held in its handler. */
 async function paused(
   mode: "oversized" | "eof" | "stalled",
@@ -65,19 +187,9 @@ async function paused(
     },
     async (broker) => {
       const client = createConnection(broker.socket)
-      const chunks: Buffer[] = []
-      client.on("data", (chunk: Buffer) => chunks.push(chunk))
-      const closed = once(client, "close")
-      const write = Conn.prototype.write
-      let connection!: Conn<unknown>
-      Conn.prototype.write = function (bytes) {
-        connection = this
-        return write.call(this, bytes)
-      }
       try {
         await once(client, "connect")
-        client.write(line(1, "hello", { protocol: "scp/1", observe: true }))
-        await once(client, "data")
+        const { connection, replies } = await hello(client, { observe: true })
         client.pause()
         const hook = { args: [], payload: {}, env: {}, origin: Date.now(), ends: Date.now() + 15_000, ppid: process.pid, procs: [] }
         client.write([2, 3, 4].map((id) => line(id, "hook", hook)).join(""))
@@ -85,12 +197,7 @@ async function paused(
         assert(connection.socket.writableNeedDrain)
         await run(broker, client, connection, resume.resolve)
         client.resume()
-        await closed
-        const frames = Buffer.concat(chunks)
-          .toString()
-          .split("\n")
-          .slice(0, -1)
-          .map((text) => JSON.parse(text))
+        const frames = await replies()
         const ids = frames.map((frame) => frame.id)
         if (mode === "stalled") return assert.deepEqual(ids, [1])
         assert.deepEqual(ids, mode === "eof" ? [1, 2, 3, 4] : [1, 2, 3, 4, null])
@@ -100,7 +207,6 @@ async function paused(
         if (frames.length === 5) assert.equal(frames[4].error.data.code, "too_large")
       } finally {
         resume.resolve()
-        Conn.prototype.write = write
         client.destroy()
       }
     },
@@ -115,19 +221,19 @@ test("an oversized line during pending grace drains every reply and the refusal"
       end()
       ending.resolve()
     }
-    const grace = Promise.withResolvers<void>()
-    broker.judge.settled = () => grace.promise
-    try {
-      const stopping = broker.stop()
-      client.write("x".repeat(300 * 1024))
-      release()
-      await ending.promise
-      grace.resolve()
-      client.resume()
-      await stopping
-    } finally {
-      grace.resolve()
-    }
+    const consumed = Promise.withResolvers<void>()
+    let bytes = 0
+    connection.socket.on("data", (chunk: Buffer) => {
+      bytes += chunk.length
+      if (bytes > MAX_LINE) consumed.resolve()
+    })
+    client.write("x".repeat(MAX_LINE + 1))
+    await consumed.promise
+    const stopping = broker.stop()
+    release()
+    await ending.promise
+    client.resume()
+    await stopping
   })
 })
 

@@ -15,7 +15,7 @@ import {
 import { AsyncLocalStorage } from "node:async_hooks"
 import { type ChildProcess, execFile, spawn as spawnChild } from "node:child_process"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { type BigIntStats, chmodSync, linkSync, lstatSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from "node:fs"
+import { type BigIntStats, chmodSync, linkSync, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from "node:fs"
 import { createServer, type Server } from "node:net"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, sep } from "node:path"
@@ -195,6 +195,7 @@ interface Connection {
   queue: string[]
   queueHead: number
   lineTimer?: ReturnType<typeof setTimeout> | undefined
+  eofTimer?: ReturnType<typeof setTimeout>
   /** once input ends, answer the complete lines before closing the writer */
   inputEnd?: "too_large" | "eof"
   /** the connection holds its endpoint as a harness session's tool surface, which a newer one of that session supersedes */
@@ -413,8 +414,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   /** the side chat launchers this broker started, by chat */
   const objChats = new Map<string, ChildProcess>()
   let bound: BigIntStats | undefined
+  let direct = false
   try {
-    privateDir(dirname(socket))
+    const socketDir = privateDir(dirname(socket))
+    for (const entry of readdirSync(socketDir, { withFileTypes: true })) {
+      if (!entry.isSocket() || !/^[A-Za-z0-9_-]{10}$/.test(entry.name)) continue
+      try {
+        unlinkSync(join(socketDir, entry.name))
+      } catch {}
+    }
     db = openDatabase(join(dir, "relay.db"))
     db.exec("PRAGMA journal_mode = WAL")
     db.exec("PRAGMA synchronous = NORMAL")
@@ -471,8 +479,34 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     })
     judge.sweep()
     // Both runtimes can unlink the bind name on close. Give each listener its own name, no longer than relay.sock.
-    const bind = join(dirname(socket), randomBytes(7).toString("base64url"))
+    const bind = join(socketDir, randomBytes(7).toString("base64url"))
     const stale = lstatSync(socket, { bigint: true, throwIfNoEntry: false })
+    await listen(bind)
+    if (stale && sameFile(socket, stale)) unlinkSync(socket)
+    try {
+      linkSync(bind, socket)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV") throw error
+      if (!ownsBrokerLock(lock)) throw error
+      listener.close()
+      direct = true
+      bound = undefined
+      await listen(socket)
+    }
+    try {
+      unlinkSync(bind)
+    } catch {}
+  } catch (error) {
+    closeListener()
+    db?.close()
+    releaseBrokerLock(lock)
+    throw error
+  } finally {
+    process.umask(previousUmask)
+  }
+
+  async function listen(path: string) {
     listener = createServer({ allowHalfOpen: true }, (raw) => {
       const s = new Conn<Connection>(
         raw,
@@ -498,28 +532,22 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     await new Promise<void>((resolve, reject) => {
       listener.once("error", reject)
       // the kernel caps the backlog (macOS: kern.ipc.somaxconn, 128 by default)
-      listener.listen({ path: bind, backlog: LISTEN_BACKLOG }, () => {
+      listener.listen({ path, backlog: LISTEN_BACKLOG }, () => {
         listener.off("error", reject)
         resolve()
       })
     })
     listener.on("error", (error) => log(`relay broker: the socket listener failed: ${error.message}`))
-    chmodSync(bind, 0o600)
-    bound = lstatSync(bind, { bigint: true })
     if (!ownsBrokerLock(lock)) throw new Error("the relay broker lost its lock before it could listen")
-    if (stale && sameFile(socket, stale)) unlinkSync(socket)
-    linkSync(bind, socket)
-    try {
-      unlinkSync(bind)
-    } catch {}
-  } catch (error) {
-    listener?.close()
-    db?.close()
-    releaseBrokerLock(lock)
-    throw error
-  } finally {
-    process.umask(previousUmask)
+    bound = lstatSync(path, { bigint: true })
+    chmodSync(path, 0o600)
   }
+
+  function closeListener() {
+    if (direct && (!bound || !sameFile(socket, bound))) listener.unref()
+    else listener?.close()
+  }
+
   const sweeper = setInterval(() => {
     core.sweep()
     objFlush()
@@ -1037,25 +1065,36 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     wakers?.kick(endpoint)
   }
 
-  function waitFor(endpoint: string, ms: number, s: Conn<Connection>): Promise<void> {
-    return new Promise((resolve) => {
-      const done = () => {
-        clearTimeout(timer)
-        waiters.get(endpoint)?.delete(done)
-        s.data.closeWaiters?.delete(done)
-        resolve()
-      }
-      const timer = setTimeout(done, ms)
+  function inputEnded(s: Conn<Connection>): boolean {
+    return s.data.closed || s.data.inputEnd !== undefined
+  }
+
+  function wakeConnection(s: Conn<Connection>) {
+    for (const done of s.data.closeWaiters ?? []) done()
+  }
+
+  /** A deadline cut short by EOF, close or a delivery to the optional endpoint. */
+  function waiter(s: Conn<Connection>, ms: number, endpoint?: string) {
+    const { promise, resolve } = Promise.withResolvers<void>()
+    const done = () => {
+      clearTimeout(timer)
+      if (endpoint) waiters.get(endpoint)?.delete(done)
+      s.data.closeWaiters?.delete(done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    if (endpoint) {
       let set = waiters.get(endpoint)
       if (!set) {
         set = new Set()
         waiters.set(endpoint, set)
       }
       set.add(done)
-      s.data.closeWaiters ??= new Set()
-      s.data.closeWaiters.add(done)
-      if (s.data.closed) done()
-    })
+    }
+    s.data.closeWaiters ??= new Set()
+    s.data.closeWaiters.add(done)
+    if (inputEnded(s)) done()
+    return { promise, done }
   }
 
   /**
@@ -1068,13 +1107,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     result: StopWaitResult,
     peek: ReturnType<typeof hookOf> & { prompts?: number; peek: boolean },
     s: Conn<Connection>,
-  ): Promise<void> {
+  ): Promise<StopWaitResult> {
     const gathering = (r: StopWaitResult) => workerResults(r) > 0 && !r.more && !r.prompted && !r.wakeable && othersRunning(r) > 0
     const cap = Date.now() + LIMITS.pushGraceS * 1000
     let quiet = Date.now() + LIMITS.pushQuietS * 1000
     let results = workerResults(result)
-    while (gathering(result) && !s.data.closed && Date.now() < Math.min(quiet, cap)) {
-      await waitFor(me, Math.min(quiet, cap) - Date.now(), s)
+    while (gathering(result) && Date.now() < Math.min(quiet, cap)) {
+      await waiter(s, Math.min(quiet, cap) - Date.now(), me).promise
+      if (inputEnded(s)) break
       if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       result = core.stopWait(me, peek)
       if (workerResults(result) > results) {
@@ -1082,6 +1122,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         quiet = Date.now() + LIMITS.pushQuietS * 1000
       }
     }
+    return result
   }
 
   function onData(s: Conn<Connection>, chunk: Uint8Array) {
@@ -1090,6 +1131,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     for (const line of lines) s.data.queue.push(line)
     if (tooLong) {
       s.data.inputEnd = "too_large"
+      wakeConnection(s)
       clearTimeout(s.data.lineTimer)
       s.data.lineTimer = undefined
     }
@@ -1105,14 +1147,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   function onEof(s: Conn<Connection>) {
     if (s.data.closed) return
     s.data.inputEnd ??= "eof"
+    wakeConnection(s)
     clearTimeout(s.data.lineTimer)
-    s.data.lineTimer = setTimeout(() => s.end(), PENDING_GRACE_MS)
+    s.data.lineTimer = undefined
+    s.data.eofTimer = setTimeout(() => s.end(), PENDING_GRACE_MS)
     endAfterRequests(s)
   }
 
   function endAfterRequests(s: Conn<Connection>) {
     if (s.data.closed || s.data.inFlight || s.data.queueHead < s.data.queue.length) return
-    clearTimeout(s.data.lineTimer)
+    clearTimeout(s.data.eofTimer)
     if (s.data.inputEnd === "too_large") {
       write(s, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large", data: { code: "too_large" } } })
     }
@@ -1135,8 +1179,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (s.data.closed) return
     s.data.closed = true
     s.data.hookCalls?.close()
-    for (const done of s.data.closeWaiters ?? []) done()
+    wakeConnection(s)
     clearTimeout(s.data.lineTimer)
+    clearTimeout(s.data.eofTimer)
     connections.delete(s)
     const held = !closing && s.data.waker ? core.hibernateHeld(s.data.waker) : []
     for (const view of held) presenceChanged(view)
@@ -1590,10 +1635,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           params.offer === true
             ? core.offer(me, { ...query, subagents: s.data.waker === me, ...(s.data.ticket !== undefined ? { holdS: TICKET_HOLD_S } : {}) })
             : { messages: core.inbox(me, query) }
-        const deadline = Date.now() + waitSeconds(params.wait_s)
+        const waitMs = waitSeconds(params.wait_s)
+        if (waitMs > 0 && inputEnded(s)) return { messages: [], next: query.after ?? 0, ...(params.offer === true ? { hold: null } : {}) }
+        const deadline = Date.now() + waitMs
         let page = read()
-        while (!page.messages.length && !s.data.closed && Date.now() < deadline) {
-          await waitFor(me, deadline - Date.now(), s)
+        while (!page.messages.length && Date.now() < deadline) {
+          await waiter(s, deadline - Date.now(), me).promise
+          if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           page = read()
         }
@@ -1745,10 +1793,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           wake: waitMs > 0 && params.stop !== true && params.count !== true,
           ...hookOf(s),
         }
+        if (options.wake && inputEnded(s)) {
+          const { waiting, awaiting: _, ...result } = core.inject(me, { ...options, count: true })
+          return { ...result, more: waiting ?? 0 }
+        }
         const deadline = Date.now() + (options.wake ? waitMs : 0)
         let result = core.inject(me, options)
-        while (!result.offered.length && !s.data.closed && Date.now() < deadline) {
-          await waitFor(me, deadline - Date.now(), s)
+        while (!result.offered.length && Date.now() < deadline) {
+          await waiter(s, deadline - Date.now(), me).promise
+          if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.inject(me, options)
         }
@@ -1762,13 +1815,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         let result = core.stopWait(me, peek)
         const idle = (r: StopWaitResult) =>
           !r.messages.length && !r.more && r.workers.length + r.starting > 0 && r.pushes_left > 0 && !r.prompted && !r.wakeable
-        while (idle(result) && !s.data.closed && Date.now() < deadline) {
-          await waitFor(me, Math.min(STOP_RECHECK_MS, deadline - Date.now()), s)
+        while (idle(result) && Date.now() < deadline) {
+          await waiter(s, Math.min(STOP_RECHECK_MS, deadline - Date.now()), me).promise
+          if (inputEnded(s)) return result
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.stopWait(me, peek)
         }
-        if (waitMs > 0) await gather(me, result, peek, s)
-        return core.stopWait(me, options)
+        if (waitMs > 0) result = await gather(me, result, peek, s)
+        return inputEnded(s) ? result : core.stopWait(me, options)
       }
       case "prompted": {
         const prompted = core.prompted(me, hookOf(s))
@@ -2219,7 +2273,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const reading = { cursor: null as string | null }
         return (
           (await objWaitAsync(s, waitS, async (until) => {
-            const answer = await providerAnswer(() => objLiveActor(s), ask.item, ask.id, reading, until)
+            const answer = await providerAnswer(s, ask.item, ask.id, reading, until)
             return answer ? { ...out, answer, pending: false } : null
           })) ?? out
         )
@@ -2227,12 +2281,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (waitS > 0 && method === "obj_chat_messages" && !(out as { messages?: unknown[] }).messages?.length)
         return (
           (await objWaitAsync(s, waitS, async (until) => {
-            const call = provider.call(await pollCaller(objLiveActor(s)), method, local) as Promise<{ messages: unknown[]; state: string }>
-            let timer: ReturnType<typeof setTimeout> | undefined
-            const late = new Promise<null>((resolve) => {
-              timer = setTimeout(() => resolve(null), Math.max(0, until - Date.now()))
-            })
-            const again = await Promise.race([call, late]).finally(() => clearTimeout(timer))
+            const caller = await pollCaller(objLiveActor(s))
+            if (Date.now() >= until || inputEnded(s)) return null
+            const again = (await provider.call(caller, method, local)) as { messages: unknown[]; state: string }
             if (!again) return null
             return again.messages.length || again.state === "ended" || again.state === "failed" ? again : null
           })) ?? out
@@ -2281,21 +2332,17 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   /** an ask's answer comment at an external provider: a bounded number of pages per poll, from where the last one stopped */
-  async function providerAnswer(live: () => ScopeActor | null, item: string, ask: string, reading: { cursor: string | null }, until: number): Promise<unknown> {
+  async function providerAnswer(s: Conn<Connection>, item: string, ask: string, reading: { cursor: string | null }, until: number): Promise<unknown> {
     const provider = options.objectivesProvider!
     const limit = Math.min(200, provider.limits().objPageMax ?? 200)
     for (let page = 0; page < 5; page++) {
-      if (Date.now() >= until) return null
-      const caller = await pollCaller(live())
-      const call = provider.call(caller, "obj_records", { type: "comment", item, limit, ...(reading.cursor ? { cursor: reading.cursor } : {}) }) as Promise<{
+      if (Date.now() >= until || inputEnded(s)) return null
+      const caller = await pollCaller(objLiveActor(s))
+      if (Date.now() >= until || inputEnded(s)) return null
+      const got = (await provider.call(caller, "obj_records", { type: "comment", item, limit, ...(reading.cursor ? { cursor: reading.cursor } : {}) })) as {
         records: { kind?: string; reply_to?: string | null }[]
         cursor: string | null
-      }>
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const late = new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), Math.max(0, until - Date.now()))
-      })
-      const got = await Promise.race([call, late]).finally(() => clearTimeout(timer))
+      }
       if (!got) return null
       const answer = got.records.find((r) => r.kind === "answer" && r.reply_to === ask)
       if (answer) return answer
@@ -2308,10 +2355,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   /** {@link objWait} for a check that calls the provider, once a second */
   async function objWaitAsync<T>(s: Conn<Connection>, waitS: number, check: (until: number) => Promise<T | null>): Promise<T | null> {
     const until = Date.now() + waitS * 1000
-    while (Date.now() < until && !s.data.closed && !closing) {
-      await sleep(Math.min(1000, until - Date.now()))
-      if (Date.now() >= until || s.data.closed || closing) break
-      const done = await check(until)
+    while (Date.now() < until && !inputEnded(s) && !closing) {
+      await waiter(s, Math.min(1000, until - Date.now())).promise
+      if (Date.now() >= until || inputEnded(s) || closing) break
+      const timeout = waiter(s, until - Date.now())
+      const done = await Promise.race([check(until), timeout.promise]).finally(timeout.done)
       if (done) return done
     }
     return null
@@ -2320,9 +2368,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   /** polls `check` until it answers or `waitS` passes; the connection closing ends the wait */
   async function objWait<T>(s: Conn<Connection>, waitS: number, check: () => T | null): Promise<T | null> {
     const until = Date.now() + waitS * 1000
-    while (Date.now() < until && !s.data.closed && !closing) {
-      await sleep(Math.min(250, until - Date.now()))
-      if (Date.now() >= until || s.data.closed || closing) break
+    while (Date.now() < until && !inputEnded(s) && !closing) {
+      await waiter(s, Math.min(250, until - Date.now())).promise
+      if (Date.now() >= until || inputEnded(s) || closing) break
       const done = check()
       if (done) return done
     }
@@ -2820,6 +2868,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const deadline = Date.now() + ms
     const present = sent?.deliveries.filter((d) => !d.offline).map((d) => d.endpoint)
     for (;;) {
+      if (inputEnded(s)) return { ...sent, id: request, pending: true }
       if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       const reply = core.replyTo(me, request)
       if (reply) {
@@ -2829,8 +2878,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (core.requestExpired(request)) return { ...sent, id: request, expired: true }
       const ended = core.requestEnded(me, request, present)
       if (ended) return { ...sent, id: request, pending: true, ended }
-      if (s.data.closed || Date.now() >= deadline) return { ...sent, id: request, pending: true }
-      await waitFor(me, Math.min(ASK_RECHECK_MS, deadline - Date.now()), s)
+      if (Date.now() >= deadline) return { ...sent, id: request, pending: true }
+      await waiter(s, Math.min(ASK_RECHECK_MS, deadline - Date.now()), me).promise
     }
   }
 
@@ -2881,7 +2930,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   /** gives up the socket path, the database and the lock, each whatever became of the others */
   function releaseState() {
     const steps = [
-      () => listener.close(),
+      closeListener,
       () => {
         if (bound && sameFile(socket, bound)) unlinkSync(socket)
       },
