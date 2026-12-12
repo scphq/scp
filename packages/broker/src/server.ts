@@ -14,8 +14,8 @@ import {
 } from "@scp-dev/core"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { type ChildProcess, execFile, spawn as spawnChild } from "node:child_process"
-import { createHash, randomUUID } from "node:crypto"
-import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from "node:fs"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { type BigIntStats, chmodSync, linkSync, lstatSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from "node:fs"
 import { createServer, type Server } from "node:net"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, sep } from "node:path"
@@ -56,7 +56,7 @@ import { FederatedCore, type JudgeLimits } from "@scp-dev/hub"
 import type { RelayClient } from "./client"
 import { type Bridge, type BridgeConfig, type BridgeHooks, remoteSend, startBridge } from "./bridge"
 import { type Deliver, type JudgeClientFactory, JudgeGate } from "./judge-gate"
-import { releaseBrokerLock, takeBrokerLock } from "./lock"
+import { ownsBrokerLock, releaseBrokerLock, sameFile, takeBrokerLock } from "./lock"
 import { encodeLine, LineReader, LineWriter, MAX_LINE } from "./ndjson"
 import { accountHome, accountHomeVerified, policyPath as defaultPolicyPath, privateDir, shortHostname, socketPath } from "./paths"
 import { runnerService } from "./runners"
@@ -195,8 +195,8 @@ interface Connection {
   queue: string[]
   queueHead: number
   lineTimer?: ReturnType<typeof setTimeout> | undefined
-  /** a line passed the cap: what follows is discarded, and too_large goes once the lines before it are answered */
-  tooLarge?: boolean
+  /** once input ends, answer the complete lines before closing the writer */
+  inputEnd?: "too_large" | "eof"
   /** the connection holds its endpoint as a harness session's tool surface, which a newer one of that session supersedes */
   surface?: Surface & { instance: string }
 }
@@ -210,8 +210,8 @@ const PRESENCE_MS = 60_000
 /** how long a broker wake's run holds what it was offered: past the time its harness takes to queue it */
 const TICKET_HOLD_S = 180
 const OWNERSHIP_MS = 2_000
-/** how long a stopping broker lets its connections take the output queued for them before it cuts them */
-const STOP_FLUSH_MS = 2_000
+/** time for accepted requests to settle before the output drain */
+const PENDING_GRACE_MS = 2_000
 /** superseded tool surfaces the broker keeps refusing, newest kept */
 const SUPERSEDED_KEPT = 1024
 const INSTANCE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
@@ -412,7 +412,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const hookProcesses = new AsyncLocalStorage<Map<number, string | null>>()
   /** the side chat launchers this broker started, by chat */
   const objChats = new Map<string, ChildProcess>()
-  let socketIno: number | bigint | undefined
+  let bound: BigIntStats | undefined
   try {
     privateDir(dirname(socket))
     db = openDatabase(join(dir, "relay.db"))
@@ -470,8 +470,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
     })
     judge.sweep()
-    if (existsSync(socket)) unlinkSync(socket)
-    listener = createServer((raw) => {
+    // Both runtimes can unlink the bind name on close. Give each listener its own name, no longer than relay.sock.
+    const bind = join(dirname(socket), randomBytes(7).toString("base64url"))
+    const stale = lstatSync(socket, { bigint: true, throwIfNoEntry: false })
+    listener = createServer({ allowHalfOpen: true }, (raw) => {
       const s = new Conn<Connection>(
         raw,
         {
@@ -484,7 +486,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           queue: [],
           queueHead: 0,
         },
-        { data: onData, drain: flush, close: (s) => onClose(s) },
+        { data: onData, drain: flush, pending: (s) => s.data.writer.pending, eof: onEof, close: (s) => onClose(s) },
       )
       if (closing) {
         s.end()
@@ -496,14 +498,20 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     await new Promise<void>((resolve, reject) => {
       listener.once("error", reject)
       // the kernel caps the backlog (macOS: kern.ipc.somaxconn, 128 by default)
-      listener.listen({ path: socket, backlog: LISTEN_BACKLOG }, () => {
+      listener.listen({ path: bind, backlog: LISTEN_BACKLOG }, () => {
         listener.off("error", reject)
         resolve()
       })
     })
     listener.on("error", (error) => log(`relay broker: the socket listener failed: ${error.message}`))
-    chmodSync(socket, 0o600)
-    socketIno = lstatSync(socket).ino
+    chmodSync(bind, 0o600)
+    bound = lstatSync(bind, { bigint: true })
+    if (!ownsBrokerLock(lock)) throw new Error("the relay broker lost its lock before it could listen")
+    if (stale && sameFile(socket, stale)) unlinkSync(socket)
+    linkSync(bind, socket)
+    try {
+      unlinkSync(bind)
+    } catch {}
   } catch (error) {
     listener?.close()
     db?.close()
@@ -549,15 +557,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }, options.ownershipEveryMs ?? OWNERSHIP_MS)
   ownership.unref?.()
 
-  /** whether the socket path is still this broker's listener */
-  function ownsSocket(): boolean {
-    return lstatSync(socket, { throwIfNoEntry: false })?.ino === socketIno
-  }
-
   /** whether the socket path and the lock are still this broker's */
   function ownsState(): boolean {
     try {
-      return ownsSocket() && readFileSync(lock.path, "utf8") === lock.content
+      return !!bound && sameFile(socket, bound) && ownsBrokerLock(lock)
     } catch {
       return false
     }
@@ -787,7 +790,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (queued > 0 && queued + line.length > outboundCap) {
       log(`relay broker: ended a connection with ${queued} bytes it did not read and a ${line.length} byte response`)
       onClose(s)
-      s.end()
+      s.socket.destroy()
       return
     }
     s.data.writer.pushBytes(line)
@@ -799,11 +802,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return s.data.writer.pending + s.unsent
   }
 
-  /** writes what the socket takes of a connection's queue; the bytes left in it */
-  function flush(s: Conn<Connection>): number {
-    if (s.data.closed) return 0
-    s.data.writer.flush((bytes) => s.write(bytes))
-    return s.data.writer.pending
+  function flush(s: Conn<Connection>) {
+    if (!s.data.closed) s.data.writer.flush((bytes) => s.write(bytes))
   }
 
   const runners = runnerService(core, options.runnersPath ?? process.env.SCP_RUNNERS_FILE ?? join(dirname(policyFile), "runners.json"))
@@ -1085,16 +1085,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   function onData(s: Conn<Connection>, chunk: Uint8Array) {
-    if (s.data.tooLarge) return
+    if (s.data.inputEnd) return
     const { lines, tooLong } = s.data.reader.push(chunk)
     for (const line of lines) s.data.queue.push(line)
     if (tooLong) {
-      s.data.tooLarge = true
+      s.data.inputEnd = "too_large"
       clearTimeout(s.data.lineTimer)
       s.data.lineTimer = undefined
     }
     pump(s)
-    if (tooLong) return endTooLarge(s)
+    if (tooLong) return endAfterRequests(s)
     if (!s.data.reader.buffered || lines.length) {
       clearTimeout(s.data.lineTimer)
       s.data.lineTimer = undefined
@@ -1102,9 +1102,20 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (s.data.reader.buffered && !s.data.lineTimer) armLineTimer(s)
   }
 
-  function endTooLarge(s: Conn<Connection>) {
-    if (s.data.inFlight || s.data.queueHead < s.data.queue.length) return
-    write(s, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large", data: { code: "too_large" } } })
+  function onEof(s: Conn<Connection>) {
+    if (s.data.closed) return
+    s.data.inputEnd ??= "eof"
+    clearTimeout(s.data.lineTimer)
+    s.data.lineTimer = setTimeout(() => s.end(), PENDING_GRACE_MS)
+    endAfterRequests(s)
+  }
+
+  function endAfterRequests(s: Conn<Connection>) {
+    if (s.data.closed || s.data.inFlight || s.data.queueHead < s.data.queue.length) return
+    clearTimeout(s.data.lineTimer)
+    if (s.data.inputEnd === "too_large") {
+      write(s, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large", data: { code: "too_large" } } })
+    }
     s.end()
   }
 
@@ -1166,7 +1177,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     } finally {
       s.data.inFlight--
       pump(s)
-      if (s.data.tooLarge) endTooLarge(s)
+      if (s.data.inputEnd) endAfterRequests(s)
     }
   }
 
@@ -2823,6 +2834,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
   }
 
+  async function logStopFailure(line: string) {
+    try {
+      await log(line)
+    } catch {}
+  }
+
   async function stop(): Promise<void> {
     if (stopping) return stopping
     stopping = (async () => {
@@ -2837,21 +2854,17 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         tasks.stop()
         wakers?.stop()
         // started in an executor, so a stop that throws is a rejection like any other
-        const unlinked = new Promise<void>((resolve) => resolve(bridge?.stop())).catch(async (error: unknown) => {
-          try {
-            await log(`relay broker: the link did not stop: ${thrownText(error)}`)
-          } catch {}
-        })
+        const unlinked = new Promise<void>((resolve) => resolve(bridge?.stop())).catch((error: unknown) =>
+          logStopFailure(`relay broker: the link did not stop: ${thrownText(error)}`),
+        )
         if (idleTimer) clearTimeout(idleTimer)
         for (const set of [...waiters.values()]) for (const fn of [...set]) fn()
-        const deadline = Date.now() + 2000
+        const deadline = Date.now() + PENDING_GRACE_MS
         while (pending > 0 && Date.now() < deadline) await sleep(5)
         await Promise.race([Promise.all([judge.settled(), unlinked]), sleep(Math.max(0, deadline - Date.now()))])
-        await Promise.all([...connections].map((s) => s.finish(() => flush(s), STOP_FLUSH_MS)))
+        await Promise.all([...connections].map((s) => s.finish()))
       } catch (error) {
-        try {
-          log(`relay broker: the stop did not run to its end: ${thrownText(error)}`)
-        } catch {}
+        void logStopFailure(`relay broker: the stop did not run to its end: ${thrownText(error)}`)
         for (const s of [...connections]) {
           try {
             if (s.socket) s.socket.destroy()
@@ -2867,18 +2880,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** gives up the socket path, the database and the lock, each whatever became of the others */
   function releaseState() {
-    // closing a listener unlinks its path, which another broker may own by now
-    let owned = false
-    try {
-      owned = ownsSocket()
-    } catch {}
     const steps = [
-      () => (owned ? listener.close() : listener.unref()),
+      () => listener.close(),
       () => {
-        if (owned) unlinkSync(socket)
+        if (bound && sameFile(socket, bound)) unlinkSync(socket)
       },
       () => {
-        if (socket !== join(dir, "relay.sock")) rmdirSync(dirname(socket))
+        if (socket !== join(dir, "relay.sock") && ownsBrokerLock(lock)) rmdirSync(dirname(socket))
       },
       () => db.close(),
       () => releaseBrokerLock(lock),

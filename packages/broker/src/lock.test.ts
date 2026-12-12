@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrokerRunning, brokerLockHeld, releaseBrokerLock, takeBrokerLock } from "./lock"
@@ -63,5 +63,14 @@ describe("broker lock", () => {
     writeFileSync(path, `${process.pid}:${now() + 1}`)
     releaseBrokerLock(lock)
     expect(existsSync(path)).toBe(true)
+  })
+
+  test("releasing leaves a replacement lock even when the pid and start second match", () => {
+    const path = lockPath()
+    const lock = takeBrokerLock(path)
+    writeFileSync(`${path}.next`, lock.content)
+    renameSync(`${path}.next`, path)
+    releaseBrokerLock(lock)
+    expect(brokerLockHeld(path)).toBe(true)
   })
 })

@@ -3,27 +3,35 @@ import type { Socket } from "node:net"
 export interface ConnHandlers<T> {
   data(conn: Conn<T>, chunk: Buffer): void
   drain(conn: Conn<T>): void
+  /** bytes the broker still has queued behind the socket */
+  pending?(conn: Conn<T>): number
+  eof?(conn: Conn<T>): void
   close(conn: Conn<T>, error?: Error): void
 }
 
-/** how long an ended connection waits for its peer to close before it is cut */
+/** how long an ended connection may take to drain and close */
 const END_GRACE_MS = 2000
 
 /** a unix socket connection with per-connection state, writing through LineWriter's partial-write contract */
 export class Conn<T> {
   private ending = false
-  private deaf = false
-  private finishing = false
+  private finishing?: Promise<void>
 
   constructor(
     readonly socket: Socket,
     public data: T,
-    handlers: ConnHandlers<T>,
+    private readonly handlers: ConnHandlers<T>,
   ) {
     socket.on("data", (chunk: Buffer) => {
-      if (!this.deaf) handlers.data(this, chunk)
+      if (!this.finishing) handlers.data(this, chunk)
     })
-    socket.on("drain", () => handlers.drain(this))
+    socket.on("drain", () => {
+      handlers.drain(this)
+      this.endIfDrained()
+    })
+    socket.on("end", () => {
+      if (!this.finishing && !socket.destroyed) handlers.eof?.(this)
+    })
     socket.on("error", (error) => handlers.close(this, error))
     socket.on("close", () => handlers.close(this))
   }
@@ -40,56 +48,41 @@ export class Conn<T> {
     return bytes.length
   }
 
-  /** sends what was written, then closes once the peer does, or after a grace period; what the peer still sends is discarded */
   end(): void {
-    if (!this.finishing) this.close()
+    void this.finish()
   }
 
-  private close(): void {
-    if (this.ending || this.socket.destroyed) return
+  private endIfDrained(): void {
+    if (!this.finishing || this.ending || this.socket.destroyed || this.handlers.pending?.(this)) return
     this.ending = true
-    this.deaf = true
-    this.socket.resume()
     this.socket.end()
-    setTimeout(() => this.socket.destroy(), END_GRACE_MS).unref()
   }
 
-  /**
-   * ends the connection once `left` says nothing is queued for it any more: `left` writes what the socket takes and answers the bytes
-   * still waiting, and runs again on every drain. Resolves once the kernel has every byte or the peer is gone; a peer that has not
-   * taken them within `ms` is cut. What the peer still sends is discarded, and an `end` meanwhile waits for the queue like this one.
-   */
-  finish(left: () => number, ms: number): Promise<void> {
+  /** All ends share one deadline. A stop waits until the kernel has every byte or the peer is cut. */
+  finish(): Promise<void> {
+    if (this.finishing) return this.finishing
     const socket = this.socket
     if (socket.destroyed || socket.writableFinished) return Promise.resolve()
-    this.deaf = true
-    this.finishing = true
-    socket.resume()
-    return new Promise((resolve) => {
-      const step = () => {
-        if (this.ending || socket.destroyed || left() > 0) return
-        this.close()
-      }
-      const done = () => {
-        clearTimeout(timer)
-        socket.off("drain", step)
-        socket.off("finish", done)
-        socket.off("close", done)
-        resolve()
-      }
+    this.finishing = new Promise((resolve) => {
       const timer = setTimeout(() => {
         socket.destroy()
-        done()
-      }, ms)
-      socket.on("drain", step)
-      socket.once("finish", done)
-      socket.once("close", done)
-      step()
+        resolve()
+      }, END_GRACE_MS)
+      socket.once("finish", resolve)
+      socket.once("close", () => {
+        clearTimeout(timer)
+        socket.off("finish", resolve)
+        resolve()
+      })
     })
+    socket.resume()
+    if (this.handlers.pending?.(this)) this.handlers.drain(this)
+    this.endIfDrained()
+    return this.finishing
   }
 
   pause(): void {
-    if (!this.deaf) this.socket.pause()
+    if (!this.finishing) this.socket.pause()
   }
 
   resume(): void {
