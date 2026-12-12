@@ -267,6 +267,7 @@ const HOT_INDEXES = [
 export interface EndpointRow {
   /** the objectives item a spawn grant mapped this agent to, `{item, short_id, address}` as JSON */
   objective?: string | null
+  obj_spend?: string | null
   id: string
   handle: string
   kind: EndpointKind
@@ -537,6 +538,25 @@ export interface CoreOptions {
   historicAfterS?: number
 }
 
+interface BridgeSpend {
+  granter: string
+  from_holder?: string
+  objective: { item?: string; kind?: "issue" | "project"; brief?: string }
+  title: string
+  granter_item?: string
+}
+
+interface BridgeGrant {
+  op_id: string
+  worker: string
+  holder: string
+  target: string
+  attempts: number
+  expires_at: number
+  spend: BridgeSpend | null
+  answer: { endpoint: string; mapping: NonNullable<EndpointView["objective"]> } | null
+}
+
 interface GrantRow {
   token_hash: string
   issuer: string
@@ -563,6 +583,7 @@ interface GrantRow {
   steer: string | null
   /** the objective the claim that spends it maps: `{item?, kind?, brief?}` or `false` */
   objective?: string | null
+  obj_bridge?: string | null
   /** the handback a spawn_exit sent for this grant: there is one at most */
   handback: string | null
   /** when a push last showed a message from the grant's spender */
@@ -706,6 +727,10 @@ export function randomHex(bytes: number): string {
   const buffer = new Uint8Array(bytes)
   crypto.getRandomValues(buffer)
   return Array.from(buffer, (b) => b.toString(16).padStart(2, "0")).join("")
+}
+
+export function grantSpendId(now: number): string {
+  return `g_${now}_${randomHex(16)}`
 }
 
 export function newId(prefix: string, now = Date.now()): string {
@@ -905,6 +930,7 @@ export class RelayCore {
       ["mail_at", "INTEGER"],
       ["revive", "TEXT"],
       ["objective", "TEXT"],
+      ["obj_spend", "TEXT"],
     ] as const) {
       if (!endpointColumns.includes(column)) this.sql.all(`ALTER TABLE endpoints ADD COLUMN ${column} ${type}`)
     }
@@ -919,6 +945,13 @@ export class RelayCore {
     if (!grantColumns.includes("pushed_at")) this.sql.all(`ALTER TABLE grants ADD COLUMN pushed_at INTEGER`)
     if (!grantColumns.includes("steer")) this.sql.all(`ALTER TABLE grants ADD COLUMN steer TEXT`)
     if (!grantColumns.includes("objective")) this.sql.all(`ALTER TABLE grants ADD COLUMN objective TEXT`)
+    if (!grantColumns.includes("obj_bridge")) this.sql.all(`ALTER TABLE grants ADD COLUMN obj_bridge TEXT`)
+    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_bridge_grants (
+      id INTEGER PRIMARY KEY, op_id TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, holder TEXT NOT NULL, target TEXT NOT NULL,
+      spend TEXT, answer TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)`)
+    this.sql.all(`CREATE INDEX IF NOT EXISTS obj_bridge_worker ON obj_bridge_grants (worker, id)`)
+    this.sql.all(`CREATE INDEX IF NOT EXISTS obj_bridge_due ON obj_bridge_grants (next_at)`)
+    this.sql.all(`CREATE INDEX IF NOT EXISTS obj_bridge_expiry ON obj_bridge_grants (expires_at) WHERE spend IS NOT NULL`)
     if (!grantColumns.includes("run")) this.sql.all(`ALTER TABLE grants ADD COLUMN run INTEGER`)
     if (!grantColumns.includes("ended_at")) this.sql.all(`ALTER TABLE grants ADD COLUMN ended_at INTEGER`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS grants_bound ON grants (bound_process)`)
@@ -4939,6 +4972,12 @@ export class RelayCore {
       now - LIMITS.purgeAfterS * 1000,
     )
     this.sql.all(`DELETE FROM idempotency WHERE created_at <= ?`, now - LIMITS.idempotencyS * 1000)
+    this.sql.all(`DELETE FROM obj_grant_receipts WHERE expires_at <= ?`, now)
+    for (const job of this.sql.all<{ worker: string; op_id: string }>(
+      `SELECT worker, op_id FROM obj_bridge_grants WHERE spend IS NOT NULL AND expires_at <= ?`,
+      now,
+    ))
+      this.objGrantDrop(job)
     this.sql.all(`DELETE FROM pair_events WHERE at <= ?`, now - 3600 * 1000)
     this.sql.all(`DELETE FROM blocks WHERE until <= ?`, now)
     this.endExited(now)
@@ -5835,7 +5874,7 @@ export class RelayCore {
     const steer = p.spawn === true ? steerKey() : null
     const now = this.now()
     this.sql.all(
-      `INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups, created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer, objective) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups, created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer, objective, obj_bridge) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       this.hash(token),
       me.id,
       under.id,
@@ -5853,6 +5892,7 @@ export class RelayCore {
       prompt,
       steer,
       objective,
+      objective && this.objBridge?.target ? JSON.stringify([this.objBridge.target, this.mirrorHolder(me)]) : null,
     )
     this.audit("scope_grant", under.id, null, {
       ...this.actorDetail(actor, me),
@@ -8596,6 +8636,12 @@ export class RelayCore {
   private objectiveView(row: EndpointRow): Pick<EndpointView, "objective"> {
     if (!row.objective) return {}
     const objective = JSON.parse(row.objective) as NonNullable<EndpointView["objective"]>
+    if (row.obj_spend) {
+      const live = this.objConfirmed.get(row.obj_spend)
+      return live && this.objBridge?.connected() && live.until > this.now() && !row.handle.startsWith(GONE_PREFIX) && live.holder === this.mirrorHolder(row)
+        ? { objective }
+        : {}
+    }
     if (this.objExternal) return { objective }
     return this.objectives.objectiveOpen(objective.item, row.id) ? { objective } : {}
   }
@@ -8811,7 +8857,9 @@ export class RelayCore {
 
   /** drops endpoints' objective once an external provider reports the item closed (any endpoint) or handed away from `endpoint` */
   objClearObjective(item: string, endpoint: string | null): void {
-    for (const row of this.sql.all<{ id: string; objective: string }>(`SELECT id, objective FROM endpoints WHERE objective IS NOT NULL`)) {
+    for (const row of this.sql.all<{ id: string; objective: string }>(
+      `SELECT id, objective FROM endpoints WHERE objective IS NOT NULL AND obj_spend IS NULL`,
+    )) {
       if (endpoint !== null && row.id !== endpoint) continue
       if ((JSON.parse(row.objective) as { item: string }).item === item) this.sql.all(`UPDATE endpoints SET objective = NULL WHERE id = ?`, row.id)
     }
@@ -8942,9 +8990,83 @@ export class RelayCore {
     }
   }
 
+  /** The holder is stable across handle and scope epoch changes. */
+  protected mirrorHolder(row: EndpointRow): string | null {
+    return row.kind === "agent" ? this.hash(row.spawned_at ? `${row.id}@${row.spawned_at}` : row.id).slice(0, 24) : null
+  }
+
+  objRefHome?: (item: string) => "local" | "org" | null
+  objBridge?: { target: string | null; redact: boolean; connected(): boolean; drain(): void }
+  private readonly objConfirmed = new Map<string, { holder: string; until: number }>()
+
+  /** A reconnect must confirm every saved view again, even if its next check was not due yet. */
+  objGrantReconnect(): void {
+    this.objConfirmed.clear()
+    this.sql.all(`UPDATE obj_bridge_grants SET next_at = 0`)
+  }
+
+  /** Only the first outstanding spend per worker may run, even when it is backing off. */
+  objGrantDue(): BridgeGrant[] {
+    return this.sql
+      .all<Omit<BridgeGrant, "spend" | "answer"> & { spend: string | null; answer: string | null }>(
+        `SELECT op_id, worker, holder, target, attempts, expires_at, spend, answer FROM obj_bridge_grants AS j
+       WHERE next_at <= ? AND NOT EXISTS (SELECT 1 FROM obj_bridge_grants AS earlier WHERE earlier.worker = j.worker AND earlier.id < j.id)
+       ORDER BY next_at, id LIMIT 50`,
+        this.now(),
+      )
+      .map((r) => ({ ...r, spend: json<BridgeSpend | null>(r.spend, null), answer: json<BridgeGrant["answer"]>(r.answer, null) }))
+  }
+
+  objGrantActive(job: BridgeGrant): boolean {
+    const held = (id: string, holder: string | null) => {
+      const row = this.byId(id)
+      return row && this.localRow(row) && !row.handle.startsWith(GONE_PREFIX) && this.mirrorHolder(row) === holder
+    }
+    if (this.objBridge?.target !== job.target || !held(job.worker, job.holder)) return false
+    return job.spend ? this.now() < job.expires_at && !!held(job.spend.granter, job.spend.from_holder ?? null) : this.byId(job.worker)?.obj_spend === job.op_id
+  }
+
+  objGrantMirrors(job: BridgeGrant): string[] {
+    const ids = job.spend ? [job.spend.granter, job.worker] : [job.worker]
+    return [...new Set(ids.flatMap((id) => [...this.ancestorsOf(this.mustEndpoint(id))].reverse().concat(id)))]
+  }
+
+  /** Replace the spend with only the answer and validation data before the first read. */
+  objGrantAnswered(job: BridgeGrant, answer: NonNullable<BridgeGrant["answer"]>): void {
+    if (this.byId(job.worker)?.obj_spend !== job.op_id) this.objGrantDrop(job)
+    else this.sql.all(`UPDATE obj_bridge_grants SET spend = NULL, answer = ?, attempts = 0, next_at = 0 WHERE op_id = ?`, JSON.stringify(answer), job.op_id)
+  }
+
+  objGrantDrop(job: Pick<BridgeGrant, "worker" | "op_id">): void {
+    this.objConfirmed.delete(job.op_id)
+    this.tx(() => {
+      this.sql.all(`DELETE FROM obj_bridge_grants WHERE op_id = ?`, job.op_id)
+      this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = NULL WHERE id = ? AND obj_spend = ?`, job.worker, job.op_id)
+    })
+  }
+
+  objGrantRetry(job: BridgeGrant, baseMs: number, retryAfterS = 0): void {
+    this.objConfirmed.delete(job.op_id)
+    const next = this.now() + Math.max(retryAfterS * 1000, Math.min(60_000, baseMs * 2 ** Math.min(job.attempts, 20)))
+    this.sql.all(
+      `UPDATE obj_bridge_grants SET attempts = attempts + 1, next_at = ? WHERE op_id = ?`,
+      job.spend ? Math.min(next, job.expires_at) : next,
+      job.op_id,
+    )
+  }
+
+  objGrantConfirmed(job: BridgeGrant): void {
+    const now = this.now()
+    this.tx(() => {
+      this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend = ?`, JSON.stringify(job.answer!.mapping), job.worker, job.op_id)
+      this.sql.all(`UPDATE obj_bridge_grants SET attempts = 0, next_at = ? WHERE op_id = ?`, now + 45_000, job.op_id)
+    })
+    this.objConfirmed.set(job.op_id, { holder: job.holder, until: now + 60_000 })
+  }
+
   /** an endpoint's objective as an external provider mapped it */
   objSetObjective(endpoint: string, objective: { item: string; short_id: string; address: string } | null): void {
-    this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ?`, objective ? JSON.stringify(objective) : null, endpoint)
+    this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL`, objective ? JSON.stringify(objective) : null, endpoint)
   }
 
   /** maps a spent spawn grant's objective onto the endpoint that spent it; never refuses the claim */
@@ -8961,18 +9083,57 @@ export class RelayCore {
     try {
       const granter = this.byId(grant.issuer)
       const row = this.byId(endpoint)
-      const granterItem = granter?.objective ? (JSON.parse(granter.objective) as { item: string }).item : null
+      if (!granter || !row) return
+      const granterItem = granter.objective ? (JSON.parse(granter.objective) as { item: string }).item : null
+      const org = objective.item ? this.objRefHome?.(objective.item) === "org" : !!granter.obj_spend
+      if (org) {
+        const bridge = this.objBridge
+        const holder = this.mirrorHolder(row)
+        const from = this.mirrorHolder(granter)
+        if (!holder || !bridge?.target || grant.obj_bridge !== JSON.stringify([bridge.target, from])) return
+        const target = bridge.target
+        if (
+          !objective.item &&
+          (!granterItem || !one(this.sql, `SELECT 1 FROM obj_bridge_grants WHERE op_id = ? AND target = ? AND holder = ?`, granter.obj_spend!, target, from))
+        )
+          return
+        const now = this.now()
+        const opId = grantSpendId(now)
+        const spend: BridgeSpend = {
+          granter: grant.issuer,
+          ...(from ? { from_holder: from } : {}),
+          objective,
+          title: bridge.redact ? row.handle : (row.title ?? grant.title ?? row.handle),
+          ...(!objective.item && granterItem ? { granter_item: granterItem } : {}),
+        }
+        this.tx(() => {
+          this.sql.all(
+            `INSERT INTO obj_bridge_grants (op_id, worker, holder, target, spend, next_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            opId,
+            endpoint,
+            holder,
+            target,
+            JSON.stringify(spend),
+            now,
+            now + LIMITS.idempotencyS * 1000,
+          )
+          this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = ? WHERE id = ?`, opId, endpoint)
+          this.sql.all(`UPDATE obj_bridge_grants SET next_at = 0 WHERE worker = ? AND spend IS NULL`, endpoint)
+        })
+        queueMicrotask(() => bridge.drain())
+        return
+      }
       if (this.objExternal) {
+        if (row.obj_spend) this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = NULL WHERE id = ?`, endpoint)
         this.objExternal.mapGrant({
           granter: grant.issuer,
           endpoint,
           objective,
-          title: row?.title ?? row?.handle ?? "worker",
-          ...(granterItem ? { granter_item: granterItem } : {}),
+          title: row.title ?? row.handle,
+          ...(granterItem && !granter.obj_spend ? { granter_item: granterItem } : {}),
         })
         return
       }
-      if (!granter || !row) return
       this.tx(() => {
         const mapped = this.objectives.mapObjective(
           granter.kind === "agent" ? { principal: granter.id, kind: "agent", steward: false } : { principal: this.humanId(), kind: "human", steward: true },
@@ -8981,7 +9142,7 @@ export class RelayCore {
           row.title ?? row.handle,
           granterItem,
         )
-        if (mapped) this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ?`, JSON.stringify(mapped), endpoint)
+        if (mapped) this.sql.all(`UPDATE endpoints SET objective = ?, obj_spend = NULL WHERE id = ?`, JSON.stringify(mapped), endpoint)
       })
     } catch {}
   }

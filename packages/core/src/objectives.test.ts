@@ -2808,3 +2808,72 @@ test("the client's records sends removed only when asked and answers the server'
     { type: "link", item: i.id, removed: true },
   ])
 })
+
+function grantReceipt() {
+  const { w } = seeded()
+  const lead = w.agent("ep_lead")
+  w.agent("ep_worker")
+  w.parents.set("ep_worker", lead.principal)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: lead.principal, role: "member", tree: true })
+  const parent = w.call(w.human, "obj_create", { space: "scp", kind: "project", agent: lead.principal, title: "work" })
+  const input = {
+    from: lead.principal,
+    from_holder: "lead",
+    child: "ep_worker",
+    child_holder: "worker",
+    objective: { kind: "issue" as const, brief: "hello" },
+    title: "test",
+    granter_item: parent.id as string,
+  }
+  const op = (at = w.clock.now) => `g_${at}_${"a".repeat(32)}`
+  const map = (id: string, args = input) => w.obj.mapGrantReceipt("bridge:test", id, lead, args)
+  const sql = (w.obj as unknown as { sql: Sql }).sql
+  return { w, input, parent, op, map, sql }
+}
+
+test("a grant receipt replays only its original inputs and only to current readers", () => {
+  const { w, input, op, map } = grantReceipt()
+  const first = map(op())
+  expect(first).toMatchObject({ endpoint: input.child, mapping: { short_id: "SCP-2" } })
+  const events = w.emitted
+  expect(map(op(), { ...input, objective: { brief: "hello", kind: "issue" } })).toEqual(first)
+  for (const key of ["from", "from_holder", "child", "child_holder", "title", "granter_item"])
+    expect(err(() => map(op(), { ...input, [key]: "other" }))).toBe("invalid_params")
+  expect(err(() => map(op(), { ...input, objective: { ...input.objective, brief: "other" } }))).toBe("invalid_params")
+  expect(w.emitted).toBe(events)
+  w.call(w.human, "obj_space_member", { space: "scp", principal: input.from, role: "member", tree: false })
+  expect(map(op())).toEqual({ mapping: null })
+})
+
+test("grant receipts expire at 24 hours even after collection and allow five minutes of clock skew", () => {
+  const { w, op, map, sql } = grantReceipt()
+  const id = op()
+  for (const bad of [op(w.clock.now + 300_001), op(-1), id.replace("g_", "g_0"), id.toUpperCase(), id.slice(1), id.slice(0, -1), op(1e20)])
+    expect(err(() => map(bad))).toBe("invalid_params")
+  expect(map(op(w.clock.now + 300_000)).mapping).toBeTruthy()
+  const answer = map(id)
+  const events = w.emitted
+  w.clock.now += 86_399_999
+  expect(map(id)).toEqual(answer)
+  w.clock.now++
+  expect(map(id)).toEqual({ mapping: null })
+  expect(sql.all("SELECT op_id FROM obj_grant_receipts WHERE op_id = ?", id)).toEqual([])
+  expect(map(id)).toEqual({ mapping: null })
+  expect(w.emitted).toBe(events)
+})
+
+test("a failed receipt write rolls back the child and events, a refused mapping commits a stable null", () => {
+  const { w, op, map, sql, parent, input } = grantReceipt()
+  const events = w.emitted
+  sql.all("CREATE TRIGGER fail_receipt BEFORE UPDATE ON obj_grant_receipts BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+  expect(() => map(op())).toThrow()
+  expect(w.emitted).toBe(events)
+  expect(sql.all("SELECT * FROM obj_grant_receipts")).toHaveLength(0)
+  expect(sql.all("SELECT * FROM obj_items")).toHaveLength(1)
+  sql.all("DROP TRIGGER fail_receipt")
+  w.call(w.human, "obj_update", { item: parent.id, set: { agent: null } })
+  expect(map(op())).toEqual({ mapping: null })
+  w.call(w.human, "obj_update", { item: parent.id, set: { agent: input.from } })
+  expect(map(op())).toEqual({ mapping: null })
+  expect(map(op(w.clock.now + 1)).mapping?.short_id).toBe("SCP-2")
+})

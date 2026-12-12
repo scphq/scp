@@ -80,6 +80,7 @@ export interface BridgeConfig {
 
 export interface BridgeOptions extends BridgeConfig {
   core: FederatedCore
+  grantRetryMs?: number | undefined
   onRemote: BridgeHooks
   /** where forwards wait while the hub is updating; without it they are refused unavailable then too */
   outbox?: Outbox | undefined
@@ -239,6 +240,19 @@ export function startBridge(options: BridgeOptions): Bridge {
   let account: string | null = null
   let hubTopics = false
   let hubObjectives = false
+  const grantKey = `grant_maps:${JSON.stringify([options.url, machine])}`
+  let grantBinding: string | null = null
+  let grantRunning = false
+  const grantRetry = Math.max(10, options.grantRetryMs ?? 1000)
+  const grantLink = {
+    target: core.objState(grantKey) || null,
+    redact: !!options.redact,
+    connected: () => connected && ws?.readyState === 1,
+    drain: () => void drainGrants().catch((error) => log(`relay bridge: grant mapping failed: ${String(error)}`)),
+  }
+  core.objBridge = grantLink
+  const grantTimer = setInterval(grantLink.drain, Math.min(5000, grantRetry))
+  grantTimer.unref?.()
   let revokedReason: string | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let nextId = 1
@@ -440,7 +454,14 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   async function handshake(socket: WebSocket) {
-    const hello = await request<{ account: string; endpoints: RemoteView[]; follow?: unknown; others?: string[]; capabilities?: unknown }>("hello", {
+    const hello = await request<{
+      account: string
+      endpoints: RemoteView[]
+      follow?: unknown
+      others?: string[]
+      capabilities?: unknown
+      grant_maps?: { version?: unknown; binding?: unknown }
+    }>("hello", {
       protocol: PROTOCOL,
       machine,
       bridge: true,
@@ -449,9 +470,15 @@ export function startBridge(options: BridgeOptions): Bridge {
       objectives: true,
       ...(yielding ? { yield: true } : {}),
     })
+    if (socket !== ws) return
     account = hello.account
     hubTopics = Array.isArray(hello.capabilities) && hello.capabilities.includes("topics")
     hubObjectives = Array.isArray(hello.capabilities) && hello.capabilities.includes("objectives")
+    const maps = hello.grant_maps
+    grantBinding = hubObjectives && maps?.version === 1 && typeof maps.binding === "string" && /^b_[a-f0-9]{32}$/.test(maps.binding) ? maps.binding : null
+    grantLink.target = grantBinding ? JSON.stringify([grantKey, account, grantBinding]) : null
+    core.objState(grantKey, grantLink.target ?? "")
+    core.objGrantReconnect()
     core.setAliases([account])
     core.setOthers(account, Array.isArray(hello.others) ? hello.others.filter((name): name is string => typeof name === "string") : [])
     ready = true
@@ -469,6 +496,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     yielding = false
     relinked = false
     setState(true, null)
+    grantLink.drain()
     for (const fn of waitingForLink.splice(0)) fn()
     void flush()
   }
@@ -1133,6 +1161,95 @@ export function startBridge(options: BridgeOptions): Bridge {
     }
   }
 
+  type GrantJob = ReturnType<FederatedCore["objGrantDue"]>[number]
+
+  async function drainGrants() {
+    if (shutDown || grantRunning || !grantLink.connected()) return
+    grantRunning = true
+    try {
+      while (grantLink.connected()) {
+        const jobs = core.objGrantDue()
+        if (!jobs.length) break
+        const results = await Promise.allSettled(jobs.map((job) => dispatchGrant(job, ws!)))
+        for (const result of results) if (result.status === "rejected") throw result.reason
+      }
+    } finally {
+      grantRunning = false
+    }
+  }
+
+  /** A general mirror delta may omit rows. A grant needs every selected ancestor and both parties acknowledged. */
+  async function dispatchGrant(job: GrantJob, socket: WebSocket) {
+    const linked = () => ws === socket && grantLink.connected()
+    const active = () => linked() && core.objGrantActive(job)
+    try {
+      if (!active()) return core.objGrantDrop(job)
+      const views = core.objGrantMirrors(job).map((id) => core.whoami(id))
+      if (!views.every(mirrored)) return core.objGrantDrop(job)
+      const child = handleOf(job.worker)!
+      const spend = job.spend
+      if (spend) {
+        const from = handleOf(spend.granter)!
+        const placement = () =>
+          core.objGrantMirrors(job).map((id) => {
+            const scope = core.mirrorScope(id)
+            return [id, handleOf(id), scope.incarnation, scope.parent_ep, scope.parent_addr]
+          })
+        const sent = JSON.stringify(placement())
+        for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
+          await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH).map(outward), full: false })
+          if (!active()) return
+          if (JSON.stringify(placement()) !== sent) throw unavailable()
+        }
+        const { granter: _, ...params } = spend
+        const answer = await request<{ endpoint?: string; mapping: NonNullable<EndpointView["objective"]> | null }>("bridge_grant_map", {
+          binding: grantBinding,
+          op_id: job.op_id,
+          ...params,
+          from,
+          child,
+          child_holder: job.holder,
+        })
+        if (!active()) return
+        if (answer?.mapping === null) return core.objGrantDrop(job)
+        const mapping = answer?.mapping
+        if (
+          !mapping ||
+          typeof answer.endpoint !== "string" ||
+          !answer.endpoint ||
+          typeof mapping.item !== "string" ||
+          typeof mapping.short_id !== "string" ||
+          typeof mapping.address !== "string" ||
+          !mapping.address.startsWith(`${account}/`)
+        )
+          throw unavailable()
+        core.objGrantAnswered(job, { endpoint: answer.endpoint, mapping: { item: mapping.item, short_id: mapping.short_id, address: mapping.address } })
+        return
+      }
+      const { mapping, endpoint } = job.answer!
+      const item = await request<{ id: string; agent: string | null; state_category: string; archived_at: string | null }>("obj_forward", {
+        from: child,
+        method: "obj_get",
+        params: { item: mapping.address },
+      })
+      if (!active()) return
+      if (handleOf(job.worker) !== child) throw unavailable()
+      if (
+        item?.id !== mapping.item ||
+        item.agent !== endpoint ||
+        item.archived_at !== null ||
+        !["triage", "backlog", "unstarted", "started"].includes(item.state_category)
+      )
+        return core.objGrantDrop(job)
+      core.objGrantConfirmed(job)
+    } catch (error) {
+      if (!linked()) return
+      if (!core.objGrantActive(job) || (error instanceof RelayError && !["unavailable", "rate_limited", "method_not_found"].includes(error.code)))
+        return core.objGrantDrop(job)
+      core.objGrantRetry(job, grantRetry, error instanceof RelayError ? error.retryAfterS : undefined)
+    }
+  }
+
   async function mirrorNow(endpoints: string[]): Promise<boolean> {
     if (!ready) return false
     const at = now()
@@ -1250,6 +1367,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   async function stop() {
     shutDown = true
+    clearInterval(grantTimer)
     clearTimeout(retryTimer)
     clearTimeout(localTimer)
     clearTimeout(flushTimer)

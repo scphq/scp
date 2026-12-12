@@ -117,6 +117,7 @@ export interface HubConn {
   tty?: boolean
   /** a bridge that said in hello it takes endpoint lists in parts */
   parts?: boolean
+  grantBinding?: string
 }
 
 /** a bound machine, or a revoked token's name kept as a tombstone */
@@ -611,6 +612,7 @@ export class RelayHub {
       if (!columns.includes("wake_secret")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN wake_secret TEXT`)
       if (!columns.includes("topics")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN topics INTEGER`)
       if (!columns.includes("objectives")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN objectives INTEGER`)
+      if (!columns.includes("grant_binding")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN grant_binding TEXT`)
       const wakeColumns = this.deps.sql.all<{ name: string }>(`PRAGMA table_info(machine_wakes)`).map((c) => c.name)
       if (!wakeColumns.includes("retry_at")) this.deps.sql.all(`ALTER TABLE machine_wakes ADD COLUMN retry_at INTEGER`)
       core.migrate()
@@ -1397,6 +1399,8 @@ export class RelayHub {
       )
       if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
+      if (params.objectives === true && this.deps.objectives !== false && this.deps.transaction)
+        conn.grantBinding = one<{ grant_binding: string }>(this.deps.sql, `SELECT grant_binding FROM machines WHERE name = ?`, machine)!.grant_binding
       this.save(socket)
       const views = core.remoteViews({ except: machine, reachable: true })
       const { endpoints, follow } = conn.parts ? this.helloParts(views) : { endpoints: views, follow: new Map<string, RemoteView[]>() }
@@ -1405,7 +1409,13 @@ export class RelayHub {
           socket,
           [...follow].flatMap(([name, rows]) => this.endpointFrames({ machine: name, endpoints: rows, full: true }, this.ownBy(name, socket))),
         )
-      return { ...base, endpoints, ...(follow.size ? { follow: [...follow.keys()] } : {}), others: this.othersOf(conn.grant, machine) }
+      return {
+        ...base,
+        endpoints,
+        ...(follow.size ? { follow: [...follow.keys()] } : {}),
+        others: this.othersOf(conn.grant, machine),
+        ...(conn.grantBinding ? { grant_maps: { version: 1, binding: conn.grantBinding } } : {}),
+      }
     }
 
     if (one<{ kind: string }>(this.deps.sql, `SELECT kind FROM machines WHERE name = ?`, machine)?.kind === "bridge") {
@@ -1457,7 +1467,11 @@ export class RelayHub {
     const now = this.now()
     if (held) {
       this.deps.sql.all(
-        `UPDATE machines SET last_seen = ?, user_id = ?, actor_id = ?, kind = CASE WHEN kind = 'bridge' THEN 'bridge' ELSE ? END WHERE name = ?`,
+        `UPDATE machines SET grant_binding = CASE WHEN actor_id IS ? AND user_id IS ? AND grant_binding IS NOT NULL THEN grant_binding ELSE ? END,
+         last_seen = ?, user_id = ?, actor_id = ?, kind = CASE WHEN kind = 'bridge' THEN 'bridge' ELSE ? END WHERE name = ?`,
+        grant.actorId,
+        grant.userId,
+        `b_${randomHex(16)}`,
         now,
         grant.userId,
         grant.actorId,
@@ -1467,7 +1481,7 @@ export class RelayHub {
       return
     }
     this.deps.sql.all(
-      `INSERT INTO machines (name, token_id, user_id, actor_id, kind, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO machines (name, token_id, user_id, actor_id, kind, created_at, last_seen, grant_binding) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       machine,
       grant.tokenId,
       grant.userId,
@@ -1475,6 +1489,7 @@ export class RelayHub {
       kind,
       now,
       now,
+      `b_${randomHex(16)}`,
     )
     this.deps.sql.all(`DELETE FROM machine_tombstones WHERE name = ?`, machine)
     this.deps.sql.all(`DELETE FROM hub_state WHERE key = 'idle_since'`)
@@ -1659,6 +1674,9 @@ export class RelayHub {
         if (gate) return gate.send(sender, send as unknown as SendParams, { ...origin, machine }, this.deliverJudged)
         return this.deliverOn(machine, sender, send as unknown as SendParams, origin)
       }
+      case "bridge_grant_map":
+        if (this.deps.objectives === false) break
+        return this.bridgeGrantMap(socket, params)
       case "obj_forward": {
         if (this.deps.objectives === false) break
         const sender = core.remoteEndpoint(machine, params.from)
@@ -2736,14 +2754,74 @@ export class RelayHub {
     return row !== undefined && (row.kind === "client" || row.topics === 1)
   }
 
-  /** a topic method as `me` on `machine`: a client's own call, or one a bridge forwarded for its endpoint */
-  /** who a bridge's forwarded objectives call acts as: its machine's human as the member who bound the machine, an agent as itself */
-  private bridgeObjCaller(conn: HubConn, machine: string, sender: string, narrow: boolean): ObjCaller {
-    if (this.relay.whoami(sender).kind !== "human") return { principal: sender, kind: "agent", steward: false, ...(narrow ? { readOnly: true } : {}) }
-    const actor = this.machineActor(machine)
-    return this.memberCaller(actor, (conn.grant.actorId ?? null) === actor ? conn.grant.role : null, !fullLogin(conn.grant) || narrow)
+  private async bridgeGrantMap(socket: HubSocket, p: Params): Promise<unknown> {
+    const conn = socket.conn
+    const machine = conn.machine!
+    const { binding, op_id, from, from_holder, child, child_holder, title, granter_item } = p
+    const fields = ["binding", "op_id", "from", "from_holder", "child", "child_holder", "objective", "title", "granter_item"]
+    const holder = (h: unknown): h is string => typeof h === "string" && /^[A-Za-z0-9_:-]{1,127}$/.test(h)
+    if (
+      Object.keys(p).some((key) => !fields.includes(key)) ||
+      typeof binding !== "string" ||
+      typeof op_id !== "string" ||
+      typeof from !== "string" ||
+      (from === "" ? from_holder !== undefined : !validHandle(from) || !holder(from_holder)) ||
+      typeof child !== "string" ||
+      !validHandle(child) ||
+      !holder(child_holder) ||
+      typeof title !== "string" ||
+      !title.trim() ||
+      title.length > 256
+    )
+      throw new RelayError("invalid_params", "invalid bridge grant parameters")
+    const core = this.relay
+    const objective = core.grantObjective(p.objective)
+    if (objective.item ? granter_item !== undefined : typeof granter_item !== "string" || !/^obj_[^/\s]+$/.test(granter_item))
+      throw new RelayError("invalid_params", "granter_item is required only for an implicit parent")
+    const directory = await this.deps.objDirectory?.()
+    this.refuseDenied(socket)
+    const { tokenId, actorId, expiresAt } = conn.grant
+    if (
+      this.gone.has(conn.id) ||
+      expiresAt <= this.now() ||
+      conn.grantBinding !== binding ||
+      !this.deps.sockets().some((s) => s.conn.id === conn.id) ||
+      !one(
+        this.deps.sql,
+        `SELECT 1 FROM machines WHERE name = ? AND token_id = ? AND actor_id IS ? AND grant_binding = ? AND kind = 'bridge' AND objectives = 1`,
+        machine,
+        tokenId,
+        actorId,
+        binding,
+      )
+    )
+      throw new RelayError("unauthorized", "the grant binding is no longer current")
+    if (directory) core.setObjDirectory(directory)
+    const member = directory?.find((m) => m.id === actorId)
+    const ended = directory && actorId !== null ? !member : core.memberRole(`mb_${actorId ?? "0"}`) === MEMBER_ENDED
+    if (ended || (!from && !fullLogin(conn.grant))) throw new RelayError("unauthorized", "the bridge cannot attest this granter")
+    const issuer = core.grantMirror(machine, from, typeof from_holder === "string" ? from_holder : undefined)
+    const worker = core.grantMirror(machine, child, child_holder)
+    const caller = this.bridgeObjCaller(conn, machine, issuer, false, member?.role)
+    return core.objectives.mapGrantReceipt(`bridge:${this.account}:${binding}`, op_id, caller, {
+      from: issuer,
+      ...(typeof from_holder === "string" ? { from_holder } : {}),
+      child: worker,
+      child_holder,
+      objective,
+      title,
+      ...(typeof granter_item === "string" ? { granter_item } : {}),
+    })
   }
 
+  /** who a bridge's forwarded objectives call acts as: its machine's human as the member who bound the machine, an agent as itself */
+  private bridgeObjCaller(conn: HubConn, machine: string, sender: string, narrow: boolean, currentRole?: HubRole): ObjCaller {
+    if (this.relay.whoami(sender).kind !== "human") return { principal: sender, kind: "agent", steward: false, ...(narrow ? { readOnly: true } : {}) }
+    const actor = this.machineActor(machine)
+    return this.memberCaller(actor, currentRole ?? ((conn.grant.actorId ?? null) === actor ? conn.grant.role : null), !fullLogin(conn.grant) || narrow)
+  }
+
+  /** a topic method as `me` on `machine`: a client's own call, or one a bridge forwarded for its endpoint */
   private async topicCall(
     machine: string | null,
     me: string,
