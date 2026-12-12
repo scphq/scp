@@ -13,6 +13,8 @@ import type { Sql, SqlValue } from "./sql"
 
 interface World {
   sql: Sql
+  host: ObjHost
+  db: Database
   obj: Objectives
   clock: { now: number }
   delivered: Parameters<ObjHost["deliver"]>[0][]
@@ -34,7 +36,7 @@ interface World {
   call: (caller: ObjCaller, method: string, params: Record<string, unknown>) => any
 }
 
-function world(wrap: (sql: Sql) => Sql = (sql) => sql, db = new Database(":memory:")): World {
+export function world(wrap: (sql: Sql) => Sql = (sql) => sql, db = new Database(":memory:")): World {
   const clock = { now: Date.parse("2026-12-09T12:00:00Z") }
   const principals = new Map<string, ObjPrincipalView>([
     ["ep_human", { id: "ep_human", kind: "human", address: "local/", name: "human" }],
@@ -116,6 +118,8 @@ function world(wrap: (sql: Sql) => Sql = (sql) => sql, db = new Database(":memor
     return { principal: id, kind: "agent", steward: false }
   }
   return {
+    host,
+    db,
     obj,
     sql,
     clock,

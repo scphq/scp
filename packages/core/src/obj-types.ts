@@ -85,7 +85,36 @@ export interface ObjCycleSettings {
   rollover: boolean
 }
 
+export type ObjReviewPolicy = { mode: "none" } | { mode: "required"; reviewer: "orchestrator" | "human" | "either"; default_reviewer?: string }
+
+export interface ObjReview {
+  id: string
+  item: string
+  requested_by: string
+  reviewer: string
+  version: number
+  material: string
+  generation: number
+  request_seq: number
+  requested_at: string
+  request_note: string | null
+  state: "requested" | "approved" | "changes_requested" | "dismissed"
+  decided_at: string | null
+  decision: "approved" | "changes_requested" | null
+  comment: string | null
+  dismissed_at: string | null
+  dismissal: "replaced" | "material_changed" | "policy_changed" | "ineligible" | "canceled" | "space_archived" | null
+  used_version: number | null
+}
+
+export interface ObjReviewSummary {
+  mode: ObjReviewPolicy["mode"]
+  material: string
+  latest: Pick<ObjReview, "id" | "reviewer" | "requested_by" | "version" | "material" | "state" | "used_version"> | null
+}
+
 export interface ObjSpaceSettings {
+  review?: ObjReviewPolicy
   agents_edit: "own" | "all"
   notify_ancestors: boolean
   update_stale_days: number
@@ -229,6 +258,7 @@ export interface ObjItemView {
   canceled_at: string | null
   archived_at: string | null
   version: number
+  review?: ObjReviewSummary
   decision_reason?: "review" | "blocked" | "mention" | "unassigned"
 }
 

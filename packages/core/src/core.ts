@@ -95,6 +95,7 @@ import { one, type Sql, type SqlValue } from "./sql"
 import { utf8Bytes } from "./utf8"
 import { isTopicAddress, narrowsAccess, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
 import type { ObjCaller, ObjEvent, ObjLimits, ObjPrincipalView } from "./obj-types"
+import { OBJ_PARTS } from "./obj-provider"
 import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
 
 const GENERIC_SQL = `harness IN (${[...GENERIC_HARNESSES].map((h) => `'${h}'`).join(", ")})`
@@ -9300,6 +9301,10 @@ export class RelayCore {
     return "all"
   }
 
+  objParts(): readonly string[] {
+    return this.objHome() === "local" ? [...OBJ_PARTS, "objectives.reviews"] : OBJ_PARTS
+  }
+
   protected objHost(): ObjHost {
     return {
       home: () => this.objHome(),
@@ -9307,6 +9312,23 @@ export class RelayCore {
       now: () => this.now(),
       hash: (value) => this.hash(value),
       principal: (id) => this.objPrincipal(id),
+      reviews: this.objHome() === "local",
+      controller: (id) => {
+        if (this.objHome() !== "local") return null
+        const row = this.byId(id)
+        return row?.kind === "human" ? id : row?.kind === "agent" ? this.humanId() : null
+      },
+      verifiedRoot: (id) => {
+        const row = this.byId(id)
+        return (
+          this.objHome() === "local" &&
+          row?.kind === "agent" &&
+          !row.handle.startsWith(GONE_PREFIX) &&
+          row.depth === 0 &&
+          row.parent_ep === null &&
+          row.parent_addr === null
+        )
+      },
       resolve: (input) => this.objResolve(input),
       ancestors: (ep) => {
         const row = this.byId(ep)
