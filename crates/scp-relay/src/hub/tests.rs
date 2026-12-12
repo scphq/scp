@@ -915,6 +915,7 @@ async fn maintenance_sweeps_an_account_no_one_touched_since_a_restart() {
             &g.user_id,
             scp_relay_store::Machine {
                 name: "idle".into(),
+                binding: None,
                 token_id: g.token_id.clone(),
                 actor_id: g.actor_id.clone(),
                 user_id: g.user_id.clone(),

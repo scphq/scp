@@ -555,6 +555,9 @@ impl AccountHub {
             changes
                 .require_machines
                 .push((c.machine.clone(), Some(g.token_id.clone())));
+            changes
+                .require_bindings
+                .push((c.machine.clone(), c.binding.clone()));
         }
         if self.write_rows(changes).await.is_ok() {
             if bound {

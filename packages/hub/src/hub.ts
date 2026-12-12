@@ -118,6 +118,7 @@ export interface HubConn {
   /** a bridge that said in hello it takes endpoint lists in parts */
   parts?: boolean
   grantBinding?: string
+  chatSync?: boolean
 }
 
 /** a bound machine, or a revoked token's name kept as a tombstone */
@@ -387,6 +388,7 @@ const HUB_MIGRATION = [
   `CREATE TABLE IF NOT EXISTS mcp_bindings (key TEXT PRIMARY KEY, token_id TEXT NOT NULL, machine TEXT NOT NULL, resume TEXT, handle TEXT NOT NULL, last_seen INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS mcp_sessions (key TEXT PRIMARY KEY, token_id TEXT NOT NULL, harness TEXT NOT NULL, last_seen INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS machines (name TEXT PRIMARY KEY, token_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS hub_chat_binding (chat TEXT PRIMARY KEY, binding TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS hub_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS machine_tombstones (name TEXT PRIMARY KEY, actor_id TEXT, user_id TEXT, at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS local_events (from_ep TEXT NOT NULL, to_ep TEXT NOT NULL, at INTEGER NOT NULL)`,
@@ -1074,7 +1076,13 @@ export class RelayHub {
     this.setState("last_validated", now)
     if (now - (this.state("last_sweep") ?? 0) >= SWEEP_MS) {
       this.relay.sweep()
-      if (this.deps.objectives !== false) this.objFlush()
+      if (this.deps.objectives !== false) {
+        this.objFlush()
+        this.deps.sql.all(
+          `DELETE FROM hub_chat_binding WHERE NOT EXISTS (SELECT 1 FROM obj_chats WHERE id = hub_chat_binding.chat AND (ended_at IS NULL OR ended_at > ?))`,
+          now - DAY_MS,
+        )
+      }
       this.deps.sql.all(`DELETE FROM local_events WHERE at <= ?`, now - LOCAL_KEEP_MS)
       this.deps.sql.all(`DELETE FROM mcp_sessions WHERE last_seen <= ? AND key NOT IN (SELECT key FROM mcp_bindings)`, now - MCP_SESSION_IDLE_MS)
       this.expireMachines(now)
@@ -1295,6 +1303,7 @@ export class RelayHub {
   private async dispatch(socket: HubSocket, method: string, params: Params): Promise<unknown> {
     if (this.gone.has(socket.conn.id)) throw new RelayError("unauthorized", "this connection is closed")
     if (method === "hello") return this.hello(socket, params)
+    if (method === "obj_chat_sync" && socket.conn.role !== "bridge") throw new RelayError("method_not_found", "no method obj_chat_sync")
     if (socket.conn.role === "new") throw new RelayError("unauthorized", "call hello first")
     if (socket.conn.role === "bridge") return this.bridgeMethod(socket, method, params)
     const objRead = method.startsWith("obj_") && method !== "obj_forward" && this.deps.objectives !== false
@@ -1399,7 +1408,8 @@ export class RelayHub {
       )
       if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
-      if (params.objectives === true && this.deps.objectives !== false && this.deps.transaction)
+      conn.chatSync = params.objectives === true && params.chat_sync === true && info.capabilities.includes("objectives.chat")
+      if (params.objectives === true && this.deps.objectives !== false)
         conn.grantBinding = one<{ grant_binding: string }>(this.deps.sql, `SELECT grant_binding FROM machines WHERE name = ?`, machine)!.grant_binding
       this.save(socket)
       const views = core.remoteViews({ except: machine, reachable: true })
@@ -1414,7 +1424,8 @@ export class RelayHub {
         endpoints,
         ...(follow.size ? { follow: [...follow.keys()] } : {}),
         others: this.othersOf(conn.grant, machine),
-        ...(conn.grantBinding ? { grant_maps: { version: 1, binding: conn.grantBinding } } : {}),
+        ...(conn.chatSync ? { chat_sync: true } : {}),
+        ...(this.deps.transaction && conn.grantBinding ? { grant_maps: { version: 1, binding: conn.grantBinding } } : {}),
       }
     }
 
@@ -1674,11 +1685,14 @@ export class RelayHub {
         if (gate) return gate.send(sender, send as unknown as SendParams, { ...origin, machine }, this.deliverJudged)
         return this.deliverOn(machine, sender, send as unknown as SendParams, origin)
       }
+      case "obj_chat_sync":
+        if (this.deps.objectives === false || conn.chatSync !== true || !conn.grantBinding) break
+        return this.objChatSync(conn, params)
       case "bridge_grant_map":
-        if (this.deps.objectives === false) break
+        if (this.deps.objectives === false || !this.deps.transaction) break
         return this.bridgeGrantMap(socket, params)
       case "obj_forward": {
-        if (this.deps.objectives === false) break
+        if (this.deps.objectives === false || params.method === "obj_chat_sync") break
         const sender = core.remoteEndpoint(machine, params.from)
         if (typeof params.method !== "string" || !params.method.startsWith("obj_") || params.method === "obj_forward" || params.method === "obj_watch")
           throw new RelayError("invalid_params", "method is an objectives method")
@@ -2449,6 +2463,8 @@ export class RelayHub {
    */
   async objCall(caller: ObjCaller, method: string, params: Params, from: string, listed = false, waitCapS: number = this.limits.httpWaitS): Promise<unknown> {
     const core = this.relay
+    if (method === "obj_batch" && Array.isArray(params.ops) && params.ops.some((op) => op?.method === "obj_chat_sync"))
+      throw new RelayError("method_not_found", "obj_chat_sync is a bridge method")
     if (!listed) await this.objListMembers()
     const { home: _, wait_s: wait, ...local } = params
     const sends = method === "obj_ask" || method === "obj_chat_send"
@@ -2585,11 +2601,101 @@ export class RelayHub {
     }
   }
 
+  /** Read the machine, pins and committed states together, including when none of the ids match. */
+  private objChatSync(conn: HubConn, params: Params): { states: string[] } {
+    const { chats } = params
+    if (!Array.isArray(chats) || !chats.length || Object.keys(params).some((k) => k !== "chats"))
+      throw new RelayError("invalid_params", "chats is a nonempty list of chat ids and endpoints")
+    if (chats.length > 64) throw new RelayError("too_large", "at most 64 chats per call")
+    const ids = new Set<string>()
+    for (const value of chats) {
+      const entry = object(value, "chat entry")
+      const { chat, endpoint } = entry
+      if (
+        Object.keys(entry).some((k) => k !== "chat" && k !== "endpoint") ||
+        typeof chat !== "string" ||
+        !/^chat_[A-Za-z0-9_-]+$/.test(chat) ||
+        typeof endpoint !== "string" ||
+        !/^chat-[a-z0-9]{6}$/.test(endpoint) ||
+        ids.has(chat)
+      )
+        throw new RelayError("invalid_params", "each entry names a distinct chat id and its chat endpoint handle")
+      ids.add(chat)
+    }
+    const now = this.now()
+    const { tokenId, actorId, userId, expiresAt } = conn.grant
+    if (expiresAt <= now || !this.deps.sockets().some((s) => s.conn.id === conn.id)) throw new RelayError("unauthorized", "the bridge is no longer current")
+    let rows: { state: string }[]
+    try {
+      rows = this.deps.sql.all(
+        `SELECT CASE
+           WHEN c.state IN ('starting', 'ready') THEN c.state
+           WHEN c.state IN ('ended', 'failed') AND c.ended_at > ? THEN 'stop'
+           ELSE 'unknown' END AS state
+         FROM machines m CROSS JOIN json_each(?) entry
+         LEFT JOIN hub_chat_binding p ON p.chat = json_extract(entry.value, '$.chat') AND p.binding = m.grant_binding
+         LEFT JOIN obj_chats c ON c.id = p.chat AND c.machine = m.name AND c.endpoint = json_extract(entry.value, '$.endpoint')
+         WHERE m.name = ? AND m.kind = 'bridge' AND m.objectives = 1 AND m.grant_binding = ?
+           AND m.token_id = ? AND m.actor_id IS ? AND m.user_id IS ?
+         ORDER BY entry.key`,
+        now - DAY_MS,
+        JSON.stringify(chats),
+        conn.machine,
+        conn.grantBinding!,
+        tokenId,
+        actorId,
+        userId,
+      )
+    } catch {
+      throw new RelayError("unavailable", "could not read chat states")
+    }
+    if (!rows.length) throw new RelayError("unauthorized", "the machine binding is no longer current")
+    return { states: rows.map((row) => row.state) }
+  }
+
+  /** Pin a negotiated start before sending. Even a legacy link must respect an existing pin. */
+  private objChatBridge(machine: string | null, chat: string, action: "start" | "end"): HubSocket | undefined {
+    if (!machine) return
+    const bridge = this.deps.sockets().find((s) => s.conn.role === "bridge" && s.conn.machine === machine && !this.gone.has(s.conn.id))
+    if (!bridge || bridge.conn.grant.expiresAt <= this.now()) return
+    const { grant, grantBinding, chatSync } = bridge.conn
+    try {
+      return this.tx(() => {
+        const row = one<{ grant_binding: string | null; binding: string | null }>(
+          this.deps.sql,
+          `SELECT m.grant_binding, p.binding FROM machines m LEFT JOIN hub_chat_binding p ON p.chat = ?
+           WHERE m.name = ? AND m.kind = 'bridge' AND m.objectives = 1 AND m.token_id = ? AND m.actor_id IS ? AND m.user_id IS ?`,
+          chat,
+          machine,
+          grant.tokenId,
+          grant.actorId,
+          grant.userId,
+        )
+        if (!row) return
+        if (row.binding !== null) return row.binding === grantBinding && row.binding === row.grant_binding ? bridge : undefined
+        if (action === "start" && chatSync) {
+          if (!grantBinding || grantBinding !== row.grant_binding) return
+          const pinned = one(
+            this.deps.sql,
+            `INSERT INTO hub_chat_binding (chat, binding)
+             SELECT id, ? FROM obj_chats WHERE id = ? AND machine = ? AND state = 'starting' RETURNING chat`,
+            grantBinding,
+            chat,
+            machine,
+          )
+          if (!pinned) return
+        }
+        return bridge
+      })
+    } catch {
+      this.deps.log?.("relay_chat_binding_failed", { account: this.account, machine, action })
+      return undefined
+    }
+  }
+
   /** a side chat that ended stops its launcher, through the bridge of its machine */
   private objChatEnd(chat: { chat: string; endpoint: string; machine: string | null }): void {
-    const bridge = chat.machine
-      ? [...this.deps.sockets()].find((s) => s.conn.role === "bridge" && s.conn.machine === chat.machine && this.objMachine(chat.machine!))
-      : undefined
+    const bridge = this.objChatBridge(chat.machine, chat.chat, "end")
     if (bridge) this.write(bridge, { jsonrpc: "2.0", method: "obj_chat_end", params: { chat: chat.chat, endpoint: chat.endpoint } })
   }
 
@@ -2607,11 +2713,9 @@ export class RelayHub {
   private objChatStart(chat: Parameters<import("@scp-dev/core").ObjHost["startChat"]>[0]): void {
     const core = this.relay
     const machine = core.machineOf(chat.source)
-    const bridge = machine
-      ? [...this.deps.sockets()].find((s) => s.conn.role === "bridge" && s.conn.machine === machine && this.objMachine(machine))
-      : undefined
+    const bridge = this.objChatBridge(machine, chat.chat, "start")
     if (!bridge) {
-      core.objectives.chatFailed(chat.chat, machine ? "the agent's machine is not linked or serves no objectives" : "the agent runs on no bridged machine")
+      core.objectives.chatFailed(chat.chat, machine ? "could not dispatch the chat to the agent's machine" : "the agent runs on no bridged machine")
       return
     }
     const handle = core.whoami(chat.source).address
@@ -2684,7 +2788,7 @@ export class RelayHub {
         if (
           typeof r.method !== "string" ||
           !r.method.startsWith("obj_") ||
-          ["obj_forward", "obj_watch", "obj_chat_state", "obj_chat_reply", "obj_grant_map"].includes(r.method)
+          ["obj_forward", "obj_watch", "obj_chat_sync", "obj_chat_state", "obj_chat_reply", "obj_grant_map"].includes(r.method)
         )
           throw new RelayError("method_not_found", "an objectives method")
         const params = r.params === undefined ? {} : object(r.params, "params")
@@ -3627,6 +3731,8 @@ export class RelayHub {
     }
     if (bound) this.deps.sql.all(`UPDATE machines SET last_seen = ? WHERE name = ?`, this.now(), bound)
     conn.role = "new"
+    delete conn.chatSync
+    delete conn.grantBinding
     conn.endpoint = null
     conn.subscribed = false
     conn.watching = false

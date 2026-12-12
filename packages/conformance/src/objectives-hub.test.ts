@@ -46,18 +46,26 @@ const human = {
 
 async function fixture(
   target: Target,
-  run: (f: { account: string; bridge: (machine: string, endpoints: object[], objectives?: boolean) => Promise<Wire> }) => Promise<void>,
+  run: (f: { account: string; bridge: (machine: string, endpoints: object[], objectives?: boolean, chatSync?: boolean) => Promise<Wire> }) => Promise<void>,
 ) {
   const account = `obj-${crypto.randomUUID().slice(0, 8)}`;
   const { token } = await target.mint(account, "member-a", { device: true });
   const sockets: Wire[] = [];
-  const bridge = async (machine: string, endpoints: object[], objectives = true) => {
+  const bridge = async (machine: string, endpoints: object[], objectives = true, chatSync = false) => {
     const wire = await Wire.connect(target.url, token);
     sockets.push(wire);
-    const hello = (await wire.hello({ machine, bridge: true, topics: true, ...(objectives ? { objectives: true } : {}) })) as { capabilities: string[] };
+    const hello = await wire.hello({
+      machine,
+      bridge: true,
+      topics: true,
+      ...(objectives ? { objectives: true } : {}),
+      ...(chatSync ? { chat_sync: true } : {}),
+    });
+    if (chatSync && objectives) expect(hello.chat_sync).toBe(true);
+    else expect(hello).not.toHaveProperty("chat_sync");
     expect(hello.capabilities).toContain("objectives");
     if (endpoints.length) await wire.result("mirror", { endpoints, full: true });
-    await wire.result("subscribe", { after: 0 });
+    if (!chatSync) await wire.result("subscribe", { after: 0 });
     return wire;
   };
   try {
@@ -105,6 +113,37 @@ describe.each(targetNames)("%s hub objectives", (name) => {
         error?: { data?: { code?: string } };
       };
       expect(refused.error?.data?.code).toBe("scope_refused");
+    });
+  });
+
+  test("a relinked bridge reconciles a stop committed while disconnected", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const owner = await bridge("desk", [human]);
+      const endpoints = [view("worker", { harness: "codex" })];
+      const laptop = await bridge("laptop", endpoints, true, true);
+      await laptop.result("subscribe", { after: 0 });
+      const agent = `${account}/laptop/worker`;
+      const space = `${account}/scp`;
+      await obj(owner, "", "obj_space_create", { slug: "scp", key: "SCP" });
+      await obj(owner, "", "obj_space_member", { space, principal: agent, role: "member" });
+      const item = await obj(owner, "", "obj_create", { space, agent, kind: "issue", title: "work" });
+      const chat = await obj(owner, "", "obj_chat_start", { item: item.id });
+      const method = "obj_chat_sync";
+      const params = { chats: [{ chat: chat.id, endpoint: chat.endpoint }] };
+      expect(await laptop.result(method, params)).toEqual({ states: ["starting"] });
+      expect(laptop.notifications("obj_chat")).toMatchObject([{ chat: chat.id, chat_endpoint: chat.endpoint }]);
+      expect((await owner.call(method, params)).error?.data.code).toBe("method_not_found");
+      expect((await laptop.call("obj_forward", { from: "worker", method, params })).error?.data.code).toBe("method_not_found");
+      await laptop.close();
+      expect(await obj(owner, "", "obj_chat_end", { chat: chat.id })).toMatchObject({ state: "ended" });
+      const back = await bridge("laptop", endpoints, true, true);
+      expect(await back.result(method, params)).toEqual({ states: ["stop"] });
+      await back.result("subscribe", { after: 0 });
+      const other = await bridge("other", [], true, true);
+      expect(await other.result(method, params)).toEqual({ states: ["unknown"] });
+      expect((await back.call(method, { chats: [] })).error?.data.code).toBe("invalid_params");
+      expect((await back.call(method, { chats: [...params.chats, ...params.chats] })).error?.data.code).toBe("invalid_params");
+      expect((await back.call(method, { chats: Array(65).fill(params.chats[0]) })).error?.data.code).toBe("too_large");
     });
   });
 

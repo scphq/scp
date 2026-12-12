@@ -544,6 +544,17 @@ impl Transaction {
                 return Err(StoreError::Conflict);
             }
         }
+        for (name, binding) in &changes.require_bindings {
+            let machine: Option<Machine> = self
+                .one(
+                    "SELECT payload FROM machines WHERE account_id=$1 AND name=$2",
+                    args![a, name],
+                )
+                .await?;
+            if machine.and_then(|m| m.binding) != *binding {
+                return Err(StoreError::Conflict);
+            }
+        }
         for (id, machine, handle) in &changes.require_endpoints {
             let held = self.rows("SELECT id FROM endpoints WHERE account_id=$1 AND id=$2 AND machine=$3 AND handle=$4", args![a, id, machine, handle]).await?;
             if held.is_empty() {

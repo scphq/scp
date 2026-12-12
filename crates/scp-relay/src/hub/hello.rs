@@ -205,11 +205,21 @@ impl AccountHub {
             changes
                 .own_machines
                 .push((machine.into(), g.token_id.clone()));
+            changes
+                .require_bindings
+                .push((machine.into(), bound.and_then(|m| m.binding.clone())));
+            next.binding = Some(
+                bound
+                    .filter(|m| m.actor_id == g.actor_id && m.user_id == g.user_id)
+                    .and_then(|m| m.binding.clone())
+                    .unwrap_or_else(|| crate::random("b_")[..34].to_owned()),
+            );
             changes.machines.push(Machine {
                 name: machine.into(),
                 token_id: g.token_id.clone(),
                 actor_id: g.actor_id.clone(),
                 user_id: g.user_id.clone(),
+                binding: next.binding.clone(),
                 kind: kind.into(),
                 created_at: bound.map_or(now, |m| m.created_at),
                 last_seen: Some(now),
@@ -217,6 +227,13 @@ impl AccountHub {
         }
         if bridge {
             next.role = "bridge".into();
+            next.chat_sync = p["objectives"] == true
+                && p["chat_sync"] == true
+                && self.obj_served()
+                && scp_objectives::OBJ_PARTS.contains(&"objectives.chat");
+            if next.chat_sync {
+                info["chat_sync"] = json!(true);
+            }
             let parts = p["parts"] == true;
             next.parts = parts;
             let mut endpoints = self.endpoints().await?;

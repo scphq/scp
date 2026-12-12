@@ -1,7 +1,7 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: JSON-RPC results and frames are untyped wire data
 import { Database } from "bun:sqlite"
 import { expect, setSystemTime, test } from "bun:test"
-import { FakeJudgeClient, PROTOCOL, type Sql, type SqlValue } from "@scp-dev/core"
+import { FakeJudgeClient, LocalObjectivesProvider, PROTOCOL, RelayCore, sha256Hex, type Sql, type SqlValue } from "@scp-dev/core"
 import { HUB_LIMITS, type HubConn, type HubDeps, type HubGrant, type HubSocket, RelayHub } from "./hub"
 
 const START = 1_800_000_000_000
@@ -23,7 +23,7 @@ class FakeSocket implements HubSocket {
   }
 }
 
-function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, objDirectory?: HubDeps["objDirectory"], transactional = true) {
+function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, objDirectory?: HubDeps["objDirectory"], transactional = true, objectives = true) {
   const db = new Database(":memory:")
   const sql: Sql = { all: <T>(q: string, ...p: SqlValue[]) => db.query(q).all(...p) as T[] }
   const live = new Set<FakeSocket>()
@@ -31,6 +31,7 @@ function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, ob
   const clock = { now: START }
   const hub = new RelayHub({
     sql,
+    objectives,
     hash: (v) => new Bun.CryptoHasher("sha256").update(v).digest("hex"),
     ...(transactional ? { transaction: <T>(fn: () => T) => db.transaction(fn)() } : {}),
     now: () => clock.now,
@@ -60,9 +61,9 @@ function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, ob
     if (f.error) throw new Error(`${method}: ${f.error.data?.code} ${f.error.message}`)
     return f.result
   }
-  const bridge = async (machine: string, objectives: boolean, tokenId: string, actorId: string) => {
-    const s = connect(tokenId, actorId)
-    await ok(s, "hello", { protocol: PROTOCOL, machine, bridge: true, topics: true, objectives })
+  const bridge = async (machine: string, objectives: boolean, tokenId: string, actorId: string, chatSync = false) => {
+    const s = connect(tokenId, actorId, chatSync ? { expiresAt: clock.now + 2 * 86_400_000 } : {})
+    await ok(s, "hello", { protocol: PROTOCOL, machine, bridge: true, topics: true, objectives, ...(chatSync ? { chat_sync: true } : {}) })
     await ok(s, "mirror", {
       full: true,
       endpoints: [
@@ -87,7 +88,7 @@ function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, ob
       return (e as { code?: string }).code
     }
   }
-  return { hub, ok, rpc, connect, bridge, member, call, code, frames, clock, db }
+  return { hub, ok, rpc, connect, bridge, member, call, code, frames, clock, db, sql }
 }
 
 test("members are principals: an owner creates org spaces, a scoped session only reads, a non-member sees nothing of a private space", async () => {
@@ -740,4 +741,207 @@ test("grant mappings require a current member, a mirrored child with a role and 
   before = grantEffects(db)
   expect((await rpc(now, method, current)).error.data.code).toBe("unauthorized")
   expect(grantEffects(db)).toEqual(before)
+})
+
+const syncMethod = "obj_chat_sync"
+const probe = { chat: "chat_abcdef", endpoint: "chat-abcdef" }
+const syncHello = { protocol: PROTOCOL, machine: "laptop", bridge: true, objectives: true, chat_sync: true }
+
+test("only an objectives bridge offering chat_sync to a chat hub negotiates it, once per link", async () => {
+  for (const serves of [true, false]) {
+    const { connect, ok, rpc } = setup({}, undefined, true, serves)
+    for (const offer of [syncHello, { ...syncHello, chat_sync: false }, { ...syncHello, objectives: false }, { ...syncHello, observe: true, bridge: false }]) {
+      const link = connect("tok", "ana")
+      const hello = await ok(link, "hello", offer)
+      if (serves && offer === syncHello) {
+        expect(hello.chat_sync).toBe(true)
+        expect(await ok(link, syncMethod, { chats: [probe] })).toEqual({ states: ["unknown"] })
+      } else {
+        expect(hello).not.toHaveProperty("chat_sync")
+        expect((await rpc(link, syncMethod, { chats: [probe] })).error.data.code).toBe("method_not_found")
+      }
+    }
+  }
+})
+
+test("chat sync is absent from clients, HTTP, dashboard, providers, forwarding and batches", async () => {
+  const { hub, connect, ok, rpc, bridge, call, member, code, sql } = setup()
+  const link = await bridge("laptop", true, "tok", "ana", true)
+  const client = connect("desk", "ana")
+  const hello = { protocol: PROTOCOL, machine: "desk", human: true, tty: true }
+  await ok(client, "hello", hello)
+  const params = { chats: [probe] }
+  const op = { method: syncMethod, params }
+  const owner = member("ana", "owner")
+  const refused = "method_not_found"
+  expect((await rpc(client, syncMethod, params)).error.data.code).toBe(refused)
+  expect(await code(call(owner, syncMethod, params))).toBe(refused)
+  expect(
+    await hub.batch(client.conn.grant, [
+      { id: 1, method: "hello", params: hello },
+      { id: 2, ...op },
+    ]),
+  ).toMatchObject([{ id: 1 }, { id: 2, error: { data: { code: refused } } }])
+  const provider = new LocalObjectivesProvider(new RelayCore(sql, { hash: sha256Hex }).objectives)
+  expect(await code(provider.call({ principal: owner.member, kind: "member", name: owner.name, steward: true, read_only: false }, syncMethod, params))).toBe(
+    refused,
+  )
+  expect((await rpc(link, "obj_forward", { from: "", ...op })).error.data.code).toBe(refused)
+  expect(await code(call(owner, "obj_batch", { ops: [op] }))).toBe(refused)
+  expect((await rpc(link, "obj_forward", { from: "", method: "obj_batch", params: { ops: [op] } })).error.data.code).toBe(refused)
+})
+
+test("chat sync validates the bounded list and derives the account and machine from the connection", async () => {
+  const { bridge, rpc, ok } = setup()
+  const link = await bridge("laptop", true, "tok", "ana", true)
+  for (const chats of [
+    undefined,
+    null,
+    {},
+    [],
+    [null],
+    [1],
+    [{}],
+    [{ ...probe, chat: 1 }],
+    [{ ...probe, endpoint: false }],
+    [{ ...probe, chat: "abcdef" }],
+    [{ ...probe, endpoint: "other/chat-abcdef" }],
+    [probe, { ...probe, endpoint: "chat-123456" }],
+  ]) {
+    expect((await rpc(link, syncMethod, { chats })).error.data.code).toBe("invalid_params")
+  }
+  for (const extra of [{ machine: "laptop" }, { account: "ada" }]) {
+    expect((await rpc(link, syncMethod, { chats: [probe], ...extra })).error.data.code).toBe("invalid_params")
+    expect((await rpc(link, syncMethod, { chats: [{ ...probe, ...extra }] })).error.data.code).toBe("invalid_params")
+  }
+  const chats = Array.from({ length: 64 }, (_, i) => ({ ...probe, chat: `chat_abcdef${i}` }))
+  expect(await ok(link, syncMethod, { chats })).toEqual({ states: Array(64).fill("unknown") })
+  expect((await rpc(link, syncMethod, { chats: [...chats, probe] })).error.data.code).toBe("too_large")
+})
+
+async function chatFixture(sync = true) {
+  const f = setup()
+  const link = await f.bridge("laptop", true, "tok", "ana", sync)
+  const owner = f.member("ana", "owner")
+  await f.call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
+  await f.call(owner, "obj_space_member", { space: "scp", principal: "ada/laptop/impl", role: "member" })
+  const item = await f.call(owner, "obj_create", { space: "scp", kind: "issue", title: "work", agent: "ada/laptop/impl" })
+  const start = async () => {
+    const { id, endpoint } = await f.call(owner, "obj_chat_start", { item: item.id })
+    return { chat: id as string, endpoint: endpoint as string }
+  }
+  const ready = async (entry: typeof probe) => {
+    const { token } = link.pushes("obj_chat").find((p) => p.chat === entry.chat)
+    await f.ok(link, "mirror", {
+      endpoints: [{ address: `local/${entry.endpoint}`, kind: "agent", harness: "codex", presence: "online", parent_ep: null, depth: 0 }],
+    })
+    await f.ok(link, "obj_forward", { from: entry.endpoint, method: "obj_chat_state", params: { chat: entry.chat, state: "ready", token } })
+  }
+  const end = (entry: typeof probe) => f.call(owner, "obj_chat_end", { chat: entry.chat })
+  const states = async (socket: FakeSocket, ...chats: (typeof probe)[]) => (await f.ok(socket, syncMethod, { chats })).states
+  return { ...f, link, start, ready, end, states }
+}
+
+test("chat sync reads starting and ready in input order without refreshing idle time, scoped to the endpoint and machine", async () => {
+  const { link, start, ready, states, bridge, clock, db } = await chatFixture()
+  const first = await start()
+  const second = await start()
+  await ready(first)
+  clock.now += 60_000
+  expect(await states(link, second, probe, first)).toEqual(["starting", "unknown", "ready"])
+  expect(await states(link, { ...first, endpoint: first.endpoint === probe.endpoint ? "chat-123456" : probe.endpoint })).toEqual(["unknown"])
+  const other = await bridge("desk", true, "desk", "ana", true)
+  expect(await states(other, first, second)).toEqual(["unknown", "unknown"])
+  expect(db.query("SELECT DISTINCT last_at FROM obj_chats").all()).toEqual([{ last_at: START }])
+})
+
+for (const reason of ["explicit", "idle", "failed"]) {
+  test(`chat sync recovers an offline ${reason} stop after restart for exactly 24 hours`, async () => {
+    const { hub, link, start, ready, end, states, bridge, clock, db } = await chatFixture()
+    const entry = await start()
+    await ready(entry)
+    link.close()
+    hub.closed(link)
+    clock.now += 6 * 3_600_000 + 1
+    if (reason === "explicit") await end(entry)
+    else if (reason === "idle") await hub.alarm(async () => true)
+    else await hub.objCall({ principal: "system", kind: "human", steward: true }, "obj_chat_failed", { chat: entry.chat, reason: "launcher failed" }, "system")
+    expect(link.pushes("obj_chat_end")).toEqual([])
+    hub.reset()
+    hub.init({ user: "ada" })
+    const back = await bridge("laptop", true, "tok", "ana", true)
+    expect(await states(back, entry)).toEqual(["stop"])
+    clock.now += 86_400_000 - 1
+    expect(await states(back, entry)).toEqual(["stop"])
+    clock.now++
+    expect(await states(back, entry)).toEqual(["unknown"])
+    await hub.alarm(async () => true)
+    expect(db.query("SELECT * FROM hub_chat_binding").all()).toEqual([])
+    expect(db.query("SELECT ended_at FROM obj_chats").get()).toEqual({ ended_at: START + 6 * 3_600_000 + 1 })
+  })
+}
+
+test("immediate stops follow the pin across reconnect, never across rebinding or a stale socket", async () => {
+  const { link, bridge, start, end, states, hub } = await chatFixture()
+  const first = await start()
+  const second = await start()
+  const back = await bridge("laptop", true, "tok", "ana", true)
+  expect(link.conn.role).toBe("new")
+  await hub.message(link, JSON.stringify({ id: 99, method: syncMethod, params: { chats: [first] } }))
+  expect(link.frames.some((f) => f.id === 99)).toBe(false)
+  await end(first)
+  expect(back.pushes("obj_chat_end")).toEqual([first])
+  hub.revoke({ tokenId: "tok" })
+  const rebound = await bridge("laptop", true, "next", "ana", true)
+  expect(await states(rebound, first, second)).toEqual(["unknown", "unknown"])
+  await end(second)
+  expect(rebound.pushes("obj_chat_end")).toEqual([])
+})
+
+test("a legacy launch keeps immediate end on upgrade but has no sync pin", async () => {
+  const { bridge, start, end, states, db } = await chatFixture(false)
+  const entry = await start()
+  const back = await bridge("laptop", true, "tok", "ana", true)
+  expect(await states(back, entry)).toEqual(["unknown"])
+  expect(db.query("SELECT * FROM hub_chat_binding").all()).toEqual([])
+  await end(entry)
+  expect(back.pushes("obj_chat_end")).toEqual([entry])
+})
+
+test("a repeated start accepts an existing pin only for the same binding and never rewrites it", async () => {
+  const { link, db, start, states, bridge } = await chatFixture()
+  const original = link.conn.grantBinding
+  db.run(`CREATE TABLE previous_binding AS SELECT grant_binding FROM machines WHERE name = 'laptop'`)
+  db.run(`CREATE TRIGGER pin_before_dispatch AFTER INSERT ON obj_chats BEGIN
+            INSERT INTO hub_chat_binding SELECT NEW.id, grant_binding FROM previous_binding;
+          END`)
+  db.run(`CREATE TRIGGER reject_repin BEFORE INSERT ON hub_chat_binding WHEN EXISTS (SELECT 1 FROM hub_chat_binding WHERE chat = NEW.chat)
+          BEGIN SELECT RAISE(ABORT, 'repeated pin'); END`)
+  const first = await start()
+  expect(link.pushes("obj_chat").map((p) => p.chat)).toEqual([first.chat])
+  expect(await states(link, first)).toEqual(["starting"])
+  const rebound = await bridge("laptop", true, "tok", "bo", true)
+  const second = await start()
+  expect(rebound.pushes("obj_chat")).toEqual([])
+  expect(await states(rebound, second)).toEqual(["unknown"])
+  expect(db.query("SELECT * FROM hub_chat_binding ORDER BY chat").all()).toEqual([first, second].map(({ chat }) => ({ chat, binding: original })))
+})
+
+test("a negotiated link must still own its machine at start and sync", async () => {
+  const { link, db, start, rpc } = await chatFixture()
+  db.run("UPDATE machines SET grant_binding = 'replaced' WHERE name = 'laptop'")
+  const entry = await start()
+  expect(link.pushes("obj_chat")).toEqual([])
+  expect(db.query("SELECT state FROM obj_chats WHERE id = ?").get(entry.chat)).toEqual({ state: "failed" })
+  expect((await rpc(link, syncMethod, { chats: [entry] })).error.data.code).toBe("unauthorized")
+})
+
+test("a failed pin fails the launch, and a failed sync read is unavailable", async () => {
+  const { link, db, start, rpc } = await chatFixture()
+  db.run("CREATE TRIGGER reject_pin BEFORE INSERT ON hub_chat_binding BEGIN SELECT RAISE(ABORT, 'no pin'); END")
+  const entry = await start()
+  expect(link.pushes("obj_chat")).toEqual([])
+  expect(db.query("SELECT state FROM obj_chats WHERE id = ?").get(entry.chat)).toEqual({ state: "failed" })
+  db.run("DROP TABLE hub_chat_binding")
+  expect((await rpc(link, syncMethod, { chats: [entry] })).error.data.code).toBe("unavailable")
 })

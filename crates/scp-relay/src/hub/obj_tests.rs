@@ -62,6 +62,16 @@ async fn objectives_bridge(
     machine: &str,
     objectives: bool,
 ) -> (Arc<Mutex<AccountHub>>, String, mpsc::Receiver<String>) {
+    chat_bridge(hub, g, machine, objectives, false).await
+}
+
+async fn chat_bridge(
+    hub: &Hub,
+    g: &Grant,
+    machine: &str,
+    objectives: bool,
+    offer: bool,
+) -> (Arc<Mutex<AccountHub>>, String, mpsc::Receiver<String>) {
     let account = hub.account(g).await;
     let id = crate::random("socket_");
     let (texts, rx) = mpsc::channel(1024);
@@ -74,25 +84,30 @@ async fn objectives_bridge(
             ..Connection::default()
         },
     );
+    let mut params = json!({
+        "protocol":"scp/1", "bridge":true, "machine":machine, "objectives":objectives
+    });
+    if offer {
+        params["chat_sync"] = json!(true);
+    }
     let hello = hub
-        .call(
-            &account,
-            &id,
-            request(
-                1,
-                "hello",
-                json!({"protocol":"scp/1","bridge":true,"machine":machine,"objectives":objectives}),
-            ),
-            false,
-        )
+        .call(&account, &id, request(1, "hello", params), false)
         .await;
-    assert!(
+    let serves = hub.objectives_served();
+    assert_eq!(
         hello["result"]["capabilities"]
             .as_array()
             .unwrap()
             .contains(&json!("objectives")),
+        serves,
         "{hello}"
     );
+    if offer && objectives && serves {
+        assert_eq!(hello["result"]["chat_sync"], true, "{hello}");
+    } else {
+        assert!(hello["result"].get("chat_sync").is_none(), "{hello}");
+    }
+    assert!(hello["result"].get("binding").is_none());
     for (n, (method, params)) in [
         (
             "mirror",
@@ -1895,6 +1910,559 @@ async fn ready_chat(
         .await;
     assert!(ready.get("error").is_none(), "{ready}");
     chat
+}
+
+const SYNC: &str = "obj_chat_sync";
+
+fn probe(chat: &Value) -> Value {
+    json!({"chat":chat["id"], "endpoint":chat["endpoint"]})
+}
+
+async fn sync_chats(hub: &Hub, local: &Arc<Mutex<AccountHub>>, id: &str, chats: Value) -> Value {
+    let reply = hub
+        .call(local, id, request(50, SYNC, json!({"chats":chats})), false)
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    reply["result"]["states"].clone()
+}
+
+fn chat_frames(rx: &mut mpsc::Receiver<String>, method: &str) -> Vec<Value> {
+    let mut frames = Vec::new();
+    while let Ok(text) = rx.try_recv() {
+        for line in text.lines() {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            if frame["method"] == method {
+                frames.push(frame["params"].clone());
+            }
+        }
+    }
+    frames
+}
+
+#[test]
+fn chat_sync_is_only_on_the_bridge_that_negotiated_it() {
+    use scp_objectives::{LocalObjectivesProvider, ObjEngine, ObjProviderCaller, ObjectivesProvider};
+    use serde_json::Map;
+
+    struct ProviderEngine(Arc<scp_objectives::engine::Objectives>);
+
+    #[async_trait::async_trait]
+    impl ObjEngine for ProviderEngine {
+        fn limits(&self) -> Map<String, Value> {
+            Map::new()
+        }
+
+        async fn call(
+            &self,
+            caller: &ObjCaller,
+            method: &str,
+            params: Map<String, Value>,
+        ) -> std::result::Result<Value, scp_core::protocol::RelayError> {
+            self.0.call(caller, method, Value::Object(params)).await
+        }
+    }
+
+    deep(async {
+        let (hub, g) = fixture().await;
+        let a = account(&hub, &g).await;
+        let owner = member("member", Role::Owner, false);
+        let params = json!({"chats":[{"chat":"chat_abcdef","endpoint":"chat-abcdef"}]});
+        let (local, id, _rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        let op = json!({"method":SYNC, "params":params});
+        let batch = json!({"ops":[op]});
+        for (method, p) in [(SYNC, &params), ("obj_batch", &batch)] {
+            let forward = json!({"from":"", "method":method, "params":p});
+            let r = hub
+                .call(&local, &id, request(4, "obj_forward", forward), false)
+                .await;
+            assert_eq!(r["error"]["data"]["code"], "method_not_found", "{r}");
+            assert_eq!(
+                call(&hub, &a, &owner, method, p.clone()).await.unwrap_err(),
+                "method_not_found"
+            );
+        }
+        for mut hello in [
+            json!({"protocol":"scp/1", "machine":"direct", "human":true, "tty":true}),
+            json!({"protocol":"scp/1", "observe":true}),
+        ] {
+            hello["objectives"] = json!(true);
+            hello["chat_sync"] = json!(true);
+            let r = hub
+                .rpc(
+                    g.clone(),
+                    json!([request(1, "hello", hello), request(2, SYNC, params.clone())]),
+                )
+                .await;
+            assert!(r[0].get("error").is_none(), "{r}");
+            assert!(r[0]["result"].get("chat_sync").is_none());
+            assert_eq!(r[1]["error"]["data"]["code"], "method_not_found", "{r}");
+        }
+
+        let home = local.lock().await.obj_home().await.unwrap();
+        let provider = LocalObjectivesProvider::new(ProviderEngine(home.engine.clone()));
+        let caller = ObjProviderCaller {
+            principal: "mb_member".into(),
+            name: "member".into(),
+            kind: ObjCallerKind::Member,
+            steward: true,
+            read_only: false,
+        };
+        let err = provider
+            .call(&caller, SYNC, params.as_object().unwrap().clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "method_not_found");
+
+        let off = Hub::new(hub.store.clone(), crate::http::Limits::default())
+            .with_objectives(ObjBackend::Off);
+        for (relay, objectives, offer) in [
+            (hub.as_ref(), true, false),
+            (hub.as_ref(), false, true),
+            (&off, true, true),
+        ] {
+            let (account, socket, _rx) = chat_bridge(relay, &g, "laptop", objectives, offer).await;
+            let r = relay
+                .call(&account, &socket, request(5, SYNC, params.clone()), false)
+                .await;
+            assert_eq!(r["error"]["data"]["code"], "method_not_found", "{r}");
+        }
+        let stale = hub.call(&local, &id, request(6, SYNC, params), false).await;
+        assert_eq!(stale["error"]["data"]["code"], "unauthorized", "{stale}");
+    });
+}
+
+#[test]
+fn chat_sync_validates_the_entire_list_before_reading() {
+    deep(async {
+        let (hub, g) = fixture().await;
+        let (local, id, _rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        let entry = json!({"chat":"chat_abcdef", "endpoint":"chat-abcdef"});
+        for params in [
+            json!({}),
+            json!({"chats":null}),
+            json!({"chats":{}}),
+            json!({"chats":[]}),
+            json!({"chats":[null]}),
+            json!({"chats":[{}]}),
+            json!({"chats":[{"chat":1,"endpoint":"chat-abcdef"}]}),
+            json!({"chats":[{"chat":"chat_abcdef","endpoint":false}]}),
+            json!({"chats":[{"chat":"abcdef","endpoint":"chat-abcdef"}]}),
+            json!({"chats":[{"chat":"chat_abcdef","endpoint":"other/chat-abcdef"}]}),
+            json!({"chats":[entry,{"chat":"chat_abcdef","endpoint":"chat-000000"}]}),
+            json!({"chats":[entry], "machine":"laptop"}),
+            json!({"chats":[entry], "account":"acme"}),
+            json!({"chats":[{"chat":"chat_abcdef","endpoint":"chat-abcdef","machine":"laptop"}]}),
+        ] {
+            let r = hub.call(&local, &id, request(4, SYNC, params), false).await;
+            assert_eq!(r["error"]["data"]["code"], "invalid_params", "{r}");
+        }
+        let chats: Vec<_> = (0..64)
+            .map(|i| json!({"chat":format!("chat_abcdef{i}"),"endpoint":"chat-abcdef"}))
+            .collect();
+        let states = sync_chats(&hub, &local, &id, Value::Array(chats)).await;
+        assert_eq!(states, json!(vec!["unknown"; 64]));
+        let too_many = json!({"chats":vec![entry; 65]});
+        let r = hub.call(&local, &id, request(5, SYNC, too_many), false).await;
+        assert_eq!(r["error"]["data"]["code"], "too_large", "{r}");
+    });
+}
+
+async fn chat_item(hub: &Hub, a: &scp_relay_store::Account, owner: &ObjMember) -> Value {
+    call(
+        hub,
+        a,
+        owner,
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    call(
+        hub,
+        a,
+        owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"acme/laptop/impl","role":"member"}),
+    )
+    .await
+    .unwrap();
+    call(
+        hub,
+        a,
+        owner,
+        "obj_create",
+        json!({"space":"acme/scp","kind":"issue","title":"decide","agent":"acme/laptop/impl"}),
+    )
+    .await
+    .unwrap()
+}
+
+#[test]
+fn chat_sync_recovers_offline_stops_from_committed_rows_after_restart() {
+    deep(async {
+        let dir = std::env::temp_dir().join(&crate::random("scp-obj-sync-")[..40]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("relay.db").display());
+        let (hub, g) = fixture_at(&url, crate::http::Limits::default(), None).await;
+        let a = account(&hub, &g).await;
+        let owner = member("member", Role::Owner, false);
+        let (local, id, mut rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        let item = chat_item(&hub, &a, &owner).await;
+        let ready = ready_chat(&hub, &a, &owner, (&local, &id, &mut rx), &item).await;
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_chat_send",
+            json!({"chat":ready["id"], "text":"a turn"}),
+        )
+        .await
+        .unwrap();
+        let thread = format!("chat:{}", ready["id"].as_str().unwrap());
+        let start = || {
+            call(
+                &hub,
+                &a,
+                &owner,
+                "obj_chat_start",
+                json!({"item":item["id"]}),
+            )
+        };
+        let idle = start().await.unwrap();
+        let failed = start().await.unwrap();
+        let chats = json!([probe(&idle), probe(&ready), probe(&failed)]);
+        let home = local.lock().await.obj_home().await.unwrap();
+        let db = home.engine.sql();
+        let times = "SELECT id, last_at FROM obj_chats ORDER BY id";
+        let before = db.all(times, &[]).await.unwrap();
+        home.host.skew.store(60_000, Ordering::Relaxed);
+        assert_eq!(
+            sync_chats(&hub, &local, &id, chats.clone()).await,
+            json!(["starting", "ready", "starting"])
+        );
+        let other_handle = if ready["endpoint"] == "chat-000000" {
+            "chat-111111"
+        } else {
+            "chat-000000"
+        };
+        let wrong = json!([{"chat":ready["id"],"endpoint":other_handle}]);
+        assert_eq!(
+            sync_chats(&hub, &local, &id, wrong).await,
+            json!(["unknown"])
+        );
+        let (_, desk, _rx) = chat_bridge(&hub, &g, "desk", true, true).await;
+        assert_eq!(
+            sync_chats(&hub, &local, &desk, chats.clone()).await,
+            json!(["unknown", "unknown", "unknown"])
+        );
+        assert_eq!(db.all(times, &[]).await.unwrap(), before);
+        local.lock().await.closed(&id, false).await;
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_chat_end",
+            json!({"chat":ready["id"]}),
+        )
+        .await
+        .unwrap();
+        assert!(home.host.staged(1).await.unwrap().is_empty());
+        home.engine
+            .host_chat_failed(failed["id"].as_str().unwrap(), "launcher failed", false)
+            .await
+            .unwrap();
+        home.host.skew.store(6 * 3_600_000 + 1, Ordering::Relaxed);
+        home.engine.sweep_chats().await.unwrap();
+        assert_eq!(home.host.staged(1).await.unwrap()[0].kind, "end");
+        home.host
+            .stage("purge", &json!({"thread":thread}))
+            .await
+            .unwrap();
+        assert!(chat_frames(&mut rx, "obj_chat_end").is_empty());
+        let ended = db
+            .all("SELECT id, state, reason, ended_at FROM obj_chats", &[])
+            .await
+            .unwrap();
+        assert_eq!(ended.len(), 3);
+        assert!(ended.iter().any(|r| r.str("state").unwrap() == "failed"));
+        assert!(
+            ended
+                .iter()
+                .any(|r| r.opt_str("reason").unwrap().as_deref() == Some("idle"))
+        );
+        let pins = "SELECT chat, binding FROM hub_chat_binding";
+        assert_eq!(db.all(pins, &[]).await.unwrap().len(), 3);
+        let store = hub.store.clone();
+        drop(home);
+        drop(local);
+        drop(hub);
+
+        let back = Hub::new(store, crate::http::Limits::default())
+            .with_objectives(ObjBackend::beside(&url));
+        let (local, id, _rx) = chat_bridge(&back, &g, "laptop", true, true).await;
+        let home = local.lock().await.obj_home().await.unwrap();
+        home.host.skew.store(7 * 3_600_000, Ordering::Relaxed);
+        assert_eq!(
+            sync_chats(&back, &local, &id, chats.clone()).await,
+            json!(["stop", "stop", "stop"])
+        );
+        assert_eq!(home.host.staged(1).await.unwrap()[0].kind, "end");
+        let messages = || back.store.messages(&a.id, Some(&thread), 0, 10);
+        assert!(!messages().await.unwrap().is_empty());
+        local.lock().await.obj_flush().await;
+        assert!(messages().await.unwrap().is_empty());
+        assert!(home.host.staged(1).await.unwrap().is_empty());
+        assert_eq!(
+            sync_chats(&back, &local, &id, chats.clone()).await,
+            json!(["stop", "stop", "stop"])
+        );
+        let binding = local.lock().await.connections[&id].binding.clone().unwrap();
+        for row in ended {
+            let id = row.str("id").unwrap();
+            let entry = chats
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["chat"] == id)
+                .unwrap();
+            let endpoint = entry["endpoint"].as_str().unwrap();
+            let requested = HashMap::from([(id.as_str(), (0, endpoint))]);
+            let until = row.int("ended_at").unwrap() + 86_400_000;
+            for (now, state) in [(until - 1, "stop"), (until, "unknown")] {
+                let result = home
+                    .chat_states("laptop", &binding, &requested, now)
+                    .await
+                    .unwrap();
+                assert_eq!(result, json!({"states":[state]}));
+            }
+        }
+        home.host.skew.store(32 * 3_600_000, Ordering::Relaxed);
+        assert_eq!(
+            sync_chats(&back, &local, &id, chats).await,
+            json!(["unknown", "unknown", "unknown"])
+        );
+        local.lock().await.obj_sweep().await;
+        assert!(home.engine.sql().all(pins, &[]).await.unwrap().is_empty());
+        assert_eq!(home.engine.sql().all(times, &[]).await.unwrap(), before);
+        drop(home);
+        drop(local);
+        drop(back);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn immediate_chat_ends_follow_a_reconnect_but_never_a_rebound_machine() {
+    deep(async {
+        let (hub, g) = fixture().await;
+        let a = account(&hub, &g).await;
+        let owner = member("member", Role::Owner, false);
+        let (local, _, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+        let item = chat_item(&hub, &a, &owner).await;
+        let start = || {
+            call(
+                &hub,
+                &a,
+                &owner,
+                "obj_chat_start",
+                json!({"item":item["id"]}),
+            )
+        };
+        let end = |chat: &Value| {
+            call(
+                &hub,
+                &a,
+                &owner,
+                "obj_chat_end",
+                json!({"chat":chat["id"]}),
+            )
+        };
+        let legacy = start().await.unwrap();
+        let (_, id, _rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        let first = start().await.unwrap();
+        let second = start().await.unwrap();
+        let binding = local.lock().await.connections[&id].binding.clone().unwrap();
+        assert!(validation::pattern!(r"^b_[0-9a-f]{32}$", &binding));
+        let (_, back, mut rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        assert_eq!(
+            local.lock().await.connections[&back].binding,
+            Some(binding.clone())
+        );
+        let chats = json!([probe(&legacy), probe(&first), probe(&second)]);
+        assert_eq!(
+            sync_chats(&hub, &local, &back, chats.clone()).await,
+            json!(["unknown", "starting", "starting"])
+        );
+        end(&legacy).await.unwrap();
+        end(&first).await.unwrap();
+        assert_eq!(
+            chat_frames(&mut rx, "obj_chat_end"),
+            vec![probe(&legacy), probe(&first)]
+        );
+        let removed = hub
+            .rpc(
+                g.clone(),
+                json!([
+                    request(1, "hello", json!({"protocol":"scp/1","observe":true})),
+                    request(2, "machines_rm", json!({"name":"laptop"}))
+                ]),
+            )
+            .await;
+        assert_eq!(removed[1]["result"]["removed"], "laptop", "{removed}");
+        let (_, new_id, mut new_rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        assert_ne!(
+            local.lock().await.connections[&new_id].binding,
+            Some(binding)
+        );
+        assert_eq!(
+            sync_chats(&hub, &local, &new_id, chats).await,
+            json!(["unknown", "unknown", "unknown"])
+        );
+        assert_eq!(end(&second).await.unwrap()["state"], "ended");
+        assert!(chat_frames(&mut new_rx, "obj_chat_end").is_empty());
+    });
+}
+
+#[test]
+fn a_bridge_unbound_by_another_relay_loses_chat_sync() {
+    deep(async {
+        let (hub, g) = fixture().await;
+        let a = account(&hub, &g).await;
+        let owner = member("member", Role::Owner, false);
+        let (local, id, mut rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        let item = chat_item(&hub, &a, &owner).await;
+        let chat = ready_chat(&hub, &a, &owner, (&local, &id, &mut rx), &item).await;
+        let binding = local.lock().await.connections[&id].binding.clone();
+        let tomb = scp_relay_store::Tombstone {
+            name: "laptop".into(),
+            actor_id: Some(g.actor_id.clone()),
+            user_id: Some(g.user_id.clone()),
+            at: crate::now_ms(),
+        };
+        assert!(
+            hub.store
+                .release_machine(&a.id, "laptop", &g.token_id, tomb)
+                .await
+                .unwrap()
+        );
+        let chats = json!([probe(&chat)]);
+        let params = json!({"chats":chats});
+        let r = hub.call(&local, &id, request(4, SYNC, params), false).await;
+        assert_eq!(r["error"]["data"]["code"], "unauthorized", "{r}");
+        let (_, new_id, _rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        assert_ne!(local.lock().await.connections[&new_id].binding, binding);
+        assert_eq!(
+            sync_chats(&hub, &local, &new_id, chats).await,
+            json!(["unknown"])
+        );
+    });
+}
+
+#[test]
+fn a_replayed_start_cannot_move_a_pin_to_another_member() {
+    deep(async {
+        let (hub, g) = fixture().await;
+        let a = account(&hub, &g).await;
+        let owner = member("member", Role::Owner, false);
+        let (local, id, mut rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        let item = chat_item(&hub, &a, &owner).await;
+        let caller = ObjCaller {
+            principal: "mb_member".into(),
+            kind: ObjCallerKind::Member,
+            steward: true,
+            read_only: false,
+        };
+        let home = local.lock().await.obj_home().await.unwrap();
+        let binding = local.lock().await.connections[&id].binding.clone().unwrap();
+        let chat = local
+            .lock()
+            .await
+            .obj_engine(&caller, "obj_chat_start", json!({"item":item["id"]}))
+            .await
+            .unwrap();
+        let start = home
+            .host
+            .staged(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|work| work.kind == "start")
+            .unwrap();
+        let pins = "SELECT chat, binding FROM hub_chat_binding";
+        home.engine
+            .sql()
+            .all(
+                "CREATE TRIGGER reject_repin BEFORE INSERT ON hub_chat_binding
+                 WHEN EXISTS (SELECT 1 FROM hub_chat_binding WHERE chat = NEW.chat)
+                 BEGIN SELECT RAISE(ABORT, 'repeated pin'); END",
+                &[],
+            )
+            .await
+            .unwrap();
+        home.host.stage("start", &start.payload).await.unwrap();
+        local.lock().await.obj_flush().await;
+        let launches = chat_frames(&mut rx, "obj_chat");
+        assert_eq!(launches.len(), 2);
+        assert!(launches.iter().all(|p| p.get("binding").is_none()));
+        let original = home.engine.sql().all(pins, &[]).await.unwrap();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].str("binding").unwrap(), binding);
+        assert_eq!(original[0].str("chat").unwrap(), chat["id"]);
+        let other = Grant {
+            actor_id: "another".into(),
+            ..g.clone()
+        };
+        let (_, back, mut new_rx) = chat_bridge(&hub, &other, "laptop", true, true).await;
+        assert_ne!(
+            local.lock().await.connections[&back].binding,
+            Some(binding)
+        );
+        home.host.stage("start", &start.payload).await.unwrap();
+        local.lock().await.obj_flush().await;
+        assert_eq!(home.engine.sql().all(pins, &[]).await.unwrap(), original);
+        assert!(chat_frames(&mut new_rx, "obj_chat").is_empty());
+        assert_eq!(
+            sync_chats(&hub, &local, &back, json!([probe(&chat)])).await,
+            json!(["unknown"])
+        );
+    });
+}
+
+#[test]
+fn a_failed_pin_fails_the_launch_and_a_failed_read_is_unavailable() {
+    deep(async {
+        let (hub, g) = fixture().await;
+        let a = account(&hub, &g).await;
+        let owner = member("member", Role::Owner, false);
+        let (local, id, mut rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
+        let item = chat_item(&hub, &a, &owner).await;
+        let home = local.lock().await.obj_home().await.unwrap();
+        let db = home.engine.sql();
+        db.all(
+            "CREATE TRIGGER reject_pin BEFORE INSERT ON hub_chat_binding
+             BEGIN SELECT RAISE(ABORT, 'no pin'); END",
+            &[],
+        )
+        .await
+        .unwrap();
+        let chat = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_chat_start",
+            json!({"item":item["id"]}),
+        )
+        .await
+        .unwrap();
+        assert!(chat_frames(&mut rx, "obj_chat").is_empty());
+        let rows = db.all("SELECT state FROM obj_chats", &[]).await.unwrap();
+        assert_eq!(rows[0].str("state").unwrap(), "failed");
+        assert!(home.host.staged(1).await.unwrap().is_empty());
+        db.all("DROP TABLE hub_chat_binding", &[]).await.unwrap();
+        let params = json!({"chats":[probe(&chat)]});
+        let r = hub.call(&local, &id, request(4, SYNC, params), false).await;
+        assert_eq!(r["error"]["data"]["code"], "unavailable", "{r}");
+    });
 }
 
 #[test]

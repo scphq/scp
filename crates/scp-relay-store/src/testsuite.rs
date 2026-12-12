@@ -183,6 +183,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     assert!(!s.revoke_credential("absent", 70).await.unwrap());
     let bound = Machine {
         name: "bound".into(),
+        binding: None,
         token_id: c.id.clone(),
         actor_id: "am".into(),
         user_id: "a".into(),
@@ -419,6 +420,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
 
     let machine = Machine {
         name: "laptop".into(),
+        binding: Some("b_0123456789abcdef0123456789abcdef".into()),
         token_id: c.id.clone(),
         actor_id: "am".into(),
         user_id: "a".into(),
@@ -430,6 +432,10 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
         s.put_machine(account, machine.clone()).await.unwrap();
     }
     assert_eq!(s.machines("a").await.unwrap(), vec![machine.clone()]);
+    let mut legacy = serde_json::to_value(&machine).unwrap();
+    legacy.as_object_mut().unwrap().remove("binding");
+    let legacy: Machine = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.binding, None);
     let tomb = Tombstone {
         name: machine.name.clone(),
         actor_id: Some("am".into()),
@@ -444,7 +450,21 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(s.tombstones("a").await.unwrap(), vec![tomb.clone()]);
     assert!(s.tombstones("b").await.unwrap().is_empty());
     s.put_state("a", "idle_since", Some("123")).await.unwrap();
-    s.put_machine("a", machine.clone()).await.unwrap();
+    let mut rebound = machine.clone();
+    rebound.binding = Some("b_fedcba9876543210fedcba9876543210".into());
+    s.put_machine("a", rebound.clone()).await.unwrap();
+    let refresh = |m: &Machine| HubWrite {
+        require_bindings: vec![(m.name.clone(), m.binding.clone())],
+        machines: vec![m.clone()],
+        ..HubWrite::default()
+    };
+    assert!(matches!(
+        s.hub_write("a", refresh(&machine)).await,
+        Err(StoreError::Conflict)
+    ));
+    s.hub_write("a", refresh(&rebound)).await.unwrap();
+    assert_eq!(s.machines("a").await.unwrap(), vec![rebound]);
+    assert_eq!(s.machines("b").await.unwrap(), vec![machine.clone()]);
     assert!(s.tombstones("a").await.unwrap().is_empty());
     assert!(s.state("a", "idle_since").await.unwrap().is_none());
     s.remove_machine("a", &machine.name, Some(tomb))
@@ -765,6 +785,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
 async fn require_suite(s: Arc<dyn RelayStore>) {
     let held = |token: &str| Machine {
         name: "held".into(),
+        binding: None,
         token_id: token.into(),
         actor_id: "member".into(),
         user_id: "a".into(),
@@ -1086,6 +1107,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     };
     let machine = Machine {
         name: "host".into(),
+        binding: Some("b_0123456789abcdef0123456789abcdef".into()),
         token_id: "credential".into(),
         actor_id: "member".into(),
         user_id: "hub".into(),
