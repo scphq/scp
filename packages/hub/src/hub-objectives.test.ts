@@ -134,7 +134,8 @@ test("a broker forwards its agent's calls, its machine's human acts as the membe
 })
 
 function publications() {
-  const { hub, member, call, frames } = setup()
+  const fixture = setup()
+  const { hub, member, call, frames } = fixture
   const owner = member("ana", "owner")
   // biome-ignore-start lint/complexity/useLiteralKeys: replay private host callbacks and interrupt publication
   const core = hub["relay"]
@@ -148,7 +149,7 @@ function publications() {
     return core.takeObjOutbox().events[0]!
   }
   const chat = (chat: string, message: Record<string, unknown>) => host.chatMessage({ chat, owner: owner.member, space: "one", message })
-  return { hub, frames, host, deps, create, chat }
+  return { ...fixture, owner, core, host, deps, create, chat }
 }
 
 test("a dashboard sees a committed event once per space and a turn once per chat", async () => {
@@ -190,28 +191,118 @@ test("chat messages without a sequence each reach the dashboard", () => {
   expect(frames.map(({ frame }) => frame.message)).toEqual([{ text: "first" }, { text: "second" }])
 })
 
-test("a dashboard failure keeps the failed frame and later work ahead of new callbacks", async () => {
+test("a dashboard failure retries only failed frames ahead of new callbacks", async () => {
   const { hub, frames, host, deps, create, chat } = publications()
   const first = await create("one")
   const second = await create("two")
+  const third = await create("three")
   const dashboard = deps.objDashboard!
-  let blocked = second.event.space
   deps.objDashboard = (frame, sees, render) => {
-    if ((frame.space ?? frame.chat) === blocked) throw new Error("offline")
+    if (frame.space === second.event.space || frame.chat === "middle") throw new Error("offline")
     return dashboard(frame, sees, render)
   }
   host.emit(first)
   host.emit(second)
   for (const name of ["left", "middle", "right"]) chat(name, { text: name })
-  expect(() => hub.objFlush()).toThrow("offline")
-  expect(frames.map(({ frame }) => frame.space)).toEqual([first.event.space])
-  blocked = "middle"
-  expect(() => hub.objFlush()).toThrow("offline")
+  hub.objFlush()
+  expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([first.event.space, "left", "right"])
   deps.objDashboard = dashboard
+  host.emit(third)
   chat("last", { text: "last" })
   hub.objFlush()
   hub.objFlush()
-  expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([first.event.space, second.event.space, "left", "middle", "right", "last"])
+  expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([
+    first.event.space,
+    "left",
+    "right",
+    second.event.space,
+    "middle",
+    third.event.space,
+    "last",
+  ])
+})
+
+test("the hub alarm retries a dashboard frame without another RPC", async () => {
+  const { hub, deps, chat, frames, clock } = publications()
+  await hub.alarm(async () => true)
+  const dashboard = deps.objDashboard!
+  deps.objDashboard = () => {
+    throw new Error("offline")
+  }
+  chat("waiting", { seq: 1 })
+  hub.objFlush()
+  expect(hub.nextAlarm()).toBe(clock.now + 5000)
+  deps.objDashboard = dashboard
+  clock.now += 5000
+  expect(await hub.alarm(async () => true)).toBeNull()
+  expect(frames.map(({ frame }) => frame.chat)).toEqual(["waiting"])
+})
+
+test("an unexpected outbox failure leaves the socket response intact", async () => {
+  const { bridge, core, ok } = publications()
+  const laptop = await bridge("laptop", true, "tok_l", "ana")
+  core.takeObjOutbox = () => {
+    throw new Error("outbox unavailable")
+  }
+  expect(await ok(laptop, "subscribe")).toHaveProperty("replayed")
+})
+
+async function chatPublications() {
+  const fixture = publications()
+  const { bridge, core, deps, create, call, owner } = fixture
+  const laptop = await bridge("laptop", true, "tok_l", "ana")
+  const event = await create("one")
+  await call(owner, "obj_space_member", { space: "one", principal: "ada/laptop/impl", role: "member" })
+  await call(owner, "obj_update", { item: "ONE-1", set: { agent: "ada/laptop/impl" } })
+  const start = () => core.objCallAs({ principal: owner.member, kind: "member", steward: true }, "obj_chat_start", { item: "ONE-1" })
+  const dropped: unknown[] = []
+  deps.log = (event, fields) => {
+    if (event === "relay_obj_dropped") dropped.push(fields.kind)
+  }
+  return { ...fixture, laptop, event, start, dropped }
+}
+
+test("a removed chat source cannot break later socket calls or block events and chats", async () => {
+  const { laptop, ok, db, core, host, chat, frames, event, start, dropped } = await chatPublications()
+  start()
+  const source = core.remoteEndpoint("laptop", "impl")
+  db.query("DELETE FROM endpoints WHERE id = ?").run(source)
+  // The machine lookup still succeeds, but whoami sees the removal.
+  const machineOf = core.machineOf.bind(core)
+  core.machineOf = (id) => (id === source ? "laptop" : machineOf(id))
+  host.endChat({ chat: "other", endpoint: "chat-other", machine: "laptop" })
+  chat("first", { seq: 1 })
+  expect(await ok(laptop, "subscribe")).toHaveProperty("replayed")
+  expect(laptop.pushes("obj_chat_end")).toEqual([{ chat: "other", endpoint: "chat-other" }])
+  expect(frames.at(-1)?.frame.chat).toBe("first")
+  frames.length = 0
+  host.emit(event)
+  chat("second", { seq: 1 })
+  expect(await ok(laptop, "subscribe")).toHaveProperty("replayed")
+  expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([event.event.space, "second"])
+  expect(dropped).toEqual(["start"])
+})
+
+test("a dashboard that keeps failing loses the frame after three attempts without delaying chat starts or stops", async () => {
+  const { hub, laptop, ok, host, deps, chat, start, dropped } = await chatPublications()
+  let attempts = 0
+  deps.objDashboard = (frame) => {
+    if (frame.chat !== "stuck") return
+    attempts++
+    throw new Error("dashboard offline")
+  }
+  chat("stuck", { seq: 1 })
+  start()
+  host.endChat({ chat: "other", endpoint: "chat-other", machine: "laptop" })
+  expect(await ok(laptop, "subscribe")).toHaveProperty("replayed")
+  expect(laptop.pushes("obj_chat")).toHaveLength(1)
+  expect(laptop.pushes("obj_chat_end")).toHaveLength(1)
+  expect(attempts).toBe(1)
+  for (let i = 0; i < 5; i++) hub.objFlush()
+  expect(attempts).toBe(3)
+  expect(dropped).toEqual(["chat"])
+  expect(laptop.pushes("obj_chat")).toHaveLength(1)
+  expect(laptop.pushes("obj_chat_end")).toHaveLength(1)
 })
 
 test("a retried ask through the hub returns its first result and sends once", async () => {

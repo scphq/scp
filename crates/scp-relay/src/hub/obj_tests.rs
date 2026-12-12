@@ -3883,6 +3883,40 @@ fn cancelling_a_read_does_not_defer_the_next_inline_judgement() {
 }
 
 #[test]
+fn cancelling_a_forward_during_review_refunds_the_judge_budget() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let t = JudgedItem::new(&url).await;
+            {
+                let mut local = t.local.lock().await;
+                let mut policy = local.judge.policy.clone().unwrap();
+                policy["fail"] = json!("prefilter");
+                policy["budget"]["per_minute"] = json!(1);
+                local.judge.configure(Some(&policy));
+            }
+            let to = format!("{}/laptop/impl", t.account.handle);
+            let forward = |id, body: &str| {
+                let p = json!({"from":"","params":{"to":to,"body":body}});
+                request(id, "forward", p)
+            };
+            let mut socket = Box::pin(t.hub.call(&t.local, &t.id, forward(1, "first"), false));
+            tokio::select! {
+                r = &mut socket => panic!("forward finished before review: {r}"),
+                _ = t.paused(1) => {}
+            }
+            assert!(t.local.try_lock().is_ok());
+            drop(socket);
+
+            t.judge.gate.add_permits(1);
+            let second = forward(2, "second");
+            let sent = t.hub.call(&t.local, &t.id, second, false).await;
+            assert!(sent["result"]["id"].is_string(), "{sent}");
+            assert_eq!(t.judge.calls.load(Ordering::SeqCst), 2);
+        }
+    });
+}
+
+#[test]
 fn cancelling_a_topic_dispatch_clears_the_judge_and_its_audience() {
     deep(async {
         for url in relay_stores("sqlite::memory:") {

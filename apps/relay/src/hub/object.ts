@@ -327,7 +327,9 @@ export class OrgHub extends DurableObject<Env> {
       if (url.pathname === "/obj/rpc" && request.method === "POST") {
         const parsed = parseFrame(await request.text());
         if ("refusal" in parsed) return Response.json(parsed.refusal);
-        return Response.json(await this.hub.objRpc(caller, parsed.value));
+        const result = await this.hub.objRpc(caller, parsed.value);
+        await this.arm();
+        return Response.json(result);
       }
       return error(405, "method_not_allowed", "GET /obj/bootstrap or POST /obj/rpc.");
     }

@@ -142,6 +142,36 @@ impl Drop for JudgeRound<'_> {
     }
 }
 
+/// Owns the probes and charges until the account lock is back.
+struct JudgeWait<'a> {
+    account: &'a Arc<Mutex<AccountHub>>,
+    calls: Vec<scp_core::judge::runtime::Call>,
+    charged: Vec<(String, i64)>,
+}
+
+impl Drop for JudgeWait<'_> {
+    fn drop(&mut self) {
+        if self.calls.is_empty() {
+            return;
+        }
+        let calls = std::mem::take(&mut self.calls);
+        let charged = std::mem::take(&mut self.charged);
+        let abandon = move |hub: &mut AccountHub| {
+            hub.judge.abandon(calls);
+            hub.judge.refund(charged);
+        };
+        if let Ok(mut hub) = self.account.try_lock() {
+            abandon(&mut hub);
+        } else {
+            let account = self.account.clone();
+            tokio::spawn(async move {
+                let mut hub = account.lock().await;
+                abandon(&mut hub);
+            });
+        }
+    }
+}
+
 pub(super) enum Dispatch {
     Done(Value),
     Send(Box<Pending>),
@@ -1202,8 +1232,13 @@ impl Hub {
             if let Some(kept) = hub.obj_kept.get_mut(&request) {
                 kept.cancelled = cancelled.clone();
             }
+            let mut wait = JudgeWait {
+                account,
+                calls,
+                charged,
+            };
             drop(hub);
-            let asking = futures_util::future::join_all(calls.iter().map(|call| call.ask()));
+            let asking = futures_util::future::join_all(wait.calls.iter().map(|call| call.ask()));
             let answers = if let Some(signal) = &mut cancelled {
                 tokio::select! {
                     _ = signal.changed() => None,
@@ -1213,6 +1248,8 @@ impl Hub {
                 Some(asking.await)
             };
             hub = account.lock().await;
+            let calls = std::mem::take(&mut wait.calls);
+            charged = std::mem::take(&mut wait.charged);
             if let Some(answers) = answers
                 && cancelled.as_ref().is_none_or(|c| c.has_changed().is_ok())
             {
