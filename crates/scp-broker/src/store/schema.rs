@@ -122,6 +122,12 @@ const MIGRATION: &[&str] = &[
   )"#,
     r#"CREATE INDEX IF NOT EXISTS spawn_via_address ON spawn_via(address)"#,
     r#"CREATE TABLE IF NOT EXISTS relay_migrations (name TEXT PRIMARY KEY, at INTEGER NOT NULL)"#,
+    r#"CREATE TABLE IF NOT EXISTS broker_chat_launches (
+    hub TEXT NOT NULL, account TEXT NOT NULL, machine TEXT NOT NULL, chat TEXT NOT NULL,
+    endpoint TEXT NOT NULL, source TEXT NOT NULL, state TEXT NOT NULL,
+    stopped_at INTEGER, endpoint_id TEXT,
+    PRIMARY KEY (hub, account, machine, chat)
+  )"#,
     r#"CREATE TABLE IF NOT EXISTS activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at INTEGER NOT NULL,

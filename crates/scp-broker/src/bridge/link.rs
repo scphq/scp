@@ -1,5 +1,7 @@
 //! The hub socket: hello, the full mirror, watch and subscribe; deltas out, endpoints and deliveries in.
 
+mod chats;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -53,6 +55,8 @@ pub const MIRROR_FRAME_BYTES: usize = 262_144 - 1024;
 /// an inject that fails this many times in a row is rejected to the hub as a dead letter
 const DEAD_LETTER_ATTEMPTS: u32 = 3;
 const RECONCILE_EVERY: Duration = Duration::from_secs(2);
+const CHAT_PERIOD: Duration = Duration::from_secs(30);
+const CHAT_BATCH: usize = 64;
 /// how long a read of the rollout status may take
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// closes after which a link that was up asks the hub whether it is updating
@@ -327,9 +331,17 @@ enum Inbound {
     Endpoints(Map<String, Value>),
     Fleet(Map<String, Value>),
     /// the hub asks this machine to start a side chat of one of its endpoints (SPEC 21.10)
-    ObjChat(Map<String, Value>),
+    ObjChat(u64, Map<String, Value>),
     /// a hub chat that ended: its launcher stops
-    ObjChatEnd(Map<String, Value>),
+    ObjChatEnd(u64, Map<String, Value>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChatState {
+    Starting,
+    Ready,
+    Stop,
+    Unknown,
 }
 
 /// a frame's place in a list sent in several frames (`part` of `parts` under one `id`), None for a list of one frame
@@ -456,6 +468,8 @@ struct Link {
     topics: bool,
     /// the hub serves objectives
     objectives: bool,
+    chat_sync: bool,
+    chat_retry: Arc<Notify>,
 }
 
 /// removes a request's waiter however its wait ends, also when the caller drops it
@@ -524,6 +538,8 @@ impl Bridge {
                 flushing: false,
                 topics: false,
                 objectives: false,
+                chat_sync: false,
+                chat_retry: Arc::default(),
             }),
             config,
             pending: StdMutex::new(HashMap::new()),
@@ -784,6 +800,7 @@ impl Bridge {
         let writer = {
             let mut link = self.link();
             link.shut_down = true;
+            link.chat_sync = false;
             link.local_queue.clear();
             link.connected = false;
             link.ready = false;
@@ -812,7 +829,7 @@ impl Bridge {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, Failure> {
-        self.request_until(method, params, None, Duration::ZERO)
+        self.request_until(method, params, None, Duration::ZERO, None)
             .await
     }
 
@@ -824,11 +841,15 @@ impl Bridge {
         params: Value,
         deadline: Option<tokio::time::Instant>,
         wait: Duration,
+        expected: Option<u64>,
     ) -> Result<Value, Failure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let generation = {
             let link = self.link();
+            if expected.is_some_and(|generation| generation != link.generation) {
+                return Err(Failure::link("the hub connection changed"));
+            }
             let Some(writer) = link.writer.clone() else {
                 return Err(Failure::link("the hub is not connected"));
             };
@@ -928,7 +949,13 @@ impl Bridge {
         let mut tries = 0;
         loop {
             match self
-                .request_until("forward", request.clone(), Some(deadline), Duration::ZERO)
+                .request_until(
+                    "forward",
+                    request.clone(),
+                    Some(deadline),
+                    Duration::ZERO,
+                    None,
+                )
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -969,7 +996,7 @@ impl Bridge {
     /// an `obj_*` call on the org's spaces; never call it holding the core
     pub async fn obj_forward(&self, request: Value) -> Result<Value, RpcError> {
         let wait = forward_wait(&request["params"]["wait_s"]);
-        self.request_until("obj_forward", request, None, wait)
+        self.request_until("obj_forward", request, None, wait, None)
             .await
             .map_err(|f| f.error)
     }
@@ -1250,6 +1277,7 @@ impl Bridge {
             link.writer = Some(writer);
             link.hang_up = Some(hang_up.clone());
             link.generation += 1;
+            link.chat_sync = false;
             link.revoked_reason = None;
             link.handshake_error = None;
             link.generation
@@ -1300,6 +1328,7 @@ impl Bridge {
                 link.hang_up = None;
             }
             link.ready = false;
+            link.chat_sync = false;
             link.flushing = false;
             let was_up = std::mem::replace(&mut link.connected, false);
             (
@@ -1415,10 +1444,10 @@ impl Bridge {
                     let _ = inbound.send(Inbound::Fleet(params));
                 }
                 "obj_chat" => {
-                    let _ = inbound.send(Inbound::ObjChat(params));
+                    let _ = inbound.send(Inbound::ObjChat(self.link().generation, params));
                 }
                 "obj_chat_end" => {
-                    let _ = inbound.send(Inbound::ObjChatEnd(params));
+                    let _ = inbound.send(Inbound::ObjChatEnd(self.link().generation, params));
                 }
                 "revoked" => {
                     self.link().revoked_reason = params
@@ -1492,12 +1521,22 @@ impl Bridge {
         }
     }
 
-    async fn handshake_steps(&self, core: &SharedCore, generation: u64) -> Result<(), Failure> {
-        let mut params = json!({"protocol": PROTOCOL, "machine": self.config.machine, "bridge": true, "parts": true, "topics": true, "objectives": true});
+    async fn handshake_steps(
+        self: &Arc<Self>,
+        core: &SharedCore,
+        generation: u64,
+    ) -> Result<(), Failure> {
+        let mut params = json!({
+            "protocol": PROTOCOL, "machine": self.config.machine, "bridge": true,
+            "parts": true, "topics": true, "objectives": true, "chat_sync": true,
+        });
         if self.link().yielding {
             params["yield"] = json!(true);
         }
-        let hello = self.request("hello", params).await?;
+        let send = |method: &'static str, params| {
+            self.request_until(method, params, None, Duration::ZERO, Some(generation))
+        };
+        let hello = send("hello", params).await?;
         let account = hello["account"].as_str().unwrap_or_default().to_owned();
         let others: Vec<String> = hello["others"]
             .as_array()
@@ -1507,11 +1546,13 @@ impl Bridge {
             .collect();
         let frames = {
             let mut guard = core.lock().await;
-            guard.federation.account = Some(account.clone());
-            guard.federation.aliases = HashSet::from([account.clone()]);
-            super::set_others(&account, others);
             {
                 let mut link = self.link();
+                if link.generation != generation || link.writer.is_none() {
+                    return Ok(());
+                }
+                guard.federation.account = Some(account.clone());
+                guard.federation.aliases = HashSet::from([account.clone()]);
                 link.ready = true;
                 link.topics = hello["capabilities"]
                     .as_array()
@@ -1519,9 +1560,12 @@ impl Bridge {
                 link.objectives = hello["capabilities"]
                     .as_array()
                     .is_some_and(|caps| caps.iter().any(|c| c == "objectives"));
+                link.chat_sync = link.objectives && hello["chat_sync"] == true;
+                link.chat_retry = Arc::default();
                 link.known.clear();
                 link.sent.clear();
             }
+            super::set_others(&account, others);
             let follow: HashSet<String> = hello["follow"]
                 .as_array()
                 .into_iter()
@@ -1536,11 +1580,18 @@ impl Bridge {
                 .map_err(|error| Failure { error, hub: false })?
         };
         for frame in frames {
-            self.request("mirror", frame).await?;
+            send("mirror", frame).await?;
         }
-        self.request("watch", json!({})).await?;
-        self.request("subscribe", json!({"after": self.cursor()}))
-            .await?;
+        if self.sync_link(generation) {
+            let started = tokio::time::Instant::now();
+            let ok = self.reconcile_chats(core, generation).await;
+            tokio::spawn(
+                self.clone()
+                    .periodic_chats(core.clone(), generation, started, ok),
+            );
+        }
+        send("watch", json!({})).await?;
+        send("subscribe", json!({"after": self.cursor()})).await?;
         let mut link = self.link();
         if link.generation != generation || link.writer.is_none() {
             return Ok(());
@@ -2128,85 +2179,18 @@ impl Bridge {
                     }
                 }
                 Inbound::Fleet(event) => self.remote_fleet(&guard, event).await,
-                Inbound::ObjChat(params) => self.obj_chat(&mut guard, params).await,
-                Inbound::ObjChatEnd(params) => {
-                    if let Some(chat) = params.get("chat").and_then(Value::as_str) {
-                        let key = format!("hubchat:{chat}");
-                        if guard.obj_state(&key, None).await.ok().flatten().as_deref() == Some("1")
-                        {
-                            let _ = guard.obj_state(&key, Some("")).await;
-                        }
-                        guard.obj_chat_stop(chat, params.get("endpoint").and_then(Value::as_str));
+                Inbound::ObjChat(generation, params) => {
+                    if self.current(generation) && self.ready() {
+                        self.obj_chat(&mut guard, params).await;
+                    }
+                }
+                Inbound::ObjChatEnd(generation, params) => {
+                    if self.current(generation) && self.ready() {
+                        self.obj_chat_end(&mut guard, params).await;
                     }
                 }
             }
         }
-    }
-
-    /// a side chat the hub starts on this machine; a failure is reported to the hub with the chat's launch token
-    async fn obj_chat(self: &Arc<Self>, core: &mut Core, params: Map<String, Value>) {
-        let (Some(chat), Some(token)) = (
-            params.get("chat").and_then(Value::as_str),
-            params.get("token").and_then(Value::as_str),
-        ) else {
-            return;
-        };
-        let source = match params.get("endpoint").and_then(Value::as_str) {
-            Some(endpoint) => core.obj_local_source(endpoint).await.ok().flatten(),
-            None => None,
-        };
-        if core.obj.external.is_some()
-            && let Err(error) = core.obj_state(&format!("hubchat:{chat}"), Some("1")).await
-        {
-            tracing::warn!(error = %error.message, "objectives: a hub side chat's home was not kept");
-        }
-        let (bridge, id, key) = (self.clone(), chat.to_owned(), token.to_owned());
-        let report: crate::objectives::Report = Arc::new(move |reason: String, clean: bool| {
-            let mut state = json!({"chat": id, "state": "failed", "reason": reason, "token": key});
-            if clean {
-                state["clean"] = json!(true);
-            }
-            let bridge = bridge.clone();
-            tokio::spawn(async move {
-                let _ = bridge
-                    .obj_forward(json!({"from": "", "method": "obj_chat_state", "params": state}))
-                    .await;
-            });
-        });
-        let Some((source, state)) = source else {
-            report("the agent is not on this machine".into(), false);
-            return;
-        };
-        let text = |key: &str, default: &str| {
-            params
-                .get(key)
-                .filter(|v| !v.is_null())
-                .map_or_else(|| default.to_owned(), scp_objectives::engine::js_string)
-        };
-        core.obj_chat_start(
-            scp_objectives::engine::ObjChatLaunch {
-                chat: chat.to_owned(),
-                source,
-                endpoint: text("chat_endpoint", ""),
-                mode: text("mode", "seeded"),
-                seed: text("seed", ""),
-                item: text("item", ""),
-                at_seq: params.get("at_seq").and_then(Value::as_i64).unwrap_or(0),
-                token: token.to_owned(),
-                harness: state.harness,
-                session: state.session,
-                transcript: state.transcript,
-                cwd: state.cwd,
-            },
-            crate::objectives::ChatOrigin::Hub(
-                params
-                    .get("endpoint")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            ),
-            Some(report),
-        )
-        .await;
     }
 
     async fn remote_fleet(&self, core: &Core, event: Map<String, Value>) {
@@ -2725,6 +2709,8 @@ mod tests {
         sent
     }
 
+    mod chat;
+
     #[tokio::test]
     async fn a_hub_chat_digest_needs_local_consent_and_stays_on_launcher_stdin() {
         let mut core = core().await;
@@ -2791,6 +2777,7 @@ mod tests {
             let frame = message.to_text().unwrap();
             assert!(frame.contains("obj_chat_state"));
             let line: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+            assert!(line.get("chat_sync").is_none());
             assert_eq!(line["seed"], seed.to_string());
             assert_eq!(line.get("peek_digest").is_some(), expected);
             if expected {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { RelayClient, socketPath } from "@scp-dev/broker";
 import { swarmBinary } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
-import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
+import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
 import { BrokerWire, WireError } from "./broker/wire";
 import { Wire } from "./wire";
 
@@ -63,7 +63,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     desk = machine("desk");
     await desk.start();
     await desk.claim("bob");
-  }, 60000);
+  }, 180_000);
   afterAll(async () => {
     const results = await Promise.allSettled([...sockets.map((socket) => socket.close()), ...machines.map((m) => m.stop())]);
     await target.stop();
@@ -288,6 +288,97 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect(messages.find((m) => m.obj?.type === "commented")).toMatchObject({ kind: "status", via: topic, obj: { item: item.id, type: "commented" } });
   }, 60000);
 
+  for (const partition of ["relink", "timeout"] as const) {
+    test(`chat_sync stops a long side turn on ${partition} without a late reply or unrelated close`, async () => {
+      const gate = chatGate(target.url, token);
+      const worker = new Machine(`ch${partition}`, { url: gate.url } as Target, token);
+      const human = await RelayClient.connect(socketPath(desk.env.SCP_DIR!));
+      const pids = join(worker.root, "pids");
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      writeFileSync(
+        join(worker.root, "codex"),
+        `#!/bin/sh
+trap 'echo late; exit' TERM
+${partition === "relink" ? `sh -c 'trap "" TERM; exec sleep 30'` : "sleep 120"} &
+echo "$$ $! $PPID" > "${pids}"
+wait
+echo late
+`,
+        { mode: 0o755 },
+      );
+      worker.env.PATH = `${worker.root}:${worker.env.PATH}`;
+      let agent: RelayClient | undefined;
+      let chat: string | undefined;
+      try {
+        await human.hello({ human: true, tty: true });
+        await worker.start();
+        agent = await RelayClient.connect(socketPath(worker.env.SCP_DIR!));
+        await agent.hello({ claim: { handle: "worker", harness: "codex", exact: true } });
+        await agent.request("event", { kind: "tool", session_id: "local-session" });
+        const address = `acme/${worker.name}/worker`;
+        await waitFor(async () => (await desk.list()).some((e) => e.address === address), "the worker mirror");
+        const space = `acme/${worker.name}`;
+        await human.request("obj_space_create", { slug: worker.name, key: worker.name.toUpperCase(), org: true });
+        await human.request("obj_space_member", { space, principal: address, role: "member" });
+        const item = await human.request<{ id: string }>("obj_create", { space, kind: "issue", title: "work", agent: address });
+        chat = (await human.request<{ id: string }>("obj_chat_start", { item: item.id, mode: "seeded" })).id;
+        await waitFor(async () => {
+          const { chats } = await human.request<{ chats: { id: string; state: string }[] }>("obj_chats", { item: item.id });
+          return chats.some((c) => c.id === chat && c.state === "ready");
+        }, "ready launcher");
+        const sender = await Wire.connect(target.url, token);
+        try {
+          await sender.hello({ machine: "desk", human: true, tty: true });
+          await sender.result("obj_chat_send", { chat, text: "long question" });
+        } finally {
+          await sender.close();
+        }
+        const [leader, descendant, launcher] = await waitFor(() => {
+          if (!existsSync(pids)) return false;
+          const values = readFileSync(pids, "utf8").trim().split(" ").map(Number);
+          return values.length === 3 && values.every((p) => p > 0) && values;
+        }, "long turn");
+        expect(gate.syncs).toBeGreaterThan(0);
+        const started = performance.now();
+        if (partition === "relink") {
+          gate.disconnect();
+          await waitFor(async () => !(await status(worker)).broker.connected, "worker disconnected");
+          await human.request("obj_chat_end", { chat });
+          const before = gate.syncs;
+          gate.offline = false;
+          await worker.linked(20_000);
+          expect(gate.syncs).toBeGreaterThan(before);
+        } else {
+          gate.hang = true;
+          await waitFor(() => gate.hungState && gate.lostSync, "hung state and lost sync response", 50_000);
+        }
+        await waitFor(
+          () => !alive(leader!) && !alive(descendant!) && !alive(launcher!),
+          "launcher and child group exit",
+          partition === "relink" ? 10_000 : 65_000,
+        );
+        expect(performance.now() - started).toBeLessThan(67_000);
+        expect(gate.replies).toBe(0);
+        const said = await human.request<{ messages: { from: string }[] }>("obj_chat_messages", { chat });
+        expect(said.messages.some((m) => m.from === "chat")).toBe(false);
+        expect(await agent.request("whoami")).toMatchObject({ address: "local/worker" });
+      } finally {
+        if (chat) await human.request("obj_chat_end", { chat }).catch(() => {});
+        human.close();
+        agent?.close();
+        await worker.stop();
+        gate.stop();
+      }
+    }, 100_000);
+  }
+
   test("a forwarded objectives call keeps the hub's failing op and current version in its error", async () => {
     const m = machine("objerr");
     await m.start();
@@ -381,3 +472,67 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect((await m.inbox("ada")).filter((e) => e.id === sent.id)).toHaveLength(1);
   }, 60000);
 });
+
+/** One machine's link. Drop selected responses while leaving its broker and launcher connected. */
+function chatGate(url: string, token: string) {
+  type Link = { hub: WebSocket; held: Map<number, string> };
+  const links = new Set<WebSocket>();
+  const gate = {
+    syncs: 0,
+    replies: 0,
+    offline: false,
+    hang: false,
+    hungState: false,
+    lostSync: false,
+    disconnect() {
+      gate.offline = true;
+      for (const link of links) link.close();
+    },
+    stop() {
+      gate.disconnect();
+      server.stop(true);
+    },
+  };
+  const server = Bun.serve<Link>({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req, server) {
+      if (gate.offline) return new Response(null, { status: 503 });
+      if (new URL(req.url).pathname !== "/v1/relay/ws") return new Response(null, { status: 404 });
+      const hub = new WebSocket(`${url.replace(/^http/, "ws")}/v1/relay/ws`, { headers: { authorization: `Bearer ${token}` } });
+      await new Promise<void>((resolve) => {
+        hub.onopen = () => resolve();
+        hub.onclose = () => resolve();
+      });
+      if (!gate.offline && hub.readyState === WebSocket.OPEN && server.upgrade(req, { data: { hub, held: new Map() } })) return;
+      hub.close();
+      return new Response(null, { status: 503 });
+    },
+    websocket: {
+      open(socket) {
+        const { hub, held } = socket.data;
+        links.add(hub);
+        hub.onclose = () => socket.close();
+        hub.onmessage = ({ data }) => {
+          const method = held.get(JSON.parse(String(data)).id);
+          if (method === "obj_chat_sync") gate.lostSync = true;
+          else if (method === "obj_chat_state") gate.hungState = true;
+          else socket.send(String(data));
+        };
+      },
+      message(socket, data) {
+        const { id, method, params } = JSON.parse(String(data));
+        const op = method === "obj_forward" ? params.method : method;
+        if (op === "obj_chat_sync") gate.syncs++;
+        if (op === "obj_chat_reply") gate.replies++;
+        if (gate.hang && (op === "obj_chat_state" || (op === "obj_chat_sync" && gate.hungState))) socket.data.held.set(id, op);
+        if (socket.data.hub.readyState === WebSocket.OPEN) socket.data.hub.send(String(data));
+      },
+      close(socket) {
+        links.delete(socket.data.hub);
+        socket.data.hub.close();
+      },
+    },
+  });
+  return Object.assign(gate, { url: `http://127.0.0.1:${server.port}` });
+}

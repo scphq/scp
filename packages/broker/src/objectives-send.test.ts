@@ -152,9 +152,22 @@ test("a local seeded launch reads the redacted ring through the anchor once and 
   expect(await input()).not.toHaveProperty("peek_digest")
 })
 
-test("a repeated active hub start launches and audits once", async () => {
+/** These synthetic starts have no hub chat or launch pin. */
+function legacyChatHub() {
   const fake = startFakeHubServer({ tokens: { t: { tokenId: "tok", user: "ada" } } })
   cleanups.push(() => fake.stop())
+  const hub = fake.hub("ada")
+  const receive = hub.message.bind(hub)
+  hub.message = (socket, text) => {
+    const frame = JSON.parse(String(text))
+    if (frame.method === "hello") delete frame.params.chat_sync
+    return receive(socket, JSON.stringify(frame))
+  }
+  return fake
+}
+
+test("a repeated active hub start launches and audits once", async () => {
+  const fake = legacyChatHub()
   const { broker, dir, source, seed, event, input } = await chatBroker({
     env: { SCP_OBJ_CHAT_REMOTE_PEEK: "1" },
     objChatCommand: ["sh", "-c", 'echo run >> "$SCP_DIR/runs" && cat > "$SCP_DIR/$$" && mv "$SCP_DIR/$$" "$SCP_DIR/input"'],
@@ -193,8 +206,7 @@ test("a repeated active hub start launches and audits once", async () => {
 
 for (const consent of [false, true]) {
   test(`a hub start keeps peek local, with operator consent ${consent}`, async () => {
-    const fake = startFakeHubServer({ tokens: { t: { tokenId: "tok", user: "ada" } } })
-    cleanups.push(() => fake.stop())
+    const fake = legacyChatHub()
     const hub = fake.hub("ada")
     const frames: string[] = []
     const receive = hub.message.bind(hub)
