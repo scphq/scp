@@ -23,7 +23,7 @@ class FakeSocket implements HubSocket {
   }
 }
 
-function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, objDirectory?: HubDeps["objDirectory"]) {
+function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, objDirectory?: HubDeps["objDirectory"], transactional = true) {
   const db = new Database(":memory:")
   const sql: Sql = { all: <T>(q: string, ...p: SqlValue[]) => db.query(q).all(...p) as T[] }
   const live = new Set<FakeSocket>()
@@ -32,7 +32,7 @@ function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, ob
   const hub = new RelayHub({
     sql,
     hash: (v) => new Bun.CryptoHasher("sha256").update(v).digest("hex"),
-    transaction: (fn) => db.transaction(fn)(),
+    ...(transactional ? { transaction: <T>(fn: () => T) => db.transaction(fn)() } : {}),
     now: () => clock.now,
     sockets: () => [...live],
     save: () => {},
@@ -589,6 +589,17 @@ test("an agent linked under a tree member across machines inherits its role in a
   expect(got.title).toBe("secret")
 })
 
+function grantEffects(db: Database) {
+  return db.query("SELECT (SELECT COUNT(*) FROM obj_events) AS events, (SELECT seq FROM sqlite_sequence WHERE name = 'deliveries') AS deliveries").get()
+}
+
+test("a hub without a transaction hook does not advertise grant mappings", async () => {
+  const { connect, ok } = setup({}, undefined, false)
+  const hello = await ok(connect("tok", "ana"), "hello", { protocol: PROTOCOL, machine: "desk", bridge: true, objectives: true })
+  expect(hello.capabilities).toContain("objectives")
+  expect(hello).not.toHaveProperty("grant_maps")
+})
+
 test("only the current bridge can map a grant, with the original holders on that machine", async () => {
   const { ok, rpc, connect, member, call, db, clock } = setup()
   const hello = { protocol: PROTOCOL, machine: "desk", bridge: true, objectives: true }
@@ -622,6 +633,7 @@ test("only the current bridge can map a grant, with the original holders on that
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
   await call(owner, "obj_space_member", { space: "scp", principal: "ada/desk/lead", role: "member", tree: true })
   const item = await call(owner, "obj_create", { space: "scp", kind: "issue", title: "work", agent: "ada/desk/lead" })
+  const before = grantEffects(db)
   expect((await rpc(link, method, p)).error.data).toMatchObject({ code: "unavailable", retry_after: expect.any(Number) })
   await ok(link, "mirror", { endpoints: [child] })
   for (const wrong of [
@@ -637,7 +649,10 @@ test("only the current bridge can map a grant, with the original holders on that
     expect((await rpc(link, method, { ...p, ...wrong })).error.data.code).toBe("unauthorized")
   expect((await rpc(link, "obj_forward", { from: "lead", method, params: p })).error.data.code).toBe("invalid_params")
   expect(db.query("SELECT * FROM obj_grant_receipts").all()).toHaveLength(0)
-  const answer = await ok(link, method, p)
+  expect(grantEffects(db)).toEqual(before)
+  const answer = await ok(link, method, { ...p, objective: { item: `  ${p.objective.item}  ` } })
+  let after = grantEffects(db)
+  expect(await ok(link, method, p)).toEqual(answer)
   expect(typeof answer.endpoint).toBe("string")
   expect(answer.mapping.item).toBe(item.id)
   expect((await call(owner, "obj_get", { item: item.id })).agent).toBe(answer.endpoint)
@@ -645,12 +660,19 @@ test("only the current bridge can map a grant, with the original holders on that
   expect((await ok(again, "hello", hello)).grant_maps).toEqual(maps)
   await ok(again, "mirror", { endpoints: [{ ...agent("renamed", "first.2", "lead"), was: "worker" }] })
   expect(await ok(again, method, { ...p, child: "renamed" })).toEqual(answer)
+  expect(grantEffects(db)).toEqual(after)
+  await call(owner, "obj_space_member", { space: "scp", principal: "ada/desk/lead", role: "guest", tree: true })
+  after = grantEffects(db)
+  const denied = { ...p, op_id: `g_${clock.now}_${"b".repeat(32)}`, child: "renamed", objective: { ...p.objective, kind: "issue" } }
+  expect(await ok(again, method, denied)).toEqual({ mapping: null })
+  expect(grantEffects(db)).toEqual(after)
   await ok(again, "mirror", { endpoints: [agent("renamed", "second.0", "lead")] })
   expect((await rpc(again, method, { ...p, child: "renamed" })).error.data.code).toBe("unauthorized")
   const rebound = connect("tok", "bo")
   expect((await ok(rebound, "hello", hello)).grant_maps.binding).not.toBe(maps.binding)
   expect((await rpc(rebound, method, p)).error.data.code).toBe("unauthorized")
-  expect(db.query("SELECT * FROM obj_grant_receipts").all()).toHaveLength(1)
+  expect(db.query("SELECT * FROM obj_grant_receipts").all()).toHaveLength(2)
+  expect(grantEffects(db)).toEqual(after)
 })
 
 test("grant mappings require a current member, a mirrored child with a role and fleet enabled", async () => {
@@ -680,33 +702,42 @@ test("grant mappings require a current member, a mirrored child with a role and 
     objective: { item: item.id },
     title: "work",
   }
+  let before = grantEffects(db)
   expect((await rpc(link, method, { ...p, child: "cli" })).error.data.code).toBe("unauthorized")
-  expect((await rpc(direct, method, p)).error).toBeDefined()
-  expect(((await hub.objRpc(owner, { jsonrpc: "2.0", method, params: p, id: 1 })) as any).error).toBeDefined()
-  expect((await rpc(link, "obj_forward", { from: "", method: "obj_batch", params: { ops: [{ method, params: p }] } })).error).toBeDefined()
+  expect((await rpc(direct, method, p)).error.data.code).toBe("method_not_found")
+  expect(((await hub.objRpc(owner, { jsonrpc: "2.0", method, params: p, id: 1 })) as any).error.data.code).toBe("method_not_found")
+  expect((await rpc(link, "obj_forward", { from: "", method: "obj_batch", params: { ops: [{ method, params: p }] } })).error.data.code).toBe("invalid_params")
   expect(await ok(link, method, p)).toEqual({ mapping: null })
+  expect(grantEffects(db)).toEqual(before)
   await call(owner, "obj_space_member", { space: "priv", principal: "ada/desk/worker", role: "member" })
+  before = grantEffects(db)
   expect(await ok(link, method, p)).toEqual({ mapping: null })
+  expect(grantEffects(db)).toEqual(before)
   const enable = (fleet: boolean) => call(owner, "obj_space_update", { space: "priv", set: { settings: { fleet } } })
   await enable(false)
+  before = grantEffects(db)
   const next = () => ({ ...p, op_id: `g_${++clock.now}_${"b".repeat(32)}` })
   expect(await ok(link, method, next())).toEqual({ mapping: null })
+  expect(grantEffects(db)).toEqual(before)
   await enable(true)
   expect((await call(owner, "obj_get", { item: item.id })).agent).toBeNull()
-  const events = () => db.query("SELECT COUNT(*) AS n FROM obj_events WHERE item = ?").get(item.id)
-  const before = events()
+  before = grantEffects(db)
   const current = next()
   const ana = members.pop()!
   expect((await rpc(link, method, current)).error.data.code).toBe("unauthorized")
-  expect(events()).toEqual(before)
+  expect(grantEffects(db)).toEqual(before)
   members.push(ana)
   const answer = await ok(link, method, current)
   expect(answer.mapping.item).toBe(item.id)
+  before = grantEffects(db)
   members.length = 0
   expect((await rpc(link, method, current)).error.data.code).toBe("unauthorized")
+  expect(grantEffects(db)).toEqual(before)
   members.push(ana)
   hub.revoke({ tokenId: "tok" })
   const now = connect("new", "ana", { role: "owner" })
   expect((await ok(now, "hello", hello)).grant_maps.binding).not.toBe(maps.binding)
+  before = grantEffects(db)
   expect((await rpc(now, method, current)).error.data.code).toBe("unauthorized")
+  expect(grantEffects(db)).toEqual(before)
 })

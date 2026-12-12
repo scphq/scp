@@ -25,7 +25,18 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
   const requests: Frame[] = [];
   const answers: Frame[] = [];
   const clock = { now: Date.now() };
-  const faults = { old: options.old, lose: false, unavailable: false, hideReads: false, offline: false, delay: false };
+  const faults = {
+    old: options.old,
+    noObjectives: false,
+    rebound: false,
+    stale: false,
+    missing: "",
+    lose: false,
+    unavailable: false,
+    hideReads: false,
+    offline: false,
+    delay: false,
+  };
   const delayed: (() => void)[] = [];
   let socket: WebSocket;
   class Link extends EventTarget {
@@ -38,7 +49,19 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
       for (const event of ["open", "error", "close"]) this.link.addEventListener(event, (e) => this.dispatchEvent(new Event(e.type)));
       this.link.addEventListener("message", (e) => {
         const frame: Frame = JSON.parse(String(e.data));
-        if (faults.old && frame.result?.grant_maps) delete frame.result.grant_maps;
+        const deliver = () => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
+        if (frame.result?.grant_maps) {
+          if (faults.stale) {
+            frame.result.account = "stale";
+            faults.offline = true;
+            deliver();
+            this.dispatchEvent(new Event("close"));
+            return this.link.close();
+          }
+          if (faults.rebound) frame.result.grant_maps = { version: 1, binding: `b_${"0".repeat(32)}` };
+          if (faults.old) delete frame.result.grant_maps;
+          if (faults.noObjectives) frame.result.capabilities = [];
+        }
         if (this.calls.delete(frame.id)) {
           answers.push(frame);
           if (faults.lose) {
@@ -46,8 +69,7 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
             return this.link.close();
           }
         }
-        const deliver = () => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
-        if (faults.delay && frame.result?.changed !== undefined) delayed.push(deliver);
+        if (faults.delay && frame.result?.changed !== undefined && requests.find((r) => r.id === frame.id)?.params.full === false) delayed.push(deliver);
         else deliver();
       });
     }
@@ -61,6 +83,10 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
       const frame: Frame = JSON.parse(data);
       requests.push(frame);
       if (frame.method === "bridge_grant_map") this.calls.add(frame.id);
+      if (faults.missing && frame.params?.method === "obj_get") {
+        const error = { message: faults.missing, data: { code: "not_found" } };
+        return this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ jsonrpc: "2.0", id: frame.id, error }) }));
+      }
       if ((faults.unavailable && frame.method === "bridge_grant_map") || (faults.hideReads && frame.params?.method === "obj_get")) {
         const error = { message: "retry", data: { code: "unavailable", retry_after: 0 } };
         return this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ jsonrpc: "2.0", id: frame.id, error }) }));
@@ -116,6 +142,7 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
   };
   const restart = async () => {
     await broker.stop();
+    faults.offline = false;
     broker = await start();
   };
   const disconnect = async () => {
@@ -129,13 +156,31 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
     await waitFor(() => broker.bridge?.status().connected, "bridge reconnected");
   };
   const maps = () => requests.filter((r) => r.method === "bridge_grant_map").map((r) => r.params);
-  return { human, lead, item, spawn, maps, requests, answers, faults, delayed, clock, restart, disconnect, reconnect, connect };
+  return {
+    get broker() {
+      return broker;
+    },
+    human,
+    lead,
+    item,
+    spawn,
+    maps,
+    requests,
+    answers,
+    faults,
+    delayed,
+    clock,
+    restart,
+    disconnect,
+    reconnect,
+    connect,
+  };
 }
 
 const view = (client: RelayClient) => client.request<EndpointView>("whoami", {});
 const mapped = (client: RelayClient) => waitFor(async () => (await view(client)).objective, "confirmed org objective", 3000);
 
-describe.each(targetNames.filter((name) => name === "ts"))("%s hub spawn grants", (name) => {
+describe.each(targetNames.filter((name) => name === "ts" || name === "hosted"))("%s hub spawn grants", (name) => {
   test.each([false, true])(
     "a claim maps the hub worker despite a colliding local id (provider %s)",
     async (provider) => {
@@ -207,6 +252,107 @@ describe.each(targetNames.filter((name) => name === "ts"))("%s hub spawn grants"
     expect(s.maps()).toHaveLength(1);
   }, 15000);
 
+  test.each([false, true])(
+    "an offline rename preserves the assignment and waits for placement (restart %s)",
+    async (restart) => {
+      const s = await setup(name);
+      const worker = await s.spawn({ item: s.item.address });
+      const objective = await mapped(worker.client);
+      const agent = s.answers[0]!.result!.endpoint;
+      await s.human.request("obj_space_member", { space: "acme/work", principal: "acme/desk/worker", role: "member" });
+      await s.human.request("obj_space_member", { space: "acme/work", principal: "acme/desk/lead", role: "member", tree: false });
+      await s.disconnect();
+      await s.human.request("rename", { endpoint: "worker", handle: "renamed" });
+      s.faults.delay = true;
+      if (restart) await s.restart();
+      else await s.reconnect();
+      await waitFor(() => s.delayed.length, "placement acknowledgement");
+      expect(s.requests.some((r) => r.params?.method === "obj_get" && r.params.from === "renamed")).toBe(false);
+      expect(s.requests.filter((r) => r.method === "mirror").at(-1)!.params).toMatchObject({
+        full: false,
+        endpoints: [expect.objectContaining({ address: "local/lead" }), expect.objectContaining({ address: "local/renamed" })],
+      });
+      s.faults.delay = false;
+      for (const deliver of s.delayed) deliver();
+      const { client } = restart ? await s.connect({ resume: worker.token! }) : worker;
+      expect(await mapped(client)).toEqual(objective);
+      expect(await client.request("obj_get", { item: s.item.address })).toMatchObject({ agent });
+      expect(s.maps()).toHaveLength(1);
+    },
+    15000,
+  );
+
+  test("a missing caller retries confirmation but a missing item clears it", async () => {
+    const s = await setup(name);
+    const worker = await s.spawn({ item: s.item.address });
+    const objective = await mapped(worker.client);
+    s.faults.missing = "no endpoint desk/worker";
+    s.clock.now += 45_000;
+    await waitFor(async () => !(await view(worker.client)).objective, "hidden during backoff");
+    expect(s.broker.core.objGrantDue()).toEqual([]);
+    s.faults.missing = "";
+    s.clock.now += 1000;
+    expect(await mapped(worker.client)).toEqual(objective);
+    s.faults.missing = `no item ${objective.address}`;
+    s.clock.now += 45_000;
+    await waitFor(async () => !(await view(worker.client)).objective, "item gone");
+    s.broker.core.objGrantReconnect();
+    expect(s.broker.core.objGrantDue()).toEqual([]);
+    expect(s.maps()).toHaveLength(1);
+  }, 15000);
+
+  test.each([false, true])(
+    "a missing advertisement pauses queued grants until a binding returns (rebound %s)",
+    async (rebound) => {
+      const s = await setup(name);
+      const target = s.broker.core.objBridge!.target!;
+      const [key] = JSON.parse(target);
+      const existing = await s.spawn({ item: s.item.address, kind: "issue" }, "existing");
+      const objective = await mapped(existing.client);
+      await s.disconnect();
+      const worker = await s.spawn({ item: s.item.address });
+      s.faults.old = true;
+      await s.reconnect();
+      expect((await view(existing.client)).objective).toBeUndefined();
+      expect(s.broker.core.objState(key)).toBe(target);
+      expect(s.broker.core.objGrantDue()).toHaveLength(2);
+      const skipped = await s.spawn({ item: s.item.address }, "skipped");
+      s.faults.old = false;
+      s.faults.noObjectives = true;
+      await s.reconnect();
+      expect(s.broker.core.objGrantDue()).toHaveLength(2);
+      expect(s.maps()).toHaveLength(1);
+      s.faults.noObjectives = false;
+      s.faults.rebound = rebound;
+      await s.reconnect();
+      if (rebound) {
+        expect(s.broker.core.objGrantDue()).toEqual([]);
+        s.faults.rebound = false;
+        await s.reconnect();
+        expect((await view(existing.client)).objective).toBeUndefined();
+        expect((await view(worker.client)).objective).toBeUndefined();
+        expect(s.maps()).toHaveLength(1);
+      } else {
+        expect(await mapped(existing.client)).toEqual(objective);
+        expect((await mapped(worker.client)).item).toBe(s.item.id);
+        expect(s.maps().map((p) => p.child)).toEqual(["existing", "worker"]);
+      }
+      expect((await view(skipped.client)).objective).toBeUndefined();
+    },
+    15000,
+  );
+
+  test("a socket replaced as hello resolves cannot change the account or binding", async () => {
+    const s = await setup(name);
+    const target = s.broker.core.objBridge!.target;
+    await s.disconnect();
+    s.faults.stale = true;
+    s.faults.offline = false;
+    await waitFor(() => s.faults.offline, "hello socket closed");
+    expect(s.broker.bridge!.status().account).toBe("acme");
+    expect(s.broker.core.objBridge!.target).toBe(target);
+  }, 15000);
+
   test("the human issuing a grant under a lead acts as the member who bound the machine", async () => {
     const s = await setup(name);
     const { token } = await s.human.grant({ name: "worker", under: "lead", objective: { item: s.item.id } });
@@ -231,6 +377,7 @@ describe.each(targetNames.filter((name) => name === "ts"))("%s hub spawn grants"
     expect(s.answers[1]!.result).toEqual(s.answers[0]!.result!);
     const list = await s.human.request<{ items: Item[] }>("obj_items", { space: "acme/work" });
     expect(list.items).toHaveLength(2);
+    expect(list.items.find((i) => i.short_id === "W-2")).toMatchObject({ title: "private title" });
   }, 15000);
 
   test("an old hub gets no grant call and a later advertisement covers only new grants", async () => {

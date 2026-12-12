@@ -7,7 +7,7 @@ const HUMAN: ScopeActor = { kind: "human", tty: true }
 
 let db: Database
 
-function setup(failOn?: () => boolean, failObjective?: () => boolean) {
+function setup(failOn?: () => boolean, failObjective?: () => boolean, now = Date.now) {
   db = new Database(":memory:")
   const core = new RelayCore(
     {
@@ -17,7 +17,7 @@ function setup(failOn?: () => boolean, failObjective?: () => boolean) {
         return db.query(query).all(...params) as T[]
       },
     },
-    { hash: (v) => new Bun.CryptoHasher("sha256").update(v).digest("hex"), transaction: (fn) => db.transaction(fn)() },
+    { now, hash: (v) => new Bun.CryptoHasher("sha256").update(v).digest("hex"), transaction: (fn) => db.transaction(fn)() },
   )
   core.migrate()
   return core
@@ -320,4 +320,77 @@ test("a spent grant starts no second job, and a second spend waits for the first
   expect(core.whoami(worker.id).objective).toEqual(answer.mapping)
   core.objGrantReconnect()
   expect(core.whoami(worker.id).objective).toBeUndefined()
+})
+
+function queuedWorker() {
+  const clock = { now: 1_800_000_000_000 }
+  const core = setup(undefined, undefined, () => clock.now)
+  const { claim, issue } = orgGrants(core)
+  const worker = claim("w", issue("w"))
+  const job = core.objGrantDue()[0]!
+  const confirm = () => {
+    const mapping = { item: "obj_org", short_id: "W-2", address: "acme/work/W-2" }
+    core.objGrantAnswered(job, { endpoint: "ep_hub", mapping })
+    core.objGrantConfirmed(core.objGrantDue()[0]!)
+    return mapping
+  }
+  return { core, clock, worker, job, claim, issue, confirm }
+}
+
+test("a bridge spend expires at its deadline even during backoff and the sweep clears its worker", () => {
+  const { core, clock, worker, job } = queuedWorker()
+  expect(job.expires_at).toBe(clock.now + 86_400_000)
+  clock.now = job.expires_at - 1
+  expect(core.objGrantActive(job)).toBe(true)
+  core.objGrantRetry(job, 1000, 60)
+  expect(core.objGrantDue()).toEqual([])
+  core.sweep()
+  const spend = () => db.query("SELECT obj_spend FROM endpoints WHERE id = ?").get(worker.id)
+  expect(spend()).toEqual({ obj_spend: job.op_id })
+  clock.now++
+  expect(core.objGrantActive(job)).toBe(false)
+  expect(core.objGrantDue()).toMatchObject([{ op_id: job.op_id }])
+  core.sweep()
+  expect(core.objGrantDue()).toEqual([])
+  expect(spend()).toEqual({ obj_spend: null })
+})
+
+test("a stalled refresh hides a confirmed objective at 60 seconds without a failed read", () => {
+  const { core, clock, worker, confirm } = queuedWorker()
+  const mapping = confirm()
+  clock.now += 44_999
+  expect(core.objGrantDue()).toEqual([])
+  clock.now++
+  expect(core.objGrantDue()).toHaveLength(1)
+  clock.now += 14_999
+  expect(core.whoami(worker.id).objective).toEqual(mapping)
+  clock.now++
+  expect(core.whoami(worker.id).objective).toBeUndefined()
+})
+
+test("external provider mappings neither overwrite a bridge view nor inherit an org parent", () => {
+  const { core, worker, claim, issue, confirm } = queuedWorker()
+  const mapping = confirm()
+  const local = { item: "obj_local", short_id: "L-1", address: "local/work/L-1" }
+  core.objSetObjective(worker.id, local)
+  expect(core.whoami(worker.id).objective).toEqual(mapping)
+  const calls: unknown[] = []
+  core.objExternal = {
+    mapGrant(params) {
+      calls.push(params)
+      core.objSetObjective(params.endpoint, local)
+    },
+    release() {},
+    answered() {},
+  }
+  core.objRefHome = () => "local"
+  const sub = core.grant({ kind: "endpoint", id: worker.id, auth: "session" }, { name: "sub", objective: { item: local.item } })
+  claim("sub", sub.token)
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).not.toHaveProperty("granter_item")
+  core.disconnect(worker.id)
+  expect(claim("w", issue("w")).id).toBe(worker.id)
+  expect(calls).toHaveLength(2)
+  expect(core.whoami(worker.id).objective).toEqual(local)
+  expect(db.query("SELECT obj_spend FROM endpoints WHERE id = ?").get(worker.id)).toEqual({ obj_spend: null })
 })

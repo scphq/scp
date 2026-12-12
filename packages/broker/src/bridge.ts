@@ -247,11 +247,11 @@ export function startBridge(options: BridgeOptions): Bridge {
   const grantLink = {
     target: core.objState(grantKey) || null,
     redact: !!options.redact,
-    connected: () => connected && ws?.readyState === 1,
+    connected: () => grantBinding !== null && connected && ws?.readyState === 1,
     drain: () => void drainGrants().catch((error) => log(`relay bridge: grant mapping failed: ${String(error)}`)),
   }
   core.objBridge = grantLink
-  const grantTimer = setInterval(grantLink.drain, Math.min(5000, grantRetry))
+  const grantTimer = setInterval(grantLink.drain, options.grantRetryMs === undefined ? 5000 : Math.min(5000, grantRetry))
   grantTimer.unref?.()
   let revokedReason: string | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
@@ -268,6 +268,10 @@ export function startBridge(options: BridgeOptions): Bridge {
   let localQueue: object[] = []
   /** handles of this machine the hub may show reachable on this link: the last full mirror's reachable rows and later deltas */
   let known = new Set<string>()
+  /** First mirrored handles, kept through an outage until the full mirror is acknowledged. */
+  const renameKey = `renames:${grantKey}`
+  type OfflineRenames = { account: string; target: string; handles: Record<string, string> }
+  let offlineRenames: OfflineRenames | null = JSON.parse(core.objState(renameKey) || "null")
   /** the other machines' full lists the hub is sending in parts */
   const syncs = new SyncTracker()
   let localTimer: ReturnType<typeof setTimeout> | undefined
@@ -477,7 +481,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     const maps = hello.grant_maps
     grantBinding = hubObjectives && maps?.version === 1 && typeof maps.binding === "string" && /^b_[a-f0-9]{32}$/.test(maps.binding) ? maps.binding : null
     grantLink.target = grantBinding ? JSON.stringify([grantKey, account, grantBinding]) : null
-    core.objState(grantKey, grantLink.target ?? "")
+    if (grantLink.target) core.objState(grantKey, grantLink.target)
     core.objGrantReconnect()
     core.setAliases([account])
     core.setOthers(account, Array.isArray(hello.others) ? hello.others.filter((name): name is string => typeof name === "string") : [])
@@ -486,7 +490,14 @@ export function startBridge(options: BridgeOptions): Bridge {
     const follow = Array.isArray(hello.follow) ? hello.follow.filter((name): name is string => typeof name === "string") : []
     applyRemote(hello.endpoints, true, new Set(follow))
     linkPending(false)
-    await Promise.all(fullMirror().map((params) => request("mirror", params)))
+    const renames =
+      offlineRenames?.account === account && (!grantLink.target || offlineRenames.target === grantLink.target) ? offlineRenames.handles : undefined
+    await Promise.all(fullMirror(renames).map((params) => request("mirror", params)))
+    if (ws !== socket) return
+    if (offlineRenames) {
+      core.objState(renameKey, "")
+      offlineRenames = null
+    }
     await request("watch")
     await request("subscribe", { after: cursor() })
     if (ws !== socket) return
@@ -661,7 +672,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   /**
    * the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise
    */
-  function localViews(): object[] {
+  function localViews(renames?: OfflineRenames["handles"]): object[] {
     const views = core.list({ historic: true }).filter(mirrored)
     const at = now()
     const parentOf = parents(views)
@@ -678,7 +689,11 @@ export function startBridge(options: BridgeOptions): Bridge {
       }
     }
     known = new Set([...kept].map((view) => handleIn(view.address)))
-    return [...new Set(sent)].map((view) => (kept.has(view) && reachable(view, at) ? outward(view) : retired(outward(view))))
+    return [...new Set(sent)].map((view) => {
+      const row = kept.has(view) && reachable(view, at) ? outward(view) : retired(outward(view))
+      const was = renames?.[view.id]
+      return was ? { ...row, was } : row
+    })
   }
 
   /** a row sent once more as it leaves the mirror: one asleep shows offline, so the hub stops showing it hibernated */
@@ -729,8 +744,8 @@ export function startBridge(options: BridgeOptions): Bridge {
    * the full mirror in frames that fit the hub's, sent back to back. Several frames share a `sync`, and the hub marks offline
    * only what the whole sync left out, once its last frame is in; the first keeps `full`.
    */
-  function fullMirror(): { endpoints: object[]; full: boolean; sync?: { id: string; part: number; parts: number } }[] {
-    const frames = endpointParts(localViews())
+  function fullMirror(renames?: OfflineRenames["handles"]): { endpoints: object[]; full: boolean; sync?: { id: string; part: number; parts: number } }[] {
+    const frames = endpointParts(localViews(renames))
     if (frames.length === 1) return [{ endpoints: frames[0]!, full: true }]
     const id = newId("sync")
     return frames.map((endpoints, i) => ({ endpoints, full: i === 0, sync: { id, part: i + 1, parts: frames.length } }))
@@ -1182,25 +1197,26 @@ export function startBridge(options: BridgeOptions): Bridge {
   async function dispatchGrant(job: GrantJob, socket: WebSocket) {
     const linked = () => ws === socket && grantLink.connected()
     const active = () => linked() && core.objGrantActive(job)
+    let confirming = false
     try {
       if (!active()) return core.objGrantDrop(job)
       const views = core.objGrantMirrors(job).map((id) => core.whoami(id))
       if (!views.every(mirrored)) return core.objGrantDrop(job)
       const child = handleOf(job.worker)!
       const spend = job.spend
+      const placement = () =>
+        core.objGrantMirrors(job).map((id) => {
+          const scope = core.mirrorScope(id)
+          return [id, handleOf(id), scope.incarnation, scope.parent_ep, scope.parent_addr]
+        })
+      const sent = JSON.stringify(placement())
+      for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
+        await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH).map(outward), full: false })
+        if (!active()) return
+        if (JSON.stringify(placement()) !== sent) throw unavailable()
+      }
       if (spend) {
         const from = handleOf(spend.granter)!
-        const placement = () =>
-          core.objGrantMirrors(job).map((id) => {
-            const scope = core.mirrorScope(id)
-            return [id, handleOf(id), scope.incarnation, scope.parent_ep, scope.parent_addr]
-          })
-        const sent = JSON.stringify(placement())
-        for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
-          await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH).map(outward), full: false })
-          if (!active()) return
-          if (JSON.stringify(placement()) !== sent) throw unavailable()
-        }
         const { granter: _, ...params } = spend
         const answer = await request<{ endpoint?: string; mapping: NonNullable<EndpointView["objective"]> | null }>("bridge_grant_map", {
           binding: grantBinding,
@@ -1227,6 +1243,7 @@ export function startBridge(options: BridgeOptions): Bridge {
         return
       }
       const { mapping, endpoint } = job.answer!
+      confirming = true
       const item = await request<{ id: string; agent: string | null; state_category: string; archived_at: string | null }>("obj_forward", {
         from: child,
         method: "obj_get",
@@ -1244,8 +1261,11 @@ export function startBridge(options: BridgeOptions): Bridge {
       core.objGrantConfirmed(job)
     } catch (error) {
       if (!linked()) return
-      if (!core.objGrantActive(job) || (error instanceof RelayError && !["unavailable", "rate_limited", "method_not_found"].includes(error.code)))
-        return core.objGrantDrop(job)
+      if (!core.objGrantActive(job)) return core.objGrantDrop(job)
+      if (error instanceof RelayError) {
+        if (job.spend && !["unavailable", "rate_limited", "method_not_found"].includes(error.code)) return core.objGrantDrop(job)
+        if (confirming && error.code === "not_found" && !error.message.startsWith("no endpoint ")) return core.objGrantDrop(job)
+      }
       core.objGrantRetry(job, grantRetry, error instanceof RelayError ? error.retryAfterS : undefined)
     }
   }
@@ -1275,7 +1295,14 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   function renamed(endpoint: string, was: string) {
-    if (!ready) return
+    if (!ready) {
+      if (known.has(was) && account && grantLink.target) {
+        offlineRenames ??= { account, target: grantLink.target, handles: {} }
+        offlineRenames.handles[endpoint] ??= was
+        core.objState(renameKey, JSON.stringify(offlineRenames))
+      }
+      return
+    }
     let view: EndpointView
     try {
       view = core.whoami(endpoint)

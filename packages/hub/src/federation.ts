@@ -892,8 +892,8 @@ export class FederatedCore extends RelayCore {
   grantObjective(value: unknown): { item?: string; kind?: "issue" | "project"; brief?: string } {
     const text = this.objectiveParam(value)
     if (!text || text === "false") throw new RelayError("invalid_params", "a grant mapping requires an objective")
-    const objective = value as { item?: string; kind?: "issue" | "project"; brief?: string }
-    const item = objective.item?.trim()
+    const objective = JSON.parse(text) as { item?: string; kind?: "issue" | "project"; brief?: string }
+    const { item } = objective
     if (item?.includes("/") && !item.startsWith(`${this.user}/`)) throw new RelayError("invalid_params", "the objective must belong to this account")
     return objective
   }
