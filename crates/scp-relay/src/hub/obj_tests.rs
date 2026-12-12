@@ -705,6 +705,98 @@ async fn a_request_past_the_tree_rate_pauses_the_tree_and_tells_the_human() {
 }
 
 #[tokio::test]
+async fn routed_messages_stay_with_the_sending_tree() {
+    check_sending_tree("sqlite::memory:").await;
+    let Ok(url) = std::env::var("SCP_RELAY_TEST_PG") else {
+        return;
+    };
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let name = format!("scp_tree_{:016x}", rand::random::<u64>());
+    let mut url = reqwest::Url::parse(&url).unwrap();
+    url.set_path(&name);
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move { check_sending_tree(url.as_str()).await });
+    let result = task.await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    result.unwrap();
+}
+
+async fn check_sending_tree(url: &str) {
+    use super::tests::view;
+    let mut limits = crate::http::Limits::default();
+    limits.apply("treePerHour=1").unwrap();
+    let (hub, g) = fixture_at(url, limits, None).await;
+    let (account, id, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let mut local = account.lock().await;
+    let bridge = local.connections[&id].clone();
+    let home = local.obj_home().await.unwrap();
+    let host: &dyn scp_objectives::engine::ObjHost = home.host.as_ref();
+    let placement = |parent: &str| {
+        let mut child = view("worker");
+        child["parent_ep"] = json!(parent);
+        child["depth"] = json!(1);
+        json!({"endpoints":[view("first"),view("second"),view("third"),child]})
+    };
+    let send = json!({"to":"laptop/impl","body":"hello"});
+    local.mirror(&bridge, &placement("first")).await.unwrap();
+    let rows = local.endpoints().await.unwrap();
+    let find = |name: &str| rows.iter().find(|r| r.handle == name).unwrap();
+    let (worker, target) = (find("worker"), find("impl"));
+    assert_eq!(fields(worker)["tree"], "first");
+    local
+        .send_message(&bridge, &worker.id, &send, 0, false)
+        .await
+        .unwrap();
+
+    local.mirror(&bridge, &placement("second")).await.unwrap();
+    home.host.refresh(local.all_endpoints().await.unwrap());
+    let message = host.request(wake(worker, target)).await.unwrap();
+    local.obj_flush().await;
+    let stored = hub.store.message(&g.user_id, &message).await.unwrap();
+    assert!(stored.is_some());
+
+    local.mirror(&bridge, &placement("third")).await.unwrap();
+    home.host.refresh(local.all_endpoints().await.unwrap());
+    local
+        .send_message(&bridge, &worker.id, &send, 0, false)
+        .await
+        .unwrap();
+    let first = host.request(wake(find("first"), target)).await.unwrap_err();
+    assert_eq!(first.code.as_str(), "loop_guard");
+    assert!(first.message.contains("sent too many messages"));
+    let second = local
+        .send_message(&bridge, &find("second").id, &send, 0, false)
+        .await
+        .unwrap_err();
+    assert_eq!(second.message, "tree rate limit");
+
+    let after = crate::now_ms() + 3_600_000;
+    for root in ["first", "second"] {
+        local
+            .send_guards(
+                find(root),
+                std::slice::from_ref(target),
+                "fresh",
+                None,
+                "message",
+                after,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_purged_side_chat_takes_its_messages_and_deliveries_with_it() {
     let (hub, g) = fixture().await;
     let (account, home, a, b) = two_agents(&hub, &g).await;
