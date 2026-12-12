@@ -694,6 +694,71 @@ async fn seeded_launch(core: &Core) -> scp_objectives::engine::ObjChatLaunch {
 }
 
 #[tokio::test]
+async fn the_launcher_does_not_inherit_remote_peek_consent() {
+    let (_dir, mut core) = core().await;
+    core.obj.chat_command = Some(vec!["swarm".into(), "obj-chat".into()]);
+    let launcher = core.obj.chat_launcher().expect("launcher");
+    let mut envs = launcher.as_std().get_envs();
+    let key = "SCP_OBJ_CHAT_REMOTE_PEEK";
+    assert!(envs.any(|(k, v)| k == key && v.is_none()));
+}
+
+#[tokio::test]
+async fn a_provider_frame_needs_consent_to_launch_with_local_peek() {
+    use super::external::{Event, External};
+
+    for consent in [false, true] {
+        let (dir, mut core) = core().await;
+        let launch = seeded_launch(&core).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET harness_session = NULL WHERE id = 'ep_a'",
+                &[],
+            )
+            .await
+            .unwrap();
+        core.obj.remote_peek = consent;
+        let script = r#"cat > "$SCP_DIR/in""#;
+        core.obj.chat_command = Some(vec!["sh".into(), "-c".into(), script.into()]);
+        let external = Arc::new(External::new(fake(), None));
+        let frame = serde_json::from_value(json!({
+            "type": "chat_start",
+            "chat": launch.chat,
+            "source": launch.source,
+            "endpoint": launch.endpoint,
+            "mode": launch.mode,
+            "seed": launch.seed,
+            "item": launch.item,
+            "at_seq": launch.at_seq,
+            "token": launch.token,
+        }))
+        .expect("frame");
+        assert!(
+            external
+                .process(&mut core, Event::Frame(0, Box::new(frame)))
+                .await
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !super::locked(&core.obj.chats).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("launcher exit");
+        let input = std::fs::read_to_string(dir.join("in")).expect("stdin");
+        let line: Value = serde_json::from_str(&input).expect("json");
+        assert_eq!(line["chat"], launch.chat);
+        if consent {
+            assert_eq!(line["peek_digest"]["at_seq"], launch.at_seq);
+            let turns = line["peek_digest"]["turns"].as_array().unwrap();
+            assert_eq!(turns[4]["text"], format!("{}...", "x".repeat(596)));
+        } else {
+            assert!(line.get("peek_digest").is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_launcher_gets_the_chat_on_stdin_and_its_exit_is_reported() {
     let (dir, mut core) = core().await;
     let launch = seeded_launch(&core).await;
@@ -816,13 +881,19 @@ async fn a_side_chat_omits_peek_on_missing_evidence_refusal_or_a_failed_audit() 
         "peek = 'local', reset_at = 1001",
     ] {
         core.store
-            .all(&format!("UPDATE endpoints SET {set} WHERE id = 'ep_a'"), &[])
+            .all(
+                &format!("UPDATE endpoints SET {set} WHERE id = 'ep_a'"),
+                &[],
+            )
             .await
             .unwrap();
         assert!(core.chat_digest(&launch, Local).await.is_none());
     }
     core.store
-        .all("UPDATE endpoints SET reset_at = NULL WHERE id = 'ep_a'", &[])
+        .all(
+            "UPDATE endpoints SET reset_at = NULL WHERE id = 'ep_a'",
+            &[],
+        )
         .await
         .unwrap();
     core.store

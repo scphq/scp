@@ -31,7 +31,7 @@ Variables marked "binding" are fixed by SPEC Appendix E; the others are this imp
 | `SCP_CHANNELS` | Turns on channel push in the MCP server. |
 | `SCP_RUNNERS_FILE` | Overrides the path of `runners.json`. |
 | `SCP_MACHINE_WAKE_SECRET` | Default variable holding a machine waker's secret. |
-| `SCP_OBJ_CHAT_REMOTE_PEEK` | Set to `1` in the broker's environment to allow a seeded side chat started by a hub or external provider to use the local peek digest (off by default). Peek must be on and the local human without a terminal must be allowed to read it. The launcher receives the digest only on stdin. The harness can retain the prompt in its local logs or expose it in process arguments, and its reply can reveal the history to the person asking. |
+| `SCP_OBJ_CHAT_REMOTE_PEEK` | Set to `1` in the broker's environment to allow a seeded side chat started by a hub or external provider to use the local peek digest (off by default). Peek must be on and the local human without a terminal must be allowed to read it. The broker strips this setting from the side-chat launcher's environment, and the launcher strips it from the harness's environment. The launcher receives the digest only on stdin. The harness can retain the prompt in its local logs or expose it in process arguments, and its reply can reveal the history to the person asking. |
 | `SCP_WAKE_*` | The wake request, in a waker's environment. |
 | `SCP_WAKE_TICKET` | Also in a shim's environment: the `kwt_` wake ticket a reviving waker handed the session, which the shim's first claim carries (`ticket`, SPEC section 6.4 rule 6). |
 | `SCP_CODEX_THREAD` | The thread `swarm codex --resume` opens, for its shim's claim (`harness_session`). |

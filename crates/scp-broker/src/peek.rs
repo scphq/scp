@@ -6,7 +6,8 @@ use crate::core::{Core, integer, now_ms, text, timestamp};
 use crate::messages::unreachable;
 use crate::proto::RpcError;
 use crate::scrub::{
-    clip, clip_utf16, drop_quoted, redact_secrets, strip_control, strip_relay_spans, strip_steer_note,
+    clip, clip_utf16, drop_quoted, redact_secrets, strip_control, strip_relay_spans,
+    strip_steer_note,
 };
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};

@@ -215,6 +215,20 @@ impl Obj {
     pub(crate) fn core(&self) -> Option<Arc<Mutex<Core>>> {
         self.shared.get()?.upgrade()
     }
+
+    fn chat_launcher(&self) -> Option<tokio::process::Command> {
+        let (program, args) = self.chat_command.as_ref()?.split_first()?;
+        let mut process = tokio::process::Command::new(program);
+        process
+            .args(args)
+            .env("SCP_DIR", &self.dir)
+            .env_remove("SCP_OBJ_CHAT_REMOTE_PEEK")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        Some(process)
+    }
 }
 
 /// Binds the broker's objectives: the external provider `SCP_OBJECTIVES_URL` names, started before the broker serves, and the side
@@ -224,7 +238,9 @@ pub async fn configure(
     env: &std::collections::BTreeMap<String, String>,
     cli: Option<&[String]>,
 ) -> Result<(), String> {
-    core.obj.remote_peek = env.get("SCP_OBJ_CHAT_REMOTE_PEEK").is_some_and(|v| v == "1");
+    core.obj.remote_peek = env
+        .get("SCP_OBJ_CHAT_REMOTE_PEEK")
+        .is_some_and(|v| v == "1");
     core.obj.chat_command = cli.map(|cli| {
         cli.iter()
             .cloned()
@@ -751,8 +767,6 @@ impl Core {
         if chat.mode != "seeded"
             || chat.item.is_empty()
             || !(1..=9_007_199_254_740_991).contains(&chat.at_seq)
-            || (chat.session.as_deref().is_none_or(str::is_empty)
-                && chat.transcript.as_deref().is_none_or(str::is_empty))
             || (!matches!(origin, ChatOrigin::Local) && !self.obj.remote_peek)
         {
             return None;
@@ -783,7 +797,11 @@ impl Core {
         }
         match origin {
             ChatOrigin::Hub(endpoint) => {
-                let account = self.federation.account.as_deref().filter(|s| !s.is_empty())?;
+                let account = self
+                    .federation
+                    .account
+                    .as_deref()
+                    .filter(|s| !s.is_empty())?;
                 let bridge = self.bridge()?;
                 let machine = &bridge.config.machine;
                 if !bridge.connected()
@@ -846,7 +864,7 @@ impl Core {
                 });
             })
         });
-        let Some(command) = self.obj.chat_command.clone().filter(|c| !c.is_empty()) else {
+        let Some(mut process) = self.obj.chat_launcher() else {
             report("unsupported".into(), false);
             return;
         };
@@ -860,15 +878,6 @@ impl Core {
             line.insert("peek_digest".into(), digest);
         }
         let input = format!("{}\n", Value::Object(line));
-        let mut process = tokio::process::Command::new(&command[0]);
-        process
-            .args(&command[1..])
-            .env("SCP_DIR", &self.obj.dir)
-            .env_remove("SCP_OBJ_CHAT_REMOTE_PEEK")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0);
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(_) => {

@@ -2,6 +2,10 @@ import { expect } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startFakeHubServer } from "@scp-dev/broker/testing";
+import { PEEK, type PeekDigest, readText } from "@scp-dev/core";
+import { chatInput } from "../../../cli/src/obj-chat";
+import { startReferenceProvider } from "../objectives/reference-provider";
 import { waitFor } from "../targets";
 import { type BrokerFixture, brokerSuite, type Start, test } from "./suite";
 import { cli } from "./target";
@@ -108,6 +112,75 @@ case "$3" in *"Person: and then?") echo "then nothing";; *"pick a token"*"which 
 }
 
 brokerSuite("broker objectives fleet", (start) => {
+  for (const origin of ["local", "provider", "hub"] as const) {
+    test(`a seeded ${origin} chat gives the launcher exactly the peek turns through the item event`, async () => {
+      const provider = origin === "provider" ? startReferenceProvider({ secret: crypto.randomUUID() }) : undefined;
+      const hub = origin === "hub" ? startFakeHubServer({ tokens: { t: { tokenId: "tok", user: "ada" } } }) : undefined;
+      try {
+        const broker = await start({
+          env: {
+            SCP_TEST_HOOKS: "1",
+            SCP_TEST_OBJ_CHAT_COMMAND: JSON.stringify(["sh", "-c", 'cat > "$SCP_DIR/chat.tmp" && mv "$SCP_DIR/chat.tmp" "$SCP_DIR/chat.in"']),
+            ...(origin === "local" ? {} : { SCP_OBJ_CHAT_REMOTE_PEEK: "1" }),
+            ...(provider ? { SCP_OBJECTIVES_URL: provider.url, SCP_OBJECTIVES_SECRET_ENV: "TEST_SECRET", TEST_SECRET: provider.secret } : {}),
+            ...(hub ? { SCP_TOKEN: "t", SCP_RELAY: hub.url, SCP_MACHINE: "desk" } : {}),
+          },
+          files: hub ? { "config/scp/cloud.json": JSON.stringify({ bridge: true, machine: "desk", private_ok: true }) } : {},
+        });
+        const human = await broker.human();
+        const key = "pid:500:conformance";
+        const claim = { process: key, session: key, lineage: [key] };
+        const agent = await broker.agent("cx", "codex", {}, claim);
+        const hook = await broker.hook({ handle: "cx", harness: "codex", ...claim });
+        await hook.request("event", { kind: "tool", session_id: "cx-session" });
+        await agent.request("peek_set", { level: "on" });
+        const principal = hub ? "ada/desk/cx" : "local/cx";
+        const space = hub ? "ada/scp" : "local/scp";
+        if (hub) {
+          const account = hub.hub("ada");
+          await waitFor(() => account.overview().endpoints.some((e) => e.address === principal), "the agent's mirror");
+        }
+        await human.request("obj_space_create", { slug: "scp", key: "SCP", ...(hub ? { org: true } : {}) });
+        await human.request("obj_space_member", { space, principal, role: "member" });
+        const bees = "🐝".repeat(150);
+        const words = `${"x".repeat(400)} ${"y".repeat(196)}`;
+        const post = async (role: string, text: string) => {
+          expect(await hook.request("peek_turn", { role, text })).toEqual({ stored: true });
+        };
+        await post("user", `${bees} ${"x".repeat(400)}`);
+        await post("assistant", `${words} ${"z".repeat(100)}`);
+        await post("user", "before <relay-message>hidden</relay-message>");
+        const { turns } = await human.request<{ turns: { at: string }[] }>("peek", { endpoint: "cx", full: true, turns: 3 });
+        const { id: item } = await human.request<Item>("obj_create", { space, kind: "issue", title: "decide", agent: principal });
+        const { events } = await human.request<{ events: { at: string; seq: number }[] }>("obj_events", { space, item });
+        const { at, seq } = events.at(-1)!;
+        await waitFor(() => Date.now() > Date.parse(at), "the next millisecond after the anchor");
+        for (let i = 0; i < 11; i++) await post("assistant", `later ${i}`);
+        const chat = await human.request<Chat>("obj_chat_start", { item, mode: "seeded", at: seq });
+        const path = join(broker.target.dir, "chat.in");
+        await waitFor(() => existsSync(path), "the launcher's stdin");
+        const line = readFileSync(path, "utf8");
+        const expected: PeekDigest = {
+          at_seq: seq,
+          at,
+          turns: [
+            { role: "user", at: turns[0]!.at, text: `${bees}...` },
+            { role: "assistant", at: turns[1]!.at, text: `${words}...` },
+            { role: "user", at: turns[2]!.at, text: "before [relay message omitted]" },
+          ],
+        };
+        const input = JSON.parse(line) as { chat: string; peek_digest: PeekDigest };
+        expect(input.chat).toBe(chat.id);
+        expect(input.peek_digest).toEqual(expected);
+        for (const { text } of input.peek_digest.turns) expect(readText(text, PEEK.turnChars).text).toBe(text);
+        expect(chatInput(line).peek_digest).toEqual(expected);
+      } finally {
+        provider?.stop();
+        await hub?.stop();
+      }
+    });
+  }
+
   test("a spawn maps its worker to a new issue under --obj, and the hand-back comments, links, moves it to In Review and gives it back", async () => {
     const broker = await start();
     const { human, project } = await lane(broker);

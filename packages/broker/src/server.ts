@@ -418,6 +418,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   let bound: BigIntStats | undefined
   let direct = false
   const remotePeek = (options.env ?? process.env).SCP_OBJ_CHAT_REMOTE_PEEK === "1"
+  const chatCommand = testChatCommand(options.env ?? process.env) ?? options.objChatCommand
   try {
     const socketDir = privateDir(dirname(socket))
     for (const entry of readdirSync(socketDir, { withFileTypes: true })) {
@@ -2583,7 +2584,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   type ChatOrigin = "local" | { hub: unknown } | { provider: unknown }
 
   function chatDigest(chat: Launch, origin: ChatOrigin) {
-    if (chat.mode !== "seeded" || (!chat.session && !chat.transcript) || (origin !== "local" && !remotePeek)) return
+    if (chat.mode !== "seeded" || (origin !== "local" && !remotePeek)) return
     try {
       const anchor = peekAnchor(chat.seed, chat.item, chat.at_seq)
       const principal = anchor?.principal
@@ -2613,7 +2614,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     report: (reason: string, clean: boolean) => void = (reason, clean) => core.objectives.chatFailed(chat.chat, reason, clean),
   ): void {
     if (objChats.has(chat.chat)) return
-    const command = options.objChatCommand
+    const command = chatCommand
     if (!command?.length) {
       report("unsupported", false)
       return
@@ -3010,12 +3011,23 @@ type Compact<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] }
   [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined>
 }
 
-/** `fields` without the ones that are undefined, for the optional parameters the core takes */
 /** a test hook's value, read only while `SCP_TEST_HOOKS=1`, so a production variable never sets one */
 function testHook(env: Record<string, string | undefined>, name: string): string | undefined {
   return env.SCP_TEST_HOOKS === "1" ? env[name] : undefined
 }
 
+function testChatCommand(env: Record<string, string | undefined>): string[] | undefined {
+  const raw = testHook(env, "SCP_TEST_OBJ_CHAT_COMMAND")
+  if (!raw) return
+  try {
+    const command: unknown = JSON.parse(raw)
+    if (Array.isArray(command) && command.every((arg) => typeof arg === "string")) return command
+  } catch {
+    return
+  }
+}
+
+/** `fields` without the ones that are undefined, for the optional parameters the core takes */
 function compact<T extends object>(fields: T): Compact<T> {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as Compact<T>
 }
