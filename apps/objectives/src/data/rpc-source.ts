@@ -52,6 +52,7 @@ const PAGE = 200;
 const EVENT_PAGE = 500;
 const POLL_MS = 5000;
 const RETRY_MAX_MS = 30_000;
+const RESYNC_AFTER = 5;
 /** how often an open stream's client checks which spaces it still sees: the stream carries no event for a space the caller lost */
 const SPACES_MS = 60_000;
 
@@ -299,7 +300,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   const states = new Map<string, StateView>();
   /** each space's last applied event */
   const seqs = new Map<string, number>();
-  /** A missing item has no wire version. Remove through its last known version so a newer view can restore it. */
+  /** A missing item has no wire version. Remove through its last known version. */
   const versions = new Map<Id, number>();
   const remember = (v: ItemView) => {
     if (v.version > (versions.get(v.id) ?? -1)) versions.set(v.id, v.version);
@@ -405,23 +406,6 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
     return (await drain<T>("obj_records", { type, limit: pageMax, ...extra }, "records")).list;
   }
 
-  /** one record type for many items, first pages batched, later pages followed */
-  async function perItem<T>(type: string, ids: Id[], key: "item" | "project"): Promise<T[]> {
-    if (!ids.length) return [];
-    const first = await Promise.all(
-      ids.map((id) => client.call<{ records: T[]; cursor: string | null; principals?: Principals }>("obj_records", { type, [key]: id, limit: pageMax })),
-    );
-    const out: T[] = [];
-    await Promise.all(
-      first.map(async (page, k) => {
-        absorb(page.principals);
-        out.push(...page.records);
-        if (page.cursor) out.push(...(await drain<T>("obj_records", { type, [key]: ids[k], cursor: page.cursor, limit: pageMax }, "records")).list);
-      }),
-    );
-    return out;
-  }
-
   /** each space's cycles; a server without cycles loses the capability */
   function cyclesOf(list: SpaceView[]): Promise<Cycle[]> {
     return Promise.all(
@@ -438,20 +422,22 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   }
 
   /** the milestones of projects and the status updates of projects and initiatives */
-  async function projectRecords(projects: Project[], initiatives: Initiative[]): Promise<{ milestones: Milestone[]; updates: StatusUpdate[] }> {
+  async function projectRecords(
+    projects: Project[],
+    initiatives: Initiative[],
+    recovering?: Id,
+  ): Promise<{ milestones: Milestone[]; updates: StatusUpdate[] }> {
     const [milestones, updates] = await Promise.all([
-      perItem<MilestoneView>(
-        "milestone",
-        projects.map((p) => p.id),
-        "project",
-      ),
-      perItem<UpdateView>(
-        "update",
-        [...projects, ...initiatives].map((p) => p.id),
-        "item",
+      Promise.all(projects.map((p) => records<MilestoneView>("milestone", { project: p.id }))),
+      Promise.all(
+        [...projects, ...initiatives].map((p) => {
+          const read = records<UpdateView>("update", { item: p.id });
+          // The same unavailable status history may have blocked the posted event.
+          return p.spaceId === recovering ? read.catch(() => []) : read;
+        }),
       ),
     ]);
-    return { milestones: milestones.map(milestoneOf), updates: updates.map(updateOf) };
+    return { milestones: milestones.flat().map(milestoneOf), updates: updates.flat().map(updateOf) };
   }
 
   /** fills in who blocks each blocked issue, from its relation records */
@@ -498,21 +484,21 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
 
   let reconciling: Promise<unknown> = Promise.resolve();
   /** one reconciliation at a time, so an older read never answers after a newer one */
-  function reconcile(force: boolean): Promise<Delta | null> {
-    const run = reconciling.then(() => reconcileNow(force));
+  function reconcile(force: boolean, resync?: string): Promise<Delta | null> {
+    const run = reconciling.then(() => reconcileNow(force, resync));
     reconciling = run.catch(() => {});
     return run;
   }
 
   /**
    * brings the visible spaces up to date: spaces the caller gained have their items paged in and
-   * their events followed, spaces it lost leave. Without `force`, an unchanged space list answers null.
+   * their events followed, spaces it lost leave. A resync replaces one space's snapshot and cursor.
    */
-  async function reconcileNow(force: boolean): Promise<Delta | null> {
+  async function reconcileNow(force: boolean, resync?: string): Promise<Delta | null> {
     if (!loaded) return null;
     const r = await client.call<{ spaces: SpaceView[]; principals: Principals }>("obj_spaces");
     absorb(r.principals);
-    const fresh = r.spaces.filter((s) => !snapped.has(s.address));
+    const fresh = r.spaces.filter((s) => s.address === resync || !snapped.has(s.address));
     const gone = [...new Set([...seqs.keys(), ...snapped])].filter((a) => !r.spaces.some((s) => s.address === a));
     if (!force && !fresh.length && !gone.length) return null;
     for (const a of gone) {
@@ -529,10 +515,14 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
     const [{ issues }, cycles, { milestones, updates }] = await Promise.all([
       withBlockers({ issues: parts.issues }),
       cyclesOf(fresh),
-      projectRecords(parts.projects, parts.initiatives),
+      projectRecords(parts.projects, parts.initiatives, resync ? sid(resync) : undefined),
     ]);
     const [views, labels] = [await viewsOf(r.spaces), await labelsOf(r.spaces)];
-    for (const s of fresh) snapped.add(s.address);
+    for (const s of fresh) {
+      snapped.add(s.address);
+      // Keep the last applied cursor until the replacement snapshot succeeds.
+      if (s.address === resync) seqs.set(s.address, s.seq);
+    }
     return {
       issues,
       spaces: r.spaces.map(spaceOf),
@@ -957,7 +947,17 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       let polling = false;
       let stopped = false;
       type Frame = Extract<ObjStreamEvent, { type: "obj" }>;
-      const frame = async (e: Frame) => {
+      /** One writer per space. A reconnect requests a read even if a frame is already in flight. */
+      type Work = {
+        through: number;
+        frames: Map<number, Frame>;
+        catchUp: boolean;
+        failures: number;
+        running: boolean;
+        timer?: ReturnType<typeof setTimeout>;
+      };
+      const pending = new Map<string, Work>();
+      const frame = async (e: Frame, work: Work) => {
         const id = e.item?.id ?? e.event.item;
         if (id) {
           const views = e.item
@@ -980,12 +980,10 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
         }
         if (stopped || seqs.get(e.space) !== e.seq - 1) return;
         seqs.set(e.space, e.seq);
+        work.failures = 0;
         clearTimeout(decisionTimer);
         decisionTimer = setTimeout(() => listener({ kind: "decisions" }), 300);
       };
-      /** One writer per space. A poll reads one page. A stream catches up through its highest observed seq. */
-      type Work = { through: number; frames: Map<number, Frame>; delay: number; timer?: ReturnType<typeof setTimeout> };
-      const pending = new Map<string, Work>();
       const replay = async (space: string, after: number, work: Work) => {
         let r: { events: EventView[]; principals: Principals };
         try {
@@ -997,49 +995,64 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
           return;
         }
         absorb(r.principals);
-        if (work.through) work.through = Math.max(work.through, r.events.at(-1)?.seq ?? 0);
+        if (opened) {
+          work.through = Math.max(work.through, r.events.at(-1)?.seq ?? 0);
+          if (r.events.length === EVENT_PAGE) work.catchUp = true;
+        }
         for (const event of r.events) {
           if (stopped || seqs.get(space) !== event.seq - 1) return;
-          await frame({ type: "obj", at: event.at, space, seq: event.seq, event });
+          await frame({ type: "obj", at: event.at, space, seq: event.seq, event }, work);
         }
       };
       const run = async (space: string, work: Work) => {
-        try {
-          do {
-            const after = seqs.get(space);
-            if (stopped || after === undefined) break;
+        work.running = true;
+        while (!stopped) {
+          const after = seqs.get(space);
+          if (after === undefined || (!work.catchUp && after >= work.through)) break;
+          try {
+            if (work.failures >= RESYNC_AFTER) {
+              const d = await reconcile(false, space);
+              if (!stopped && d) listener({ kind: "delta", delta: d });
+              work.failures = 0;
+              continue;
+            }
             const next = work.frames.get(after + 1);
             if (next) {
               work.frames.delete(next.seq);
-              await frame(next);
+              await frame(next, work);
             } else {
+              work.catchUp = false;
               await replay(space, after, work);
-              if (seqs.get(space) === after) break;
             }
-          } while ((seqs.get(space) ?? 0) < work.through);
-        } catch {
-          // A poll retries on its next tick. A stream must retry even if no more frames arrive.
-        }
-        const applied = seqs.get(space);
-        if (stopped || applied === undefined || applied >= work.through) {
-          pending.delete(space);
+            if (seqs.get(space) !== after || after >= work.through || work.frames.has(after + 1)) continue;
+          } catch {
+            // A failed read and an empty page before a known frame both leave a gap.
+          }
+          if (stopped || !seqs.has(space)) break;
+          work.frames.clear();
+          work.catchUp = true;
+          if (++work.failures === RESYNC_AFTER) continue;
+          work.running = false;
+          if (poll) return;
+          const delay = Math.min((opts.pollMs ?? POLL_MS) * 2 ** (work.failures - 1), RETRY_MAX_MS);
+          work.timer = setTimeout(() => {
+            delete work.timer;
+            void run(space, work);
+          }, delay);
           return;
         }
-        work.frames.clear();
-        work.timer = setTimeout(() => void run(space, work), work.delay);
-        work.delay = Math.min(work.delay * 2, RETRY_MAX_MS);
+        pending.delete(space);
       };
       const follow = (space: string, e?: Frame) => {
         if (stopped) return;
         if (e && !seqs.has(space)) seqs.set(space, e.seq - 1);
         if (e && e.seq <= seqs.get(space)!) return;
-        const current = pending.get(space);
-        const work: Work = current ?? { through: 0, frames: new Map(), delay: opts.pollMs ?? POLL_MS };
+        const work: Work = pending.get(space) ?? { through: 0, frames: new Map(), catchUp: false, failures: 0, running: false };
         if (e) {
           work.through = Math.max(work.through, e.seq);
           if (!work.timer && work.frames.size < EVENT_PAGE) work.frames.set(e.seq, e);
-        }
-        if (current) return;
+        } else work.catchUp = true;
+        if (work.running || work.timer) return;
         pending.set(space, work);
         return run(space, work);
       };
@@ -1067,6 +1080,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       const off = t.events(async (e) => {
         if (stopped) return;
         if (e.type === "open") {
+          const reconnect = opened;
           opened = true;
           clearInterval(poll);
           poll = undefined;
@@ -1078,6 +1092,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
             );
           }, opts.spacesMs ?? SPACES_MS);
           listener({ kind: "status", open: true });
+          if (reconnect) await Promise.all([...seqs.keys()].map((space) => follow(space)));
           return;
         }
         if (e.type === "closed") {

@@ -935,13 +935,177 @@ describe("pluggable review fixes", () => {
       expect(store.index.issue.get(other.id)?.title).toBe("another space");
       expect(store.index.issue.get(first)?.title).toBe("retried");
       expect(store.index.issue.get(second)?.title).toBe("during replay");
-      expect(cursors).toEqual([after, after, after + 1]);
+      expect(cursors).toEqual([after, after]);
+    } finally {
+      store.stop();
+    }
+  });
+
+  test("a reconnect catches up a quiet space from its last applied sequence", async () => {
+    const server = new MockServer();
+    const space = server.db.spaces[0]!;
+    const after = space.seq;
+    const cursors: unknown[] = [];
+    let send!: Parameters<MockServer["events"]>[0];
+    const transport = wrap(
+      server,
+      (calls, real) => {
+        for (const c of calls) if (c.method === "obj_events" && c.params.space === space.address) cursors.push(c.params.after);
+        return real(calls);
+      },
+      (listener) => {
+        send = listener;
+        return () => {};
+      },
+    );
+    const source = createRpcSource(transport);
+    const issue = (await source.load()).issues.find((i) => i.spaceId === space.id)!;
+    const titles: string[] = [];
+    const off = source.subscribe((e) => {
+      if (e.kind === "delta") for (const i of e.delta.issues ?? []) if (i.id === issue.id) titles.push(i.title);
+    });
+    try {
+      await send({ type: "open" });
+      await send({ type: "closed" });
+      await call(server, "obj_update", { item: issue.id, set: { title: "offline change" } });
+      await send({ type: "open" });
+      expect(cursors).toEqual([after]);
+      expect(titles).toEqual(["offline change"]);
+    } finally {
+      off();
+    }
+  });
+
+  test("a fresh space snapshot restores an unchanged item after not_found", async () => {
+    const server = new MockServer();
+    let missing = "";
+    const transport = wrap(
+      server,
+      async (calls, real) => {
+        const out = await real(calls);
+        for (const [k, c] of calls.entries()) {
+          if (c.method === "obj_get" && c.params.item === missing) out[k] = { error: { code: -32004, message: "Not found." } };
+        }
+        return out;
+      },
+      withoutSnapshots(server),
+    );
+    const store = new Store(createRpcSource(transport));
+    await store.start();
+    try {
+      const space = server.db.spaces[0]!;
+      const issue = store.index.ws.issues.find((i) => i.spaceId === space.id)!;
+      missing = issue.id;
+      await call(server, "obj_put", { type: "comment", item: issue.id, body: "same version" });
+      for (let k = 0; k < 100 && store.index.issue.has(issue.id); k++) await Bun.sleep(5);
+      expect(store.index.issue.has(issue.id)).toBe(false);
+      store.apply({ issues: [issue] });
+      expect(store.index.issue.has(issue.id)).toBe(false);
+      server.db.spaces.shift();
+      const other = server.db.spaces[0]!.address;
+      const visible = () => store.index.ws.spaces.some((s) => s.id === space.id);
+      await call(server, "obj_put", { type: "label", space: other, name: "lost" });
+      for (let k = 0; k < 100 && visible(); k++) await Bun.sleep(5);
+      expect(visible()).toBe(false);
+      missing = "";
+      server.db.spaces.push(space);
+      await call(server, "obj_put", { type: "label", space: other, name: "regained" });
+      for (let k = 0; k < 100 && !visible(); k++) await Bun.sleep(5);
+      expect(visible()).toBe(true);
+      expect(store.index.issue.get(issue.id)?.version).toBe(issue.version);
+    } finally {
+      store.stop();
+    }
+  });
+
+  test("a project with unavailable status updates cannot block the recovery snapshot", async () => {
+    const server = new MockServer();
+    let project = "";
+    let attempts = 0;
+    const transport = wrap(server, async (calls, real) => {
+      const out = await real(calls);
+      for (const [k, c] of calls.entries()) {
+        if (c.method !== "obj_records" || c.params.type !== "update" || c.params.item !== project) continue;
+        attempts++;
+        out[k] = { error: { code: -32603, message: "unavailable" } };
+      }
+      return out;
+    });
+    const store = new Store(createRpcSource(transport, { pollMs: 2 }));
+    await store.start();
+    try {
+      const p = store.index.ws.projects[0]!;
+      project = p.id;
+      const issue = store.index.ws.issues.find((i) => i.spaceId === p.spaceId)!;
+      await call(server, "obj_put", { type: "update", item: project, health: "off_track", body: "slipping" });
+      await call(server, "obj_update", { item: issue.id, set: { title: "past the post" } });
+      for (let k = 0; k < 100 && store.index.issue.get(issue.id)?.title !== "past the post"; k++) await Bun.sleep(5);
+      expect(store.index.issue.get(issue.id)?.title).toBe("past the post");
+      expect(attempts).toBe(6);
     } finally {
       store.stop();
     }
   });
 
   for (const local of [false, true]) {
+    test(`a persistent lookup failure triggers a fresh snapshot on the ${local ? "local poll" : "hub stream"}`, async () => {
+      const server = new MockServer();
+      const space = server.db.spaces[0]!;
+      let broken = "";
+      let attempts = 0;
+      let failSnapshot = true;
+      let skip = false;
+      const cursors: unknown[] = [];
+      const transport = wrap(
+        server,
+        async (calls, real) => {
+          const out = await real(calls);
+          for (const [k, c] of calls.entries()) {
+            if (c.method === "obj_events" && c.params.space === space.address) cursors.push(c.params.after);
+            if (c.method === "obj_get" && c.params.item === broken) {
+              attempts++;
+              out[k] = { error: { code: -32603, message: "unavailable" } };
+            }
+            if (attempts && failSnapshot && c.method === "obj_items" && c.params.space === space.address) {
+              failSnapshot = false;
+              out[k] = { error: { code: -32603, message: "snapshot unavailable" } };
+            }
+          }
+          return out;
+        },
+        (listener) => {
+          if (!local) return withoutSnapshots(server)((e) => !skip && listener(e));
+          queueMicrotask(() => listener({ type: "closed" }));
+          return () => {};
+        },
+      );
+      const store = new Store(createRpcSource(transport, { pollMs: 2 }));
+      await store.start();
+      try {
+        const issues = store.index.ws.issues.filter((i) => i.spaceId === space.id);
+        broken = issues[0]!.id;
+        const other = issues[1]!.id;
+        await call(server, "obj_update", { item: broken, set: { title: "from snapshot" } });
+        await call(server, "obj_update", { item: other, set: { title: "behind failure" } });
+        for (let k = 0; k < 200 && store.index.issue.get(other)?.title !== "behind failure"; k++) await Bun.sleep(5);
+        expect(store.index.issue.get(other)?.title).toBe("behind failure");
+        expect(store.index.issue.get(broken)?.title).toBe("from snapshot");
+        expect(attempts).toBe(5);
+        expect(failSnapshot).toBe(false);
+        const after = space.seq;
+        skip = true;
+        await call(server, "obj_update", { item: other, set: { title: "after snapshot" } });
+        skip = false;
+        await call(server, "obj_update", { item: issues[2]!.id, set: { title: "next frame" } });
+        for (let k = 0; k < 100 && store.index.issue.get(other)?.title !== "after snapshot"; k++) await Bun.sleep(5);
+        expect(store.index.issue.get(other)?.title).toBe("after snapshot");
+        expect(cursors).toContain(after);
+        expect(attempts).toBe(5);
+      } finally {
+        store.stop();
+      }
+    });
+
     test(`a missing item leaves the store and does not block later events on the ${local ? "local poll" : "hub stream"}`, async () => {
       const server = new MockServer();
       let missing = "";
