@@ -849,6 +849,144 @@ describe("pluggable review fixes", () => {
     batch: (c: Parameters<MockServer["batch"]>[0]) => (batch ? batch(c, server.batch.bind(server)) : server.batch(c)),
   });
 
+  const withoutSnapshots =
+    (server: MockServer): MockServer["events"] =>
+    (listener) =>
+      server.events((e) => {
+        if (e.type !== "obj") return listener(e);
+        const { item: _drop, ...frame } = e;
+        listener(frame);
+      });
+
+  test("a later stream frame cannot skip a failed lookup in the same space", async () => {
+    const server = new MockServer();
+    const space = server.db.spaces[0]!;
+    const after = space.seq;
+    const cursors: unknown[] = [];
+    let attempts = 0;
+    let first = "";
+    const transport = wrap(
+      server,
+      async (calls, real) => {
+        const out = await real(calls);
+        for (const [k, c] of calls.entries()) {
+          if (c.method === "obj_events" && c.params.space === space.address) cursors.push(c.params.after);
+          if (c.method === "obj_get" && c.params.item === first && ++attempts === 1) out[k] = { error: { code: -32603, message: "hiccup" } };
+        }
+        return out;
+      },
+      withoutSnapshots(server),
+    );
+    const store = new Store(createRpcSource(transport, { pollMs: 10 }));
+    await store.start();
+    try {
+      const issues = store.index.ws.issues.filter((i) => i.spaceId === space.id);
+      first = issues[0]!.id;
+      const second = issues[1]!.id;
+      const titles = () => [first, second].map((id) => store.index.issue.get(id)?.title);
+      const seen: (string | undefined)[][] = [];
+      store.subscribe(() => seen.push(titles()));
+      await server.batch([
+        { method: "obj_update", params: { item: first, set: { title: "first change" } } },
+        { method: "obj_update", params: { item: second, set: { title: "second change" } } },
+      ]);
+      for (let k = 0; k < 100 && (titles()[0] !== "first change" || titles()[1] !== "second change"); k++) await Bun.sleep(5);
+      expect(titles()).toEqual(["first change", "second change"]);
+      expect(seen.some(([a, b]) => b === "second change" && a !== "first change")).toBe(false);
+      expect(cursors).toEqual([after]);
+      expect(attempts).toBe(2);
+    } finally {
+      store.stop();
+    }
+  });
+
+  test("replay retries a quiet space and catches frames arriving during a page read", async () => {
+    const server = new MockServer();
+    const space = server.db.spaces[0]!;
+    const after = space.seq;
+    const cursors: unknown[] = [];
+    let first = "";
+    let second = "";
+    let attempts = 0;
+    const transport = wrap(
+      server,
+      async (calls, real) => {
+        const out = await real(calls);
+        for (const [k, c] of calls.entries()) {
+          if (c.method === "obj_get" && c.params.item === first && ++attempts <= 2) out[k] = { error: { code: -32603, message: "hiccup" } };
+          if (c.method !== "obj_events" || c.params.space !== space.address) continue;
+          cursors.push(c.params.after);
+          if (cursors.length === 2) await call(server, "obj_update", { item: second, set: { title: "during replay" } });
+        }
+        return out;
+      },
+      withoutSnapshots(server),
+    );
+    const store = new Store(createRpcSource(transport, { pollMs: 10 }));
+    await store.start();
+    try {
+      const issues = store.index.ws.issues.filter((i) => i.spaceId === space.id);
+      first = issues[0]!.id;
+      second = issues[1]!.id;
+      const other = store.index.ws.issues.find((i) => i.spaceId !== space.id)!;
+      await call(server, "obj_update", { item: first, set: { title: "retried" } });
+      await call(server, "obj_update", { item: other.id, set: { title: "another space" } });
+      for (let k = 0; k < 100 && store.index.issue.get(second)?.title !== "during replay"; k++) await Bun.sleep(5);
+      expect(store.index.issue.get(other.id)?.title).toBe("another space");
+      expect(store.index.issue.get(first)?.title).toBe("retried");
+      expect(store.index.issue.get(second)?.title).toBe("during replay");
+      expect(cursors).toEqual([after, after, after + 1]);
+    } finally {
+      store.stop();
+    }
+  });
+
+  for (const local of [false, true]) {
+    test(`a missing item leaves the store and does not block later events on the ${local ? "local poll" : "hub stream"}`, async () => {
+      const server = new MockServer();
+      let missing = "";
+      let attempts = 0;
+      const transport = wrap(
+        server,
+        async (calls, real) => {
+          const out = await real(calls);
+          for (const [k, c] of calls.entries()) {
+            if (c.method !== "obj_get" || c.params.item !== missing) continue;
+            attempts++;
+            out[k] = { error: { code: local ? -32004 : -32000, message: "Not found.", data: local ? { error: "not_found" } : { code: "not_found" } } };
+          }
+          return out;
+        },
+        local
+          ? (listener) => {
+              queueMicrotask(() => listener({ type: "closed" }));
+              return () => {};
+            }
+          : withoutSnapshots(server),
+      );
+      const store = new Store(createRpcSource(transport, { pollMs: 10 }));
+      await store.start();
+      try {
+        const issues = store.index.ws.issues.filter((i) => i.spaceId === server.db.spaces[0]!.id);
+        missing = issues[0]!.id;
+        const other = issues[1]!.id;
+        await call(server, "obj_update", { item: missing, set: { title: "inaccessible" } });
+        await call(server, "obj_update", { item: other, set: { title: "still visible" } });
+        for (let k = 0; k < 100 && store.index.issue.get(other)?.title !== "still visible"; k++) await Bun.sleep(5);
+        expect(store.index.issue.get(other)?.title).toBe("still visible");
+        expect(store.index.issue.has(missing)).toBe(false);
+        expect(attempts).toBe(1);
+        const restored = missing;
+        missing = "";
+        await call(server, "obj_update", { item: restored, set: { title: "visible again" } });
+        for (let k = 0; k < 100 && !store.index.issue.has(restored); k++) await Bun.sleep(5);
+        expect(store.index.issue.get(restored)?.title).toBe("visible again");
+      } finally {
+        store.stop();
+      }
+    });
+  }
+
   test("a bearer sends no CSRF token and opens no cookie stream; a session route on another origin gets its cookies", async () => {
     const seen: { url: string; init: RequestInit }[] = [];
     const fake = (async (url: string, init: RequestInit) => {

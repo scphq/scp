@@ -49,7 +49,9 @@ import type {
 } from "./wire";
 
 const PAGE = 200;
+const EVENT_PAGE = 500;
 const POLL_MS = 5000;
+const RETRY_MAX_MS = 30_000;
 /** how often an open stream's client checks which spaces it still sees: the stream carries no event for a space the caller lost */
 const SPACES_MS = 60_000;
 
@@ -71,6 +73,9 @@ function unserved(e: unknown): boolean {
   if (!(e instanceof RpcFailure)) return false;
   const kind = e.error.data?.code ?? e.error.data?.error;
   return e.error.code === -32601 || kind === "method_not_found";
+}
+function notFound(e: unknown): boolean {
+  return e instanceof RpcFailure && (e.code === "not_found" || e.error.code === -32004);
 }
 const CATEGORIES = ["triage", "backlog", "unstarted", "started", "completed", "canceled"];
 
@@ -292,8 +297,13 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   let flushing = false;
   const caps = new Set<Capability>(OPTIONAL);
   const states = new Map<string, StateView>();
-  /** each space's last event seq, for catching up without a stream */
+  /** each space's last applied event */
   const seqs = new Map<string, number>();
+  /** A missing item has no wire version. Remove through its last known version so a newer view can restore it. */
+  const versions = new Map<Id, number>();
+  const remember = (v: ItemView) => {
+    if (v.version > (versions.get(v.id) ?? -1)) versions.set(v.id, v.version);
+  };
   /** the spaces whose items and records reached the store; one whose snapshot failed is loaded again on the next reconciliation */
   const snapped = new Set<string>();
   /** open side chats this page reads, by their last message seq, for catching up without a stream */
@@ -371,6 +381,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
     const projects: Project[] = [];
     const initiatives: Initiative[] = [];
     for (const i of items) {
+      remember(i);
       const s = sid(i.space);
       if (i.kind === "issue") issues.push(issueOf(i, s));
       else if (i.kind === "project") projects.push(projectOf(i, s));
@@ -512,7 +523,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       spaceIds.set(s.address, s.id);
       for (const st of s.states) states.set(`${s.address}/${st.id}`, st);
     }
-    for (const s of fresh) seqs.set(s.address, s.seq);
+    for (const s of fresh) if (!seqs.has(s.address)) seqs.set(s.address, s.seq);
     const pages = await Promise.all(fresh.flatMap((s) => CATEGORIES.map((c) => pageAll(s.address, c))));
     const parts = split(pages.flat());
     const [{ issues }, cycles, { milestones, updates }] = await Promise.all([
@@ -570,6 +581,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   const itemDelta = (views: ItemView[]): Delta => {
     const d: Delta = { issues: [], workspace: { projects: [], initiatives: [] }, removed: [] };
     for (const v of views) {
+      remember(v);
       if (v.archived_at) {
         d.removed!.push({ id: v.id, version: v.version });
         continue;
@@ -879,11 +891,13 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
           if (p.targetOn !== undefined) set.target_on = p.targetOn;
           if (p.startOn !== undefined) set.start_on = p.startOn;
           const v = await client.call<ItemView>("obj_update", { item: m.id, set });
+          remember(v);
           return { workspace: { projects: [projectOf(v, sid(v.space))] } };
         }
         case "update.create": {
           const u = await client.call<UpdateView>("obj_put", { type: "update", item: m.targetId, health: m.health, body: m.body });
           const [v] = await fetchItems([m.targetId]);
+          remember(v!);
           const s = sid(v!.space);
           return {
             workspace: { updates: [updateOf(u)], ...(v!.kind === "project" ? { projects: [projectOf(v!, s)] } : { initiatives: [initiativeOf(v!, s)] }) },
@@ -941,34 +955,93 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       let revalidate: ReturnType<typeof setInterval> | undefined;
       let opened = false;
       let polling = false;
-      /** one frame; `strict` lets a failure throw so a poll retries it rather than skipping it */
-      const frame = async (e: ObjStreamEvent, strict = false) => {
-        if (e.type === "obj_chat") {
-          listener({ kind: "chat", chat: e.chat, message: e.message });
-          return;
-        }
-        if (e.type === "obj_inbox") {
-          listener({ kind: "delta", delta: { workspace: await inbox() } });
-          return;
-        }
+      let stopped = false;
+      type Frame = Extract<ObjStreamEvent, { type: "obj" }>;
+      const frame = async (e: Frame) => {
         const id = e.item?.id ?? e.event.item;
-        const views = e.item
-          ? [e.item]
-          : id
-            ? await fetchItems([id]).catch((err: unknown) => (strict && !(err instanceof RpcFailure && err.error.code === -32004) ? Promise.reject(err) : []))
-            : [];
-        if (views.length || id) listener({ kind: "delta", delta: await withBlockers(itemDelta(views)), ...(id ? { issueId: id } : {}) });
-        if (e.event.type === "posted" && id) {
-          const updates = await records<UpdateView>("update", { item: id });
-          listener({ kind: "delta", delta: { workspace: { updates: updates.map(updateOf) } } });
+        if (id) {
+          const views = e.item
+            ? [e.item]
+            : await fetchItems([id]).catch((err: unknown) => {
+                if (!notFound(err)) throw err;
+                return [];
+              });
+          const delta = views.length ? await withBlockers(itemDelta(views)) : { removed: [{ id, version: versions.get(id) ?? 0 }] };
+          if (stopped || !seqs.has(e.space)) return;
+          listener({ kind: "delta", delta, ...(views.length ? { issueId: id } : {}) });
+          if (views.length && e.event.type === "posted") {
+            const updates = await records<UpdateView>("update", { item: id });
+            if (!stopped && seqs.has(e.space)) listener({ kind: "delta", delta: { workspace: { updates: updates.map(updateOf) } } });
+          }
         }
         if (e.event.type === "space") {
           const d = await reconcile(true);
-          if (d) listener({ kind: "delta", delta: d });
+          if (!stopped && d) listener({ kind: "delta", delta: d });
         }
-        if (e.seq > (seqs.get(e.space) ?? 0)) seqs.set(e.space, e.seq);
+        if (stopped || seqs.get(e.space) !== e.seq - 1) return;
+        seqs.set(e.space, e.seq);
         clearTimeout(decisionTimer);
         decisionTimer = setTimeout(() => listener({ kind: "decisions" }), 300);
+      };
+      /** One writer per space. A poll reads one page. A stream catches up through its highest observed seq. */
+      type Work = { through: number; frames: Map<number, Frame>; delay: number; timer?: ReturnType<typeof setTimeout> };
+      const pending = new Map<string, Work>();
+      const replay = async (space: string, after: number, work: Work) => {
+        let r: { events: EventView[]; principals: Principals };
+        try {
+          r = await client.call("obj_events", { space, after, limit: EVENT_PAGE });
+        } catch (e) {
+          if (!notFound(e)) throw e;
+          const d = await reconcile(false);
+          if (!stopped && d) listener({ kind: "delta", delta: d });
+          return;
+        }
+        absorb(r.principals);
+        if (work.through) work.through = Math.max(work.through, r.events.at(-1)?.seq ?? 0);
+        for (const event of r.events) {
+          if (stopped || seqs.get(space) !== event.seq - 1) return;
+          await frame({ type: "obj", at: event.at, space, seq: event.seq, event });
+        }
+      };
+      const run = async (space: string, work: Work) => {
+        try {
+          do {
+            const after = seqs.get(space);
+            if (stopped || after === undefined) break;
+            const next = work.frames.get(after + 1);
+            if (next) {
+              work.frames.delete(next.seq);
+              await frame(next);
+            } else {
+              await replay(space, after, work);
+              if (seqs.get(space) === after) break;
+            }
+          } while ((seqs.get(space) ?? 0) < work.through);
+        } catch {
+          // A poll retries on its next tick. A stream must retry even if no more frames arrive.
+        }
+        const applied = seqs.get(space);
+        if (stopped || applied === undefined || applied >= work.through) {
+          pending.delete(space);
+          return;
+        }
+        work.frames.clear();
+        work.timer = setTimeout(() => void run(space, work), work.delay);
+        work.delay = Math.min(work.delay * 2, RETRY_MAX_MS);
+      };
+      const follow = (space: string, e?: Frame) => {
+        if (stopped) return;
+        if (e && !seqs.has(space)) seqs.set(space, e.seq - 1);
+        if (e && e.seq <= seqs.get(space)!) return;
+        const current = pending.get(space);
+        const work: Work = current ?? { through: 0, frames: new Map(), delay: opts.pollMs ?? POLL_MS };
+        if (e) {
+          work.through = Math.max(work.through, e.seq);
+          if (!work.timer && work.frames.size < EVENT_PAGE) work.frames.set(e.seq, e);
+        }
+        if (current) return;
+        pending.set(space, work);
+        return run(space, work);
       };
       /** without a stream (a bearer, or none offered), catch up with the spec'd `obj_events` instead */
       const tick = async () => {
@@ -977,23 +1050,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
         try {
           const changed = await reconcile(false);
           if (changed) listener({ kind: "delta", delta: changed });
-          let lost = false;
-          for (const [space, after] of [...seqs]) {
-            let r: { events: EventView[]; principals: Principals };
-            try {
-              r = await client.call<{ events: EventView[]; principals: Principals }>("obj_events", { space, after, limit: 500 });
-            } catch (e) {
-              if (!(e instanceof RpcFailure && e.code === "not_found")) throw e;
-              lost = true;
-              continue;
-            }
-            absorb(r.principals);
-            for (const ev of r.events) await frame({ type: "obj", at: ev.at, space, seq: ev.seq, event: ev }, true);
-          }
-          if (lost) {
-            const d = await reconcile(false);
-            if (d) listener({ kind: "delta", delta: d });
-          }
+          await Promise.all([...seqs.keys()].map((space) => follow(space)));
           const box = await inbox();
           listener({ kind: "delta", delta: { workspace: box } });
           for (const [chat, after] of chats) {
@@ -1008,6 +1065,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
         }
       };
       const off = t.events(async (e) => {
+        if (stopped) return;
         if (e.type === "open") {
           opened = true;
           clearInterval(poll);
@@ -1029,10 +1087,15 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
           if (!opened && !poll) poll = setInterval(() => void tick(), opts.pollMs ?? POLL_MS);
           return;
         }
-        await frame(e as ObjStreamEvent);
+        if (e.type === "obj") await follow(e.space, e);
+        if (e.type === "obj_chat") listener({ kind: "chat", chat: e.chat, message: e.message });
+        if (e.type === "obj_inbox") listener({ kind: "delta", delta: { workspace: await inbox() } });
       });
       return () => {
+        stopped = true;
         live = null;
+        for (const work of pending.values()) clearTimeout(work.timer);
+        pending.clear();
         clearTimeout(decisionTimer);
         clearInterval(poll);
         clearInterval(revalidate);
