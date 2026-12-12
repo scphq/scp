@@ -976,6 +976,50 @@ describe("pluggable review fixes", () => {
     }
   });
 
+  test("the first stream open resumes a failed poll without another frame", async () => {
+    const server = new MockServer();
+    const space = server.db.spaces[0]!;
+    const after = space.seq;
+    const cursors: unknown[] = [];
+    let send!: Parameters<MockServer["events"]>[0];
+    const transport = wrap(
+      server,
+      async (calls, real) => {
+        const out = await real(calls);
+        for (const [k, c] of calls.entries()) {
+          if (c.method === "obj_events" && c.params.space === space.address) cursors.push(c.params.after);
+          if (c.method === "obj_get" && c.params.item === issue.id && cursors.length === 1) out[k] = { error: { code: -32603, message: "unavailable" } };
+        }
+        return out;
+      },
+      (listener) => {
+        send = listener;
+        return () => {};
+      },
+    );
+    const source = createRpcSource(transport, { pollMs: 2 });
+    const issue = (await source.load()).issues.find((i) => i.spaceId === space.id)!;
+    const titles: string[] = [];
+    let polled!: () => void;
+    const firstPoll = new Promise<void>((resolve) => (polled = resolve));
+    const off = source.subscribe((e) => {
+      if (e.kind !== "delta") return;
+      if (e.delta.workspace?.notifications) polled();
+      for (const i of e.delta.issues ?? []) if (i.id === issue.id) titles.push(i.title);
+    });
+    try {
+      await call(server, "obj_update", { item: issue.id, set: { title: "before open" } });
+      await send({ type: "closed" });
+      await firstPoll;
+      expect(titles).toEqual([]);
+      await send({ type: "open" });
+      expect(cursors).toEqual([after, after]);
+      expect(titles).toEqual(["before open"]);
+    } finally {
+      off();
+    }
+  });
+
   test("a fresh space snapshot restores an unchanged item after not_found", async () => {
     const server = new MockServer();
     let missing = "";
@@ -1042,6 +1086,61 @@ describe("pluggable review fixes", () => {
       for (let k = 0; k < 100 && store.index.issue.get(issue.id)?.title !== "past the post"; k++) await Bun.sleep(5);
       expect(store.index.issue.get(issue.id)?.title).toBe("past the post");
       expect(attempts).toBe(6);
+    } finally {
+      store.stop();
+    }
+  });
+
+  test("a resync removes missing items but keeps an item now visible in another space", async () => {
+    const server = new MockServer();
+    const space = server.db.spaces[0]!;
+    const destination = server.db.spaces[1]!;
+    let broken = "";
+    let attempts = 0;
+    const transport = wrap(
+      server,
+      async (calls, real) => {
+        const out = await real(calls);
+        for (const [k, c] of calls.entries()) {
+          if (c.method !== "obj_get" || c.params.item !== broken) continue;
+          attempts++;
+          out[k] = { error: { code: -32603, message: "unavailable" } };
+        }
+        return out;
+      },
+      withoutSnapshots(server),
+    );
+    const store = new Store(createRpcSource(transport, { pollMs: 2 }));
+    await store.start();
+    try {
+      const issues = store.index.ws.issues.filter((i) => i.spaceId === space.id);
+      broken = issues[0]!.id;
+      const archived = issues[1]!;
+      const hidden = issues[2]!;
+      const moved = issues[3]!;
+      const deleted = store.index.ws.projects.find((p) => p.spaceId === space.id)!;
+      const recovered = new Promise<void>((resolve) => {
+        store.subscribe(() => {
+          if (store.index.issue.get(broken)?.title === "from snapshot") resolve();
+        });
+      });
+      await call(server, "obj_update", { item: broken, set: { title: "from snapshot" } });
+      await call(server, "obj_update", { item: archived.id, set: { archived: true, title: "archived" } });
+      await call(server, "obj_update", { item: hidden.id, set: { title: "leaving" } });
+      server.db.items.get(hidden.id)!.space = "local/private";
+      server.db.items.delete(deleted.id);
+      server.db.items.get(moved.id)!.space = destination.address;
+      await call(server, "obj_update", { item: moved.id, set: { title: "arrived" } });
+      await recovered;
+      expect(attempts).toBe(5);
+      expect(store.index.issue.get(broken)?.title).toBe("from snapshot");
+      expect(store.index.issue.get(moved.id)?.spaceId).toBe(destination.id);
+      expect([archived, hidden].map((i) => store.index.issue.has(i.id))).toEqual([false, false]);
+      expect(store.index.project.has(deleted.id)).toBe(false);
+      store.apply({ issues: [archived, hidden], workspace: { projects: [deleted] } });
+      expect(store.index.issue.has(archived.id)).toBe(false);
+      expect(store.index.issue.has(hidden.id)).toBe(false);
+      expect(store.index.project.has(deleted.id)).toBe(false);
     } finally {
       store.stop();
     }

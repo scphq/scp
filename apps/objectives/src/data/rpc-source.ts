@@ -300,10 +300,15 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   const states = new Map<string, StateView>();
   /** each space's last applied event */
   const seqs = new Map<string, number>();
-  /** A missing item has no wire version. Remove through its last known version. */
-  const versions = new Map<Id, number>();
+  const known = new Map<Id, { space: string | null; version: number }>();
   const remember = (v: ItemView) => {
-    if (v.version > (versions.get(v.id) ?? -1)) versions.set(v.id, v.version);
+    if (v.version >= (known.get(v.id)?.version ?? -1)) known.set(v.id, { space: v.archived_at ? null : v.space, version: v.version });
+  };
+  /** A missing item has no wire version. Remove through its last known version. */
+  const missing = (id: Id) => {
+    const item = known.get(id);
+    if (item) item.space = null;
+    return { id, version: item?.version ?? 0 };
   };
   /** the spaces whose items and records reached the store; one whose snapshot failed is loaded again on the next reconciliation */
   const snapped = new Set<string>();
@@ -382,7 +387,6 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
     const projects: Project[] = [];
     const initiatives: Initiative[] = [];
     for (const i of items) {
-      remember(i);
       const s = sid(i.space);
       if (i.kind === "issue") issues.push(issueOf(i, s));
       else if (i.kind === "project") projects.push(projectOf(i, s));
@@ -510,21 +514,37 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       for (const st of s.states) states.set(`${s.address}/${st.id}`, st);
     }
     for (const s of fresh) if (!seqs.has(s.address)) seqs.set(s.address, s.seq);
+    // Keep writes that arrive while the replacement snapshot is paging.
+    const recovering = fresh.find((s) => s.address === resync);
+    const previous = new Map<Id, number>();
+    if (recovering) {
+      for (const [id, item] of known) if (item.space === recovering.address) previous.set(id, item.version);
+    }
     const pages = await Promise.all(fresh.flatMap((s) => CATEGORIES.map((c) => pageAll(s.address, c))));
-    const parts = split(pages.flat());
+    const items = pages.flat();
+    const parts = split(items);
     const [{ issues }, cycles, { milestones, updates }] = await Promise.all([
       withBlockers({ issues: parts.issues }),
       cyclesOf(fresh),
-      projectRecords(parts.projects, parts.initiatives, resync ? sid(resync) : undefined),
+      projectRecords(parts.projects, parts.initiatives, recovering?.id),
     ]);
     const [views, labels] = [await viewsOf(r.spaces), await labelsOf(r.spaces)];
-    for (const s of fresh) {
-      snapped.add(s.address);
-      // Keep the last applied cursor until the replacement snapshot succeeds.
-      if (s.address === resync) seqs.set(s.address, s.seq);
+    for (const s of fresh) snapped.add(s.address);
+    for (const item of items) {
+      remember(item);
+      if (item.space === resync) previous.delete(item.id);
+    }
+    const removed = [];
+    if (recovering) {
+      for (const [id, version] of previous) {
+        const current = known.get(id);
+        if (current?.space === recovering.address && current.version === version) removed.push(missing(id));
+      }
+      seqs.set(recovering.address, recovering.seq);
     }
     return {
       issues,
+      ...(removed.length ? { removed } : {}),
       spaces: r.spaces.map(spaceOf),
       views,
       workspace: {
@@ -685,7 +705,9 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       const streams = boot.spaces.flatMap((s) => CATEGORIES.map((c) => pageAll(s.address, c)));
       const [pages, cycles, box] = await Promise.all([Promise.all(streams), cyclesOf(boot.spaces), inbox()]);
       for (const sp of boot.spaces) snapped.add(sp.address);
-      const parts = split(pages.flat());
+      const items = pages.flat();
+      for (const item of items) remember(item);
+      const parts = split(items);
       const { projects, initiatives } = parts;
       const { issues } = await withBlockers({ issues: parts.issues });
       const { milestones, updates } = await projectRecords(projects, initiatives);
@@ -966,9 +988,10 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
                 if (!notFound(err)) throw err;
                 return [];
               });
-          const delta = views.length ? await withBlockers(itemDelta(views)) : { removed: [{ id, version: versions.get(id) ?? 0 }] };
+          const delta = views.length ? await withBlockers(itemDelta(views)) : null;
           if (stopped || !seqs.has(e.space)) return;
-          listener({ kind: "delta", delta, ...(views.length ? { issueId: id } : {}) });
+          if (delta) listener({ kind: "delta", delta, issueId: id });
+          else listener({ kind: "delta", delta: { removed: [missing(id)] } });
           if (views.length && e.event.type === "posted") {
             const updates = await records<UpdateView>("update", { item: id });
             if (!stopped && seqs.has(e.space)) listener({ kind: "delta", delta: { workspace: { updates: updates.map(updateOf) } } });
@@ -1080,7 +1103,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       const off = t.events(async (e) => {
         if (stopped) return;
         if (e.type === "open") {
-          const reconnect = opened;
+          const catchUp = opened || poll ? [...seqs.keys()] : [...pending.keys()];
           opened = true;
           clearInterval(poll);
           poll = undefined;
@@ -1092,7 +1115,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
             );
           }, opts.spacesMs ?? SPACES_MS);
           listener({ kind: "status", open: true });
-          if (reconnect) await Promise.all([...seqs.keys()].map((space) => follow(space)));
+          await Promise.all(catchUp.map((space) => follow(space)));
           return;
         }
         if (e.type === "closed") {
