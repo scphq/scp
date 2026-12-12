@@ -198,7 +198,7 @@ export function seededPrompt(input: ChatInput, tail: string, state: ChatState, t
 }
 
 function remember(state: ChatState, text: string, answer: string) {
-  const human = cutBytes(text, PROMPT_BYTES)
+  const human = cutBytes(text.replaceAll("\0", "\uFFFD"), PROMPT_BYTES)
   const chat = cutBytes(answer, PROMPT_BYTES - size(human))
   state.turns.push({ human, chat })
   state.bytes = (state.bytes ?? 0) + size(human) + size(chat)
@@ -262,16 +262,25 @@ export function chatTurn(input: ChatInput, state: ChatState, tail: string, text:
 }
 
 /** Only the header precedes Codex's echo of the prompt and the model's output. */
-function codexHeaders(head: string, truncated: boolean): string[] {
-  const ids: string[] = []
+export function codexHeaders(head: string, truncated: boolean): string[] {
   const lines = head.split(/\r?\n/)
+  if (truncated) lines.pop()
+  let start = 0
   for (const [at, line] of lines.entries()) {
-    if (/^(user|assistant|codex|thinking|exec)$/.test(line)) break
-    if (!line.startsWith("session id:")) continue
-    const complete = !truncated || at < lines.length - 1
-    ids.push(complete && line.startsWith("session id: ") ? line.slice("session id: ".length) : "")
+    if (/^(assistant|codex|thinking|exec)$/.test(line) || line.startsWith(CHAT_RULES) || line.startsWith("Person:")) return []
+    if (line !== "--------" && line !== "user") continue
+    if (start === 0 && line === "--------" && /^OpenAI Codex(?: |$)/.test(lines[at - 1] ?? "")) {
+      start = at + 1
+      continue
+    }
+    const ids: string[] = []
+    for (const field of lines.slice(start, at)) {
+      if (!/^[a-z][a-z _-]*:/.test(field)) return []
+      if (field.startsWith("session id:")) ids.push(field.startsWith("session id: ") ? field.slice("session id: ".length) : "")
+    }
+    return ids
   }
-  return ids
+  return []
 }
 
 /** Clean the answer separately from the harness's report of its session. */
@@ -440,6 +449,11 @@ export function stopTurn(child: ChildProcess, graceMs = KILL_GRACE_MS): Promise<
   })
 }
 
+function turnTimeout(expire: () => void) {
+  const timer = setTimeout(expire, TURN_TIMEOUT_MS)
+  return () => clearTimeout(timer)
+}
+
 /**
  * runs one turn's harness in its own process group, stopped when it outlives the turn timeout or when `abort` says the launcher is over;
  * `abort` is asked every second while the turn runs
@@ -447,7 +461,7 @@ export function stopTurn(child: ChildProcess, graceMs = KILL_GRACE_MS): Promise<
 function runTurn(
   turn: ChatTurn,
   input: ChatInput,
-  env: NodeJS.ProcessEnv,
+  deps: ChatDeps,
   running: { child: ChildProcess | null },
   abort: () => Promise<boolean>,
 ): Promise<TurnResult> {
@@ -468,7 +482,7 @@ function runTurn(
       child = spawn(turn.argv[0]!, turn.argv.slice(1), {
         cwd: input.cwd ?? undefined,
         stdio: ["ignore", "pipe", head ? "pipe" : "ignore"],
-        env: chatEnvironment(env, input.chat),
+        env: chatEnvironment(deps.env, input.chat),
         detached: true,
       })
     } catch {
@@ -476,10 +490,10 @@ function runTurn(
       return
     }
     running.child = child
-    const timer = setTimeout(() => {
+    const cancelTimeout = (deps.turnTimeout ?? turnTimeout)(() => {
       timedOut = true
       halt()
-    }, TURN_TIMEOUT_MS)
+    })
     if (head)
       child.stderr?.on("data", (chunk: Buffer) => {
         const copied = chunk.copy(head, used)
@@ -515,7 +529,7 @@ function runTurn(
     const done = (code: number | null) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cancelTimeout()
       clearInterval(watch)
       void (stopping ?? Promise.resolve()).then(() => {
         running.child = null
@@ -559,6 +573,7 @@ export type ChatDeps = {
   env: NodeJS.ProcessEnv
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  turnTimeout?: typeof turnTimeout
   /** stop the running turn's harness and exit when the broker stops the launcher */
   signals?: boolean
   log?: (line: string) => void
@@ -715,7 +730,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
         if (onThread && tagged) {
           const turn = chatTurn(input, turns, tail, text)
           let ticks = 0
-          const run = await runTurn(turn, input, deps.env, running, async () => {
+          const run = await runTurn(turn, input, deps, running, async () => {
             if (!client.closed) return ++ticks % STATE_TICKS === 0 && !(await chatRuns().catch(() => true))
             finished = await recover()
             return finished !== null

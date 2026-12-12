@@ -82,7 +82,7 @@ async function sideChat(start: Start, session?: string) {
 echo $PPID > ${dir}/launcher
 echo run >> ${dir}/runs
 printf '%s\\0' "$@" >> ${dir}/argv
-${session ? `echo "session id: ${session}" >&2` : ""}
+${session ? `printf '%s\\n' 'OpenAI Codex' '--------' 'session id: ${session}' '--------' >&2` : ""}
 for prompt do :; done
 case "$prompt" in *"Person: and then?") echo "then nothing";; *"pick a token"*"which one?"*) echo "the vault token, from the context";; *) echo "no context";; esac
 `,
