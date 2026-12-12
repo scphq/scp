@@ -937,6 +937,7 @@ export class RelayCore {
       this.sql.all(`UPDATE endpoints SET labels = ? WHERE id = ?`, JSON.stringify({ ...labels, machine }), row.id)
       changed++
     }
+    if (changed && this.policy?.groups?.length) this.objIdentityRevision++
     return changed
   }
 
@@ -1151,6 +1152,7 @@ export class RelayCore {
    * same policy loaded again keeps them while it is among the last ${LIMITS.policyLoadsKept} loaded
    */
   setPolicy(policy: Policy | null): void {
+    if (this.policy?.groups?.length || policy?.groups?.length) this.objIdentityRevision++
     this.policy = policy
     this.policyBinds = new Map()
     const boundaries = policy?.judge?.boundaries ?? []
@@ -1675,6 +1677,7 @@ export class RelayCore {
         if (!held && this.aliasTarget(handle)) continue
         if (!held) {
           this.sql.all(`UPDATE endpoints SET handle = ? WHERE id = ?`, handle, hooks.id)
+          if (this.policy?.groups?.length) this.objIdentityRevision++
           settled = true
         } else if (
           held.kind === "agent" &&
@@ -1817,6 +1820,7 @@ export class RelayCore {
     const keep = (transient && (joined || own)) || live
     const acceptedHarness = keptHarness(row.harness, harness)
     const hook = hookForTransfer(scope.probe?.attempt, row.id, session)
+    const labels = ticketed || (transient && fields.labels === "{}") ? null : fields.labels
     this.sql.all(
       `UPDATE endpoints SET harness = ?, model = ${field("model")}, cwd = ${field("cwd")}, parent = ${field("parent")}, labels = ${field("labels")}, session = ?,
        harness_origin = ${field("harness_origin")},
@@ -1830,7 +1834,7 @@ export class RelayCore {
       fields.model,
       fields.cwd,
       fields.parent,
-      ticketed || (transient && fields.labels === "{}") ? null : fields.labels,
+      labels,
       hook?.session && this.sessionOf(hook.id) === session ? null : session,
       fields.harness_origin ?? null,
       fields.process,
@@ -1854,6 +1858,7 @@ export class RelayCore {
       scope.instance === undefined ? null : (fields.harness_session ?? null),
       row.id,
     )
+    if (this.policy?.groups?.length && (acceptedHarness !== row.harness || (labels !== null && labels !== row.labels))) this.objIdentityRevision++
     if (!transient && fields.cwd !== null) this.sql.all(`UPDATE grants SET spent_cwd = ? WHERE used_by = ?`, fields.cwd, row.id)
     if (!(transient && joined)) {
       const sub = scope.subagent ? { subagent: scope.subagent.type ?? "agent", parent: this.addressOf(scope.subagent.root) } : {}
@@ -2116,6 +2121,7 @@ export class RelayCore {
     for (const name of groups) this.leave(name, row.id)
     const admins = this.sql.all<{ n: number }>(`SELECT COUNT(*) AS n FROM admins WHERE subject = ? AND revoked_at IS NULL`, row.id)[0]?.n ?? 0
     this.sql.all(`UPDATE admins SET revoked_at = ? WHERE subject = ? AND revoked_at IS NULL`, now, row.id)
+    if (admins) this.objIdentityRevision++
     const caps = this.capsOf(this.byId(row.id)!)
       .caps.filter((cap) => kind === "process" || cap.by === "human")
       .map((cap) => ({ ...cap, sels: cap.sels.filter((entry) => entry.via === undefined || entry.via === cap.by) }))
@@ -2399,6 +2405,12 @@ export class RelayCore {
     return error
   }
 
+  private placementChanged(): void {
+    this.objIdentityRevision++
+    this.scopeMemo?.ancestors.clear()
+    this.scopeMemo?.limited.clear()
+  }
+
   /** a new row's tree, caps (besides the human's a reset kept), own rules and groups */
   private place(row: EndpointRow, scope: ClaimScope, now: number): void {
     const placement = this.placement(scope, now, row)
@@ -2438,6 +2450,7 @@ export class RelayCore {
       caps.caps.length ? JSON.stringify(caps) : null,
       row.id,
     )
+    this.placementChanged()
     const placed = this.byId(row.id)!
     for (const dir of ["in", "out"] as const) this.needGroups(placed, scope.rules[dir])
     if (grant) this.joinGrant(grant, row.id, now)
@@ -3576,8 +3589,7 @@ export class RelayCore {
       if (target.parent_ep === null) {
         const from = this.linkedParent(target) ?? target.parent_addr!
         this.sql.all(`UPDATE endpoints SET parent_addr = NULL, linked = NULL, link_under = NULL WHERE id = ?`, target.id)
-        this.scopeMemo?.ancestors.clear()
-        this.scopeMemo?.limited.clear()
+        this.placementChanged()
         this.audit("unlink", target.id, null, { ...this.actorDetail(actor, me), target: this.address(target), parent: from })
         this.pruneTopics()
         return { endpoint: this.whoami(target.id), parent: from }
@@ -3599,8 +3611,7 @@ export class RelayCore {
         kept.length || Object.keys(caps.allow).length ? JSON.stringify({ ...caps, caps: kept }) : null,
         target.id,
       )
-      this.scopeMemo?.ancestors.clear()
-      this.scopeMemo?.limited.clear()
+      this.placementChanged()
       this.audit("unlink", target.id, null, { ...this.actorDetail(actor, me), target: this.address(target), parent: from })
       this.pruneTopics()
       return { endpoint: this.whoami(target.id), parent: from }
@@ -3617,8 +3628,7 @@ export class RelayCore {
       if (row.parent_addr === key) return
       if (row.parent_ep !== null || row.parent_addr !== null) throw this.alreadyLinked(row)
       this.sql.all(`UPDATE endpoints SET parent_addr = ?, linked = ?, link_under = NULL WHERE id = ?`, key, this.now(), row.id)
-      this.scopeMemo?.ancestors.clear()
-      this.scopeMemo?.limited.clear()
+      this.placementChanged()
       this.audit("adopt", row.id, by.request ?? null, { ...by, target: this.address(row), parent: this.address(parent) })
       this.pruneTopics()
       return
@@ -3647,8 +3657,7 @@ export class RelayCore {
       caps.caps.length || Object.keys(caps.allow).length ? JSON.stringify(caps) : null,
       row.id,
     )
-    this.scopeMemo?.ancestors.clear()
-    this.scopeMemo?.limited.clear()
+    this.placementChanged()
     this.audit("adopt", row.id, by.request ?? null, { ...by, target: this.address(row), parent: this.address(parent) })
     this.pruneTopics()
   }
@@ -3815,6 +3824,7 @@ export class RelayCore {
   private moveHandle(row: EndpointRow, handle: string): void {
     const from = row.handle
     this.sql.all(`UPDATE endpoints SET handle = ?, named = ? WHERE id = ?`, handle, this.now(), row.id)
+    if (this.policy?.groups?.length) this.objIdentityRevision++
     this.sql.all(`UPDATE grants SET name = ? WHERE used_by = ? AND name = ?`, handle, row.id, from)
     for (const prefix of this.byId(row.id)!.parent_ep === null ? ["ep:", "fleet:"] : ["ep:"]) {
       const [a, b] = [JSON.stringify(`${prefix}${from}`), JSON.stringify(`${prefix}${handle}`)]
@@ -3843,8 +3853,7 @@ export class RelayCore {
     this.sql.all(`UPDATE endpoints SET tree = ?, parent_ep = ?, depth = ? WHERE id = ?`, tree, held.parent_ep, depth, row.id)
     const [own, its] = [this.capsOf(row), this.capsOf(held)]
     this.saveCaps(row.id, { ...own, caps: [...own.caps, ...its.caps], allow: { ...its.allow, ...own.allow } })
-    this.scopeMemo?.ancestors.clear()
-    this.scopeMemo?.limited.clear()
+    this.placementChanged()
   }
 
   /**
@@ -3903,8 +3912,7 @@ export class RelayCore {
     this.objRelease(held.id)
     this.wakeDone(held.id, "retired")
     this.dropPeek(held.id)
-    this.scopeMemo?.ancestors.clear()
-    this.scopeMemo?.limited.clear()
+    this.placementChanged()
   }
 
   /** a local agent's handle moved from `from` to `to`: a subclass updates what names it on another machine's rows */
@@ -7358,11 +7366,13 @@ export class RelayCore {
         if (!active) {
           this.sql.all(`UPDATE admins SET revoked_at = ? WHERE ${held}`, now, subject.id, kind, scope)
           this.sql.all(`INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at) VALUES (?, ?, ?, ?, ?)`, subject.id, kind, scope, scopeId, now)
+          this.objIdentityRevision++
         }
       } else {
         if (!one(this.sql, `SELECT 1 FROM admins WHERE ${held}`, subject.id, kind, scope))
           throw new RelayError("not_found", `${this.address(subject)} is no admin of that ${kind}`)
         this.sql.all(`UPDATE admins SET revoked_at = ? WHERE ${held}`, now, subject.id, kind, scope)
+        this.objIdentityRevision++
       }
       this.audit("scope_admin", subject.id, null, {
         ...this.actorDetail(actor, me),
@@ -8102,11 +8112,13 @@ export class RelayCore {
 
   private join(name: string, endpoint: string, addedBy: string, now: number): void {
     this.sql.all(`INSERT OR IGNORE INTO group_members (name, endpoint, added_by, at) VALUES (?, ?, ?, ?)`, name, endpoint, addedBy, now)
+    this.objIdentityRevision++
   }
 
   /** a member leaves, and its allowances into the group's caps, and those its membership gave, go with it */
   private leave(name: string, endpoint: string): void {
     this.sql.all(`DELETE FROM group_members WHERE name = ? AND endpoint = ?`, name, endpoint)
+    this.objIdentityRevision++
     this.pruneTopics()
     const row = this.byId(endpoint)
     if (!row?.caps) return
@@ -9240,6 +9252,7 @@ export class RelayCore {
 
   // objectives
 
+  private objIdentityRevision = 0
   private objEngine: Objectives | null = null
   private objOut: ObjOutbox = { deliveries: [], events: [], chats: [] }
 
@@ -9313,6 +9326,7 @@ export class RelayCore {
       hash: (value) => this.hash(value),
       principal: (id) => this.objPrincipal(id),
       reviews: this.objHome() === "local",
+      identityRevision: () => this.objIdentityRevision,
       controller: (id) => {
         if (this.objHome() !== "local") return null
         const row = this.byId(id)
@@ -9813,6 +9827,7 @@ export class RelayCore {
 
   /** hands a retired agent's items to its spawn parent, in the local engine or through the external provider */
   private objRelease(agent: string): void {
+    this.objIdentityRevision++
     if (!this.objExternal) {
       this.objectives.release(agent, "parent", true)
       return

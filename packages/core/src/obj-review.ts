@@ -5,7 +5,7 @@ import { sha256Hex } from "./sha256"
 
 export const NO_REVIEW: ObjReviewPolicy = { mode: "none" }
 
-type MaterialLink = { url: string; kind: string; meta: { sha?: unknown } }
+export type MaterialLink = { url: string; kind: string; meta: { sha?: unknown } }
 type Holders = { owner: string | null; agent: string | null; last_agent: string | null; creator: string }
 type Candidate = { id: string; controller: string; agent: boolean }
 

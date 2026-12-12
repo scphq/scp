@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite"
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { RelayCore } from "./core"
 import { independentReviewer, reviewMaterial } from "./obj-review"
 import type { ObjCaller, ObjReview, ObjReviewPolicy } from "./obj-types"
-import { world } from "./objectives.test"
+import { world } from "./objectives.test-helpers"
 import { RelayError } from "./protocol"
 
 type Params = Record<string, unknown>
@@ -27,6 +27,8 @@ function refused(fn: () => unknown, code: string, reason?: string, extra: Params
 
 function fixture(policy: ObjReviewPolicy | null = required, access = "org_write", fields: Params = {}) {
   const w = world()
+  let revision = 0
+  w.host.identityRevision = () => revision
   const admin = w.human
   const bindings = new Map<string, string | null>()
   const unknown = new Set<string>()
@@ -66,6 +68,7 @@ function fixture(policy: ObjReviewPolicy | null = required, access = "org_write"
   const blocked = () => refused(close, "scope_refused", "review_required")
   return {
     ...w,
+    identityChanged: () => revision++,
     bindings,
     unknown,
     human,
@@ -314,6 +317,7 @@ test("P12 disqualification dismisses pending and approved rounds permanently", (
       }
       if (cause === "worker binding") f.bindings.set(f.worker.principal, f.peer.principal)
       if (cause === "authority") f.admins.add("ep_root>ep_worker")
+      if (cause !== "role" && cause !== "holder") f.identityChanged()
       if (approve) f.blocked()
       else refused(() => f.decide(r), "scope_refused", "review_stale")
       restore()
@@ -323,6 +327,79 @@ test("P12 disqualification dismisses pending and approved rounds permanently", (
       if (cause === "worker binding") f.deny(f.peer)
     }
   }
+})
+
+test("outstanding rounds reconcile on startup and once per identity revision", () => {
+  const f = fixture()
+  f.ask()
+  const controller = spyOn(f.host, "controller")
+  f.get()
+  expect(controller).not.toHaveBeenCalled()
+  f.identityChanged()
+  f.get()
+  expect(controller).toHaveBeenCalled()
+  controller.mockClear()
+  f.get()
+  expect(controller).not.toHaveBeenCalled()
+  controller.mockRestore()
+  f.parents.set(f.root.principal, f.worker.principal)
+  const restarted = f.reopen()
+  expect(restarted.call(f.admin, "obj_reviews", { item: f.id })).toMatchObject({ reviews: [{ dismissal: "ineligible" }] })
+})
+
+test("verdict and Done recheck placement without a revision change", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  const pending = f.ask()
+  const other = f.create({ agent: f.worker.principal })
+  f.decide(f.ask(f.root, f.admin, other.id))
+  f.parents.set(f.root.principal, f.worker.principal)
+  refused(() => f.decide(pending), "scope_refused", "review_stale")
+  refused(() => f.set({ state: "done" }, other.id), "scope_refused", "review_required")
+  expect(f.get().review.latest.state).toBe("requested")
+  expect(f.get(other.id).review.latest.state).toBe("approved")
+  f.identityChanged()
+  expect(f.get().review.latest.state).toBe("dismissed")
+  expect(f.get(other.id).review.latest.state).toBe("dismissed")
+})
+
+function localBroker() {
+  class Local extends RelayCore {
+    revision() {
+      return this.objHost().identityRevision!()
+    }
+  }
+  const db = new Database(":memory:")
+  const core = new Local(
+    { all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] },
+    { hash: (v) => v, transaction: (fn) => db.transaction(fn)() },
+  )
+  core.migrate()
+  return { db, core }
+}
+
+test("local identity revision tracks placement, authority and retirement across objective calls", () => {
+  const { core } = localBroker()
+  const tty = { kind: "human", tty: true } as const
+  const changed = (action: () => void) => {
+    const before = core.revision()
+    action()
+    expect(core.revision()).toBeGreaterThan(before)
+  }
+  const root = core.claim({ handle: "root", harness: "codex" }).endpoint
+  changed(() => core.claim({ handle: "worker", harness: "codex" }))
+  const before = core.revision()
+  core.objCall(tty, "obj_space_create", { slug: "work", key: "WK" })
+  core.objCall(tty, "obj_spaces", {})
+  expect(core.revision()).toBe(before)
+  changed(() => core.adopt(tty, { endpoint: "worker", parent: "root" }))
+  changed(() => core.unlink(tty, { endpoint: "worker" }))
+  changed(() => core.admin(tty, { action: "grant", subject: "worker", tree: "root" }))
+  changed(() => core.admin(tty, { action: "revoke", subject: "worker", tree: "root" }))
+  changed(() => core.setPolicy({ rules: [], groups: [{ name: "team", members: ["handle:worker"] }] }))
+  changed(() => core.rename(tty, { endpoint: "worker", handle: "other" }))
+  changed(() => core.setPolicy(null))
+  core.disconnect(root.id)
+  changed(() => core.rename(tty, { endpoint: "other", handle: "root", take_over: true }))
 })
 
 test("P13 administrators and stewards may review only independent work and cannot waive", () => {
@@ -349,12 +426,7 @@ test("P14 allowlisted contact agents and humans remain unknown", () => {
 })
 
 test("P15 local broker maps the human and its agents to one controller", () => {
-  const db = new Database(":memory:")
-  const core = new RelayCore(
-    { all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] },
-    { hash: (v) => v, transaction: (fn) => db.transaction(fn)() },
-  )
-  core.migrate()
+  const { db, core } = localBroker()
   expect(core.objParts()).toContain("objectives.reviews")
   const root = core.claim({ handle: "root", harness: "codex" }).endpoint.id
   const call = (method: string, p: Params) => core.objCall({ kind: "human", tty: true }, method, p) as Params
@@ -833,6 +905,40 @@ test("review queries match exact principals, latest state, nulls and consumed ro
   f.set({ state: "todo" })
   expect(items("review:none reviewer:null").items[0].review.latest.used_version).toBe(2)
   expect(items("review:approved").items).toHaveLength(0)
+})
+
+test("review pages read live links once and match each item summary", () => {
+  const f = fixture()
+  f.link()
+  f.link({ url: "https://example.invalid/docs", kind: "doc" })
+  f.ask()
+  const other = f.create()
+  f.link({ item: other.id, meta: { sha: "2".repeat(40) } })
+  const empty = f.create()
+  f.call("obj_rm", { type: "link", id: f.link({ item: empty.id }).id })
+  const queries = spyOn(f.db, "query")
+  const page = f.call("obj_items", { reviews: true })
+  const reads = queries.mock.calls.filter(([sql]) => /FROM obj_links/i.test(sql))
+  const latest = queries.mock.calls.filter(([sql]) => /FROM obj_review_items/i.test(sql))
+  queries.mockRestore()
+  expect(page.items).toHaveLength(3)
+  for (const item of page.items) {
+    const single = f.get(item.id)
+    expect(item.review).toEqual(single.review)
+    expect(item.links_count).toBe(single.links_count)
+  }
+  expect(reads).toHaveLength(1)
+  expect(latest).toHaveLength(1)
+})
+
+test("an unbound writer resumes only after the last required policy is disabled", () => {
+  const f = fixture()
+  f.change(none)
+  const writer = f.reopen({ ...f.host, reviews: false })
+  const close = () => writer.call(f.admin, "obj_update", { item: f.id, set: { state: "done" } })
+  expect(close()).toMatchObject({ state: "done" })
+  f.call("obj_space_create", { slug: "other", key: "OT", settings: { review: required } })
+  refused(() => writer.call(f.admin, "obj_update", { item: f.id, set: { state: "todo" } }), "unavailable")
 })
 
 test("migration is additive and idempotent and unbound hosts refuse gated writes", () => {

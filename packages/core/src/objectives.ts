@@ -26,6 +26,7 @@ import {
   addContributors,
   homeReviewer,
   independentReviewer,
+  type MaterialLink,
   NO_REVIEW,
   requireApproval,
   reviewCandidate,
@@ -86,6 +87,8 @@ export interface ObjHost {
   /** Absent on hosts that do not serve independent review. */
   controller?(principal: string): string | null
   verifiedRoot?(endpoint: string): boolean
+  /** Changes with placement, retirement, authority or controller bindings. */
+  identityRevision?(): number
   reviews?: boolean
   /** spawn ancestors of an agent endpoint, nearest first */
   ancestors(endpoint: string): string[]
@@ -798,6 +801,7 @@ export class Objectives {
   readonly limits: ObjLimits
   private readonly outbox: { run: () => void; refusals: number }[] = []
   private draining = false
+  private reconciledRevision?: number
 
   constructor(
     private readonly sql: Sql,
@@ -894,7 +898,7 @@ export class Objectives {
     if (!wellFormed(params)) throw new RelayError("invalid_params", "a string holds U+0000 or an unpaired surrogate")
     if (OBJ_MUTATING.has(method) && caller.readOnly) throw new RelayError("unauthorized", "this session only reads objectives")
     if (this.reviewsEnabled) this.reconcileHost()
-    else if (OBJ_MUTATING.has(method) && one(this.sql, "SELECT 1 FROM obj_review_policy WHERE generation > 0 LIMIT 1"))
+    else if (OBJ_MUTATING.has(method) && one(this.sql, "SELECT 1 FROM obj_spaces WHERE json_extract(settings, '$.review.mode') = 'required' LIMIT 1"))
       throw new RelayError("unavailable", "this home requires review support")
     const ctx: Ctx = { caller, events: [], deliveries: [] }
     if (!OBJ_MUTATING.has(method)) {
@@ -1800,29 +1804,36 @@ export class Objectives {
     return one<{ generation: number }>(this.sql, "SELECT generation FROM obj_review_policy WHERE space = ?", space.id)?.generation ?? 0
   }
 
+  private reviewLinks(ids: string): Map<string, MaterialLink[]> {
+    const links = new Map<string, MaterialLink[]>()
+    const rows = this.sql.all<{ item: string; url: string; kind: string; meta: string }>(
+      "SELECT item, url, kind, meta FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL",
+      ids,
+    )
+    for (const { item, url, kind, meta } of rows) {
+      const link = { url, kind, meta: json(meta, {}) }
+      const group = links.get(item)
+      if (group) group.push(link)
+      else links.set(item, [link])
+    }
+    return links
+  }
+
   private material(item: ItemRow): string {
-    const links = this.sql.all<{ url: string; kind: string; meta: string }>(
-      "SELECT url, kind, meta FROM obj_links WHERE item = ? AND removed_at IS NULL",
-      item.id,
-    )
-    return reviewMaterial(
-      item,
-      links.map((l) => ({ ...l, meta: json(l.meta, {}) })),
-    )
+    return reviewMaterial(item, this.reviewLinks(JSON.stringify([item.id])).get(item.id) ?? [])
   }
 
   private latestReview(item: string): ReviewRow | undefined {
     return one<ReviewRow>(this.sql, "SELECT r.* FROM obj_review_items p JOIN obj_reviews r ON r.id = p.latest_id WHERE p.item = ?", item)
   }
 
-  private reviewSummary(space: Space, item: ItemRow): ObjReviewSummary {
-    const latest = this.latestReview(item.id)
-    const summary: ObjReviewSummary = { mode: space.set.review?.mode ?? "none", material: this.material(item), latest: null }
-    if (latest) {
-      const { id, reviewer, requested_by, version, material, state, used_version } = latest
-      summary.latest = { id, reviewer, requested_by, version, material, state, used_version }
-    }
-    return summary
+  private latestReviews(ids: string): Map<string, ObjReviewSummary["latest"]> {
+    const rows = this.sql.all<{ item: string } & NonNullable<ObjReviewSummary["latest"]>>(
+      `SELECT p.item, r.id, r.reviewer, r.requested_by, r.version, r.material, r.state, r.used_version
+       FROM obj_review_items p JOIN obj_reviews r ON r.id = p.latest_id WHERE p.item IN (SELECT value FROM json_each(?))`,
+      ids,
+    )
+    return new Map(rows.map(({ item, ...latest }) => [item, latest]))
   }
 
   private saveContributors(item: ItemRow, ids: string[]): void {
@@ -1886,8 +1897,11 @@ export class Objectives {
 
   /** Host disqualifications must survive a refused call or a rolled-back batch. */
   private reconcileHost(): void {
+    const revision = this.host.identityRevision?.() ?? 0
+    if (this.reconciledRevision === revision) return
     if (one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1"))
       this.tx(() => this.reconcileSpace())
+    this.reconciledRevision = revision
   }
 
   /** Called by a host changing a holder's binding, inside its identity transaction. */
@@ -3130,7 +3144,10 @@ export class Objectives {
     const comments = count(
       `SELECT item AS k, COUNT(*) AS n FROM obj_comments WHERE item IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL GROUP BY item`,
     )
-    const links = count(`SELECT item AS k, COUNT(*) AS n FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY item`)
+    const reviews = opts.reviews ? { links: this.reviewLinks(ids), latest: this.latestReviews(ids) } : null
+    const links = reviews
+      ? null
+      : count(`SELECT item AS k, COUNT(*) AS n FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY item`)
     const relSrc = count(`SELECT src AS k, COUNT(*) AS n FROM obj_relations WHERE src IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY src`)
     const relDst = count(`SELECT dst AS k, COUNT(*) AS n FROM obj_relations WHERE dst IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY dst`)
     const blocked = new Set(
@@ -3161,6 +3178,7 @@ export class Objectives {
       let rollup: ObjRollup | null = r.kind === "issue" && r.r_issues === 0 ? null : rollupOf(countersOf(r))
       let health = r.health
       let healthAt = r.health_at
+      const materialLinks = reviews?.links.get(r.id)
       const view: ObjItemView = {
         id: r.id,
         kind: r.kind,
@@ -3199,7 +3217,7 @@ export class Objectives {
         blocked: blocked.has(r.id),
         relations_count: (relSrc.get(r.id) ?? 0) + (relDst.get(r.id) ?? 0),
         comments_count: comments.get(r.id) ?? 0,
-        links_count: links.get(r.id) ?? 0,
+        links_count: materialLinks?.length ?? links?.get(r.id) ?? 0,
         creator: r.creator,
         created_at: iso(r.created_at)!,
         updated_at: iso(r.updated_at)!,
@@ -3209,7 +3227,9 @@ export class Objectives {
         archived_at: iso(r.archived_at),
         version: r.version,
       }
-      if (opts.reviews) view.review = this.reviewSummary(space, r)
+      if (reviews) {
+        view.review = { mode: space.set.review?.mode ?? "none", material: reviewMaterial(r, materialLinks ?? []), latest: reviews.latest.get(r.id) ?? null }
+      }
       if (opts.body) view.body = r.body
       else view.excerpt = cut(r.body, 200)
       if (r.kind === "project") {
