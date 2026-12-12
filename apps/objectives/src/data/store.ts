@@ -138,6 +138,14 @@ export class Store {
       ws.cycles = ws.cycles.filter((c) => keep.has(c.spaceId));
     }
     if (d.views) ws.views = d.views;
+    const canRestore = (id: Id, version: number) => {
+      const tomb = this.gone.get(id);
+      if (tomb === undefined) return true;
+      // Only a fresh space snapshot can confirm visibility at the same version after not_found.
+      if (version < tomb || (version === tomb && !d.spaces)) return false;
+      this.gone.delete(id);
+      return true;
+    };
     if (d.issues?.length) {
       const at = new Map(ws.issues.map((i, k) => [i.id, k]));
       const issues = [...ws.issues];
@@ -145,11 +153,7 @@ export class Store {
         const k = at.get(incoming.id);
         const cur = k === undefined ? undefined : issues[k];
         if (cur && incoming.version < cur.version) continue;
-        const tomb = this.gone.get(incoming.id);
-        if (tomb !== undefined) {
-          if (incoming.version <= tomb) continue;
-          this.gone.delete(incoming.id);
-        }
+        if (!canRestore(incoming.id, incoming.version)) continue;
         let next = { ...incoming, body: incoming.body ?? cur?.body ?? null };
         if (incoming.blocked && !incoming.blockedBy && cur?.blockedBy) next.blockedBy = cur.blockedBy;
         for (const p of this.pending.get(incoming.id) ?? []) next = patchIssue(next, p.patch);
@@ -173,11 +177,7 @@ export class Store {
           const k = list.findIndex((y) => y.id === x.id);
           if (x.version !== undefined) {
             if (k >= 0 && (list[k]!.version ?? -1) > x.version) continue;
-            const tomb = this.gone.get(x.id);
-            if (tomb !== undefined) {
-              if (x.version <= tomb) continue;
-              this.gone.delete(x.id);
-            }
+            if (!canRestore(x.id, x.version)) continue;
           }
           if (k >= 0) list[k] = x;
           else list.push(x);

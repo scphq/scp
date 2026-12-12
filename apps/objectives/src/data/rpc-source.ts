@@ -49,7 +49,10 @@ import type {
 } from "./wire";
 
 const PAGE = 200;
+const EVENT_PAGE = 500;
 const POLL_MS = 5000;
+const RETRY_MAX_MS = 30_000;
+const RESYNC_AFTER = 5;
 /** how often an open stream's client checks which spaces it still sees: the stream carries no event for a space the caller lost */
 const SPACES_MS = 60_000;
 
@@ -71,6 +74,9 @@ function unserved(e: unknown): boolean {
   if (!(e instanceof RpcFailure)) return false;
   const kind = e.error.data?.code ?? e.error.data?.error;
   return e.error.code === -32601 || kind === "method_not_found";
+}
+function notFound(e: unknown): boolean {
+  return e instanceof RpcFailure && (e.code === "not_found" || e.error.code === -32004);
 }
 const CATEGORIES = ["triage", "backlog", "unstarted", "started", "completed", "canceled"];
 
@@ -292,8 +298,18 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   let flushing = false;
   const caps = new Set<Capability>(OPTIONAL);
   const states = new Map<string, StateView>();
-  /** each space's last event seq, for catching up without a stream */
+  /** each space's last applied event */
   const seqs = new Map<string, number>();
+  const known = new Map<Id, { space: string | null; version: number }>();
+  const remember = (v: ItemView) => {
+    if (v.version >= (known.get(v.id)?.version ?? -1)) known.set(v.id, { space: v.archived_at ? null : v.space, version: v.version });
+  };
+  /** A missing item has no wire version. Remove through its last known version. */
+  const missing = (id: Id) => {
+    const item = known.get(id);
+    if (item) item.space = null;
+    return { id, version: item?.version ?? 0 };
+  };
   /** the spaces whose items and records reached the store; one whose snapshot failed is loaded again on the next reconciliation */
   const snapped = new Set<string>();
   /** open side chats this page reads, by their last message seq, for catching up without a stream */
@@ -394,23 +410,6 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
     return (await drain<T>("obj_records", { type, limit: pageMax, ...extra }, "records")).list;
   }
 
-  /** one record type for many items, first pages batched, later pages followed */
-  async function perItem<T>(type: string, ids: Id[], key: "item" | "project"): Promise<T[]> {
-    if (!ids.length) return [];
-    const first = await Promise.all(
-      ids.map((id) => client.call<{ records: T[]; cursor: string | null; principals?: Principals }>("obj_records", { type, [key]: id, limit: pageMax })),
-    );
-    const out: T[] = [];
-    await Promise.all(
-      first.map(async (page, k) => {
-        absorb(page.principals);
-        out.push(...page.records);
-        if (page.cursor) out.push(...(await drain<T>("obj_records", { type, [key]: ids[k], cursor: page.cursor, limit: pageMax }, "records")).list);
-      }),
-    );
-    return out;
-  }
-
   /** each space's cycles; a server without cycles loses the capability */
   function cyclesOf(list: SpaceView[]): Promise<Cycle[]> {
     return Promise.all(
@@ -427,20 +426,22 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   }
 
   /** the milestones of projects and the status updates of projects and initiatives */
-  async function projectRecords(projects: Project[], initiatives: Initiative[]): Promise<{ milestones: Milestone[]; updates: StatusUpdate[] }> {
+  async function projectRecords(
+    projects: Project[],
+    initiatives: Initiative[],
+    recovering?: Id,
+  ): Promise<{ milestones: Milestone[]; updates: StatusUpdate[] }> {
     const [milestones, updates] = await Promise.all([
-      perItem<MilestoneView>(
-        "milestone",
-        projects.map((p) => p.id),
-        "project",
-      ),
-      perItem<UpdateView>(
-        "update",
-        [...projects, ...initiatives].map((p) => p.id),
-        "item",
+      Promise.all(projects.map((p) => records<MilestoneView>("milestone", { project: p.id }))),
+      Promise.all(
+        [...projects, ...initiatives].map((p) => {
+          const read = records<UpdateView>("update", { item: p.id });
+          // The same unavailable status history may have blocked the posted event.
+          return p.spaceId === recovering ? read.catch(() => []) : read;
+        }),
       ),
     ]);
-    return { milestones: milestones.map(milestoneOf), updates: updates.map(updateOf) };
+    return { milestones: milestones.flat().map(milestoneOf), updates: updates.flat().map(updateOf) };
   }
 
   /** fills in who blocks each blocked issue, from its relation records */
@@ -487,21 +488,21 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
 
   let reconciling: Promise<unknown> = Promise.resolve();
   /** one reconciliation at a time, so an older read never answers after a newer one */
-  function reconcile(force: boolean): Promise<Delta | null> {
-    const run = reconciling.then(() => reconcileNow(force));
+  function reconcile(force: boolean, resync?: string): Promise<Delta | null> {
+    const run = reconciling.then(() => reconcileNow(force, resync));
     reconciling = run.catch(() => {});
     return run;
   }
 
   /**
    * brings the visible spaces up to date: spaces the caller gained have their items paged in and
-   * their events followed, spaces it lost leave. Without `force`, an unchanged space list answers null.
+   * their events followed, spaces it lost leave. A resync replaces one space's snapshot and cursor.
    */
-  async function reconcileNow(force: boolean): Promise<Delta | null> {
+  async function reconcileNow(force: boolean, resync?: string): Promise<Delta | null> {
     if (!loaded) return null;
     const r = await client.call<{ spaces: SpaceView[]; principals: Principals }>("obj_spaces");
     absorb(r.principals);
-    const fresh = r.spaces.filter((s) => !snapped.has(s.address));
+    const fresh = r.spaces.filter((s) => s.address === resync || !snapped.has(s.address));
     const gone = [...new Set([...seqs.keys(), ...snapped])].filter((a) => !r.spaces.some((s) => s.address === a));
     if (!force && !fresh.length && !gone.length) return null;
     for (const a of gone) {
@@ -512,18 +513,38 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       spaceIds.set(s.address, s.id);
       for (const st of s.states) states.set(`${s.address}/${st.id}`, st);
     }
-    for (const s of fresh) seqs.set(s.address, s.seq);
+    for (const s of fresh) if (!seqs.has(s.address)) seqs.set(s.address, s.seq);
+    // Keep writes that arrive while the replacement snapshot is paging.
+    const recovering = fresh.find((s) => s.address === resync);
+    const previous = new Map<Id, number>();
+    if (recovering) {
+      for (const [id, item] of known) if (item.space === recovering.address) previous.set(id, item.version);
+    }
     const pages = await Promise.all(fresh.flatMap((s) => CATEGORIES.map((c) => pageAll(s.address, c))));
-    const parts = split(pages.flat());
+    const items = pages.flat();
+    const parts = split(items);
     const [{ issues }, cycles, { milestones, updates }] = await Promise.all([
       withBlockers({ issues: parts.issues }),
       cyclesOf(fresh),
-      projectRecords(parts.projects, parts.initiatives),
+      projectRecords(parts.projects, parts.initiatives, recovering?.id),
     ]);
     const [views, labels] = [await viewsOf(r.spaces), await labelsOf(r.spaces)];
     for (const s of fresh) snapped.add(s.address);
+    for (const item of items) {
+      remember(item);
+      if (item.space === resync) previous.delete(item.id);
+    }
+    const removed = [];
+    if (recovering) {
+      for (const [id, version] of previous) {
+        const current = known.get(id);
+        if (current?.space === recovering.address && current.version === version) removed.push(missing(id));
+      }
+      seqs.set(recovering.address, recovering.seq);
+    }
     return {
       issues,
+      ...(removed.length ? { removed } : {}),
       spaces: r.spaces.map(spaceOf),
       views,
       workspace: {
@@ -570,6 +591,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
   const itemDelta = (views: ItemView[]): Delta => {
     const d: Delta = { issues: [], workspace: { projects: [], initiatives: [] }, removed: [] };
     for (const v of views) {
+      remember(v);
       if (v.archived_at) {
         d.removed!.push({ id: v.id, version: v.version });
         continue;
@@ -683,7 +705,9 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       const streams = boot.spaces.flatMap((s) => CATEGORIES.map((c) => pageAll(s.address, c)));
       const [pages, cycles, box] = await Promise.all([Promise.all(streams), cyclesOf(boot.spaces), inbox()]);
       for (const sp of boot.spaces) snapped.add(sp.address);
-      const parts = split(pages.flat());
+      const items = pages.flat();
+      for (const item of items) remember(item);
+      const parts = split(items);
       const { projects, initiatives } = parts;
       const { issues } = await withBlockers({ issues: parts.issues });
       const { milestones, updates } = await projectRecords(projects, initiatives);
@@ -879,11 +903,13 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
           if (p.targetOn !== undefined) set.target_on = p.targetOn;
           if (p.startOn !== undefined) set.start_on = p.startOn;
           const v = await client.call<ItemView>("obj_update", { item: m.id, set });
+          remember(v);
           return { workspace: { projects: [projectOf(v, sid(v.space))] } };
         }
         case "update.create": {
           const u = await client.call<UpdateView>("obj_put", { type: "update", item: m.targetId, health: m.health, body: m.body });
           const [v] = await fetchItems([m.targetId]);
+          remember(v!);
           const s = sid(v!.space);
           return {
             workspace: { updates: [updateOf(u)], ...(v!.kind === "project" ? { projects: [projectOf(v!, s)] } : { initiatives: [initiativeOf(v!, s)] }) },
@@ -941,34 +967,117 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
       let revalidate: ReturnType<typeof setInterval> | undefined;
       let opened = false;
       let polling = false;
-      /** one frame; `strict` lets a failure throw so a poll retries it rather than skipping it */
-      const frame = async (e: ObjStreamEvent, strict = false) => {
-        if (e.type === "obj_chat") {
-          listener({ kind: "chat", chat: e.chat, message: e.message });
-          return;
-        }
-        if (e.type === "obj_inbox") {
-          listener({ kind: "delta", delta: { workspace: await inbox() } });
-          return;
-        }
+      let stopped = false;
+      type Frame = Extract<ObjStreamEvent, { type: "obj" }>;
+      /** One writer per space. A reconnect requests a read even if a frame is already in flight. */
+      type Work = {
+        through: number;
+        frames: Map<number, Frame>;
+        catchUp: boolean;
+        failures: number;
+        running: boolean;
+        timer?: ReturnType<typeof setTimeout>;
+      };
+      const pending = new Map<string, Work>();
+      const frame = async (e: Frame, work: Work) => {
         const id = e.item?.id ?? e.event.item;
-        const views = e.item
-          ? [e.item]
-          : id
-            ? await fetchItems([id]).catch((err: unknown) => (strict && !(err instanceof RpcFailure && err.error.code === -32004) ? Promise.reject(err) : []))
-            : [];
-        if (views.length || id) listener({ kind: "delta", delta: await withBlockers(itemDelta(views)), ...(id ? { issueId: id } : {}) });
-        if (e.event.type === "posted" && id) {
-          const updates = await records<UpdateView>("update", { item: id });
-          listener({ kind: "delta", delta: { workspace: { updates: updates.map(updateOf) } } });
+        if (id) {
+          const views = e.item
+            ? [e.item]
+            : await fetchItems([id]).catch((err: unknown) => {
+                if (!notFound(err)) throw err;
+                return [];
+              });
+          const delta = views.length ? await withBlockers(itemDelta(views)) : null;
+          if (stopped || !seqs.has(e.space)) return;
+          if (delta) listener({ kind: "delta", delta, issueId: id });
+          else listener({ kind: "delta", delta: { removed: [missing(id)] } });
+          if (views.length && e.event.type === "posted") {
+            const updates = await records<UpdateView>("update", { item: id });
+            if (!stopped && seqs.has(e.space)) listener({ kind: "delta", delta: { workspace: { updates: updates.map(updateOf) } } });
+          }
         }
         if (e.event.type === "space") {
           const d = await reconcile(true);
-          if (d) listener({ kind: "delta", delta: d });
+          if (!stopped && d) listener({ kind: "delta", delta: d });
         }
-        if (e.seq > (seqs.get(e.space) ?? 0)) seqs.set(e.space, e.seq);
+        if (stopped || seqs.get(e.space) !== e.seq - 1) return;
+        seqs.set(e.space, e.seq);
+        work.failures = 0;
         clearTimeout(decisionTimer);
         decisionTimer = setTimeout(() => listener({ kind: "decisions" }), 300);
+      };
+      const replay = async (space: string, after: number, work: Work) => {
+        let r: { events: EventView[]; principals: Principals };
+        try {
+          r = await client.call("obj_events", { space, after, limit: EVENT_PAGE });
+        } catch (e) {
+          if (!notFound(e)) throw e;
+          const d = await reconcile(false);
+          if (!stopped && d) listener({ kind: "delta", delta: d });
+          return;
+        }
+        absorb(r.principals);
+        if (opened) {
+          work.through = Math.max(work.through, r.events.at(-1)?.seq ?? 0);
+          if (r.events.length === EVENT_PAGE) work.catchUp = true;
+        }
+        for (const event of r.events) {
+          if (stopped || seqs.get(space) !== event.seq - 1) return;
+          await frame({ type: "obj", at: event.at, space, seq: event.seq, event }, work);
+        }
+      };
+      const run = async (space: string, work: Work) => {
+        work.running = true;
+        while (!stopped) {
+          const after = seqs.get(space);
+          if (after === undefined || (!work.catchUp && after >= work.through)) break;
+          try {
+            if (work.failures >= RESYNC_AFTER) {
+              const d = await reconcile(false, space);
+              if (!stopped && d) listener({ kind: "delta", delta: d });
+              work.failures = 0;
+              continue;
+            }
+            const next = work.frames.get(after + 1);
+            if (next) {
+              work.frames.delete(next.seq);
+              await frame(next, work);
+            } else {
+              work.catchUp = false;
+              await replay(space, after, work);
+            }
+            if (seqs.get(space) !== after || after >= work.through || work.frames.has(after + 1)) continue;
+          } catch {
+            // A failed read and an empty page before a known frame both leave a gap.
+          }
+          if (stopped || !seqs.has(space)) break;
+          work.frames.clear();
+          work.catchUp = true;
+          if (++work.failures === RESYNC_AFTER) continue;
+          work.running = false;
+          if (poll) return;
+          const delay = Math.min((opts.pollMs ?? POLL_MS) * 2 ** (work.failures - 1), RETRY_MAX_MS);
+          work.timer = setTimeout(() => {
+            delete work.timer;
+            void run(space, work);
+          }, delay);
+          return;
+        }
+        pending.delete(space);
+      };
+      const follow = (space: string, e?: Frame) => {
+        if (stopped) return;
+        if (e && !seqs.has(space)) seqs.set(space, e.seq - 1);
+        if (e && e.seq <= seqs.get(space)!) return;
+        const work: Work = pending.get(space) ?? { through: 0, frames: new Map(), catchUp: false, failures: 0, running: false };
+        if (e) {
+          work.through = Math.max(work.through, e.seq);
+          if (!work.timer && work.frames.size < EVENT_PAGE) work.frames.set(e.seq, e);
+        } else work.catchUp = true;
+        if (work.running || work.timer) return;
+        pending.set(space, work);
+        return run(space, work);
       };
       /** without a stream (a bearer, or none offered), catch up with the spec'd `obj_events` instead */
       const tick = async () => {
@@ -977,23 +1086,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
         try {
           const changed = await reconcile(false);
           if (changed) listener({ kind: "delta", delta: changed });
-          let lost = false;
-          for (const [space, after] of [...seqs]) {
-            let r: { events: EventView[]; principals: Principals };
-            try {
-              r = await client.call<{ events: EventView[]; principals: Principals }>("obj_events", { space, after, limit: 500 });
-            } catch (e) {
-              if (!(e instanceof RpcFailure && e.code === "not_found")) throw e;
-              lost = true;
-              continue;
-            }
-            absorb(r.principals);
-            for (const ev of r.events) await frame({ type: "obj", at: ev.at, space, seq: ev.seq, event: ev }, true);
-          }
-          if (lost) {
-            const d = await reconcile(false);
-            if (d) listener({ kind: "delta", delta: d });
-          }
+          await Promise.all([...seqs.keys()].map((space) => follow(space)));
           const box = await inbox();
           listener({ kind: "delta", delta: { workspace: box } });
           for (const [chat, after] of chats) {
@@ -1008,7 +1101,9 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
         }
       };
       const off = t.events(async (e) => {
+        if (stopped) return;
         if (e.type === "open") {
+          const catchUp = opened || poll ? [...seqs.keys()] : [...pending.keys()];
           opened = true;
           clearInterval(poll);
           poll = undefined;
@@ -1020,6 +1115,7 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
             );
           }, opts.spacesMs ?? SPACES_MS);
           listener({ kind: "status", open: true });
+          await Promise.all(catchUp.map((space) => follow(space)));
           return;
         }
         if (e.type === "closed") {
@@ -1029,10 +1125,15 @@ export function createRpcSource(t: Transport, opts: { pollMs?: number; spacesMs?
           if (!opened && !poll) poll = setInterval(() => void tick(), opts.pollMs ?? POLL_MS);
           return;
         }
-        await frame(e as ObjStreamEvent);
+        if (e.type === "obj") await follow(e.space, e);
+        if (e.type === "obj_chat") listener({ kind: "chat", chat: e.chat, message: e.message });
+        if (e.type === "obj_inbox") listener({ kind: "delta", delta: { workspace: await inbox() } });
       });
       return () => {
+        stopped = true;
         live = null;
+        for (const work of pending.values()) clearTimeout(work.timer);
+        pending.clear();
         clearTimeout(decisionTimer);
         clearInterval(poll);
         clearInterval(revalidate);
