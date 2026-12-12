@@ -1,4 +1,4 @@
-import { LIMITS, type PeekLevel } from "./protocol"
+import { LIMITS, parseTimestamp, type PeekLevel, type PeekTurn } from "./protocol"
 import { PREAMBLE, stripControl, stripSteerNote } from "./render"
 import { redactSecrets } from "./scrub"
 
@@ -20,6 +20,36 @@ export const PEEK = {
 } as const
 
 export const OMITTED = "[relay message omitted]"
+
+export type PeekDigest = {
+  at_seq: number
+  at: string
+  turns: Pick<PeekTurn, "role" | "at" | "text">[]
+}
+
+/** The unique item event that both the launch and the historical seed name. */
+export function peekAnchor(seed: string, item: string, seq: number) {
+  if (!item || !Number.isSafeInteger(seq) || seq <= 0) return null
+  try {
+    const parsed = JSON.parse(seed) as {
+      at_seq: unknown
+      context?: {
+        item?: { id?: unknown }
+        activity?: { item?: unknown; seq?: unknown; at?: unknown }[]
+        agent?: { principal?: { id?: unknown; address?: unknown; kind?: unknown } }
+      }
+    }
+    const context = parsed.context
+    if (parsed.at_seq !== seq || context?.item?.id !== item || !Array.isArray(context.activity)) return null
+    const matches = context.activity.filter((event) => event?.seq === seq && event.item === item)
+    const stamp = matches[0]?.at
+    if (matches.length !== 1 || typeof stamp !== "string" || !/(?:[Zz]|\+00:00)$/.test(stamp)) return null
+    const at = parseTimestamp(stamp)
+    return at === null ? null : { at, principal: context.agent?.principal }
+  } catch {
+    return null
+  }
+}
 
 const OPEN = /<relay-message\b/i
 const CLOSE = /<\/relay-message\s*>/i
@@ -104,6 +134,7 @@ export function clip(text: string, max: number): { text: string; cut: boolean } 
     end = boundary
     for (const [start, stop] of markers) if (start < end && stop > end) end = stop
   }
+  if (end > 0 && /[\ud800-\udbff]/.test(text[end - 1]!)) end--
   return { text: `${text.slice(0, end).trimEnd()}...`, cut: true }
 }
 

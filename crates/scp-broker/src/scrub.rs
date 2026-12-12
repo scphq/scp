@@ -186,6 +186,27 @@ pub fn clip(text: &str, max: usize) -> (String, bool) {
     if chars.len() <= max {
         return (text.to_owned(), false);
     }
+    (clipped(text, &chars, max.saturating_sub(3)), true)
+}
+
+/// The launcher's character budget counts UTF-16 units.
+pub fn clip_utf16(text: &str, max: usize) -> String {
+    if text.encode_utf16().count() <= max {
+        return text.to_owned();
+    }
+    let chars = chars_of(text);
+    let mut units = 0;
+    let end = chars
+        .iter()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= max.saturating_sub(3)
+        })
+        .count();
+    clipped(text, &chars, end)
+}
+
+fn clipped(text: &str, chars: &[char], mut end: usize) -> String {
     let markers: Vec<(usize, usize)> = marker_spans()
         .find_iter(text)
         .map(|m| {
@@ -193,7 +214,6 @@ pub fn clip(text: &str, max: usize) -> (String, bool) {
             (start, start + m.as_str().chars().count())
         })
         .collect();
-    let mut end = max.saturating_sub(3);
     for (start, stop) in &markers {
         if *start < end && *stop > end {
             end = *start;
@@ -213,7 +233,7 @@ pub fn clip(text: &str, max: usize) -> (String, bool) {
         }
     }
     let kept: String = chars[..end.min(chars.len())].iter().collect();
-    (format!("{}...", kept.trim_end()), true)
+    format!("{}...", kept.trim_end())
 }
 
 pub fn after_cut_key(text: &str) -> Option<&str> {

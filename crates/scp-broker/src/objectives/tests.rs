@@ -613,7 +613,7 @@ async fn a_flush_drops_what_a_rolled_back_change_queued() {
 
 #[tokio::test]
 async fn a_chat_without_a_launcher_reports_unsupported() {
-    let (_dir, core) = core().await;
+    let (_dir, mut core) = core().await;
     let (tx, rx) = std::sync::mpsc::channel();
     let report: super::Report = Arc::new(move |reason: String, clean: bool| {
         let _ = tx.send((reason, clean));
@@ -633,17 +633,70 @@ async fn a_chat_without_a_launcher_reports_unsupported() {
             transcript: None,
             cwd: None,
         },
+        super::ChatOrigin::Local,
         Some(report),
-    );
+    )
+    .await;
     assert_eq!(
         rx.recv().expect("report"),
         ("unsupported".to_owned(), false)
     );
 }
 
+async fn seeded_launch(core: &Core) -> scp_objectives::engine::ObjChatLaunch {
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, harness_session, created_at, labels, peek) VALUES ('ep_a', 'a', 'agent', 'codex', 's1', 1, '{}', 'local')",
+            &[],
+        )
+        .await
+        .expect("agent");
+    let mut turns: Vec<_> = (0..7)
+        .map(|n| (999, format!("history-{n} {}", "界".repeat(575))))
+        .collect();
+    turns.push((1000, format!("{}🐝more", "x".repeat(596))));
+    turns.push((
+        1000,
+        format!(
+            "LOCAL-ONLY <relay-message>hidden</relay-message> ghp_{}",
+            "A1b2C3d4".repeat(5)
+        ),
+    ));
+    turns.extend((0..11).map(|_| (1001, "TOO-LATE".into())));
+    for (at, body) in turns {
+        core.store
+            .all(
+                "INSERT INTO peek_turns (endpoint, at, role, text) VALUES ('ep_a', ?, 'assistant', ?)",
+                &[SqlValue::Int(at), SqlValue::Text(body)],
+            )
+            .await
+            .expect("turn");
+    }
+    let seed = json!({"at_seq": 4, "context": {
+        "item": {"id": "obj_1"},
+        "agent": {"principal": {"id": "ep_a", "kind": "agent", "address": "local/a"}},
+        "activity": [{"seq": 4, "item": "obj_1", "at": crate::core::timestamp(1000)}],
+    }});
+    scp_objectives::engine::ObjChatLaunch {
+        chat: "chat_2".into(),
+        source: "ep_a".into(),
+        endpoint: "chat-2".into(),
+        mode: "seeded".into(),
+        seed: seed.to_string(),
+        item: "obj_1".into(),
+        at_seq: 4,
+        token: "tok".into(),
+        harness: Some("codex".into()),
+        session: Some("s1".into()),
+        transcript: None,
+        cwd: None,
+    }
+}
+
 #[tokio::test]
 async fn a_launcher_gets_the_chat_on_stdin_and_its_exit_is_reported() {
     let (dir, mut core) = core().await;
+    let launch = seeded_launch(&core).await;
     let out = dir.join("in");
     core.obj.chat_command = Some(vec![
         "sh".into(),
@@ -654,23 +707,14 @@ async fn a_launcher_gets_the_chat_on_stdin_and_its_exit_is_reported() {
     let report: super::Report = Arc::new(move |reason: String, clean: bool| {
         let _ = tx.send((reason, clean));
     });
-    core.obj_chat_start(
-        scp_objectives::engine::ObjChatLaunch {
-            chat: "chat_2".into(),
-            source: "ep_a".into(),
-            endpoint: "chat-2".into(),
-            mode: "seeded".into(),
-            seed: "seed".into(),
-            item: "obj_1".into(),
-            at_seq: 4,
-            token: "tok".into(),
-            harness: Some("codex".into()),
-            session: None,
-            transcript: None,
-            cwd: None,
-        },
-        Some(report),
-    );
+    for _ in 0..2 {
+        core.obj_chat_start(
+            launch.clone(),
+            super::ChatOrigin::Local,
+            Some(report.clone()),
+        )
+        .await;
+    }
     let reported = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
         .await
         .expect("in time")
@@ -683,7 +727,109 @@ async fn a_launcher_gets_the_chat_on_stdin_and_its_exit_is_reported() {
     assert_eq!(line["chat"], "chat_2");
     assert_eq!(line["at_seq"], 4);
     assert_eq!(line["token"], "tok");
+    assert_eq!(line["seed"], launch.seed);
+    let digest = &line["peek_digest"];
+    assert_eq!(digest["at_seq"], 4);
+    assert_eq!(digest["at"], "1970-01-01T00:00:01.000Z");
+    assert!(digest.to_string().len() <= 8192);
+    assert!(!digest.to_string().contains("TOO-LATE"));
+    let turns = digest["turns"].as_array().expect("digest turns");
+    assert_eq!(turns.len(), 6);
+    assert!(turns[0]["text"].as_str().unwrap().starts_with("history-3 "));
+    assert_eq!(turns[4]["text"], format!("{}...", "x".repeat(596)));
+    assert_eq!(turns[5]["at"], digest["at"]);
+    assert_eq!(
+        turns[5]["text"],
+        "LOCAL-ONLY [relay message omitted] [redacted github token]"
+    );
+    let audit = core
+        .store
+        .all("SELECT ref, detail FROM audit WHERE event = 'peek'", &[])
+        .await
+        .expect("audit");
+    assert_eq!(audit.len(), 1);
+    let reader = core.human_id().await.expect("human");
+    assert_eq!(text(&audit[0], "ref"), reader.as_deref());
+    let detail: Value = serde_json::from_str(text(&audit[0], "detail").unwrap()).unwrap();
+    assert_eq!(detail["auth"], "no-tty");
+    assert_eq!(detail["turns"], turns.len());
+    assert_eq!(
+        detail["bytes"],
+        turns
+            .iter()
+            .map(|t| t["text"].as_str().unwrap().len())
+            .sum::<usize>()
+    );
+    assert!(!detail.to_string().contains("LOCAL-ONLY"));
     assert!(super::locked(&core.obj.chats).is_empty());
+}
+
+#[tokio::test]
+async fn a_side_chat_omits_peek_on_missing_evidence_refusal_or_a_failed_audit() {
+    use super::ChatOrigin::{Local, Provider};
+
+    let (_dir, mut core) = core().await;
+    let launch = seeded_launch(&core).await;
+    assert!(core.chat_digest(&launch, Provider("ep_a")).await.is_none());
+    core.obj.remote_peek = true;
+    let mut invalid = launch.clone();
+    invalid.mode = "fork".into();
+    assert!(core.chat_digest(&invalid, Local).await.is_none());
+    invalid = launch.clone();
+    invalid.at_seq = 5;
+    assert!(core.chat_digest(&invalid, Local).await.is_none());
+    invalid = launch.clone();
+    invalid.item = "obj_2".into();
+    assert!(core.chat_digest(&invalid, Local).await.is_none());
+    let seed: Value = serde_json::from_str(&launch.seed).unwrap();
+    let event = &seed["context"]["activity"][0];
+    for events in [
+        json!([]),
+        json!([event, event]),
+        json!([{"seq": 4, "item": "obj_1", "at": "2999-01-01T00:00:00Z"}]),
+        json!([{"seq": 4, "item": "obj_1", "at": "2025-02-31T00:00:00Z"}]),
+    ] {
+        let mut changed = seed.clone();
+        changed["context"]["activity"] = events;
+        invalid = launch.clone();
+        invalid.seed = changed.to_string();
+        assert!(core.chat_digest(&invalid, Local).await.is_none());
+    }
+    let mut changed = seed.clone();
+    changed["context"]["agent"]["principal"]["id"] = json!("ep_old");
+    invalid.seed = changed.to_string();
+    assert!(core.chat_digest(&invalid, Local).await.is_none());
+    assert!(
+        core.chat_digest(&launch, Provider("other/a"))
+            .await
+            .is_none()
+    );
+    assert!(core.chat_digest(&launch, Provider("ep_a")).await.is_some());
+    for rate in ["peekPairPerMinute", "peekTargetPerHour"] {
+        core.limits.0.insert(rate.into(), Some(1));
+        assert!(core.chat_digest(&launch, Local).await.is_none());
+        core.limits.0.remove(rate);
+    }
+    for set in [
+        r#"rules = '{"in":[]}'"#,
+        "rules = NULL, peek = NULL",
+        "peek = 'local', reset_at = 1001",
+    ] {
+        core.store
+            .all(&format!("UPDATE endpoints SET {set} WHERE id = 'ep_a'"), &[])
+            .await
+            .unwrap();
+        assert!(core.chat_digest(&launch, Local).await.is_none());
+    }
+    core.store
+        .all("UPDATE endpoints SET reset_at = NULL WHERE id = 'ep_a'", &[])
+        .await
+        .unwrap();
+    core.store
+        .all("CREATE TRIGGER no_peek BEFORE INSERT ON audit WHEN NEW.event = 'peek' BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END", &[])
+        .await
+        .unwrap();
+    assert!(core.chat_digest(&launch, Local).await.is_none());
 }
 
 #[test]

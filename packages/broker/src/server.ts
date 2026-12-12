@@ -4,6 +4,7 @@ import {
   OBJ_MUTATING,
   OBJ_PARTS,
   objEventHides,
+  peekAnchor,
   type ObjectivesProvider,
   type ObjHost,
   type ObjProviderFrame,
@@ -30,6 +31,7 @@ import {
   type EndpointView,
   isTopicAddress,
   LIMITS,
+  matches,
   parseTopic,
   type Published,
   type PublishResult,
@@ -103,7 +105,7 @@ export interface BrokerOptions {
   ownershipEveryMs?: number | undefined
   /** when a process started, as a harness-instance key spells it (default `ps`); a spawn's worker stops counting once its process's differs */
   startOf?: ((pid: number, expected: string) => string | undefined) | undefined
-  /** where a judge model's key_env is read (default the broker's environment) */
+  /** broker environment for limits, judge keys and SCP_OBJ_CHAT_REMOTE_PEEK (default the process environment) */
   env?: Record<string, string | undefined> | undefined
   /** the judge model client for a policy's `judge.model` (default the provider's HTTP API) */
   judgeClient?: JudgeClientFactory | undefined
@@ -415,6 +417,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const objChats = new Map<string, ChildProcess>()
   let bound: BigIntStats | undefined
   let direct = false
+  const remotePeek = (options.env ?? process.env).SCP_OBJ_CHAT_REMOTE_PEEK === "1"
   try {
     const socketDir = privateDir(dirname(socket))
     for (const entry of readdirSync(socketDir, { withFileTypes: true })) {
@@ -627,13 +630,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           mode: String(params.mode ?? "seeded"),
           seed: String(params.seed ?? ""),
           item: String(params.item ?? ""),
-          at_seq: Number(params.at_seq ?? 0),
+          at_seq: typeof params.at_seq === "number" ? params.at_seq : 0,
           token: params.token,
           harness: source.harness,
           session: source.session,
           transcript: source.transcript,
           cwd: source.cwd,
         },
+        { hub: params.endpoint },
         report,
       )
     },
@@ -2524,13 +2528,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           mode: String(frame.mode ?? "seeded"),
           seed: String(frame.seed ?? ""),
           item: String(frame.item ?? ""),
-          at_seq: Number(frame.at_seq ?? 0),
+          at_seq: typeof frame.at_seq === "number" ? frame.at_seq : 0,
           token: frame.token,
           harness: source.harness,
           session: source.session,
           transcript: source.transcript,
           cwd: source.cwd,
         },
+        { provider: frame.source },
         (reason, clean) => void providerJob("obj_chat_failed", { chat: frame.chat, reason, clean }),
       )
       return
@@ -2574,24 +2579,57 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (id) for (const c of connections) if (c.data.endpoint === id) c.end()
   }
 
+  type Launch = Parameters<ObjHost["startChat"]>[0]
+  type ChatOrigin = "local" | { hub: unknown } | { provider: unknown }
+
+  function chatDigest(chat: Launch, origin: ChatOrigin) {
+    if (chat.mode !== "seeded" || (!chat.session && !chat.transcript) || (origin !== "local" && !remotePeek)) return
+    try {
+      const anchor = peekAnchor(chat.seed, chat.item, chat.at_seq)
+      const principal = anchor?.principal
+      if (!anchor || principal?.kind !== "agent") return
+      const local = core.objPrincipal(chat.source)
+      if (!local?.address || local.kind !== "agent") return
+      if (origin !== "local" && "hub" in origin) {
+        const link = bridge?.status()
+        if (!link?.connected || !link.account || origin.hub !== `${link.account}/${link.machine}/${local.name}` || principal.address !== origin.hub) return
+        const { kind, harness, labels } = core.whoami(chat.source)
+        if (options.bridge?.mirror && !options.bridge.mirror.some((sel) => matches(sel, { kind, harness, labels, handle: local.name }))) return
+      } else {
+        if (principal.id !== chat.source) return
+        if (origin !== "local" && origin.provider !== chat.source && origin.provider !== local.address && origin.provider !== local.name) return
+      }
+      loadPolicy()
+      if (!policyError) return core.peekForChat(chat.source, chat.at_seq, anchor.at)
+    } catch {
+      // A refused or failed read never prevents a launch.
+    }
+  }
+
   /** starts a side chat's launcher detached, its request on stdin; a broker without one marks the chat failed */
   function objChatStart(
-    chat: Parameters<ObjHost["startChat"]>[0],
+    chat: Launch,
+    origin: ChatOrigin,
     report: (reason: string, clean: boolean) => void = (reason, clean) => core.objectives.chatFailed(chat.chat, reason, clean),
   ): void {
+    if (objChats.has(chat.chat)) return
     const command = options.objChatCommand
     if (!command?.length) {
       report("unsupported", false)
       return
     }
     try {
-      const child = spawnChild(command[0]!, command.slice(1), { detached: true, stdio: ["pipe", "ignore", "ignore"], env: { ...process.env, SCP_DIR: dir } })
-      child.stdin?.end(`${JSON.stringify({ scp: 1, event: "chat", ...chat })}\n`)
+      const peek_digest = chatDigest(chat, origin)
+      const { SCP_OBJ_CHAT_REMOTE_PEEK: _consent, ...env } = process.env
+      const child = spawnChild(command[0]!, command.slice(1), { detached: true, stdio: ["pipe", "ignore", "ignore"], env: { ...env, SCP_DIR: dir } })
+      child.stdin?.on("error", () => {})
+      child.stdin?.end(`${JSON.stringify({ scp: 1, event: "chat", ...chat, peek_digest })}\n`)
       child.on("error", () => {
+        if (objChats.get(chat.chat) === child) objChats.delete(chat.chat)
         if (!closing) report("the launcher could not start", false)
       })
       child.on("exit", (code) => {
-        objChats.delete(chat.chat)
+        if (objChats.get(chat.chat) === child) objChats.delete(chat.chat)
         if (!closing) report(code ? `the launcher exited ${code}` : "the launcher exited", !code)
       })
       child.unref()
@@ -2609,7 +2647,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       notifyFleet({ type: "message", id: d.id, thread: `obj:${d.via}`, kind: "status", from: d.from, to: d.addresses, hop: 0, via: d.via })
     }
     for (const entry of out.chats) {
-      if ("start" in entry) objChatStart(entry.start)
+      if ("start" in entry) objChatStart(entry.start, "local")
       else if ("end" in entry) objChatStop(entry.end.chat, entry.end.endpoint)
       else
         for (const c of connections) {

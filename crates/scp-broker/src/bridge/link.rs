@@ -2128,7 +2128,7 @@ impl Bridge {
                     }
                 }
                 Inbound::Fleet(event) => self.remote_fleet(&guard, event).await,
-                Inbound::ObjChat(params) => self.obj_chat(&guard, params).await,
+                Inbound::ObjChat(params) => self.obj_chat(&mut guard, params).await,
                 Inbound::ObjChatEnd(params) => {
                     if let Some(chat) = params.get("chat").and_then(Value::as_str) {
                         let key = format!("hubchat:{chat}");
@@ -2144,7 +2144,7 @@ impl Bridge {
     }
 
     /// a side chat the hub starts on this machine; a failure is reported to the hub with the chat's launch token
-    async fn obj_chat(self: &Arc<Self>, core: &Core, params: Map<String, Value>) {
+    async fn obj_chat(self: &Arc<Self>, core: &mut Core, params: Map<String, Value>) {
         let (Some(chat), Some(token)) = (
             params.get("chat").and_then(Value::as_str),
             params.get("token").and_then(Value::as_str),
@@ -2191,18 +2191,22 @@ impl Bridge {
                 mode: text("mode", "seeded"),
                 seed: text("seed", ""),
                 item: text("item", ""),
-                at_seq: params
-                    .get("at_seq")
-                    .and_then(Value::as_f64)
-                    .map_or(0, |n| n as i64),
+                at_seq: params.get("at_seq").and_then(Value::as_i64).unwrap_or(0),
                 token: token.to_owned(),
                 harness: state.harness,
                 session: state.session,
                 transcript: state.transcript,
                 cwd: state.cwd,
             },
+            crate::objectives::ChatOrigin::Hub(
+                params
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
             Some(report),
-        );
+        )
+        .await;
     }
 
     async fn remote_fleet(&self, core: &Core, event: Map<String, Value>) {
@@ -2719,6 +2723,86 @@ mod tests {
         link.ready = true;
         link.known = known.iter().map(|h| (*h).to_owned()).collect();
         sent
+    }
+
+    #[tokio::test]
+    async fn a_hub_chat_digest_needs_local_consent_and_stays_on_launcher_stdin() {
+        let mut core = core().await;
+        insert_agent(&core, "lead", 1, false, None).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET harness_session = 's1', peek = 'local' WHERE id = 'lead'",
+                &[],
+            )
+            .await
+            .unwrap();
+        core.store
+            .all("INSERT INTO peek_turns (endpoint, at, role, text) VALUES ('lead', 1000, 'user', 'LOCAL-ONLY')", &[])
+            .await
+            .unwrap();
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        core.federation.account = Some("ada".into());
+        let mut sent = linked(&bridge, &["lead"]);
+        let input = core.obj.dir.join("input");
+        let logs = core.obj.dir.join("logs");
+        let log = std::fs::File::create(&logs).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || log.try_clone().unwrap())
+            .finish();
+        let _capture = tracing::subscriber::set_default(subscriber);
+        let address = "ada/laptop/lead";
+        let seed = json!({"at_seq": 4, "context": {
+            "item": {"id": "obj_1"},
+            "activity": [{"seq": 4, "item": "obj_1", "at": timestamp(1000)}],
+            "agent": {"principal": {"id": "ep_hub", "kind": "agent", "address": address}},
+        }});
+        for (consent, endpoint, expected) in [
+            (false, address, false),
+            (true, address, true),
+            (true, "ada/other/lead", false),
+        ] {
+            let mut env = std::collections::BTreeMap::new();
+            if consent {
+                env.insert("SCP_OBJ_CHAT_REMOTE_PEEK".into(), "1".into());
+            }
+            crate::objectives::configure(&mut core, &env, None)
+                .await
+                .unwrap();
+            core.obj.chat_command = Some(vec![
+                "sh".into(),
+                "-c".into(),
+                r#"test -z "$SCP_OBJ_CHAT_REMOTE_PEEK" && cat > "$SCP_DIR/input""#.into(),
+            ]);
+            let request = json!({
+                "chat": "chat_abcdef", "chat_endpoint": "chat-abcdef", "endpoint": endpoint,
+                "token": "token", "mode": "seeded", "item": "obj_1", "at_seq": 4,
+                "seed": seed.to_string(), "tty": true, "peek_digest": {"text": "injected"},
+            });
+            bridge
+                .obj_chat(&mut core, request.as_object().unwrap().clone())
+                .await;
+            let message = tokio::time::timeout(Duration::from_secs(10), sent.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let frame = message.to_text().unwrap();
+            assert!(frame.contains("obj_chat_state"));
+            let line: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+            assert_eq!(line["seed"], seed.to_string());
+            assert_eq!(line.get("peek_digest").is_some(), expected);
+            if expected {
+                assert_eq!(line["peek_digest"]["turns"][0]["text"], "LOCAL-ONLY");
+            }
+            let logs = std::fs::read_to_string(&logs).unwrap();
+            for private in ["LOCAL-ONLY", "peek_digest", "injected"] {
+                assert!(!frame.contains(private));
+                assert!(!logs.contains(private));
+            }
+            assert!(sent.try_recv().is_err());
+        }
     }
 
     async fn mirrored(sent: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Value> {
