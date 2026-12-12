@@ -1,17 +1,17 @@
 {
   "name": "@scp-dev/relay-server",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Self-hosted SCP relay server",
   "bin": {
     "scp-relay": "bin/scp-relay.js"
   },
   "optionalDependencies": {
-    "@scp-dev/relay-server-darwin-arm64": "2.0.0",
-    "@scp-dev/relay-server-darwin-x64": "2.0.0",
-    "@scp-dev/relay-server-linux-x64-gnu": "2.0.0",
-    "@scp-dev/relay-server-linux-arm64-gnu": "2.0.0",
-    "@scp-dev/relay-server-linux-x64-musl": "2.0.0",
-    "@scp-dev/relay-server-win32-x64": "2.0.0"
+    "@scp-dev/relay-server-darwin-arm64": "2.0.1",
+    "@scp-dev/relay-server-darwin-x64": "2.0.1",
+    "@scp-dev/relay-server-linux-x64-gnu": "2.0.1",
+    "@scp-dev/relay-server-linux-arm64-gnu": "2.0.1",
+    "@scp-dev/relay-server-linux-x64-musl": "2.0.1",
+    "@scp-dev/relay-server-win32-x64": "2.0.1"
   },
   "engines": {
     "node": ">=18"

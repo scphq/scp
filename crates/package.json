@@ -1,6 +1,6 @@
 {
   "name": "scp-relay",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "Release version of the Rust relay, its npm packages, images and the dashboard",
   "license": "Apache-2.0"

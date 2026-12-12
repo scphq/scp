@@ -28,7 +28,7 @@
     },
     "apps/relay": {
       "name": "@scp-dev/relay",
-      "version": "0.9.0",
+      "version": "0.9.1",
       "dependencies": {
         "@cloudflare/workers-oauth-provider": "1.2.3",
         "@scp-dev/core": "workspace:*",
@@ -64,11 +64,11 @@
     },
     "crates": {
       "name": "scp-relay",
-      "version": "2.0.0",
+      "version": "2.0.1",
     },
     "packages/broker": {
       "name": "@scp-dev/broker",
-      "version": "0.17.0",
+      "version": "0.17.1",
       "dependencies": {
         "@scp-dev/core": "workspace:*",
         "@scp-dev/hub": "workspace:*",
@@ -79,7 +79,7 @@
     },
     "packages/cli": {
       "name": "@scp-dev/cli",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "bin": {
         "swarm": "./dist/cli.js",
       },
@@ -97,11 +97,11 @@
         "tsup": "^8.5.1",
       },
       "optionalDependencies": {
-        "@scp-dev/native-darwin-arm64": "2.0.0",
-        "@scp-dev/native-darwin-x64": "2.0.0",
-        "@scp-dev/native-linux-arm64-gnu": "2.0.0",
-        "@scp-dev/native-linux-x64-gnu": "2.0.0",
-        "@scp-dev/native-linux-x64-musl": "2.0.0",
+        "@scp-dev/native-darwin-arm64": "2.0.1",
+        "@scp-dev/native-darwin-x64": "2.0.1",
+        "@scp-dev/native-linux-arm64-gnu": "2.0.1",
+        "@scp-dev/native-linux-x64-gnu": "2.0.1",
+        "@scp-dev/native-linux-x64-musl": "2.0.1",
       },
     },
     "packages/conformance": {
@@ -115,14 +115,14 @@
     },
     "packages/core": {
       "name": "@scp-dev/core",
-      "version": "0.23.0",
+      "version": "0.24.0",
       "devDependencies": {
         "tsup": "^8.5.1",
       },
     },
     "packages/dashboard": {
       "name": "@scp-dev/dashboard",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "bin": {
         "scp-dashboard": "dist/server.js",
       },
@@ -134,7 +134,7 @@
     },
     "packages/hub": {
       "name": "@scp-dev/hub",
-      "version": "0.18.0",
+      "version": "0.18.1",
       "dependencies": {
         "@scp-dev/core": "workspace:*",
       },
@@ -144,7 +144,7 @@
     },
     "packages/mcp": {
       "name": "@scp-dev/mcp",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "dependencies": {
         "@scp-dev/broker": "workspace:*",
         "@scp-dev/core": "workspace:*",
@@ -155,7 +155,7 @@
     },
     "packages/mesh": {
       "name": "@scp-dev/mesh",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "dependencies": {
         "@scp-dev/broker": "workspace:*",
         "@scp-dev/core": "workspace:*",
@@ -179,7 +179,7 @@
     },
     "packages/spec": {
       "name": "@scp-dev/spec",
-      "version": "0.10.0",
+      "version": "0.11.0",
     },
   },
   "packages": {

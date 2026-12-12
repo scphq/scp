@@ -19,7 +19,7 @@ async-trait.workspace = true
 libc = "=0.2.191"
 rand.workspace = true
 hex.workspace = true
-scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.0.0" }
+scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.0.1" }
 scp-objectives = { path = "../scp-objectives", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
