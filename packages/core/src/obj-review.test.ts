@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite"
 import { expect, spyOn, test } from "bun:test"
 import { RelayCore } from "./core"
-import { independentReviewer, reviewMaterial } from "./obj-review"
+import { LocalObjectivesProvider, OBJ_PARTS } from "./obj-provider"
+import { dismissalCause, independentReviewer, reviewMaterial } from "./obj-review"
 import type { ObjCaller, ObjReview, ObjReviewPolicy } from "./obj-types"
 import { world } from "./objectives.test-helpers"
 import { RelayError } from "./protocol"
@@ -329,6 +330,40 @@ test("P12 disqualification dismisses pending and approved rounds permanently", (
   }
 })
 
+test("dismissal precedence preserves the first cause when several apply", () => {
+  const no = () => false
+  const yes = () => true
+  expect(dismissalCause(true, true, "canceled", no, yes)).toBe("policy_changed")
+  expect(dismissalCause(false, true, "canceled", no, yes)).toBe("space_archived")
+  expect(dismissalCause(false, false, "canceled", no, yes)).toBe("canceled")
+  expect(dismissalCause(false, false, "started", no, yes)).toBe("ineligible")
+  expect(dismissalCause(false, false, "started", yes, yes)).toBe("material_changed")
+  expect(dismissalCause(false, false, "started", yes, no)).toBeNull()
+})
+
+test("controller transfers leave dismissal publication to the enclosing transaction", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  f.host.descendants = () => []
+  f.decide(f.ask())
+  const mark = f.emittedSeqs.length
+  const change = () => f.obj.controllerChanged(f.worker.principal)
+  f.bindings.set(f.worker.principal, f.peer.principal)
+  expect(() =>
+    f.db.transaction(() => {
+      change()
+      throw new Error("rollback")
+    })(),
+  ).toThrow("rollback")
+  f.bindings.set(f.worker.principal, f.owner.principal)
+  expect(f.emittedSeqs).toHaveLength(mark)
+  expect(f.get().review.latest.state).toBe("approved")
+  f.bindings.set(f.worker.principal, f.peer.principal)
+  const events = f.db.transaction(change)()
+  expect(events).toMatchObject([{ item: f.id, event: { actor: "system", changes: { review: { to: { dismissal: "ineligible" } } } } }])
+  expect(f.emittedSeqs).toHaveLength(mark)
+  f.blocked()
+})
+
 test("outstanding rounds reconcile on startup and once per identity revision", () => {
   const f = fixture()
   f.ask()
@@ -364,6 +399,26 @@ test("verdict and Done recheck placement without a revision change", () => {
 
 function localBroker() {
   class Local extends RelayCore {
+    reviewer?: string
+    checks = 0
+    protected override objHost() {
+      const host = super.objHost()
+      const { principal, controller } = host
+      host.principal = (id) => (id === "mb_peer" ? { id, kind: "member", name: "peer", address: "local/peer" } : principal(id))
+      host.controller = (id) => {
+        this.checks++
+        return id === this.reviewer || id === "mb_peer" ? "mb_peer" : controller!(id)
+      }
+      return host
+    }
+
+    rollback(fn: () => void) {
+      this.tx(() => {
+        fn()
+        throw new Error("rollback")
+      })
+    }
+
     revision() {
       return this.objHost().identityRevision!()
     }
@@ -395,11 +450,111 @@ test("local identity revision tracks placement, authority and retirement across 
   changed(() => core.unlink(tty, { endpoint: "worker" }))
   changed(() => core.admin(tty, { action: "grant", subject: "worker", tree: "root" }))
   changed(() => core.admin(tty, { action: "revoke", subject: "worker", tree: "root" }))
-  changed(() => core.setPolicy({ rules: [], groups: [{ name: "team", members: ["handle:worker"] }] }))
+  const initial = core.revision()
+  core.group(tty, { action: "create", name: "runtime" })
+  core.group(tty, { action: "add", name: "runtime", endpoint: "worker" })
+  core.group(tty, { action: "remove", name: "runtime", endpoint: "worker" })
+  core.setPolicy({ rules: [], groups: [{ name: "team", members: ["handle:worker"] }] })
+  expect(core.revision()).toBe(initial)
+  changed(() => core.admin(tty, { action: "grant", subject: "root", group: "team" }))
   changed(() => core.rename(tty, { endpoint: "worker", handle: "other" }))
+  changed(() => core.setPolicy({ rules: [], groups: [{ name: "team", members: ["handle:other"] }] }))
   changed(() => core.setPolicy(null))
   core.disconnect(root.id)
   changed(() => core.rename(tty, { endpoint: "other", handle: "root", take_over: true }))
+})
+
+function localRounds() {
+  const { core, db } = localBroker()
+  const tty = { kind: "human", tty: true } as const
+  const claim = (handle: string) => core.claim({ handle, harness: "codex" }).endpoint.id
+  const reviewer = claim("reviewer")
+  core.reviewer = reviewer
+  const agent = claim("worker")
+  claim("other")
+  claim("parent")
+  const call = (method: string, p: Params) => core.objCall(tty, method, p) as Params
+  const space = call("obj_space_create", { slug: "work", key: "WK", access: "org_write", settings: { review: required } }).id
+  const approve = (worker = agent) => {
+    const item = call("obj_create", { space, kind: "issue", title: "Work", agent: worker }).id
+    const { material } = call("obj_reviews", { item })
+    const round = call("obj_review_request", { item, reviewer, if_review: null, if_material: material, if_version: 1 }).review as ObjReview
+    core.objCallAs({ principal: reviewer, kind: "agent", steward: false }, "obj_review_decide", { item, review: round.id, decision: "approved" })
+    return item
+  }
+  const item = approve()
+  core.takeObjOutbox()
+  return { core, db, tty, item, call, approve, claim }
+}
+
+test("temporary authority between calls permanently dismisses an approval in the host transaction", () => {
+  for (const kind of ["tree", "group", "indirect", "policy", "descendant", "last_agent"]) {
+    const { core, tty, item, call } = localRounds()
+    if (kind === "tree") {
+      const grant = () => core.admin(tty, { action: "grant", subject: "reviewer", tree: "worker" })
+      expect(() => core.rollback(grant)).toThrow("rollback")
+      expect(core.takeObjOutbox().events).toEqual([])
+      expect(call("obj_get", { item, reviews: true }).review).toMatchObject({ latest: { state: "approved" } })
+      grant()
+      core.admin(tty, { action: "revoke", subject: "reviewer", tree: "worker" })
+    } else if (kind === "group" || kind === "indirect" || kind === "policy") {
+      const policy = (name: string) => core.setPolicy({ rules: [], groups: [{ name: "team", members: [`handle:${name}`] }] })
+      const name = kind === "indirect" ? "helpers" : "team"
+      if (kind === "policy") policy("other")
+      else core.group(tty, { action: "create", name })
+      if (kind === "indirect") core.setPolicy({ rules: [], groups: [{ name: "team", members: ["group:helpers"] }] })
+      core.admin(tty, { action: "grant", subject: "reviewer", group: "team" })
+      if (kind !== "policy") {
+        core.group(tty, { action: "add", name, endpoint: "worker" })
+        core.group(tty, { action: "remove", name, endpoint: "worker" })
+      } else {
+        policy("worker")
+        policy("other")
+      }
+    } else {
+      core.adopt(tty, { endpoint: "worker", parent: "parent" })
+      if (kind === "last_agent") call("obj_release", { agent: "worker", to: "none" })
+      core.adopt(tty, { endpoint: "parent", parent: "reviewer" })
+      core.unlink(tty, { endpoint: "parent" })
+    }
+    expect(core.takeObjOutbox().events.filter((e) => e.event.changes?.review)).toMatchObject([
+      { item, event: { actor: "system", changes: { review: { to: { dismissal: "ineligible" } } } } },
+    ])
+    refused(() => call("obj_update", { item, set: { state: "done" } }), "scope_refused", "review_required")
+    expect(call("obj_reviews", { item }).reviews).toMatchObject([{ decision: "approved", state: "dismissed", dismissal: "ineligible" }])
+  }
+})
+
+test("identity reconciliation skips unrelated rounds and bounds SQL per page", () => {
+  const { core, db, tty, item, call, approve, claim } = localRounds()
+  const measure = (subject: string) => {
+    core.checks = 0
+    const queries = spyOn(db, "query")
+    core.admin(tty, { action: "grant", subject, tree: "parent" })
+    const during = core.checks
+    const count = queries.mock.calls.length
+    const reads = queries.mock.calls.filter(([q]) => /FROM obj_(?:spaces|members|items|review_policy)\b/i.test(q)).length
+    queries.mockRestore()
+    call("obj_get", { item })
+    expect(core.checks).toBe(during)
+    core.admin(tty, { action: "revoke", subject, tree: "parent" })
+    return { during, count, reads }
+  }
+  const single = measure("reviewer")
+  expect(single.during).toBeGreaterThan(0)
+  for (let i = 1; i < 40; i++) approve(claim(`worker-${i}`))
+  expect(measure("other").during).toBe(0)
+  const many = measure("reviewer")
+  expect(many.reads).toBe(single.reads)
+  expect(many.count).toBeLessThanOrEqual(single.count + 2)
+})
+
+test("local provider advertises exactly the engine's review support", () => {
+  const { core } = localBroker()
+  expect(new LocalObjectivesProvider(core.objectives).capabilities()).toEqual(core.objParts())
+  const f = fixture()
+  expect(new LocalObjectivesProvider(f.reopen({ ...f.host, reviews: false })).capabilities()).toEqual(OBJ_PARTS)
+  expect(new LocalObjectivesProvider(world().obj).capabilities()).toEqual(OBJ_PARTS)
 })
 
 test("P13 administrators and stewards may review only independent work and cannot waive", () => {
@@ -936,14 +1091,28 @@ test("review pages read live links once and match each item summary", () => {
   expect(latest).toHaveLength(1)
 })
 
-test("an unbound writer resumes only after the last required policy is disabled", () => {
-  const f = fixture()
-  f.change(none)
-  const writer = f.reopen({ ...f.host, reviews: false })
-  const close = () => writer.call(f.admin, "obj_update", { item: f.id, set: { state: "done" } })
-  expect(close()).toMatchObject({ state: "done" })
-  f.call("obj_space_create", { slug: "other", key: "OT", settings: { review: required } })
-  refused(() => writer.call(f.admin, "obj_update", { item: f.id, set: { state: "todo" } }), "unavailable")
+test("the writer fence survives disablement, migration and restart without scanning spaces", () => {
+  for (const initial of [true, false]) {
+    const f = fixture(initial ? required : null)
+    const reopen = () => f.reopen({ ...f.host, reviews: false })
+    const writer = reopen()
+    const write = (obj = writer) => obj.call(f.admin, "obj_update", { item: f.id, set: { state: "todo" } })
+    if (!initial) {
+      expect(write()).toMatchObject({ state: "todo" })
+      f.change(required)
+    }
+    f.change(none)
+    refused(() => write(), "unavailable")
+    const queries = spyOn(f.db, "query")
+    refused(() => write(), "unavailable")
+    expect(queries.mock.calls).toHaveLength(0)
+    queries.mockRestore()
+    refused(() => write(reopen()), "unavailable")
+    f.db.run("DELETE FROM obj_review_policy WHERE space = ''")
+    f.obj.migrate()
+    refused(() => write(reopen()), "unavailable")
+    expect(f.close()).toMatchObject({ state: "done" })
+  }
 })
 
 test("migration is additive and idempotent and unbound hosts refuse gated writes", () => {
@@ -1028,7 +1197,10 @@ test("E4 invalid defaults keep the hand-back and trim the same stored and replay
 
 test("E4 only a fresh contiguous hand-back with a real transition requests review", () => {
   const f = fixture()
-  const batch = (ops: unknown[]) => f.call("obj_batch", { ops })
+  const batch = (ops: unknown[]) => {
+    f.set({ agent: f.worker.principal })
+    return f.call("obj_batch", { ops })
+  }
   expect(batch(handback(f)).results[0].body).toBe("Here is the work")
   f.change({ ...required, default_reviewer: f.peer.principal })
   batch(handback(f))
@@ -1051,6 +1223,34 @@ test("E4 only a fresh contiguous hand-back with a real transition requests revie
   f.set({ state: "todo" })
   batch([comment, { method: "obj_update", params: { item: "$0.item", set: { state: "in_review" } } }, release])
   expect(f.list().reviews).toHaveLength(1)
+})
+
+test("E4 an unrelated release cannot request review or replace an approval", () => {
+  for (const moved of [0, 1]) {
+    const f = fixture()
+    f.change({ ...required, default_reviewer: f.peer.principal })
+    f.set({ agent: f.agent("ep_other", f.owner).principal })
+    if (moved) f.create({ agent: f.worker.principal })
+    f.link()
+    const approval = f.decide(f.ask())
+    const batch = f.call("obj_batch", { ops: handback(f) })
+    expect(batch.results.at(-1)).toEqual({ moved })
+    expect(f.list().reviews).toEqual([approval])
+    expect(f.close().state).toBe("done")
+  }
+})
+
+test("E4 system hand-back keeps the release and asks for a named reviewer", () => {
+  const f = fixture()
+  f.change({ ...required, default_reviewer: f.peer.principal })
+  f.set({ agent: f.worker.principal })
+  const batch = () => f.call("obj_batch", { ops: handback(f), client_id: "system-handback" }, { ...f.admin, principal: "system" })
+  const result = batch()
+  expect(result.results[0].body).toBe("Here is the work\n\nA reviewer must be named.")
+  expect(result.results.at(-1)).toEqual({ moved: 1 })
+  expect(f.call("obj_records", { type: "comment", item: f.id }).records[0].body).toBe(result.results[0].body)
+  expect(f.get()).toMatchObject({ agent: null, state: "in_review", review: { latest: null } })
+  expect(batch()).toEqual(result)
 })
 
 test("E4 failed request storage rolls back hand-back, release, link and comment", () => {
@@ -1235,21 +1435,24 @@ test("E5 both grant paths isolate refused children, claim and release recheck th
   f.blocked()
 })
 
-test("E5 mirror sync and state changes are separate, including after approval", () => {
+test("E5 mirror sync can accompany state and status changes except transitions to completed", () => {
   const f = fixture()
   f.call("obj_space_update", {
     space: f.space.id,
     set: { settings: { mirrors: { tracker: { enabled: true, direction: "both", owns: { state: "external" } } } } },
   })
   const external = { tracker: { id: "7", synced_version: "v1" } }
-  f.set({ external })
   f.blocked()
-  refused(() => f.set({ state: "in_review", external }), "invalid_params")
+  expect(f.set({ state: "in_review", external })).toMatchObject({ state: "in_review", external })
+  const project = f.create({ kind: "project" })
+  expect(f.set({ status: "in_progress", ext_key: "sync" }, project.id)).toMatchObject({ status: "in_progress", ext_key: "sync" })
+  refused(() => f.set({ status: "completed", ext_key: "sync" }, project.id), "invalid_params")
   f.decide(f.ask())
   refused(() => f.set({ state: "done", external }), "invalid_params")
   const done = f.close()
   f.set({ external: { tracker: { id: "7", synced_version: String(done.version) } } })
   expect(f.get().review.latest.used_version).toBe(done.version)
+  expect(f.set({ state: "todo", external })).toMatchObject({ state: "todo", external })
 })
 
 function endpoint(presence: import("./objectives").ObjEndpointState["presence"]) {
@@ -1314,6 +1517,34 @@ test("E6 one send-back dispatch on changed or unchanged work for a human or agen
         })
       expect(f.db.query("SELECT by,reason,outcome FROM obj_wakes").all()).toEqual([{ by: reviewer.principal, reason: "sent_back", outcome }])
     }
+  }
+})
+
+test("E6 revoked send-back targets receive nothing and every replay reports skipped", () => {
+  for (const presence of ["online", "hibernated"] as const) {
+    const f = fixture(required, "private")
+    f.member(f.worker)
+    f.member(f.peer, "admin")
+    const target = f.worker.principal
+    f.endpoints.set(target, endpoint(presence))
+    f.set({ agent: target, state: "in_review" })
+    const request = f.ask(f.peer, f.worker)
+    f.delivered.length = 0
+    const params = { item: f.id, review: request.id, decision: "changes_requested", comment: "Please revise", client_id: "verdict" }
+    const ops = [
+      { method: "obj_review_decide", params },
+      { method: "obj_space_member", params: { space: f.space.id, principal: target, remove: true } },
+    ]
+    const batch = () => f.call("obj_batch", { ops, client_id: "send-back" }, f.peer)
+    const result = batch()
+    expect(f.delivered).toEqual([])
+    expect(f.requests).toEqual([])
+    const wake = { target, outcome: "skipped" }
+    expect(result.results[0].wake).toEqual(wake)
+    expect(history(f).find((e) => e.type === "woke")?.changes?.wake?.to).toMatchObject(wake)
+    expect(f.db.query("SELECT outcome FROM obj_wakes").all()).toEqual([{ outcome: "skipped" }])
+    expect(batch()).toEqual(result)
+    expect(f.call("obj_review_decide", params, f.peer)).toEqual(result.results[0])
   }
 })
 
@@ -1418,6 +1649,20 @@ test("round events have consecutive seq, minimal changes, fixed summaries and te
   expect(inbox.map((n: { reason: string }) => n.reason)).toEqual(["subscribed", "assigned", "subscribed", "assigned"])
   expect(JSON.stringify(inbox)).not.toContain(note)
   expect(f.list({}, f.root).reviews[1].comment).toBe(note)
+})
+
+test("revoked reviewers and requesters receive no new notification rows", () => {
+  const f = fixture(required, "private")
+  for (const who of [f.peer, f.root, f.worker]) f.member(who)
+  f.set({ agent: f.worker.principal })
+  const request = f.ask(f.root, f.worker)
+  for (const principal of [f.worker.principal, f.root.principal]) f.call("obj_space_member", { space: f.space.id, principal, remove: true })
+  expect(f.list().reviews[0]).toMatchObject({ dismissal: "ineligible" })
+  expect(
+    f.db
+      .query("SELECT principal FROM obj_notifs WHERE item = ? AND seq > ? AND principal IN (?, ?)")
+      .all(f.id, request.request_seq, f.worker.principal, f.root.principal),
+  ).toEqual([])
 })
 
 test("review messages and reads recheck visibility, including queued messages and replay", () => {

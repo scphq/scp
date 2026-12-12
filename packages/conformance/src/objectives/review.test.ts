@@ -1,13 +1,18 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { ObjectivesClient, type ObjContext, type ObjItemFields, type ObjReviewPolicy, type ObjSpaceSettings } from "@scp-dev/core";
 import { ensureBuilt } from "../../../cli/src/testing/fixtures";
-import { BrokerTarget } from "../broker/target";
+import { BrokerTarget, brokerTargetEnabled } from "../broker/target";
 import { BrokerWire, violations } from "../broker/wire";
 import { objTargets } from "../environment";
 
 setDefaultTimeout(30_000);
-const targets = (objTargets ?? "broker").split(",");
+const engines = new Set(
+  (objTargets ?? "broker").split(",").flatMap((target) => {
+    const [kind, engine = "ts"] = target.trim().split(":");
+    return kind === "broker" ? [engine] : [];
+  }),
+);
 const required = { mode: "required", reviewer: "human" } as const;
 const none = { mode: "none" } as const;
 const opt = { reviews: true };
@@ -54,10 +59,32 @@ function digest(title: string, body = "", links: [string, string | null][] = [],
     .digest("hex");
 }
 
-describe.skipIf(!targets.includes("broker") && !targets.includes("broker:ts"))("portable independent review [broker]", () => {
-  beforeAll(() => ensureBuilt(), 180_000);
+async function advertised(engine: string) {
+  ensureBuilt();
+  const probe = new BrokerTarget(engine);
+  let connection: BrokerWire | undefined;
+  try {
+    await probe.start();
+    connection = await BrokerWire.connect(probe.socket);
+    return (await connection.hello({ human: true, tty: true })).capabilities;
+  } finally {
+    await connection?.close();
+    await probe.dispose();
+  }
+}
+
+for (const engine of engines) {
+  const capabilities = brokerTargetEnabled(engine) ? await advertised(engine) : [];
+  if (engine === "ts")
+    test("the local TypeScript broker advertises independent review", () => {
+      expect(capabilities).toContain("objectives.reviews");
+    });
+  describe.skipIf(!capabilities.includes("objectives.reviews"))(`portable independent review [broker:${engine}]`, () => reviewCases(engine));
+}
+
+function reviewCases(engine: string) {
   beforeEach(async () => {
-    broker = new BrokerTarget("ts");
+    broker = new BrokerTarget(engine);
     await broker.start();
     wire = await BrokerWire.connect(broker.socket);
     parts = (await wire.hello({ human: true, tty: true })).capabilities;
@@ -446,4 +473,4 @@ describe.skipIf(!targets.includes("broker") && !targets.includes("broker:ts"))("
     );
     await check(5, 1);
   });
-});
+}

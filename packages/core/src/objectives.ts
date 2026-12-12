@@ -34,7 +34,7 @@ import {
   reviewChildAdded,
   reviewDispatch,
   reviewEvent,
-  lifecycleDismissal,
+  dismissalCause,
   linkChangesMaterial,
   peerReviewGroup,
   type RoundEvent,
@@ -109,6 +109,10 @@ export interface ObjHost {
   reviews?: boolean
   /** spawn ancestors of an agent endpoint, nearest first */
   ancestors(endpoint: string): string[]
+  /** All descendants of the changed endpoints, or null if the host cannot bound them. */
+  descendants?(endpoints: string[]): string[] | null
+  /** Run a page of eligibility checks with the host's identity facts loaded together. */
+  reviewPass?(principals: string[], check: () => void): void
   /** whether agent `a` has authority over endpoint `b` (SPEC 10.6): an ancestor, or an admin of its tree or of a group it is in */
   authority(a: string, b: string): boolean
   /** whether a principal is a steward of the home: the broker's human, or an owner or admin of the account */
@@ -205,6 +209,7 @@ export const OBJ_SCHEMA: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS obj_items_owner ON obj_items (space, owner, state_cat)`,
   `CREATE INDEX IF NOT EXISTS obj_items_agent ON obj_items (space, agent, state_cat)`,
   `CREATE INDEX IF NOT EXISTS obj_items_agent_only ON obj_items (agent)`,
+  `CREATE INDEX IF NOT EXISTS obj_items_last_agent ON obj_items (last_agent) WHERE last_agent IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS obj_items_owner_only ON obj_items (owner)`,
   `CREATE INDEX IF NOT EXISTS obj_items_parent ON obj_items (space, parent, rank)`,
   `CREATE INDEX IF NOT EXISTS obj_items_path ON obj_items (space, path)`,
@@ -286,6 +291,9 @@ const OBJ_COLUMNS: [string, string, string][] = [
   ["obj_idem", "send_state", "TEXT"],
 ]
 
+// The empty space id marks a home that must retain contributor history even with all gates off.
+const FENCE_WRITERS = "INSERT OR IGNORE INTO obj_review_policy (space, generation) VALUES ('', 1)"
+
 /** creates the objectives tables, adds columns an older store lacks, then the indexes */
 export function migrateObjectives(sql: Sql): void {
   for (const statement of OBJ_SCHEMA) if (statement.startsWith("CREATE TABLE")) sql.all(statement)
@@ -294,6 +302,7 @@ export function migrateObjectives(sql: Sql): void {
     if (!columns.includes(column)) sql.all(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
   }
   for (const statement of OBJ_SCHEMA) if (!statement.startsWith("CREATE TABLE")) sql.all(statement)
+  if (one(sql, "SELECT 1 FROM obj_review_policy WHERE generation > 0 LIMIT 1")) sql.all(FENCE_WRITERS)
 }
 
 export const OBJ_METHODS = new Set([
@@ -641,7 +650,12 @@ type Counters = [number, number, number, number, number, number, number, number]
 const ZERO: Counters = [0, 0, 0, 0, 0, 0, 0, 0]
 
 type Params = Record<string, unknown>
-type Space = SpaceRow & { st: ObjState[]; set: ObjSpaceSettings; cyc: ObjCycleSettings | null }
+type ReviewPage = {
+  generation: number
+  members: Map<string, { role: ObjRole; tree: number }>
+  candidates: Map<string, ReturnType<typeof reviewCandidate>>
+}
+type Space = SpaceRow & { st: ObjState[]; set: ObjSpaceSettings; cyc: ObjCycleSettings | null; reviewPage?: ReviewPage }
 export interface ObjEndpointState {
   presence: "online" | "idle" | "offline" | "hibernated"
   status: { state: string; note: string } | null
@@ -694,7 +708,8 @@ interface Ctx {
   touched?: Set<string> | undefined
   /** events written in this call, emitted after it commits */
   events: { space: string; seq: number; event: ObjEvent; item: string | null }[]
-  deliveries: Parameters<ObjHost["deliver"]>[0][]
+  deliveries: (Parameters<ObjHost["deliver"]>[0] | (() => boolean))[]
+  wakeResults?: Map<string, unknown>
   /** where the current mutation's messages start in `deliveries`: a wake it triggers withholds only those */
   deliveryMark?: number
 }
@@ -825,6 +840,7 @@ export class Objectives {
   private readonly outbox: { run: () => void; refusals: number }[] = []
   private draining = false
   private reconciledRevision?: number
+  private reviewRequired = false
 
   constructor(
     private readonly sql: Sql,
@@ -921,8 +937,6 @@ export class Objectives {
     if (!wellFormed(params)) throw new RelayError("invalid_params", "a string holds U+0000 or an unpaired surrogate")
     if (OBJ_MUTATING.has(method) && caller.readOnly) throw new RelayError("unauthorized", "this session only reads objectives")
     if (this.reviewsEnabled) this.reconcileHost()
-    else if (OBJ_MUTATING.has(method) && one(this.sql, "SELECT 1 FROM obj_spaces WHERE json_extract(settings, '$.review.mode') = 'required' LIMIT 1"))
-      throw new RelayError("unavailable", "this home requires review support")
     const revision = this.reconciledRevision
     const ctx: Ctx = { caller, events: [], deliveries: [] }
     if (!OBJ_MUTATING.has(method)) {
@@ -934,6 +948,7 @@ export class Objectives {
     }
     ctx.inTx = true
     const result = this.tx(() => {
+      this.checkWriter()
       const out = this.idempotent(ctx, method, params, providerSend)
       this.deliver(ctx)
       if (revision !== undefined) this.checkIdentityRevision(revision)
@@ -966,13 +981,14 @@ export class Objectives {
       for (const space of spaces ?? []) ctx.touched?.add(space)
       if (checked && (spaces ?? []).some((space) => !this.sees(ctx.caller, space))) throw new RelayError("not_found", "no such item or space")
       onReplay?.()
-      const cached = JSON.parse(seen.result) as unknown
+      const cached = ctx.wakeResults?.get(clientId) ?? (JSON.parse(seen.result) as unknown)
       if (ctx.caller.principal !== "system") this.readerReplay(ctx.caller, cached)
       if (checked) for (const chat of new Set([...namedIds(rest, "chat"), ...namedIds(cached, "chat")])) this.chatRow(ctx, chat, true)
       const result = method === "obj_ask" || method === "obj_chat_send" ? { ...(cached as Params), duplicate: true } : cached
       return providerSend ? { op_id: seen.op_id, state: seen.send_state ?? "legacy", expires_at: iso(seen.created_at + IDEMPOTENCY_MS), result } : result
     }
     const eventsMark = ctx.events.length
+    const deliveryMark = ctx.deliveries.length
     const outer = ctx.touched
     ctx.touched = new Set()
     let result: unknown
@@ -986,6 +1002,10 @@ export class Objectives {
     for (const space of this.spacesNamed(result, ctx.caller)) spaces.add(space)
     for (const space of spaces) outer?.add(space)
     ctx.touched = outer
+    if (ctx.deliveries.slice(deliveryMark).some((d) => typeof d === "function")) {
+      ctx.wakeResults ??= new Map()
+      ctx.wakeResults.set(clientId, result)
+    }
     const op = providerSend ? `s_${randomToken().slice(0, 32)}` : null
     this.sql.all(
       `INSERT OR REPLACE INTO obj_idem (caller, client_id, payload_hash, result, created_at, spaces, op_id, send_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1084,9 +1104,12 @@ export class Objectives {
 
   /** the messages of a change, written in its transaction */
   private deliver(ctx: Ctx): void {
+    let skipped = false
     for (const d of ctx.deliveries.splice(0))
       try {
-        if (d.obj.type === "updated") {
+        if (typeof d === "function") {
+          if (!d()) skipped = true
+        } else if (d.obj.type === "updated") {
           const space = this.spaceById(this.itemRow(d.obj.item)!.space)!
           d.to = d.to.filter((id) => this.principalRole(id, space))
           if (d.to.length) reviewDispatch(() => this.host.deliver(d))
@@ -1094,6 +1117,9 @@ export class Objectives {
       } catch (error) {
         throw new RelayError("unavailable", `the host could not enlist a message: ${error instanceof Error ? error.message : String(error)}`, 1)
       }
+    if (skipped)
+      for (const [clientId, result] of ctx.wakeResults ?? [])
+        this.sql.all("UPDATE obj_idem SET result = ? WHERE caller = ? AND client_id = ?", JSON.stringify(result), ctx.caller.principal, clientId)
   }
 
   /** a committed change's events, for live watchers; each watcher renders the item as it may see it */
@@ -1317,17 +1343,25 @@ export class Objectives {
   }
 
   /** the caller's effective role in a space, null when it cannot see it */
-  roleOf(caller: ObjCaller, space: Pick<SpaceRow, "id" | "access">): ObjRole | null {
+  roleOf(caller: ObjCaller, space: Pick<Space, "id" | "access" | "reviewPage">): ObjRole | null {
     if (caller.steward) return "admin"
     let best: ObjRole | null = space.access === "org_write" ? "member" : space.access === "org_read" ? "guest" : null
     const bump = (r: ObjRole) => {
       if (!best || ROLE_RANK[r] > ROLE_RANK[best]) best = r
     }
-    const direct = one<{ role: ObjRole }>(this.sql, `SELECT role FROM obj_members WHERE space = ? AND principal = ?`, space.id, caller.principal)
+    const members = space.reviewPage?.members
+    const direct = members
+      ? members.get(caller.principal)
+      : one<{ role: ObjRole }>(this.sql, `SELECT role FROM obj_members WHERE space = ? AND principal = ?`, space.id, caller.principal)
     if (direct) bump(direct.role)
     if (caller.kind === "agent") {
       const above = this.host.ancestors(caller.principal)
-      if (above.length) {
+      if (members) {
+        for (const id of above) {
+          const member = members.get(id)
+          if (member?.tree) bump(member.role)
+        }
+      } else if (above.length) {
         for (const r of this.sql.all<{ role: ObjRole }>(
           `SELECT role FROM obj_members WHERE space = ? AND tree = 1 AND principal IN (SELECT value FROM json_each(?))`,
           space.id,
@@ -1531,6 +1565,7 @@ export class Objectives {
     const initial = settings.review?.mode === "required" ? this.resolvePolicy(ctx, space, settings.review) : null
     if (initial) this.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", JSON.stringify({ ...settings, review: initial }), id)
     this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)", id, initial ? 1 : 0)
+    if (initial) this.sql.all(FENCE_WRITERS)
     this.event(
       ctx,
       space,
@@ -1570,8 +1605,9 @@ export class Objectives {
       if (JSON.stringify(before) === JSON.stringify(review)) return this.spaceView(space, role, true)
       this.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", JSON.stringify({ ...space.set, review }), space.id)
       if (before.mode !== review.mode || (before.mode === "required" && review.mode === "required" && before.reviewer !== review.reviewer)) {
+        if (before.mode === "none") this.sql.all(FENCE_WRITERS)
         this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, 1) ON CONFLICT(space) DO UPDATE SET generation = generation + 1", space.id)
-        this.reconcileSpace(ctx, this.spaceById(space.id)!)
+        this.reconcileRounds(ctx, { space: space.id })
       }
       this.event(
         ctx,
@@ -1612,7 +1648,7 @@ export class Objectives {
       space.id,
     )
     const fresh = this.spaceById(space.id)!
-    if ("access" in cols || "archived_at" in cols) this.reconcileSpace(ctx, fresh)
+    if ("access" in cols || "archived_at" in cols) this.reconcileRounds(ctx, { space: fresh.id })
     this.event(ctx, fresh, null, "space", changes, { type: "space", id: space.id }, `changed ${Object.keys(changes).join(", ")}`)
     this.maintain(ctx, this.spaceById(space.id)!)
     return this.spaceView(this.spaceById(space.id)!, this.roleOf(ctx.caller, this.spaceById(space.id)!))
@@ -1628,7 +1664,7 @@ export class Objectives {
       const gone = this.sql.all(`DELETE FROM obj_members WHERE space = ? AND principal = ? RETURNING principal`, space.id, principal)
       if (!gone.length) throw new RelayError("not_found", `${info.address ?? info.name} is not a member of ${this.spaceAddress(space)}`)
       if (!this.principalRole(principal, space)) this.sql.all(`DELETE FROM obj_subs WHERE space = ? AND principal = ?`, space.id, principal)
-      this.reconcileSpace(ctx, space)
+      this.reconcileRounds(ctx, { space: space.id })
       this.event(ctx, space, null, "space", { member: { from: principal, to: null } }, { type: "member", id: principal }, `removed ${info.name}`)
       return this.spaceView(this.spaceById(space.id)!, this.roleOf(ctx.caller, this.spaceById(space.id)!))
     }
@@ -1651,7 +1687,7 @@ export class Objectives {
       ctx.caller.principal,
       now,
     )
-    this.reconcileSpace(ctx, space)
+    this.reconcileRounds(ctx, { space: space.id })
     this.event(
       ctx,
       space,
@@ -1793,13 +1829,23 @@ export class Objectives {
       throw new RelayError("invalid_params", "review filters are not supported here")
   }
 
-  private get reviewsEnabled(): boolean {
+  get reviewsEnabled(): boolean {
     return !!this.host.controller && this.host.reviews !== false
   }
 
+  private checkWriter(): void {
+    if (this.reviewsEnabled) return
+    // Another writer may enable review between calls. Only the positive result is permanent.
+    this.reviewRequired ||= !!one(this.sql, "SELECT 1 FROM obj_review_policy WHERE space = ''")
+    if (this.reviewRequired) throw new RelayError("unavailable", "this home requires review support")
+  }
+
+  private systemCaller(ctx: Ctx): boolean {
+    return ctx.caller.principal === "system" || this.host.principal(ctx.caller.principal)?.kind === "system"
+  }
+
   private reviewActor(ctx: Ctx): void {
-    if (ctx.caller.principal === "system" || this.host.principal(ctx.caller.principal)?.kind === "system")
-      throw new RelayError("scope_refused", "only members may write reviews")
+    if (this.systemCaller(ctx)) throw new RelayError("scope_refused", "only members may write reviews")
   }
 
   private policySummary(summary: string, enabled: boolean): string {
@@ -1836,6 +1882,7 @@ export class Objectives {
   }
 
   private generation(space: Space): number {
+    if (space.reviewPage) return space.reviewPage.generation
     return one<{ generation: number }>(this.sql, "SELECT generation FROM obj_review_policy WHERE space = ?", space.id)?.generation ?? 0
   }
 
@@ -1879,17 +1926,23 @@ export class Objectives {
   }
 
   private eligibleController(space: Space, item: ItemRow, reviewer: string, ids: string[]): string | null {
-    const candidate = reviewCandidate(this.host, space.set.review ?? NO_REVIEW, reviewer, (p) => this.principalRole(p, space))
+    const candidates = space.reviewPage?.candidates
+    let candidate = candidates?.get(reviewer)
+    if (candidate === undefined) {
+      candidate = reviewCandidate(this.host, space.set.review ?? NO_REVIEW, reviewer, (p) => this.principalRole(p, space))
+      candidates?.set(reviewer, candidate)
+    }
     return candidate && independentReviewer(this.host, candidate, item, ids) ? candidate.controller : null
   }
 
   private dismissal(space: Space, item: ItemRow, round: ReviewRow, checkMaterial: boolean): ObjReview["dismissal"] {
-    if (space.set.review?.mode !== "required" || round.generation !== this.generation(space)) return "policy_changed"
-    const reason = lifecycleDismissal(space.archived_at !== null, item.state_cat)
-    if (reason) return reason
-    if (this.eligibleController(space, item, round.reviewer, json(item.review_contributors, [])) !== round.reviewer_controller) return "ineligible"
-    if (checkMaterial && round.material !== this.material(item)) return "material_changed"
-    return null
+    return dismissalCause(
+      space.set.review?.mode !== "required" || round.generation !== this.generation(space),
+      space.archived_at !== null,
+      item.state_cat,
+      () => this.eligibleController(space, item, round.reviewer, json(item.review_contributors, [])) === round.reviewer_controller,
+      () => checkMaterial && round.material !== this.material(item),
+    )
   }
 
   private reviewChange(ctx: Ctx, space: Space, item: ItemRow, before: ReviewRow | null, after: RoundEvent): number {
@@ -1917,23 +1970,79 @@ export class Objectives {
     if (why) this.dismiss(ctx, space, item, round, why)
   }
 
-  private reconcileSpace(ctx: Ctx, space?: Space): void {
+  private reviewSpaces(rounds: ReviewRow[]): Map<string, Space> {
+    const ids = JSON.stringify([...new Set(rounds.map((r) => r.space))])
+    const spaces = new Map<string, Space>()
+    for (const row of this.sql.all<SpaceRow & { generation: number }>(
+      `SELECT s.*, IFNULL(p.generation, 0) AS generation FROM obj_spaces s LEFT JOIN obj_review_policy p ON p.space = s.id
+       WHERE s.id IN (SELECT value FROM json_each(?))`,
+      ids,
+    )) {
+      const space = this.load(row)
+      space.reviewPage = { generation: row.generation, members: new Map(), candidates: new Map() }
+      spaces.set(space.id, space)
+    }
+    for (const m of this.sql.all<{ space: string; principal: string; role: ObjRole; tree: number }>(
+      "SELECT space, principal, role, tree FROM obj_members WHERE space IN (SELECT value FROM json_each(?))",
+      ids,
+    ))
+      spaces.get(m.space)!.reviewPage!.members.set(m.principal, m)
+    return spaces
+  }
+
+  private reconcileRounds(ctx: Ctx, scope?: { space: string } | { endpoints: string[]; binding: string | undefined }): void {
+    const args: SqlValue[] = []
+    let filter = ""
+    if (scope && "space" in scope) {
+      filter = "AND space = ?"
+      args.push(scope.space)
+    } else if (scope) {
+      const { endpoints, binding } = scope
+      filter = `AND item IN (
+        WITH changed AS (SELECT value AS id FROM json_each(?))
+        SELECT item FROM obj_reviews WHERE reviewer IN changed AND state IN ('requested', 'approved') AND used_version IS NULL
+        UNION SELECT id FROM obj_items WHERE agent IN changed
+        UNION SELECT id FROM obj_items WHERE last_agent IN changed
+        ${binding ? "UNION SELECT id FROM obj_items WHERE owner = ?" : ""}
+      )`
+      args.push(JSON.stringify(endpoints))
+      if (binding) args.push(binding)
+    }
     let after = ""
     for (;;) {
       const rounds = this.sql.all<ReviewRow>(
         `SELECT * FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved')
-          AND item > ? ${space ? "AND space = ?" : ""} ORDER BY item LIMIT ?`,
+          AND item > ? ${filter} ORDER BY item LIMIT ?`,
         after,
-        ...(space ? [space.id] : []),
+        ...args,
         RELEASE_PAGE,
       )
-      for (const round of rounds) {
-        const item = this.itemRow(round.item)!
-        if (!space) this.saveContributors(item, addContributors(this.host, json(item.review_contributors, []), item, "rebind"))
-        const home = space ?? this.spaceById(item.space)!
-        const why = this.dismissal(home, item, round, false)
-        if (why) this.dismiss(ctx, home, item, round, why)
+      if (!rounds.length) return
+      const items = new Map(
+        this.sql
+          .all<ItemRow>("SELECT * FROM obj_items WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(rounds.map((r) => r.item)))
+          .map((item) => [item.id, item]),
+      )
+      const spaces = this.reviewSpaces(rounds)
+      const dismissals: { round: ReviewRow; item: ItemRow; space: Space; reason: NonNullable<ObjReview["dismissal"]> }[] = []
+      const check = () => {
+        for (const round of rounds) {
+          const item = items.get(round.item)!
+          if (!scope) this.saveContributors(item, addContributors(this.host, json(item.review_contributors, []), item, "rebind"))
+          const home = spaces.get(item.space)!
+          const why = this.dismissal(home, item, round, false)
+          if (why) dismissals.push({ round, item, space: home, reason: why })
+        }
       }
+      if (this.host.reviewPass) {
+        const ids = new Set(rounds.map((r) => r.reviewer))
+        for (const item of items.values()) {
+          if (item.agent) ids.add(item.agent)
+          if (item.last_agent) ids.add(item.last_agent)
+        }
+        this.host.reviewPass([...ids], check)
+      } else check()
+      for (const d of dismissals) this.dismiss(ctx, d.space, d.item, d.round, d.reason)
       if (rounds.length < RELEASE_PAGE) break
       after = rounds.at(-1)!.item
     }
@@ -1943,12 +2052,32 @@ export class Objectives {
   private reconcileHost(): void {
     const revision = this.host.identityRevision?.() ?? 0
     if (this.reconciledRevision === revision) return
-    if (one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1")) this.reconcileAsSystem()
+    const ctx: Ctx = { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: true }
+    this.tx(() => {
+      this.reconcileRounds(ctx)
+      this.checkIdentityRevision(revision)
+    })
     this.reconciledRevision = revision
+    this.emit(ctx)
   }
 
-  /** Called by a host changing a holder's binding, inside its identity transaction. */
-  controllerChanged(principal: string): void {
+  /** Run inside the identity transaction. The host enlists the returned events in its outbox. */
+  identityChanged(endpoints: string[], binding?: string): Ctx["events"] {
+    if (!this.reviewsEnabled || !endpoints.length) return []
+    const revision = this.host.identityRevision?.() ?? 0
+    const ctx: Ctx = { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: true }
+    if (one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1")) {
+      const below = this.host.descendants?.(endpoints)
+      this.reconcileRounds(ctx, below ? { endpoints: [...endpoints, ...below], binding } : undefined)
+    }
+    this.checkIdentityRevision(revision)
+    if (this.reconciledRevision === revision - 1) this.reconciledRevision = revision
+    return ctx.events
+  }
+
+  /** A controller transfer also records the new binding on items without a round. */
+  controllerChanged(principal: string): Ctx["events"] {
+    this.checkWriter()
     let after = ""
     for (;;) {
       const items = this.sql.all<ItemRow>(
@@ -1962,21 +2091,11 @@ export class Objectives {
       if (items.length < RELEASE_PAGE) break
       after = items.at(-1)!.id
     }
-    this.reconcileAsSystem()
+    return this.identityChanged([principal], principal)
   }
 
   private checkIdentityRevision(expected: number): void {
     if ((this.host.identityRevision?.() ?? 0) !== expected) throw new RelayError("unavailable", "review identities changed during the transaction")
-  }
-
-  private reconcileAsSystem(): void {
-    const ctx: Ctx = { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: true }
-    const revision = this.host.identityRevision?.() ?? 0
-    this.tx(() => {
-      this.reconcileSpace(ctx)
-      this.checkIdentityRevision(revision)
-    })
-    this.emit(ctx)
   }
 
   private childAdded(ctx: Ctx, space: Space, parent: string): void {
@@ -2263,7 +2382,7 @@ export class Objectives {
     }
     const after = this.applyFields(ctx, space, role, base, settable, true)
     const ext = external ? this.planExternal(space, "item", after.id, external, after.ext_key === null ? 0 : 1) : null
-    checkReviewWrite(space.set.review, null, after, settable)
+    checkReviewWrite(space.set.review, after)
     requireApproval(space.set.review, null, after.state_cat, settable, () => null)
     after.review_contributors = JSON.stringify(addContributors(this.host, [], after, "create"))
     this.sql.all(`UPDATE obj_spaces SET next_number = next_number + 1 WHERE id = ?`, space.id)
@@ -2622,7 +2741,7 @@ export class Objectives {
       external || (after.ext_key !== null && item.ext_key === null)
         ? this.planExternal(space, "item", item.id, external ?? new Map(), after.ext_key === null ? 0 : 1)
         : null
-    checkReviewWrite(space.set.review, item, after, given)
+    checkReviewWrite(space.set.review, after)
     protectCompleted(space.set.review, item, !!(changes.title || changes.body))
     if (!Object.keys(changes).length && !ext?.changes) return item
     const approved = requireApproval(space.set.review, item, after.state_cat, given, () => this.approval(space, item))
@@ -2846,6 +2965,7 @@ export class Objectives {
     if (to !== "parent" && parent !== null && this.host.principal(parent)?.kind !== "agent")
       throw new RelayError("invalid_params", "items are handed to an agent")
     const run = () => {
+      if (!outer || outer === true) this.checkWriter()
       let moved = 0
       let after = ""
       for (;;) {
@@ -2919,6 +3039,7 @@ export class Objectives {
     const ctx: Ctx = { caller: granter, events: [], deliveries: [], inTx: true }
     try {
       return this.tx(() => {
+        this.checkWriter()
         const out = this.mapInto(ctx, endpoint, spec, title, granterItem)
         this.deliver(ctx)
         return out
@@ -5799,6 +5920,7 @@ export class Objectives {
     const state = target ? this.host.endpoint(target) : null
     const wakeable = this.wakeable(state)
     let outcome: string
+    let dispatch: (() => StatusResult | { id: string }) | undefined
     let message: string | undefined
     let to: string | undefined
     if (!target || fresh || wakeable === "unwakeable" || !this.principalRole(target, space)) {
@@ -5811,16 +5933,15 @@ export class Objectives {
         to = lane ?? undefined
       }
     } else if (review && wakeable === "awake") {
-      const sent = reviewDispatch(() =>
+      dispatch = () =>
         this.host.deliver({
           actor: ctx.caller.principal,
           to: [target],
           text: `${this.shortId(space, item)} sent back for changes`,
           via: this.itemTopic(space, item),
           obj: { space: this.spaceAddress(space), item: item.id, seq: space.seq + 1, type: "woke" },
-        }),
-      )
-      outcome = sent === false ? "skipped" : "live"
+        })
+      outcome = "live"
     } else {
       const send = () =>
         this.host.request({
@@ -5833,34 +5954,53 @@ export class Objectives {
           obj: { space: this.spaceAddress(space), item: item.id, seq: space.seq + 1, type: "woke" },
           strict: explicit,
         })
-      const sent = review ? reviewDispatch(send) : send()
-      if (sent === false) outcome = "skipped"
+      if (review) dispatch = send
       else {
-        message = sent.id
-        if (!review) this.withhold(ctx, target, item.id)
-        outcome = wakeable === "awake" ? "live" : state?.presence === "offline" && !state.wake && !state.revivable ? "queued" : "waking"
+        message = send().id
+        this.withhold(ctx, target, item.id)
       }
+      outcome = wakeable === "awake" ? "live" : state?.presence === "offline" && !state.wake && !state.revivable ? "queued" : "waking"
     }
-    this.sql.all(`INSERT INTO obj_wakes (item, at, by, reason, outcome) VALUES (?, ?, ?, ?, ?)`, item.id, now, ctx.caller.principal, reason, outcome)
-    this.event(
+    const result = { outcome, target, ...(message ? { message } : {}), ...(to ? { to } : {}) }
+    const changes = { wake: { from: null, to: { reason, target, outcome } } }
+    const row = one<{ rowid: number }>(
+      this.sql,
+      "INSERT INTO obj_wakes (item, at, by, reason, outcome) VALUES (?, ?, ?, ?, ?) RETURNING rowid",
+      item.id,
+      now,
+      ctx.caller.principal,
+      reason,
+      outcome,
+    )!
+    const seq = this.event(
       ctx,
       this.spaceById(space.id)!,
       this.itemRow(item.id)!,
       "woke",
-      { wake: { from: null, to: { reason, target, outcome } } },
+      changes,
       null,
       review
         ? "Independent review sent work back"
         : `${outcome === "fresh" ? "asked for a fresh lane" : `woke ${target ? this.nameOf(target) : "the lane"}`} (${reason.replace("_", " ")})`,
       explicit || review ? ctx.caller.principal : "system",
     )
-    return { outcome, target, ...(message ? { message } : {}), ...(to ? { to } : {}) }
+    if (target && dispatch) {
+      const send = dispatch
+      ctx.deliveries.push(() => {
+        if (this.principalRole(target, this.spaceById(space.id)!) && reviewDispatch(send) !== false) return true
+        result.outcome = changes.wake.to.outcome = "skipped"
+        this.sql.all("UPDATE obj_wakes SET outcome = 'skipped' WHERE rowid = ?", row.rowid)
+        this.sql.all("UPDATE obj_events SET changes = ? WHERE space = ? AND seq = ?", JSON.stringify(changes), space.id, seq)
+        return false
+      })
+    }
+    return result
   }
 
   /** drops a target from this change's pending event messages: a wake held back must not wake it, and one sent already carries the news */
   private withhold(ctx: Ctx, target: string, item: string, mark = ctx.deliveryMark ?? 0): void {
-    for (const d of ctx.deliveries.slice(mark)) if (d.obj.item === item) d.to = d.to.filter((p) => p !== target)
-    ctx.deliveries = [...ctx.deliveries.slice(0, mark), ...ctx.deliveries.slice(mark).filter((d) => d.to.length)]
+    for (const d of ctx.deliveries.slice(mark)) if (typeof d !== "function" && d.obj.item === item) d.to = d.to.filter((p) => p !== target)
+    ctx.deliveries = [...ctx.deliveries.slice(0, mark), ...ctx.deliveries.slice(mark).filter((d) => typeof d === "function" || d.to.length)]
   }
 
   /** asks the nearest live agent above the item for a fresh lane on it; without one, its owner and the space's admins are told */
@@ -5938,8 +6078,8 @@ export class Objectives {
           if (reason === "comment") return
         } else if (this.host.endpoint(target)?.presence === "online" && reason !== "pr") return
       }
-      const { outcome } = this.wake(ctx, space, item, reason, "", false, false, review)
-      return { target, outcome }
+      const wake = this.wake(ctx, space, item, reason, "", false, false, review)
+      return review ? wake : { target, outcome: wake.outcome }
     } catch (error) {
       if (review || !(error instanceof RelayError) || error.code === "unavailable") throw error
     }
@@ -6276,8 +6416,7 @@ export class Objectives {
     const space = this.spaceById(item.space)!
     const reviewer = handbackReviewer(space.set.review, space.archived_at !== null, space.st, handback.from)
     if (!reviewer) return
-    this.reviewActor(ctx)
-    if (this.requestReview(ctx, space, item, reviewer, this.latestReview(item.id), this.material(item), null)) return
+    if (!this.systemCaller(ctx) && this.requestReview(ctx, space, item, reviewer, this.latestReview(item.id), this.material(item), null)) return
     const { comment, clientId } = handback
     const body = handbackNotice(comment.body as string, BODY_BYTES)
     this.sql.all("UPDATE obj_comments SET body = ? WHERE id = ?", body, comment.id as string)
@@ -6325,11 +6464,12 @@ export class Objectives {
           replay = true
         })
         results.push(result)
+        const current = { method: op.method, params, result: isObj(result) ? result : {}, events: ctx.events.slice(mark).map((e) => e.event) }
         if (op.method === "obj_release" && !replay) {
-          const handback = requestOnHandback(resolved, params)
+          const handback = requestOnHandback(resolved, current)
           if (handback) this.reviewHandback(ctx, handback)
         }
-        resolved.push({ method: op.method, params, result: isObj(result) ? result : {}, events: ctx.events.slice(mark).map((e) => e.event) })
+        resolved.push(current)
       } catch (error) {
         if (error instanceof RelayError) throw new RelayError(error.code, `op ${i}: ${error.message}`, error.retryAfterS, { ...error.detail, op: i })
         throw error

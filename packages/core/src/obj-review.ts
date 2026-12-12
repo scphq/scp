@@ -71,6 +71,10 @@ export function homeReviewer(host: ObjHost, input: string): boolean {
   return !input.startsWith("contact:") && (slash < 0 || host.isHome(input.slice(0, slash)))
 }
 
+export function orchestratorEligible(host: ObjHost, id: string): boolean {
+  return !!host.verifiedRoot?.(id) && !host.ancestors(id).length && !host.endpoint(id)?.retired
+}
+
 export function reviewCandidate(host: ObjHost, policy: ObjReviewPolicy, id: string, role: (id: string) => ObjRole | null): Candidate | null {
   const p = host.principal(id)
   const controller = host.controller?.(id)
@@ -85,13 +89,17 @@ export function reviewCandidate(host: ObjHost, policy: ObjReviewPolicy, id: stri
   if (!member(id) || !member(controller)) return null
   const agent = p.kind === "agent"
   if (agent) {
-    if (!p.address || policy.reviewer === "human" || !host.verifiedRoot?.(id) || host.ancestors(id).length || host.endpoint(id)?.retired) return null
+    if (!p.address || policy.reviewer === "human" || !orchestratorEligible(host, id)) return null
   } else if (policy.reviewer === "orchestrator") return null
   return { id, controller, agent }
 }
 
+export function controllerExcluded(controller: string, contributors: string[]): boolean {
+  return contributors.includes(controller)
+}
+
 export function independentReviewer(host: ObjHost, candidate: Candidate, item: Pick<Holders, "agent" | "last_agent">, contributors: string[]): boolean {
-  if (contributors.includes(candidate.controller)) return false
+  if (controllerExcluded(candidate.controller, contributors)) return false
   if (!candidate.agent) return true
   const r = candidate.id
   const path = new Set([r, ...host.ancestors(r)])
@@ -114,9 +122,18 @@ export function sendBackPatch(kind: string, states: ObjState[]) {
   return state ? { state } : null
 }
 
-export function lifecycleDismissal(archived: boolean, category: ObjCategory): ObjReview["dismissal"] {
+export function dismissalCause(
+  policyChanged: boolean,
+  archived: boolean,
+  category: ObjCategory,
+  eligible: () => boolean,
+  materialChanged: () => boolean,
+): ObjReview["dismissal"] {
+  if (policyChanged) return "policy_changed"
   if (archived) return "space_archived"
-  return category === "canceled" ? "canceled" : null
+  if (category === "canceled") return "canceled"
+  if (!eligible()) return "ineligible"
+  return materialChanged() ? "material_changed" : null
 }
 
 export function requireApproval(
@@ -162,12 +179,10 @@ export function protectCompleted(policy: ObjReviewPolicy | undefined, item: Life
     throw new RelayError("scope_refused", "Reopen before changing reviewed work", undefined, { reason: "reopen_first" })
 }
 
-export function checkReviewWrite(policy: ObjReviewPolicy | undefined, before: Lifecycle | null, after: Lifecycle, patch: Record<string, unknown>): void {
+export function checkReviewWrite(policy: ObjReviewPolicy | undefined, after: Lifecycle): void {
   if (policy?.mode !== "required") return
   if (after.archived_at !== null && after.state_cat !== "completed" && after.state_cat !== "canceled")
     throw new RelayError("scope_refused", "Close or cancel before archiving", undefined, { reason: "close_first" })
-  if (before && ("state" in patch || "status" in patch) && ("external" in patch || "ext_key" in patch))
-    throw new RelayError("invalid_params", "sync external fields separately from state or status")
 }
 
 export function reviewChildAdded(before: Lifecycle & { parent: string | null }, after: Lifecycle & { parent: string | null }): boolean {
@@ -200,11 +215,13 @@ export function reviewEvent(before: RoundEvent | null, after: RoundEvent) {
 
 export type HandbackOp = { method: string; params: Record<string, unknown>; result: Record<string, unknown>; events: ObjEvent[] }
 
-export function requestOnHandback(ops: HandbackOp[], release: Record<string, unknown>) {
-  if ((release.to ?? "parent") !== "parent") return null
+export function requestOnHandback(ops: HandbackOp[], release: HandbackOp) {
+  if ((release.params.to ?? "parent") !== "parent") return null
   const move = ops.at(-1)
   if (move?.method !== "obj_update" || move.result.kind !== "issue" || move.result.archived_at !== null) return null
   const item = move.result.id
+  const assignment = release.events.find((e) => e.item === item && e.type === "assigned")?.changes?.agent
+  if (!assignment || assignment.from !== move.result.agent || assignment.to === assignment.from) return null
   const change = move.events.find((e) => e.item === item && e.type === "state")?.changes?.state
   if (change?.to !== "in_review" || typeof item !== "string") return null
   for (let i = ops.length - 2; i >= 0; i--) {
