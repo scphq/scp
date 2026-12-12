@@ -2,7 +2,6 @@ import {
   LOCAL_ADDRESSES,
   legacyAddresses,
   OBJ_MUTATING,
-  OBJ_PARTS,
   objEventHides,
   peekAnchor,
   type ObjectivesProvider,
@@ -2867,7 +2866,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** what `hello` lists: the broker's capabilities, `hook` with a hook handler, and the optional objectives parts its provider serves */
   function helloCapabilities(): string[] {
-    const objectives = objServed ? ["objectives", ...(options.objectivesProvider?.capabilities() ?? OBJ_PARTS)] : []
+    const objectives = objServed ? ["objectives", ...(options.objectivesProvider?.capabilities() ?? core.objParts())] : []
     return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...objectives]
   }
 

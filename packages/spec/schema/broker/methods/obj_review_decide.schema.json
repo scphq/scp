@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_review_decide",
+  "title": "obj_review_decide",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "review": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "decision": {
+          "enum": [
+            "approved",
+            "changes_requested"
+          ]
+        },
+        "comment": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 16384
+        },
+        "client_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item",
+        "review",
+        "decision"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "decision": {
+              "const": "approved"
+            }
+          }
+        },
+        {
+          "required": [
+            "comment"
+          ]
+        }
+      ]
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "review": {
+          "$ref": "../types.schema.json#/$defs/ObjReview"
+        },
+        "principals": {
+          "$ref": "../types.schema.json#/$defs/ObjPrincipals"
+        },
+        "wake": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "outcome": {
+              "enum": [
+                "live",
+                "waking",
+                "queued",
+                "fresh",
+                "throttled",
+                "skipped"
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "outcome"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "review",
+        "principals"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -265,7 +265,7 @@ An error carries a JSON-RPC integer code and an SCP error code in `error.data.co
 | -32603 | Internal error; no `data`. |
 
 - `retry_after` (integer seconds) is present when the refusal is time-bound. A client SHOULD NOT retry the same request before it elapses.
-- A `judge_refused` error carries `side`, `categories` and `reason` in `data`. No other error carries structured detail on the wire; refusal detail is written to the audit log.
+- A `judge_refused` error carries `side`, `categories` and `reason` in `data`. Objectives errors can carry `data.version`, the zero-based batch index `data.op` (21.3) and `data.reason` (21.13). Other refusal detail goes to the audit log.
 - The full error-code table is Appendix C.
 
 ---
@@ -1981,6 +1981,7 @@ Its `settings`:
 | `chat_retention_days` | 30 | 1 to 365 (21.10). |
 | `pr_source` | null | `gh`: the space's linked pull requests are read with each reader's own `gh`; null (or `none`) reads them nowhere. |
 | `mirrors` | `{}` | The space's mirrors of external trackers, by system name (21.12). |
+| `review` | `{mode: "none"}` | Independent review before Done (21.13), returned on request. |
 
 **Item.** In ItemView, every kind:
 
@@ -2017,6 +2018,7 @@ Its `settings`:
 | `started_at`, `completed_at`, `canceled_at` | server: `started_at` is set on the first move into a `started` state and kept through `completed` and `canceled`, cleared on a move back to `triage`, `backlog` or `unstarted`; `completed_at` and `canceled_at` are set on entering their category, cleared on leaving it |
 | `archived_at` | set with `archived: true` |
 | `version` | server: grows by one with every change to the item's own fields |
+| `review` | server, on request only (21.13) |
 
 **Workflow states.** Per space: `{id, name (at most 32), category, color (#rrggbb), position, needs_human, description?}`. The category is `triage`, `backlog`, `unstarted`, `started`, `completed` or `canceled`. A space starts with these states, whose ids are fixed:
 
@@ -2072,7 +2074,7 @@ Its `settings`:
 
 Every mutating method takes `client_id` (at most 128 characters), idempotent per caller for `LIMITS.idempotencyS` as in section 7.7. A change applies atomically together with its events and notifications.
 
-- **Replay.** A repeated `client_id` answers the first result only while the caller may still read what it depends on: the spaces the call touched (for `obj_inbox_mark`, the spaces of the notifications it marked), the spaces of its events, and the spaces of every id the call or its result names as a reference, never an id inside free text (`answer`, `body`, `description`, `external`, `fields`, `filter`, `message`, `meta`, `name`, `note`, `q`, `question`, `reason`, `summary`, `text`, `title`, `url`) or inside a part already shown as `{hidden: true}`. A relation adds the spaces of the endpoints the caller could read when it called; an initiative adds the spaces of every linked project the caller could see. Otherwise the replay is `not_found`. The replayed result is redacted for the caller as it is now: a space's `members` show only to a current admin, at any depth (a batch too), and a saved view the result names must still be the caller's own or shared, else `not_found`.
+- **Replay.** A repeated `client_id` answers the first result only while the caller may still read what it depends on: the spaces the call touched (for `obj_inbox_mark`, the spaces of the notifications it marked), the spaces of its events, and the spaces of every id the call or its result names as a reference, never an id inside free text (`answer`, `body`, `comment` on a review, `description`, `external`, `fields`, `filter`, `message`, `meta`, `name`, `note`, `q`, `question`, `reason`, `request_note`, `summary`, `text`, `title`, `url`) or inside a part already shown as `{hidden: true}`. A relation adds the spaces of the endpoints the caller could read when it called; an initiative adds the spaces of every linked project the caller could see. Otherwise the replay is `not_found`. The replayed result is redacted for the caller as it is now: a space's `members` show only to a current admin, at any depth (a batch too), and a saved view the result names must still be the caller's own or shared, else `not_found`.
 - **Key order.** An engine reads the keys of every params object in JavaScript property order (array-index keys ascending, then the rest as written), so validation reports the same first error everywhere.
 - **Publication.** The events, side-chat starts, ends, messages and purges a change commits are published in commit order, each at least once (a callback refused five times running is dropped): one whose host callback did not finish, or that the host did not acknowledge, is published again, never dropped or reordered. A host drops a repeat by the event's `seq` (or the chat message's `seq`), and refuses a callback only for a failure it expects to pass, since a refused callback holds back the ones after it.
 
@@ -2080,13 +2082,13 @@ String values never contain U+0000 or unpaired surrogates, in any parameter, key
 
 | Method | Params | Result | Errors |
 | --- | --- | --- | --- |
-| `obj_spaces` | `space?`, `include_archived?`, `home?` | `{spaces, principals}` | `not_found` |
+| `obj_spaces` | `space?`, `include_archived?`, `home?`, `reviews?` (21.13) | `{spaces, principals}` | `not_found` |
 | `obj_space_create` | `slug`, `key`, `name?`, `description?`, `access?`, `timezone?`, `cycles?`, `settings?`, `org?` | SpaceView | `invalid_params` (a bad or taken slug or key), `too_large`, `scope_refused` |
-| `obj_space_update` | `space`, `set` (`name`, `description`, `access`, `timezone`, `cycles`, `settings`, `archived`) | SpaceView | `not_found`, `scope_refused`, `invalid_params` |
+| `obj_space_update` | `space`, `set` (`name`, `description`, `access`, `timezone`, `cycles`, `settings`, `archived`), `reason?` (21.13) | SpaceView | `not_found`, `scope_refused`, `invalid_params` |
 | `obj_space_member` | `space`, `principal`, `role?` (default `member`), `tree?`, `remove?` | SpaceView | `not_found`, `scope_refused`, `invalid_params`, `too_large` |
 | `obj_create` | `space` or `parent`, `kind`, `title`, item fields, `template?`, `subscribe?` (default true for the creator), `created_at?` | ItemView with body | `not_found`, `scope_refused`, `invalid_params`, `too_large`, `secret_refused` |
 | `obj_update` | `item`, `set`, `if_version?` | ItemView with body | as `obj_create`, plus `conflict` |
-| `obj_get` | `item`, `include?` (`children`, `comments`, `relations`, `links`, `updates`, `events`; each a first page with a cursor), `view?` (`decision`: the result of `obj_context`) | ItemView with body, includes, `principals` | `not_found` |
+| `obj_get` | `item`, `reviews?` (21.13), `include?` (`children`, `comments`, `relations`, `links`, `updates`, `events`; each a first page with a cursor), `view?` (`decision`: the result of `obj_context`) | ItemView with body, includes, `principals` | `not_found` |
 | `obj_items` | 21.4 | `{items, cursor, total, principals}` | `not_found`, `invalid_params`, `too_large` |
 | `obj_claim` | `item`, `release?`, `steal?` | ItemView | `not_found`, `scope_refused`, `invalid_params` |
 | `obj_release` | `agent`, `to?` (`parent` (default), `none` or an agent) | `{moved}` | `not_found`, `scope_refused`, `invalid_params` |
@@ -2100,6 +2102,7 @@ String values never contain U+0000 or unpaired surrogates, in any parameter, key
 | `obj_watch` | `spaces?`, `off?` | `{watching}` | `not_found` |
 | `obj_batch` | `ops` (at most `objBatchOps` of `{method, params}`, mutating `obj_*` methods other than `obj_batch`) | `{results}` | the first failing op's error, with `data.op` its index; nothing applies |
 | `obj_context`, `obj_ask`, `obj_wake`, `obj_chat_start`, `obj_chat_send`, `obj_chat_messages`, `obj_chat_end`, `obj_chats` | 21.10 | 21.10 | 21.10 |
+| `obj_review_request`, `obj_review_decide`, `obj_reviews` | 21.13 | 21.13 | 21.13 |
 
 - In `obj_batch`, a parameter written `"$<i>"` or `"$<i>.<field>"` takes the value of op `i`'s result (field `id` by default). A batch takes no `obj_ask`, `obj_chat_send` or host method.
 - `obj_claim` makes the calling agent the item's agent. It works when the item has no agent, or with `steal: true` when the caller may edit the item. With `release: true`, an agent that holds the item gives it up. Only agents claim.
@@ -2119,7 +2122,7 @@ String values never contain U+0000 or unpaired surrogates, in any parameter, key
 - `include_archived?` (an archived item is otherwise left out, unless the filter names `archived`);
 - `fields?`: `["body"]` adds bodies;
 - `count?`: a `total` up to 10000, else null;
-- `home?` (21.9).
+- `home?` (21.9) and `reviews?` (21.13).
 
 **Filter tree.**
 
@@ -2145,6 +2148,7 @@ A filter has at most `objFilterNodes` nodes, nests at most 8 deep, and holds lis
 | `milestone`, `space`, `ext_key` | ids, addresses, keys |
 | `external` | `<system>:<id>` with `eq`, `neq`, `in`, `nin`; a system name with `has`; `null` and `not_null` for no entry or any (21.12) |
 | `blocked`, `blocking`, `subscribed`, `archived`, `needs_human` | booleans |
+| `review`, `reviewer` | Latest round state and reviewer (21.13). |
 
 **Text form.** It is accepted wherever a filter is:
 
@@ -2325,7 +2329,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
 - Otherwise it is `agent`.
 - A target is `unwakeable` when it is retired, its last wake was declined `unresumable` or `gone` (section 19.1), or it has been offline past `LIMITS.handleBoundS` with no wake. It is `awake` when online, `waking` while a wake runs, and `sleeping` otherwise.
 
-**Decision context.** `obj_context {item, events?, related?}`, or `obj_get {item, view: "decision"}`, answers in one call. It runs cycle upkeep first.
+**Decision context.** `obj_context {item, events?, related?, reviews?}`, or `obj_get {item, view: "decision", reviews?}`, answers in one call. It runs cycle upkeep first. Section 21.13 defines `reviews`.
 
 | Field | Content |
 | --- | --- |
@@ -2416,6 +2420,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   | `objectives.chat` | side chats |
   | `objectives.ask` | `obj_ask` |
   | `objectives.wake` | `obj_wake` and implicit wakes |
+  | `objectives.reviews` | Independent review (21.13), requires `objectives.wake` |
   | `objectives.cycles` | cycles |
   | `objectives.views` | saved views |
 
@@ -2483,8 +2488,132 @@ Mirrors keep items and records in step with external trackers. Version 1.2 defin
 
   A mirror writes to SCP only through the client, as any client does, so its principal needs the rights of what it writes: a mirror that writes the entries of other people's comments and status updates, of states, cycles or labels, runs as a space admin. The write-back of an item's entry passes the `version` it pushed as `if_version`, so a change made meanwhile answers `conflict` and is pushed again, never overwritten.
 
----
+### 21.13 Independent review
 
+A space can require one independent approval before an editor marks work Done. The optional part `objectives.reviews` requires `objectives` and `objectives.wake`. Context, views and chat stay optional. Contact reviewers are outside this part.
+
+- **Home.** A home lists the part in `hello` and dashboard bootstrap only when it enforces it on every write. A broker lists `objectives.reviews.org` only while it can forward to a hub listing `objectives.reviews`. The bridge flag of 21.9 stays `objectives: true`. A broker keeps the hub's parts for that connection only and checks the destination again before forwarding. An ambiguous reference needs a home or qualified address. A stale route is `unavailable`. No call retries against another store.
+- **Compatibility.** A client checks the serving home first. Without the part the three methods below are `method_not_found` and review options, settings and filters on existing methods are `invalid_params`. Every client, including one that never asks for review fields, is subject to the same completion rule.
+
+**Policy.** `settings.review` on `obj_space_create` and `obj_space_update` takes one of two objects.
+
+| Value | Meaning |
+| --- | --- |
+| `{mode: "none"}` | Ordinary workflow. The default when absent. |
+| `{mode: "required", reviewer, default_reviewer?}` | `reviewer` is `human`, `orchestrator` or `either`. One named principal of that class decides. |
+
+- Only a human admin, including a steward, in a writable session sets policy, including at creation. A later write sets only `set.settings.review`, with a top-level `reason` of 1 to 1024 UTF-8 bytes, nonblank and scanned under section 7.8. A batch takes no policy write. Omission keeps the policy. Replacement without `default_reviewer` clears the default. Unknown keys, nulls, lists, contact selectors and either reviewer field in `none` are invalid.
+- The home resolves `default_reviewer` once as a principal (21.1) and stores its stable id. It checks class, controller, placement and roles against the resulting space, including initial membership. It checks independence on the item at use. A default that loses eligibility stays configured.
+- The creation `space` event records an initial required policy. Each later change appends one `space` event with the actor, `changes.review: {from, to}` and `changes.reason: {from: null, to: reason}`. An identical write changes nothing. The policy generation starts at zero and advances once per change of mode or class (one on required creation). Changing just the default leaves rounds intact. With only one human the home permits setup and warns that the human needs a peer. Even an admin has no item waiver. Only a recorded change to `none` lifts the requirement for the space.
+
+**Independence.**
+
+- The host alone supplies `controller`, the stable human id behind a principal. A human is their own controller. The local human controls the broker's agents. On a hub the controller is the authenticated member behind a direct endpoint or the member who bound a mirrored machine, including `mb_0` on a personal account. Handles, presence and caller assertions never establish identity. A principal whose controller the host cannot name cannot review and adds nothing to any contributor set.
+- Each item keeps a private append-only set `review_contributors` of controller ids, even with review off. Creation adds the creator and the initial owner and agent after defaults and inheritance. Every owner or agent change adds both outgoing and incoming holders, including changes through null, claims, grants, release and retirement. A change of controller on a current holder keeps both bindings.
+- Every request, including replacement and hand-back, adds the requester and any known controllers of the creator, owner, `agent` and `last_agent`. This seeds an older item at first request without discarding later history. The check includes the prospective additions. A refused or skipped request adds none. Reopening and policy changes keep the set. Edits to text or links, comments, verdicts and closing alone add nobody.
+- The reviewer and controller are current principals of the home, each with effective role `member` or `admin` (21.6). An orchestrator is an unretired agent with verified depth zero and neither `parent_ep` nor `parent_addr`. Unknown placement, a cycle or a truncated path cannot establish a root. The reviewer's controller is outside the contributor set.
+- For an agent reviewer, its path shares no endpoint with the path of either `agent` or `last_agent`, and neither side has authority over the other (including tree and group admins, section 10.6). A path includes the endpoint and all ancestors through both parent forms across machines. Check known relationships even for a worker without a named controller. These checks cover only those two slots and the candidate itself. They do not extend to former trees, relatives' other endpoints or a human's administrative powers.
+- The home checks eligibility at request and binds the controller privately to the round. It checks eligibility and that same binding again at decision and completion. Only the exact reviewer in a writable session decides. Authority gives no proxy vote. Requesting and closing each need ordinary edit rights. Review grants no edit, claim or explicit wake right. Guests and system callers never write reviews.
+
+**Rounds.** A round belongs to one item. The home keeps every round in request order. No generic put, remove, import, archive or `external` entry applies to a round. A round alone changes neither item `version` nor `updated_at`.
+
+| Field | Value |
+| --- | --- |
+| `id`, `item`, `requested_by`, `reviewer` | Opaque round id and stable item, requester and reviewer ids. |
+| `version`, `material`, `generation` | Item version, digest and policy generation pinned at request. |
+| `request_seq`, `requested_at`, `request_note` | Request event's space seq, UTC time and note or null. |
+| `state` | Initially `requested`, then `approved`, `changes_requested` or `dismissed`. |
+| `decided_at`, `decision`, `comment` | Initially null. UTC time, verdict and optional note survive dismissal. |
+| `dismissed_at`, `dismissal` | UTC time and cause, both null until dismissed. |
+| `used_version` | Null until used, then the resulting completed item version. |
+
+**Material.** `material` is the lowercase hexadecimal SHA-256 of the UTF-8 bytes of the compact JSON array `["review-v1",title,body,links,epoch]`. There is no BOM, whitespace between tokens or trailing newline. Use exact stored strings, including line endings, without Unicode normalization. Escape quote and backslash as `\"` and `\\`, the five controls as `\b`, `\t`, `\n`, `\f`, `\r` and other U+0000 through U+001F as lowercase `\u00xx`. Emit every other scalar literally. Section 21.3 excludes NUL and unpaired surrogates.
+
+- Use the title and full body (default empty). Include each live link once as `[url,head]`, ordered by unsigned UTF-8 bytes of the stored URL. For `kind: "pr"` with a nonempty string `meta.sha`, `head` is that exact string. Otherwise it is JSON null. Adding, restoring, removing or archiving a link and any change of head, including to or from null, change the digest. Only changes reported to the home count.
+- `epoch` is a private direct-child counter as a decimal string without leading zeroes, initially `"0"` even on older items. Count once for each child created, moved in, restored from archive or reopened from completed or canceled, including template and grant children. Count a combined addition and reopening once for the resulting parent. Only the `parent` edge counts. Closing, canceling, moving out, archiving or editing a child leaves it unchanged, as do grandchildren and initiative memberships. Maintaining the counter or contributor set alone leaves version and update time unchanged.
+- No other fields enter the digest. Priority, labels, estimate, dates, cycle, milestone, assignments, subscribers, comments, rank, slug, the moved item's own parent, members, initiatives, open state, health, rollups, relations, asks, chats and `external` leave it unchanged. So do link titles, signals, kind alone and metadata apart from the head, including PR checks and reviews. An assignment can still disqualify a reviewer.
+
+Each line below is one complete input, excluding the line ending.
+
+```jsonl
+["review-v1","Retry","Handle empty responses.",[["https://example.invalid/pr/8","1111111111111111111111111111111111111111"]],"0"]
+["review-v1","Retry","Handle empty responses.",[["https://example.invalid/pr/8","2222222222222222222222222222222222222222"]],"0"]
+```
+
+The digests in order are `07bd3982ea04530f0616e4d301115877abb79836b5658f2641842fb04f21fdc3` and `91f34c94a07f6996d4d216c803679ef6220e6c9ca8dd6935f8028a4941b7475e`.
+
+**Methods.** Item and principal inputs follow 21.1.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `obj_review_request` | `item`, `reviewer`, `if_version`, `if_material`, `if_review`, `request_note?` | `{review, principals}` with the new round |
+| `obj_review_decide` | `item`, `review`, `decision`, `comment?` | `{review, principals, wake?}` with the decided round and, on send-back only, the wake outcome |
+| `obj_reviews` | `item`, `cursor?`, `limit?` | `{reviews, cursor, principals, version, material, latest_id}` |
+
+- **Request.** An editor names one reviewer on an open item in an active space requiring review. Echo the same read's current integer version, 64 lowercase hex digest and latest round id, even for a terminal round, with explicit null for no round. Check the new candidate before dismissing an outstanding round as `replaced`. Append a new round. The home neither broadcasts nor suggests alternatives.
+- **Decision.** `review` names the latest pending round by id. `approved` leaves the item open for an editor. `changes_requested` requires a comment and sends it back. A verdict needs no client version or digest.
+- **History.** Any current item reader gets rounds newest first by `request_seq`, with an exclusive cursor bound to the item, null at the end, and the limits of 21.4. Every page gives the live version and digest and the latest id across all pages, null for no rounds.
+- **Notes and replay.** Supplied notes are immutable, nonblank markdown of at most 16384 UTF-8 bytes each, scanned under section 7.8. Mentions have no effect. Both mutations take `client_id` and work in `obj_batch`. Replay precedes mutable checks and answers the original result even after dismissal, subject to current visibility and redaction (21.3). Both notes are free text for dependency checks. Reuse for different input is `invalid_params`. A retry sends no further wake, message or notification.
+
+**Freshness.** At verdict and just before Done the home checks the latest round's generation, eligibility, controller and recomputed digest. The version can differ from the pin. A pending request or unused approval is outstanding. After each write, in batch order and including affected parents, dismiss an outstanding round once for the first applicable cause.
+
+| Cause, in order | `dismissal` |
+| --- | --- |
+| Mode or class changed | `policy_changed` |
+| Item canceled or space archived | `canceled` or `space_archived` |
+| Eligibility or controller binding lost | `ineligible` |
+| Digest changed | `material_changed` |
+
+A reversal never revives a round. A used approval stays approved. Serialize policy, membership, item, affected parents, links and rounds together. Re-read after upkeep or a race. Reconcile host identity changes in a separate committed transaction before affected reads and writes and recheck the snapshot at commit. A stale snapshot is `unavailable`. An authoritative null controller follows the independence rule above.
+
+**Done.** Under required review the resulting category `completed` governs, whatever the name, id or `needs_human`. After ordinary authorization and validation, every transition into completed needs an open item and the latest unused approval passing the checks above. The patch sets only `state` for an issue or only `status` for a project or initiative, even if extra fields would change nothing. The usual `if_version` is allowed. A refusal never requests review.
+
+- Each issue, sub-issue, project and initiative closes independently. The home consumes the approval exactly once by setting `used_version`. It commits the state event, lifecycle times, rollups, consumption event, delivery intent and idempotency result together. `obj_update` answers as before.
+- No creation ends completed. Check after inheritance, defaults, guest triage and template expansion, including imports and every child. A refused child rolls back the parent. Neither default nor triage state can be completed, even by reclassifying an unused state. Fix unsafe defaults before enabling review.
+- A state in use keeps its category. `obj_rm` of a state with `move_to` checks every affected item and rolls back the migration on one refusal. A batch checks each resolved operation in order under one caller and rolls everything back on the first failure, including events, with its zero-based `data.op`.
+- Cancellation, including duplicate, remains available. Reopen canceled work before seeking approval. Only completed or canceled work may be archived. No create or transition leaves unfinished work archived. Restore older archived open work first. Space archive keeps policy and history and suspends requests and completion until restoration.
+- Enabling review leaves completed items alone. While completed, an item accepts administrative edits, PR check refreshes and moves within completed. Reopen it before any material edit, including adding or reopening a child under it. Neither restoration nor reopening grants an approval.
+- Grants, claims, releases and fleet hand-backs follow the same checks, including holder changes. A failed grant mapping rolls back its savepoint (21.8). Even a mirror that owns state (21.12) syncs content first, obtains review, closes separately and then writes back the new version. A tracker approval carries no weight.
+
+**Hand-back.** In one batch a new `kind: "handback"` comment, zero or more link puts and an actual move of the same issue into `in_review`, followed by `obj_release` to the parent, constitute a hand-back. Match resolved operations. A comment alone, an ordinary move, a no-op, blocked or settled work and other items released by the same call do not qualify.
+
+- With required review and a default, the home requests review in that transaction as the caller authorized for the move. Use the post-release version, material, contributors, policy and latest round, including ordinary replacement checks.
+- If the default is gone or ineligible, keep the hand-back, skip the request and append “A reviewer must be named.” to its comment, trimming the original on a UTF-8 boundary to fit 21.2. Never substitute another reviewer. Existing rounds follow the ordinary rules. The stored comment, batch answer and replay agree. A storage failure rolls back the batch.
+
+**Send-back.** A changes verdict keeps owner and agent. An issue moves to `in_progress` if it is still `started` with `needs_human: false`, else the first such state by position then id, else stays put. An open project or initiative moves to `in_progress`.
+
+- Record the verdict, any state event and one implicit `sent_back` wake as the reviewer, even for an agent reviewer or unchanged state. Coalesce any ordinary state wake. The reviewer chooses neither target, text nor `fresh`.
+- Use the wake target of 21.10, including `last_agent` after hand-back. Send one status message online or the ordinary checked wake request for a sleeping target. Suppress duplicate event messages. A missing, roleless or unwakeable target gets only the fresh-lane notification path. Never spawn. Throttling records `woke` and suppresses that item's message to the target without extra notification.
+- `wake` is `{target, outcome}`, with a principal id or null and `live`, `waking`, `queued`, `fresh`, `throttled` (21.10) or `skipped` on delivery refusal. It reports dispatch only. A refusal keeps the verdict. Storage failure rolls back the transaction.
+
+**Reads and decisions.**
+
+- The `reviews` read option is a boolean, false by default. `obj_spaces {reviews: true}` and policy writes include `settings.review` in SpaceView. `obj_get`, `obj_items`, `obj_context` and the `view: "decision"` alias with `reviews: true` include `review: {mode, material, latest}` in each ItemView. The version and digest are live. `latest` is null or `{id, reviewer, requested_by, version, material, state, used_version}` with the round's pins. Include principal views (21.1). Notes appear only on rounds. Other reads, bootstrap spaces and historical chat seeds omit these additions.
+- The filters `review` (latest state or `none`) and `reviewer` (principal or null) take `eq`, `neq`, `in`, `nin` and their text forms (21.4). `reviewer` also takes `null` and `not_null`. `me` is the exact caller. After reopening a used round counts as `none` and null for filtering and stays in the summary. Filters grant no access.
+- With `view: "decisions", reviews: true`, the first group is `peer_review` for open items with a pending request assigned to the caller. The groups of 21.4 follow, including `review` for owners waiting on `needs_human`. First match wins. Keep the sort and paging of 21.4 and bind cursors to the option. Opted-in decision context uses the same reason. Clearing a notification leaves the request.
+
+**Events.** Each request, verdict, dismissal and use appends one `updated` item event with `record: null` and `changes.review: {from, to}`. Each side is null or `{id, state, used_version, dismissal}` for that round, starting from null. The actor is the originating actor or `system` for host reconciliation.
+
+- Add requester and reviewer to the audience of 21.7 for that round only. The new reviewer gets reason `assigned`, otherwise both count as subscribers. Exclude the actor and anyone without read scope. Deduplicate by strongest reason. Send a `status` message to an assigned agent on request and the requesting agent on verdict. A skipped delivery leaves the change intact.
+- Use fixed summaries such as “Independent review requested”, without notes, other item ids, linked titles, contributors or hidden principals. Apply 21.7 per reader to rounds, lists, includes, context, topic replay, inbox, messages and frames. Hidden structured references render as `{"hidden": true}`, hidden short ids as `an item you can't see`. Omit hidden neighbors. Recheck access on replay and queued delivery. Sequence, publication, catch-up and deduplication follow 21.3 and 21.7.
+
+**Refusals.** On a fresh review write check shape, visibility, actor rights, version guard, round and eligibility in order. Resolve choices and defaults only after authorization. Errors disclose no notes, roles or trees. The reasons below are `data.reason` on `scope_refused` (Appendix C).
+
+| Condition | Error |
+| --- | --- |
+| Read-only mutation | `unauthorized` |
+| Malformed policy, guard or note, unknown review parameter, server field, request with review off or work closed, mixed completion patch or unsafe default state | `invalid_params` |
+| Oversize text or credential match | `too_large` or `secret_refused` |
+| Missing or hidden item, foreign or unknown principal, unknown decision round or one outside the item | `not_found` |
+| Insufficient rights or wrong deciding principal | `scope_refused` |
+| Ineligible explicit reviewer or default at configuration | `scope_refused`, `review_ineligible` |
+| Wrong `if_version` | `conflict` with current `data.version` |
+| Wrong `if_material` or `if_review`, changed digest on decision, superseded, dismissed or otherwise non-pending decision target | `scope_refused`, `review_stale` |
+| Creation as completed or no valid unused approval at Done | `scope_refused`, `review_required` |
+| Archive of unfinished work or material edit while completed | `scope_refused`, `close_first` or `reopen_first` respectively |
+| Stale identity snapshot or inability to enforce the gate | `unavailable` |
+
+---
 
 ## Appendix A. Wire methods (local broker)
 
@@ -2653,8 +2782,8 @@ A server sends a `fleet` notification as `Notification`. A server that lists `ob
 | `invalid_params` | -32602 or -32600 | Malformed parameters, server-only fields, bad protocol, second hello, conflicting `client_id`, ambiguous reference, a handle another endpoint holds on rename, a send mixing local and remote recipients. |
 | `unauthorized` | -32000 | No hello, broker stopping, method not allowed for the auth level, bad token, refused claim or grant, hold review without a terminal, a subagent claim from another harness instance, `wake` from a lineage-bound connection. |
 | `method_not_found` | -32601 | Unknown method on a bound connection. |
-| `scope_refused` | -32000 | Scope refusal visible to an authority, depth limit, no terminal, narrow-only actor, nothing to widen, a refused rename, leave, link, adopt or unlink. |
-| `unavailable` | -32000 | The hub or bridge cannot serve the request now; `retry_after` 5 from a bridge that is down. |
+| `scope_refused` | -32000 | Scope refusal visible to an authority, depth limit, no terminal, narrow-only actor, nothing to widen, a refused rename, leave, link, adopt or unlink. Independent review (21.13) gives `data.reason` of `review_ineligible`, `review_stale`, `review_required`, `close_first` or `reopen_first`. |
+| `unavailable` | -32000 | The home cannot enforce required review (21.13) or the hub or bridge cannot serve the request now; `retry_after` 5 from a bridge that is down. |
 | `judge_refused` | -32000 | The judge refused the message; `data` carries `side`, `categories`, `reason` (local only). |
 | `not_live` | -32000 | A `live` send to an agent no live session holds; nothing was queued. |
 | `superseded` | -32000 | A hello from a tool surface that a newer one of its harness session superseded, or from an older surface of that session that names no `instance` (section 6.4 rule 1); a superseded integration refuses its tools with it (section 5.4). |
@@ -2929,7 +3058,8 @@ A broker or hub MAY serve objectives (section 21) from its own storage, its defa
 - **Permissions.** The provider enforces section 21.6 from the caller the host names: the principal the host authenticated (id, kind and display name), whether it is a steward, and whether its session only reads. The host also sends its principals (below), so the provider can judge ancestry, authority and endpoint state. The host never forwards the caller's credentials, tokens or session keys. The host keeps its own checks: org routing (21.9), the read-only rule for observers, and every check of the messages it sends.
 - **Provider authentication.** The host authenticates to the provider with the provider's own secret. The secret is configured by reference (a file or an environment variable), never inline, and never appears in configuration output, results or logs. A host reaches a provider over HTTPS, or over HTTP on its own machine only, and never follows a provider's redirect: a redirect answer is `unavailable`.
 - **Failure.** When the provider cannot be reached, answers 401, 403 or 5xx, or answers something that is not a JSON-RPC response with an SCP error code, the host answers the call `unavailable`. It never falls back to another store, so the data never splits between two.
-- **Optional parts and limits.** The host reads them before its first `hello`. It lists the parts the provider serves (21.11) and reports the provider's limits in `hello`.
+- **Optional parts and limits.** The host reads them before its first `hello`. It lists the parts both host and provider serve (21.11) and reports the provider's limits in `hello`.
+- **Independent review (21.13).** A provider lists `objectives.reviews` in `GET /capabilities` only for full transactional enforcement, including existing methods and host writes. Before enabling it, upgrade or exclude every other writer sharing the store. Persist the requirement at the home. A writer that cannot enforce it refuses mutations `unavailable`, including on provider change, loss of the part or rollback.
 - **Local references.** With an external provider, a bare short id or opaque id is the provider's. Org calls go to the hub only by an org address or `home: "org"`.
 - **Principals first.** A call the host makes after its principals changed waits until the provider took them (below). When it cannot send them, the call is `unavailable`, so the provider never judges with authority the host revoked.
 - **Waits.** The host holds an `obj_ask` or `obj_chat_messages` wait itself and never sends `wait_s`: it polls the provider, reading the item's comments (in pages of at most the provider's `objPageMax`) for the answer that replies to the ask, or the chat's messages, until they come or the wait ends.
@@ -2990,14 +3120,20 @@ A broker or hub MAY serve objectives (section 21) from its own storage, its defa
 | `groups` | The groups it belongs to. |
 | `admin_trees`, `admin_groups` | The trees and groups it administers (section 10.6). |
 | `steward` | Whether it is the home's steward. |
+| `controller` | With independent review, each agent's human principal id or null for a known absence (21.13). |
+| `placement_known` | With independent review, a boolean on each agent. Only verified placement can establish a root. |
 | `endpoint` | For an agent, its state: `presence`, `status`, `revivable`, `wake`, `waking`, `declined`, `retired`, `stale`, `title`, `machine`, `harness`, `session`, `transcript` and `cwd`. |
+
+With independent review, `POST /principals` carries a monotonically increasing `revision` and replaces the complete snapshot. Include current member identities, removals, retirement evidence, cross-machine parent ids and all authority inputs. A partial page never replaces the snapshot. Serialize updates with calls. The host includes the acknowledged `revision` in `x-scp-obj-caller`. A stale snapshot is `unavailable`.
+
+Use the same durable frames for review. Partition events by rendering with explicit readers, including stewards in their own applicable rendering. Revalidate delayed recipients against current scope. Resume from the durable cursor and deduplicate by message id and space event seq.
 
 **The HTTP binding.** The reference binding is JSON-RPC over HTTPS:
 
 | Request | Meaning |
 | --- | --- |
 | `GET <url>/capabilities` | Answers `{capabilities: [...parts], limits: {...}, provider_ops?: {version: 1, home}}`. `provider_ops` describes the host binding only. The host never lists it among the parts of section 21.11. |
-| `POST <url>/rpc` | One JSON-RPC 2.0 request naming the method and its params. The caller is in the header `x-scp-obj-caller: {"principal", "kind", "name", "steward", "read_only"}`. The answer is a JSON-RPC 2.0 response with the request's `id` and exactly one of `result` and `error`, with SCP errors as in section 5.5: `error.data.code`, plus `data.version` and `data.op` where section 21.3 gives them. |
+| `POST <url>/rpc` | One JSON-RPC 2.0 request naming the method and its params. The caller is in the header `x-scp-obj-caller: {"principal", "kind", "name", "steward", "read_only"}`. The answer is a JSON-RPC 2.0 response with the request's `id` and exactly one of `result` and `error`, with SCP errors as in section 5.5: `error.data.code`, plus `data.version` and `data.op` where section 21.3 gives them and `data.reason` for section 21.13. |
 | `POST <url>/principals` | The principals above. |
 | `GET <url>/events?after=<cursor>&wait_s=<n>` | A long poll, answered `{frames, cursor}`. |
 
@@ -3020,3 +3156,21 @@ The portable objectives suite (`packages/conformance/src/objectives/portable.tes
 - The broker suites (`packages/conformance/src/broker/objectives.test.ts`) cover what needs endpoints: agents, roles, grants, asks, wakes and messages.
 - The hub suites cover forwarding across a bridge.
 - `packages/conformance/src/broker/objectives-host-write.test.ts` and `packages/conformance/src/objectives-hub-host-write.test.ts` check that a host enlists the engine's messages and frames in its own transaction: with `SCP_TEST_HOOKS=1` and `SCP_TEST_HOST_WRITE_FAILS=<marker>` (a host reads its test hooks only while `SCP_TEST_HOOKS=1`), the host's write fails after the engine's work for a change whose result holds the marker, and no message or frame of that change may escape.
+
+**Independent review (21.13).** `packages/conformance/src/objectives/review.test.ts` checks the local broker over RPC as one human. This target lists `objectives.reviews`. Run the cases only where the part is advertised, each with a fresh space.
+
+| Case | Assertions |
+| --- | --- |
+| S01 | Missing and explicit `none` allow Done. Legacy reads omit review fields. Opt-in shows no round. |
+| S02 | Create each class, resolve `me` once, preserve and clear the default. Refuse malformed policies and unknown or ineligible defaults. |
+| S03 | Require a reason and a standalone policy write. Check actor, before, after and reason once across replay. Disable and close. |
+| S04 | Refuse self by id and `me` and refuse an admin bypass. Leave no round, contributor disclosure, assignment or notification. |
+| S05 | Check empty history, version, digest, null latest id, both filter forms and absence from the peer queue. |
+| S06 | Check `conflict` with version, `review_stale` before self-exclusion, unknown round and forged server fields. |
+| S07 | Refuse unapproved Done on all kinds including sub-issues, custom states and legacy calls. Refuse mixed patches. Keep versions. |
+| S08 | Refuse completed creates, imports and template children. Roll back the parent. Reject unsafe default and triage states and activation with either. |
+| S09 | Refuse `move_to` into completed for an occupied state. Keep the state and every item. |
+| S10 | Check open archive refusal, cancellation, duplicate, archive, restore, fresh approval after reopening and protection of work already Done at activation. |
+| S11 | Check batch references, failing op, reason and rollback of item, comment and events. Check mirror ownership and sync fields. |
+| S12 | Check both digests, exact text and URL order, link lifetime and heads. Administrative edits, no-ops and PR checks keep the digest. |
+| S13 | With review off, check direct child additions, moves, restoration, reopening, combined changes and rollback. Progress, removal and grandchildren leave the digest alone. |
