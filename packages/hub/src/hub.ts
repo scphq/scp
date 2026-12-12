@@ -2653,12 +2653,13 @@ export class RelayHub {
     return { states: rows.map((row) => row.state) }
   }
 
-  /** Pin a negotiated start before sending. Even a legacy link must respect an existing pin. */
-  private objChatBridge(machine: string | null, chat: string, action: "start" | "end"): HubSocket | undefined {
+  /** Pin a negotiated start before sending. A null result skips a replay without failing the chat. */
+  private objChatBridge(machine: string | null, chat: string, launch?: { source: string; endpoint: string }): HubSocket | null | undefined {
     if (!machine) return
     const bridge = this.deps.sockets().find((s) => s.conn.role === "bridge" && s.conn.machine === machine && !this.gone.has(s.conn.id))
     if (!bridge || bridge.conn.grant.expiresAt <= this.now()) return
-    const { grant, grantBinding, chatSync } = bridge.conn
+    const { grant, grantBinding } = bridge.conn
+    const chatSync = bridge.conn.chatSync === true
     try {
       return this.tx(() => {
         const row = one<{ grant_binding: string | null; binding: string | null }>(
@@ -2672,30 +2673,45 @@ export class RelayHub {
           grant.userId,
         )
         if (!row) return
-        if (row.binding !== null) return row.binding === grantBinding && row.binding === row.grant_binding ? bridge : undefined
-        if (action === "start" && chatSync) {
+        if (launch && chatSync && row.binding === null) {
           if (!grantBinding || grantBinding !== row.grant_binding) return
           const pinned = one(
             this.deps.sql,
             `INSERT INTO hub_chat_binding (chat, binding)
-             SELECT id, ? FROM obj_chats WHERE id = ? AND machine = ? AND state = 'starting' RETURNING chat`,
+             SELECT id, ? FROM obj_chats WHERE id = ? AND machine = ? AND source = ? AND endpoint = ? AND state = 'starting' RETURNING chat`,
             grantBinding,
             chat,
             machine,
+            launch.source,
+            launch.endpoint,
           )
-          if (!pinned) return
+          if (pinned) return bridge
         }
+        if (launch) {
+          const current = one<{ starting: number }>(
+            this.deps.sql,
+            `SELECT state = 'starting' AS starting FROM obj_chats WHERE id = ? AND machine = ? AND source = ? AND endpoint = ?`,
+            chat,
+            machine,
+            launch.source,
+            launch.endpoint,
+          )
+          if (!current) return
+          if (!current.starting) return null
+          if (chatSync && row.binding === null) return
+        }
+        if (row.binding !== null && (row.binding !== grantBinding || row.binding !== row.grant_binding)) return
         return bridge
       })
     } catch {
-      this.deps.log?.("relay_chat_binding_failed", { account: this.account, machine, action })
+      this.deps.log?.("relay_chat_binding_failed", { account: this.account, machine, action: launch ? "start" : "end" })
       return undefined
     }
   }
 
   /** a side chat that ended stops its launcher, through the bridge of its machine */
   private objChatEnd(chat: { chat: string; endpoint: string; machine: string | null }): void {
-    const bridge = this.objChatBridge(chat.machine, chat.chat, "end")
+    const bridge = this.objChatBridge(chat.machine, chat.chat)
     if (bridge) this.write(bridge, { jsonrpc: "2.0", method: "obj_chat_end", params: { chat: chat.chat, endpoint: chat.endpoint } })
   }
 
@@ -2713,7 +2729,8 @@ export class RelayHub {
   private objChatStart(chat: Parameters<import("@scp-dev/core").ObjHost["startChat"]>[0]): void {
     const core = this.relay
     const machine = core.machineOf(chat.source)
-    const bridge = this.objChatBridge(machine, chat.chat, "start")
+    const bridge = this.objChatBridge(machine, chat.chat, chat)
+    if (bridge === null) return
     if (!bridge) {
       core.objectives.chatFailed(chat.chat, machine ? "could not dispatch the chat to the agent's machine" : "the agent runs on no bridged machine")
       return

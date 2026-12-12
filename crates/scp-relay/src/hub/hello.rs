@@ -188,7 +188,6 @@ impl AccountHub {
                     "the hub is busy linking other bridges; wait for the rollout notice",
                 ));
             }
-            let now = crate::now_ms();
             let kind = if bridge || bound.is_some_and(|m| m.kind == "bridge") {
                 "bridge"
             } else {
@@ -202,28 +201,7 @@ impl AccountHub {
                     json!({"machine":machine,"kind":kind}),
                 ));
             }
-            changes
-                .own_machines
-                .push((machine.into(), g.token_id.clone()));
-            changes
-                .require_bindings
-                .push((machine.into(), bound.and_then(|m| m.binding.clone())));
-            next.binding = Some(
-                bound
-                    .filter(|m| m.actor_id == g.actor_id && m.user_id == g.user_id)
-                    .and_then(|m| m.binding.clone())
-                    .unwrap_or_else(|| crate::random("b_")[..34].to_owned()),
-            );
-            changes.machines.push(Machine {
-                name: machine.into(),
-                token_id: g.token_id.clone(),
-                actor_id: g.actor_id.clone(),
-                user_id: g.user_id.clone(),
-                binding: next.binding.clone(),
-                kind: kind.into(),
-                created_at: bound.map_or(now, |m| m.created_at),
-                last_seen: Some(now),
-            });
+            next.stage_machine(&mut changes, g, bound, kind);
         }
         if bridge {
             next.role = "bridge".into();
@@ -541,6 +519,41 @@ impl AccountHub {
             value[key] = json!(limit);
         }
         value
+    }
+}
+
+impl Connection {
+    /// Stage the machine and the binding this hello read for the same conditional write.
+    pub(super) fn stage_machine(
+        &mut self,
+        changes: &mut HubWrite,
+        g: &Grant,
+        bound: Option<&Machine>,
+        kind: &str,
+    ) {
+        let now = crate::now_ms();
+        changes
+            .own_machines
+            .push((self.machine.clone(), g.token_id.clone()));
+        changes
+            .require_bindings
+            .push((self.machine.clone(), bound.and_then(|m| m.binding.clone())));
+        self.binding = Some(
+            bound
+                .filter(|m| m.actor_id == g.actor_id && m.user_id == g.user_id)
+                .and_then(|m| m.binding.clone())
+                .unwrap_or_else(|| crate::random("b_")[..34].to_owned()),
+        );
+        changes.machines.push(Machine {
+            name: self.machine.clone(),
+            token_id: g.token_id.clone(),
+            actor_id: g.actor_id.clone(),
+            user_id: g.user_id.clone(),
+            binding: self.binding.clone(),
+            kind: kind.into(),
+            created_at: bound.map_or(now, |m| m.created_at),
+            last_seen: Some(now),
+        });
     }
 }
 

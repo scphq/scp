@@ -619,7 +619,7 @@ impl AccountHub {
             "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 .to_owned(),
             "CREATE TABLE IF NOT EXISTS hub_chat_binding (
-                chat TEXT PRIMARY KEY REFERENCES obj_chats(id) ON DELETE CASCADE,
+                chat TEXT PRIMARY KEY,
                 binding TEXT NOT NULL
             )"
             .to_owned(),

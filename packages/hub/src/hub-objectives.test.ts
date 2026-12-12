@@ -881,6 +881,26 @@ for (const reason of ["explicit", "idle", "failed"]) {
   })
 }
 
+test("chat sync recovers an offline stop after restart and thread purge", async () => {
+  const { hub, link, start, ready, end, states, bridge, member, call, db, sql } = await chatFixture()
+  const entry = await start()
+  await ready(entry)
+  await call(member("ana", "owner"), "obj_chat_send", { chat: entry.chat, text: "a turn" })
+  link.close()
+  hub.closed(link)
+  await end(entry)
+  expect(link.pushes("obj_chat_end")).toEqual([])
+  hub.reset()
+  hub.init({ user: "ada" })
+  const thread = `chat:${entry.chat}`
+  const messages = () => db.query("SELECT id FROM messages WHERE thread = ?").all(thread)
+  expect(messages()).toHaveLength(1)
+  new RelayCore(sql, { hash: sha256Hex }).objPurgeThread(thread)
+  expect(messages()).toEqual([])
+  const back = await bridge("laptop", true, "tok", "ana", true)
+  expect(await states(back, entry)).toEqual(["stop"])
+})
+
 test("immediate stops follow the pin across reconnect, never across rebinding or a stale socket", async () => {
   const { link, bridge, start, end, states, hub } = await chatFixture()
   const first = await start()
@@ -926,6 +946,32 @@ test("a repeated start accepts an existing pin only for the same binding and nev
   expect(await states(rebound, second)).toEqual(["unknown"])
   expect(db.query("SELECT * FROM hub_chat_binding ORDER BY chat").all()).toEqual([first, second].map(({ chat }) => ({ chat, binding: original })))
 })
+
+for (const field of ["source", "endpoint"]) {
+  test(`a changed chat ${field} prevents pinning and dispatch`, async () => {
+    const { link, db, start } = await chatFixture()
+    db.run(`CREATE TRIGGER change_chat AFTER INSERT ON obj_chats BEGIN
+              UPDATE obj_chats SET ${field} = NEW.${field} || 'x' WHERE id = NEW.id;
+            END`)
+    const entry = await start()
+    expect(db.query("SELECT * FROM hub_chat_binding").all()).toEqual([])
+    expect(link.pushes("obj_chat")).toEqual([])
+    expect(db.query("SELECT state FROM obj_chats WHERE id = ?").get(entry.chat)).toEqual({ state: "failed" })
+  })
+}
+
+for (const state of ["ready", "ended"]) {
+  test(`a replayed start leaves a pinned ${state} chat alone`, async () => {
+    const { link, db, start } = await chatFixture()
+    db.run(`CREATE TRIGGER advance_chat AFTER INSERT ON obj_chats BEGIN
+              INSERT INTO hub_chat_binding SELECT NEW.id, grant_binding FROM machines WHERE name = NEW.machine;
+              UPDATE obj_chats SET state = '${state}' WHERE id = NEW.id;
+            END`)
+    const entry = await start()
+    expect(link.pushes("obj_chat")).toEqual([])
+    expect(db.query("SELECT state FROM obj_chats WHERE id = ?").get(entry.chat)).toEqual({ state })
+  })
+}
 
 test("a negotiated link must still own its machine at start and sync", async () => {
   const { link, db, start, rpc } = await chatFixture()

@@ -125,7 +125,6 @@ function hubSocketOf(ws: WebSocket): HubSocket | null {
     return null;
   }
   if (!conn || typeof conn.id !== "string" || !conn.grant) return null;
-  if (conn.role !== "bridge" || conn.chatSync !== true || !conn.grantBinding) delete conn.chatSync;
   const socket: HubSocket = {
     conn,
     send: (text) => ws.send(text),

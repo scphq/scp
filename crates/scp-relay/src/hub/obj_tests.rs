@@ -2098,6 +2098,64 @@ async fn chat_item(hub: &Hub, a: &scp_relay_store::Account, owner: &ObjMember) -
 }
 
 #[test]
+fn sweep_removes_orphan_pins_and_idle_purge_reopens_the_home_for_recent_pins() {
+    deep(async {
+        let dir = std::env::temp_dir().join(&crate::random("scp-obj-purge-")[..40]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("relay.db").display());
+        let (hub, g) = fixture_at(&url, crate::http::Limits::default(), None).await;
+        let local = hub.account(&g).await;
+        let home = local.lock().await.obj_home().await.unwrap();
+        let db = home.engine.sql();
+        let keys = "PRAGMA foreign_key_list(hub_chat_binding)";
+        assert!(db.all(keys, &[]).await.unwrap().is_empty());
+        db.all(
+            "INSERT INTO obj_chats
+             (id, space, item, started_by, mode, source, endpoint, launch_hash, state,
+              at_seq, created_at, last_at, ended_at)
+             VALUES ('chat_recent', 'gone', 'item', 'owner', 'seeded', 'agent',
+                     'chat-recent', 'hash', 'ended', 1, 0, 0, ?)",
+            &[crate::now_ms().into()],
+        )
+        .await
+        .unwrap();
+        db.all(
+            "INSERT INTO hub_chat_binding (chat, binding)
+             VALUES ('chat_recent', 'binding'), ('chat_orphan', 'binding')",
+            &[],
+        )
+        .await
+        .unwrap();
+        let pins = "SELECT chat FROM hub_chat_binding";
+        local.lock().await.obj_sweep().await;
+        let kept = db.all(pins, &[]).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].str("chat").unwrap(), "chat_recent");
+        drop(home);
+        drop(local);
+        let back = Hub::new(hub.store.clone(), crate::http::Limits::default())
+            .with_objectives(ObjBackend::beside(&url));
+        drop(hub);
+        let local = back.account(&g).await;
+        back.store
+            .put_state(&g.user_id, "idle_since", Some("0"))
+            .await
+            .unwrap();
+        let mut account = local.lock().await;
+        assert!(account.obj.is_none());
+        account.sweep().await.unwrap();
+        let db = account.obj.as_ref().unwrap().engine.sql();
+        assert!(db.all(pins, &[]).await.unwrap().is_empty());
+        let chats = db.all("SELECT id FROM obj_chats", &[]).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        drop(account);
+        drop(local);
+        drop(back);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
 fn chat_sync_recovers_offline_stops_from_committed_rows_after_restart() {
     deep(async {
         let dir = std::env::temp_dir().join(&crate::random("scp-obj-sync-")[..40]);
