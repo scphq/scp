@@ -6,6 +6,7 @@ export interface ConnHandlers<T> {
   /** bytes the broker still has queued behind the socket */
   pending?(conn: Conn<T>): number
   eof?(conn: Conn<T>): void
+  finishing?(conn: Conn<T>): void
   close(conn: Conn<T>, error?: Error): void
 }
 
@@ -39,6 +40,10 @@ export class Conn<T> {
   /** bytes the socket took but has not sent yet */
   get unsent(): number {
     return this.socket.writableLength
+  }
+
+  get isFinishing(): boolean {
+    return this.finishing !== undefined
   }
 
   /** takes all of `bytes`, or none while the socket waits to drain */
@@ -75,6 +80,7 @@ export class Conn<T> {
         resolve()
       })
     })
+    this.handlers.finishing?.(this)
     socket.resume()
     if (this.handlers.pending?.(this)) this.handlers.drain(this)
     this.endIfDrained()

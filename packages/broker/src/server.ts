@@ -520,7 +520,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           queue: [],
           queueHead: 0,
         },
-        { data: onData, drain: flush, pending: (s) => s.data.writer.pending, eof: onEof, close: (s) => onClose(s) },
+        { data: onData, drain: flush, pending: (s) => s.data.writer.pending, eof: onEof, finishing: wakeConnection, close: (s) => onClose(s) },
       )
       if (closing) {
         s.end()
@@ -812,7 +812,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** a response; a connection whose unread bytes, this response included, would pass the cap is ended (one response alone always goes) */
   function write(s: Conn<Connection>, value: unknown) {
-    if (s.data.closed) return
+    if (s.data.closed || s.isFinishing) return
     const line = encodeLine(s.data.legacy ? legacyAddresses(value) : value)
     const queued = unread(s)
     if (queued > 0 && queued + line.length > outboundCap) {
@@ -1066,7 +1066,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   function inputEnded(s: Conn<Connection>): boolean {
-    return s.data.closed || s.data.inputEnd !== undefined
+    return s.isFinishing || s.data.closed || s.data.inputEnd !== undefined
   }
 
   function wakeConnection(s: Conn<Connection>) {
@@ -1809,20 +1809,23 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       case "stop_wait": {
         const waitMs = waitSeconds(params.wait_s)
-        const deadline = Date.now() + waitMs
         const options = { ...hookOf(s), ...(typeof params.prompts === "number" ? { prompts: params.prompts } : {}) }
+        if (waitMs === 0) return core.stopWait(me, options)
+        const deadline = Date.now() + waitMs
         const peek = { ...options, peek: true }
         let result = core.stopWait(me, peek)
         const idle = (r: StopWaitResult) =>
           !r.messages.length && !r.more && r.workers.length + r.starting > 0 && r.pushes_left > 0 && !r.prompted && !r.wakeable
         while (idle(result) && Date.now() < deadline) {
           await waiter(s, Math.min(STOP_RECHECK_MS, deadline - Date.now()), me).promise
-          if (inputEnded(s)) return result
+          if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.stopWait(me, peek)
         }
-        if (waitMs > 0) result = await gather(me, result, peek, s)
-        return inputEnded(s) ? result : core.stopWait(me, options)
+        if (!inputEnded(s)) result = await gather(me, result, peek, s)
+        if (!inputEnded(s)) return core.stopWait(me, options)
+        const { others_shown = 0, ...rest } = result
+        return { ...rest, messages: [], offered: [], hold: null, more: workerResults(result), others: result.others + others_shown }
       }
       case "prompted": {
         const prompted = core.prompted(me, hookOf(s))

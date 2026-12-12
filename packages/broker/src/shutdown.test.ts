@@ -61,7 +61,7 @@ async function hello(client: Socket, params: object) {
       .map((text) => JSON.parse(text))
   }
   const write = Conn.prototype.write
-  let connection!: Conn<unknown>
+  let connection!: Conn<{ inFlight: number }>
   Conn.prototype.write = function (bytes) {
     connection = this
     return write.call(this, bytes)
@@ -74,6 +74,19 @@ async function hello(client: Socket, params: object) {
     Conn.prototype.write = write
   }
 }
+
+function lastReceived(lock: string, endpoint: string) {
+  const db = openDatabase(join(dirname(lock), "relay.db"))
+  try {
+    const [row] = db.all<{ last_received_at: number | null }>("SELECT last_received_at FROM endpoints WHERE id = ?", endpoint)
+    return row!.last_received_at
+  } finally {
+    db.close()
+  }
+}
+
+type Page = { messages: { body: { text: string } }[] }
+const texts = (result: Page) => result.messages.map((m) => m.body.text)
 
 for (const poll of ["stop_wait", "gather", "inject", "inbox", "ask_wait"]) {
   test(`write EOF during ${poll} leaves deliveries for the next reader`, async () => {
@@ -88,6 +101,7 @@ for (const poll of ["stop_wait", "gather", "inject", "inbox", "ask_wait"]) {
         if (poll === "gather") {
           await main.grant({ name: "second", spawn: true })
           await worker.request("send", { to: "main", body: "before" })
+          broker.core.send(broker.core.humanId(), { to: "main", body: "other" }, { tty: true })
         }
         const ask = poll === "ask_wait" ? await main.request<{ id: string }>("ask", { to: "worker", body: "question" }) : undefined
         const { connection, replies } = await hello(client, { resume: token })
@@ -102,27 +116,92 @@ for (const poll of ["stop_wait", "gather", "inject", "inbox", "ask_wait"]) {
         if (poll === "gather") await main.request("prompted")
         const [, reply] = await replies()
 
-        const db = openDatabase(join(dirname(lock), "relay.db"))
-        try {
-          const [row] = db.all<{ last_received_at: number | null }>("SELECT last_received_at FROM endpoints WHERE id = ?", endpoint!.id)
-          assert.equal(row!.last_received_at, null, "the ended poll marked a delivery received")
-        } finally {
-          db.close()
-        }
+        assert.equal(lastReceived(lock, endpoint!.id), null, "the ended poll marked a delivery received")
         assert.equal(reply.id, 2)
-        type Page = { messages: { body: { text: string } }[] }
-        const texts = (result: Page) => result.messages.map((m) => m.body.text)
         if (ask) assert.equal(reply.result.pending, true)
         else {
           assert.equal(reply.result.hold, null)
-          assert.deepEqual(texts(reply.result), poll === "gather" ? ["before"] : [])
+          assert.deepEqual(texts(reply.result), [])
+          if (poll === "gather") {
+            assert.deepEqual(reply.result.offered, [])
+            assert.equal(reply.result.more, 1)
+            assert.equal(reply.result.others, 1)
+            assert.equal(reply.result.others_shown, undefined)
+          }
         }
         const next = await main.request<Page>("inbox", { offer: true })
-        assert.deepEqual(texts(next), poll === "gather" ? ["before", "after"] : ["after"])
+        assert.deepEqual(texts(next), poll === "gather" ? ["before", "other", "after"] : ["after"])
       } finally {
         client.destroy()
         main.close()
         worker.close()
+      }
+    })
+  })
+}
+
+test("a pipelined stop_wait with wait_s zero still takes messages after write EOF", async () => {
+  await fixture({ maxPending: 1 }, async (broker, lock) => {
+    const main = await RelayClient.connect(broker.socket)
+    const worker = await RelayClient.connect(broker.socket)
+    const client = createConnection(broker.socket)
+    try {
+      const { token, endpoint } = await main.hello({ claim: { handle: "main" } })
+      const grant = await main.grant({ name: "worker", spawn: true })
+      await worker.hello({ claim: { handle: "worker", grant: grant.token } })
+      await worker.request("send", { to: "main", body: "ready" })
+      const { connection, replies } = await hello(client, { resume: token })
+      // Let EOF reach the waiting inbox while stop_wait is still queued behind it.
+      connection.socket.on("data", () => connection.resume())
+      client.end(line(2, "inbox", { after: Number.MAX_SAFE_INTEGER, wait_s: 30 }) + line(3, "stop_wait", { wait_s: 0 }))
+      const [, inbox, stop] = await replies()
+      assert.deepEqual(inbox.result.messages, [])
+      assert.deepEqual(texts(stop.result), ["ready"])
+      assert.ok(stop.result.hold, "the non-waiting stop did not hold the message")
+      assert.deepEqual(stop.result.offered, [stop.result.messages[0].seq])
+      assert.notEqual(lastReceived(lock, endpoint!.id), null)
+      assert.deepEqual((await main.stopWait()).messages, [])
+    } finally {
+      client.destroy()
+      main.close()
+      worker.close()
+    }
+  })
+})
+
+for (const poll of ["inject", "inbox"]) {
+  test(`a superseded ${poll} poll leaves a delivery before close for the next reader`, async () => {
+    await fixture({}, async (broker, lock) => {
+      const sender = await RelayClient.connect(broker.socket)
+      const next = await RelayClient.connect(broker.socket)
+      const client = createConnection({ path: broker.socket, allowHalfOpen: true })
+      try {
+        await sender.hello({ claim: { handle: "sender" } })
+        const key = `pid:${process.pid}:start`
+        const claim = { handle: "main", harness: "claude-code", process: key, session: key, harness_session: "session", derived: true }
+        const { connection, replies } = await hello(client, { instance: "first", claim })
+        const read = once(connection.socket, "data")
+        client.write(line(2, poll, { wait_s: 30, ...(poll === "inbox" ? { offer: true } : {}) }))
+        await read
+        assert.equal(connection.data.inFlight, 1)
+        const ended = once(client, "end")
+        const { endpoint } = await next.hello({ instance: "second", claim })
+        await ended
+        assert.equal(connection.data.inFlight, 0, "supersession did not wake the poll")
+        await sender.request("send", { to: "main", body: "after" })
+        assert(!connection.socket.destroyed)
+        assert.equal(lastReceived(lock, endpoint!.id), null, "the superseded poll marked a delivery received")
+        assert.deepEqual(texts(await next.request<Page>("inbox", { offer: true })), ["after"])
+        client.end()
+        const frames = await replies()
+        assert.deepEqual(
+          frames.map((frame) => frame.id ?? frame.method),
+          [1, "superseded"],
+        )
+      } finally {
+        client.destroy()
+        sender.close()
+        next.close()
       }
     })
   })
