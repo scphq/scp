@@ -2836,7 +2836,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         clearInterval(ownership)
         tasks.stop()
         wakers?.stop()
-        const unlinked = Promise.resolve(bridge?.stop()).catch((error: unknown) => log(`relay broker: the link did not stop: ${(error as Error).message}`))
+        // started in an executor, so a stop that throws is a rejection like any other
+        const unlinked = new Promise<void>((resolve) => resolve(bridge?.stop())).catch(async (error: unknown) => {
+          try {
+            await log(`relay broker: the link did not stop: ${thrownText(error)}`)
+          } catch {}
+        })
         if (idleTimer) clearTimeout(idleTimer)
         for (const set of [...waiters.values()]) for (const fn of [...set]) fn()
         const deadline = Date.now() + 2000
@@ -2844,7 +2849,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         await Promise.race([Promise.all([judge.settled(), unlinked]), sleep(Math.max(0, deadline - Date.now()))])
         await Promise.all([...connections].map((s) => s.finish(() => flush(s), STOP_FLUSH_MS)))
       } catch (error) {
-        log(`relay broker: the stop did not run to its end: ${(error as Error).message}`)
+        try {
+          log(`relay broker: the stop did not run to its end: ${thrownText(error)}`)
+        } catch {}
         for (const s of [...connections]) {
           try {
             if (s.socket) s.socket.destroy()
@@ -2886,6 +2893,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   activity()
   return { socket, core, bridge, judge, policyFile, stopped, stop }
+}
+
+/** what a log line says of something thrown, whatever it is; never throws */
+function thrownText(error: unknown): string {
+  try {
+    return String(error instanceof Error ? error.message : error)
+  } catch {
+    return "a value with no text"
+  }
 }
 
 type Compact<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] } & {

@@ -1076,6 +1076,16 @@ impl Hub {
     fn close_left(&self) -> Duration {
         self.send_left(SHUTDOWN_CLOSE)
     }
+    /// How long a closing socket's notice or close frame may take once the hub cut the socket's queue (`cut`): they follow the
+    /// frame that timed out, so they have all of what is left of the stop's close window.
+    fn close_left_after(&self, cut: bool) -> Duration {
+        match self.flush_until.get() {
+            Some(until) if cut => {
+                (*until + SHUTDOWN_CLOSE).saturating_duration_since(tokio::time::Instant::now())
+            }
+            _ => self.close_left(),
+        }
+    }
     fn send_left(&self, past: Duration) -> Duration {
         send_limit(
             self.flush_until.get().copied(),
@@ -1139,13 +1149,15 @@ impl Hub {
         let mut shutdown = self.shutdown.subscribe();
         let draining = self.clone();
         let mut writer = tokio::spawn(async move {
+            // set once a send timed out on a stopping hub: a frame sent after it could follow frames that were dropped
+            let mut cut = false;
             'next: loop {
                 let output = tokio::select! { biased;
                     _ = shutdown.wait_for(|v| *v) => {
                         let requested = closing.borrow().clone();
                         match (requested, rx.try_recv()) {
                             (Some(closure), _) => Some(Output::Close(closure)),
-                            (None, Ok(text)) if !draining.frame_left().is_zero() => {
+                            (None, Ok(text)) if !cut && !draining.frame_left().is_zero() => {
                                 Some(Output::Text(text))
                             }
                             _ => Some(Output::Close(draining.drain_closure())),
@@ -1175,7 +1187,10 @@ impl Hub {
                                 .await
                             {
                                 Ok(Ok(())) => {}
-                                Err(_) if draining.stopping() => continue 'next,
+                                Err(_) if draining.stopping() => {
+                                    cut = true;
+                                    continue 'next;
+                                }
                                 _ => {
                                     sent = false;
                                     break;
@@ -1192,7 +1207,7 @@ impl Hub {
                         if let Some(notification) = closure.notification
                             && !matches!(
                                 tokio::time::timeout(
-                                    draining.close_left(),
+                                    draining.close_left_after(cut),
                                     sink.send(Message::Text(notification.into()))
                                 )
                                 .await,
@@ -1211,7 +1226,7 @@ impl Hub {
                     }
                 };
                 let limit = if terminal {
-                    draining.close_left()
+                    draining.close_left_after(cut)
                 } else {
                     draining.frame_left()
                 };
@@ -1220,7 +1235,10 @@ impl Hub {
                 }
                 match tokio::time::timeout(limit, sink.send(message)).await {
                     Ok(Ok(())) => {}
-                    Err(_) if !terminal && draining.stopping() => continue,
+                    Err(_) if !terminal && draining.stopping() => {
+                        cut = true;
+                        continue;
+                    }
                     _ => break,
                 }
                 if terminal {
