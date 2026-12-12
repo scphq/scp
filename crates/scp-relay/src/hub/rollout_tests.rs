@@ -215,25 +215,69 @@ async fn a_stopping_hub_still_closes_a_socket_that_took_no_frame_in_the_flush_wi
     assert_eq!(code, Some(scp_core::rollout::ROLLOUT_CLOSE));
 }
 
-#[tokio::test]
-async fn a_stopping_hub_cuts_a_batch_its_socket_takes_too_slowly() {
-    use futures_util::StreamExt;
-    let (hub, g, mut client, serving) = served_socket().await;
-    let account = hub.account(&g).await;
-    let mut socket = None;
+/// The hub's handle on the one socket it serves.
+async fn handle_of(hub: &Hub, g: &Grant) -> SocketHandle {
+    let account = hub.account(g).await;
     for _ in 0..150 {
-        socket = account
+        let socket = account
             .lock()
             .await
             .connections
             .values()
             .find_map(|c| c.socket.clone());
-        if socket.is_some() {
+        if let Some(socket) = socket {
+            return socket;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the hub serves no socket");
+}
+
+/// What a socket reads that stalls on the first frame of a batch of five, with a sixth frame queued behind the batch: the hub
+/// shuts down `shutdown_ms` after its writer took the batch, and the socket reads again `read_ms` after that.
+async fn stalled_batch(shutdown_ms: u64, read_ms: u64) -> (Vec<u64>, usize, Option<u16>) {
+    let (hub, g, mut client, serving) = served_socket().await;
+    let socket = handle_of(&hub, &g).await;
+    let answer = |id: u64| json!({"jsonrpc":"2.0","id":id,"result":"x".repeat(200)}).to_string();
+    assert!(socket.send_many((1..=5).map(answer).collect()));
+    assert!(socket.send(answer(6)));
+    let mut queued = 2;
+    for _ in 0..150 {
+        queued = socket.texts.max_capacity() - socket.texts.capacity();
+        if queued == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(socket.unwrap().send_many(vec!["x".repeat(200); 5]));
+    assert_eq!(queued, 1);
+    tokio::time::sleep(Duration::from_millis(shutdown_ms)).await;
+    hub.shutdown();
+    tokio::time::sleep(Duration::from_millis(read_ms)).await;
+    read_out(&mut client, serving).await
+}
+
+#[tokio::test]
+async fn a_stopping_hub_sends_no_frame_past_a_batch_it_cut() {
+    let (answered, notices, code) = stalled_batch(300, 2200).await;
+    assert_eq!(answered, vec![1]);
+    assert_eq!(notices, 1);
+    assert_eq!(code, Some(scp_core::rollout::ROLLOUT_CLOSE));
+}
+
+#[tokio::test]
+async fn a_stopping_hub_keeps_the_notices_deadline_for_a_socket_it_cut_early() {
+    let (answered, notices, code) = stalled_batch(1100, 3100).await;
+    assert_eq!(answered, vec![1]);
+    assert_eq!(notices, 1);
+    assert_eq!(code, Some(scp_core::rollout::ROLLOUT_CLOSE));
+}
+
+#[tokio::test]
+async fn a_stopping_hub_cuts_a_batch_its_socket_takes_too_slowly() {
+    use futures_util::StreamExt;
+    let (hub, g, mut client, serving) = served_socket().await;
+    let socket = handle_of(&hub, &g).await;
+    assert!(socket.send_many(vec!["x".repeat(200); 5]));
     tokio::time::sleep(Duration::from_millis(50)).await;
     hub.shutdown();
     let reading = tokio::spawn(async move {
