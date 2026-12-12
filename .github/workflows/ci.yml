@@ -87,15 +87,15 @@ jobs:
       - name: Type check
         run: bun run typecheck
 
+      - name: Build packages
+        run: bun run build:packages
+
       - name: Test
-        run: bun run test
+        run: bun run test:parallel
 
       # Alone, after the parallel suite: it drives a real OpenCode server.
       - name: OpenCode end-to-end
         run: bun run test:opencode
-
-      - name: Build packages
-        run: bun run build:packages
 
       - name: Import every package entry and run every bin in plain Node
         run: |

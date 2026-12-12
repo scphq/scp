@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { ensureBuilt } from "../../cli/src/testing/fixtures"
 
 const packages = join(import.meta.dir, "..", "..")
 const node = Bun.which("node")
@@ -14,29 +15,6 @@ const cleanups: (() => void)[] = []
 afterEach(() => {
   for (const fn of cleanups.splice(0)) fn()
 })
-
-function newest(dir: string): number {
-  return Math.max(
-    0,
-    ...readdirSync(dir, { recursive: true, encoding: "utf8" })
-      .filter((file) => !file.endsWith(".test.ts"))
-      .map((file) => statSync(join(dir, file)).mtimeMs),
-  )
-}
-
-/** builds core, hub and broker when a dist is missing or older than its sources */
-function ensureBuilt() {
-  const stale = ["core", "hub", "broker"].some((name) => {
-    const built = statSync(join(packages, name, "dist", "index.js"), { throwIfNoEntry: false })
-    return !built || built.mtimeMs < newest(join(packages, name, "src"))
-  })
-  if (!stale) return
-  const result = spawnSync("bun", ["run", "--filter", "@scp-dev/core", "--filter", "@scp-dev/hub", "--filter", "@scp-dev/broker", "build"], {
-    cwd: packages,
-    encoding: "utf8",
-  })
-  if (result.status !== 0) throw new Error(`the packages did not build: ${result.stdout}${result.stderr}`)
-}
 
 const SCRIPT = `
 const { startBroker, RelayClient, relayDir } = await import(process.argv[2])
