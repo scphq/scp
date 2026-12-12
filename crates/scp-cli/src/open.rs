@@ -5,7 +5,7 @@ use crate::args::{Parsed, parse_verb};
 use crate::fleet::json::Json;
 use crate::fleet::result_of;
 use crate::{Call, Done, Fail, route, term, usage};
-use scp_core::protocol::{CLI_NAME, PROTOCOL};
+use scp_core::protocol::{CLI_NAME, PROTOCOL, broker_stopping};
 use scp_mcp::LocalFuture;
 use scp_mcp::client::{CallError, Client, Start, connect_or_start, relay_dir};
 use scp_mcp::identity::{
@@ -642,14 +642,22 @@ pub async fn connect_shell(dir: &str, env: &Env, tool: &str) -> Result<Client, F
     }
 }
 
-/// connects as `plan` says, failing as `open()` does when the broker binds the command to no one
+/// connects as `plan` says, failing as `open()` does when the broker binds the command to no one. A stopping broker's refusal of the
+/// hello is a lost connection: the broker is connected to again, within the connect budget, and asked once more
 pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
     if let Some(hub) = plan.hub {
         return open_hub(plan.hello, hub, env).await;
     }
     let dir = relay_dir(env).to_string_lossy().into_owned();
-    let client = connect_shell(&dir, env, "the scp MCP tools (relay_*)").await?;
-    let hello = match client.hello_line(plan.hello.clone()).await {
+    let tool = "the scp MCP tools (relay_*)";
+    let mut client = connect_shell(&dir, env, tool).await?;
+    let mut answered = client.hello_line(plan.hello.clone()).await;
+    if answered.as_ref().is_err_and(CallError::is_broker_stopping) {
+        client.close();
+        client = connect_shell(&dir, env, tool).await?;
+        answered = client.hello_line(plan.hello.clone()).await;
+    }
+    let hello = match answered {
         Ok(line) => match result_of(&line) {
             Ok(hello) => hello,
             Err(fail) => {
@@ -661,7 +669,7 @@ pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
             code,
             message,
             retry_after_s,
-        }) if plan.unread && code == "unauthorized" => {
+        }) if plan.unread && code == "unauthorized" && !broker_stopping(&code, &message) => {
             client.close();
             return Err(Fail::Call(CallError::Relay {
                 code,
@@ -836,6 +844,92 @@ pub fn probe(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scp_core::protocol::BROKER_STOPPING;
+    use serde_json::json;
+
+    /// a broker's answer to a connection's first request: the refusal, or a bound endpoint
+    fn answer(refusal: Option<&str>) -> Value {
+        match refusal {
+            Some(refusal) => {
+                let error = json!({ "message": refusal, "data": { "code": "unauthorized" } });
+                json!({ "id": 1, "error": error })
+            }
+            None => json!({ "id": 1, "result": { "endpoint": { "address": "local/x" } } }),
+        }
+    }
+
+    type Refusals = &'static [&'static str];
+
+    /// `open` as an observing verb of a shell whose process table read failed, against a broker that refuses the hello of its first
+    /// connections `unauthorized` with `refusals`, one each, and binds the next: what `open` gave, and how many connections it made
+    fn opened(name: &str, refusals: Refusals) -> (Result<Value, Fail>, usize) {
+        use std::os::unix::fs::DirBuilderExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("cli-open-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700).create(&dir).unwrap();
+        let env = Env::from([
+            ("SCP_DIR".to_owned(), dir.display().to_string()),
+            ("SCP_HARNESS".to_owned(), "codex".to_owned()),
+        ]);
+        let plan = Plan {
+            hello: Map::new(),
+            mode: Mode::Observe,
+            harness_pid: None,
+            unread: true,
+            shell: 0,
+            hub: None,
+        };
+        let connections = Rc::new(std::cell::Cell::new(0));
+        let counted = connections.clone();
+        let socket = scp_mcp::client::socket_path(&dir);
+        let gave = block_on(async move {
+            let listener = tokio::net::UnixListener::bind(socket).unwrap();
+            let broker = tokio::task::spawn_local(async move {
+                let mut kept = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (read, mut write) = stream.into_split();
+                    let mut hello = String::new();
+                    let _ = BufReader::new(read).read_line(&mut hello).await;
+                    let reply = answer(refusals.get(counted.get()).copied());
+                    counted.set(counted.get() + 1);
+                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                    kept.push(write);
+                }
+            });
+            let gave = open("whoami", plan, &env).await.map(|bound| bound.me);
+            broker.abort();
+            gave
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (gave, connections.get())
+    }
+
+    #[test]
+    fn a_hello_a_stopping_broker_refuses_is_asked_again_on_a_new_connection() {
+        let (gave, connections) = opened("again", &[BROKER_STOPPING]);
+        assert_eq!(gave, Ok(json!({ "address": "local/x" })));
+        assert_eq!(connections, 2);
+    }
+
+    #[test]
+    fn a_second_stopping_refusal_is_reported_as_it_came() {
+        let (gave, connections) = opened("twice", &[BROKER_STOPPING; 3]);
+        let refusal = CallError::relay("unauthorized", BROKER_STOPPING);
+        assert_eq!(gave, Err(Fail::Call(refusal)));
+        assert_eq!(connections, 2);
+    }
+
+    #[test]
+    fn another_unauthorized_hello_is_reported_from_the_first_connection() {
+        let (gave, connections) = opened("other", &["grant refused: grant invalid"]);
+        let message = format!("grant refused: grant invalid; {PS_UNREAD}");
+        let refusal = CallError::relay("unauthorized", message);
+        assert_eq!(gave, Err(Fail::Call(refusal)));
+        assert_eq!(connections, 1);
+    }
 
     #[test]
     fn a_broker_start_fails_at_the_step_and_path_node_names() {

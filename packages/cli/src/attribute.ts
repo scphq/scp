@@ -1,5 +1,5 @@
 import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
-import { CLI_NAME, isLocalUser, RelayError, validHandle, withoutLocal } from "@scp-dev/core"
+import { brokerStopping, CLI_NAME, isLocalUser, RelayError, validHandle, withoutLocal } from "@scp-dev/core"
 import { RelayUsage, spawnEnvironment, startDaemon, terminalAttached, type Walk, walkNow } from "./common"
 import { CODEX_THREAD, codexShell } from "./identity"
 import type { SpawnObjective } from "./obj-fleet"
@@ -172,8 +172,8 @@ export async function attribute(
   try {
     return await Promise.race([mint(), deadline])
   } catch (error) {
-    if (caller === undefined && (!harnessed || error instanceof RelayError || (error instanceof BrokerUnavailable && !error.sandboxed && !error.busy)))
-      return undefined
+    const refused = error instanceof RelayError && !brokerStopping(error)
+    if (caller === undefined && (!harnessed || refused || (error instanceof BrokerUnavailable && !error.sandboxed && !error.busy))) return undefined
     unlinked(error instanceof Error ? error.message : String(error))
     return caller === undefined ? undefined : ROOT
   } finally {

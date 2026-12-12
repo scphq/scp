@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use scp_core::protocol::{ErrorCode, LIMITS};
+use scp_core::protocol::{BROKER_STOPPING, ErrorCode, LIMITS};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
@@ -1588,10 +1588,7 @@ impl Core {
             guard = shared.clone().lock_owned().await;
             crate::core::took(method);
             if guard.state.closing {
-                return Err(RpcError::new(
-                    ErrorCode::Unauthorized,
-                    "the relay broker is stopping",
-                ));
+                return Err(RpcError::new(ErrorCode::Unauthorized, BROKER_STOPPING));
             }
             if gone || !guard.state.connections.contains_key(&conn) {
                 return Ok(result);

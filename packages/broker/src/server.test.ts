@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { Server } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { LIMITS, RelayError, type StopNudge } from "@scp-dev/core"
@@ -9,6 +10,7 @@ import { BrokerRunning, releaseBrokerLock, takeBrokerLock } from "./lock"
 import { LineReader, LineWriter } from "./ndjson"
 import { privateDir, socketPath } from "./paths"
 import { type Broker, type BrokerOptions, startBroker } from "./server"
+import { Conn } from "./socket"
 
 const TEST_RATES = {
   pairBurst: 20,
@@ -537,6 +539,147 @@ describe("broker, framing and connection limits", () => {
     expect(await polling).toBeInstanceOf(Error)
     expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
   })
+
+  /** a broker whose connection `b` stopped reading with an inbox reply of over 1 MB and a second reply queued for it */
+  async function stuckReader(extra: Partial<BrokerOptions> = {}) {
+    const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    const options = { env: { XDG_CONFIG_HOME: join(root, "config") }, dir: join(root, "state"), idleMs: 0, policyPath: join(root, "none.json"), ...extra }
+    const broker = await startBroker(options)
+    cleanups.push(() => broker.stop())
+    const a = await agent(broker, "a")
+    const b = await raw(broker.socket)
+    const line = (id: number, method: string, params: unknown = {}) => `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`
+    b.socket.write(line(1, "hello", { protocol: "scp/1", claim: { handle: "b", harness: "claude-code" } }))
+    expect(await b.until(() => b.lines().some((reply) => reply.id === 1))).toBe(true)
+    const body = "x".repeat(16_000)
+    for (let i = 0; i < 100; i++) await a.client.request("send", { to: "b", body })
+    const pushed = spyOn(LineWriter.prototype, "pushBytes")
+    cleanups.push(() => pushed.mockRestore())
+    b.socket.pause()
+    b.socket.write(line(2, "inbox") + line(3, "whoami"))
+    const large = () => pushed.mock.calls.findIndex(([bytes]) => bytes.length > 1_000_000)
+    expect(await b.until(() => large() >= 0 && pushed.mock.calls.length > large() + 1)).toBe(true)
+    return { broker, b, dir: options.dir }
+  }
+
+  test("a stop sends a stuck reader everything queued for it before it resolves", async () => {
+    const { broker, b } = await stuckReader()
+    let stopped = false
+    const stopping = broker.stop().then(() => {
+      stopped = true
+    })
+    await Bun.sleep(300)
+    expect(stopped).toBe(false)
+    b.socket.resume()
+    await stopping
+    expect(await b.until(() => b.state.closed)).toBe(true)
+    expect(b.lines().map((reply) => reply.id)).toEqual([1, 2, 3])
+    expect((b.lines()[1]!.result as { messages: unknown[] }).messages).toHaveLength(100)
+  }, 20_000)
+
+  test("a stop keeps its socket and lock until a stuck reader took its replies or 2 s passed, then cuts it", async () => {
+    const { broker, b, dir } = await stuckReader()
+    const began = Date.now()
+    const stopping = broker.stop()
+    await Bun.sleep(300)
+    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeDefined()
+    expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeDefined()
+    await stopping
+    expect(Date.now() - began).toBeGreaterThanOrEqual(1900)
+    expect(Date.now() - began).toBeLessThan(4000)
+    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+    b.socket.resume()
+    expect(await b.until(() => b.state.closed)).toBe(true)
+    expect(b.lines().map((reply) => reply.id)).toEqual([1])
+  }, 20_000)
+
+  test("a stop that fails part way still gives up the socket and the lock", async () => {
+    const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    const logged: string[] = []
+    const dir = join(root, "state")
+    const broker = await startBroker({
+      env: { XDG_CONFIG_HOME: join(root, "config") },
+      dir,
+      idleMs: 0,
+      policyPath: join(root, "none.json"),
+      log: (line) => logged.push(line),
+    })
+    const a = await agent(broker, "a")
+    const finish = spyOn(Conn.prototype, "finish").mockImplementation(() => {
+      throw new Error("no finish")
+    })
+    cleanups.push(() => finish.mockRestore())
+    await broker.stop()
+    await broker.stopped
+    for (let i = 0; i < 100 && !a.client.closed; i++) await Bun.sleep(10)
+    expect(a.client.closed).toBe(true)
+    expect(logged).toEqual(["relay broker: the stop did not run to its end: no finish"])
+    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+    expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+  }, 20_000)
+
+  test("a stop does not wait past its 2 s for a link that never stops, and outlives one whose stop fails", async () => {
+    const links: [() => Promise<void>, string[]][] = [
+      [() => new Promise<void>(() => {}), []],
+      [() => Promise.reject(new Error("no stop")), ["relay broker: the link did not stop: no stop"]],
+    ]
+    for (const [stop, said] of links) {
+      const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+      const logged: string[] = []
+      const dir = join(root, "state")
+      const link = new Proxy({ stop }, { get: (target, key) => (key === "stop" ? target.stop : () => undefined) })
+      const broker = await startBroker({
+        env: { XDG_CONFIG_HOME: join(root, "config") },
+        dir,
+        idleMs: 0,
+        policyPath: join(root, "none.json"),
+        log: (line) => logged.push(line),
+        link: () => link as never,
+      })
+      const began = Date.now()
+      await Promise.race([broker.stop(), Bun.sleep(4000)])
+      expect(Date.now() - began).toBeLessThan(3500)
+      expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+      expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+      expect(logged).toEqual(said)
+    }
+  }, 20_000)
+
+  test("a stop whose listener does not close still removes the socket path", async () => {
+    const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    const dir = join(root, "state")
+    const broker = await startBroker({ env: { XDG_CONFIG_HOME: join(root, "config") }, dir, idleMs: 0, policyPath: join(root, "none.json") })
+    const real = Server.prototype.close
+    let listener: Server | undefined
+    const close = spyOn(Server.prototype, "close").mockImplementation(function (this: Server) {
+      listener = this
+      throw new Error("no close")
+    })
+    cleanups.push(() => {
+      close.mockRestore()
+      if (listener) real.call(listener)
+    })
+    await broker.stop()
+    expect(listener).toBeDefined()
+    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+    expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+  }, 20_000)
+
+  test("a request line left unfinished does not end a connection a stop is still flushing", async () => {
+    const { broker, b } = await stuckReader({ partialLineMs: 250 })
+    b.socket.write('{"jsonrpc":"2.0","id":4,')
+    await Bun.sleep(100)
+    const stopping = broker.stop()
+    await Bun.sleep(500)
+    b.socket.resume()
+    await stopping
+    expect(await b.until(() => b.state.closed)).toBe(true)
+    expect(b.lines().map((reply) => reply.id)).toEqual([1, 2, 3])
+  }, 20_000)
 
   test("a valid line before an oversized one is still answered", () => {
     const reader = new LineReader(16)

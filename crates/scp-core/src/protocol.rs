@@ -85,6 +85,15 @@ impl RelayError {
     }
 }
 
+/// The message of the `unauthorized` refusal a stopping broker gives a pending or arriving request.
+pub const BROKER_STOPPING: &str = "the relay broker is stopping";
+
+/// Whether a refusal's wire code and message are that one: the connection is going, not the endpoint, session, claim or grant, so a
+/// client reconnects.
+pub fn broker_stopping(code: &str, message: &str) -> bool {
+    code == ErrorCode::Unauthorized.as_str() && message == BROKER_STOPPING
+}
+
 string_enum!(ScopeDirection, SCOPE_DIRECTIONS { In = "in", Out = "out" });
 string_enum!(ScopePreset, SCOPE_PRESETS { Open = "open", Tree = "tree", Parent = "parent", None = "none" });
 
@@ -1189,6 +1198,21 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_stopping_refusal_is_a_broker_stopping() {
+        for (code, message, stopping) in [
+            ("unauthorized", "the relay broker is stopping", true),
+            ("unauthorized", "grant refused: grant invalid", false),
+            ("unauthorized", "the relay broker is stopping now", false),
+            ("unauthorized", "The relay broker is stopping", false),
+            ("unavailable", "the relay broker is stopping", false),
+            ("", "the relay broker is stopping", false),
+        ] {
+            assert_eq!(broker_stopping(code, message), stopping, "{code}");
+        }
+        assert_eq!(BROKER_STOPPING, "the relay broker is stopping");
+    }
 
     #[test]
     fn limit_tables_have_ordered_entries_and_unknown_keys() {

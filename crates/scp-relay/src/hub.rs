@@ -34,6 +34,24 @@ pub struct Grant {
     pub expires_at: i64,
     pub account: String,
 }
+/// How long after a shutdown began the hub keeps sending a socket the frames queued for it, before the rollout notice.
+const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
+/// How long past its flush window a stopping hub may take to send a socket the rollout notice and the close frame. With the
+/// window it stays inside the time the process waits for its sockets.
+const SHUTDOWN_CLOSE: Duration = Duration::from_secs(2);
+/// How long one frame may take to reach a socket.
+const FRAME_SEND: Duration = Duration::from_secs(2);
+/// How long a send may take at `now`: `FRAME_SEND`, and on a hub that stops flushing at `flush_until` no longer than until `past`
+/// after that.
+fn send_limit(
+    flush_until: Option<tokio::time::Instant>,
+    past: Duration,
+    now: tokio::time::Instant,
+) -> Duration {
+    flush_until.map_or(FRAME_SEND, |until| {
+        FRAME_SEND.min((until + past).saturating_duration_since(now))
+    })
+}
 /// Bounded socket output handle. A full queue requests closure with 1013.
 #[derive(Clone)]
 pub struct SocketHandle {
@@ -534,6 +552,7 @@ pub struct Hub {
     store: Arc<dyn RelayStore>,
     limits: crate::http::Limits,
     shutdown: watch::Sender<bool>,
+    flush_until: std::sync::OnceLock<tokio::time::Instant>,
     active: AtomicUsize,
     drained: Notify,
     gate: Arc<dyn xacct::Gate>,
@@ -577,6 +596,7 @@ impl Hub {
             store,
             limits,
             shutdown,
+            flush_until: std::sync::OnceLock::new(),
             active: AtomicUsize::new(0),
             drained: Notify::new(),
             gate: Arc::new(xacct::PassGate),
@@ -1041,9 +1061,27 @@ impl Hub {
     pub(crate) fn dashboard_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown.subscribe()
     }
-    /// Signal all socket writer tasks to send the rollout notice and close with 4012.
+    /// Signal all socket writer tasks to send what is queued, then the rollout notice, and close with 4012.
     pub fn shutdown(&self) {
+        let _ = self
+            .flush_until
+            .set(tokio::time::Instant::now() + SHUTDOWN_FLUSH);
         self.shutdown.send_replace(true);
+    }
+    /// How long a queued frame may take to reach a socket: no longer than a stopping hub's flush window lasts.
+    fn frame_left(&self) -> Duration {
+        self.send_left(Duration::ZERO)
+    }
+    /// How long a closing socket's notice or close frame may take.
+    fn close_left(&self) -> Duration {
+        self.send_left(SHUTDOWN_CLOSE)
+    }
+    fn send_left(&self, past: Duration) -> Duration {
+        send_limit(
+            self.flush_until.get().copied(),
+            past,
+            tokio::time::Instant::now(),
+        )
     }
     /// Whether a graceful shutdown has begun.
     pub fn stopping(&self) -> bool {
@@ -1101,9 +1139,18 @@ impl Hub {
         let mut shutdown = self.shutdown.subscribe();
         let draining = self.clone();
         let mut writer = tokio::spawn(async move {
-            loop {
+            'next: loop {
                 let output = tokio::select! { biased;
-                    _ = shutdown.wait_for(|v| *v) => Some(Output::Close(draining.drain_closure())),
+                    _ = shutdown.wait_for(|v| *v) => {
+                        let requested = closing.borrow().clone();
+                        match (requested, rx.try_recv()) {
+                            (Some(closure), _) => Some(Output::Close(closure)),
+                            (None, Ok(text)) if !draining.frame_left().is_zero() => {
+                                Some(Output::Text(text))
+                            }
+                            _ => Some(Output::Close(draining.drain_closure())),
+                        }
+                    },
                     changed = closing.changed() => {
                         if changed.is_err() { break; }
                         let value = closing.borrow().clone();
@@ -1120,16 +1167,19 @@ impl Hub {
                         let last = lines.pop().unwrap_or_default();
                         let mut sent = true;
                         for line in lines {
-                            if !matches!(
-                                tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    sink.send(Message::Text(line.into()))
-                                )
-                                .await,
-                                Ok(Ok(()))
-                            ) {
-                                sent = false;
-                                break;
+                            let left = draining.frame_left();
+                            if left.is_zero() {
+                                continue 'next;
+                            }
+                            match tokio::time::timeout(left, sink.send(Message::Text(line.into())))
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Err(_) if draining.stopping() => continue 'next,
+                                _ => {
+                                    sent = false;
+                                    break;
+                                }
                             }
                         }
                         if !sent {
@@ -1142,7 +1192,7 @@ impl Hub {
                         if let Some(notification) = closure.notification
                             && !matches!(
                                 tokio::time::timeout(
-                                    Duration::from_secs(2),
+                                    draining.close_left(),
                                     sink.send(Message::Text(notification.into()))
                                 )
                                 .await,
@@ -1160,11 +1210,18 @@ impl Hub {
                         )
                     }
                 };
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(2), sink.send(message)).await,
-                    Ok(Ok(()))
-                ) {
-                    break;
+                let limit = if terminal {
+                    draining.close_left()
+                } else {
+                    draining.frame_left()
+                };
+                if !terminal && limit.is_zero() {
+                    continue;
+                }
+                match tokio::time::timeout(limit, sink.send(message)).await {
+                    Ok(Ok(())) => {}
+                    Err(_) if !terminal && draining.stopping() => continue,
+                    _ => break,
                 }
                 if terminal {
                     break;
@@ -1253,7 +1310,7 @@ impl Hub {
         if let Ok(sink) = result
             && let Ok(mut socket) = sink.reunite(stream)
         {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = tokio::time::timeout(self.close_left(), async {
                 if !read_failed && !peer_closed {
                     while let Some(incoming) = socket.next().await {
                         match incoming {

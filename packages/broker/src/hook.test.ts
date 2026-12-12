@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RelayClient } from "./client"
@@ -25,7 +25,7 @@ async function setup(hook?: HookHandler) {
     await broker.stop()
     rmSync(dir, { recursive: true, force: true })
   })
-  return { broker, client }
+  return { broker, client, dir }
 }
 const params = (): HookParams => ({
   args: ["codex"],
@@ -38,6 +38,46 @@ const params = (): HookParams => ({
 })
 
 describe("hook RPC", () => {
+  test("a stop during a hook that holds its connection gives up the socket and the lock", async () => {
+    const connected = Promise.withResolvers<void>()
+    const held = Promise.withResolvers<void>()
+    const { broker, client, dir } = await setup(async (_params, context) => {
+      await context.connect()
+      connected.resolve()
+      await held.promise
+      return { exit: 0 }
+    })
+    const call = (await client()).request("hook", { ...params(), ends: Date.now() + 30_000 }).catch((error: unknown) => error)
+    await connected.promise
+    await broker.stop()
+    expect(statSync(broker.socket, { throwIfNoEntry: false })).toBeUndefined()
+    expect(statSync(join(dir, "broker.lock"), { throwIfNoEntry: false })).toBeUndefined()
+    held.resolve()
+    await call
+  }, 20_000)
+  test("a hook that connects while the broker stops is refused", async () => {
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const connecting = Promise.withResolvers<unknown>()
+    const { broker, client } = await setup(async (_params, context) => {
+      started.resolve()
+      await gate.promise
+      connecting.resolve(
+        context.connect().then(
+          () => "connected",
+          (error: unknown) => error,
+        ),
+      )
+      return { exit: 0 }
+    })
+    const call = (await client()).request("hook", { ...params(), ends: Date.now() + 30_000 }).catch((error: unknown) => error)
+    await started.promise
+    const stopping = broker.stop()
+    gate.resolve()
+    expect(await connecting.promise).toMatchObject({ code: "unauthorized", message: "the relay broker is stopping" })
+    await stopping
+    await call
+  }, 20_000)
   test("capability is conditional and the unbound observer stays unbound", async () => {
     for (const enabled of [false, true]) {
       const { broker } = await setup(enabled ? async () => ({ exit: 0 }) : undefined)

@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process"
 import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import { text as readAll } from "node:stream/consumers"
 import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
-import { CLI_NAME, type Envelope, handbackOutput, objContextText, RelayError } from "@scp-dev/core"
+import { brokerStopping, CLI_NAME, type Envelope, handbackOutput, objContextText, RelayError } from "@scp-dev/core"
 import { RelayUsage, spawnEnvironment } from "./common"
 import { cutBytes, OBJ_TEXT_BYTES } from "./obj-fleet"
 
@@ -257,14 +257,11 @@ export function transcriptTail(path: string | null, bytes = TRANSCRIPT_BYTES, un
 /** why a launcher stops: the chat ended, its endpoint is gone, or its broker stayed away */
 export type ChatExit = "ended" | "retired" | "broker_lost"
 
-/** the refusal a stopping broker gives its pending requests (SPEC section 5.1): the connection is going, the endpoint is not */
-function stopping(error: unknown): boolean {
-  return error instanceof RelayError && error.code === "unauthorized" && error.message === "the relay broker is stopping"
-}
-
 /** a refusal that means the chat or the launcher's endpoint is over, not a passing failure */
 function over(error: unknown): boolean {
-  return error instanceof RelayError && (error.code === "not_found" || error.code === "invalid_params" || error.code === "unauthorized") && !stopping(error)
+  return (
+    error instanceof RelayError && (error.code === "not_found" || error.code === "invalid_params" || error.code === "unauthorized") && !brokerStopping(error)
+  )
 }
 
 const KILL_GRACE_MS = 5_000
@@ -451,7 +448,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     await state("ready")
   } catch (error) {
     client.close()
-    if (!stopping(error)) return "ended"
+    if (!brokerStopping(error)) return "ended"
     lostAtStart = true
   }
   const reconnect = async (): Promise<ChatExit | null> => {
@@ -488,7 +485,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
   }
   /** whether `error` lost the connection: it closed, or its broker is stopping, which closes it */
   const gone = (error: unknown): boolean => {
-    if (!stopping(error)) return client.closed
+    if (!brokerStopping(error)) return client.closed
     client.close()
     return true
   }

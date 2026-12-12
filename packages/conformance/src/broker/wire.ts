@@ -91,6 +91,21 @@ export class BrokerWire {
     const method = frame.id === undefined || frame.id === null ? undefined : this.methods.get(frame.id);
     if (method && hasMethod(method)) conform(methodRef(method, "Result"), frame.result, `${method} result`);
   }
+  /** stops reading at the first chunk that ends inside a line, as a client stuck part way through a large reply; resolves once it has */
+  stall() {
+    return new Promise<void>((resolve) => {
+      const chunk = () => {
+        if (!this.pending.length) return;
+        this.socket.off("data", chunk);
+        this.socket.pause();
+        resolve();
+      };
+      this.socket.on("data", chunk);
+    });
+  }
+  resume() {
+    this.socket.resume();
+  }
   /** writes one raw line, unchecked: for malformed input on purpose */
   raw(text: string) {
     this.socket.write(text);

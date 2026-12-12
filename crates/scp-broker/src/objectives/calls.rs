@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use scp_core::protocol::{CLI_NAME, ErrorCode, LIMITS};
+use scp_core::protocol::{BROKER_STOPPING, CLI_NAME, ErrorCode, LIMITS};
 use scp_objectives::engine::{AskSent, OBJ_MUTATING};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
@@ -131,7 +131,7 @@ pub(crate) async fn execute(
     params: Map<String, Value>,
 ) -> Result<Value, RpcError> {
     if guard.state.closing {
-        return Err(unauthorized("the relay broker is stopping"));
+        return Err(unauthorized(BROKER_STOPPING));
     }
     let connection = guard.connection(conn)?;
     if !connection.bound() {

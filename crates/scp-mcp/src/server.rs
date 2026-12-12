@@ -104,10 +104,15 @@ const ASK_WAIT_DEFAULT_S: u64 = 30;
 const RETRY_MAX_MS: u64 = 300_000;
 const SESSION_INBOX_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// the channel poll's pause after its `failures`-th failure in a row: a refusal (a refused claim or grant) doubles up to five minutes
+/// how long a connection a stopping broker refused a call over stays open for the answers still due on it
+const RETIRED_CLOSE: Duration = Duration::from_secs(5);
+
+/// the channel poll's pause after its `failures`-th failure in a row: a refusal (a refused claim or grant) doubles up to five minutes; a
+/// stopping broker's refusal is a lost connection
 pub fn channel_retry_ms(error: &CallError, failures: u32) -> u64 {
     match error {
         CallError::Io(_) => 1000,
+        _ if error.is_broker_stopping() => 1000,
         CallError::Relay { code, .. } if code != "unauthorized" => 5000,
         CallError::Relay { .. } => (5000u64 << failures.min(16)).min(RETRY_MAX_MS),
     }
@@ -453,7 +458,8 @@ impl Shim {
         error
     }
 
-    /// a claim's hello; a wake ticket is good once, so the shim drops it once a claim took it or the broker refused it
+    /// a claim's hello; a wake ticket is good once, so the shim drops it once a claim took it or the broker refused it. A stopping
+    /// broker's refusal is a lost connection: the ticket stays for the next one
     async fn claim_hello(&self, next: &Client, claim: &Claim) -> Result<Value, CallError> {
         let hello = |claim: Claim| {
             let mut fields = Map::new();
@@ -481,6 +487,7 @@ impl Shim {
                 spend();
                 return Ok(result);
             }
+            Err(error) if error.is_broker_stopping() => return Err(error),
             Err(CallError::Relay { code, message, .. }) if code == "unauthorized" => {
                 self.log(&format!(
                     "{CLI_NAME} mcp: the wake ticket was refused ({message}); claiming without it"
@@ -635,17 +642,26 @@ impl Shim {
         opened.unwrap_or_else(|| Err(CallError::Io("the relay MCP shim is stopping".into())))
     }
 
-    /// a broker call; a dropped connection is reopened (resume, else the same claim) and the call tried once more
+    /// a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call
+    /// tried once more
     async fn call(self: &Rc<Self>, method: &str, params: Value) -> Result<Value, CallError> {
         let first = self.ensure().await?;
         match first.request(method, params.clone()).await {
             Ok(result) => Ok(result),
-            Err(error) if error.is_relay() || self.stopped.get() => Err(error),
-            Err(_) => {
+            Err(error) if self.stopped.get() => Err(error),
+            Err(error) if error.is_relay() && !error.is_broker_stopping() => Err(error),
+            Err(error) => {
                 let current = self.client.borrow().clone();
                 if current.is_some_and(|c| Rc::ptr_eq(&c, &first)) {
                     self.client.borrow_mut().take();
-                    first.close();
+                    if error.is_broker_stopping() {
+                        tokio::task::spawn_local(async move {
+                            tokio::time::sleep(RETIRED_CLOSE).await;
+                            first.close();
+                        });
+                    } else {
+                        first.close();
+                    }
                 }
                 self.ensure().await?.request(method, params).await
             }
@@ -1395,6 +1411,13 @@ impl Shim {
         match self.tool(&name, &args).await {
             Ok(result) => result,
             Err(ToolError::Input(message)) => text(&format!("invalid_params: {message}"), true),
+            Err(ToolError::Call(error)) if error.is_broker_stopping() => {
+                let message = error.message();
+                text(
+                    &format!("unavailable: the relay broker cannot be reached ({message})"),
+                    true,
+                )
+            }
             Err(ToolError::Call(CallError::Relay {
                 code,
                 message,
@@ -1825,6 +1848,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scp_core::protocol::BROKER_STOPPING;
     use std::cell::RefCell;
 
     #[test]
@@ -1844,6 +1868,16 @@ mod tests {
             channel_retry_ms(&CallError::Io("socket closed".into()), 10),
             1000
         );
+    }
+
+    #[test]
+    fn a_stopping_broker_pauses_the_channel_poll_as_a_lost_connection_does() {
+        let stopping = CallError::relay("unauthorized", BROKER_STOPPING);
+        for failures in [0, 1, 10] {
+            assert_eq!(channel_retry_ms(&stopping, failures), 1000);
+        }
+        let other = CallError::relay("unavailable", BROKER_STOPPING);
+        assert_eq!(channel_retry_ms(&other, 0), 5000);
     }
 
     #[test]
@@ -2006,5 +2040,180 @@ mod tests {
             by_id(4)["result"]["content"][0]["text"],
             "invalid_params: arguments must be an object"
         );
+    }
+
+    /// what a broker answers a request on its nth connection: the result, or a refusal's code and message
+    type Answer = dyn Fn(usize, &str, &Value) -> Result<Value, (&'static str, &'static str)>;
+
+    /// a broker on framed connections, numbered from 0 as they open
+    fn broker(answer: Rc<Answer>) -> Connect {
+        let opened = Rc::new(Cell::new(0));
+        Rc::new(move || {
+            let (answer, at) = (answer.clone(), opened.get());
+            opened.set(at + 1);
+            let (client, mut requests, feed) = Client::framed();
+            tokio::task::spawn_local(async move {
+                while let Some(line) = requests.recv().await {
+                    let request: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+                    let method = request["method"].as_str().unwrap_or_default();
+                    let reply = match answer(at, method, &request["params"]) {
+                        Ok(result) => json!({ "id": request["id"], "result": result }),
+                        Err((code, message)) => json!({
+                            "id": request["id"],
+                            "error": { "message": message, "data": { "code": code } },
+                        }),
+                    };
+                    feed.message(reply.to_string().as_bytes());
+                }
+            });
+            Box::pin(async move { Ok(client) })
+        })
+    }
+
+    const INITIALIZE: &str = r#"{"id":0,"method":"initialize","params":{}}"#;
+    const WHOAMI: &str = r#"{"id":1,"method":"tools/call","params":{"name":"relay_whoami"}}"#;
+
+    /// serves `lines` over `connect` as a shim claiming `claim`, each sent once the one before was answered; what the server wrote
+    fn serve_each(connect: Connect, claim: Claim, lines: &[&str]) -> Vec<Value> {
+        use tokio::io::AsyncWriteExt;
+        let written = Rc::new(RefCell::new(String::new()));
+        let sink = written.clone();
+        let options = Options {
+            connect,
+            claim,
+            membership: None,
+            thread_claim: None,
+            defer_claim: false,
+            bound: None,
+            env: HashMap::new(),
+            channels: false,
+            launched_with_channels: false,
+            session_inbox: None,
+            wake: None,
+            version: None,
+            spawn: None,
+            log: Rc::new(|_| {}),
+            heartbeat_ms: 60_000,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok();
+        let local = tokio::task::LocalSet::new();
+        if let Some(runtime) = runtime {
+            local.block_on(&runtime, async {
+                let (mut client, input) = tokio::io::duplex(1 << 16);
+                let serving = tokio::task::spawn_local(run(
+                    options,
+                    input,
+                    Rc::new(move |line: &str| sink.borrow_mut().push_str(line)),
+                ));
+                for (sent, line) in lines.iter().enumerate() {
+                    let _ = client.write_all(format!("{line}\n").as_bytes()).await;
+                    for _ in 0..10_000 {
+                        if written.borrow().lines().count() > sent {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+                drop(client);
+                let _ = serving.await;
+            });
+        }
+        let out = written.borrow().clone();
+        out.lines()
+            .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
+            .collect()
+    }
+
+    #[test]
+    fn a_stopping_broker_reads_as_unreachable_not_as_a_refusal() {
+        let connect = broker(Rc::new(|_, _, _| Err(("unauthorized", BROKER_STOPPING))));
+        let out = serve_each(connect, Map::new(), &[INITIALIZE, WHOAMI]);
+        assert_eq!(
+            out[1]["result"]["content"][0]["text"],
+            "unavailable: the relay broker cannot be reached (the relay broker is stopping)"
+        );
+    }
+
+    #[test]
+    fn a_call_a_stopping_broker_refuses_is_made_again_on_a_new_connection() {
+        let connections = Rc::new(Cell::new(0));
+        let seen = connections.clone();
+        let connect = broker(Rc::new(move |connection, method, _| {
+            seen.set(seen.get().max(connection + 1));
+            match (connection, method) {
+                (0, "whoami") => Err(("unauthorized", BROKER_STOPPING)),
+                (_, "whoami") => Ok(json!({ "address": "local/kept" })),
+                _ => Ok(json!({})),
+            }
+        }));
+        let out = serve_each(connect, Map::new(), &[INITIALIZE, WHOAMI]);
+        let text = out[1]["result"]["content"][0]["text"].as_str();
+        assert!(text.is_some_and(|text| text.starts_with("address: local/kept\n")));
+        assert_eq!(connections.get(), 2);
+    }
+
+    #[test]
+    fn a_connection_a_stopping_broker_refused_a_call_over_stays_open_for_its_other_answers() {
+        let open_at_retry = Rc::new(Cell::new(None));
+        let (seen, closed, opened) = (
+            open_at_retry.clone(),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(0)),
+        );
+        let connect: Connect = Rc::new(move || {
+            let (seen, closed, at) = (seen.clone(), closed.clone(), opened.get());
+            opened.set(at + 1);
+            let (client, mut requests, feed) = Client::framed();
+            tokio::task::spawn_local(async move {
+                while let Some(line) = requests.recv().await {
+                    let request: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+                    let reply = match (at, request["method"].as_str().unwrap_or_default()) {
+                        (0, "whoami") => json!({
+                            "id": request["id"],
+                            "error": { "message": BROKER_STOPPING, "data": { "code": "unauthorized" } },
+                        }),
+                        (_, "whoami") => {
+                            seen.set(Some(!closed.get()));
+                            json!({ "id": request["id"], "result": { "address": "local/kept" } })
+                        }
+                        _ => json!({ "id": request["id"], "result": {} }),
+                    };
+                    feed.message(reply.to_string().as_bytes());
+                }
+                if at == 0 {
+                    closed.set(true);
+                }
+            });
+            Box::pin(async move { Ok(client) })
+        });
+        let out = serve_each(connect, Map::new(), &[INITIALIZE, WHOAMI]);
+        let text = out[1]["result"]["content"][0]["text"].as_str();
+        assert!(text.is_some_and(|text| text.starts_with("address: local/kept\n")));
+        assert_eq!(open_at_retry.get(), Some(true));
+    }
+
+    #[test]
+    fn a_stopping_broker_leaves_the_wake_ticket_for_the_next_connection() {
+        let hellos = Rc::new(RefCell::new(Vec::new()));
+        let seen = hellos.clone();
+        let connect = broker(Rc::new(move |connection, method, params| {
+            if method == "hello" {
+                seen.borrow_mut().push(params["claim"]["ticket"].clone());
+            }
+            match (connection, method) {
+                (0, _) => Err(("unauthorized", BROKER_STOPPING)),
+                (_, "whoami") => Ok(json!({ "address": "local/kept" })),
+                _ => Ok(json!({})),
+            }
+        }));
+        let claim = json!({ "handle": "kept", "ticket": "t1" });
+        let claim = claim.as_object().cloned().unwrap_or_default();
+        let out = serve_each(connect, claim, &[INITIALIZE, WHOAMI, WHOAMI]);
+        let text = out[2]["result"]["content"][0]["text"].as_str();
+        assert!(text.is_some_and(|text| text.starts_with("address: local/kept\n")));
+        assert_eq!(*hellos.borrow(), [json!("t1"), json!("t1")]);
     }
 }

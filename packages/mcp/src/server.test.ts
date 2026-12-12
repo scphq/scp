@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { type Claim, CLI_NAME, LIMITS, OBJ_PARTS, PREAMBLE, type Wake } from "@scp-dev/core"
+import { BROKER_STOPPING, type Claim, CLI_NAME, LIMITS, OBJ_PARTS, PREAMBLE, RelayError, type Wake } from "@scp-dev/core"
 import { type Broker, readSessionMarker, RelayClient, startBroker } from "@scp-dev/broker"
 import { createServer } from "node:net"
 import { type NativeSpec, type ServerMode, serverModes, startNative } from "./native-test"
@@ -634,6 +634,96 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       restarted.close()
       await revived.done
       await restarted.done
+    }
+  })
+
+  // answers as a stopping broker does, through the shim's connect
+  test.skipIf(native)(
+    "a stopping broker's refusal keeps the wake ticket: the call fails as a lost connection and the next takes the endpoint back",
+    async () => {
+      const sleeper = broker.core.claim({ handle: "ticket-kept", harness: "claude-code", session: "kept-old", process: "pid:999991:kept" }).endpoint
+      const sender = broker.core.claim({ handle: "ticket-peer", harness: "cli" }).endpoint
+      const record = JSON.stringify({ via: "claude-bg", harness: "claude-code", session: "s-2", cwd: "/work", argv: ["claude", "--bg"] })
+      broker.core.brokerHibernate(sleeper.id, { wake: "claude-bg", ref: record })
+      broker.core.disconnect(sleeper.id)
+      broker.core.send(sender.id, { to: "ticket-kept", body: "come back" })
+      const ticket = broker.core.wakeDue(sleeper.id)!.ticket!
+      let connects = 0
+      const connect = async () => {
+        const client = await RelayClient.connect(broker.socket)
+        if (connects++ === 0)
+          client.hello = async () => {
+            throw new RelayError("unauthorized", BROKER_STOPPING)
+          }
+        return client
+      }
+      const revived = shim(broker, { handle: "fresh-claim", session: "kept-s2", claim: { ticket }, connect })
+      try {
+        expect(textOf(await revived.call("relay_whoami"))).toBe(`unavailable: the relay broker cannot be reached (${BROKER_STOPPING})`)
+        expect(textOf(await revived.call("relay_whoami"))).toContain("address: local/ticket-kept")
+        expect(broker.core.whoami(sleeper.id)).toMatchObject({ presence: "online", wake: null })
+        expect(connects).toBe(2)
+      } finally {
+        revived.close()
+        await revived.done
+      }
+    },
+  )
+
+  test.skipIf(native)("a call a stopping broker refuses is made again on a new connection, as after a dropped one", async () => {
+    let connects = 0
+    let refusals = 1
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      connects++
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (method === "whoami" && refusals-- > 0) throw new RelayError("unauthorized", BROKER_STOPPING)
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const a = shim(broker, { handle: "stop-retry", connect })
+    try {
+      expect(textOf(await a.call("relay_whoami"))).toContain("address: local/stop-retry")
+      expect(connects).toBe(2)
+      expect(broker.core.list({ all: true }).filter((e) => e.address.startsWith("local/stop-retry"))).toHaveLength(1)
+    } finally {
+      a.close()
+      await a.done
+    }
+  })
+
+  test.skipIf(native)("a call a stopping broker refuses leaves the connection's other calls to their answers", async () => {
+    let armed = false
+    let statuses = 0
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (armed && method === "whoami") {
+          armed = false
+          throw new RelayError("unauthorized", BROKER_STOPPING)
+        }
+        if (method === "status" && (params as { note?: string }).note === "sibling") {
+          statuses++
+          await Bun.sleep(100)
+        }
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const a = shim(broker, { handle: "stop-sibling", connect })
+    try {
+      await a.call("relay_whoami")
+      armed = true
+      const [sibling, refused] = await Promise.all([a.call("relay_set_status", { state: "blocked", note: "sibling" }), a.call("relay_whoami")])
+      expect(textOf(refused)).toContain("address: local/stop-sibling")
+      expect(textOf(sibling)).toContain('blocked: "sibling"')
+      expect(statuses).toBe(1)
+    } finally {
+      a.close()
+      await a.done
     }
   })
 

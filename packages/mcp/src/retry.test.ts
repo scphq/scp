@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { RelayError } from "@scp-dev/core"
+import { BROKER_STOPPING, RelayError } from "@scp-dev/core"
 import { channelRetryMs } from "./server"
 
 test("a refused claim backs the channel poll off up to five minutes; other failures keep their pause", () => {
@@ -9,4 +9,10 @@ test("a refused claim backs the channel poll off up to five minutes; other failu
   expect(channelRetryMs(refused, 10_000)).toBe(300_000)
   expect(channelRetryMs(new RelayError("unavailable", "down"), 10)).toBe(5000)
   expect(channelRetryMs(new Error("socket closed"), 10)).toBe(1000)
+})
+
+test("a stopping broker's refusal pauses the channel poll as a lost connection does, however often it comes", () => {
+  const stopping = new RelayError("unauthorized", BROKER_STOPPING)
+  expect([0, 1, 10].map((n) => channelRetryMs(stopping, n))).toEqual([1000, 1000, 1000])
+  expect(channelRetryMs(new RelayError("unavailable", BROKER_STOPPING), 0)).toBe(5000)
 })

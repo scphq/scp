@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { type Broker, RelayClient, startBroker } from "@scp-dev/broker"
-import { RelayError } from "@scp-dev/core"
+import { BROKER_STOPPING, RelayError } from "@scp-dev/core"
 import { attribute, attributed } from "./attribute"
 import { claudeCommand } from "./claude"
 import { processKey } from "./identity"
@@ -209,6 +209,19 @@ describe("attribute", () => {
     const caller = { PATH: "/bin", SCP_NAME: "lead", SCP_SESSION: "s", SCP_UNDER: "local/top", SCP_HARNESS: "claude-code" }
     expect(attributed(caller, named)).toEqual({ PATH: "/bin", SCP_GRANT: "krt_new", SCP_NAME: "kid" })
     expect(attributed(caller, undefined)).toBe(caller)
+  })
+
+  test("a harness's shell whose hello a stopping broker refuses is told it starts unlinked, as when the connection is lost; another refusal stays silent", async () => {
+    const harnessed = { ...walk, harness: "claude-code" }
+    const refusing = (message: string) => ({
+      walk: harnessed,
+      connect: async () => ({ ...fakeClient(undefined, []), hello: () => Promise.reject(new RelayError("unauthorized", message)) }) as unknown as RelayClient,
+    })
+    const warned: string[] = []
+    expect(await attribute("codex", {}, {}, project, (line) => warned.push(line), refusing("no endpoint"))).toBeUndefined()
+    expect(warned).toEqual([])
+    expect(await attribute("codex", {}, {}, project, (line) => warned.push(line), refusing(BROKER_STOPPING))).toBeUndefined()
+    expect(warned).toEqual([`swarm codex: not linked under the agent that ran it (${BROKER_STOPPING}); it starts as a root, swarm adopt <name> links it later`])
   })
 
   test("a shell no agent runs gets nothing, silently; a failed mint warns once and launches unlinked", async () => {

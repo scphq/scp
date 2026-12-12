@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { Subprocess } from "bun";
 import { brokerBinary, brokerNode, selectedBrokerTargets, swarmBinary } from "../environment";
-import { terminate, waitFor } from "../targets";
+import { waitFor } from "../targets";
 import { BrokerWire } from "./wire";
 
 /** SPEC Appendix E.1 socket discovery, including the Unix path limit. */
@@ -43,6 +43,9 @@ export type BrokerFiles = {
   env?: Record<string, string>;
 };
 
+/** how long a broker gets to exit after SIGTERM before the fixture kills it: twice what `daemon stop` waits */
+const STOP_WAIT_MS = 10_000;
+
 /**
  * one broker engine over a fresh relay directory and home. The engine contract: `<engine> daemon --idle <s> --policy <file>`
  * in the foreground, the relay directory from SCP_DIR, serving the socket of Appendix E.1 until SIGTERM.
@@ -53,7 +56,8 @@ export class BrokerTarget {
   readonly socket = socketPath(this.dir);
   readonly policyPath = join(this.home, "config", "scp", "policy.json");
   readonly env: Record<string, string | undefined>;
-  private child?: Subprocess;
+  private child: Subprocess | undefined;
+  private stopping: Promise<void> | undefined;
   private stderr = "";
   constructor(
     readonly name: string,
@@ -123,9 +127,33 @@ export class BrokerTarget {
   get running() {
     return !!this.child && this.child.exitCode === null;
   }
-  /** SIGTERM and wait; the relay directory stays */
-  async stop() {
-    if (this.child) await terminate(this.child);
+  /**
+   * SIGTERM and wait for the broker to exit by itself with code 0; the relay directory stays. A broker still running after `waitMs`
+   * is killed, with the process its lock names when that is the engine's child, and that, a signal ending it or any other exit
+   * code is an error. Concurrent calls share one stop.
+   */
+  stop(waitMs = STOP_WAIT_MS): Promise<void> {
+    const child = this.child;
+    if (!child) return Promise.resolve();
+    this.stopping ??= (async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      const timer = setTimeout(() => {
+        let started: number | undefined;
+        try {
+          const pid = lockPid(this.dir);
+          if (pid !== undefined && pid !== child.pid && parentOf(pid) === child.pid) started = pid;
+        } finally {
+          child.kill("SIGKILL");
+        }
+        if (started !== undefined) signal(started, "SIGKILL");
+      }, waitMs);
+      const code = await child.exited.finally(() => clearTimeout(timer));
+      this.child = undefined;
+      this.stopping = undefined;
+      if (child.signalCode) throw new Error(`the ${this.name} broker did not exit on SIGTERM: it ended on ${child.signalCode}`);
+      if (code !== 0) throw new Error(`the ${this.name} broker exited with code ${code}: ${this.stderr.slice(-2000)}`);
+    })();
+    return this.stopping;
   }
   async restart() {
     await this.stop();
@@ -139,6 +167,28 @@ export class BrokerTarget {
       if (!this.socket.startsWith(this.home)) rmSync(dirname(this.socket), { recursive: true, force: true });
     }
   }
+}
+
+/** the pid a relay directory's broker lock names */
+function lockPid(dir: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(join(dir, "broker.lock"), "utf8").split(":")[0]);
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parentOf(pid: number): number | undefined {
+  const result = spawnSync("ps", ["-p", String(pid), "-o", "ppid="], { encoding: "utf8", timeout: 2000 });
+  const parent = Number((result.stdout ?? "").trim());
+  return result.status === 0 && Number.isInteger(parent) && parent > 0 ? parent : undefined;
+}
+
+function signal(pid: number, name: NodeJS.Signals) {
+  try {
+    process.kill(pid, name);
+  } catch {}
 }
 
 /** whether `pid` runs a native swarm: the CLI's child under the native broker, or the CLI process itself once it handed over by execve */
