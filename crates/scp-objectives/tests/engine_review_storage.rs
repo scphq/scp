@@ -9,7 +9,11 @@ use scp_objectives::{
     store::SqliteObjStore,
 };
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::{Arc, atomic::Ordering}};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+};
 use support::{START, World, human, store};
 
 const OLD: &[u8] = include_bytes!("fixtures/review/pre-review.sqlite");
@@ -22,7 +26,10 @@ const MARKER: &str = "SELECT generation FROM obj_review_policy WHERE space = ''"
 const PROBE: &str = "SELECT 1 FROM obj_review_policy WHERE space = ''";
 
 fn dialect() -> Dialect {
-    if std::env::var("SCP_TEST_PG_URL").or_else(|_| std::env::var("SCP_RELAY_TEST_PG")).is_ok() {
+    if std::env::var("SCP_TEST_PG_URL")
+        .or_else(|_| std::env::var("SCP_RELAY_TEST_PG"))
+        .is_ok()
+    {
         Dialect::Postgres
     } else {
         Dialect::Sqlite
@@ -83,7 +90,11 @@ async fn snapshot(w: &World) -> Value {
         ("obj_terms", "space, term, item"),
         ("obj_idem", "caller, client_id"),
     ] {
-        let all = rows(w.obj.sql(), &format!("SELECT * FROM {table} ORDER BY {order}")).await;
+        let all = rows(
+            w.obj.sql(),
+            &format!("SELECT * FROM {table} ORDER BY {order}"),
+        )
+        .await;
         data[table] = Value::Array(all.iter().map(Row::to_json).collect());
     }
     if w.obj.reviews_enabled() {
@@ -120,7 +131,12 @@ async fn space(w: &World, slug: &str, required: bool) {
 }
 
 async fn issue(w: &World, space: &str) -> String {
-    let result = ok(w, "obj_create", json!({"kind":"issue","space":space,"title":"Retry"})).await;
+    let result = ok(
+        w,
+        "obj_create",
+        json!({"kind":"issue","space":space,"title":"Retry"}),
+    )
+    .await;
     result["id"].as_str().unwrap().to_owned()
 }
 
@@ -139,9 +155,15 @@ async fn request(w: &World, item: &str) -> Value {
 }
 
 async fn approve(w: &World, round: &Value) {
-    let result = w.ok(&w.member("mb_peer"), "obj_review_decide", json!({
-        "item":round["item"],"review":round["id"],"decision":"approved","comment":"Checked"
-    })).await;
+    let result = w
+        .ok(
+            &w.member("mb_peer"),
+            "obj_review_decide",
+            json!({
+                "item":round["item"],"review":round["id"],"decision":"approved","comment":"Checked"
+            }),
+        )
+        .await;
     assert_eq!(result["review"]["state"], "approved");
 }
 
@@ -153,22 +175,45 @@ async fn fenced(w: &World, method: &str, params: Value) {
 
 async fn no_pg_triggers(db: &dyn ObjSql) {
     assert_eq!(db.dialect(), Dialect::Postgres);
-    assert!(rows(db, "SELECT t.tgname::text FROM pg_trigger t
+    assert!(
+        rows(
+            db,
+            "SELECT t.tgname::text FROM pg_trigger t
         JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = current_schema() AND NOT t.tgisinternal").await.is_empty());
+        WHERE n.nspname = current_schema() AND NOT t.tgisinternal"
+        )
+        .await
+        .is_empty()
+    );
 }
 
 async fn seed_postgres(src: &dyn ObjSql, db: &dyn ObjSql) {
-    for table in ["obj_spaces", "obj_items", "obj_events", "obj_subs", "obj_notifs", "obj_terms"] {
-        let ddl = one(src, &format!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table}'"))
-            .await.str("sql").unwrap();
+    for table in [
+        "obj_spaces",
+        "obj_items",
+        "obj_events",
+        "obj_subs",
+        "obj_notifs",
+        "obj_terms",
+    ] {
+        let ddl = one(
+            src,
+            &format!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table}'"),
+        )
+        .await
+        .str("sql")
+        .unwrap();
         rows(db, &schema::postgres(&ddl)).await;
         let data = rows(src, &format!("SELECT * FROM {table}")).await;
         let json = Value::Array(data.iter().map(Row::to_json).collect());
         db.all(
-            &format!("INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, ?::json)"),
+            &format!(
+                "INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, ?::json)"
+            ),
             &[json.to_string().into()],
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
     }
     rows(db, "ALTER TABLE obj_items DROP COLUMN last_agent").await;
 }
@@ -176,18 +221,29 @@ async fn seed_postgres(src: &dyn ObjSql, db: &dyn ObjSql) {
 async fn indexes(db: &dyn ObjSql) {
     let query = match db.dialect() {
         Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'index'",
-        Dialect::Postgres => "SELECT indexname::text AS name FROM pg_indexes WHERE schemaname = current_schema()",
+        Dialect::Postgres => {
+            "SELECT indexname::text AS name FROM pg_indexes WHERE schemaname = current_schema()"
+        }
     };
     let names = rows(db, query).await;
     for name in [
-        "obj_items_number", "obj_items_due_order", "obj_items_last_agent",
-        "obj_reviews_item", "obj_reviews_reviewer", "obj_reviews_space", "obj_reviews_open",
+        "obj_items_number",
+        "obj_items_due_order",
+        "obj_items_last_agent",
+        "obj_reviews_item",
+        "obj_reviews_reviewer",
+        "obj_reviews_space",
+        "obj_reviews_open",
     ] {
-        assert!(names.iter().any(|r| r.str("name").unwrap() == name), "{name}");
+        assert!(
+            names.iter().any(|r| r.str("name").unwrap() == name),
+            "{name}"
+        );
     }
 }
 
-const INSERT: &str = "INSERT INTO obj_items (id, space, number, kind, title, body, state, state_cat,
+const INSERT: &str =
+    "INSERT INTO obj_items (id, space, number, kind, title, body, state, state_cat,
     priority, prio_rank, creator, path, depth, rank, created_at, updated_at, version)
     SELECT 'obj_old_' || id, id, next_number, 'issue', 'Imported', '', ?, ?, 0, 5, created_by,
     '/obj_old_' || id || '/', 0, 'j0000', 1, 1, 1 FROM obj_spaces WHERE slug = ?";
@@ -211,9 +267,16 @@ async fn check_approval(w: &World) {
     assert_eq!(r["used_version"], Value::Null);
     let raw = one(w.obj.sql(), "SELECT * FROM obj_items WHERE number = 1").await;
     assert_eq!(raw.int("child_epoch").unwrap(), 1);
-    assert_eq!(raw.str("review_contributors").unwrap(), r#"["ep_bob","ep_human"]"#);
-    let event = one(w.obj.sql(), "SELECT e.seq, e.changes FROM obj_events e
-        JOIN obj_reviews r ON e.space = r.space AND e.seq = r.request_seq AND e.item = r.item").await;
+    assert_eq!(
+        raw.str("review_contributors").unwrap(),
+        r#"["ep_bob","ep_human"]"#
+    );
+    let event = one(
+        w.obj.sql(),
+        "SELECT e.seq, e.changes FROM obj_events e
+        JOIN obj_reviews r ON e.space = r.space AND e.seq = r.request_seq AND e.item = r.item",
+    )
+    .await;
     assert_eq!(event.to_json()["seq"], r["request_seq"]);
     let changes: Value = serde_json::from_str(&event.str("changes").unwrap()).unwrap();
     assert_eq!(changes["review"]["to"]["id"], r["id"]);
@@ -241,10 +304,23 @@ async fn old_up_down_up() {
     let sql = first.obj.sql();
     indexes(sql).await;
     assert_eq!(one(sql, original).await, before);
-    assert_eq!(rows(sql, "SELECT * FROM obj_events ORDER BY seq").await, events);
-    assert_eq!(one(sql, "SELECT settings FROM obj_spaces").await.str("settings").unwrap(), SETTINGS);
+    assert_eq!(
+        rows(sql, "SELECT * FROM obj_events ORDER BY seq").await,
+        events
+    );
+    assert_eq!(
+        one(sql, "SELECT settings FROM obj_spaces")
+            .await
+            .str("settings")
+            .unwrap(),
+        SETTINGS
+    );
     for table in ["obj_reviews", "obj_review_items", "obj_review_policy"] {
-        assert!(rows(sql, &format!("SELECT * FROM {table}")).await.is_empty());
+        assert!(
+            rows(sql, &format!("SELECT * FROM {table}"))
+                .await
+                .is_empty()
+        );
     }
     let view = ok(&first, "obj_get", json!({"item":"SCP-1","reviews":true})).await;
     assert_eq!(view["body"], "café\n雪");
@@ -258,9 +334,20 @@ async fn old_up_down_up() {
         Dialect::Sqlite => fixture.open().await,
         Dialect::Postgres => db.clone(),
     };
-    legacy.all(INSERT, &["backlog".into(), "backlog".into(), "scp".into()]).await.unwrap();
-    rows(legacy.as_ref(), "UPDATE obj_spaces SET next_number = next_number + 1").await;
-    rows(legacy.as_ref(), "UPDATE obj_items SET title = 'Edited', version = version + 1 WHERE number = 2").await;
+    legacy
+        .all(INSERT, &["backlog".into(), "backlog".into(), "scp".into()])
+        .await
+        .unwrap();
+    rows(
+        legacy.as_ref(),
+        "UPDATE obj_spaces SET next_number = next_number + 1",
+    )
+    .await;
+    rows(
+        legacy.as_ref(),
+        "UPDATE obj_items SET title = 'Edited', version = version + 1 WHERE number = 2",
+    )
+    .await;
     drop(legacy);
 
     let w = World::with_reviews(db.clone(), true).await;
@@ -275,18 +362,38 @@ async fn old_up_down_up() {
         assert!(row.0.contains_key("last_agent"));
         assert!(row.get("last_agent").is_null());
     }
-    let e = sql.all("UPDATE obj_items SET child_epoch = -1 WHERE number = 2", &[]).await.unwrap_err();
+    let e = sql
+        .all(
+            "UPDATE obj_items SET child_epoch = -1 WHERE number = 2",
+            &[],
+        )
+        .await
+        .unwrap_err();
     assert!(sql::is_storage(&e));
-    assert_eq!(rows(sql, "SELECT * FROM obj_items ORDER BY number").await, items);
+    assert_eq!(
+        rows(sql, "SELECT * FROM obj_items ORDER BY number").await,
+        items
+    );
     assert_eq!(items[1].str("title").unwrap(), "Edited");
     assert_eq!(items[1].int("version").unwrap(), 2);
     ok(&w, "obj_space_update", change_policy(true)).await;
-    let text = one(sql, "SELECT settings FROM obj_spaces").await.str("settings").unwrap();
+    let text = one(sql, "SELECT settings FROM obj_spaces")
+        .await
+        .str("settings")
+        .unwrap();
     assert!(text.contains(r#""future":[null, 9007199254740993,1.20e+2]"#));
-    ok(&w, "obj_create", json!({"kind":"issue","parent":"SCP-1","title":"Child"})).await;
+    ok(
+        &w,
+        "obj_create",
+        json!({"kind":"issue","parent":"SCP-1","title":"Child"}),
+    )
+    .await;
     let rejected = pins(&w, "SCP-1", "ep_bob").await;
     let saved = snapshot(&w).await;
-    let e = w.call(&human(), "obj_review_request", rejected).await.unwrap_err();
+    let e = w
+        .call(&human(), "obj_review_request", rejected)
+        .await
+        .unwrap_err();
     assert_eq!(e.code.as_str(), "scope_refused");
     assert_eq!(e.detail.unwrap()["reason"], "review_ineligible");
     assert_eq!(snapshot(&w).await, saved);
@@ -302,7 +409,12 @@ async fn old_up_down_up() {
         let incoming = World::with_reviews(marked.open().await, true).await;
         incoming.member("mb_peer");
         check_approval(&incoming).await;
-        let closed = ok(&incoming, "obj_update", json!({"item":"SCP-1","set":{"state":"done"}})).await;
+        let closed = ok(
+            &incoming,
+            "obj_update",
+            json!({"item":"SCP-1","set":{"state":"done"}}),
+        )
+        .await;
         assert_eq!(closed["version"], 2);
         let used = one(incoming.obj.sql(), "SELECT used_version FROM obj_reviews").await;
         assert_eq!(used.int("used_version").unwrap(), 2);
@@ -338,10 +450,24 @@ async fn blocked(
         "INSERT INTO obj_events (space, seq, id, at, actor, type, summary)
          SELECT id, seq, 'old', 1, created_by, 'updated', 'old' FROM obj_spaces WHERE slug = 'scp'",
     ] {
-        assert_eq!(sqlx::query(q).execute(&mut *tx).await.unwrap().rows_affected(), 1);
+        assert_eq!(
+            sqlx::query(q)
+                .execute(&mut *tx)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
     }
     if let Some(q) = prepare {
-        assert_eq!(sqlx::query(q).execute(&mut *tx).await.unwrap().rows_affected(), 1);
+        assert_eq!(
+            sqlx::query(q)
+                .execute(&mut *tx)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
     }
     let mut write = sqlx::query(statement);
     for value in params {
@@ -364,10 +490,20 @@ async fn guarded(w: &World, writer: &mut sqlx::SqliteConnection, slug: &str, ite
 
 async fn unguarded(db: &dyn ObjSql, slug: &str, item: &str) {
     db.all(CLOSE, &[item.into()]).await.unwrap();
-    db.all(INSERT, &["done".into(), "completed".into(), slug.into()]).await.unwrap();
-    db.all(SETTINGS_WRITE, &["{}".into(), slug.into()]).await.unwrap();
-    let closed = db.all("SELECT id FROM obj_items WHERE state_cat = 'completed'
-        AND space = (SELECT id FROM obj_spaces WHERE slug = ?)", &[slug.into()]).await.unwrap();
+    db.all(INSERT, &["done".into(), "completed".into(), slug.into()])
+        .await
+        .unwrap();
+    db.all(SETTINGS_WRITE, &["{}".into(), slug.into()])
+        .await
+        .unwrap();
+    let closed = db
+        .all(
+            "SELECT id FROM obj_items WHERE state_cat = 'completed'
+        AND space = (SELECT id FROM obj_spaces WHERE slug = ?)",
+            &[slug.into()],
+        )
+        .await
+        .unwrap();
     assert_eq!(closed.len(), 2);
 }
 
@@ -384,14 +520,26 @@ async fn legacy_guard_matrix() {
     let sql = w.obj.sql();
     space(&w, "scp", true).await;
     let parent = issue(&w, "scp").await;
-    let child = ok(&w, "obj_create", json!({
-        "kind":"issue","parent":parent,"title":"Child"
-    })).await;
+    let child = ok(
+        &w,
+        "obj_create",
+        json!({
+            "kind":"issue","parent":parent,"title":"Child"
+        }),
+    )
+    .await;
     let item = child["id"].as_str().unwrap();
     let options = SqliteConnectOptions::new().filename(fixture.0.join("store.sqlite"));
-    let mut writer = sqlx::SqliteConnection::connect_with(&options).await.unwrap();
+    let mut writer = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
     guarded(&w, &mut writer, "scp", item).await;
-    for bad in ["{broken", r#"{"review":null}"#, r#"{"review":[]}"#, r#"{"review":"required"}"#] {
+    for bad in [
+        "{broken",
+        r#"{"review":null}"#,
+        r#"{"review":[]}"#,
+        r#"{"review":"required"}"#,
+    ] {
         blocked(&w, &mut writer, None, SETTINGS_WRITE, &[bad, "scp"]).await;
     }
     let pending = request(&w, item).await;
@@ -413,12 +561,26 @@ async fn legacy_guard_matrix() {
     let second = issue(&w, "scp").await;
     let round = request(&w, &second).await;
     approve(&w, &round).await;
-    ok(&w, "obj_update", json!({"item":second,"set":{"state":"done"}})).await;
-    let open = ok(&w, "obj_update", json!({"item":second,"set":{"state":"todo"}})).await;
+    ok(
+        &w,
+        "obj_update",
+        json!({"item":second,"set":{"state":"done"}}),
+    )
+    .await;
+    let open = ok(
+        &w,
+        "obj_update",
+        json!({"item":second,"set":{"state":"todo"}}),
+    )
+    .await;
     blocked(&w, &mut writer, None, CLOSE, &[&second]).await;
     let next = open["version"].as_i64().unwrap() + 1;
-    sql.all("UPDATE obj_reviews SET used_version = ? WHERE item = ?", &[next.into(), (&second).into()])
-        .await.unwrap();
+    sql.all(
+        "UPDATE obj_reviews SET used_version = ? WHERE item = ?",
+        &[next.into(), (&second).into()],
+    )
+    .await
+    .unwrap();
     sql.all(CLOSE, &[(&second).into()]).await.unwrap();
     let closed = ok(&w, "obj_get", json!({"item":second})).await;
     assert_eq!(closed["version"], next);
@@ -426,8 +588,13 @@ async fn legacy_guard_matrix() {
 
     space(&w, "broken", false).await;
     let broken = issue(&w, "broken").await;
-    sql.all(SETTINGS_WRITE, &["{broken".into(), "broken".into()]).await.unwrap();
-    assert_eq!(w.code(&human(), "obj_get", json!({"item":broken})).await, "unavailable");
+    sql.all(SETTINGS_WRITE, &["{broken".into(), "broken".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        w.code(&human(), "obj_get", json!({"item":broken})).await,
+        "unavailable"
+    );
     unguarded(sql, "broken", &broken).await;
 
     space(&w, "other", true).await;
@@ -440,22 +607,46 @@ async fn legacy_guard_matrix() {
     assert_eq!(one(sql, MARKER).await.int("generation").unwrap(), 1);
     for (id, fields) in [
         (item, "state = 'canceled', state_cat = 'canceled'"),
-        (second.as_str(), "state = 'todo', state_cat = 'unstarted', archived_at = 1"),
+        (
+            second.as_str(),
+            "state = 'todo', state_cat = 'unstarted', archived_at = 1",
+        ),
     ] {
-        sql.all(&format!("UPDATE obj_items SET {fields} WHERE id = ?"), &[id.into()]).await.unwrap();
+        sql.all(
+            &format!("UPDATE obj_items SET {fields} WHERE id = ?"),
+            &[id.into()],
+        )
+        .await
+        .unwrap();
         sql.all(CLOSE, &[id.into()]).await.unwrap();
-        let closed = sql.all("SELECT state_cat FROM obj_items WHERE id = ?", &[id.into()]).await.unwrap();
+        let closed = sql
+            .all("SELECT state_cat FROM obj_items WHERE id = ?", &[id.into()])
+            .await
+            .unwrap();
         assert_eq!(closed[0].str("state_cat").unwrap(), "completed");
     }
     sql.all(CLOSE, &[(&parent).into()]).await.unwrap();
-    sql.all(INSERT, &["done".into(), "completed".into(), "scp".into()]).await.unwrap();
-    sql.all(SETTINGS_WRITE, &["{}".into(), "scp".into()]).await.unwrap();
+    sql.all(INSERT, &["done".into(), "completed".into(), "scp".into()])
+        .await
+        .unwrap();
+    sql.all(SETTINGS_WRITE, &["{}".into(), "scp".into()])
+        .await
+        .unwrap();
     ok(&w, "obj_space_update", change_policy(true)).await;
     sql.all(CLOSE, &[(&parent).into()]).await.unwrap();
-    ok(&w, "obj_update", json!({"item":parent,"set":{"state":"todo"}})).await;
+    ok(
+        &w,
+        "obj_update",
+        json!({"item":parent,"set":{"state":"todo"}}),
+    )
+    .await;
     guarded(&w, &mut writer, "scp", &parent).await;
 
-    rows(sql, "CREATE TRIGGER unrelated AFTER UPDATE ON obj_spaces BEGIN SELECT 1; END").await;
+    rows(
+        sql,
+        "CREATE TRIGGER unrelated AFTER UPDATE ON obj_spaces BEGIN SELECT 1; END",
+    )
+    .await;
     rows(sql, "DROP TRIGGER obj_review_guard_v1_done").await;
     rows(sql, "DROP TRIGGER obj_review_guard_v1_settings").await;
     rows(sql, "CREATE TRIGGER obj_review_guard_v1_settings AFTER UPDATE ON obj_spaces BEGIN SELECT 1; END").await;
@@ -465,7 +656,15 @@ async fn legacy_guard_matrix() {
     assert_eq!(rows(sql, GUARDS).await, damaged);
     w.obj.migrate().await.unwrap();
     assert_eq!(rows(sql, GUARDS).await, initial);
-    assert_eq!(rows(sql, "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'unrelated'").await.len(), 1);
+    assert_eq!(
+        rows(
+            sql,
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'unrelated'"
+        )
+        .await
+        .len(),
+        1
+    );
     let version = one(sql, "PRAGMA schema_version").await;
     w.obj.migrate().await.unwrap();
     assert_eq!(one(sql, "PRAGMA schema_version").await, version);
@@ -491,15 +690,31 @@ async fn guard_text_postgres_absent() {
             assert_eq!(expected.len(), 3);
             assert_eq!(installed.len(), expected.len());
             for (a, b) in installed.iter().zip(&expected) {
-                let tokens = |r: &Row| r.str("sql").unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+                let tokens = |r: &Row| {
+                    r.str("sql")
+                        .unwrap()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 assert_eq!(tokens(a), tokens(b));
             }
         }
     }
     let off = World::with_store(db).await;
     let before = snapshot(&w).await;
-    fenced(&off, "obj_update", json!({"item":item,"set":{"state":"done"}})).await;
-    fenced(&off, "obj_create", json!({"kind":"issue","space":"scp","title":"Next"})).await;
+    fenced(
+        &off,
+        "obj_update",
+        json!({"item":item,"set":{"state":"done"}}),
+    )
+    .await;
+    fenced(
+        &off,
+        "obj_create",
+        json!({"kind":"issue","space":"scp","title":"Next"}),
+    )
+    .await;
     assert_eq!(snapshot(&w).await, before);
     assert!(off.state.lock().unwrap().emitted.is_empty());
 }
@@ -516,7 +731,10 @@ async fn guard_text_sqlite_exact() {
 
     let fixture = Fixture::new(MARKED);
     let db = Arc::new(Counting::new(fixture.open().await));
-    let state = Arc::new(Mutex::new(State { guards: true, ..Default::default() }));
+    let state = Arc::new(Mutex::new(State {
+        guards: true,
+        ..Default::default()
+    }));
     let obj = Objectives::new(db.clone(), Arc::new(Host(state.clone())), None);
     let w = World { obj, state };
     let sql = w.obj.sql();
@@ -526,20 +744,40 @@ async fn guard_text_sqlite_exact() {
     for row in &mut expected {
         let old = row.str("sql").unwrap();
         let (predicate, body) = old.split_once("\n    BEGIN SELECT RAISE").unwrap();
-        row.0.insert("sql".into(), format!("{predicate} BEGIN SELECT RAISE{body}").into());
+        row.0.insert(
+            "sql".into(),
+            format!("{predicate} BEGIN SELECT RAISE{body}").into(),
+        );
     }
 
-    let item = one(sql, "SELECT id FROM obj_items WHERE number = 2").await.str("id").unwrap();
+    let item = one(sql, "SELECT id FROM obj_items WHERE number = 2")
+        .await
+        .str("id")
+        .unwrap();
     let options = SqliteConnectOptions::new().filename(fixture.0.join("store.sqlite"));
-    let mut writer = sqlx::SqliteConnection::connect_with(&options).await.unwrap();
+    let mut writer = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
     let create = INSERT_GUARD.get_or_init(|| {
-        expected.iter().find(|r| r.str("name").unwrap() == "obj_review_guard_v1_insert")
-            .unwrap().str("sql").unwrap()
+        expected
+            .iter()
+            .find(|r| r.str("name").unwrap() == "obj_review_guard_v1_insert")
+            .unwrap()
+            .str("sql")
+            .unwrap()
     });
     *db.fail_statement.lock().unwrap() = Some((create.as_str(), 1));
-    assert_eq!(w.obj.migrate().await.unwrap_err().code.as_str(), "unavailable");
+    assert_eq!(
+        w.obj.migrate().await.unwrap_err().code.as_str(),
+        "unavailable"
+    );
     assert!(db.fail_statement.lock().unwrap().is_none());
-    assert!(db.signed.lock().unwrap().contains_key("DROP TRIGGER obj_review_guard_v1_insert"));
+    assert!(
+        db.signed
+            .lock()
+            .unwrap()
+            .contains_key("DROP TRIGGER obj_review_guard_v1_insert")
+    );
     assert_eq!(rows(sql, MASTER).await, before);
     guarded(&w, &mut writer, "scp", &item).await;
 
@@ -569,7 +807,10 @@ async fn activation_failure(w: &World, db: &Counting) {
     let mut activate = change_policy(true);
     activate["client_id"] = json!("activate");
     rows(db, fail).await;
-    assert_eq!(w.code(&human(), "obj_space_update", activate.clone()).await, "unavailable");
+    assert_eq!(
+        w.code(&human(), "obj_space_update", activate.clone()).await,
+        "unavailable"
+    );
     rows(db, restore).await;
     assert_eq!(snapshot(w).await, before);
     assert!(rows(db, MARKER).await.is_empty());
@@ -578,12 +819,21 @@ async fn activation_failure(w: &World, db: &Counting) {
         // Fail the last DDL statement after the first two guards have been installed.
         static LAST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let create = LAST.get_or_init(|| {
-            db.signed.lock().unwrap().keys()
-                .find(|s| s.starts_with("CREATE TRIGGER ") && s.contains(" obj_review_guard_v1_insert "))
-                .unwrap().clone()
+            db.signed
+                .lock()
+                .unwrap()
+                .keys()
+                .find(|s| {
+                    s.starts_with("CREATE TRIGGER ") && s.contains(" obj_review_guard_v1_insert ")
+                })
+                .unwrap()
+                .clone()
         });
         *db.fail_statement.lock().unwrap() = Some((create.as_str(), 1));
-        assert_eq!(w.code(&human(), "obj_space_update", activate).await, "unavailable");
+        assert_eq!(
+            w.code(&human(), "obj_space_update", activate).await,
+            "unavailable"
+        );
         assert!(db.fail_statement.lock().unwrap().is_none());
         assert!(rows(db, GUARDS).await.is_empty());
         assert_eq!(snapshot(w).await, before);
@@ -596,7 +846,10 @@ async fn check_fence(w: &World, item: &str, replay: &Value) {
     for (method, params) in [
         ("obj_create", replay.clone()),
         ("obj_update", change.clone()),
-        ("obj_batch", json!({"ops":[{"method":"obj_update","params":change}]})),
+        (
+            "obj_batch",
+            json!({"ops":[{"method":"obj_update","params":change}]}),
+        ),
         ("obj_release", json!({"agent":"ep_worker"})),
         ("obj_subscribe", json!({"item":item})),
         ("obj_inbox_mark", json!({"all":true,"archived":true})),
@@ -607,13 +860,19 @@ async fn check_fence(w: &World, item: &str, replay: &Value) {
     reader.read_only = true;
     assert_eq!(w.code(&reader, "obj_update", change).await, "unauthorized");
     let system = scp_objectives::engine::Ctx::system().caller;
-    let e = w.call(&system, "obj_release", json!({"agent":"ep_worker"})).await.unwrap_err();
+    let e = w
+        .call(&system, "obj_release", json!({"agent":"ep_worker"}))
+        .await
+        .unwrap_err();
     assert_eq!(e.code.as_str(), "unavailable");
     assert_eq!(e.message, "this home requires review support");
     let view = ok(w, "obj_get", json!({"item":item})).await;
     assert!(view.get("review").is_none());
     assert_eq!(view["agent"], "ep_worker");
-    assert_eq!(w.code(&human(), "obj_reviews", json!({"item":item})).await, "method_not_found");
+    assert_eq!(
+        w.code(&human(), "obj_reviews", json!({"item":item})).await,
+        "method_not_found"
+    );
     assert_eq!(snapshot(w).await, before);
 }
 
@@ -631,11 +890,17 @@ async fn late_marker() {
     });
     let made = ok(&off, "obj_create", replay.clone()).await;
     let item = made["id"].as_str().unwrap();
-    let rolled_back = db.transaction(Box::pin(async {
-        db.all("INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)", &[]).await?;
-        fenced(&off, "obj_create", replay.clone()).await;
-        Err(sql::storage("rollback"))
-    })).await;
+    let rolled_back = db
+        .transaction(Box::pin(async {
+            db.all(
+                "INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)",
+                &[],
+            )
+            .await?;
+            fenced(&off, "obj_create", replay.clone()).await;
+            Err(sql::storage("rollback"))
+        }))
+        .await;
     assert!(rolled_back.is_err());
     activation_failure(&w, &db).await;
     assert_eq!(ok(&off, "obj_create", replay.clone()).await, made);
@@ -660,15 +925,24 @@ async fn late_marker() {
 
     let mut pending = None;
     db.transaction(Box::pin(async {
-        let (moved, out) = restarted.obj.release_in_tx("ep_worker", Some("parent")).await?;
+        let (moved, out) = restarted
+            .obj
+            .release_in_tx("ep_worker", Some("parent"))
+            .await?;
         assert_eq!(moved, 1);
         pending = Some(out);
         Ok(Value::Null)
-    })).await.unwrap();
+    }))
+    .await
+    .unwrap();
     assert!(restarted.state.lock().unwrap().emitted.is_empty());
     restarted.obj.publish(pending.unwrap()).await;
     assert_eq!(restarted.state.lock().unwrap().emitted.len(), 1);
-    let row = one(db.as_ref(), "SELECT agent, last_agent, review_contributors FROM obj_items").await;
+    let row = one(
+        db.as_ref(),
+        "SELECT agent, last_agent, review_contributors FROM obj_items",
+    )
+    .await;
     assert_eq!(row.str("agent").unwrap(), "ep_root");
     assert_eq!(row.str("last_agent").unwrap(), "ep_worker");
     assert_eq!(row.str("review_contributors").unwrap(), "[]");
@@ -680,23 +954,46 @@ async fn late_marker() {
     {
         let mut s = bound.state.lock().unwrap();
         s.facts = true;
-        s.controllers.insert("ep_worker".into(), Some("mb_worker".into()));
-        s.controllers.insert("ep_root".into(), Some("ep_bob".into()));
+        s.controllers
+            .insert("ep_worker".into(), Some("mb_worker".into()));
+        s.controllers
+            .insert("ep_root".into(), Some("ep_bob".into()));
     }
     assert!(!bound.obj.reviews_enabled());
     fenced(&bound, "obj_release", json!({"agent":"ep_root"})).await;
     let spec = json!({"item":item});
-    let (mapped, _) = bound.obj.map_objective(
-        &human(), "ep_worker", spec.as_object().unwrap(), "Retry", None,
-    ).await.unwrap();
+    let (mapped, _) = bound
+        .obj
+        .map_objective(
+            &human(),
+            "ep_worker",
+            spec.as_object().unwrap(),
+            "Retry",
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(mapped["item"], item);
     assert_eq!(bound.obj.release("ep_worker", None).await.unwrap(), 1);
-    let row = one(db.as_ref(), "SELECT agent, last_agent, review_contributors FROM obj_items").await;
+    let row = one(
+        db.as_ref(),
+        "SELECT agent, last_agent, review_contributors FROM obj_items",
+    )
+    .await;
     assert!(row.get("agent").is_null());
     assert_eq!(row.str("last_agent").unwrap(), "ep_worker");
-    assert_eq!(row.str("review_contributors").unwrap(), r#"["ep_bob","mb_worker"]"#);
+    assert_eq!(
+        row.str("review_contributors").unwrap(),
+        r#"["ep_bob","mb_worker"]"#
+    );
     assert_eq!(bound.state.lock().unwrap().emitted.len(), 2);
-    assert_eq!(one(db.as_ref(), "SELECT COUNT(*) AS n FROM obj_idem").await.int("n").unwrap(), 2);
+    assert_eq!(
+        one(db.as_ref(), "SELECT COUNT(*) AS n FROM obj_idem")
+            .await
+            .int("n")
+            .unwrap(),
+        2
+    );
 }
 
 fn op(params: Value) -> Value {
@@ -715,7 +1012,11 @@ fn page_ops(w: &World, n: usize) -> Vec<Value> {
             0 => {
                 w.agent(&agent);
                 w.member(&controller);
-                w.state.lock().unwrap().controllers.insert(agent.clone(), Some(controller));
+                w.state
+                    .lock()
+                    .unwrap()
+                    .controllers
+                    .insert(agent.clone(), Some(controller));
                 p["agent"] = json!(agent);
                 if i == 0 {
                     p["space"] = json!("scp");
@@ -756,7 +1057,9 @@ fn page_ops(w: &World, n: usize) -> Vec<Value> {
 
 fn insert_count(db: &Counting) -> usize {
     let signed = db.signed.lock().unwrap();
-    let mut inserts = signed.iter().filter(|(s, _)| s.contains("INSERT INTO obj_items ("));
+    let mut inserts = signed
+        .iter()
+        .filter(|(s, _)| s.contains("INSERT INTO obj_items ("));
     let (query, count) = inserts.next().unwrap();
     assert!(inserts.next().is_none());
     assert!(query.contains("review_contributors, child_epoch"));
@@ -777,7 +1080,11 @@ enum Run {
 }
 
 async fn failed_page(w: &World, ops: &[Value]) {
-    rows(w.obj.sql(), "CREATE UNIQUE INDEX unique_title ON obj_items (title)").await;
+    rows(
+        w.obj.sql(),
+        "CREATE UNIQUE INDEX unique_title ON obj_items (title)",
+    )
+    .await;
     let before = snapshot(w).await;
     let mut bad = ops.to_vec();
     let last = bad.len() - 1;
@@ -786,7 +1093,10 @@ async fn failed_page(w: &World, ops: &[Value]) {
     if first < last {
         bad[last]["params"]["title"] = json!("");
     }
-    let e = w.call(&human(), "obj_batch", json!({"ops":bad,"client_id":"page"})).await.unwrap_err();
+    let e = w
+        .call(&human(), "obj_batch", json!({"ops":bad,"client_id":"page"}))
+        .await
+        .unwrap_err();
     assert!(sql::is_storage(&e));
     assert_eq!(e.detail.unwrap()["op"], first);
     assert_eq!(snapshot(w).await, before);
@@ -817,12 +1127,16 @@ fn check_items(items: &[Row], results: &[Value], enabled: bool) {
         }
         let controller = format!("mb_page_{}", i / 20);
         let expected = match i % 20 {
-            0 => json!(["mb_owner",controller,"ep_human"]),
-            1 | 4 => json!(["ep_bob","ep_human"]),
-            3 => json!([controller,"ep_human"]),
+            0 => json!(["mb_owner", controller, "ep_human"]),
+            1 | 4 => json!(["ep_bob", "ep_human"]),
+            3 => json!([controller, "ep_human"]),
             _ => json!(["ep_human"]),
         };
-        let text = if enabled { expected.to_string() } else { "[]".into() };
+        let text = if enabled {
+            expected.to_string()
+        } else {
+            "[]".into()
+        };
         assert_eq!(row.str("review_contributors").unwrap(), text, "op {i}");
         if i > 0 {
             assert_eq!(row.int("child_epoch").unwrap(), 0);
@@ -834,15 +1148,24 @@ fn check_items(items: &[Row], results: &[Value], enabled: bool) {
         _ => unreachable!(),
     };
     for (index, parent) in items[..3].iter().enumerate() {
-        let children: Vec<_> = items.iter().filter(|r| r.get("parent") == parent.get("id")).collect();
-        let live = children.iter().filter(|r| r.get("archived_at").is_null()).count();
+        let children: Vec<_> = items
+            .iter()
+            .filter(|r| r.get("parent") == parent.get("id"))
+            .collect();
+        let live = children
+            .iter()
+            .filter(|r| r.get("archived_at").is_null())
+            .count();
         let started = if index == 0 { results.len() / 20 } else { 0 };
         assert_eq!(children.len(), epochs[index]);
         assert_eq!(parent.int("child_epoch").unwrap(), children.len() as i64);
         assert_eq!(parent.int("version").unwrap(), 1);
         assert_eq!(parent.int("r_issues").unwrap(), live as i64);
         assert_eq!(parent.int("r_started").unwrap(), started as i64);
-        assert_eq!(parent.num("p_total").unwrap(), live as f64 + 0.5 * started as f64);
+        assert_eq!(
+            parent.num("p_total").unwrap(),
+            live as f64 + 0.5 * started as f64
+        );
         assert_eq!(parent.num("p_started").unwrap(), 1.5 * started as f64);
         if index == 1 {
             assert_eq!(live, 0);
@@ -855,26 +1178,46 @@ fn normalized(mut data: Value, result: Value) -> Value {
     data["result"] = result;
     data.as_object_mut().unwrap().shift_remove("obj_idem");
     if let Some(journal) = data.as_object_mut().unwrap().shift_remove("journal") {
-        data["delivered"] = Value::Array(journal.as_array().unwrap().iter().map(|pair| {
-            assert_eq!(pair[0], "delivery");
-            pair[1].clone()
-        }).collect());
+        data["delivered"] = Value::Array(
+            journal
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pair| {
+                    assert_eq!(pair[0], "delivery");
+                    pair[1].clone()
+                })
+                .collect(),
+        );
     }
     for row in data["obj_items"].as_array_mut().unwrap() {
-        row.as_object_mut().unwrap().shift_remove("review_contributors");
+        row.as_object_mut()
+            .unwrap()
+            .shift_remove("review_contributors");
     }
     let mut text = data.to_string();
     for (table, key) in [
-        ("obj_spaces", "slug"), ("obj_items", "number"), ("obj_events", "seq"), ("obj_notifs", "seq"),
+        ("obj_spaces", "slug"),
+        ("obj_items", "number"),
+        ("obj_events", "seq"),
+        ("obj_notifs", "seq"),
     ] {
         for row in data[table].as_array().unwrap() {
-            let name = format!("{table}-{}", row[key].as_str().map_or_else(|| row[key].to_string(), str::to_owned));
+            let name = format!(
+                "{table}-{}",
+                row[key]
+                    .as_str()
+                    .map_or_else(|| row[key].to_string(), str::to_owned)
+            );
             text = text.replace(row["id"].as_str().unwrap(), &name);
         }
     }
     let mut stable: Value = serde_json::from_str(&text).unwrap();
     for table in ["obj_items", "obj_subs", "obj_terms", "obj_notifs"] {
-        stable[table].as_array_mut().unwrap().sort_by_cached_key(Value::to_string);
+        stable[table]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_cached_key(Value::to_string);
     }
     stable
 }
@@ -889,9 +1232,14 @@ async fn run_page(n: usize, run: Run) -> (Value, usize) {
     };
     assert_eq!(w.obj.reviews_enabled(), enabled);
     space(&w, "scp", false).await;
-    ok(&w, "obj_create", json!({
-        "kind":"issue", "space":"scp", "title":"Existing", "owner":"ep_bob"
-    })).await;
+    ok(
+        &w,
+        "obj_create",
+        json!({
+            "kind":"issue", "space":"scp", "title":"Existing", "owner":"ep_bob"
+        }),
+    )
+    .await;
     issue(&w, "scp").await;
     let ops = page_ops(&w, n);
     if run == Run::Retry {
@@ -911,13 +1259,19 @@ async fn run_page(n: usize, run: Run) -> (Value, usize) {
     };
     let calls = db.take();
     let pages = n.div_ceil(20);
-    assert_eq!(insert_count(&db), match run {
-        Run::Ordinary => n,
-        Run::Retry => pages + n,
-        _ => pages,
-    });
+    assert_eq!(
+        insert_count(&db),
+        match run {
+            Run::Ordinary => n,
+            Run::Retry => pages + n,
+            _ => pages,
+        }
+    );
     let signed = db.signed.lock().unwrap().clone();
-    assert_eq!(signed.get(PROBE).copied().unwrap_or_default(), if enabled { 0 } else { 1 });
+    assert_eq!(
+        signed.get(PROBE).copied().unwrap_or_default(),
+        if enabled { 0 } else { 1 }
+    );
     let results = answer["results"].as_array().unwrap();
     assert_eq!(results.len(), n);
     let items = rows(db.as_ref(), "SELECT * FROM obj_items ORDER BY number").await;
@@ -925,7 +1279,10 @@ async fn run_page(n: usize, run: Run) -> (Value, usize) {
     let saved = snapshot(&w).await;
     let events = saved["obj_events"].as_array().unwrap();
     let assigned = if n == 41 { 5 } else { 10 };
-    assert_eq!(results.iter().filter(|v| !v["agent"].is_null()).count(), assigned);
+    assert_eq!(
+        results.iter().filter(|v| !v["agent"].is_null()).count(),
+        assigned
+    );
     assert_eq!(events.len(), n + 3 + assigned);
     assert_eq!(saved["obj_spaces"][0]["seq"], events.len());
     assert_eq!(saved["obj_spaces"][0]["next_number"], n + 3);
@@ -939,7 +1296,8 @@ async fn run_page(n: usize, run: Run) -> (Value, usize) {
     }
     if run == Run::Retry {
         assert_eq!(saved["obj_idem"].as_array().unwrap().len(), 1);
-        let cached: Value = serde_json::from_str(saved["obj_idem"][0]["result"].as_str().unwrap()).unwrap();
+        let cached: Value =
+            serde_json::from_str(saved["obj_idem"][0]["result"].as_str().unwrap()).unwrap();
         assert_eq!(cached, answer);
         assert_eq!(ok(&w, "obj_batch", batch).await, answer);
         assert_eq!(snapshot(&w).await, saved);
@@ -958,16 +1316,33 @@ async fn required_children() {
     approve(&w, &round).await;
     let before = snapshot(&w).await;
     let start = before["obj_events"].as_array().unwrap().len();
-    let mut ops: Vec<_> = (0..41).map(|i| op(json!({
-        "kind":"issue","space":"scp","title":format!("Root {i}")
-    }))).collect();
-    ops.push(op(json!({"kind":"issue","parent":parent,"title":"First child"})));
-    ops.push(op(json!({"kind":"issue","parent":"$0","title":"Second child"})));
+    let mut ops: Vec<_> = (0..41)
+        .map(|i| {
+            op(json!({
+                "kind":"issue","space":"scp","title":format!("Root {i}")
+            }))
+        })
+        .collect();
+    ops.push(op(
+        json!({"kind":"issue","parent":parent,"title":"First child"}),
+    ));
+    ops.push(op(
+        json!({"kind":"issue","parent":"$0","title":"Second child"}),
+    ));
     let mut bad = ops.clone();
-    bad.push(op(json!({"kind":"issue","parent":parent,"title":"Invalid","state":"done"})));
-    let err = w.call(&human(), "obj_batch", json!({
-        "ops":bad,"client_id":"required"
-    })).await.unwrap_err();
+    bad.push(op(
+        json!({"kind":"issue","parent":parent,"title":"Invalid","state":"done"}),
+    ));
+    let err = w
+        .call(
+            &human(),
+            "obj_batch",
+            json!({
+                "ops":bad,"client_id":"required"
+            }),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(err.code.as_str(), "scope_refused");
     let detail = err.detail.unwrap();
     assert_eq!(detail["reason"], "review_required");
@@ -1003,7 +1378,11 @@ async fn required_children() {
     assert_eq!(after["obj_reviews"][0]["state"], "dismissed");
     assert_eq!(after["obj_reviews"][0]["decision"], "approved");
     assert_eq!(after["obj_spaces"][0]["seq"], start + 44);
-    let parents = rows(db.as_ref(), "SELECT * FROM obj_items WHERE number IN (1, 2)").await;
+    let parents = rows(
+        db.as_ref(),
+        "SELECT * FROM obj_items WHERE number IN (1, 2)",
+    )
+    .await;
     assert_eq!(parents.len(), 2);
     for row in parents {
         assert_eq!(row.int("child_epoch").unwrap(), 1);
@@ -1014,9 +1393,13 @@ async fn required_children() {
     assert_eq!(ok(&w, "obj_batch", batch).await, out);
     assert_eq!(snapshot(&w).await, after);
 
-    let roots: Vec<_> = (0..100).map(|i| op(json!({
-        "kind":"issue","space":"scp","title":format!("Independent {i}")
-    }))).collect();
+    let roots: Vec<_> = (0..100)
+        .map(|i| {
+            op(json!({
+                "kind":"issue","space":"scp","title":format!("Independent {i}")
+            }))
+        })
+        .collect();
     db.signed.lock().unwrap().clear();
     db.take();
     let page = ok(&w, "obj_batch", json!({"ops":roots})).await;

@@ -131,15 +131,34 @@ impl ObjSql for Probe {
     async fn all(&self, query: &str, params: &[SqlValue]) -> Res<Vec<Row>> {
         if STRICT.try_with(|_| ()).is_ok() {
             assert_eq!(self.in_transaction(), Some(true), "{} {query}", gate_case());
-            assert_eq!(self.in_write_transaction(), Some(false), "{} {query}", gate_case());
-            assert!(query.trim_start().starts_with("SELECT"), "{} {query}", gate_case());
+            assert_eq!(
+                self.in_write_transaction(),
+                Some(false),
+                "{} {query}",
+                gate_case()
+            );
+            assert!(
+                query.trim_start().starts_with("SELECT"),
+                "{} {query}",
+                gate_case()
+            );
         }
         if GATED_WRITE.try_with(|_| ()).is_ok() {
-            assert_eq!(self.in_write_transaction(), Some(true), "{} {query}", gate_case());
+            assert_eq!(
+                self.in_write_transaction(),
+                Some(true),
+                "{} {query}",
+                gate_case()
+            );
         }
         let rows = self.inner.all(query, params).await?;
         if query.starts_with("UPDATE obj_spaces SET checked_on") {
-            assert_eq!(self.in_write_transaction(), Some(true), "{} {query}", gate_case());
+            assert_eq!(
+                self.in_write_transaction(),
+                Some(true),
+                "{} {query}",
+                gate_case()
+            );
             self.counts.upkeep.fetch_add(1, SeqCst);
         }
         if query.starts_with("SELECT r.*, p.latest_id FROM obj_reviews") {
@@ -160,7 +179,12 @@ impl ObjSql for Probe {
         }
         if self.in_write_transaction() == Some(false) && Pause::hit(Point::FirstRead).await {
             // Include private evidence such as contributors, absent from the returned pins.
-            assert_eq!(self.inner.all(query, params).await?, rows, "{} {query}", gate_case());
+            assert_eq!(
+                self.inner.all(query, params).await?,
+                rows,
+                "{} {query}",
+                gate_case()
+            );
         }
         Ok(rows)
     }
@@ -205,7 +229,9 @@ impl ObjSql for Probe {
     }
 
     fn concurrent_reader(&self) -> Option<&dyn SnapshotReader> {
-        self.inner.concurrent_reader().map(|_| self as &dyn SnapshotReader)
+        self.inner
+            .concurrent_reader()
+            .map(|_| self as &dyn SnapshotReader)
     }
 
     fn in_transaction(&self) -> Option<bool> {
@@ -264,7 +290,8 @@ impl Home {
             let b = PostgresObjStore::from_pool(pool).with_lock_key(key);
             ([Arc::new(a), Arc::new(b)], None)
         } else {
-            let path = std::env::temp_dir().join(format!("obj_review_{:016x}", rand::random::<u64>()));
+            let path =
+                std::env::temp_dir().join(format!("obj_review_{:016x}", rand::random::<u64>()));
             std::fs::create_dir(&path).unwrap();
             let file = path.join("home.db");
             let file = file.to_str().unwrap();
@@ -297,13 +324,24 @@ impl Home {
             s.controllers.insert(PEER.into(), Some("ep_bob".into()));
         }
         let peer = b.agent(PEER);
-        a.ok(&human(), "obj_space_create", json!({
-            "slug":"scp", "key":"SCP", "access":"org_write",
-            "settings":{"review":{"mode":"required","reviewer":"either"}}
-        })).await;
+        a.ok(
+            &human(),
+            "obj_space_create",
+            json!({
+                "slug":"scp", "key":"SCP", "access":"org_write",
+                "settings":{"review":{"mode":"required","reviewer":"either"}}
+            }),
+        )
+        .await;
         // A cold engine takes a separate identity writer before its first client operation.
         b.ok(&human(), "obj_spaces", json!({"reviews":true})).await;
-        Self { a, b, probe, peer, _dir: dir }
+        Self {
+            a,
+            b,
+            probe,
+            peer,
+            _dir: dir,
+        }
     }
 
     async fn restart(&self) -> World {
@@ -317,13 +355,23 @@ impl Home {
 
     async fn approve(&self, id: &str) -> Value {
         let round = request(&self.a, id, PEER).await;
-        self.a.ok(&self.peer, DECIDE, verdict(id, &round["id"])).await["review"].clone()
+        self.a
+            .ok(&self.peer, DECIDE, verdict(id, &round["id"]))
+            .await["review"]
+            .clone()
     }
 
     async fn assert_frames(&self) {
-        let rows = self.a.obj.sql().all(
-            "SELECT seq, id, actor, changes FROM obj_events ORDER BY seq", &[],
-        ).await.unwrap();
+        let rows = self
+            .a
+            .obj
+            .sql()
+            .all(
+                "SELECT seq, id, actor, changes FROM obj_events ORDER BY seq",
+                &[],
+            )
+            .await
+            .unwrap();
         let mut frames = self.a.state.lock().unwrap().emitted.clone();
         frames.extend(self.b.state.lock().unwrap().emitted.clone());
         frames.sort_by_key(|e| e.seq);
@@ -332,15 +380,28 @@ impl Home {
             assert_eq!(row.int("seq").unwrap(), frame.seq);
             assert_eq!(row.str("id").unwrap(), frame.event.id);
             assert_eq!(row.str("actor").unwrap(), frame.event.actor);
-            let changes = row.opt_str("changes").unwrap().unwrap_or_else(|| "null".into());
-            assert_eq!(serde_json::from_str::<Value>(&changes).unwrap(), json!(frame.event.changes));
+            let changes = row
+                .opt_str("changes")
+                .unwrap()
+                .unwrap_or_else(|| "null".into());
+            assert_eq!(
+                serde_json::from_str::<Value>(&changes).unwrap(),
+                json!(frame.event.changes)
+            );
         }
     }
 }
 
 async fn issue(w: &World) -> String {
-    w.ok(&human(), "obj_create", json!({"space":"scp","kind":"issue","title":"Draft"}))
-        .await["id"].as_str().unwrap().to_owned()
+    w.ok(
+        &human(),
+        "obj_create",
+        json!({"space":"scp","kind":"issue","title":"Draft"}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 async fn history(w: &World, id: &str) -> Value {
@@ -368,13 +429,24 @@ fn close(id: &str) -> Value {
 }
 
 fn refused(error: RelayError, reason: &str) {
-    assert_eq!(error.code, ErrorCode::ScopeRefused, "{} {error:?}", gate_case());
-    let actual = error.detail.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str);
+    assert_eq!(
+        error.code,
+        ErrorCode::ScopeRefused,
+        "{} {error:?}",
+        gate_case()
+    );
+    let actual = error
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str);
     assert_eq!(actual, Some(reason), "{} {error:?}", gate_case());
 }
 
 async fn count(w: &World, query: &str) -> i64 {
-    w.obj.sql().all(query, &[]).await.unwrap()[0].int("n").unwrap()
+    w.obj.sql().all(query, &[]).await.unwrap()[0]
+        .int("n")
+        .unwrap()
 }
 
 #[derive(Debug, PartialEq)]
@@ -417,9 +489,15 @@ async fn race_close(home: &Home, reopen: bool) {
     let h = human();
     let id = issue(&home.a).await;
     let child = if reopen {
-        home.a.ok(&h, "obj_create", json!({
-            "parent":id, "kind":"issue", "state":"canceled", "title":"Part"
-        })).await
+        home.a
+            .ok(
+                &h,
+                "obj_create",
+                json!({
+                    "parent":id, "kind":"issue", "state":"canceled", "title":"Part"
+                }),
+            )
+            .await
     } else {
         Value::Null
     };
@@ -488,18 +566,13 @@ async fn e7_two_writers() {
         one["comment"] = json!("First");
         let mut two = verdict(&id, round);
         two["comment"] = json!("Second");
-        let (left, right) = tokio::join!(
-            a.call(peer, DECIDE, one),
-            b.call(peer, DECIDE, two),
-        );
+        let (left, right) = tokio::join!(a.call(peer, DECIDE, one), b.call(peer, DECIDE, two),);
         let (approved, error) = winner(left, right);
         refused(error, "review_stale");
         let mut done = close(&id);
         done["if_version"] = json!(1);
-        let (left, right) = tokio::join!(
-            a.call(&h, UPDATE, done.clone()),
-            b.call(&h, UPDATE, done),
-        );
+        let (left, right) =
+            tokio::join!(a.call(&h, UPDATE, done.clone()), b.call(&h, UPDATE, done),);
         let (closed, error) = winner(left, right);
         assert_eq!(closed["version"], 2);
         assert_eq!(error.code, ErrorCode::Conflict);
@@ -512,19 +585,37 @@ async fn e7_two_writers() {
         used["used_version"] = closed["version"].clone();
         assert_eq!(page["latest_id"], *round);
         assert_eq!(page["reviews"], json!([used]));
-        assert_eq!(count(a, "SELECT COUNT(*) AS n FROM obj_review_items").await, 1);
-        assert_eq!(count(a, "SELECT COUNT(*) AS n FROM obj_reviews WHERE used_version = 2").await, 1);
+        assert_eq!(
+            count(a, "SELECT COUNT(*) AS n FROM obj_review_items").await,
+            1
+        );
+        assert_eq!(
+            count(
+                a,
+                "SELECT COUNT(*) AS n FROM obj_reviews WHERE used_version = 2"
+            )
+            .await,
+            1
+        );
         let before = effects(&home).await;
         assert_eq!(restart.ok(&h, UPDATE, close(&id)).await["version"], 2);
         assert_eq!(effects(&home).await, before);
-        let rows = a.obj.sql().all(
-            "SELECT changes FROM obj_events WHERE item = ? AND type = 'updated' ORDER BY seq",
-            &[(&id).into()],
-        ).await.unwrap();
-        let changes: Vec<Value> = rows.iter().map(|r| {
-            let v: Value = serde_json::from_str(&r.str("changes").unwrap()).unwrap();
-            v["review"]["to"].clone()
-        }).collect();
+        let rows = a
+            .obj
+            .sql()
+            .all(
+                "SELECT changes FROM obj_events WHERE item = ? AND type = 'updated' ORDER BY seq",
+                &[(&id).into()],
+            )
+            .await
+            .unwrap();
+        let changes: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let v: Value = serde_json::from_str(&r.str("changes").unwrap()).unwrap();
+                v["review"]["to"].clone()
+            })
+            .collect();
         assert_eq!(changes.len(), 3);
         assert_eq!(changes[0]["state"], "requested");
         assert_eq!(changes[1]["state"], "approved");
@@ -536,9 +627,13 @@ async fn e7_two_writers() {
         race_close(&home, false).await;
         race_close(&home, true).await;
         assert_eq!(count(a, "SELECT COUNT(*) AS n FROM obj_reviews").await, 3);
-        assert_eq!(count(a, "SELECT COUNT(*) AS n FROM obj_review_items").await, 3);
+        assert_eq!(
+            count(a, "SELECT COUNT(*) AS n FROM obj_review_items").await,
+            3
+        );
         home.assert_frames().await;
-    }).await;
+    })
+    .await;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -566,20 +661,35 @@ impl Attempt {
     async fn prepare(home: &Home, gate: Gate, change: Change) -> Self {
         let w = &home.a;
         let id = issue(w).await;
-        w.ok(&human(), "obj_put", json!({
-            "item":id, "type":"link", "url":"https://example.test/pr/1", "kind":"pr"
-        })).await;
+        w.ok(
+            &human(),
+            "obj_put",
+            json!({
+                "item":id, "type":"link", "url":"https://example.test/pr/1", "kind":"pr"
+            }),
+        )
+        .await;
         let (caller, method, mut params, reason) = match gate {
             Gate::Request => {
                 let reason = match change {
                     Change::Head => "review_stale",
                     Change::Contributor => "review_ineligible",
                 };
-                (human(), REQUEST, pins(&id, PEER, &history(w, &id).await), reason)
+                (
+                    human(),
+                    REQUEST,
+                    pins(&id, PEER, &history(w, &id).await),
+                    reason,
+                )
             }
             Gate::Decide => {
                 let round = request(w, &id, PEER).await;
-                (home.peer.clone(), DECIDE, verdict(&id, &round["id"]), "review_stale")
+                (
+                    home.peer.clone(),
+                    DECIDE,
+                    verdict(&id, &round["id"]),
+                    "review_stale",
+                )
             }
             Gate::Done => {
                 home.approve(&id).await;
@@ -587,11 +697,19 @@ impl Attempt {
             }
         };
         params["client_id"] = json!(format!("refuse_{id}"));
-        Self { id, caller, method, params, reason }
+        Self {
+            id,
+            caller,
+            method,
+            params,
+            reason,
+        }
     }
 
     async fn run(&self, w: &World) -> Res<Value> {
-        GATED_WRITE.scope((), w.call(&self.caller, self.method, self.params.clone())).await
+        GATED_WRITE
+            .scope((), w.call(&self.caller, self.method, self.params.clone()))
+            .await
     }
 
     // Leave version, latest pointer and round state intact so only the live gate can refuse.
@@ -607,7 +725,10 @@ impl Attempt {
                 json!(["ep_human", "ep_bob"]),
             ),
         };
-        let rows = sql.all(statement, &[value.to_string().into(), (&self.id).into()]).await.unwrap();
+        let rows = sql
+            .all(statement, &[value.to_string().into(), (&self.id).into()])
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1, "{}", gate_case());
     }
 
@@ -616,7 +737,9 @@ impl Attempt {
         sql.transaction(Box::pin(async {
             self.invalidate(sql, change).await;
             Ok(Value::Null)
-        })).await.unwrap();
+        }))
+        .await
+        .unwrap();
     }
 
     async fn evidence(&self, sql: &dyn ObjSql) -> Row {
@@ -624,7 +747,11 @@ impl Attempt {
             "SELECT i.review_contributors, l.meta FROM obj_items i
              JOIN obj_links l ON l.item = i.id WHERE i.id = ?",
             &[(&self.id).into()],
-        ).await.unwrap().pop().unwrap()
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
     }
 
     async fn check(&self, home: &Home, change: Change) {
@@ -660,7 +787,8 @@ async fn gate_with_old_reader(home: &Home, concurrent: bool, gate: Gate, change:
         let (old, ()) = during(Point::FirstRead, history(w, &attempt.id), async {
             attempt.commit_change(home, change).await;
             attempt.check(home, change).await;
-        }).await;
+        })
+        .await;
         assert_eq!(old, before, "{case}");
         assert_eq!(counts.passes.load(SeqCst), passes + 1, "{case}");
         assert_eq!(counts.reads.load(SeqCst), reads, "{case}");
@@ -673,7 +801,9 @@ async fn gate_with_old_reader(home: &Home, concurrent: bool, gate: Gate, change:
             assert_eq!(attempt.evidence(sql).await, evidence, "{case}");
             attempt.check(home, change).await;
             Ok(Value::Null)
-        })).await.unwrap();
+        }))
+        .await
+        .unwrap();
         assert_eq!(counts.passes.load(SeqCst), passes, "{case}");
         assert_eq!(counts.reads.load(SeqCst), reads + 3, "{case}");
     }
@@ -683,7 +813,11 @@ async fn gate_with_old_reader(home: &Home, concurrent: bool, gate: Gate, change:
     assert_eq!(before["version"], after["version"], "{case}");
     assert_eq!(before["reviews"], after["reviews"], "{case}");
     assert_eq!(before["latest_id"], after["latest_id"], "{case}");
-    assert_eq!(before["material"] != after["material"], change == Change::Head, "{case}");
+    assert_eq!(
+        before["material"] != after["material"],
+        change == Change::Head,
+        "{case}"
+    );
 }
 
 #[tokio::test]
@@ -694,12 +828,15 @@ async fn write_gate_reads_current_state() {
             for gate in [Gate::Request, Gate::Decide, Gate::Done] {
                 for change in [Change::Head, Change::Contributor] {
                     let case = format!("concurrent={concurrent} gate={gate:?} change={change:?}");
-                    GATE_CASE.scope(case, gate_with_old_reader(&home, concurrent, gate, change)).await;
+                    GATE_CASE
+                        .scope(case, gate_with_old_reader(&home, concurrent, gate, change))
+                        .await;
                 }
             }
             home.assert_frames().await;
         }
-    }).await;
+    })
+    .await;
 }
 
 async fn queued_write(home: &Home, gate: Gate, change: Change) {
@@ -717,11 +854,15 @@ async fn queued_write(home: &Home, gate: Gate, change: Change) {
         }
         if a.dialect() == Dialect::Postgres {
             // The waiting statement must already have taken its transaction snapshot.
-            while count(&home.a,
+            while count(
+                &home.a,
                 "SELECT COUNT(*) AS n FROM pg_locks
                  WHERE locktype = 'advisory' AND NOT granted
                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
-            ).await == 0 {
+            )
+            .await
+                == 0
+            {
                 tokio::task::yield_now().await;
             }
         }
@@ -753,9 +894,12 @@ async fn writer_after_wait() {
                 sql.all(
                     "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
                     &[],
-                ).await?;
+                )
+                .await?;
                 Ok(Value::Null)
-            })).await.unwrap();
+            }))
+            .await
+            .unwrap();
             home.probe.check_isolation.store(true, SeqCst);
         }
         for gate in [Gate::Request, Gate::Decide, Gate::Done] {
@@ -766,18 +910,39 @@ async fn writer_after_wait() {
         }
         let fresh = Attempt::prepare(&home, Gate::Request, Change::Head).await;
         let before = effects(&home).await;
-        sql.concurrent_reader().unwrap().read_only(Box::pin(async {
-            assert_eq!(sql.in_write_transaction(), Some(false));
-            let error = fresh.run(&home.b).await.unwrap_err();
-            assert_eq!(error.code, ErrorCode::Unavailable);
-            assert!(home.b.obj.identity_changed_in_tx(&[PEER.into()]).await.is_err());
-            Ok(Value::Null)
-        })).await.unwrap();
+        sql.concurrent_reader()
+            .unwrap()
+            .read_only(Box::pin(async {
+                assert_eq!(sql.in_write_transaction(), Some(false));
+                let error = fresh.run(&home.b).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Unavailable);
+                assert!(
+                    home.b
+                        .obj
+                        .identity_changed_in_tx(&[PEER.into()])
+                        .await
+                        .is_err()
+                );
+                Ok(Value::Null)
+            }))
+            .await
+            .unwrap();
         assert_eq!(effects(&home).await, before);
-        assert_eq!(count(&home.a, "SELECT COUNT(*) AS n FROM obj_idem").await, 0);
-        assert_eq!(count(&home.a, "SELECT COUNT(*) AS n FROM obj_reviews WHERE used_version IS NOT NULL").await, 0);
+        assert_eq!(
+            count(&home.a, "SELECT COUNT(*) AS n FROM obj_idem").await,
+            0
+        );
+        assert_eq!(
+            count(
+                &home.a,
+                "SELECT COUNT(*) AS n FROM obj_reviews WHERE used_version IS NOT NULL"
+            )
+            .await,
+            0
+        );
         home.assert_frames().await;
-    }).await;
+    })
+    .await;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -792,23 +957,40 @@ enum Read {
 }
 
 const READS: [Read; 7] = [
-    Read::History, Read::Get, Read::Items, Read::Context,
-    Read::Alias, Read::Decisions, Read::Spaces,
+    Read::History,
+    Read::Get,
+    Read::Items,
+    Read::Context,
+    Read::Alias,
+    Read::Decisions,
+    Read::Spaces,
 ];
 
 impl Read {
     async fn page(self, home: &Home, id: &str) -> Value {
         let (method, params) = match self {
             Self::History => ("obj_reviews", json!({"item":id, "limit":1})),
-            Self::Get => ("obj_get", json!({"item":id, "reviews":true, "include":["children","links","events"]})),
-            Self::Items => ("obj_items", json!({
-                "space":"scp", "reviews":true, "filter":"reviewer:me", "count":true
-            })),
+            Self::Get => (
+                "obj_get",
+                json!({"item":id, "reviews":true, "include":["children","links","events"]}),
+            ),
+            Self::Items => (
+                "obj_items",
+                json!({
+                    "space":"scp", "reviews":true, "filter":"reviewer:me", "count":true
+                }),
+            ),
             Self::Context => ("obj_context", json!({"item":id, "reviews":true})),
-            Self::Alias => ("obj_get", json!({"item":id, "view":"decision", "reviews":true})),
-            Self::Decisions => ("obj_items", json!({
-                "space":"scp", "reviews":true, "view":"decisions", "count":true
-            })),
+            Self::Alias => (
+                "obj_get",
+                json!({"item":id, "view":"decision", "reviews":true}),
+            ),
+            Self::Decisions => (
+                "obj_items",
+                json!({
+                    "space":"scp", "reviews":true, "view":"decisions", "count":true
+                }),
+            ),
             Self::Spaces => ("obj_spaces", json!({"space":"scp", "reviews":true})),
         };
         home.b.ok(&home.peer, method, params).await
@@ -886,7 +1068,10 @@ async fn paused_read(home: &Home, read: Read, id: &str, child: &Value, n: usize)
     let current = read.page(home, id).await;
     assert_ne!(current, page, "{read:?}");
     if read == Read::Spaces {
-        assert_eq!(current["spaces"][0]["settings"]["review"]["default_reviewer"], PEER);
+        assert_eq!(
+            current["spaces"][0]["settings"]["review"]["default_reviewer"],
+            PEER
+        );
     } else {
         if matches!(read, Read::Items | Read::Decisions) {
             assert_eq!(current["total"], 0);
@@ -896,8 +1081,17 @@ async fn paused_read(home: &Home, read: Read, id: &str, child: &Value, n: usize)
         assert_eq!(stale["if_review"], asked["id"]);
         assert_eq!(stale["if_material"], asked["material"]);
         stale["client_id"] = json!(format!("old_{n}"));
-        refused(home.b.call(&h, REQUEST, stale).await.unwrap_err(), "review_stale");
-        refused(home.b.call(&home.peer, DECIDE, verdict(id, &asked["id"])).await.unwrap_err(), "review_stale");
+        refused(
+            home.b.call(&h, REQUEST, stale).await.unwrap_err(),
+            "review_stale",
+        );
+        refused(
+            home.b
+                .call(&home.peer, DECIDE, verdict(id, &asked["id"]))
+                .await
+                .unwrap_err(),
+            "review_stale",
+        );
     }
     assert_eq!(effects(home).await, committed);
 }
@@ -924,14 +1118,24 @@ async fn due_reads(home: &Home, id: &str, next_cycle: &Value) {
     let after = effects(home).await;
     assert_eq!(after.frames[1], before.frames[1] + 1);
     assert_eq!(after.journal, before.journal);
-    assert_eq!(count(&home.a, "SELECT COUNT(*) AS n FROM obj_events WHERE type = 'cycle'").await, 1);
+    assert_eq!(
+        count(
+            &home.a,
+            "SELECT COUNT(*) AS n FROM obj_events WHERE type = 'cycle'"
+        )
+        .await,
+        1
+    );
     for (read, page) in READS.into_iter().zip(answers) {
         assert_eq!(page, read.page(home, id).await, "{read:?}");
         if read == Read::Spaces {
             assert_eq!(&page["spaces"][0]["current_cycle"]["id"], next_cycle);
         } else {
             let fresh = read.request(&page, id);
-            assert_eq!(fresh["if_version"], pending["version"].as_u64().unwrap() + 1);
+            assert_eq!(
+                fresh["if_version"],
+                pending["version"].as_u64().unwrap() + 1
+            );
             assert_eq!(fresh["if_review"], pending["id"]);
             assert_eq!(fresh["if_material"], pending["material"]);
         }
@@ -942,7 +1146,10 @@ async fn due_reads(home: &Home, id: &str, next_cycle: &Value) {
     });
     let err = home.b.call(&human(), REQUEST, stale).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);
-    assert_eq!(err.detail.unwrap()["version"], pending["version"].as_u64().unwrap() + 1);
+    assert_eq!(
+        err.detail.unwrap()["version"],
+        pending["version"].as_u64().unwrap() + 1
+    );
     assert_eq!(effects(home).await, after);
 }
 
@@ -952,21 +1159,35 @@ async fn snapshot_review_reads() {
         let home = Home::new(true).await;
         let a = &home.a;
         let h = human();
-        a.ok(&h, "obj_space_update", json!({
-            "space":"scp", "set":{"cycles":{"weeks":1, "starts_on":"2026-12-07"}}
-        })).await;
-        let cycles = a.ok(&h, "obj_records", json!({"space":"scp","type":"cycle"})).await;
+        a.ok(
+            &h,
+            "obj_space_update",
+            json!({
+                "space":"scp", "set":{"cycles":{"weeks":1, "starts_on":"2026-12-07"}}
+            }),
+        )
+        .await;
+        let cycles = a
+            .ok(&h, "obj_records", json!({"space":"scp","type":"cycle"}))
+            .await;
         let parent = a.ok(&h, "obj_create", json!({
             "space":"scp", "kind":"issue", "title":"Parent", "cycle":cycles["records"][0]["id"]
         })).await;
         let id = parent["id"].as_str().unwrap();
-        let child = a.ok(&h, "obj_create", json!({"parent":id,"kind":"issue","title":"Child"})).await;
+        let child = a
+            .ok(
+                &h,
+                "obj_create",
+                json!({"parent":id,"kind":"issue","title":"Child"}),
+            )
+            .await;
         for (n, read) in READS.into_iter().enumerate() {
             paused_read(&home, read, id, &child["id"], n).await;
         }
         due_reads(&home, id, &cycles["records"][1]["id"]).await;
         home.assert_frames().await;
-    }).await;
+    })
+    .await;
 }
 
 async fn identity_order(home: &Home) {
@@ -976,12 +1197,20 @@ async fn identity_order(home: &Home) {
     w.set_parent(&worker.principal, &parent.principal);
     let barrier = {
         let mut state = w.state.lock().unwrap();
-        state.controllers.insert(worker.principal.clone(), Some("ep_human".into()));
+        state
+            .controllers
+            .insert(worker.principal.clone(), Some("ep_human".into()));
         state.barrier.clone()
     };
-    let item = w.ok(&human(), "obj_create", json!({
-        "kind":"issue", "space":"scp", "title":"Assigned", "agent":worker.principal
-    })).await;
+    let item = w
+        .ok(
+            &human(),
+            "obj_create",
+            json!({
+                "kind":"issue", "space":"scp", "title":"Assigned", "agent":worker.principal
+            }),
+        )
+        .await;
     let id = item["id"].as_str().unwrap();
     let pending = request(w, id, PEER).await;
     let other = issue(w).await;
@@ -989,24 +1218,36 @@ async fn identity_order(home: &Home) {
     let before = effects(home).await;
     let revision = w.state.lock().unwrap().revision;
     home.probe.rollback.store(true, SeqCst);
-    let error = w.change(&[], Some(&worker.principal), |s| {
-        s.controllers.insert(worker.principal.clone(), Some("ep_bob".into()));
-    }).await.unwrap_err();
+    let error = w
+        .change(&[], Some(&worker.principal), |s| {
+            s.controllers
+                .insert(worker.principal.clone(), Some("ep_bob".into()));
+        })
+        .await
+        .unwrap_err();
     assert_eq!(error.message, "rolled back");
     {
         let s = w.state.lock().unwrap();
         assert_eq!(s.revision, revision);
-        assert_eq!(s.controllers[&worker.principal].as_deref(), Some("ep_human"));
+        assert_eq!(
+            s.controllers[&worker.principal].as_deref(),
+            Some("ep_human")
+        );
     }
     assert_eq!(effects(home).await, before);
 
     let mut approve = verdict(id, &pending["id"]);
     approve["client_id"] = json!("approve");
-    let (result, ()) = during(Point::ReplayStored, w.call(&home.peer, DECIDE, approve.clone()), async {
-        assert!(barrier.try_write().is_err());
-        // Simulate a host violating the pin after the verdict and replay insertion.
-        w.state.lock().unwrap().revision += 1;
-    }).await;
+    let (result, ()) = during(
+        Point::ReplayStored,
+        w.call(&home.peer, DECIDE, approve.clone()),
+        async {
+            assert!(barrier.try_write().is_err());
+            // Simulate a host violating the pin after the verdict and replay insertion.
+            w.state.lock().unwrap().revision += 1;
+        },
+    )
+    .await;
     assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
     assert_eq!(effects(home).await, before);
     assert_eq!(history(w, id).await["reviews"][0], pending);
@@ -1016,21 +1257,18 @@ async fn identity_order(home: &Home) {
     let links = counts.links.load(SeqCst);
     let pause = Pause::new(Point::BeforeCommit, 1);
     let changed = [parent.principal.clone()];
-    let (verdict, ()) = tokio::join!(
-        pause.run(w.ok(&home.peer, DECIDE, approve)),
-        async {
-            pause.wait(&pause.arrived).await;
-            assert!(barrier.try_write().is_err());
-            let change = w.change(&changed, None, |s| {
-                s.parents.insert(parent.principal.clone(), PEER.into());
-            });
-            tokio::pin!(change);
-            assert!(futures_util::poll!(change.as_mut()).is_pending());
-            assert_eq!(w.state.lock().unwrap().revision, revision + 1);
-            pause.wait(&pause.resume).await;
-            change.await.unwrap();
-        }
-    );
+    let (verdict, ()) = tokio::join!(pause.run(w.ok(&home.peer, DECIDE, approve)), async {
+        pause.wait(&pause.arrived).await;
+        assert!(barrier.try_write().is_err());
+        let change = w.change(&changed, None, |s| {
+            s.parents.insert(parent.principal.clone(), PEER.into());
+        });
+        tokio::pin!(change);
+        assert!(futures_util::poll!(change.as_mut()).is_pending());
+        assert_eq!(w.state.lock().unwrap().revision, revision + 1);
+        pause.wait(&pause.resume).await;
+        change.await.unwrap();
+    });
     assert_eq!(verdict["review"]["state"], "approved");
     assert_eq!(counts.links.load(SeqCst), links + 1);
     assert_eq!(*counts.pages.lock().unwrap(), [1]);
@@ -1039,8 +1277,18 @@ async fn identity_order(home: &Home) {
     assert_eq!(dismissed["state"], "dismissed");
     assert_eq!(dismissed["dismissal"], "ineligible");
     assert_eq!(history(w, &other).await["reviews"][0]["state"], "requested");
-    refused(w.call(&human(), UPDATE, close(id)).await.unwrap_err(), "review_required");
-    assert_eq!(count(w, "SELECT COUNT(*) AS n FROM obj_events WHERE actor = 'system'").await, 1);
+    refused(
+        w.call(&human(), UPDATE, close(id)).await.unwrap_err(),
+        "review_required",
+    );
+    assert_eq!(
+        count(
+            w,
+            "SELECT COUNT(*) AS n FROM obj_events WHERE actor = 'system'"
+        )
+        .await,
+        1
+    );
 }
 
 async fn identity_pages(home: &Home) {
@@ -1050,19 +1298,31 @@ async fn identity_pages(home: &Home) {
         "space":"scp","kind":"issue","title":"Draft"
     }});
     for _ in 0..2 {
-        w.ok(&h, "obj_batch", json!({"ops":vec![create.clone(); 100]})).await;
+        w.ok(&h, "obj_batch", json!({"ops":vec![create.clone(); 100]}))
+            .await;
     }
-    let ids = w.obj.sql().all(
-        "SELECT i.id, i.version, p.latest_id FROM obj_items i
+    let ids = w
+        .obj
+        .sql()
+        .all(
+            "SELECT i.id, i.version, p.latest_id FROM obj_items i
          LEFT JOIN obj_review_items p ON p.item = i.id
-         WHERE i.agent IS NULL ORDER BY i.id", &[],
-    ).await.unwrap();
+         WHERE i.agent IS NULL ORDER BY i.id",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(ids.len(), 201);
     let last = ids.last().unwrap().str("id").unwrap();
     let worker = w.agent("ep_leaf");
     let parent = w.agent("ep_branch");
     w.set_parent(&worker.principal, &parent.principal);
-    w.ok(&h, UPDATE, json!({"item":last, "set":{"agent":worker.principal}})).await;
+    w.ok(
+        &h,
+        UPDATE,
+        json!({"item":last, "set":{"agent":worker.principal}}),
+    )
+    .await;
     request(w, &last, PEER).await;
     let template = history(w, &last).await;
     for chunk in ids[..200].chunks(100) {
@@ -1082,12 +1342,31 @@ async fn identity_pages(home: &Home) {
     w.change(std::slice::from_ref(&parent.principal), None, |s| {
         s.unknown_descendants = true;
         s.parents.insert(parent.principal.clone(), PEER.into());
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(*counts.pages.lock().unwrap(), [200, 1]);
     assert_eq!(counts.links.load(SeqCst), links);
-    assert_eq!(count(w, "SELECT COUNT(*) AS n FROM obj_reviews WHERE state = 'requested'").await, 200);
-    assert_eq!(history(w, &last).await["reviews"][0]["dismissal"], "ineligible");
-    assert_eq!(count(w, "SELECT COUNT(*) AS n FROM obj_events WHERE actor = 'system'").await, 2);
+    assert_eq!(
+        count(
+            w,
+            "SELECT COUNT(*) AS n FROM obj_reviews WHERE state = 'requested'"
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        history(w, &last).await["reviews"][0]["dismissal"],
+        "ineligible"
+    );
+    assert_eq!(
+        count(
+            w,
+            "SELECT COUNT(*) AS n FROM obj_events WHERE actor = 'system'"
+        )
+        .await,
+        2
+    );
 
     let cold = issue(w).await;
     request(w, &cold, PEER).await;
@@ -1100,7 +1379,14 @@ async fn identity_pages(home: &Home) {
     let attempts = counts.attempts.load(SeqCst);
     assert_eq!(history(&restarted, &cold).await, first);
     assert_eq!(counts.attempts.load(SeqCst), attempts);
-    assert_eq!(count(w, "SELECT COUNT(*) AS n FROM obj_events WHERE actor = 'system'").await, 3);
+    assert_eq!(
+        count(
+            w,
+            "SELECT COUNT(*) AS n FROM obj_events WHERE actor = 'system'"
+        )
+        .await,
+        3
+    );
 }
 
 #[tokio::test]
@@ -1110,7 +1396,8 @@ async fn identity_barrier() {
         identity_order(&home).await;
         identity_pages(&home).await;
         home.assert_frames().await;
-    }).await;
+    })
+    .await;
 }
 
 async fn cancel_after_commit(
@@ -1131,15 +1418,24 @@ async fn cancel_after_commit(
         }
     }
     assert_eq!(w.state.lock().unwrap().emitted.len(), before);
-    let rows = home.a.obj.sql().all(
-        "SELECT result FROM obj_idem WHERE caller = ? AND client_id = ?",
-        &[(&caller.principal).into(), method.into()],
-    ).await.unwrap();
+    let rows = home
+        .a
+        .obj
+        .sql()
+        .all(
+            "SELECT result FROM obj_idem WHERE caller = ? AND client_id = ?",
+            &[(&caller.principal).into(), method.into()],
+        )
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     let stored: Value = serde_json::from_str(&rows[0].str("result").unwrap()).unwrap();
     let journal = home.a.journal().await;
     w.obj.flush().await;
-    assert_eq!(w.state.lock().unwrap().emitted.len(), before + expected_frames);
+    assert_eq!(
+        w.state.lock().unwrap().emitted.len(),
+        before + expected_frames
+    );
     home.assert_frames().await;
     let recovered = effects(home).await;
     assert_eq!(recovered.journal, journal);
@@ -1171,9 +1467,16 @@ async fn cancellation() {
     assert_eq!(done["version"], 2);
     assert_eq!(w.journal().await, journal);
     let s = w.state.lock().unwrap();
-    assert!(s.emitted.windows(2).all(|pair| pair[0].seq + 1 == pair[1].seq));
+    assert!(
+        s.emitted
+            .windows(2)
+            .all(|pair| pair[0].seq + 1 == pair[1].seq)
+    );
     let last = &s.emitted.last().unwrap().event;
-    assert_eq!(last.changes.as_ref().unwrap()["review"].to["used_version"], 2);
+    assert_eq!(
+        last.changes.as_ref().unwrap()["review"].to["used_version"],
+        2
+    );
 }
 
 #[test]
@@ -1184,5 +1487,7 @@ fn cancel_review_commit() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(bounded(runtime.spawn(Box::pin(cancellation())))).unwrap();
+    runtime
+        .block_on(bounded(runtime.spawn(Box::pin(cancellation()))))
+        .unwrap();
 }
