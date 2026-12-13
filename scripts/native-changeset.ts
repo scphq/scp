@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-export const nativeCrates = ["swarm", "scp-broker", "scp-cli", "scp-core", "scp-hook", "scp-mcp"] as const;
+export const nativeCrates = ["swarm", "scp-broker", "scp-cli", "scp-core", "scp-hook", "scp-mcp", "scp-meta"] as const;
 
 export type Change = { status: string; path: string };
 
