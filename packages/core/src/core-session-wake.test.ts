@@ -710,6 +710,23 @@ test("a provider ask keeps its target split while the send waits for the judge",
   }
 })
 
+test("a held provider ask keeps either target split until the hold clears", () => {
+  for (const side of ["a", "b"] as const) {
+    const pair = split()
+    const { core, b, repair } = pair
+    bindProvider(core)
+    core.objState("hold:ask", JSON.stringify({ comment: "cmt_1", to: pair[side] }))
+    expectSplit(pair)
+    core.objState("hold:ask", "")
+    core.objState("hold:other", JSON.stringify({ comment: "cmt_2", to: "other" }))
+    core.objState("hold:chat", JSON.stringify({ chat: "chat_1", seq: 1 }))
+    expect(repair().merge?.survivor).toBe(b)
+  }
+  const { core, a, b, repair } = split()
+  core.objState("hold:local", JSON.stringify({ comment: "cmt_1", to: a }))
+  expect(repair().merge?.survivor).toBe(b)
+})
+
 test("a provider ask registration keeps its target split during the first attempt", async () => {
   const { core, b, check, connect, repair } = await waitingProvider("obj_ask_sent")
   const asker = await connect()

@@ -818,7 +818,23 @@ impl Core {
         {
             return Ok(true);
         }
-        if self.obj.external.is_none() || !has("obj_host_jobs") {
+        if self.obj.external.is_none() {
+            return Ok(false);
+        }
+        if has("obj_host_state")
+            && !self
+                .store
+                .all(
+                    "SELECT 1 FROM obj_host_state WHERE key GLOB 'hold:*' AND json_valid(value)
+                     AND json_extract(value, '$.to') IN (?, ?) LIMIT 1",
+                    &[s(tool), s(hook)],
+                )
+                .await?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        if !has("obj_host_jobs") {
             return Ok(false);
         }
         Ok(!self
@@ -1433,6 +1449,33 @@ mod tests {
             drop(shared);
             tokio::fs::remove_dir_all(dir).await.expect("cleanup");
         }
+    }
+
+    #[tokio::test]
+    async fn held_provider_ask_binds_either_target_until_release_or_refusal() {
+        let (dir, shared, external, gate) = fixture().await;
+        let mut core = shared.lock().await;
+        let ask = json!({"comment":"cmt_1","to":"a"}).to_string();
+        core.obj_state("hold:ask", Some(&ask)).await.unwrap();
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        assert!(core.obj_host_bound("b", "a").await.unwrap());
+        assert!(!core.obj_host_bound("b", "c").await.unwrap());
+        core.obj.external = None;
+        assert!(!core.obj_host_bound("a", "b").await.unwrap());
+        core.obj.external = Some(external);
+        gate.resume.notify_one();
+        core.obj_hold_released("ask", &json!({"id":"msg_1"}))
+            .await
+            .unwrap();
+        assert!(!core.obj_host_bound("a", "b").await.unwrap());
+
+        core.obj_state("hold:next", Some(&ask)).await.unwrap();
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        core.obj_hold_refused("next").await.unwrap();
+        assert!(!core.obj_host_bound("a", "b").await.unwrap());
+        drop(core);
+        drop(shared);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
 
     #[tokio::test]

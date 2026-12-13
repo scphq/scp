@@ -2766,7 +2766,9 @@ export class RelayCore {
     // The host creates these tables independently, on first use.
     const tables = new Set(
       this.sql
-        .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('obj_host_sends', 'obj_host_idem', 'obj_host_jobs')")
+        .all<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('obj_host_sends', 'obj_host_idem', 'obj_host_state', 'obj_host_jobs')",
+        )
         .map((r) => r.name),
     )
     if (
@@ -2786,9 +2788,14 @@ export class RelayCore {
       )
     )
       return true
+    if (!this.objExternal) return false
+    if (
+      tables.has("obj_host_state") &&
+      one(this.sql, `SELECT 1 FROM obj_host_state WHERE key GLOB 'hold:*' AND json_valid(value) AND json_extract(value, '$.to') IN (?, ?) LIMIT 1`, ...ids)
+    )
+      return true
     // A finish can outlive its local copy, and a spend can outlive the worker's binding.
     return (
-      this.objExternal !== null &&
       tables.has("obj_host_jobs") &&
       !!one(
         this.sql,
