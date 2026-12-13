@@ -358,6 +358,27 @@ test("a grok -p worker is durable: its ref leaves out the allow rules launch add
   await f.lead.request("spawn_end", { endpoint: "hg" })
 })
 
+test("a durable kimi -p worker resumes the session its hook reported when a message wakes it", async () => {
+  const f = await fixture()
+  const runner = f.spawn("--durable", "--idle", "2", "--name", "kd", "--", "kimi", "-m", "opus", "-p", "remember HERON")
+  expect((await f.next("kd")).body.text).toEndWith("local/kd stays resumable: message it to resume its session")
+  await waitFor(() => !alive(runner), 15_000, "the kimi runner to hibernate and exit")
+  expect(await f.view("kd")).toMatchObject({ presence: "hibernated", wake: "hook:spawn", revivable: true })
+
+  const steer = await f.lead.request<{ id: string }>("send", { to: "kd", body: "the codeword?" })
+  const back = await f.next("kd")
+  expect(back.body.text).toBe("worker local/kd finished (exit 0)\n\nturn done")
+  expect(back.reply_to).toBe(steer.id)
+  const [first, woken] = f.turns()
+  expect(first).toEqual({ args: ["-m", "opus", "-p", "remember HERON"], address: "local/kd" })
+  expect(woken!.address).toBe("local/kd")
+  expect(woken!.args.slice(0, -1)).toEqual(["-m", "opus", "-S", "session_1", "-p"])
+  const prompt = woken!.args.at(-1)!
+  expect(prompt.match(/<relay-message /g)).toHaveLength(1)
+  expect(prompt).toContain(">\nthe codeword?\n</relay-message>")
+  await f.lead.request("spawn_end", { endpoint: "kd" })
+})
+
 test("a woken durable worker ended during its run still hands that run back, then stays let go", async () => {
   const f = await fixture()
   f.gate()
