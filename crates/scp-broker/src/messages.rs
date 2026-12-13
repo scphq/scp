@@ -511,11 +511,7 @@ impl Core {
     /// a send's `decision` or `choice` (SPEC 7.14), checked where the send enters, before the judge or any routing: a decision goes from an
     /// agent of this machine to its human alone and gets the body the broker writes for it; a choice answers such a decision, from that human
     /// to the decision's sender, its body `<id>: <label>` and then the human's note. Null members are dropped
-    pub async fn decided(
-        &self,
-        from: &str,
-        send: &mut Map<String, Value>,
-    ) -> Result<(), RpcError> {
+    pub async fn decided(&self, from: &str, send: &mut Map<String, Value>) -> Result<(), RpcError> {
         let decision = send.remove("decision").filter(|v| !v.is_null());
         let choice = send.remove("choice").filter(|v| !v.is_null());
         if decision.is_none() && choice.is_none() {
@@ -596,7 +592,9 @@ impl Core {
             .as_ref()
             .and_then(Value::as_str)
             .filter(|choice| option_id(choice))
-            .ok_or_else(|| RpcError::invalid_params("choice is the id of an option of the decision"))?
+            .ok_or_else(|| {
+                RpcError::invalid_params("choice is the id of an option of the decision")
+            })?
             .to_owned();
         let reply_to = send
             .get("reply_to")
@@ -1965,8 +1963,7 @@ pub(crate) fn decision_param(value: &Value) -> Result<Value, RpcError> {
     let title = one_line(d.get("title"), "decision.title", 200)?
         .filter(|title| !title.is_empty())
         .ok_or_else(|| RpcError::invalid_params("decision.title is the question, one line"))?;
-    let context =
-        clean_text(d.get("context"), "decision.context", 4096)?.filter(|c| !c.is_empty());
+    let context = clean_text(d.get("context"), "decision.context", 4096)?.filter(|c| !c.is_empty());
     let raw = d
         .get("options")
         .and_then(Value::as_array)

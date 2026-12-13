@@ -9,8 +9,13 @@ use scp_core::protocol::ErrorCode;
 use serde_json::{Value, json};
 
 async fn decide(test: &mut TestCore) -> String {
-    let mut send = params(json!({"to": "local/", "kind": "request", "ttl_s": 2_592_000, "decision": {"title": "Pick", "options": [{"id": "x", "label": "X"}]}}));
-    test.core.decided("sender", &mut send).await.expect("decided");
+    let mut send = params(
+        json!({"to": "local/", "kind": "request", "ttl_s": 2_592_000, "decision": {"title": "Pick", "options": [{"id": "x", "label": "X"}]}}),
+    );
+    test.core
+        .decided("sender", &mut send)
+        .await
+        .expect("decided");
     let sent = test
         .core
         .send_message("sender", &send, Origin::default())
@@ -20,7 +25,11 @@ async fn decide(test: &mut TestCore) -> String {
 }
 
 async fn human(test: &TestCore) -> String {
-    test.core.human_id().await.expect("human").expect("a human row")
+    test.core
+        .human_id()
+        .await
+        .expect("human")
+        .expect("a human row")
 }
 
 async fn answer(test: &mut TestCore, id: &str) -> Result<Value, RpcError> {
