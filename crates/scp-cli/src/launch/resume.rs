@@ -151,6 +151,11 @@ fn given<'a>(arg: &str, flags: impl IntoIterator<Item = &'a &'static str>) -> Op
 }
 
 fn refusal(harness: &str, flag: &str) -> Fail {
+    if harness == "kimi" {
+        return usage(format!(
+            "{CLI_NAME} kimi: {flag} picks the directory's latest session, which the launcher cannot reliably resume by id. Use -S <id> instead"
+        ));
+    }
     usage(format!(
         "{CLI_NAME} {harness}: {flag} is not supported: nothing local starts a turn in an interactive {harness} session; run plain {harness} for that"
     ))
@@ -233,14 +238,13 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
         } else {
             Some(arg[valued.len() + 1..].to_owned())
         };
-        // kimi's session flags take an optional id, and open its interactive picker without one
         if harness == Harness::Kimi
             && spec.ids.contains(&valued)
             && value
                 .as_deref()
                 .is_none_or(|id| id.is_empty() || id.starts_with('-'))
         {
-            return Err(refusal(word, &format!("{valued} without an id")));
+            return Err(usage(format!("{CLI_NAME} kimi: {valued} needs the session id")));
         }
         let Some(value) = value else {
             return Err(usage(format!("{CLI_NAME} {word} {valued} takes a value")));
@@ -796,15 +800,21 @@ mod tests {
             let given = resume_launch(Harness::Kimi, &args, &env).unwrap();
             assert_eq!(given.id.as_deref(), Some(id));
         }
-        for args in [
-            w(&["--continue"]),
-            w(&["-S", "-p", "hi"]),
-            w(&["--resume="]),
-        ] {
-            assert!(matches!(
-                resume_launch(Harness::Kimi, &args, &env),
-                Err(Fail::Usage(message)) if message.contains("run plain kimi")
-            ));
+        for flag in ["-c", "--continue", "-C"] {
+            assert_eq!(
+                resume_launch(Harness::Kimi, &w(&[flag]), &env),
+                Err(usage(format!(
+                    "{CLI_NAME} kimi: {flag} picks the directory's latest session, which the launcher cannot reliably resume by id. Use -S <id> instead"
+                )))
+            );
+        }
+        for flag in ["-S", "--session", "-r", "--resume"] {
+            for args in [w(&[flag]), w(&[flag, "-p", "hi"]), vec![format!("{flag}=")]] {
+                assert_eq!(
+                    resume_launch(Harness::Kimi, &args, &env),
+                    Err(usage(format!("{CLI_NAME} kimi: {flag} needs the session id")))
+                );
+            }
         }
         assert!(matches!(
             resume_launch(Harness::Kimi, &w(&["-S", "a", "--agent", "rev"]), &env),

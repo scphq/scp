@@ -73,12 +73,16 @@ export const GROK_HELP = `${CLI_NAME} grok [--name N | --as N] [--root] [--under
 ${ROOT_HELP}`
 
 export const KIMI_HELP = `${CLI_NAME} kimi [--name N | --as N] [--root] [--under ADDR] [--] [kimi args...]
-  runs kimi headless, wake on: a -p prompt is its first turn, and each new message resumes the same session as a turn
-  (kimi -S <id> -p <message>). Without a prompt the first message starts it. Kimi assigns each new session an id.
-  Only the opening turn takes --agent, --agent-file, --environment and --environment-cwd. ${CLI_NAME} kimi refuses them
-  with a session id. It also refuses -c, --continue and -C. Each of -S, --session, -r and --resume requires an id.
-  Run plain kimi for an interactive session. Its hooks deliver messages with each prompt, but nothing local can
-  start a turn. ${CLI_NAME} kimi won't start without the hooks that report the session. ${CLI_NAME} setup --write installs them.
+  runs kimi headless with wake on. A -p prompt starts the first turn. Without one, the first message starts it.
+  New messages start a resumed turn (kimi -S <id> -p <message>), including for a kimi -p worker held or revived
+  by ${CLI_NAME} spawn. They never arrive through a held stop because print mode does not continue after a denied stop.
+  Kimi assigns each new session an id. Only the opening turn takes --agent, --agent-file, --environment and
+  --environment-cwd. ${CLI_NAME} kimi refuses them with a session id. It also refuses -c, --continue and -C because
+  they continue the directory's latest session. Use -S <id> to choose the session to resume.
+  Each of -S, --session, -r and --resume requires an id. Bare -S opens Kimi's picker only in an interactive
+  session. Print mode refuses it. Run plain kimi for an interactive session. Its hooks deliver messages at each
+  prompt, but nothing local can start a turn.
+  ${CLI_NAME} kimi refuses to start without the hooks that report the session. ${CLI_NAME} setup --write installs them.
   $SCP_KIMI_BIN picks the kimi binary (default kimi on PATH).
 ${ROOT_HELP}`
 
@@ -132,10 +136,15 @@ export function resumeLaunch(harness: ResumeHarness, args: string[], env: Env, u
   name = name?.replace(/^(?:local|me)\//, "")
   if (name !== undefined && !validHandle(name)) throw new RelayUsage(`${JSON.stringify(name)} is not a valid agent handle`)
   const spec = SPECS[harness]
-  const refusal = (flag: string) =>
-    new RelayUsage(
+  const refusal = (flag: string) => {
+    if (harness === "kimi")
+      return new RelayUsage(
+        `${CLI_NAME} kimi: ${flag} picks the directory's latest session, which the launcher cannot reliably resume by id. Use -S <id> instead`,
+      )
+    return new RelayUsage(
       `${CLI_NAME} ${harness}: ${flag} is not supported: nothing local starts a turn in an interactive ${harness} session; run plain ${harness} for that`,
     )
+  }
   if (harness === "agy" && rest[0] === "remote-control") throw refusal("remote-control")
   const base: string[] = []
   const ids = new Map<string, string>()
@@ -155,8 +164,8 @@ export function resumeLaunch(harness: ResumeHarness, args: string[], env: Env, u
       continue
     }
     const value = arg === valued ? rest[++j] : arg.slice(valued.length + 1)
-    // kimi's session flags take an optional id, and open its interactive picker without one
-    if (harness === "kimi" && spec.ids.includes(valued) && (!value || value.startsWith("-"))) throw refusal(`${valued} without an id`)
+    if (harness === "kimi" && spec.ids.includes(valued) && (!value || value.startsWith("-")))
+      throw new RelayUsage(`${CLI_NAME} kimi: ${valued} needs the session id`)
     if (value === undefined) throw new RelayUsage(`${CLI_NAME} ${harness} ${valued} takes a value`)
     if (spec.prompt.includes(valued)) prompt = true
     else if (spec.opens.includes(valued)) opens.push(valued, value)
