@@ -566,7 +566,8 @@ pub async fn run<B: Backend>(
                     }
                     Some(Action::Picked) => link.mail(),
                     Some(Action::Send { to, to_id, text }) => {
-                        let params = json!({"to": to, "body": text});
+                        // a request, as the relay frames a line the orchestrator should act on, not information only
+                        let params = json!({"to": to, "body": text, "kind": "request"});
                         link.push(What::Message(text), to_id, params);
                     }
                     Some(Action::Reply { ask, to, text }) => {

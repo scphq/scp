@@ -537,12 +537,27 @@ fn the_human_sees_decisions_answers_an_ask_and_steers_the_orchestrator() {
         meta.type_line("ship it");
         meta.press(KeyCode::Enter);
         meta.shows(&["you: ship it"]).await;
-        let texts = unread(&lead).await;
+        let mail = call(&lead, "inbox", json!({})).await;
+        let lines: Vec<&Value> = mail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["body"]["text"] == "ship it")
+            .collect();
+        assert_eq!(lines.len(), 1, "{mail}");
         assert_eq!(
-            texts.iter().filter(|t| *t == "ship it").count(),
-            1,
-            "{texts:?}"
+            lines[0]["kind"], "request",
+            "the human's line asks for action"
         );
+        assert_eq!(lines[0]["require_reply"], Value::Null);
+        call(
+            &lead,
+            "send",
+            json!({"to": "local/", "body": "shipping now", "kind": "reply", "reply_to": lines[0]["id"]}),
+        )
+        .await;
+        let screen = meta.shows(&["lead: shipping now"]).await;
+        assert!(screen.contains("needs you (0)"), "{screen}");
 
         call(&worker, "status", json!({"state": "done"})).await;
         meta.shows(&["impl  ✓ done"]).await;
