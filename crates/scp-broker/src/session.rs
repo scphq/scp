@@ -579,6 +579,7 @@ impl Core {
         if self.procs.alive(&format!("pid:{pid}")).await {
             return Ok(false);
         }
+        self.state.unmember(&[text(row, "id").unwrap_or("")]);
         self.store
             .all(
                 "UPDATE endpoints SET process = ? WHERE id = ? AND process = ?",

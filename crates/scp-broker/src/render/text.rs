@@ -24,6 +24,8 @@ pub const NO_INJECT: &str = "--no-inject";
 pub const SUBAGENT: &str = "--subagent";
 pub const PUSH_WAIT: &str = "--push-wait";
 pub const WAKE: &str = "--wake";
+/// a hook's payload is the harness's own, unshrunk (SPEC 8.10)
+pub const WHOLE: &str = "--whole";
 pub const OPENCODE_WAKE: &str = "opencode-plugin";
 pub const TITLE_CHARS: usize = 64;
 const SUMMARY_CHARS: usize = 120;
@@ -1050,6 +1052,18 @@ pub fn hook_reply(harness: &str, kind: &str, raw: &str, unread: i64, continues: 
     format!(r#"{{"hookSpecificOutput":{{"hookEventName":"{name}","additionalContext":{text}}}}}"#)
 }
 
+/// Claude Code's answer to a permission request: allow once, or deny with a fixed message (SPEC 8.11)
+pub fn permission_reply(allow: bool) -> String {
+    let decision = if allow {
+        r#"{"behavior":"allow"}"#
+    } else {
+        r#"{"behavior":"deny","message":"The user denied this in swarm meta."}"#
+    };
+    format!(
+        r#"{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{decision}}}}}"#
+    )
+}
+
 /// the prompts between two reminders to refresh the status note; 0 turns them off
 pub fn tldr_every(env: &Env) -> u32 {
     env.get("SCP_TLDR_EVERY")
@@ -1123,6 +1137,7 @@ pub fn hook_args(args: &[String]) -> Vec<&str> {
                 SUBAGENT,
                 PUSH_WAIT,
                 WAKE,
+                WHOLE,
             ]
             .contains(&arg.as_str())
                 && prev != Some(PUSH_WAIT)

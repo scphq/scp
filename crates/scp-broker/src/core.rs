@@ -38,6 +38,8 @@ pub struct Core {
     /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
     pub(crate) audience: Option<std::collections::HashSet<String>>,
     pub obj: crate::objectives::Obj,
+    /// the broker renders hooks, so it serves operators and permission prompts (SPEC 6.13)
+    pub approvals: bool,
 }
 
 impl Core {
@@ -110,6 +112,7 @@ impl Core {
             hub_job: None,
             audience: None,
             obj,
+            approvals: false,
         };
         core.load_policy().await?;
         core.hibernate_held(None).await?;
@@ -163,6 +166,19 @@ impl Core {
         let connection = self.connection(conn)?;
         if !connection.bound() {
             return Err(RpcError::new(ErrorCode::Unauthorized, "call hello first"));
+        }
+        let operator = connection.mode == Mode::Operator;
+        if operator && !matches!(method, "grant" | "prompt_answer") {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "an operator connection only starts agents and answers their permission prompts",
+            ));
+        }
+        if !operator && method == "prompt_answer" {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "only the operator that started an agent answers its permission prompts",
+            ));
         }
         let observes = OBSERVER_METHODS.contains(&method);
         let scoped = SCOPE_METHODS.contains(&method);
@@ -357,6 +373,7 @@ impl Core {
                 Ok(result)
             }
             "rules" => self.scope_view(conn, params).await,
+            "prompt_answer" => self.prompt_answer(conn, params),
             "rules_set" | "rules_widen" | "rules_lift" | "group" | "admin" | "grant" => {
                 let result = match method {
                     "rules_set" => self.rules_set(conn, params).await,
@@ -421,6 +438,9 @@ impl Core {
         }
         if params.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
             return Err(RpcError::invalid_params("this broker speaks scp/1"));
+        }
+        if params.contains_key("operator") {
+            return self.operator_hello(conn, params).await;
         }
         let result = crate::claims::hello_claim(self, conn, params).await?;
         let brief = self.state.connections.get(&conn).is_some_and(|c| c.brief);
@@ -910,6 +930,7 @@ impl Core {
             hub_job: None,
             audience: None,
             obj: self.obj.replica(store_for_obj),
+            approvals: self.approvals,
         }))
     }
 }

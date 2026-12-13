@@ -712,6 +712,8 @@ struct FakeHost {
     printed: Mutex<Vec<String>>,
     prints: bool,
     stopping: bool,
+    answer: Option<bool>,
+    asked: Mutex<Vec<(String, String, Map<String, Value>)>>,
 }
 
 #[async_trait]
@@ -735,6 +737,15 @@ impl Host for FakeHost {
     }
     fn allow_write(&self, _: &str) -> bool {
         false
+    }
+    async fn permission(
+        &self,
+        process: String,
+        session: String,
+        fields: Map<String, Value>,
+    ) -> Option<bool> {
+        lock(&self.asked).push((process, session, fields));
+        self.answer
     }
 }
 
@@ -770,6 +781,7 @@ struct Case {
     waits: Vec<Value>,
     hello: Value,
     stopping: bool,
+    answer: Option<bool>,
 }
 
 impl Case {
@@ -782,6 +794,7 @@ impl Case {
             waits,
             hello: json!({"endpoint": {"title": "t", "address": "local/orch"}}),
             stopping: false,
+            answer: None,
         }
     }
 
@@ -820,6 +833,8 @@ impl Case {
             printed: Mutex::default(),
             prints: true,
             stopping: self.stopping,
+            answer: self.answer,
+            asked: Mutex::default(),
         };
         let reply = run_hook(&hook, &host).await.unwrap();
         Ran {

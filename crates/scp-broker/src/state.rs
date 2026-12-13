@@ -21,6 +21,8 @@ pub enum Mode {
     },
     Observer,
     Transient,
+    /// a `swarm meta` that starts agents and answers their permission prompts (SPEC 6.13)
+    Operator,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,6 +131,7 @@ pub struct State {
     pub known: HashMap<String, (String, String)>,
     /// the instances of superseded tool surfaces, oldest first
     pub superseded: VecDeque<String>,
+    pub approvals: std::sync::Mutex<crate::prompts::Approvals>,
     next_id: ConnectionId,
 }
 
@@ -315,6 +318,7 @@ impl State {
                 count += 1;
             }
         }
+        self.unmember(&[old, id]);
         let prefix = format!("{old} ");
         for (key, _) in &mut self.subagent_titles {
             if let Some(sub) = key.strip_prefix(&prefix) {
@@ -336,6 +340,9 @@ impl State {
     pub fn disconnect(&mut self, id: ConnectionId) -> Option<Connection> {
         let connection = self.connections.remove(&id)?;
         connection.closed.notify_waiters();
+        if connection.mode == Mode::Operator {
+            self.approvals().drop_operator(id);
+        }
         if connection.counts_presence()
             && let Some(endpoint) = &connection.endpoint
         {

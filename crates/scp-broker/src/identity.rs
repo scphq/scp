@@ -366,6 +366,7 @@ impl Core {
     pub async fn take_over(&self, row: &Row, held: &Row, by: &str) -> Result<String, RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
         let retired = text(held, "id").ok_or_else(RpcError::internal)?;
+        self.state.unmember(&[id, retired]);
         if self.ancestors(row).await?.iter().any(|v| v == retired) {
             return Err(RpcError::new(
                 ErrorCode::ScopeRefused,

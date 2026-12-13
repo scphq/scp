@@ -157,6 +157,8 @@ struct Claimed {
     resume: Option<String>,
     retired: Option<String>,
     created: bool,
+    /// the grant that placed the endpoint this claim created
+    placed: Option<Row>,
     subagent: bool,
     superseded: bool,
     /// the claim joined, rehomed or handed off its session, whose marker then follows the row once the claim commits
@@ -427,6 +429,32 @@ impl Core {
         };
         let issuer = self.by_id(text(&grant, "issuer").unwrap_or("")).await?;
         let under = self.by_id(text(&grant, "under").unwrap_or("")).await?;
+        let handle = exclude
+            .and_then(|r| text(r, "handle"))
+            .unwrap_or(&scope.handle);
+        // only an operator mints a grant under the human (SPEC 6.13): it places a root, and only a claim no lineage places
+        if under.as_ref().and_then(|r| text(r, "kind")) == Some("human")
+            && text(&grant, "issuer") == text(&grant, "under")
+        {
+            if integer(&grant, "expires_at").unwrap_or(0) <= now_ms()
+                || integer(&grant, "revoked_at").is_some()
+                || lineage.is_some()
+            {
+                return Ok(stale("grant invalid", lineage));
+            }
+            if text(&grant, "used_by").is_some() {
+                return Ok(stale("grant used", lineage));
+            }
+            if text(&grant, "name").is_some_and(|name| name != handle) {
+                return Ok(refused("grant for another name", lineage));
+            }
+            return Ok(Placement {
+                parent: None,
+                grant: Some(grant),
+                refused: None,
+                ignored: None,
+            });
+        }
         if integer(&grant, "expires_at").unwrap_or(0) <= now_ms()
             || integer(&grant, "revoked_at").is_some()
             || !live(&issuer)
@@ -439,9 +467,6 @@ impl Core {
             return Ok(stale("grant used", lineage));
         }
         let under = under.ok_or_else(RpcError::internal)?;
-        let handle = exclude
-            .and_then(|r| text(r, "handle"))
-            .unwrap_or(&scope.handle);
         if text(&grant, "name").is_some_and(|name| name != handle) {
             return Ok(refused("grant for another name", lineage));
         }
@@ -817,12 +842,13 @@ impl Core {
         })
     }
     /// a new row's tree, caps (besides those a reset kept), own rules and the grant's groups
+    /// places `row` and spends the grant that placed it, which it returns
     pub(crate) async fn place(
         &mut self,
         row: &Row,
         scope: &Scope,
         fields: &Fields,
-    ) -> Result<(), RpcError> {
+    ) -> Result<Option<Row>, RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
         let place = self.placement(scope, Some(row), None).await?;
         if let Some(reason) = place.refused {
@@ -899,7 +925,7 @@ impl Core {
             }
             self.audit("scope_place", Some(id), None, detail).await?;
         }
-        Ok(())
+        Ok(place.grant)
     }
     async fn claim_row(
         &mut self,
@@ -1460,9 +1486,12 @@ impl Core {
                     .await?;
             }
         }
+        let mut placed = None;
         if created || fresh == Some("grant") {
-            self.place(&self.must_endpoint(id).await?, scope, fields)
+            let grant = self
+                .place(&self.must_endpoint(id).await?, scope, fields)
                 .await?;
+            placed = grant.filter(|_| created);
         } else if let Some((_, true)) = &rehome {
             let placed = self.must_endpoint(id).await?;
             let scope = Scope {
@@ -1539,6 +1568,7 @@ impl Core {
             membership: rehomed || retired.is_some(),
             retired,
             created,
+            placed,
             subagent: scope.subagent.is_some(),
             superseded,
         })
@@ -2417,6 +2447,18 @@ pub async fn hello_claim(
         Mode::Agent
     };
     core.state.bind(conn, Some(id.clone()), mode);
+    if !transient {
+        let claim = params.get("claim");
+        let presented = claim
+            .and_then(|c| c.get("grant"))
+            .and_then(Value::as_str)
+            .map(hash);
+        let keeps =
+            params.contains_key("resume") || claim.is_some_and(|c| c.get("ticket").is_some());
+        let created_by = claimed.placed.as_ref().filter(|_| !repaired);
+        core.state
+            .claimed(&id, &address(&row), created_by, presented.as_deref(), keeps);
+    }
     if let Some(instance) = instance.and_then(Value::as_str)
         && text(&row, "kind") == Some("agent")
     {
@@ -2650,6 +2692,7 @@ async fn hello_transaction(
                 resume: None,
                 retired: None,
                 created: false,
+                placed: None,
                 subagent: false,
                 superseded: false,
                 membership: false,
@@ -2664,6 +2707,7 @@ async fn hello_transaction(
                 resume: None,
                 retired: None,
                 created: false,
+                placed: None,
                 subagent: false,
                 superseded: false,
                 membership: false,

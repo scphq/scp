@@ -55,8 +55,11 @@ pub struct Broker {
 }
 
 impl Broker {
-    /// Serves the `hook` RPC through `handler` and advertises the "hook" capability.
+    /// Serves the `hook` RPC through `handler`, and operators and permission prompts, advertising "hook" and "approvals".
     pub fn with_hook(mut self, handler: Arc<dyn HookHandler>) -> Self {
+        if let Ok(mut core) = self.core.try_lock() {
+            core.approvals = true;
+        }
         self.hook = Some(handler);
         self
     }
@@ -649,8 +652,11 @@ pub(crate) async fn serve_connection(
             Some(event) = fleet.recv() => {
                 if !output.send_event(event) {
                     let mut core = core.lock().await;
-                    if let Some(connection) = core.state.connections.get_mut(&conn) {
-                        connection.watching = false;
+                    let Some(connection) = core.state.connections.get_mut(&conn) else { break };
+                    connection.watching = false;
+                    // an operator that cannot keep up is closed, which withdraws its prompts
+                    if connection.mode == crate::state::Mode::Operator {
+                        break;
                     }
                     while fleet.try_recv().is_ok() {}
                 }
