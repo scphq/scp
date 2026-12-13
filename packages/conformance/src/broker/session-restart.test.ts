@@ -20,6 +20,7 @@ type Page = { messages: { id: string; seq: number; body: { text: string } }[]; h
 function database<T>(broker: BrokerFixture, query: (db: Database) => T): T {
   const db = new Database(join(broker.target.dir, "relay.db"), broker.target.running ? { readonly: true } : { readwrite: true });
   try {
+    if (broker.target.running) db.exec("PRAGMA busy_timeout = 3000");
     return query(db);
   } finally {
     db.close();
