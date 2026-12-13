@@ -2773,7 +2773,7 @@ export class RelayCore {
     )
     if (this.objHome() === "local") {
       for (const event of this.objectives.principalContinued(tool.id, hook.id)) this.objOut.events.push(event)
-      this.objIdentityChanged([tool.id, ...graph.depths.keys()])
+      this.objIdentityChanged([...new Set([tool.id, hook.id, ...graph.depths.keys()])])
     }
     this.audit("merge", hook.id, null, { from, to, reason: "session" })
     const was = attempt.before.find((row) => row.id === hook.id)?.handle

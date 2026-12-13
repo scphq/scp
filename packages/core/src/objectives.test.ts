@@ -2930,7 +2930,7 @@ test("two provider connections serialize a spend and a finish racing a replaceme
   }
 })
 
-test("provider grant denial, rollback and replay retain one receipt per home and spend", () => {
+function providerGrant() {
   const { w, input, op, parent, effects, sql } = grantReceipt()
   const { call } = binding(w)
   const map = (op_id = op()) =>
@@ -2942,6 +2942,23 @@ test("provider grant denial, rollback and replay retain one receipt per home and
       title: input.title,
       granter_item: input.granter_item,
     })
+  return { w, input, op, parent, effects, sql, map }
+}
+
+test("provider grant mapping refuses a review-marked store without review support before writing", () => {
+  const { w, map, effects, sql } = providerGrant()
+  expect(w.obj.reviewsEnabled).toBe(false)
+  sql.all("INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)")
+  const snapshot = () => ({ writes: sql.all("SELECT total_changes() AS writes"), ...effects() })
+  const before = snapshot()
+  expect(err(map)).toBe("unavailable")
+  expect(snapshot()).toEqual(before)
+  expect(sql.all("SELECT * FROM obj_grant_receipts")).toEqual([])
+  expect(sql.all("SELECT * FROM obj_items")).toHaveLength(1)
+})
+
+test("provider grant denial, rollback and replay retain one receipt per home and spend", () => {
+  const { w, input, map, op, parent, effects, sql } = providerGrant()
   const before = effects()
   sql.all("CREATE TRIGGER fail_provider_receipt BEFORE UPDATE ON obj_grant_receipts BEGIN SELECT RAISE(ABORT,'disk full'); END")
   expect(() => map()).toThrow("disk full")

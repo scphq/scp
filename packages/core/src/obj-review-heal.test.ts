@@ -128,8 +128,26 @@ test("H1 a survivor retains the local controller and cannot review its own prior
   expect(pathAllows(b)).toBe(false)
 })
 
+function handback({ worker, create, update, call }: ReturnType<typeof split>) {
+  const item = create(worker)
+  update(item, { state: "in_progress" })
+  call(
+    "obj_batch",
+    {
+      ops: [
+        { method: "obj_put", params: { type: "comment", kind: "handback", item, body: "Ready" } },
+        { method: "obj_update", params: { item, set: { state: "in_review" } } },
+        { method: "obj_release", params: { agent: worker, to: "parent" } },
+      ],
+    },
+    worker,
+  )
+  return item
+}
+
 test("H2 stored defaults follow the survivor in each space and the old name stays message-only", () => {
-  const { core, sql, a, b, worker, call, space, policy, create, update, heal } = split()
+  const fixture = split()
+  const { core, sql, a, b, worker, call, space, policy, heal } = fixture
   const other = call("obj_space_create", { slug: "other", key: "OT", access: "org_write" }).id as string
   const byName = { ...required, default_reviewer: "tool" }
   for (const id of [space, other]) policy(byName, id)
@@ -152,20 +170,35 @@ test("H2 stored defaults follow the survivor in each space and the old name stay
     })
   }
   refused(() => policy(byName), "not_found")
-  const item = create(worker)
-  update(item, { state: "in_progress" })
-  call(
-    "obj_batch",
-    {
-      ops: [
-        { method: "obj_put", params: { type: "comment", kind: "handback", item, body: "Ready" } },
-        { method: "obj_update", params: { item, set: { state: "in_review" } } },
-        { method: "obj_release", params: { agent: worker, to: "parent" } },
-      ],
-    },
-    worker,
-  )
+  const item = handback(fixture)
   expect(call("obj_reviews", { item }).reviews).toMatchObject([{ reviewer: b, requested_by: worker, state: "requested" }])
+})
+
+test("H2 a private space flags a continued default without membership and asks for a reviewer on hand-back", () => {
+  const fixture = split()
+  const { core, a, b, worker, call, space, policy, heal } = fixture
+  call("obj_space_update", { space, set: { access: "private" } })
+  for (const principal of [a, "mb_session", worker]) call("obj_space_member", { space, principal, role: "member" })
+  policy({ ...required, default_reviewer: a })
+  core.takeObjOutbox()
+  heal()
+  expect(core.takeObjOutbox().events).toMatchObject([
+    {
+      space,
+      event: {
+        type: "space",
+        actor: "system",
+        changes: {
+          review: { from: { default_reviewer: a }, to: { default_reviewer: b } },
+          reason: { from: null, to: "the default reviewer's session continued under an endpoint that cannot review in this space" },
+        },
+      },
+    },
+  ])
+  expect(call("obj_spaces", { space, reviews: true }).spaces).toMatchObject([{ settings: { review: { default_reviewer: b } } }])
+  const item = handback(fixture)
+  expect(call("obj_records", { type: "comment", item }).records).toMatchObject([{ body: "Ready\n\nA reviewer must be named." }])
+  expect(call("obj_reviews", { item }).reviews).toEqual([])
 })
 
 test("H2 malformed settings in another space survive a heal unchanged", () => {
@@ -268,6 +301,37 @@ test("H3 an unused approval follows the survivor only while eligible with the sa
       refused(close, "scope_refused", "review_required")
     }
   }
+})
+
+test("H3 the scoped heal rechecks the survivor even when the subtree lists only descendants", () => {
+  const { core, b, worker, peer, create, ask, round, heal } = split()
+  const pending = ask(create(worker), b)
+  const other = ask(create(worker), peer)
+  const hostKey = "host"
+  const host = core.objectives[hostKey]
+  const revision = host.identityRevision!()
+  core.objectives.transferSession(() => {
+    core.adopt(human, { endpoint: "tool", parent: "worker" })
+    core.adopt(human, { endpoint: "coordinator", parent: "tool" })
+  })
+  expect(round(pending).state).toBe("requested")
+
+  // Keep the placement writes intact, but omit the survivor from the subtree keys.
+  const planKey = "sessionPlan"
+  const plan = core[planKey].bind(core)
+  core[planKey] = (...args) => {
+    const graph = plan(...args)
+    if (graph) graph.depths.keys = () => new Map<string, number>().keys()
+    return graph
+  }
+  // A single revision forces the scoped pass. The peer's round keeps it active after continuation.
+  host.identityRevision = () => revision + 1
+  const scoped = spyOn(host, "descendants")
+  heal()
+  expect(host.ancestors(b)).toEqual([worker])
+  expect(round(pending)).toMatchObject({ reviewer: b, state: "dismissed", dismissal: "ineligible" })
+  expect(round(other).state).toBe("requested")
+  expect(scoped.mock.calls.at(-1)?.[0]).toContain(b)
 })
 
 test("H3 moving a worker's subtree under a reviewer dismisses its pending round during the heal", () => {

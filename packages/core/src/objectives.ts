@@ -2124,7 +2124,10 @@ export class Objectives {
       const space = this.load(row)
       const review = space.set.review!
       const before = { ...review, default_reviewer: retired }
-      this.policyEvent(ctx, space, before, review, "the default reviewer's session continued under another endpoint")
+      const reason = reviewCandidate(this.host, review, survivor, (p) => this.principalRole(p, space))
+        ? "the default reviewer's session continued under another endpoint"
+        : "the default reviewer's session continued under an endpoint that cannot review in this space"
+      this.policyEvent(ctx, space, before, review, reason)
     }
     this.reconcileRounds(ctx, { continued: survivor })
     return ctx.events
@@ -3132,6 +3135,7 @@ export class Objectives {
     const inputs = JSON.stringify([from, from_holder, child, child_holder, objective.item, objective.kind, objective.brief, title, granter_item])
     const ctx: Ctx = { caller, events: [], deliveries: [], inTx: true }
     const result = this.tx<GrantAnswer>(() => {
+      this.checkWriter()
       const reserved = one(
         this.sql,
         `INSERT INTO obj_grant_receipts (scope, op_id, inputs, answer, expires_at) VALUES (?, ?, ?, '{}', ?)
