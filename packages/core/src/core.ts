@@ -965,7 +965,7 @@ export class RelayCore {
     if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
     if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
     if (!messageColumns.includes("obj")) this.sql.all(`ALTER TABLE messages ADD COLUMN obj TEXT`)
-    migrateObjectives(this.sql)
+    migrateObjectives(this.sql, this.objHome() === "local")
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -9436,6 +9436,7 @@ export class RelayCore {
   protected objHost(): ObjHost {
     return {
       home: () => this.objHome(),
+      localSqlite: this.objHome() === "local",
       isHome: (segment) => this.objIsHome(segment),
       now: () => this.now(),
       hash: (value) => this.hash(value),

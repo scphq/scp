@@ -409,7 +409,7 @@ test("verdict and Done recheck placement without a revision change", () => {
   expect(f.get(other.id).review.latest.state).toBe("dismissed")
 })
 
-function localBroker() {
+function localBroker(db = new Database(":memory:")) {
   class Local extends RelayCore {
     reviewer?: string
     checks = 0
@@ -435,7 +435,6 @@ function localBroker() {
       return this.objHost().identityRevision!()
     }
   }
-  const db = new Database(":memory:")
   const core = new Local(
     { all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] },
     { hash: (v) => v, transaction: (fn) => db.transaction(fn)() },
@@ -980,6 +979,29 @@ test("Done gate batches check each operation and roll back rounds, events, refer
   expect(f.close().state).toBe("done")
 })
 
+test("a mixed batch closes an imported child and its project with separate approvals", () => {
+  const f = fixture()
+  const template = f.call("obj_put", { type: "template", space: f.space.id, kind: "project", name: "Release", fields: { status: "completed" } })
+  refused(() => f.create({ kind: "project", template: template.id }), "scope_refused", "review_required")
+  const project = f.create({ kind: "project", template: template.id, status: "in_progress" })
+  const batch = (...ops: Params[]) => f.call("obj_batch", { ops }).results
+  const params = { parent: project.id, kind: "issue", title: "Work", ext_key: "ledger:1", created_at: "2020-01-01T00:00:00Z" }
+  const [child] = batch({ method: "obj_create", params }, { method: "obj_put", params: { type: "link", item: "$0", ...pr } })
+  const update = (item: string, set: Params) => ({ method: "obj_update", params: { item, set } })
+  refused(() => batch(update(child.id, { state: "done", title: "Updated", body: "Imported" })), "invalid_params", undefined, { op: 0 })
+  for (const item of [child, project]) f.decide(f.ask(f.root, f.admin, item.id))
+  batch(
+    update(child.id, { state: "done" }),
+    { method: "obj_put", params: { type: "comment", item: "$0", body: "Shipped" } },
+    update(project.id, { status: "completed" }),
+  )
+  expect(f.get(project.id).rollup).toMatchObject({ issues: 1, completed: 1, points_completed: 1 })
+  for (const item of [child, project]) {
+    const done = f.get(item.id)
+    expect(done).toMatchObject({ state_category: "completed", review: { latest: { used_version: done.version } } })
+  }
+})
+
 test("gate off leaves ordinary closes unchanged and legacy reads omit review data", () => {
   for (const policy of [null, none]) {
     const f = fixture(policy)
@@ -1125,6 +1147,152 @@ test("review pages read live links once and match each item summary", () => {
   }
   expect(reads).toHaveLength(1)
   expect(latest).toHaveLength(1)
+})
+
+const guardError = "review required: this store needs an engine with review support"
+
+function legacyWrites(f: Fixture, space: string = f.space.id, item = f.id) {
+  return {
+    close: () => f.sql.all("UPDATE obj_items SET state = 'done', state_cat = 'completed', version = version + 1 WHERE id = ?", item),
+    insert: () =>
+      f.sql.all(
+        `INSERT INTO obj_items (id, space, number, kind, title, body, state, state_cat, priority, prio_rank, creator, path, depth, rank, created_at, updated_at, version)
+         SELECT 'old-' || id, id, next_number, 'issue', 'Imported', '', 'done', 'completed', 0, 5, created_by, '/old/', 0, 'a', 1, 1, 1
+         FROM obj_spaces WHERE id = ?`,
+        space,
+      ),
+    settings: () => f.sql.all("UPDATE obj_spaces SET settings = '{}' WHERE id = ?", space),
+  }
+}
+
+for (const op of ["close", "insert", "settings"] as const) {
+  test(`local review guards roll back a legacy ${op} write`, () => {
+    const f = fixture()
+    const child = f.create({ parent: f.id })
+    const write = legacyWrites(f, f.space.id, child.id)[op]
+    const snapshot = () => ({
+      items: f.sql.all("SELECT * FROM obj_items ORDER BY id"),
+      spaces: f.sql.all("SELECT * FROM obj_spaces"),
+      events: f.sql.all("SELECT * FROM obj_events ORDER BY seq"),
+    })
+    const before = snapshot()
+    const attempt = f.db.transaction(() => {
+      f.sql.all("UPDATE obj_spaces SET seq = seq + 1, next_number = next_number + 1")
+      f.sql.all("UPDATE obj_items SET r_completed = r_completed + 1, p_completed = p_completed + 1 WHERE id = ?", f.id)
+      f.sql.all(`INSERT INTO obj_events (space, seq, id, at, actor, type, summary) SELECT id, seq, 'old', 1, created_by, 'updated', 'old' FROM obj_spaces`)
+      write()
+    })
+    expect(attempt).toThrow(guardError)
+    expect(snapshot()).toEqual(before)
+  })
+}
+
+test("local review guards accept an unused or matching approval only for its item", () => {
+  const f = fixture()
+  const { close } = legacyWrites(f)
+  const pending = f.ask()
+  expect(close).toThrow(guardError)
+  f.decide(pending)
+  expect(legacyWrites(f, f.space.id, f.create().id).close).toThrow(guardError)
+  close()
+  expect(f.get()).toMatchObject({ state_category: "completed", review: { latest: { used_version: null } } })
+
+  const other = fixture()
+  other.decide(other.ask())
+  other.close()
+  const version = other.set({ state: "todo" }).version
+  const retry = legacyWrites(other).close
+  expect(retry).toThrow(guardError)
+  other.sql.all("UPDATE obj_reviews SET used_version = ?", version + 1)
+  retry()
+  expect(other.get()).toMatchObject({ state_category: "completed", version: version + 1 })
+})
+
+test("local review guards follow each space's stored mode through disablement and re-enablement", () => {
+  const f = fixture()
+  const space = f.call("obj_space_create", { slug: "plain", key: "PL" }).id
+  const item = f.create({ space }).id
+  const plain = legacyWrites(f, space, item)
+  const guarded = legacyWrites(f)
+  for (const write of Object.values(plain)) write()
+  expect(f.sql.all("SELECT id FROM obj_items WHERE space = ? AND state_cat = 'completed'", space)).toHaveLength(2)
+  for (const write of Object.values(guarded)) expect(write).toThrow(guardError)
+  const review = { ...required, default_reviewer: "me" }
+  const other = f.call("obj_space_create", { slug: "other", key: "OT", settings: { review } }).id
+  const stillRequired = legacyWrites(f, other, f.create({ space: other }).id)
+  f.change(none)
+  for (const write of Object.values(guarded)) write()
+  expect(f.get().state_category).toBe("completed")
+  for (const write of Object.values(stillRequired)) expect(write).toThrow(guardError)
+  f.change(required)
+  guarded.close()
+  f.set({ state: "todo" })
+  for (const write of Object.values(guarded)) expect(write).toThrow(guardError)
+})
+
+test("local review guards ignore malformed stored settings and reject losing a required review object", () => {
+  const f = fixture()
+  const space = f.call("obj_space_create", { slug: "broken", key: "BR" }).id
+  const item = f.create({ space }).id
+  const settings = (id: string, value: string) => f.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", value, id)
+  settings(space, "{broken")
+  refused(() => f.get(item), "unavailable")
+  expect(legacyWrites(f).close).toThrow(guardError)
+  for (const write of Object.values(legacyWrites(f, space, item))) write()
+  for (const value of ["{broken", '{"review":null}', '{"review":[]}', '{"review":"required"}']) expect(() => settings(f.space.id, value)).toThrow(guardError)
+  expect(f.get().review.mode).toBe("required")
+})
+
+function guards(db: Database) {
+  return db.query<{ name: string }, []>("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'obj_review_guard_v1_*' ORDER BY name").all()
+}
+
+test("local review guards commit with the first policy and writer fence", () => {
+  const f = fixture(null)
+  expect(guards(f.db)).toHaveLength(0)
+  f.db.run("CREATE TRIGGER fail_event BEFORE INSERT ON obj_events BEGIN SELECT RAISE(ABORT, 'no event'); END")
+  expect(() => f.change(required)).toThrow("no event")
+  expect(guards(f.db)).toHaveLength(0)
+  expect(f.sql.all("SELECT 1 FROM obj_review_policy WHERE space = ''")).toHaveLength(0)
+  expect(f.get().review.mode).toBe("none")
+  f.db.run("DROP TRIGGER fail_event")
+  f.change(required)
+  expect(guards(f.db)).toHaveLength(3)
+  expect(legacyWrites(f).close).toThrow(guardError)
+})
+
+test("local broker and engine migrations restore missing review guards once on a fenced store", () => {
+  const { db, core } = localRounds()
+  const initial = guards(db)
+  expect(initial).toHaveLength(3)
+  for (const migrate of [() => localBroker(db), () => core.objectives.migrate()]) {
+    for (const { name } of initial) db.run(`DROP TRIGGER ${name}`)
+    expect(guards(db)).toHaveLength(0)
+    expect(db.query("SELECT 1 FROM obj_review_policy WHERE space = ''").get()).toBeTruthy()
+    migrate()
+    expect(guards(db)).toEqual(initial)
+    const version = db.query("PRAGMA schema_version").get()
+    migrate()
+    expect(db.query("PRAGMA schema_version").get()).toEqual(version)
+    expect(() => db.run("UPDATE obj_spaces SET settings = '{}'")).toThrow(guardError)
+  }
+})
+
+test("provider and hub migrations leave a fenced store without local review guards", () => {
+  const f = fixture(null)
+  delete f.host.localSqlite
+  f.change(required)
+  f.reopen().migrate()
+  expect(guards(f.db)).toHaveLength(0)
+  class Hub extends RelayCore {
+    protected override objHome() {
+      return "org"
+    }
+  }
+  const hub = new Hub(f.sql, { hash: (v) => v, transaction: (fn) => f.db.transaction(fn)() })
+  hub.migrate()
+  hub.objectives.migrate()
+  expect(guards(f.db)).toHaveLength(0)
 })
 
 test("the writer fence survives disablement, migration and restart without scanning spaces", () => {

@@ -2495,7 +2495,19 @@ A space can require one independent approval before an editor marks work Done. T
 
 - **Home.** A home lists the part in `hello` and dashboard bootstrap only when it enforces it on every write. A broker lists `objectives.reviews.org` only while it can forward to a hub listing `objectives.reviews`. The bridge flag of 21.9 stays `objectives: true`. A broker keeps the hub's parts for that connection only and checks the destination again before forwarding. An ambiguous reference needs a home or qualified address. A stale route is `unavailable`. No call retries against another store.
 - **Compatibility.** A client checks the serving home first. Without the part the three methods below are `method_not_found` and review options, settings and filters on existing methods are `invalid_params`. Every client, including one that never asks for review fields, is subject to the same completion rule.
-- The first time any space enables required review, the home permanently records that its writers must support review. A writer without that support refuses mutations with `unavailable` even after all spaces disable review, so assignments continue to count toward independence.
+- **Writers.** Before enabling required review, ensure every engine that writes the store supports review. The first time any space requires review, the home records that requirement permanently. A writer without review support refuses client writes even after all spaces return to `none`. Starting with this release, the TypeScript and native brokers return `unavailable` (“this home requires review support”) for those writes.
+
+**Local SQLite store.** In the transaction that first writes the empty space id in `obj_review_policy`, install three persistent triggers. Restore any missing triggers whenever the store opens with that row. Each trigger aborts the offending statement only where the stored `settings.review.mode` is `required`. A recorded change to `none` lifts the guards for that space alone. Malformed stored JSON matches no mode.
+
+- Before updating `obj_spaces.settings`, refuse to replace a required policy with settings that lack a `review` object. Malformed replacement JSON also fails this check.
+- Before inserting into `obj_items`, refuse `state_cat = 'completed'`.
+- Before changing `obj_items.state_cat` from another category to `completed`, require an `obj_reviews` row for that item with `state = 'approved'` and either `used_version IS NULL` or `used_version = NEW.version`. A writer updates the item before marking the approval used, or sets `used_version` to that same resulting version first. Both writes commit together.
+
+This release installs no triggers on hub, PostgreSQL or Turso stores, and the hub must provide an equivalent guard or document why it needs none before offering review.
+
+**Downgrades.** Earlier releases rely only on the triggers. In a required space they cannot insert completed work, move work to Done without an approval or drop the policy. They return a generic error for those writes and keep serving.
+
+An older engine omits creator, owner and agent changes from `review_contributors`, so a reviewer who should be excluded can qualify. Sub-items it adds or reopens do not advance the child epoch. An older engine can use an existing approval without checking the material or marking it used. An approval from before a downgrade can therefore close changed work. Request fresh review after a downgrade.
 
 **Policy.** `settings.review` on `obj_space_create` and `obj_space_update` takes one of two objects.
 

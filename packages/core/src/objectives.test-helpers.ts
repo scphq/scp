@@ -50,6 +50,7 @@ export function world(wrap: (sql: Sql) => Sql = (sql) => sql, db = new Database(
   const failEmits = { left: 0 }
   const host: ObjHost = {
     home: () => "local",
+    localSqlite: true,
     isHome: (s) => s === "local" || s === "me",
     now: () => clock.now,
     hash: (v) => v,

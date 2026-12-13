@@ -93,6 +93,8 @@ type StatusResult = boolean | void
 export interface ObjHost {
   /** `local` on a broker, the org handle on a hub */
   home(): string
+  /** The broker's own SQLite store. A provider can also serve the local home. */
+  localSqlite?: boolean
   /** whether an address's first segment names this home */
   isHome(segment: string): boolean
   now(): number
@@ -291,18 +293,37 @@ const OBJ_COLUMNS: [string, string, string][] = [
   ["obj_idem", "send_state", "TEXT"],
 ]
 
-// The empty space id marks a home that must retain contributor history even with all gates off.
-const FENCE_WRITERS = "INSERT OR IGNORE INTO obj_review_policy (space, generation) VALUES ('', 1)"
+function fenceWriters(sql: Sql, localSqlite = false): void {
+  // The empty space id marks a home that must retain contributor history even with all gates off.
+  sql.all("INSERT OR IGNORE INTO obj_review_policy (space, generation) VALUES ('', 1)")
+  if (!localSqlite) return
+
+  const required = `EXISTS (SELECT 1 FROM obj_spaces WHERE id = NEW.space
+    AND CASE WHEN json_valid(settings) THEN json_extract(settings, '$.review.mode') END = 'required')`
+  const refuse = "BEGIN SELECT RAISE(ABORT, 'review required: this store needs an engine with review support'); END"
+  sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_settings BEFORE UPDATE OF settings ON obj_spaces
+    WHEN CASE WHEN json_valid(OLD.settings) THEN json_extract(OLD.settings, '$.review.mode') END = 'required'
+      AND CASE WHEN json_valid(NEW.settings) THEN json_type(NEW.settings, '$.review') END IS NOT 'object'
+    ${refuse}`)
+  sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_done BEFORE UPDATE OF state_cat ON obj_items
+    WHEN NEW.state_cat = 'completed' AND OLD.state_cat <> 'completed' AND ${required}
+      AND NOT EXISTS (SELECT 1 FROM obj_reviews WHERE item = NEW.id AND state = 'approved'
+        AND (used_version IS NULL OR used_version = NEW.version))
+    ${refuse}`)
+  sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_insert BEFORE INSERT ON obj_items
+    WHEN NEW.state_cat = 'completed' AND ${required}
+    ${refuse}`)
+}
 
 /** creates the objectives tables, adds columns an older store lacks, then the indexes */
-export function migrateObjectives(sql: Sql): void {
+export function migrateObjectives(sql: Sql, localSqlite = false): void {
   for (const statement of OBJ_SCHEMA) if (statement.startsWith("CREATE TABLE")) sql.all(statement)
   for (const [table, column, type] of OBJ_COLUMNS) {
     const columns = sql.all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name)
     if (!columns.includes(column)) sql.all(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
   }
   for (const statement of OBJ_SCHEMA) if (!statement.startsWith("CREATE TABLE")) sql.all(statement)
-  if (one(sql, "SELECT 1 FROM obj_review_policy WHERE generation > 0 LIMIT 1")) sql.all(FENCE_WRITERS)
+  if (one(sql, "SELECT 1 FROM obj_review_policy WHERE space = '' OR generation > 0 LIMIT 1")) fenceWriters(sql, localSqlite)
 }
 
 export const OBJ_METHODS = new Set([
@@ -852,7 +873,7 @@ export class Objectives {
   }
 
   migrate(): void {
-    migrateObjectives(this.sql)
+    this.tx(() => migrateObjectives(this.sql, this.host.localSqlite))
   }
 
   /** runs one `obj_*` method for `caller` */
@@ -1565,7 +1586,7 @@ export class Objectives {
     const initial = settings.review?.mode === "required" ? this.resolvePolicy(ctx, space, settings.review) : null
     if (initial) this.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", JSON.stringify({ ...settings, review: initial }), id)
     this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)", id, initial ? 1 : 0)
-    if (initial) this.sql.all(FENCE_WRITERS)
+    if (initial) fenceWriters(this.sql, this.host.localSqlite)
     this.event(
       ctx,
       space,
@@ -1605,7 +1626,7 @@ export class Objectives {
       if (JSON.stringify(before) === JSON.stringify(review)) return this.spaceView(space, role, true)
       this.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", JSON.stringify({ ...space.set, review }), space.id)
       if (before.mode !== review.mode || (before.mode === "required" && review.mode === "required" && before.reviewer !== review.reviewer)) {
-        if (before.mode === "none") this.sql.all(FENCE_WRITERS)
+        if (before.mode === "none") fenceWriters(this.sql, this.host.localSqlite)
         this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, 1) ON CONFLICT(space) DO UPDATE SET generation = generation + 1", space.id)
         this.reconcileRounds(ctx, { space: space.id })
       }
