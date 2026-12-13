@@ -306,6 +306,12 @@ impl AccountHub {
             }
             if full && e.machine == c.machine && e.token_hash.is_none() && !seen.contains(&e.handle)
             {
+                if f["wake"]
+                    .as_str()
+                    .is_some_and(|wake| !wake.starts_with("hook:"))
+                {
+                    f["wake"] = Value::Null;
+                }
                 match string(&f, "presence") {
                     "online" | "idle" => {
                         f["presence"] = json!("offline");
