@@ -312,7 +312,7 @@ export function setupMount(harness: SetupHarness, launch: string[], native: stri
   return mountWith(native, launch, mountWords(harness), env)
 }
 
-/** the relay tools a headless worker messages with: never spawn, peek, settings, groups or rules */
+/** the relay tools a spawned worker and agy message with: never spawn, peek, groups or rules */
 export const MESSAGING_TOOLS = [
   "relay_send",
   "relay_ask",
