@@ -75,6 +75,16 @@ test("the human answers an open decision after the sweep dropped the delivery it
   expect(open()).toEqual([])
 })
 
+test("the reply grant admits the unverified human's answer to an asker that admits nothing else, whatever became of the delivery", () => {
+  const { core, db, human, asked } = setup()
+  core.rulesSet(HUMAN, { endpoint: "local/a", in: [] })
+  const unverified = { tty: false, unverified: true }
+  expect(code(() => core.send(human.id, { to: "local/a", body: "plain" }, unverified))).toBe("not_found")
+  db.query("DELETE FROM deliveries WHERE message_id = ?").run(asked.id)
+  const { params, decided } = core.decided(human.id, { to: "local/a", kind: "reply", reply_to: asked.id, choice: "x" })
+  expect(core.send(human.id, params, { ...unverified, ...(decided ? { decided } : {}) }).id).toStartWith("msg_")
+})
+
 test("a reply to a decision goes to its sender alone, expiry binds every sender, and only the human's reply settles it", () => {
   const { core, send, agent, human, asked, answer, open, clock } = setup()
   const other = core.claim({ handle: "b", harness: "codex" }).endpoint

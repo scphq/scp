@@ -148,6 +148,9 @@ brokerSuite("broker decisions", (start) => {
       [{ decision: { ...decision, refs: Array.from({ length: 9 }, (_, i) => `r${i}`) } }, "invalid_params"],
       [{ decision: { ...decision, refs: [""] } }, "invalid_params"],
       [{ decision: "pick one" }, "invalid_params"],
+      [{ decision: { ...decision, title: "a\ud800b" } }, "invalid_params"],
+      [{ decision: { ...decision, options: [{ id: "x", label: "a\udc00" }] } }, "invalid_params"],
+      [{ decision: { ...decision, context: "a\u0000b" } }, "invalid_params"],
       [{ decision: { ...decision, title: "t".repeat(201) } }, "too_large"],
       [{ decision: { ...decision, context: "c".repeat(4097) } }, "too_large"],
       [{ decision: { ...decision, options: [{ id: "a", label: "a", effect: "e".repeat(281) }] } }, "too_large"],
@@ -200,6 +203,7 @@ brokerSuite("broker decisions", (start) => {
     expect(await refusal(answer(human, asked.id, { choice: "zz" }))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { choice: "Bad!" }, true))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { choice: "pg", body: 5 }, true))).toBe("invalid_params");
+    expect(await refusal(answer(human, asked.id, { choice: "pg", body: "a\ud800 note" }))).toBe("invalid_params");
     expect(await refusal(answer(human, plain.id, { choice: "pg" }))).toBe("invalid_params");
     expect(await refusal(human.request("send", { to: "local/a", kind: "message", reply_to: asked.id, choice: "pg", body: "x" }))).toBe("invalid_params");
     expect(await refusal(human.request("send", { to: "local/a", choice: "pg", body: "x" }))).toBe("invalid_params");
