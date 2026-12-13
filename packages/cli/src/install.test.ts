@@ -60,7 +60,8 @@ describe("swarm hooks install", () => {
     const file = join(project, ".claude", "settings.json")
     install({ harness: "claude", scope: "project", write: true })
     const created = JSON.parse(readFileSync(file, "utf8"))
-    expect(Object.keys(created.hooks)).toEqual(["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop", "SessionEnd"])
+    expect(Object.keys(created.hooks)).toEqual(["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SubagentStop", "SessionEnd", "PermissionRequest"])
+    expect(created.hooks.PermissionRequest).toEqual([{ hooks: [{ type: "command", command: "swarm hook claude", timeout: 600 }] }])
     expect(created.hooks.UserPromptSubmit).toEqual([{ hooks: [{ type: "command", command: "swarm hook claude", timeout: 10 }] }])
     expect(created.hooks.PostToolUse).toEqual([
       {
