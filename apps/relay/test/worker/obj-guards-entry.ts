@@ -4,6 +4,12 @@ import { OrgHub as Hub } from "../../src/hub/object";
 export { default } from "../../src/index";
 
 export class OrgHub extends Hub {
+  private elapsed = 0;
+
+  protected override reviewProbeNow(): number {
+    return Date.now() + this.elapsed;
+  }
+
   constructor(ctx: DurableObjectState, env: Env & { FAIL_FIRST_PROBE?: string }) {
     if (env.FAIL_FIRST_PROBE) {
       ctx.storage.sql.exec("CREATE TABLE probe_blocker (blocked INTEGER)");
@@ -15,6 +21,7 @@ export class OrgHub extends Hub {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const { sql } = this.ctx.storage;
+    if (url.searchParams.has("advance")) this.elapsed += 10 * 60_000;
     if (url.searchParams.has("unblock")) {
       const response = await super.fetch(request);
       sql.exec("DROP TABLE probe_blocker");

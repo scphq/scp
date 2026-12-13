@@ -23,6 +23,7 @@ export const HUB_TAG = "hub";
 export const DASH_TAG = "dash";
 const ORG_KEY = "hub:org";
 const JUDGE_KEY = "hub:judge";
+const REVIEW_PROBE_RETRY_MS = 10 * 60_000;
 const HANDLE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** the demo relay lifts capacity caps */
@@ -192,6 +193,7 @@ export class OrgHub extends DurableObject<Env> {
   private readonly deps: HubDeps;
   private readonly hub: RelayHub;
   private org: string | null = null;
+  private nextReviewProbe = -Infinity;
   /** the org's judge flag as stored, loaded once */
   private judgeOn: boolean | null = null;
   /** the flag the hub's judge is configured for */
@@ -267,8 +269,14 @@ export class OrgHub extends DurableObject<Env> {
     this.hub = new RelayHub(this.deps);
   }
 
+  protected reviewProbeNow(): number {
+    return Date.now();
+  }
+
   private init(user: string): void {
-    if (this.deps.reviews !== true) {
+    const now = this.reviewProbeNow();
+    if (this.deps.reviews !== true && now >= this.nextReviewProbe) {
+      this.nextReviewProbe = now + REVIEW_PROBE_RETRY_MS;
       if (supportsReviewGuards(this.ctx.storage)) this.hub.enableReviews();
       else this.deps.reviews = false;
     }

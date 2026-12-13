@@ -1,5 +1,5 @@
 import { HOP_FLOOR_MAX, parseLimits, RATE_DURATIONS, RATE_LIMITS, ROLLOUT_CLOSE, type RolloutNotice, wireLimits } from "@scp-dev/core"
-import { OBJ_LIMITS, type ObjCaller, type ObjLimits, type ObjTag, parseFrame } from "@scp-dev/core"
+import { OBJ_LIMITS, type ObjCaller, type ObjLimits, type ObjOutbox, type ObjTag, parseFrame } from "@scp-dev/core"
 import { MCP_PROTOCOLS, REMOTE_TOOLS, type ToolResult, ToolInputError, str as mcpString, text as mcpText, validHandle } from "@scp-dev/core"
 import { remoteTool, type McpCall } from "./mcp-tools"
 import {
@@ -523,11 +523,34 @@ function listFilters(params: Params): {
   }
 }
 
+/** A late write on the old core can follow a live write. Only reorder the numbered slots of each stream. */
+function mergeOutbox<T>(prior: T[], live: T[], position: (entry: T) => [string, unknown] | undefined): T[] {
+  if (!prior.length) return live
+  if (!live.length) return prior
+  const merged = prior.concat(live)
+  const streams = new Map<string, { index: number; seq: number; entry: T }[]>()
+  for (const [index, entry] of merged.entries()) {
+    const key = position(entry)
+    if (!key || typeof key[1] !== "number" || !Number.isSafeInteger(key[1])) continue
+    const [stream, seq] = key
+    const group = streams.get(stream) ?? []
+    group.push({ index, seq, entry })
+    streams.set(stream, group)
+  }
+  for (const group of streams.values()) {
+    const ordered = group.toSorted((a, b) => a.seq - b.seq)
+    group.forEach(({ index }, i) => {
+      merged[index] = ordered[i]!.entry
+    })
+  }
+  return merged
+}
+
 /** the hosted relay of one account: machines, bridges, direct clients, push and replay over a FederatedCore; pure, sockets are injected */
 export class RelayHub {
   private core: FederatedCore | null = null
   /** Review support changes only once. A call awaiting the directory or judge can still emit through its original core. */
-  private beforeReviews: FederatedCore | null = null
+  private beforeReviews: { core: FederatedCore; pending?: ObjOutbox } | null = null
   private account = ""
   private readonly now: () => number
   private readonly waiters = new Map<string, Set<() => void>>()
@@ -608,7 +631,7 @@ export class RelayHub {
   enableReviews(): void {
     if (this.core && this.deps.reviews === false) {
       const core = this.buildCore(this.account, true)
-      this.beforeReviews = this.core
+      this.beforeReviews = { core: this.core, pending: this.core.takeObjOutbox() }
       this.core = core
     }
     this.deps.reviews = true
@@ -2507,11 +2530,13 @@ export class RelayHub {
   private judgeGate(): JudgeGate | null {
     if (!this.judgeConfig) return null
     if (this.gate) return this.gate
-    const core = this.relay
+    const hub = this
     const { policy, options } = this.judgeConfig
     const gate = new JudgeGate({
       sql: this.deps.sql,
-      core,
+      get core() {
+        return hub.relay
+      },
       now: this.now,
       env: options.env,
       client: options.client,
@@ -2525,7 +2550,7 @@ export class RelayHub {
       log: (line) => this.deps.log?.("relay_judge", { account: this.account, line }),
       wake: (endpoint) => this.wake(endpoint),
       notice: (endpoint, text) => this.xnotice(endpoint, text),
-      within: (origin, fn) => core.within(origin.machine ?? null, fn),
+      within: (origin, fn) => this.relay.within(origin.machine ?? null, fn),
       expired: (id) => this.objHoldDropped(id),
     })
     gate.configure(policy)
@@ -2836,28 +2861,38 @@ export class RelayHub {
     else this.objRetryAt = null
   }
 
-  private objDrain(): boolean {
-    const core = this.relay
-    if (this.beforeReviews) {
-      const prior = this.beforeReviews.takeObjOutbox()
-      // biome-ignore-start lint/complexity/useLiteralKeys: the retry budget belongs to the exact outbox entry
-      const out = core["objOut"]
-      const failures = this.beforeReviews["objFailures"]
-      const live = core["objFailures"]
-      // biome-ignore-end lint/complexity/useLiteralKeys: the retry budget belongs to the exact outbox entry
-      for (const queue of [prior.deliveries, prior.events, prior.chats]) {
+  private collectObjOutbox(core: FederatedCore): void {
+    const previous = this.beforeReviews
+    if (!previous) return
+    const prior = previous.core.takeObjOutbox()
+    // biome-ignore-start lint/complexity/useLiteralKeys: only the live core may retry an entry, with its original budget
+    const out = core["objOut"]
+    const failures = previous.core["objFailures"]
+    const liveFailures = core["objFailures"]
+    // biome-ignore-end lint/complexity/useLiteralKeys: only the live core may retry an entry, with its original budget
+    if (previous.pending) {
+      const { deliveries, events, chats } = previous.pending
+      for (const queue of [deliveries, events, chats]) {
         for (const entry of queue) {
           const failure = failures.get(entry)
-          if (failure) {
-            live.set(entry, failure)
-            failures.delete(entry)
-          }
+          if (!failure) continue
+          liveFailures.set(entry, failure)
+          failures.delete(entry)
         }
       }
-      if (prior.deliveries.length) out.deliveries = prior.deliveries.concat(out.deliveries)
-      if (prior.events.length) out.events = prior.events.concat(out.events)
-      if (prior.chats.length) out.chats = prior.chats.concat(out.chats)
+      prior.deliveries = deliveries.concat(prior.deliveries)
+      prior.events = events.concat(prior.events)
+      prior.chats = chats.concat(prior.chats)
+      delete previous.pending
     }
+    out.deliveries = mergeOutbox(prior.deliveries, out.deliveries, (d) => ["deliveries", d.seqs[0]])
+    out.events = mergeOutbox(prior.events, out.events, (e) => [e.space, e.seq])
+    out.chats = mergeOutbox(prior.chats, out.chats, (c) => ("message" in c ? [c.message.chat, c.message.message.seq] : undefined))
+  }
+
+  private objDrain(): boolean {
+    const core = this.relay
+    this.collectObjOutbox(core)
     return core.flushObjOutbox(
       {
         deliveries: (d) => {

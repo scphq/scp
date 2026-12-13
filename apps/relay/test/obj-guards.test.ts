@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, mock, test } from "bun:test";
+import { expect, mock, setSystemTime, test } from "bun:test";
 import { join } from "node:path";
 import { startRelay } from "./harness";
 import { reviewObject, reviewPolicy, seedReviewMembers } from "./review-fixture";
@@ -27,10 +27,8 @@ test("the hosted guard probe recovers after inspection fails or rollback leaves 
       transactionSync: (run: () => unknown) => (rollback ? db.transaction(run)() : run()),
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
-          if (query.includes("sqlite_master") && query.includes("obj_review_probe")) {
-            probes++;
-            if (fail) throw new Error("inspection failed");
-          }
+          if (query.startsWith("DROP TABLE IF EXISTS obj_review_probe")) probes++;
+          if (fail && query.includes("sqlite_master") && query.includes("obj_review_probe")) throw new Error("inspection failed");
           const rows = db.query(query).all(...args);
           return { toArray: () => rows };
         },
@@ -44,27 +42,37 @@ test("the hosted guard probe recovers after inspection fails or rollback leaves 
     return ((await response.json()) as { capabilities: string[] }).capabilities;
   };
   try {
+    const start = Date.now();
+    const interval = 10 * 60_000;
+    setSystemTime(start);
     expect(await bootstrap(instance())).toContain("objectives.reviews");
     db.run("INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)");
     const guards = () => db.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'obj_review_guard_v1_*'").all();
     fail = true;
     const hub = instance();
     expect(await bootstrap(hub)).not.toContain("objectives.reviews");
+    expect(probes).toBe(2);
+    setSystemTime(start + interval - 1);
     expect(await bootstrap(hub)).not.toContain("objectives.reviews");
+    expect(probes).toBe(2);
     expect(guards()).toHaveLength(0);
     fail = false;
     rollback = false;
+    setSystemTime(start + interval);
     expect(await bootstrap(hub)).not.toContain("objectives.reviews");
     const probe = () => db.query("SELECT name FROM sqlite_master WHERE name GLOB 'obj_review_probe*' ORDER BY name").all();
     expect(probe()).toEqual([{ name: "obj_review_probe" }, { name: "obj_review_probe_write" }]);
     rollback = true;
+    setSystemTime(start + 2 * interval);
     expect(await bootstrap(hub)).toContain("objectives.reviews");
     expect(probe()).toEqual([]);
     expect(guards()).toHaveLength(3);
     const checked = probes;
+    setSystemTime(start + 3 * interval);
     expect(await bootstrap(hub)).toContain("objectives.reviews");
     expect(probes).toBe(checked);
   } finally {
+    setSystemTime();
     db.close();
   }
 });
@@ -80,7 +88,8 @@ test("the same Durable Object recovers after the first review guard probe fails"
       return ((await response.json()) as { capabilities: string[] }).capabilities;
     };
     expect(await bootstrap("?unblock")).not.toContain("objectives.reviews");
-    expect(await bootstrap()).toContain("objectives.reviews");
+    expect(await bootstrap()).not.toContain("objectives.reviews");
+    expect(await bootstrap("?advance")).toContain("objectives.reviews");
     const check = await hub.fetch("https://hub.internal/test/guards");
     expect(((await check.json()) as { guards: unknown[] }).guards).toHaveLength(3);
     expect(await rpc("obj_space_create", { slug: "work", key: "W" })).toHaveProperty("result");

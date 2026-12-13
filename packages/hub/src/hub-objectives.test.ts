@@ -226,6 +226,52 @@ test("review recovery keeps dashboard retries and suppresses already published t
   expect(frames.map(({ frame }) => frame.chat)).toEqual(["published", "retry", "queued"])
 })
 
+test("review recovery orders events independently in interleaved spaces", async () => {
+  const { hub, frames, core, owner, create } = publications({ reviews: false })
+  const one = await create("one")
+  const two = await create("two")
+  const write = (target: typeof core, space: string) =>
+    target.objCallAs({ principal: owner.member, kind: "member", steward: true }, "obj_create", { space, kind: "issue", title: space })
+  write(core, "one")
+  hub.enableReviews()
+  // biome-ignore lint/complexity/useLiteralKeys: queue both cores before flushing
+  const live = hub["relay"]
+  write(live, "one")
+  write(live, "two")
+  write(core, "one")
+  write(core, "two")
+  hub.objFlush()
+  expect(frames.map(({ frame }) => [frame.space, frame.seq])).toEqual([
+    [one.event.space, one.seq + 1],
+    [one.event.space, one.seq + 2],
+    [two.event.space, two.seq + 1],
+    [one.event.space, one.seq + 3],
+    [two.event.space, two.seq + 2],
+  ])
+})
+
+test("review recovery orders turns per chat and keeps unsequenced messages in place", () => {
+  const { hub, frames, chat, owner } = publications({ reviews: false })
+  chat("left", { seq: 1 })
+  hub.enableReviews()
+  // biome-ignore lint/complexity/useLiteralKeys: queue turns on both sides of the core switch
+  const live = hub["relay"]["objHost"]()
+  live.chatMessage({ chat: "left", owner: owner.member, space: "one", message: { seq: 2 } })
+  chat("right", { seq: 1 })
+  chat("left", { text: "first" })
+  chat("left", { seq: 3 })
+  chat("left", { text: "second" })
+  hub.objFlush()
+  expect(frames.map(({ frame }) => [frame.chat, frame.message])).toEqual([
+    ["left", { seq: 1 }],
+    ["right", { seq: 1 }],
+    ["left", { text: "first" }],
+    ["left", { seq: 2 }],
+    ["left", { text: "second" }],
+    ["left", { seq: 3 }],
+  ])
+})
+
 test("a dashboard failure retries only failed frames ahead of new callbacks", async () => {
   const { hub, frames, host, deps, create, chat, clock } = publications()
   const first = await create("one")
@@ -1421,27 +1467,26 @@ test("review recovery delivers each assignment and event once when the directory
   link.frames.length = 0
   deps.objDirectory = () => pending.promise
   const bootstrap = hub.objBootstrap(owner)
-  const create = (title: string, listed: boolean) =>
-    hub.objCall(
-      { principal: owner.member, kind: "member", steward: true },
-      "obj_create",
-      { space: "scp", kind: "issue", title, agent: "ada/laptop/impl" },
-      owner.member,
-      listed,
-    ) as Promise<{ id: string }>
+  const caller = { principal: owner.member, kind: "member" as const, steward: true }
+  const params = (title: string) => ({ space: "scp", kind: "issue", title, agent: "ada/laptop/impl" })
+  const create = (title: string, listed: boolean) => hub.objCall(caller, "obj_create", params(title), owner.member, listed) as Promise<{ id: string }>
   const first = await create("first", true)
   const second = await create("second", true)
   const waiting = create("waiting", false)
+  // biome-ignore lint/complexity/useLiteralKeys: resume a write before the directory releases both outboxes
+  const prior = hub["relay"]
   hub.enableReviews()
   const live = await create("live", true)
+  const late = prior.objCallAs(caller, "obj_create", params("late")) as { id: string }
   expect(frames).toEqual([])
   expect(link.pushes("deliver")).toEqual([])
   pending.resolve(members)
   expect((await bootstrap).capabilities).toContain("objectives.reviews")
   const last = await waiting
   hub.objFlush()
-  const ids = [first.id, second.id, live.id, last.id]
-  expect(link.pushes("deliver").map((d) => d.message.obj.item)).toEqual(ids)
+  const ids = [first.id, second.id, live.id, late.id, last.id]
+  const seqs = frames.map(({ frame }) => Number(frame.seq))
+  expect(seqs).toEqual(seqs.toSorted((a, b) => a - b))
   const events = frames.map(({ frame }) => frame.event as { item: string; type: string })
   expect(events.map((e) => [e.item, e.type])).toEqual(
     ids.flatMap((id) => [
@@ -1449,6 +1494,7 @@ test("review recovery delivers each assignment and event once when the directory
       [id, "assigned"],
     ]),
   )
+  expect(link.pushes("deliver").map((d) => d.message.obj.item)).toEqual(ids)
 })
 
 test("review recovery publishes a chat turn that finishes judging after an empty flush", async () => {
