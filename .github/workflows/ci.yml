@@ -84,6 +84,9 @@ jobs:
       - name: Check the native setup goldens
         run: bun scripts/setup-goldens.ts --check
 
+      - name: Check the native broker schema fixtures
+        run: bun crates/scp-broker/tests/fixtures/ts-schema.ts --check
+
       - name: Type check
         run: bun run typecheck
 

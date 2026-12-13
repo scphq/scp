@@ -130,6 +130,7 @@ mod activity;
 mod bridge;
 mod client;
 mod dashboard;
+mod grants;
 mod guards;
 mod hello;
 mod judge;
@@ -164,6 +165,7 @@ struct Connection {
     role: String,
     machine: String,
     binding: Option<String>,
+    grant_maps: bool,
     chat_sync: bool,
     endpoint: String,
     watching: bool,
@@ -314,6 +316,9 @@ impl AccountHub {
         }
         if conn.role.is_empty() {
             return Err(Error::new("unauthorized", "call hello first"));
+        }
+        if method == "bridge_grant_map" && conn.role != "bridge" {
+            return Err(Error::new("method_not_found", "no method bridge_grant_map"));
         }
         let request = obj::Request {
             key: request,
