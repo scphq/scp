@@ -1896,6 +1896,13 @@ async fn a_request_past_the_tree_rate_pauses_the_tree_and_tells_the_human() {
 #[tokio::test]
 async fn routed_messages_stay_with_the_sending_tree() {
     check_sending_tree("sqlite::memory:").await;
+    with_postgres(|url| async move { check_sending_tree(&url).await }).await;
+}
+
+async fn with_postgres<F>(check: impl FnOnce(String) -> F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let Ok(url) = std::env::var("SCP_RELAY_TEST_PG") else {
         return;
     };
@@ -1904,15 +1911,14 @@ async fn routed_messages_stay_with_the_sending_tree() {
         .connect(&url)
         .await
         .unwrap();
-    let name = format!("scp_tree_{:016x}", rand::random::<u64>());
+    let name = format!("scp_obj_{:016x}", rand::random::<u64>());
     let mut url = reqwest::Url::parse(&url).unwrap();
     url.set_path(&name);
     sqlx::query(&format!("CREATE DATABASE {name}"))
         .execute(&admin)
         .await
         .unwrap();
-    let task = tokio::spawn(async move { check_sending_tree(url.as_str()).await });
-    let result = task.await;
+    let result = tokio::spawn(check(url.to_string())).await;
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .execute(&admin)
         .await
@@ -3307,6 +3313,64 @@ async fn chat_item(hub: &Hub, a: &scp_relay_store::Account, owner: &ObjMember) -
     )
     .await
     .unwrap()
+}
+
+#[test]
+fn maintenance_expires_asks_after_idle_purge_with_objectives_disabled() {
+    deep(async {
+        let dir = std::env::temp_dir().join(&crate::random("scp-obj-sweep-")[..40]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("relay.db").display());
+        check_objectives_sweep(&url).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        with_postgres(|url| async move { check_objectives_sweep(&url).await }).await;
+    });
+}
+
+async fn check_objectives_sweep(url: &str) {
+    let (hub, g) = fixture_at(url, crate::http::Limits::default(), None).await;
+    let a = account(&hub, &g).await;
+    call(
+        &hub,
+        &a,
+        &member("member", Role::Owner, false),
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await
+    .unwrap();
+    let db = hub.objectives.open(&a.id).await.unwrap().unwrap();
+    db.all(
+        "INSERT INTO obj_asks (message, item, comment, asker, target, created_at, expires_at)
+         VALUES ('expired', 'item', 'comment', 'member', 'agent', 0, 1)",
+        &[],
+    )
+    .await
+    .unwrap();
+    drop(db);
+    let store = hub.store.clone();
+    drop(hub);
+
+    crate::admin::account(store.as_ref(), "empty").await.unwrap();
+    let off =
+        Hub::new(store.clone(), crate::http::Limits::default()).with_objectives(ObjBackend::Off);
+    store
+        .put_state(&a.id, "idle_since", Some("0"))
+        .await
+        .unwrap();
+    off.maintain_once(None).await;
+    drop(off);
+    assert!(store.hub_accounts().await.unwrap().is_empty());
+
+    let back =
+        Hub::new(store, crate::http::Limits::default()).with_objectives(ObjBackend::beside(url));
+    back.maintain_once(None).await;
+    let db = back.objectives.open(&a.id).await.unwrap().unwrap();
+    let asks = db.all("SELECT message FROM obj_asks", &[]).await.unwrap();
+    let spaces = db.all("SELECT id FROM obj_spaces", &[]).await.unwrap();
+    assert!(asks.is_empty());
+    assert_eq!(spaces.len(), 1);
+    assert_eq!(back.accounts.lock().await.len(), 1);
 }
 
 #[test]

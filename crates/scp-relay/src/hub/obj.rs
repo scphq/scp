@@ -10,7 +10,8 @@ use scp_objectives::engine::{
 use scp_objectives::sql_args;
 use scp_objectives::store::{PostgresObjStore, SqliteObjStore};
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
-use scp_relay_store::{Delivery, Machine, Message as StoredMessage, NewDelivery, PairEvent};
+use scp_relay_store::{Account, Delivery, Machine, Message as StoredMessage, NewDelivery, PairEvent};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use validation::pattern;
 
@@ -115,6 +116,59 @@ impl ObjStores {
 
     pub(super) fn schema(account_id: &str) -> String {
         format!("obj_{}", store_name(account_id))
+    }
+
+    /// Store names can be digests. Resolve only those missing from the hub's sweep.
+    pub(super) async fn extend_accounts(
+        &self,
+        store: &dyn RelayStore,
+        accounts: &mut Vec<Account>,
+    ) -> std::result::Result<(), RelayError> {
+        let mut names = HashSet::new();
+        match &self.backend {
+            ObjBackend::Off | ObjBackend::Memory => return Ok(()),
+            ObjBackend::Sqlite(dir) => {
+                let mut entries = match tokio::fs::read_dir(dir).await {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(storage(e)),
+                };
+                while let Some(entry) = entries.next_entry().await.map_err(storage)? {
+                    let file = entry.file_name();
+                    if let Some(name) = file.to_str().and_then(|s| s.strip_suffix(".db")) {
+                        names.insert(name.to_owned());
+                    }
+                }
+            }
+            ObjBackend::Postgres(url) => {
+                names.extend(
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT substr(schema_name, 5) FROM information_schema.schemata
+                         WHERE left(schema_name, 4) = 'obj_'",
+                    )
+                    .fetch_all(self.admin(url).await?)
+                    .await
+                    .map_err(storage)?,
+                );
+            }
+        }
+        for account in accounts.iter() {
+            if names.is_empty() {
+                return Ok(());
+            }
+            names.remove(&store_name(&account.id));
+        }
+        if !names.is_empty() {
+            accounts.extend(
+                store
+                    .accounts()
+                    .await
+                    .map_err(storage)?
+                    .into_iter()
+                    .filter(|a| names.contains(&store_name(&a.id))),
+            );
+        }
+        Ok(())
     }
 
     /// Whether an account ever kept objectives, without creating its store.

@@ -921,7 +921,15 @@ impl Hub {
         let mut full = swept.is_none_or(|at| now.saturating_sub(at) >= SWEEP_MS);
         if full {
             match self.store.hub_accounts().await {
-                Ok(accounts) => {
+                Ok(mut accounts) => {
+                    if self
+                        .objectives
+                        .extend_accounts(self.store.as_ref(), &mut accounts)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("objectives account sweep unavailable");
+                    }
                     for account in accounts {
                         self.account_by_id(&account.id, &account.handle).await;
                     }

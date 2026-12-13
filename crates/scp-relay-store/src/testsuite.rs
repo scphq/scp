@@ -33,6 +33,8 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     );
     assert_eq!(s.account("alpha").await.unwrap(), Some(a.clone()));
     assert!(s.account("absent").await.unwrap().is_none());
+    let accounts = s.accounts().await.unwrap();
+    assert!(accounts.contains(&a) && accounts.contains(&b));
     credential_counts_suite(s.clone()).await;
     contacts_suite(s.clone()).await;
     topics_suite(s.clone()).await;

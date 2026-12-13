@@ -396,6 +396,8 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn create_account(&self, account: Account) -> Result<Account>;
     /// Read an account by handle, returning None when absent.
     async fn account(&self, handle: &str) -> Result<Option<Account>>;
+    /// All host accounts, including those without hub data, in no particular order.
+    async fn accounts(&self) -> Result<Vec<Account>>;
     /// Accounts with persisted machine wake state, for resuming maintenance.
     async fn wake_accounts(&self) -> Result<Vec<Account>>;
     /// Accounts holding any hub data (endpoints, machines, tombstones, messages, state
