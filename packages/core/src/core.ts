@@ -2745,7 +2745,7 @@ export class RelayCore {
     this.mergeBlocks(tool.id, hook.id, graph.movePause)
     this.sql.all(`UPDATE aliases SET endpoint = ? WHERE endpoint = ?`, hook.id, tool.id)
     this.sql.all(`INSERT INTO aliases (handle, endpoint, created_at) VALUES (?, ?, ?)`, tool.handle, hook.id, this.now())
-    this.transferIdentity(hook, tool)
+    this.objectives.transferSession(() => this.transferIdentity(hook, tool))
     this.sql.all(
       `UPDATE endpoints SET parent_ep = NULL, parent_addr = NULL, link_under = NULL, linked = NULL, tree = NULL, depth = 0,
        process = NULL, surface = NULL, hook_seen = NULL, wake = NULL, waker_left = NULL, peek = NULL, connections = 0, wakers = 0 WHERE id = ?`,
@@ -2771,6 +2771,10 @@ export class RelayCore {
       tool.status_state,
       hook.id,
     )
+    if (this.objHome() === "local") {
+      for (const event of this.objectives.principalContinued(tool.id, hook.id)) this.objOut.events.push(event)
+      this.objIdentityChanged([tool.id, ...graph.depths.keys()])
+    }
     this.audit("merge", hook.id, null, { from, to, reason: "session" })
     const was = attempt.before.find((row) => row.id === hook.id)?.handle
     return { retired: tool.id, from, survivor: hook.id, session: key, ...(was && was !== hook.handle ? { survivorWas: was } : {}) }

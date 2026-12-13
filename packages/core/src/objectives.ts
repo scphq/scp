@@ -863,6 +863,7 @@ export class Objectives {
   private draining = false
   private reconciledRevision?: number
   private reviewRequired = false
+  private transferringSession = false
 
   constructor(
     private readonly sql: Sql,
@@ -1631,15 +1632,7 @@ export class Objectives {
         this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, 1) ON CONFLICT(space) DO UPDATE SET generation = generation + 1", space.id)
         this.reconcileRounds(ctx, { space: space.id })
       }
-      this.event(
-        ctx,
-        space,
-        null,
-        "space",
-        { review: { from: before, to: review }, reason: { from: null, to: reason } },
-        { type: "space", id: space.id },
-        this.policySummary("changed review policy", before.mode === "none" && review.mode === "required"),
-      )
+      this.policyEvent(ctx, space, before, review, reason)
       return this.spaceView(this.spaceById(space.id)!, role, true)
     }
     const changes: Record<string, { from: unknown; to: unknown }> = {}
@@ -1874,6 +1867,18 @@ export class Objectives {
     return enabled && this.host.home() === "local" ? `${summary}. Independent review needs a second human account.` : summary
   }
 
+  private policyEvent(ctx: Ctx, space: Space, before: ObjReviewPolicy, review: ObjReviewPolicy, reason: string): void {
+    this.event(
+      ctx,
+      space,
+      null,
+      "space",
+      { review: { from: before, to: review }, reason: { from: null, to: reason } },
+      { type: "space", id: space.id },
+      this.policySummary("changed review policy", before.mode === "none" && review.mode === "required"),
+    )
+  }
+
   private reviewAdmin(ctx: Ctx, role: ObjRole): void {
     if (!this.reviewsEnabled) throw new RelayError("invalid_params", "review is not supported here")
     this.reviewActor(ctx)
@@ -2012,12 +2017,15 @@ export class Objectives {
     return spaces
   }
 
-  private reconcileRounds(ctx: Ctx, scope?: { space: string } | { endpoints: string[]; binding: string | undefined }): void {
+  private reconcileRounds(ctx: Ctx, scope?: { space: string } | { continued: string } | { endpoints: string[]; binding: string | undefined }): void {
     const args: SqlValue[] = []
     let filter = ""
     if (scope && "space" in scope) {
       filter = "AND space = ?"
       args.push(scope.space)
+    } else if (scope && "continued" in scope) {
+      filter = "AND (reviewer = ? OR requested_by = ? OR item IN (SELECT id FROM obj_items WHERE last_agent = ?))"
+      args.push(scope.continued, scope.continued, scope.continued)
     } else if (scope) {
       const { endpoints, binding } = scope
       filter = `AND item IN (
@@ -2083,12 +2091,50 @@ export class Objectives {
     this.emit(ctx)
   }
 
+  /** Retirement during a heal is provisional until the host has moved the session's references. */
+  transferSession(transfer: () => void): void {
+    this.transferringSession = true
+    try {
+      transfer()
+    } finally {
+      this.transferringSession = false
+    }
+  }
+
+  /** Runs in the heal transaction, after release and before the final placement check. */
+  principalContinued(retired: string, survivor: string): Ctx["events"] {
+    this.sql.all("UPDATE obj_items SET last_agent = ? WHERE last_agent = ?", survivor, retired)
+    if (!one(this.sql, "SELECT 1 FROM obj_review_policy WHERE space = ''")) return []
+    const ctx: Ctx = { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: true }
+    for (const column of ["reviewer", "requested_by"]) {
+      this.sql.all(
+        `UPDATE obj_reviews SET ${column} = ? WHERE ${column} = ? AND used_version IS NULL AND state IN ('requested', 'approved')`,
+        survivor,
+        retired,
+      )
+    }
+    const changed = this.sql.all<SpaceRow>(
+      `UPDATE obj_spaces SET settings = json_set(settings, '$.review.default_reviewer', ?)
+       WHERE CASE WHEN json_valid(settings) THEN json_extract(settings, '$.review.default_reviewer') END = ? RETURNING *`,
+      survivor,
+      retired,
+    )
+    for (const row of changed) {
+      const space = this.load(row)
+      const review = space.set.review!
+      const before = { ...review, default_reviewer: retired }
+      this.policyEvent(ctx, space, before, review, "the default reviewer's session continued under another endpoint")
+    }
+    this.reconcileRounds(ctx, { continued: survivor })
+    return ctx.events
+  }
+
   /** runs inside the identity transaction. The host enlists the returned events in its outbox. */
   identityChanged(endpoints: string[], binding?: string): Ctx["events"] {
     if (!this.reviewsEnabled || !endpoints.length) return []
     const revision = this.host.identityRevision?.() ?? 0
     const ctx: Ctx = { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: true }
-    if (one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1")) {
+    if (!this.transferringSession && one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1")) {
       const below = this.host.descendants?.(endpoints)
       this.reconcileRounds(ctx, below ? { endpoints: [...endpoints, ...below], binding } : undefined)
     }
