@@ -20,7 +20,9 @@ import {
 import {
   HUB_LIMITS,
   type HubGrant,
+  type HubDeps,
   type HubLimits,
+  type HubRole,
   type HubSocket,
   type HubWakeOptions,
   isoWeek,
@@ -33,6 +35,7 @@ import {
   weekStart,
 } from "@scp-dev/hub";
 import type { ServerWebSocket } from "bun";
+import { type ReviewFixture, seedReviewFixture } from "./objectives/review-fixtures";
 import type { ContactOp, ContactOptions, MintOptions } from "./targets";
 
 // Admin requests use a random per-target secret in SCP_CONFORMANCE_ADMIN.
@@ -85,6 +88,7 @@ credentials.exec(
 if (!(credentials.query("PRAGMA table_info(tokens)").all() as { name: string }[]).some((c) => c.name === "created_at"))
   credentials.exec("ALTER TABLE tokens ADD COLUMN created_at INTEGER");
 credentials.exec(`CREATE TABLE IF NOT EXISTS contacts (account TEXT, peer TEXT, state TEXT, config TEXT, PRIMARY KEY (account, peer));
+CREATE TABLE IF NOT EXISTS members (account TEXT, member TEXT, role TEXT, since INTEGER, PRIMARY KEY (account, member));
 CREATE TABLE IF NOT EXISTS contact_invites (account TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS judge (account TEXT PRIMARY KEY, enabled INTEGER);
 CREATE TABLE IF NOT EXISTS devices (hash TEXT PRIMARY KEY, user_code TEXT UNIQUE, label TEXT, expires_at INTEGER, last_poll_at INTEGER, state TEXT, account TEXT, member TEXT)`);
@@ -185,12 +189,13 @@ type Token = {
   member: string;
   device: number;
   name: string;
-  role: "owner" | "member";
+  role: HubRole;
   revoked: number;
   expires_at: number | null;
 };
 type Account = { db: Database; hub: RelayHub; sockets: Map<ServerWebSocket<Data>, HubSocket> };
-type Data = { account: string; grant: HubGrant; socket?: HubSocket; dashboard?: boolean; unsubscribe?: () => void };
+type Data = { account: string; grant: HubGrant; socket?: HubSocket; dashboard?: boolean; objectives?: boolean; unsubscribe?: () => void };
+const objectiveListeners = new Map<string, Set<NonNullable<HubDeps["objDashboard"]>>>();
 const dashboardListeners = new Map<string, Set<(event: unknown) => void>>();
 function subscribe(name: string, listener: (event: unknown) => void) {
   let listeners = dashboardListeners.get(name);
@@ -240,9 +245,17 @@ function account(name: string): Account {
     ...(values["no-topics"] ? { topics: false } : {}),
     wake,
     objDirectory: () =>
-      credentials
-        .query("SELECT member AS id, member AS name, role FROM tokens WHERE account = ? AND member IS NOT NULL GROUP BY member ORDER BY MIN(rowid)")
-        .all(name) as { id: string; name: string; role: "owner" | "member" }[],
+      credentials.query("SELECT member AS id, member AS name, role, since FROM members WHERE account = ? AND role IS NOT NULL ORDER BY rowid").all(name) as {
+        id: string;
+        name: string;
+        role: HubRole;
+        since: number;
+      }[],
+    objDashboard: (...args) => {
+      let sent = false;
+      for (const listener of objectiveListeners.get(name) ?? []) if (listener(...args)) sent = true;
+      return sent;
+    },
     dashboard: (event) => {
       for (const listener of dashboardListeners.get(name) ?? []) listener(event);
     },
@@ -272,7 +285,11 @@ function authenticate(request: Request): Token | Response {
   if (!token) return Response.json({ error: "invalid" }, { status: 401 });
   if (token.revoked) return Response.json({ error: "revoked" }, { status: 401 });
   if (token.expires_at !== null && token.expires_at <= Date.now()) return Response.json({ error: "expired" }, { status: 401 });
-  return token;
+  const membership = credentials.query("SELECT role FROM members WHERE account = ? AND member = ?").get(token.account, token.member) as {
+    role: HubRole | null;
+  };
+  if (!membership?.role) return Response.json({ error: "unauthorized" }, { status: 401 });
+  return { ...token, role: membership.role };
 }
 function grant(token: Token): HubGrant {
   return {
@@ -288,6 +305,7 @@ function grant(token: Token): HubGrant {
 function mint(account: string, member: string, opts: MintOptions) {
   const first = credentials.query("SELECT member FROM tokens WHERE account = ? ORDER BY rowid LIMIT 1").get(account) as { member: string } | null;
   const role = !first || first.member === member ? "owner" : "member";
+  credentials.query("INSERT OR IGNORE INTO members VALUES (?, ?, ?, ?)").run(account, member, role, Date.now());
   const id = crypto.randomUUID();
   const token = `${opts.device ? "scp_d_" : "scp_t_"}${crypto.randomUUID().replaceAll("-", "")}`;
   credentials
@@ -457,7 +475,7 @@ const server = Bun.serve<Data>({
       const state = account(token.account);
       if (judging) return judgeRoute(request, path, token, state, json);
       if (path.endsWith("/session")) {
-        const members = credentials.query("SELECT DISTINCT member AS id, member AS name FROM tokens WHERE account = ?").all(token.account);
+        const members = credentials.query("SELECT member AS id, member AS name FROM members WHERE account = ? AND role IS NOT NULL").all(token.account);
         const counts = credentials
           .query("SELECT device, COUNT(*) AS n FROM tokens WHERE account = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?) GROUP BY device")
           .all(token.account, Date.now()) as { device: number; n: number }[];
@@ -480,7 +498,13 @@ const server = Bun.serve<Data>({
         return json(state.hub.graph(Number.isFinite(number) ? Math.min(60, Math.max(1, Math.floor(number))) : 15, { historic }));
       }
       if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
-        if (srv.upgrade(request, { headers, data: { account: token.account, grant: grant(token), dashboard: true } })) return;
+        if (
+          srv.upgrade(request, {
+            headers,
+            data: { account: token.account, grant: grant(token), dashboard: true, objectives: query.get("obj") === "1" && !!token.device },
+          })
+        )
+          return;
         return json({ error: "invalid_request" }, 400);
       }
       headers.set("content-type", "text/event-stream");
@@ -520,7 +544,17 @@ const server = Bun.serve<Data>({
       if (request.headers.get("authorization") !== `Bearer ${process.env.SCP_CONFORMANCE_ADMIN}`)
         return Response.json({ error: "unauthorized" }, { status: 401 });
       const body = (await request.json()) as MintOptions &
-        ContactOptions & { action: string; op: ContactOp; account: string; peer: string; member: string; credentialId: string; userCode: string };
+        ContactOptions & {
+          fixture: ReviewFixture;
+          role: HubRole | null;
+          action: string;
+          op: ContactOp;
+          account: string;
+          peer: string;
+          member: string;
+          credentialId: string;
+          userCode: string;
+        };
       if (body.action === "revoke") {
         credentials.query("UPDATE tokens SET revoked = 1 WHERE id = ?").run(body.credentialId);
         const owner = credentials.query("SELECT account FROM tokens WHERE id = ?").get(body.credentialId) as { account: string } | null;
@@ -553,6 +587,16 @@ const server = Bun.serve<Data>({
       }
       if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(body.account) || RESERVED_ACCOUNTS.includes(body.account))
         return Response.json({ error: "invalid" }, { status: 400 });
+      if (body.action === "membership") {
+        const updated = credentials
+          .query("UPDATE members SET since = CASE WHEN role IS NULL THEN MAX(since + 1, ?) ELSE since END, role = ? WHERE account = ? AND member = ?")
+          .run(Date.now(), body.role, body.account, body.member);
+        return Response.json({ ok: !!updated.changes }, { status: updated.changes ? 200 : 404 });
+      }
+      if (body.action === "seed-review") {
+        const seeded = seedReviewFixture(account(body.account).db, body.fixture);
+        return Response.json({ ok: !!seeded.changes }, { status: seeded.changes ? 200 : 404 });
+      }
       return Response.json(mint(body.account, body.member, body));
     }
     if (["/v1/device/code", "/v1/device/token"].includes(path) && request.method === "POST") {
@@ -654,12 +698,26 @@ const server = Bun.serve<Data>({
       if (ws.data.dashboard) {
         ws.send(JSON.stringify({ type: "hello", at: new Date().toISOString() }));
         const unsubscribe = subscribe(ws.data.account, (event) => ws.send(JSON.stringify(event)));
+        const { account, grant } = ws.data;
+        const listener: NonNullable<HubDeps["objDashboard"]> = (frame, sees, render) => {
+          const member = credentials.query("SELECT role FROM members WHERE account = ? AND member = ?").get(account, grant.actorId) as { role: HubRole | null };
+          if (!member?.role) return false;
+          const reader = { member: `mb_${grant.actorId}`, role: member.role };
+          if (!sees(reader)) return false;
+          ws.send(JSON.stringify(render ? render(reader) : frame));
+          return true;
+        };
+        if (ws.data.objectives) {
+          if (!objectiveListeners.has(account)) objectiveListeners.set(account, new Set());
+          objectiveListeners.get(account)!.add(listener);
+        }
         const timer = setInterval(() => {
           const token = credentials.query("SELECT * FROM tokens WHERE id = ?").get(ws.data.grant.tokenId) as Token | null;
           if (!token || token.revoked || (token.expires_at !== null && token.expires_at <= Date.now())) ws.close(4003, "unauthorized");
         }, limits.revalidateMs ?? 300000);
         ws.data.unsubscribe = () => {
           unsubscribe();
+          objectiveListeners.get(account)?.delete(listener);
           clearInterval(timer);
         };
         return;

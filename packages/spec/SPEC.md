@@ -3207,11 +3207,11 @@ The portable objectives suite (`packages/conformance/src/objectives/portable.tes
 - The hub suites cover forwarding across a bridge.
 - `packages/conformance/src/broker/objectives-host-write.test.ts` and `packages/conformance/src/objectives-hub-host-write.test.ts` check that a host enlists the engine's messages and frames in its own transaction: with `SCP_TEST_HOOKS=1` and `SCP_TEST_HOST_WRITE_FAILS=<marker>` (a host reads its test hooks only while `SCP_TEST_HOOKS=1`), the host's write fails after the engine's work for a change whose result holds the marker, and no message or frame of that change may escape.
 
-**Independent review (21.13).** `packages/conformance/src/objectives/review.test.ts` checks the local broker over RPC as one human. This target lists `objectives.reviews`. Run the cases only where the part is advertised, each with a fresh space.
+**Independent review (21.13).** `packages/conformance/src/objectives/review.test.ts` runs S01 through S13 as one human, with fresh spaces on each selected home that lists `objectives.reviews`. It shares `SCP_OBJ_TARGETS` with the portable suite above. The default is `broker,broker-provider,provider`. The two broker forms accept a broker engine after a colon. Use `url` or `provider-url` with the corresponding settings above to select an external target. The runner reads broker hello, provider capabilities or server bootstrap. It checks optional context and cycles where available. On a home without the part it checks that the review methods, options, filters and policy are refused.
 
 | Case | Assertions |
 | --- | --- |
-| S01 | Missing and explicit `none` allow Done. Legacy reads omit review fields. Opt-in shows no round. |
+| S01 | Missing policy and explicit `none` allow Done. Legacy reads omit review fields. Opt-in shows no round. |
 | S02 | Create each class, resolve `me` once, preserve and clear the default. Refuse malformed policies and unknown or ineligible defaults. |
 | S03 | Require a reason and a standalone policy write. Check actor, before, after and reason once across replay. Disable and close. |
 | S04 | Refuse self by id and `me` and refuse an admin bypass. Leave no round, contributor disclosure, assignment or notification. |
@@ -3224,3 +3224,26 @@ The portable objectives suite (`packages/conformance/src/objectives/portable.tes
 | S11 | Check batch references, failing op, reason and rollback of item, comment and events. Check mirror ownership and sync fields. |
 | S12 | Check both digests, exact text and URL order, link lifetime and heads. Administrative edits, no-ops and PR checks keep the digest. |
 | S13 | With review off, check direct child additions, moves, restoration, reopening, combined changes and rollback. Progress, removal and grandchildren leave the digest alone. |
+
+`packages/conformance/src/objectives/review-multi.test.ts` provisions separate members, devices and agents in a fresh account per scenario. `SCP_OBJ_REVIEW_TARGETS` selects a comma-separated list. It defaults to `in-process` for the embedded TypeScript hub. Select `hub` with `SCP_CONFORMANCE_TARGETS=ts` for the process relay, or `hosted` with `SCP_CONFORMANCE_HOSTED=1` for the hosted relay fixture. If filtering relays, include `hosted` in that filter too. Bridge, provider and Rust multi-principal adapters are reserved for later releases. Cases needing unavailable fixture controls are skipped with a reason. Without the review part the runner skips the scenarios. Set `SCP_OBJ_REVIEW_REQUIRE=1` in CI to require each selected implemented hub to advertise it.
+
+| Case | Assertions |
+| --- | --- |
+| P1 | Keep owner and worker controllers excluded after release and null assignment. |
+| P2 | Exclude workers, ancestors and descendants across machines in current and last slots. |
+| P3 | Exclude siblings and cousins. Admit an unrelated root. |
+| P4 | Preserve contributor exclusions across devices, rename, release and changes of binding. |
+| P5 | Admit an independent root without granting edit, close, claim or wake rights. Check direct claims. |
+| P6 | Enforce the configured class and verified root placement. Accept either independent class under `either`. |
+| P7 | Accept an independent human and reject another device of the same contributor. |
+| P8 | Exclude agent authority over either worker slot in either direction. Allow independent human admins over another member's worker. |
+| P9 | Keep former owners and workers excluded through rotation, retirement and rename. Drop path restrictions from former trees outside both slots. |
+| P10 | Retain creator and requester exclusions. Text edits, link edits and refused requests add nobody. |
+| P11 | Check direct, inherited and org roles, invisible work, guests, observers, scoped callers and exact reviewer identity. |
+| P12 | Dismiss pending and unused approved rounds once after lost eligibility or a changed controller. Removal and re-addition between calls change membership incarnation. Reversal and restart do not revive the round. |
+| P13 | Require independence from admins and stewards. Refuse per-item bypass and audit policy changes. |
+| P14 | Treat foreign humans and agents as unknown, including allowlisted contacts where supported. |
+| P15 | Warn a single human, accept policy and refuse self-completion. |
+| P16 | Reject unbound and unverified reviewers, including partial, cyclic and truncated paths. Seed older items from known holders and retain earlier contributors. |
+
+The runner also checks replacement, history and peer queue paging, replay, competing requests and closes, state-only Done, one-time consumption, reopening, material changes, hand-back defaults, send-back wake outcomes and host rollback. B1 checks controller binding against caller assertions and obsolete holders. B2 checks replay, queued delivery and retry after revocation. B3 checks separate rendering for readers sharing a bridge. Fixture administration stays outside the public RPC methods.

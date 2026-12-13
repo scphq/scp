@@ -30,3 +30,5 @@ export const objProviderUrl = process.env.SCP_OBJ_PROVIDER_URL;
 export const objProviderSecret = process.env.SCP_OBJ_PROVIDER_SECRET;
 /** the broker engines the objectives provider binding runs against, broker target names */
 export const objBrokers = process.env.SCP_OBJ_BROKERS;
+export const objReviewTargets = process.env.SCP_OBJ_REVIEW_TARGETS?.split(",").map((name) => name.trim());
+export const objReviewRequire = process.env.SCP_OBJ_REVIEW_REQUIRE === "1";
