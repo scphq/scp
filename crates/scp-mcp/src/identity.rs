@@ -8,7 +8,7 @@ use crate::ps::{
     inferring, join, js_trim, lineage, process_key, ps_start, read_ps_table, resolve, t3_hosted,
 };
 use scp_core::address::valid_handle;
-use scp_core::protocol::{ErrorCode, GENERIC_HARNESSES, valid_harness};
+use scp_core::protocol::{CLI_NAME, ErrorCode, GENERIC_HARNESSES, valid_harness};
 use serde_json::{Map, Value};
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -979,6 +979,7 @@ where
         if let Some(claim) = fields.get_mut("claim").and_then(Value::as_object_mut) {
             claim.remove("process_key");
         }
+        eprintln!("{CLI_NAME}: hello returned invalid_params, retrying without process_key");
         return send(fields).await;
     }
     reply

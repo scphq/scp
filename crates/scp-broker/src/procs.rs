@@ -143,6 +143,12 @@ impl Procs {
         let Some(expected) = expected else {
             return true;
         };
+        if platform == Platform::Other
+            && (start_key::valid_key(Platform::Mac, process_key)
+                || start_key::valid_key(Platform::Linux, process_key))
+        {
+            return true;
+        }
         let supplied = SUPPLIED.try_with(|starts| starts.get(&pid).cloned().flatten());
         if platform != Platform::Other && start_key::recognized(platform, process_key) {
             let canonical = start_key::valid_key(platform, process_key);
@@ -364,14 +370,23 @@ mod tests {
         let procs = Procs::new();
         let pid = std::process::id();
         let key = format!("pid:{pid}:Mon-Jan-1-01:00:00-2024");
+        let canonical = [
+            format!("pid:{pid}:u1704067200"),
+            start_key::linux_key(pid, 1, 36),
+        ];
         for (start, running) in [
             (Some("Mon-Jan-1-01:00:00-2024"), true),
             (Some("Mon-Jan-1-02:00:00-2024"), false),
             (None, true),
         ] {
             let starts = Arc::new(HashMap::from([(pid, start.map(str::to_owned))]));
-            let alive = with_starts(starts, procs.alive_on(&key, Platform::Other));
-            assert_eq!(with_observer(|_| None, alive).await, running);
+            let check = with_starts(starts, async {
+                assert_eq!(procs.alive_on(&key, Platform::Other).await, running);
+                for key in &canonical {
+                    assert!(procs.alive_on(key, Platform::Other).await);
+                }
+            });
+            with_observer(|_| None, check).await;
         }
         assert_eq!(procs.spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
