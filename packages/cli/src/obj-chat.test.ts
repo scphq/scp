@@ -903,7 +903,7 @@ describe("chat_sync confirmation", () => {
       }
     }, calls)
     const second = fakeClient((method) => {
-      if (method === "obj_chat_state") return new RelayError("scope_refused", "no access")
+      if (method === "obj_chat_state") return new RelayError("unauthorized", "no access")
     }, calls)
     const clients = [first, second]
     expect(await runChat(input, { connect: async () => clients.shift() as never, env: {} })).toBe("ended")
@@ -920,6 +920,41 @@ describe("chat_sync confirmation", () => {
     expect(calls.at(-2)?.[1]).toEqual({ resume: "resume-1" })
     expect(second.closed).toBe(true)
   })
+
+  for (const method of ["obj_chat_state", "inbox"]) {
+    for (const persistent of [false, true]) {
+      test(`chat_sync ${persistent ? "bounds repeated" : "recovers from one"} internal error on ${method}`, async () => {
+        let time = 0
+        let failed = false
+        let read = false
+        const calls: [string, Record<string, unknown>][] = []
+        const client = fakeClient((op, params) => {
+          if (params.state === "failed") return {}
+          if (op === method && (persistent || !failed)) {
+            failed = true
+            return new RelayError("internal" as RelayError["code"], "temporary error")
+          }
+          if (op === "obj_chat_state") return { state: read ? "ended" : "ready" }
+          if (op === "inbox") {
+            read = true
+            return { messages: [] }
+          }
+        }, calls)
+        const result = await runChat(input, {
+          connect: async () => client as never,
+          env: {},
+          now: () => time,
+          sleep: async (ms) => {
+            time += ms
+          },
+        })
+        expect(result).toBe(persistent ? "broker_lost" : "ended")
+        expect(time).toBe(persistent ? 60_000 : 1000)
+        expect(read).toBe(!persistent)
+        if (persistent) expect(calls.at(-1)?.[1]).toMatchObject({ state: "failed", token: input.token })
+      })
+    }
+  }
 
   test("chat_sync reconnecting never grants a second minute after losing the broker", async () => {
     const calls: [string, Record<string, unknown>][] = []

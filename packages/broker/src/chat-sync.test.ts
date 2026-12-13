@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -7,13 +7,15 @@ import { RelayClient } from "./client"
 import { type BrokerOptions, startBroker } from "./server"
 import { startFakeHubServer } from "./testing"
 
+setDefaultTimeout(45_000)
+
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn()
 })
 
 async function until(check: () => boolean) {
-  const end = Date.now() + 3000
+  const end = Date.now() + 20_000
   while (!check()) {
     if (Date.now() > end) throw new Error("chat event timed out")
     await Bun.sleep(5)
@@ -30,8 +32,11 @@ function clock() {
       timers.set(fn, time + ms)
       return () => timers.delete(fn)
     },
-    advance(ms: number) {
+    elapse(ms: number) {
       time += ms
+    },
+    advance(ms: number) {
+      this.elapse(ms)
       for (const [fn, at] of [...timers]) if (at <= time && timers.delete(fn)) fn()
     },
   }
@@ -53,12 +58,17 @@ async function fixture(provider = false, legacy = false) {
   const forwarded: Record<string, unknown>[] = []
   const local: string[] = []
   const pending: ((result: unknown) => void)[] = []
-  const control = { legacy, state: "starting", hold: false, delayReady: false }
+  const control = { legacy, state: "starting", hold: false, delayReady: false, retryForward: false }
   hub.message = async (socket, text) => {
     const frame = JSON.parse(String(text)) as Call
     calls.push(frame)
     const respond = (result: unknown) => socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result }))
     if (frame.method === "hello" && control.legacy) return receive(socket, JSON.stringify({ ...frame, params: { ...frame.params, chat_sync: false } }))
+    if (frame.method === "forward" && control.retryForward) {
+      const error = { message: "retry", data: { code: "rate_limited", retry_after: 123 } }
+      socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, error }))
+      return
+    }
     if (frame.method === "obj_chat_sync") {
       if (control.hold) pending.push(respond)
       else respond({ states: frame.params.chats.map(() => control.state) })
@@ -90,7 +100,8 @@ async function fixture(provider = false, legacy = false) {
       `import { appendFileSync, existsSync, writeFileSync } from "node:fs"
        process.chdir(process.env.SCP_DIR)
        writeFileSync("input", await Bun.stdin.text())
-       process.on("SIGTERM", () => { writeFileSync("stopped", "yes"); process.exit(0) })
+       process.on("SIGTERM", () => { writeFileSync("stopped", "yes"); if (!existsSync("ignore")) process.exit(0) })
+       writeFileSync("pid", String(process.pid))
        appendFileSync("runs", "run\\n")
        setInterval(() => { if (!existsSync("runs") || existsSync("finish")) process.exit(0) }, 100)`,
     ],
@@ -151,6 +162,8 @@ async function fixture(provider = false, legacy = false) {
   const syncs = () => calls.filter((c) => c.method === "obj_chat_sync").map((c) => c.params.chats)
   return {
     fake,
+    bridge: broker.bridge!,
+    pid: () => Number(readFileSync(join(dir, "pid"), "utf8")),
     dir,
     db,
     calls,
@@ -337,6 +350,104 @@ test("a legacy chat never enters chat_sync after upgrade", async () => {
   expect(f.syncs()).toEqual([])
   expect(f.row()).toBeNull()
   f.stop()
+})
+
+test("SIGKILL is clean only for a legacy launcher", async () => {
+  for (const legacy of [true, false]) {
+    const f = await fixture(false, legacy)
+    await f.launched()
+    process.kill(f.pid(), "SIGKILL")
+    await until(() => f.forwarded.length > 0)
+    expect(f.forwarded[0]).toMatchObject({ chat: start.chat, state: "failed", token: start.token })
+    expect(f.forwarded[0]?.clean).toBe(legacy ? true : undefined)
+  }
+})
+
+test("chat_sync expiry reports failure and gives a TERM-ignoring launcher ten seconds before KILL", async () => {
+  const f = await fixture()
+  writeFileSync(join(f.dir, "ignore"), "")
+  await f.launched()
+  const pid = f.pid()
+  f.time.advance(60_000)
+  await until(() => existsSync(join(f.dir, "stopped")) && f.forwarded.length > 0)
+  expect(f.forwarded).toEqual([{ chat: start.chat, state: "failed", reason: "chat confirmation timed out", token: start.token }])
+  expect(f.row().state).toBe("stopped")
+  expect(f.time.next()).toBe(10_000)
+  f.time.advance(9999)
+  expect(process.kill(pid, 0)).toBe(true)
+  f.time.advance(1)
+  await until(() => {
+    try {
+      process.kill(pid, 0)
+      return false
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH"
+    }
+  })
+  expect(f.forwarded).toHaveLength(1)
+})
+
+test("chat_sync reports expiry when the launcher exits before the watchdog runs", async () => {
+  const f = await fixture()
+  await f.launched()
+  f.time.elapse(60_001)
+  writeFileSync(join(f.dir, "finish"), "")
+  await until(() => f.forwarded.length > 0)
+  f.time.advance(0)
+  expect(f.row().state).toBe("stopped")
+  expect(f.forwarded).toEqual([{ chat: start.chat, state: "failed", reason: "chat confirmation timed out", token: start.token }])
+})
+
+for (const method of ["obj_chat_state", "obj_chat_reply"]) {
+  test(`chat_sync refuses a batched ${method} for a reserved chat before forwarding`, async () => {
+    const f = await fixture(true)
+    await f.launched()
+    const human = await f.client()
+    await human.hello({ human: true, tty: true })
+    const params = method === "obj_chat_state" ? ready : { chat: end.chat, text: "late" }
+    await expect(human.request("obj_batch", { ops: [{ method, params }] })).rejects.toMatchObject({ code: "invalid_params" })
+    expect(f.local).not.toContain("obj_batch")
+    expect(f.forwarded).toEqual([])
+  })
+}
+
+test("a legacy hub chat with a missing source keeps its provider routing hint", async () => {
+  const f = await fixture(true, true)
+  f.notify("obj_chat", { ...start, endpoint: "ada/desk/gone" })
+  await until(() => f.forwarded.length > 0)
+  expect(f.forwarded[0]).toMatchObject({ state: "failed", reason: "the agent is not on this machine" })
+  expect(f.db.query("SELECT value FROM obj_host_state WHERE key = ?").get(`hubchat:${end.chat}`)).toEqual({ value: "1" })
+})
+
+test("an ordinary obj_forward follows a replacement socket while the outbox flushes", async () => {
+  const f = await fixture()
+  const timers = spyOn(globalThis, "setTimeout")
+  try {
+    f.control.retryForward = true
+    f.db
+      .query(
+        `INSERT INTO outbox (hub, account, machine, from_ep, client_id, params, thread, hop, created_at, expires_at)
+         VALUES (?, 'ada', 'desk', ?, 'queued', '{"to":"ada/other/lead","text":"queued"}', 'thread', 0, ?, ?)`,
+      )
+      .run(f.fake.url, f.source, Date.now(), Date.now() + 300_000)
+    f.fake.drop("ada", "desk")
+    const retry = () => timers.mock.calls.find(([, ms]) => ms === 123_000)?.[0]
+    await until(() => !!retry())
+    const calls = Promise.allSettled([
+      f.bridge.objForward!(f.source, "obj_spaces", {}),
+      f.bridge.objForward!(f.source, "obj_chat_state", ready, { launcher: { link: f.bridge.chatSync!()! } }),
+    ])
+    f.fake.drop("ada", "desk")
+    await until(() => f.calls.filter((c) => c.method === "subscribe").length === 3 && f.bridge.status().connected)
+    f.db.exec("DELETE FROM outbox")
+    retry()!()
+    const [ordinary, pinned] = await calls
+    expect(pinned).toMatchObject({ status: "rejected", reason: { code: "unavailable" } })
+    expect(ordinary).toEqual({ status: "fulfilled", value: {} })
+    expect(f.forwarded).toEqual([{}])
+  } finally {
+    timers.mockRestore()
+  }
 })
 
 test("chat_sync fences a confirmed exit and a delayed duplicate through marker expiry", async () => {

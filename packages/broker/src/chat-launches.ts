@@ -11,7 +11,7 @@ export interface ChatClock {
   after(ms: number, fn: () => void): () => void
 }
 
-const monotonic: ChatClock = {
+export const monotonic: ChatClock = {
   now: () => performance.now(),
   after(ms, fn) {
     const timer = setTimeout(fn, ms)

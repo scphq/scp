@@ -129,7 +129,8 @@ export interface BridgeStatus {
   since: string
 }
 
-type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; beforeSend?: () => void }
+export type LauncherOrigin = { link: ChatLink; verify?: () => void }
+type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; launcher?: LauncherOrigin }
 
 export interface Bridge {
   /** a send whose recipients are all on other machines, on behalf of the local endpoint `from` */
@@ -1499,10 +1500,11 @@ export function startBridge(options: BridgeOptions): Bridge {
         `${core.addressOf(from)} is not mirrored to the hub (the bridge's mirror selectors), so it can't reach the org's objectives`,
       )
     if (!connected) throw unavailable()
-    const socket = ws
     if (flushing) await flushing
-    if (ws !== socket || !connected) throw unavailable()
-    origin.beforeSend?.()
+    if (origin.launcher) {
+      if (!connected || origin.launcher.link !== chatLink) throw unavailable()
+      origin.launcher.verify?.()
+    }
     const waitS = Math.min(Math.max(Number(params.wait_s ?? 0) || 0, 0), LIMITS.waitMaxS)
     return request(
       "obj_forward",

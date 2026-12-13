@@ -589,10 +589,6 @@ const later = (ms: number, fn: () => void) => {
   return () => clearTimeout(timer)
 }
 
-function refused(error: unknown) {
-  return error instanceof RelayError && !brokerStopping(error) && error.code !== "unavailable" && error.code !== "rate_limited"
-}
-
 /** Run one side chat. The confirmation deadline also covers a stalled broker request. */
 export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExit> {
   const now = deps.now ?? (() => performance.now())
@@ -659,7 +655,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
         }
       } catch (error) {
         next.close()
-        if (input.chat_sync ? refused(error) : over(error)) return "retired"
+        if (over(error)) return "retired"
         await sleep(1000)
         continue
       }
@@ -692,7 +688,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
           }
           if (["stop", "unknown", "ended", "failed"].includes(answer?.state ?? "")) return "ended"
         } catch (error) {
-          if (refused(error)) return "ended"
+          if (over(error)) return "ended"
           if (gone(error)) {
             const exit = await reconnect()
             if (exit) return exit
@@ -789,8 +785,11 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
           if (exit) return exit
           continue
         }
-        if (input.chat_sync ? refused(error) : over(error)) return "retired"
-        throw error
+        if (over(error)) return "retired"
+        if (!input.chat_sync) throw error
+        await sleep(Math.min(1000, Math.max(0, deadline - now())))
+        if (!live()) return "broker_lost"
+        continue
       }
       for (const message of messages) {
         if (typeof message.seq === "number" && after !== undefined && message.seq <= after) continue
@@ -834,7 +833,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
               await client.request("obj_chat_reply", prepared)
               break
             } catch (error) {
-              if (stopped || (input.chat_sync ? refused(error) : over(error))) return "ended"
+              if (stopped || over(error)) return "ended"
               if (input.chat_sync) {
                 if (!gone(error)) await sleep(1000)
                 continue

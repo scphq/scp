@@ -56,8 +56,8 @@ import {
 } from "@scp-dev/core"
 import { FederatedCore, type JudgeLimits } from "@scp-dev/hub"
 import type { RelayClient } from "./client"
-import { type Bridge, type BridgeConfig, type BridgeHooks, remoteSend, startBridge } from "./bridge"
-import { type ChatClock, ChatLaunches, missingChat, ownsChat, type Reservation, unconfirmed } from "./chat-launches"
+import { type Bridge, type BridgeConfig, type BridgeHooks, type LauncherOrigin, remoteSend, startBridge } from "./bridge"
+import { type ChatClock, ChatLaunches, missingChat, monotonic, ownsChat, type Reservation, unconfirmed } from "./chat-launches"
 import { type Deliver, type JudgeClientFactory, JudgeGate } from "./judge-gate"
 import { ownsBrokerLock, releaseBrokerLock, sameFile, takeBrokerLock } from "./lock"
 import { encodeLine, LineReader, LineWriter, MAX_LINE } from "./ndjson"
@@ -70,6 +70,9 @@ import { Outbox } from "./outbox"
 import { type Database, openDatabase } from "./sqlite"
 import { type BrokerTask, startTasks, type Tasks } from "./tasks"
 import { startWakers, type Wakers } from "./wakers"
+
+// Allow the launcher its 5 s harness group grace plus 5 s to finish cleanup.
+const LAUNCHER_KILL_GRACE_MS = 10_000
 
 export interface BrokerOptions {
   hook?: HookHandler
@@ -418,6 +421,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const hookProcesses = new AsyncLocalStorage<Map<number, string | null>>()
   /** the side chat launchers this broker started, by chat */
   const objChats = new Map<string | Reservation, ChildProcess>()
+  const chatClock = options.chatClock ?? monotonic
   let launches!: ChatLaunches
   const awaitingStart = new Map<Reservation, () => void>()
   const onExpiry = new Map<Reservation, () => void>()
@@ -473,7 +477,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         warn: () => log("relay broker: retrying a chat registry write"),
       },
       options.now,
-      options.chatClock,
+      chatClock,
     )
     core.objRefHome = objRefHome
     core.relabelMachine()
@@ -2224,7 +2228,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       launches.require(row, link)
       if (state !== "ready" && (!binding || row.endpoint_id)) throw unconfirmed()
     }
-    const result = await forwardObj(s, method, params, verify)
+    const result = await forwardObj(s, method, params, { link, verify })
     launches.require(row, link)
     if (method === "obj_chat_state") {
       const state = (result as { state?: unknown } | null)?.state
@@ -2466,6 +2470,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const opParams = ((op as { params?: unknown })?.params ?? {}) as Record<string, unknown>
         const named = objBatchRefs(opParams).map((i) => homes[i] ?? null)
         const method = String((op as { method?: unknown })?.method)
+        if (launcherReservation(method, opParams)) throw new RelayError("invalid_params", "a chat launcher must call the broker outside a batch")
         const homed =
           params.home !== undefined && opParams.home === undefined && !named.length && !objRefs(method, opParams).some(objLocalRef)
             ? { ...opParams, home: params.home }
@@ -2522,14 +2527,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return objCallHome(method, params) === "org"
   }
 
-  function forwardObj(s: Conn<Connection>, method: string, params: Record<string, unknown>, beforeSend?: () => void): Promise<unknown> {
+  function forwardObj(s: Conn<Connection>, method: string, params: Record<string, unknown>, launcher?: LauncherOrigin): Promise<unknown> {
     if (!bridge) throw new RelayError("not_found", `the org's objectives are on its hub, and this broker is not linked to one (${CLI_NAME} cloud enable)`)
     if (!bridge.objectives?.() || !bridge.objForward) throw new RelayError("unavailable", "the hub does not serve objectives; local spaces are local/<space>")
     const from = s.data.lineage ?? s.data.endpoint ?? core.humanId()
     const narrow = s.data.lineage !== undefined && s.data.own !== true
     const { org: _, home: __, ...sent } = params
     return bridge.objForward(from, method, sent, {
-      ...(beforeSend ? { beforeSend } : {}),
+      ...(launcher ? { launcher } : {}),
       ...(s.data.tty === undefined ? {} : { tty: atTerminal(s) }),
       ...(narrow ? { narrow } : {}),
     })
@@ -2626,10 +2631,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const report = (reason: string, clean = false) => {
       const current = bridge?.chatSync?.()
       if (link && (!current || !ownsChat(current, link))) return
-      void bridge?.objForward?.(core.humanId(), "obj_chat_state", { chat, state: "failed", reason, token, ...(clean ? { clean } : {}) }).catch(() => {})
+      const state = { chat, state: "failed", reason, token, ...(clean ? { clean } : {}) }
+      void bridge?.objForward?.(core.humanId(), "obj_chat_state", state, link && current ? { launcher: { link: current } } : {}).catch(() => {})
     }
     if (link && (typeof params.chat_endpoint !== "string" || typeof address !== "string")) return report("the launcher could not be reserved")
     const source = typeof address === "string" ? core.objLocalSource(address) : null
+    if (!link && options.objectivesProvider) core.objState(`hubchat:${chat}`, "1")
     if (!source) return report("the agent is not on this machine")
     const start = (local: NonNullable<typeof source>, row?: Reservation) => {
       objChatStart(
@@ -2652,10 +2659,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         row,
       )
     }
-    if (!link) {
-      if (options.objectivesProvider) core.objState(`hubchat:${chat}`, "1")
-      return start(source)
-    }
+    if (!link) return start(source)
     let row: Reservation | undefined
     try {
       row = launches.reserve(link, chat, endpoint, source.id)
@@ -2688,12 +2692,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const child = objChats.get(row)
     if (child) {
       child.kill()
-      // The launcher needs its own 5 s grace to kill the entire turn group.
-      const timer = setTimeout(() => {
+      const cancel = chatClock.after(LAUNCHER_KILL_GRACE_MS, () => {
         if (objChats.get(row) === child) child.kill("SIGKILL")
-      }, 6000)
-      timer.unref()
-      child.once("exit", () => clearTimeout(timer))
+      })
+      child.once("exit", cancel)
     }
     const id = row.endpoint_id
     if (id && matchesChat(row, id)) for (const c of connections) if (c.data.endpoint === id) c.end()
@@ -2746,7 +2748,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const key = row ?? chat.chat
     if (objChats.has(key) || (!row && launches.find(chat.chat))) return
     const exit = (reason: string, clean = false) => {
-      if (closing || row?.state === "stopped") return
+      if (closing || (row && !launches.active(row))) return
       if (row) launches.stop(row)
       report(reason, clean)
     }
@@ -2767,7 +2769,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         exit(reason, clean)
       }
       child.once("error", () => done("the launcher could not start"))
-      child.once("exit", (code) => done(code ? `the launcher exited ${code}` : "the launcher exited", code === 0))
+      child.once("exit", (code) => done(code ? `the launcher exited ${code}` : "the launcher exited", row ? code === 0 : !code))
       child.unref()
       child.stdin?.on("error", () => {})
       child.stdin?.end(`${JSON.stringify({ scp: 1, event: "chat", ...chat, peek_digest, ...(row ? { chat_sync: true } : {}) })}\n`)

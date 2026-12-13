@@ -240,6 +240,31 @@ async fn only_starting_admits_a_single_child_and_terminal_answers_stop_it() {
 }
 
 #[tokio::test]
+async fn reserved_launcher_calls_are_rejected_before_forwarding_a_batch() {
+    let (_bridge, shared, mut sent) = fixture().await;
+    reserve(&shared).await;
+    let conn = {
+        let mut core = shared.lock().await;
+        let conn = core.state.connect();
+        core.state.bind(conn, Some("lead".into()), Mode::Agent);
+        conn
+    };
+    for method in ["obj_chat_state", "obj_chat_reply"] {
+        let params = json!({"ops": [{"method": method, "params": {"chat": CHAT}}]});
+        let result = crate::objectives::execute(
+            shared.clone(),
+            shared.clone().lock_owned().await,
+            conn,
+            "obj_batch".into(),
+            params.as_object().unwrap().clone(),
+        )
+        .await;
+        assert_eq!(code_of(&result.unwrap_err()), ErrorCode::InvalidParams);
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn short_malformed_and_replaced_link_answers_are_unavailable() {
     let (bridge, shared, mut sent) = fixture().await;
     let key = reserve(&shared).await;
@@ -441,6 +466,138 @@ async fn a_launcher_exit_keeps_a_marker_only_for_a_negotiated_start() {
         assert!(bridge.reconcile_chats(&shared, 0).await);
         assert!(sent.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn sigkill_is_clean_only_for_a_legacy_launcher() {
+    for negotiated in [false, true] {
+        let (bridge, shared, mut sent) = fixture().await;
+        bridge.link().chat_sync = negotiated;
+        {
+            let mut core = shared.lock().await;
+            core.obj.chat_command = Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "cat >/dev/null; kill -KILL $$".into(),
+            ]);
+            bridge.obj_chat(&mut core, start()).await;
+        }
+        if negotiated {
+            let check = next(&mut sent, "obj_chat_sync").await;
+            answer(&bridge, &check, json!({"states": ["starting"]}));
+        }
+        let exit = next(&mut sent, "obj_forward").await;
+        let report = &exit["params"]["params"];
+        assert_eq!(report["state"], "failed");
+        assert_eq!(report["token"], "private-token");
+        let clean = (!negotiated).then_some(true);
+        assert_eq!(report["clean"], json!(clean));
+        answer(&bridge, &exit, json!({}));
+    }
+}
+
+async fn stubborn_launcher(
+    bridge: &Arc<Bridge>,
+    shared: &SharedCore,
+    sent: &mut mpsc::UnboundedReceiver<Message>,
+) -> (HubChat, i32) {
+    let (key, path) = {
+        let mut core = shared.lock().await;
+        let script = r#"cd "$SCP_DIR" || exit 1
+            trap "" TERM
+            cat >/dev/null
+            echo $$ > pid.tmp && mv pid.tmp pid
+            exec sleep 120"#;
+        core.obj.chat_command = Some(vec!["sh".into(), "-c".into(), script.into()]);
+        bridge.obj_chat(&mut core, start()).await;
+        let key = HubChat::current(&core, CHAT).unwrap();
+        (key, core.obj.dir.join("pid"))
+    };
+    let check = next(sent, "obj_chat_sync").await;
+    answer(bridge, &check, json!({"states": ["starting"]}));
+    let pid = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(pid) = tokio::fs::read_to_string(&path).await {
+                break pid.trim().parse::<i32>().unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("launcher ready");
+    (key, pid)
+}
+
+async fn timeout_report(bridge: &Bridge, sent: &mut mpsc::UnboundedReceiver<Message>) {
+    let frame = next(sent, "obj_forward").await;
+    assert_eq!(frame["params"]["method"], "obj_chat_state");
+    assert_eq!(
+        frame["params"]["params"],
+        json!({
+            "chat": CHAT, "state": "failed", "reason": "chat confirmation timed out",
+            "token": "private-token",
+        })
+    );
+    answer(bridge, &frame, json!({"state": "failed"}));
+}
+
+#[tokio::test]
+async fn an_exit_past_the_deadline_reports_failure_before_the_watchdog_runs() {
+    let (bridge, shared, mut sent) = fixture().await;
+    let (key, pid) = stubborn_launcher(&bridge, &shared, &mut sent).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    timeout_report(&bridge, &mut sent).await;
+    let mut core = shared.lock().await;
+    assert!(core.obj.reservations[&key].stopped_at.is_some());
+    core.expire_chats(tokio::time::Instant::now(), crate::core::now_ms())
+        .await;
+    assert!(sent.try_recv().is_err());
+}
+
+// Keep Tokio from advancing to the next timer while SQLite or the OS is busy.
+async fn frozen(future: impl std::future::Future<Output = ()>) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    tokio::pin!(future);
+    while futures_util::poll!(future.as_mut()).is_pending() {
+        assert!(std::time::Instant::now() < until, "chat event timed out");
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn expiry_reports_failure_and_kills_a_stubborn_launcher_after_ten_seconds() {
+    let (bridge, shared, mut sent) = fixture().await;
+    let (key, pid) = stubborn_launcher(&bridge, &shared, &mut sent).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    frozen(async {
+        let mut core = shared.lock().await;
+        core.expire_chats(tokio::time::Instant::now(), crate::core::now_ms())
+            .await;
+        assert!(core.obj.reservations[&key].stopped_at.is_some());
+        drop(core);
+        timeout_report(&bridge, &mut sent).await;
+    })
+    .await;
+    tokio::time::advance(Duration::from_millis(9999)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    frozen(async {
+        loop {
+            if locked(&shared.lock().await.obj.chats).is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::time::resume();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert!(sent.try_recv().is_err());
 }
 
 #[tokio::test]

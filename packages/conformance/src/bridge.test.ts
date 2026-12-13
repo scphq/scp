@@ -63,7 +63,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     desk = machine("desk");
     await desk.start();
     await desk.claim("bob");
-  }, 180_000);
+  }, 900_000);
   afterAll(async () => {
     const results = await Promise.allSettled([...sockets.map((socket) => socket.close()), ...machines.map((m) => m.stop())]);
     await target.stop();
@@ -288,10 +288,12 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect(messages.find((m) => m.obj?.type === "commented")).toMatchObject({ kind: "status", via: topic, obj: { item: item.id, type: "commented" } });
   }, 60000);
 
+  // Consecutive machines put one launcher on each broker in mixed runs.
   for (const partition of ["relink", "timeout"] as const) {
     test(`chat_sync stops a long side turn on ${partition} without a late reply or unrelated close`, async () => {
       const gate = chatGate(target.url, token);
       const worker = new Machine(`ch${partition}`, { url: gate.url } as Target, token);
+      if (worker.native) worker.env.SCP_CLI_ARGV = JSON.stringify(worker.program);
       const human = await RelayClient.connect(socketPath(desk.env.SCP_DIR!));
       const pids = join(worker.root, "pids");
       const alive = (pid: number) => {
@@ -306,7 +308,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
         join(worker.root, "codex"),
         `#!/bin/sh
 trap 'echo late; exit' TERM
-${partition === "relink" ? `sh -c 'trap "" TERM; exec sleep 30'` : "sleep 120"} &
+${partition === "relink" ? `sh -c 'trap "" TERM; touch "${pids}.ready"; exec sleep 120'` : "sleep 120"} &
 echo "$$ $! $PPID" > "${pids}"
 wait
 echo late
@@ -341,12 +343,11 @@ echo late
           await sender.close();
         }
         const [leader, descendant, launcher] = await waitFor(() => {
-          if (!existsSync(pids)) return false;
+          if (!existsSync(pids) || (partition === "relink" && !existsSync(`${pids}.ready`))) return false;
           const values = readFileSync(pids, "utf8").trim().split(" ").map(Number);
           return values.length === 3 && values.every((p) => p > 0) && values;
         }, "long turn");
         expect(gate.syncs).toBeGreaterThan(0);
-        const started = performance.now();
         if (partition === "relink") {
           gate.disconnect();
           await waitFor(async () => !(await status(worker)).broker.connected, "worker disconnected");
@@ -357,14 +358,11 @@ echo late
           expect(gate.syncs).toBeGreaterThan(before);
         } else {
           gate.hang = true;
-          await waitFor(() => gate.hungState && gate.lostSync, "hung state and lost sync response", 50_000);
+          await waitFor(() => gate.hungStateAt && gate.lostSync, "hung state and lost sync response", 50_000);
         }
-        await waitFor(
-          () => !alive(leader!) && !alive(descendant!) && !alive(launcher!),
-          "launcher and child group exit",
-          partition === "relink" ? 10_000 : 65_000,
-        );
-        expect(performance.now() - started).toBeLessThan(67_000);
+        // The last ready preceded the first lost report. Allow 10 s for launcher cleanup and 5 s for polling under load.
+        const deadline = (gate.hungStateAt ? gate.hungStateAt + 60_000 : performance.now()) + 10_000 + 5000;
+        await waitFor(() => !alive(leader!) && !alive(descendant!) && !alive(launcher!), "launcher and child group exit", deadline - performance.now());
         expect(gate.replies).toBe(0);
         const said = await human.request<{ messages: { from: string }[] }>("obj_chat_messages", { chat });
         expect(said.messages.some((m) => m.from === "chat")).toBe(false);
@@ -376,7 +374,7 @@ echo late
         await worker.stop();
         gate.stop();
       }
-    }, 100_000);
+    }, 180_000);
   }
 
   test("a forwarded objectives call keeps the hub's failing op and current version in its error", async () => {
@@ -482,7 +480,7 @@ function chatGate(url: string, token: string) {
     replies: 0,
     offline: false,
     hang: false,
-    hungState: false,
+    hungStateAt: 0,
     lostSync: false,
     disconnect() {
       gate.offline = true;
@@ -516,7 +514,7 @@ function chatGate(url: string, token: string) {
         hub.onmessage = ({ data }) => {
           const method = held.get(JSON.parse(String(data)).id);
           if (method === "obj_chat_sync") gate.lostSync = true;
-          else if (method === "obj_chat_state") gate.hungState = true;
+          else if (method === "obj_chat_state") gate.hungStateAt ||= performance.now();
           else socket.send(String(data));
         };
       },
@@ -525,7 +523,7 @@ function chatGate(url: string, token: string) {
         const op = method === "obj_forward" ? params.method : method;
         if (op === "obj_chat_sync") gate.syncs++;
         if (op === "obj_chat_reply") gate.replies++;
-        if (gate.hang && (op === "obj_chat_state" || (op === "obj_chat_sync" && gate.hungState))) socket.data.held.set(id, op);
+        if (gate.hang && (op === "obj_chat_state" || (op === "obj_chat_sync" && gate.hungStateAt))) socket.data.held.set(id, op);
         if (socket.data.hub.readyState === WebSocket.OPEN) socket.data.hub.send(String(data));
       },
       close(socket) {

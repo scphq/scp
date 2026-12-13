@@ -527,6 +527,11 @@ pub(super) fn call_home<'a>(
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                if launcher(core, &name, &inner).is_some() {
+                    return Err(RpcError::invalid_params(
+                        "a chat launcher must call the broker outside a batch",
+                    ));
+                }
                 let mut refs = Vec::new();
                 batch_refs(&Value::Object(inner.clone()), &mut refs);
                 let named: Vec<Option<Home>> = refs

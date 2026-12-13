@@ -15,6 +15,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use scp_core::protocol::{ErrorCode, RelayError};
 use scp_objectives::engine::{
@@ -37,6 +38,9 @@ use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue, Storage};
 use chat_sync::{HubChat, Reservation};
 use engine::ForHostExt;
+
+// Allow the launcher its 5 s harness group grace plus 5 s to finish cleanup.
+const LAUNCHER_KILL_GRACE: Duration = Duration::from_secs(10);
 
 /// a test-only hook's value: read only while `SCP_TEST_HOOKS=1` is set as well, so no single production variable turns one on
 pub(crate) fn test_hook(name: &str) -> Option<String> {
@@ -945,18 +949,17 @@ impl Core {
             });
         }
         tokio::spawn(async move {
+            let legacy = matches!(id, ChatId::Legacy(_));
             let status = tokio::select! {
                 status = child.wait() => status,
                 _ = stop.notified() => {
                     if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
                         unsafe { libc::kill(pid, libc::SIGTERM) };
                     }
-                    if matches!(id, ChatId::Legacy(_)) {
+                    if legacy {
                         child.wait().await
                     } else {
-                        // The launcher needs its own 5 s to stop the harness group.
-                        let grace = std::time::Duration::from_secs(6);
-                        match tokio::time::timeout(grace, child.wait()).await {
+                        match tokio::time::timeout(LAUNCHER_KILL_GRACE, child.wait()).await {
                             Ok(status) => status,
                             Err(_) => {
                                 let _ = child.start_kill();
@@ -977,18 +980,28 @@ impl Core {
             };
             if let (ChatId::Synced(key), Some(shared)) = (&id, shared) {
                 let mut core = shared.lock().await;
-                if !remove() || core.state.closing || core.live_chat(key).is_err() {
+                if !remove() || core.state.closing {
                     return;
                 }
+                let Some(launch) = core.obj.reservations.get(key) else {
+                    return;
+                };
+                if launch.stopped_at.is_some() {
+                    return;
+                }
+                let expired = !launch.active(tokio::time::Instant::now());
                 core.stop_hub_chat(key, crate::core::now_ms()).await;
+                if expired {
+                    report("chat confirmation timed out".into(), false);
+                    return;
+                }
             } else if !remove() {
                 return;
             }
-            let code = status.ok().and_then(|s| s.code()).unwrap_or(0);
-            if code == 0 {
-                report("the launcher exited".into(), true);
-            } else {
-                report(format!("the launcher exited {code}"), false);
+            match status.ok().and_then(|s| s.code()) {
+                Some(0) => report("the launcher exited".into(), true),
+                Some(code) => report(format!("the launcher exited {code}"), false),
+                None => report("the launcher exited".into(), legacy),
             }
         });
         true
