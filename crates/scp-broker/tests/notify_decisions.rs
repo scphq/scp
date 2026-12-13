@@ -314,8 +314,8 @@ async fn a_decision_answered_closed_or_expired_after_it_was_picked_is_not_sent()
     assert_eq!(rig.core.lock().await.notifiers.in_flight(), 0);
     let jobs = rig.core.lock().await.notices_due(due).await.expect("due");
     assert_eq!(
-        jobs.iter().map(|j| j.decision.clone()).collect::<Vec<_>>(),
-        [expired.clone()]
+        jobs.iter().map(|j| j.decision.as_str()).collect::<Vec<_>>(),
+        [expired.as_str()]
     );
     let soon = now_ms() + 6 * MINUTE + 1000;
     rows(
