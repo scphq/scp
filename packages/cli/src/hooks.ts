@@ -773,7 +773,10 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const inject = takes && !event.agent && (stop || injectsAt(format, event.kind)) && (options.remaining?.() ?? Number.POSITIVE_INFINITY) >= INJECT_MIN_MS
   try {
-    const posted: Promise<unknown>[] = [client.hello({ transient: true, claim })]
+    const binding = client.hello({ transient: true, claim })
+    // A strict older broker may need a second hello before it can accept events.
+    if (claim.process_key !== undefined && !(await binding.catch(() => undefined))) return
+    const posted: Promise<unknown>[] = [binding]
     const every = tldrEvery(options.env)
     const prompted =
       event.kind === "prompt" && named === "userpromptsubmit" ? client.request<{ tldr?: boolean }>("prompted", every ? { tldr_every: every } : {}) : undefined

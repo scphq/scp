@@ -105,7 +105,7 @@ test("macOS delivers each batch to its waiters when a fresh read overlaps", asyn
     )
     for (const result of await Promise.all([batch, shared])) expect([...result]).toEqual([[42, start]])
     if (!confirmFirst) {
-      expect(reader.liveness(42)).toBeUndefined()
+      expect(reader.liveness(42)).toBeNull()
       confirm.resolve(new Map([[42, newer]]))
     }
     expect((await fresh).get(42)).toEqual(newer)
@@ -151,14 +151,33 @@ test("macOS drops a reused PID's cached and pending starts even when the PID sta
   expect((await reader.sample([42])).get(42)).toEqual(start)
   local = "second"
   observed = { ...start, seconds: start.seconds + 2, key: "pid:42:u1704067202" }
-  expect(reader.liveness(42)).toBeUndefined()
+  expect(reader.liveness(42)).toBeNull()
   expect((await reader.sample([42])).get(42)).toEqual(observed)
   const refresh = reader.sample([42], true)
-  expect(reader.liveness(42)).toBeUndefined()
+  expect(reader.liveness(42)).toBeNull()
   local = "third"
   expect((await refresh).size).toBe(0)
   observed = start
   expect((await reader.sample([42])).get(42)).toEqual(start)
+})
+
+test("macOS liveness distinguishes a pending read from a failed one and retries after failure", async () => {
+  let now = 0
+  let reads = 0
+  const reader = new ProcessReader(
+    "darwin",
+    async () => (++reads === 1 ? new Map() : new Map([[42, start]])),
+    () => true,
+    () => now,
+  )
+  expect(reader.liveness(42)).toBeNull()
+  expect((await reader.sample([42])).size).toBe(0)
+  expect(reader.liveness(42)).toBeUndefined()
+  now += 1000
+  expect(reader.liveness(42)).toBeNull()
+  expect((await reader.sample([42])).get(42)).toEqual(start)
+  expect(reader.liveness(42)).toEqual(start)
+  expect(reads).toBe(2)
 })
 
 test("macOS a shorter deadline cannot wait out another request", async () => {

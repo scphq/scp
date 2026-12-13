@@ -2038,6 +2038,65 @@ describe("broker, spawn bindings and ended asks", () => {
   }, 30_000)
 })
 
+test("hello retries a hinted claim or resume just once and only on invalid_params", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hello-"))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const path = socketPath(root)
+  const seen: Hello[] = []
+  let refusal: string | undefined
+  const server = new Server((socket) => {
+    const reader = new LineReader(4096)
+    socket.on("data", (chunk: Buffer) => {
+      for (const line of reader.push(chunk).lines) {
+        const { id, method, params } = JSON.parse(line)
+        expect(method).toBe("hello")
+        seen.push(params)
+        const code = refusal ?? (params.process_key || params.claim?.process_key ? "invalid_params" : undefined)
+        const reply = code
+          ? { error: { code: code === "invalid_params" ? -32602 : -32000, message: "refused", data: { code } } }
+          : { result: { endpoint: { id: "tool" } } }
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...reply })}\n`)
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(path, resolve))
+  cleanups.push(() => {
+    server.close()
+  })
+  const client = await RelayClient.connect(path)
+  cleanups.push(() => client.close())
+  const process = "pid:42:Mon-Jan-1-02:00:00-2024"
+  const keys = { process, session: process }
+  const hint = { process_key: "pid:42:u1704067200" }
+  const claim = { harness: "claude-code", handle: "tool", ...keys }
+  const resume = { resume: "token", instance: "shim", ...keys }
+  for (const [hinted, plain] of [
+    [
+      { transient: true, claim: { ...claim, ...hint }, join: { handle: "tool" } },
+      { transient: true, claim, join: { handle: "tool" } },
+    ],
+    [{ ...resume, ...hint }, resume],
+  ] as const) {
+    const original = structuredClone(hinted)
+    refusal = undefined
+    expect((await client.hello(hinted)).endpoint?.id).toBe("tool")
+    const wire = { protocol: "scp/1", capabilities: ["local_addresses"] }
+    expect(seen.splice(0)).toEqual([
+      { ...wire, ...original },
+      { ...wire, ...plain },
+    ])
+    expect(hinted).toEqual(original)
+    refusal = "unauthorized"
+    expect(await code(client.hello(hinted))).toBe(refusal)
+    expect(seen.splice(0)).toHaveLength(1)
+    refusal = "invalid_params"
+    expect(await code(client.hello(plain))).toBe(refusal)
+    expect(seen.splice(0)).toHaveLength(1)
+    expect(await code(client.hello(hinted))).toBe(refusal)
+    expect(seen.splice(0)).toHaveLength(2)
+  }
+})
+
 test("hello rejects malformed process hints on both claim and token resume, releasing the binding gate", async () => {
   const { broker } = await setup()
   const { hello } = await agent(broker, "tool")
@@ -2157,6 +2216,30 @@ test("macOS shares a pending and cached observation across different caller spel
   expect(joined).toBe(id)
   expect(await contact("04")).toBe(id)
   expect(reads).toBe(1)
+})
+
+test("a hint-less hook cannot use a cached macOS start to join a legacy row after PID reuse", async () => {
+  const { ProcessReader } = await import("./process-key")
+  const pid = process.pid
+  let seconds = 1704067200
+  const { broker } = await setup({ now: () => (seconds + 1) * 1000 })
+  const reader = new ProcessReader("darwin", async () => new Map([[pid, { pid, seconds, key: `pid:${pid}:u${seconds}` }]]))
+  const read = reader.sample.bind(reader)
+  await read([pid])
+  const a = `pid:${pid}:Mon-Jan-1-02:00:00-2024`
+  const b = `pid:${pid}:Mon-Jan-1-01:00:00-2024`
+  const claim = { harness: "claude-code", handle: "tool", process: a, session: a }
+  const old = broker.core.joinSession(claim).id
+  seconds += 900
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation(read)
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  const client = await RelayClient.connect(broker.socket)
+  cleanups.push(() => client.close())
+  const hello = client.hello({ transient: true, claim: { ...claim, process: b, session: b, join_only: true } })
+  expect(await code(hello)).toBe("not_found")
+  expect(broker.core.processOf(old)).toBe(a)
 })
 
 test("repair discards an observation that changed before binding", async () => {

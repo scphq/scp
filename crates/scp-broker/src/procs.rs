@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use scp_mcp::ps::start_key::{self, HOST, Observation};
+use scp_mcp::ps::start_key::{self, HOST, Observation, Platform};
 
 use tokio::{
     io::AsyncReadExt,
@@ -130,6 +130,10 @@ impl Procs {
     }
 
     pub async fn alive(&self, process_key: &str) -> bool {
+        self.alive_on(process_key, HOST).await
+    }
+
+    async fn alive_on(&self, process_key: &str, platform: Platform) -> bool {
         let Some((pid, expected)) = parse_key(process_key) else {
             return true;
         };
@@ -140,8 +144,9 @@ impl Procs {
             return true;
         };
         let supplied = SUPPLIED.try_with(|starts| starts.get(&pid).cloned().flatten());
-        if start_key::recognized(HOST, process_key) {
-            if !start_key::valid_key(HOST, process_key) {
+        if platform != Platform::Other && start_key::recognized(platform, process_key) {
+            let canonical = start_key::valid_key(platform, process_key);
+            if !canonical {
                 match &supplied {
                     Ok(None) => return true,
                     Ok(Some(start)) if start == expected => return true,
@@ -157,9 +162,12 @@ impl Procs {
                     _ => {}
                 }
             }
-            return observe(pid).is_none_or(|o| {
-                start_key::canonical(HOST, process_key, None, Some(&o), false).is_some()
-            });
+            if let Some(o) = observe(pid) {
+                return start_key::canonical(platform, process_key, None, Some(&o), false).is_some();
+            }
+            if canonical {
+                return true;
+            }
         }
         if let Ok(started) = supplied {
             return started.is_none_or(|start| start == expected);
@@ -351,6 +359,23 @@ mod tests {
         assert!(!procs.alive(&key).await);
     }
 
+    #[tokio::test]
+    async fn a_host_without_an_observer_uses_the_legacy_table() {
+        let procs = Procs::new();
+        let pid = std::process::id();
+        let key = format!("pid:{pid}:Mon-Jan-1-01:00:00-2024");
+        for (start, running) in [
+            (Some("Mon-Jan-1-01:00:00-2024"), true),
+            (Some("Mon-Jan-1-02:00:00-2024"), false),
+            (None, true),
+        ] {
+            let starts = Arc::new(HashMap::from([(pid, start.map(str::to_owned))]));
+            let alive = with_starts(starts, procs.alive_on(&key, Platform::Other));
+            assert_eq!(with_observer(|_| None, alive).await, running);
+        }
+        assert_eq!(procs.spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn cached_mcp_start_survives_a_zone_change() {
@@ -378,7 +403,8 @@ mod tests {
                 assert!(procs.alive(&canonical).await);
                 assert!(!procs.alive(&key.replace("01:00:00", "01:00:01")).await);
                 assert!(!procs.alive(&format!("{canonical}1")).await);
-                assert!(with_observer(|_| None, procs.alive(&key)).await);
+                assert!(!with_observer(|_| None, procs.alive(&key)).await);
+                assert!(with_observer(|_| None, procs.alive(&canonical)).await);
             }),
         )
         .await;

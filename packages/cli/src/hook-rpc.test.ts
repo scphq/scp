@@ -168,15 +168,23 @@ test("only the direct hook contributes a process hint, keeping the legacy litera
   const start = "Mon-Jan-1-01:00:00-2024"
   const input = { ...params(), args: ["claude", "--no-inject"], payload, procs: [{ pid: 30, ppid: 1, start, args: "claude", comm: "claude" }] }
   const hellos: object[] = []
+  const events: boolean[] = []
+  let bound = false
   const client = {
     hello: async (params: object) => {
       hellos.push(params)
+      await Promise.resolve()
+      bound = true
       return {}
     },
-    request: async () => ({}),
+    request: async (method: string) => {
+      if (method === "event") events.push(bound)
+      return {}
+    },
     close: () => {},
   } as unknown as RelayClient
   for (const direct of [true, false]) {
+    bound = false
     await runHook(input.args, {
       env: input.env,
       cwd: "/tmp",
@@ -186,6 +194,7 @@ test("only the direct hook contributes a process hint, keeping the legacy litera
       ...(direct ? { readProcessKey: (pid: number) => `pid:${pid}:u1704067200` } : {}),
     })
   }
+  expect(events).toEqual([true, false])
   expect(hellos).toHaveLength(2)
   const process = `pid:30:${start}`
   expect(hellos[0]).toMatchObject({ transient: true, claim: { process, session: process, process_key: "pid:30:u1704067200" } })

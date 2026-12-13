@@ -1637,7 +1637,7 @@ function zone() {
   const host = { readable: true, start: west.slice(7), confirm: true }
   const state = setup({
     processPlatform: "darwin",
-    observeProcess: (pid, purpose) => (pid === 42 && host.readable && (purpose !== "merge" || host.confirm) ? instant : undefined),
+    observeProcess: (pid, purpose) => (pid === 42 && host.readable && (purpose !== "confirm" || host.confirm) ? instant : undefined),
     startOf: () => host.start,
   })
   const { core, sql, row } = state
@@ -1683,6 +1683,24 @@ test("zone singleton keeps one literal binding and wake with or without a harnes
     expect(row(a)).toMatchObject({ process: east, session: east, session_key: east, process_key: instant.key, wakers: 1 })
     expect(core.list({ all: true }).filter((view) => view.kind === "agent")).toHaveLength(1)
   }
+})
+
+test("zone singleton needs confirmation if the row lost its key after planning", () => {
+  const { open, core, host, live, sql } = zone()
+  const { a } = open()
+  expect(core.processPlan(west)?.checkAge).toBe(false)
+  host.confirm = false
+  sql.all("UPDATE endpoints SET process_key = NULL WHERE id = ?", a)
+  const join = () =>
+    core.sessionOperation(
+      () => live,
+      (probe) => core.claim({ ...shifted(west), join_only: true }, { transient: true, probe }),
+    )
+  expect(refusal(join)).toBe("not_found")
+  expect(core.processPlan(west)?.checkAge).toBe(true)
+  host.confirm = true
+  expect(join().endpoint.id).toBe(a)
+  expect(core.processPlan(west)?.checkAge).toBe(false)
 })
 
 test("zone singleton requires corroboration for one-second drift", () => {
@@ -1885,6 +1903,35 @@ test("zone pair selects the role on a third spelling and accepts a direct tool o
   }
 })
 
+test("zone liveness falls back to the process table without an observation", () => {
+  for (const options of [
+    {},
+    { processPlatform: "freebsd", observeProcess: () => undefined },
+    { processPlatform: "linux", observeProcess: () => undefined },
+    { processPlatform: "darwin", observeProcess: () => undefined },
+  ]) {
+    let start: string | undefined = west.slice(7)
+    const { core } = setup({ ...options, startOf: () => start })
+    const main = core.claim({ handle: "parent", harness }).endpoint
+    core.grant(self(main.id), { name: "child", bind_process: east, spawn: true })
+    expect(core.stopWait(main.id).starting).toBe(0)
+    start = east.slice(7)
+    expect(core.stopWait(main.id).starting).toBe(1)
+    start = undefined
+    expect(core.stopWait(main.id).starting).toBe(1)
+  }
+})
+
+test("zone liveness waits for a pending macOS observation before accepting a table mismatch", () => {
+  let pending = true
+  const { core } = setup({ processPlatform: "darwin", startOf: () => west.slice(7), observeProcess: () => (pending ? null : instant) })
+  const main = core.claim({ handle: "parent", harness }).endpoint
+  core.grant(self(main.id), { name: "child", bind_process: drift, spawn: true })
+  expect(core.stopWait(main.id).starting).toBe(1)
+  pending = false
+  expect(core.stopWait(main.id).starting).toBe(0)
+})
+
 test("zone liveness keeps a cached MCP key until a confirmed off-grid mismatch", () => {
   const { core, host } = zone()
   const main = core.claim({ handle: "parent", harness }).endpoint
@@ -1896,7 +1943,7 @@ test("zone liveness keeps a cached MCP key until a confirmed off-grid mismatch",
   core.grant(self(main.id), { name: "old", bind_process: "pid:42:u0", spawn: true })
   expect(core.stopWait(main.id).starting).toBe(2)
   host.readable = false
-  expect(core.stopWait(main.id).starting).toBe(4)
+  expect(core.stopWait(main.id).starting).toBe(2)
 })
 
 test("zone singleton rechecks a pipelined hook's original evidence before recording the event", () => {

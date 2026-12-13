@@ -450,7 +450,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   let listener!: Server
   const hookProcesses = new AsyncLocalStorage<Map<number, string | null>>()
   const reader = new ProcessReader(process.platform, undefined, undefined, Date.now, (pid) => starts?.byPid.get(pid))
-  const observations = new AsyncLocalStorage<{ rows: Map<number, ProcessObservation>; merge?: number }>()
+  const observations = new AsyncLocalStorage<{ rows: Map<number, ProcessObservation>; confirmed?: number }>()
   /** the side chat launchers this broker started, by chat */
   const objChats = new Map<string | Reservation, ChildProcess>()
   const chatClock = options.chatClock ?? monotonic
@@ -490,7 +490,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       processPlatform: process.platform,
       observeProcess: (pid, purpose) => {
         const prepared = observations.getStore()
-        if (purpose === "merge" && prepared?.merge !== pid) return
+        if (purpose === "confirm" && prepared?.confirmed !== pid) return
         return prepared?.rows.get(pid) ?? (purpose === "liveness" ? reader.liveness(pid) : undefined)
       },
       startOf: (pid, expected) => {
@@ -1539,14 +1539,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const first = rows.get(pid)
     const hookKey = method === "event" ? data.process : params.transient === true ? (params.claim as Claim | undefined)?.session : undefined
     const confirm =
-      !!first && ((plan.stored && plan.stored !== first.key) || (plan.merge && (!hookKey || core.hookMayRepair(first, hookKey, sessionPresence()))))
+      !!first &&
+      (plan.checkAge || (plan.stored && plan.stored !== first.key) || (plan.merge && (!hookKey || core.hookMayRepair(first, hookKey, sessionPresence()))))
     if (first && (confirm || process.platform === "linux")) {
       const confirmed = (await reader.sample([pid], true, data.hookDeadline)).get(pid)
       if (confirmed?.key !== first.key || confirmed.seconds !== first.seconds || confirmed.pid !== first.pid) rows.delete(pid)
     }
     valid()
     if (data.hookDeadline !== undefined && Date.now() >= data.hookDeadline) rows.clear()
-    return await observations.run({ rows, ...(confirm ? { merge: pid } : {}) }, run)
+    return await observations.run({ rows, ...(confirm ? { confirmed: pid } : {}) }, run)
   }
 
   async function dispatchNow(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {

@@ -534,8 +534,8 @@ export interface CoreOptions {
   /** when a process started, as a full harness-instance key spells it (Appendix E.3), checked against `expected`; undefined when it cannot be read */
   startOf?: (pid: number, expected: string) => string | undefined
   processPlatform?: string
-  /** Read only evidence prepared for this operation. Repair needs a fresh confirmation. */
-  observeProcess?: (pid: number, purpose: "match" | "merge" | "liveness") => ProcessObservation | undefined
+  /** Repair and legacy age checks need fresh confirmation. Pending liveness reads return null, unavailable observations return undefined. */
+  observeProcess?: (pid: number, purpose: "match" | "confirm" | "liveness") => ProcessObservation | null | undefined
   /** this host's machine name: what `machine:` selectors match for its endpoints */
   machine?: string
   /** the short hostname, matched by `machine:` selectors when `machine` is not set */
@@ -1682,7 +1682,7 @@ export class RelayCore {
           )
         : undefined)
     const original = fields
-    const literalId = row && row.process === original.process ? row.id : undefined
+    const literalId = row && row.process !== null && row.process === original.process ? row.id : undefined
     const attempt =
       scope.probe && !scope.probe.literalOnly && !scope.exact && !scope.subagent && !scope.ticket && harness === "claude-code"
         ? this.beginSession(scope.probe, transient ? "hook" : "claim", fields.process, fields.session, fields.harness_session ?? null, scope.processKey)
@@ -2760,7 +2760,7 @@ export class RelayCore {
   processPlan(
     caller: unknown,
     { token, endpoint, hint }: { token?: string; endpoint?: string; hint?: unknown } = {},
-  ): { pid: number; merge: boolean; stored?: string } | undefined {
+  ): { pid: number; merge: boolean; checkAge: boolean; stored?: string } | undefined {
     const row =
       token !== undefined
         ? one<EndpointRow>(this.sql, "SELECT * FROM endpoints WHERE token_hash = ?", this.hash(token))
@@ -2781,6 +2781,7 @@ export class RelayCore {
     const tools = new Set(rows.filter(toolHolder).map((other) => other.harness_session))
     return {
       pid,
+      checkAge: row ? caller !== process && needsAgeCheck(row) : !exact.length && rows.some(needsAgeCheck),
       merge: rows.some((other) => !toolHolder(other) && !!other.harness_session && tools.has(other.harness_session)),
       ...(stored && caller === process ? { stored } : {}),
     }
@@ -2861,7 +2862,7 @@ export class RelayCore {
     const attempt: SessionAttempt = { mode, process, session, harnessSession, before, holders: session ? this.sessionHolders(session) : [], live }
     const pid = processPid(process)
     if (pid && exact < 2 && this.observeProcess) {
-      const sample = this.observeProcess(pid, "match")
+      const sample = this.observeProcess(pid, "match") ?? undefined
       const rows = this.instanceRows(pid, live).filter(
         (row) =>
           row.process === process ||
@@ -2869,7 +2870,9 @@ export class RelayCore {
           sameInstance(caller, hint, row.process!, row.process_key, undefined, false, this.processPlatform),
       )
       const skew = !!sample && rows.length > 1 && rows.some((row) => row.process !== process)
-      const observed = skew ? this.observeProcess(pid, "merge") : sample
+      const singleton = rows.length === 1 ? rows[0] : undefined
+      const checkAge = singleton && singleton.process !== caller && needsAgeCheck(singleton)
+      const observed = skew || checkAge ? (this.observeProcess(pid, "confirm") ?? undefined) : sample
       attempt.evidence = { pid, caller, hint, observed, rows, holders: this.processHolders(pid, process, sample), skew }
       if (skew) attempt.before = rows
     }
@@ -2894,7 +2897,7 @@ export class RelayCore {
     const known = rowSessions(row, attempt.live)
     const supplied = attempt.harnessSession || evidence.eventSession
     if (new Set([...known, attempt.harnessSession, evidence.eventSession].filter(Boolean)).size > 1) return
-    if (!row.process_key && !canonicalPid(row.process) && (!observed || !oldEnough(row, observed))) return
+    if (needsAgeCheck(row) && (!observed || !oldEnough(row, observed))) return
     if (sameInstance(caller, hint, row.process, row.process_key, observed, !!supplied && known.has(supplied), this.processPlatform)) return row
   }
 
@@ -3522,7 +3525,7 @@ export class RelayCore {
       if (rows.length <= 1) {
         const pid = processPid(hook.process)
         const others = pid ? (byPid.get(pid) ?? []) : []
-        const observed = pid ? this.observeProcess?.(pid, "match") : undefined
+        const observed = pid ? (this.observeProcess?.(pid, "match") ?? undefined) : undefined
         const possible = others.filter((row) => plausible(row.process, observed))
         const outside = (pid ? (heldByPid.get(pid) ?? []) : []).filter((row) => plausible(row.session, observed)).map((row) => row.id)
         if (possible.some((row) => row.id !== hook.id)) {
@@ -5569,13 +5572,14 @@ export class RelayCore {
     if (!this.alive(pid)) return false
     const suffix = match![2]
     if (suffix === undefined) return true
-    if (!canonicalPid(key)) {
+    const canonicalStart = canonicalPid(key) !== undefined
+    if (!canonicalStart) {
       const started = this.startOf?.(pid, suffix)
       if (started === undefined || started === suffix) return true
       if (!this.observeProcess || !processPid(key)) return false
     }
     const observed = this.observeProcess?.(pid, "liveness")
-    return !observed || !!canonical(key, null, observed)
+    return observed ? !!canonical(key, null, observed) : canonicalStart || observed === null
   }
 
   /**
@@ -11063,6 +11067,10 @@ function hookForTransfer(attempt: SessionAttempt | undefined, id: string, key: s
 
 function plausible(key: string | null, observed?: ProcessObservation): boolean {
   return !!key && (observed ? !!canonical(key, null, observed, true) : !!processPid(key))
+}
+
+function needsAgeCheck(row: EndpointRow): boolean {
+  return !!row.process && !row.process_key && !canonicalPid(row.process)
 }
 
 function oldEnough(row: EndpointRow, observed: ProcessObservation): boolean {

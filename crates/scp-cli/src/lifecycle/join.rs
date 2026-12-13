@@ -6,16 +6,16 @@ use crate::fleet::view::{text, truthy};
 use crate::open::{PS_UNREAD, connect_shell, local_handle, runtime, walk};
 use crate::term::out;
 use crate::{Call, Done, Fail, route, usage};
-use scp_core::protocol::{CLI_NAME, PROTOCOL};
+use scp_core::protocol::CLI_NAME;
 use scp_mcp::Claim;
 use scp_mcp::client::relay_dir;
 use scp_mcp::identity::{
-    CODEX_THREAD_KEY, IdentityInput, codex_shell, hook_format, joins_only, relay_identity,
-    safe_cwd, session_key,
+    CODEX_THREAD_KEY, IdentityInput, codex_shell, hello_with_process_key, hook_format, joins_only,
+    relay_identity, safe_cwd, session_key,
 };
 use scp_mcp::membership::read_session_marker;
 use scp_mcp::ps::{Env, SHELL_PS_TIMEOUT_MS, Table, harness_at, read_ps_table};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::rc::Rc;
 
 /// the MCP tool that joins from outside a codex sandbox, as the usage errors name it
@@ -160,13 +160,10 @@ pub fn join(call: &Call) -> Done {
     if let Some(under) = under.filter(|u| !u.is_empty()) {
         joining.insert("under".into(), Value::from(under));
     }
-    let hello = json!({
-        "protocol": PROTOCOL,
-        "capabilities": [scp_core::address::LOCAL_ADDRESSES],
-        "transient": true,
-        "claim": Value::Object(claim),
-        "join": Value::Object(joining),
-    });
+    let mut hello = Map::new();
+    hello.insert("transient".into(), Value::Bool(true));
+    hello.insert("claim".into(), Value::Object(claim));
+    hello.insert("join".into(), Value::Object(joining));
     if let Ok(exe) = std::env::current_exe() {
         scp_mcp::spawn::set_native_daemon(exe);
     }
@@ -174,7 +171,7 @@ pub fn join(call: &Call) -> Done {
     let local = tokio::task::LocalSet::new();
     let view = local.block_on(&runtime, async {
         let client = connect_shell(&dir, call.env, &tool).await?;
-        let reply = client.request_line("hello", hello).await;
+        let reply = hello_with_process_key(hello, |fields| client.hello_line(fields)).await;
         client.close();
         let result = result_of(&reply?)?;
         Ok::<Json, Fail>(result.get("endpoint").cloned().unwrap_or(Json::Null))

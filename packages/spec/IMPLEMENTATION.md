@@ -136,7 +136,7 @@ A harness whose tool protocol supports server-initiated messages MAY receive mes
 - The push wait is configured per install: default 600 s, 0 disables, range 0 to 3600. The effective wait is the smaller of the install setting and `SCP_PUSH_WAIT`.
 - A wakeable session (SPEC section 8.6), such as one under `swarm claude`, `swarm claude --bg` or `swarm codex`, does not wait: its stop shows only the worker messages already unread and ends the turn, and the waker brings the later ones. A waker that connects ends a waiting or gathering stop.
 - The installed Claude Code and Codex stop hooks with a push wait carry `"statusMessage": "waiting for worker messages (swarm)"`, which the harness shows while the stop runs. A prompt-submit hook that runs during the wait ends it (`prompted`); whether a prompt typed then runs it at once or only after the stop is up to the harness.
-- When counting live workers, the broker checks a differing legacy start against the running process before treating the pid as reused (SPEC Appendix E.3). It compares canonical starts exactly and counts an unreadable start as running while the pid exists.
+- When counting live workers on Linux and macOS, the broker checks a differing legacy start against the running process (SPEC Appendix E.3). A missing table start or a pending local read counts as running while the pid exists. If observation fails or the host has no observer, a confirmed table mismatch counts as ended. Canonical starts compare only with the observed canonical key.
 
 ## Spawn launcher
 

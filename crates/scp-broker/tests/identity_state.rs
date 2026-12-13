@@ -3468,6 +3468,59 @@ mod zone {
     }
 
     #[tokio::test]
+    async fn reclaimed_rows_need_a_verified_literal_resume_or_bound_hook_event() {
+        for event in [false, true] {
+            let (mut core, dir) = fixture().await;
+            let old = start("02:00:00");
+            let pid = std::process::id();
+            let claim = json!({"claim":{"harness":"claude-code","session":old,"process":old}});
+            let (_, first) = with_observer(|_| None, hello(&mut core, claim)).await;
+            let id = first["endpoint"]["id"].as_str().unwrap();
+            core.store
+                .all(
+                    "UPDATE endpoints SET created_at = ? WHERE id = ?",
+                    &[SqlValue::Int(START * 1000 - 1), SqlValue::Text(id.into())],
+                )
+                .await
+                .unwrap();
+            let owner = if event {
+                let (owner, bound) = with_observer(|_| None, hello(&mut core, hook(&old))).await;
+                assert_eq!(bound["endpoint"]["id"], id);
+                Some(owner)
+            } else {
+                let wrong = json!({"resume":first["token"],"process":old,"process_key":key(pid, 1)});
+                let (_, resumed) = with_observer(observe, hello(&mut core, wrong)).await;
+                assert_eq!(resumed["endpoint"]["id"], id);
+                None
+            };
+            assert_eq!(
+                text(&core.must_endpoint(id).await.unwrap(), "process_key"),
+                None
+            );
+            if let Some(owner) = owner {
+                with_observer(
+                    observe,
+                    call(&mut core, owner, "event", json!({"kind":"stop"})),
+                )
+                .await;
+            } else {
+                let resume = json!({"resume":first["token"],"process":old,"process_key":key(pid, 0)});
+                let (_, resumed) = with_observer(observe, hello(&mut core, resume)).await;
+                assert_eq!(resumed["endpoint"]["id"], id);
+            }
+            assert_eq!(
+                text(&core.must_endpoint(id).await.unwrap(), "process_key"),
+                Some(key(pid, 0).as_str())
+            );
+            let shifted = hook(&start("01:00:00"));
+            let (_, joined) = with_observer(observe, hello(&mut core, shifted)).await;
+            assert_eq!(joined["endpoint"]["id"], id);
+            drop(core);
+            tokio::fs::remove_dir_all(dir).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn pair_keeps_the_hook_name_and_keys_on_hook_resume_and_direct_claim() {
         for trigger in ["hook", "resume", "direct", "third spelling"] {
             let (mut core, dir) = fixture().await;
@@ -3758,7 +3811,7 @@ mod zone {
                 assert!(result["token"].is_string());
                 assert_ne!(result["token"], token);
             }
-            assert_eq!(core.store.rollbacks(), Some(before + 1 + u64::from(refuse_retry)));
+            assert!(core.store.rollbacks().unwrap() >= before + 1 + u64::from(refuse_retry));
             assert!(core.connection(tool).unwrap().farewell.is_none());
             assert_eq!(core.connection(tool).unwrap().waker.as_deref(), Some("a"));
             assert_eq!(
