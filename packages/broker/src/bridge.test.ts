@@ -1141,6 +1141,33 @@ describe("bridge", () => {
     expect((await review.request<SendResult>("send", { to: "a/lead", body: "hi" })).deliveries[0]).toMatchObject({ wake: "channels" })
   })
 
+  test("a local hello resyncs the bridge only when policy changes", async () => {
+    const broker = await machine(hubServer(), "desk")
+    const resync = spyOn(broker.bridge!, "resync")
+    try {
+      await agent(broker, "lead")
+      expect(resync).not.toHaveBeenCalled()
+      writeFileSync(broker.policyFile, JSON.stringify({ rules: [{ match: "handle:lead", scope: ["tree:descendants"] }] }))
+      await agent(broker, "review")
+      expect(resync).toHaveBeenCalledTimes(1)
+    } finally {
+      resync.mockRestore()
+    }
+  })
+
+  test("the first mirror after restart carries policy caps before any local hello", async () => {
+    const fake = hubServer()
+    const root = mkdtempSync(join(tmpdir(), "relay-bridge-policy-"))
+    const first = await machine(fake, "a", { root })
+    await agent(first, "lead")
+    await first.stop()
+
+    await machine(fake, "a", { root, policy: { rules: [{ match: "handle:lead", scope: ["tree:descendants"] }] } })
+    const peer = await machine(fake, "b")
+    const lead = peer.core.remoteViews({ machine: "a" }).find((v) => v.address === "ada/a/lead")
+    expect(lead?.caps?.caps ?? []).toContainEqual(expect.objectContaining({ by: "policy", sels: [{ sel: "tree:descendants" }] }))
+  })
+
   test("a policy cap loosened on reload reaches the other machines, so a send the machine now admits passes there", async () => {
     const fake = hubServer()
     const a = await machine(fake, "a", { policy: { rules: [{ match: "handle:lead", scope: ["tree:descendants"] }] } })
@@ -1505,4 +1532,32 @@ describe("across accounts", () => {
     expect((await raw("hello", { protocol: PROTOCOL, machine: "b", bridge: true })).error).toBeUndefined()
     expect((await raw("subscribe", { after: 0 })).result).toMatchObject({ replayed: 0 })
   })
+})
+
+test("bridge routes to visible survivor", async () => {
+  const fake = hubServer()
+  const a = await machine(fake, "a")
+  const b = await machine(fake, "b", { token: OTHER_TOKEN })
+  const sender = await agent(b, "sender")
+  const key = `pid:${process.pid}:fixture`
+  const tool = a.core.claim({ handle: "tool", harness: "claude-code", process: key })
+  await a.bridge!.mirrorNow!([tool.endpoint.id])
+  const remote = (handle: string) => b.core.remoteViews().find((row) => row.address === `ada/a/${handle}`)
+  await waitFor(() => remote("tool"), "the original destination")
+  // The hub can already have addressed mail to the old handle when the merge commits.
+  const hook = { handle: "coordinator", harness: "claude-code", process: key, session: key }
+  const { endpoint } = a.core.sessionOperation(
+    () => new Map(),
+    (probe) => a.core.claim(hook, { transient: true, probe }),
+  )
+  expect(endpoint.id).not.toBe(tool.endpoint.id)
+  const sent = await sender.request<SendResult>("send", { to: "a/tool", body: "in flight" })
+  await waitFor(() => a.core.hasUnread(endpoint.id), "mail at the surviving endpoint")
+  expect(a.core.inbox(endpoint.id).map((m) => m.id)).toEqual([sent.id])
+  expect(a.core.inbox(tool.endpoint.id)).toEqual([])
+  a.bridge!.resync()
+  const view = await waitFor(() => remote("coordinator"), "the new destination")
+  expect(view).not.toHaveProperty("wake_note")
+  expect(view).not.toHaveProperty("wake_on")
+  expect(remote("tool")?.presence ?? "offline").toBe("offline")
 })

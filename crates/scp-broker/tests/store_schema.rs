@@ -549,3 +549,58 @@ async fn audit_retention_honors_forever_noise_limit_and_append_only_trigger() {
     );
     temp.close().await;
 }
+
+#[tokio::test]
+async fn remember_local_session_keys_once() {
+    let temp = TempStore::new().await;
+    let store = temp.store.as_ref();
+    migrate(store, NOW).await.expect("fresh");
+    for statement in [
+        "DROP INDEX endpoints_session_key",
+        "ALTER TABLE endpoints DROP COLUMN session_key",
+        "DROP TABLE aliases",
+        "INSERT INTO endpoints (id,handle,kind,created_at,process,session,token_hash,parent_ep,hook_ended,remote) VALUES
+        ('a','custom','agent',0,'pid:7:start','env:team',NULL,NULL,NULL,NULL),
+        ('b','token','agent',0,'pid:8:Sat-10:10',NULL,'hash',NULL,1,NULL),
+        ('c','idle','agent',0,'pid:9:0',NULL,NULL,NULL,NULL,NULL),
+        ('d','bare','agent',0,'pid:9','k',NULL,NULL,NULL,NULL),
+        ('e','bad','agent',0,'pid:1:bad key','k',NULL,NULL,NULL,NULL),
+        ('f','remote','agent',0,'pid:1:x','k',NULL,NULL,NULL,'desk/r'),
+        ('g','gone:g','agent',0,'pid:1:x','k',NULL,NULL,NULL,NULL),
+        ('h','_gone_h','agent',0,'pid:1:x','k',NULL,NULL,NULL,NULL),
+        ('i','sub','agent',0,'pid:1:x','sub:s:root',NULL,NULL,NULL,NULL),
+        ('j','child','agent',0,'pid:1:x',NULL,NULL,'a',NULL,NULL),
+        ('k','left','agent',0,'pid:1:x',NULL,NULL,NULL,1,NULL)",
+    ] {
+        store.all(statement,&[]).await.expect("legacy schema");
+    }
+    migrate(store, NOW).await.expect("upgrade");
+    let keys = "SELECT id,session_key FROM endpoints WHERE session_key IS NOT NULL ORDER BY id";
+    assert_eq!(
+        json_rows(store.read(keys, &[]).await.expect("keys")),
+        json!([
+            {"id":"a","session_key":"env:team"},{"id":"b","session_key":"pid:8:Sat-10:10"},{"id":"c","session_key":"pid:9:0"}
+        ])
+    );
+    store
+        .all(
+            "UPDATE endpoints SET session_key = NULL WHERE id = 'a'",
+            &[],
+        )
+        .await
+        .expect("clear");
+    store.all("INSERT INTO endpoints (id,handle,kind,process,created_at) VALUES ('old','old','agent','pid:9:0',0)",&[]).await.expect("old insert");
+    store.all("INSERT INTO aliases (handle,endpoint,created_at) VALUES ('custom','b',0),('lost','missing',0),('far','f',0),('gone','h',0),('good','c',0)",&[]).await.expect("aliases");
+    migrate(store, NOW).await.expect("repeat");
+    assert_eq!(store.read(keys, &[]).await.expect("no replay").len(), 2);
+    assert_eq!(
+        json_rows(
+            store
+                .read("SELECT handle FROM aliases", &[])
+                .await
+                .expect("valid aliases")
+        ),
+        json!([{"handle":"good"}])
+    );
+    temp.close().await;
+}

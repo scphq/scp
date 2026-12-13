@@ -114,3 +114,71 @@ async fn applying_the_same_snapshot_again_reads_and_writes_no_row() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn bridge_delivers_to_local_alias() {
+    use scp_broker::bridge::route::Injected;
+    use scp_broker::core::{now_ms, timestamp};
+    let (mut core, dir) = fixture().await;
+    let conn = core.state.connect();
+    let hello =
+        json!({"protocol":"scp/1","claim":{"handle":"coordinator","harness":"claude-code"}});
+    let result = core
+        .dispatch(conn, "hello", hello.as_object().expect("params"))
+        .await
+        .expect("claim");
+    let id = result["endpoint"]["id"].as_str().expect("id");
+    core.store
+        .all(
+            "INSERT INTO aliases (handle,endpoint,created_at) VALUES ('tool',?,1)",
+            &[SqlValue::Text(id.into())],
+        )
+        .await
+        .expect("alias");
+    assert_eq!(
+        core.local_target(&json!("laptop/tool"))
+            .await
+            .expect("local"),
+        id
+    );
+    assert!(core.local_target(&json!("desk/tool")).await.is_err());
+    assert!(core.remote_endpoint("desk", "tool").await.is_err());
+    assert!(
+        core.local_row_at("local/tool")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    let now = now_ms();
+    let mut envelope = json!({
+        "id":"msg_alias0001","thread":"msg_alias0001","reply_to":null,"kind":"message","to":"laptop/tool",
+        "body":{"text":"mail","mime":"text/plain"},"data_class":"public","attachments":[],"hop":0,
+        "created_at":timestamp(now),"expires_at":timestamp(now+60_000),
+        "from":{"address":"local/desk/worker","user":"local","auth":"account","claims":{}}
+    });
+    let outcome = core
+        .inject_remote(&json!("laptop/tool"), &envelope)
+        .await
+        .expect("inject");
+    assert!(matches!(outcome,Injected::Admitted(endpoint) if endpoint == id));
+    assert_eq!(
+        core.inbox(id, &Default::default()).await.expect("inbox")["messages"][0]["id"],
+        "msg_alias0001"
+    );
+    let local = core.local_rows(true).await.expect("mirror");
+    assert!(local.iter().all(|(_, v)| v["address"] != "local/tool"
+        && v.get("wake_note").is_none()
+        && v.get("wake_on").is_none()));
+    let rules = json!({"in":["tree:children"]});
+    core.rules_set(conn, rules.as_object().expect("params"))
+        .await
+        .expect("rules");
+    envelope["id"] = json!("msg_alias0002");
+    let outcome = core
+        .inject_remote(&json!("laptop/tool"), &envelope)
+        .await
+        .expect("hidden");
+    assert!(matches!(outcome, Injected::Refused(_)));
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}

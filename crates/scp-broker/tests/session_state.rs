@@ -276,3 +276,219 @@ fn text_lengths_count_utf16_units_and_strip_controls_after_whitespace() {
         Some("ab c".into())
     );
 }
+
+#[tokio::test]
+async fn owning_calls_merge_once() {
+    use scp_broker::core::now_ms;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    let process = format!("pid:{}:surface", std::process::id());
+    for trigger in [
+        "claim",
+        "legacy",
+        "resume",
+        "hook",
+        "join",
+        "race",
+        "event",
+        "foreign",
+        "conflict",
+        "end",
+        "superseded",
+        "replace",
+    ] {
+        let mut test = TestCore::new().await;
+        let token = scp_broker::claims::token("kre");
+        let hash = scp_broker::claims::hash(&token);
+        let event = matches!(trigger, "event" | "foreign" | "conflict" | "end");
+        test.store.all("UPDATE endpoints SET harness = 'claude-code',process = ?,connections = 0 WHERE id IN ('sender','recipient')",&[SqlValue::Text(process.clone())]).await.expect("process");
+        test.store
+            .all(
+                "UPDATE endpoints SET token_hash = ?,hibernate = ? WHERE id = 'sender'",
+                &[
+                    SqlValue::Text(hash.clone()),
+                    if event {
+                        SqlValue::Text("held".into())
+                    } else {
+                        SqlValue::Null
+                    },
+                ],
+            )
+            .await
+            .expect("tool");
+        test.store.all("UPDATE endpoints SET named = 1,session = 'key',session_key = 'key',hook_seen = ? WHERE id = 'recipient'",&[SqlValue::Int(now_ms())]).await.expect("hook");
+        let tool = test.core.state.connect();
+        if matches!(trigger, "superseded" | "replace" | "hook" | "join" | "race") {
+            test.core
+                .state
+                .bind(tool, Some("sender".into()), Mode::Agent);
+            test.store
+                .all(
+                    "UPDATE endpoints SET connections = 1, surface = 'one' WHERE id = 'sender'",
+                    &[],
+                )
+                .await
+                .expect("live");
+            test.core
+                .state
+                .connections
+                .get_mut(&tool)
+                .expect("tool")
+                .surface = Some(scp_broker::state::Surface {
+                process: Some(process.clone()),
+                instance: "older".into(),
+                harness_session: Some("one".into()),
+            });
+        }
+        let mut request = json!({"protocol":"scp/1","claim":{"handle":"tool","harness":"claude-code","session":"key","process":process,"harness_session":"one"}});
+        match trigger {
+            "claim" | "replace" => request["instance"] = json!("newer"),
+            "legacy" | "superseded" => {}
+            "resume" => request = json!({"protocol":"scp/1","resume":token}),
+            _ => {
+                request["transient"] = json!(true);
+                if trigger == "join" {
+                    request["join"] = json!({"handle":"recipient"});
+                }
+                if trigger == "foreign" {
+                    request["claim"]["process"] = json!("pid:4194304:foreign");
+                }
+                if event {
+                    request["claim"]
+                        .as_object_mut()
+                        .expect("claim")
+                        .remove("harness_session");
+                }
+            }
+        }
+        let conn = test.core.state.connect();
+        let reply = if trigger == "race" {
+            let other = test.core.state.connect();
+            let shared = Arc::new(Mutex::new(test.core));
+            let run = async |c| {
+                shared
+                    .lock()
+                    .await
+                    .dispatch(c, "hello", &params(request.clone()))
+                    .await
+            };
+            let (left, right) = tokio::join!(Box::pin(run(conn)), Box::pin(run(other)));
+            assert_eq!(right.expect("second")["endpoint"]["id"], "recipient");
+            test.core = Arc::try_unwrap(shared)
+                .ok()
+                .expect("sole core")
+                .into_inner();
+            left
+        } else {
+            test.core.dispatch(conn, "hello", &params(request)).await
+        };
+        if trigger == "superseded" {
+            assert_eq!(
+                reply.expect_err("older surface").data.expect("error").code,
+                ErrorCode::Superseded
+            );
+        } else {
+            let reply = reply.expect("bound");
+            assert_eq!(reply["endpoint"]["id"], "recipient", "{trigger}");
+            if matches!(trigger, "claim" | "legacy" | "replace") {
+                assert_ne!(reply["token"], token);
+                let current = test
+                    .core
+                    .must_endpoint("recipient")
+                    .await
+                    .expect("new token");
+                assert_eq!(
+                    text(&current, "token_hash"),
+                    Some(
+                        scp_broker::claims::hash(reply["token"].as_str().expect("token")).as_str()
+                    )
+                );
+            } else {
+                assert!(reply.get("token").is_none());
+            }
+        }
+        if event {
+            test.store
+                .all(
+                    "UPDATE endpoints SET hibernate = NULL WHERE id = 'sender'",
+                    &[],
+                )
+                .await
+                .expect("ready");
+            if trigger == "conflict" {
+                test.store
+                    .all(
+                        "UPDATE endpoints SET harness_session = 'before' WHERE id = 'recipient'",
+                        &[],
+                    )
+                    .await
+                    .expect("old id");
+            }
+            let kind = if trigger == "end" {
+                "session_end"
+            } else {
+                "stop"
+            };
+            test.core
+                .dispatch(
+                    conn,
+                    "event",
+                    &params(json!({"kind":kind,"session_id":"one"})),
+                )
+                .await
+                .expect("event");
+        }
+        let audits = test
+            .store
+            .all(
+                "SELECT endpoint,ref,detail FROM audit WHERE event = 'merge'",
+                &[],
+            )
+            .await
+            .expect("audit");
+        if matches!(trigger, "foreign" | "end" | "conflict" | "superseded") {
+            assert!(audits.is_empty(), "{trigger}");
+        } else {
+            assert_eq!(audits.len(), 1, "{trigger}");
+            assert_eq!(text(&audits[0], "endpoint"), Some("recipient"));
+            assert_eq!(audits[0]["ref"], SqlValue::Null);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(
+                    text(&audits[0], "detail").expect("detail")
+                )
+                .expect("json"),
+                json!({"from":"local/sender","to":"local/recipient","reason":"session"})
+            );
+            let row = test
+                .core
+                .must_endpoint("recipient")
+                .await
+                .expect("survivor");
+            if trigger == "event" {
+                assert_eq!(text(&row, "harness_session"), Some("one"));
+            }
+            if !matches!(trigger, "claim" | "legacy" | "replace") {
+                assert_eq!(text(&row, "token_hash"), Some(hash.as_str()));
+            }
+            if trigger == "replace" {
+                assert!(test.core.state.superseded.contains(&"older".to_owned()));
+            }
+            if matches!(trigger, "hook" | "join" | "race" | "replace") {
+                assert_eq!(
+                    test.core
+                        .connection(tool)
+                        .expect("tool")
+                        .endpoint
+                        .as_deref(),
+                    Some("recipient")
+                );
+            }
+            let marker =
+                scp_mcp::membership::read_session_marker(&test.dir.to_string_lossy(), "key")
+                    .expect("marker");
+            assert!(marker.joined);
+            assert_eq!(marker.handle.as_deref(), Some("recipient"));
+        }
+        test.close().await;
+    }
+}

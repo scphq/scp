@@ -820,3 +820,32 @@ test("sweep prunes observed activity for deleted and retired rows while retainin
   // biome-ignore lint/complexity/useLiteralKeys: inspect private activity storage
   expect([...core["observed"]]).toEqual([[id("live"), clock.now]])
 })
+
+test("local mail follows aliases", () => {
+  const { broker, brokerDb, hub } = pair()
+  const b = broker.claim({ handle: "coordinator", harness: "claude-code" }).endpoint
+  brokerDb.query("INSERT INTO aliases VALUES ('tool', ?, 0)").run(b.id)
+  broker.mirror("desk", [view("local/tool")])
+  const remote = broker.remoteEndpoint("desk", "tool")
+  const from = broker.claim({ handle: "sender" }).endpoint.id
+  const to = ["tool", "local/tool", "me/tool", "laptop/tool", "ada/laptop/tool", "desk/tool"]
+  expect(broker.send(from, { to, body: "here" }).deliveries.map((d) => d.endpoint)).toEqual([b.id, remote])
+  expect(code(() => broker.localTarget("desk/tool"))).toBe("not_found")
+  expect(code(() => broker.remoteEndpoint("laptop", "tool"))).toBe("not_found")
+  expect(code(() => broker.checkPolicy("tool", "coordinator"))).toBe("not_found")
+  expect(broker.list().map((row) => row.address)).not.toContain("local/tool")
+  hub.mirror("laptop", [view("local/tool")])
+  const sender = hub.claimOn("desk", { handle: "sender" })
+  const inbound = () => {
+    const sent = hub.send(sender.endpoint.id, { to: "laptop/tool", body: "from desk" })
+    const { endpoint, message } = hub.delivery(sent.deliveries[0]!.seq)!
+    const target = broker.localTarget(endpoint)
+    expect(target).toBe(b.id)
+    expect(broker.inboundRefusal(target, message)).toBeNull()
+    broker.admit(target, message)
+  }
+  inbound()
+  broker.rulesSet({ kind: "human", tty: true }, { endpoint: "coordinator", in: ["tree:children"] })
+  expect(code(inbound)).toBe("not_found")
+  expect(broker.inbox(b.id).map((m) => m.body.text)).toEqual(["here", "from desk"])
+})

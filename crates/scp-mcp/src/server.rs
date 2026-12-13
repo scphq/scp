@@ -323,6 +323,13 @@ fn error_line(id: &Value, code: i64, message: &str) -> String {
     )
 }
 
+struct Wake {
+    /// A new allocation on each change distinguishes a late reply even if the value changes back.
+    via: Rc<str>,
+    pending: Weak<Client>,
+    advertised: Weak<Client>,
+}
+
 struct Shim {
     options: Options,
     output: Rc<dyn Fn(&str)>,
@@ -342,9 +349,7 @@ struct Shim {
     stopped: Cell<bool>,
     channel_pushed: RefCell<Recent<()>>,
     channel_loop: Cell<bool>,
-    /// None until initialize; then the wake to advertise, None advertising nothing
-    wake: RefCell<Option<Option<String>>>,
-    advertised: RefCell<Option<(Weak<Client>, String)>>,
+    wake: RefCell<Option<Wake>>,
     bound: RefCell<Option<Claim>>,
     rebound: Cell<bool>,
     in_flight: watch::Sender<usize>,
@@ -528,6 +533,13 @@ impl Shim {
             if let Some(token) = token {
                 let mut fields = Map::new();
                 fields.insert("resume".into(), Value::String(token));
+                for key in ["session", "process"] {
+                    put(
+                        &mut fields,
+                        key,
+                        claim.get(key).filter(|v| v.is_string()).cloned(),
+                    );
+                }
                 if let Some(instance) = &self.instance {
                     fields.insert("instance".into(), Value::String(instance.clone()));
                     put(
@@ -542,7 +554,7 @@ impl Shim {
                     Err(CallError::Relay { code, .. }) if code == "superseded" => {
                         return Err(CallError::relay("superseded", ""));
                     }
-                    Err(error) if error.is_relay() => {}
+                    Err(error) if error.is_relay() && !error.is_broker_stopping() => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -588,27 +600,45 @@ impl Shim {
         Ok(next)
     }
 
-    /// tells the broker how a message wakes this session, once per connection and value, once both it and the client are known
-    fn advertise(&self) {
+    fn current(&self, client: &Rc<Client>) -> bool {
+        self.client
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| Rc::ptr_eq(c, client))
+    }
+
+    /// A failed wake is retried by the next call, never by its own completion.
+    fn advertise(self: &Rc<Self>) {
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
-        let Some(wake) = self.wake.borrow().clone() else {
+        let mut state = self.wake.borrow_mut();
+        let Some(wake) = state.as_mut() else {
             return;
         };
-        let via = wake.unwrap_or_else(|| "none".into());
-        {
-            let advertised = self.advertised.borrow();
-            let same = advertised.as_ref().is_some_and(|(sent, at)| {
-                Weak::ptr_eq(sent, &Rc::downgrade(&client)) && *at == via
-            });
-            if same || (via == "none" && advertised.is_none()) {
-                return;
-            }
+        let connection = Rc::downgrade(&client);
+        if wake.pending.ptr_eq(&connection) || wake.advertised.ptr_eq(&connection) {
+            return;
         }
-        *self.advertised.borrow_mut() = Some((Rc::downgrade(&client), via.clone()));
+        wake.pending = connection.clone();
+        let via = wake.via.clone();
+        let reply = client.request_line("wake", json!({ "via": via.as_ref() }));
+        let weak = Rc::downgrade(self);
         tokio::task::spawn_local(async move {
-            let _ = client.request("wake", json!({ "via": via })).await;
+            let success = reply.await.is_ok();
+            let Some(shim) = weak.upgrade() else {
+                return;
+            };
+            let mut state = shim.wake.borrow_mut();
+            if let Some(wake) = state.as_mut()
+                && Rc::ptr_eq(&wake.via, &via)
+                && wake.pending.ptr_eq(&connection)
+            {
+                wake.pending = Weak::new();
+                if success && connection.upgrade().is_some_and(|c| shim.current(&c)) {
+                    wake.advertised = connection;
+                }
+            }
         });
     }
 
@@ -617,6 +647,7 @@ impl Shim {
             return Err(error);
         }
         if let Some(client) = self.client.borrow().clone() {
+            self.advertise();
             return Ok(client);
         }
         let existing = self.connecting.borrow().clone();
@@ -642,17 +673,29 @@ impl Shim {
         opened.unwrap_or_else(|| Err(CallError::Io("the relay MCP shim is stopping".into())))
     }
 
+    async fn request(
+        &self,
+        client: &Rc<Client>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CallError> {
+        let result = client.request(method, params).await?;
+        if method == "whoami" && self.current(client) {
+            *self.me.borrow_mut() = Some(result.clone());
+        }
+        Ok(result)
+    }
+
     /// a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call
     /// tried once more
     async fn call(self: &Rc<Self>, method: &str, params: Value) -> Result<Value, CallError> {
         let first = self.ensure().await?;
-        match first.request(method, params.clone()).await {
+        match self.request(&first, method, params.clone()).await {
             Ok(result) => Ok(result),
             Err(error) if self.stopped.get() => Err(error),
             Err(error) if error.is_relay() && !error.is_broker_stopping() => Err(error),
             Err(error) => {
-                let current = self.client.borrow().clone();
-                if current.is_some_and(|c| Rc::ptr_eq(&c, &first)) {
+                if self.current(&first) {
                     self.client.borrow_mut().take();
                     if error.is_broker_stopping() {
                         tokio::task::spawn_local(async move {
@@ -663,9 +706,13 @@ impl Shim {
                         first.close();
                     }
                 }
-                self.ensure().await?.request(method, params).await
+                self.request(&self.ensure().await?, method, params).await
             }
         }
+    }
+
+    async fn heartbeat(self: Rc<Self>) {
+        let _ = self.call("whoami", json!({})).await;
     }
 
     fn me_view(&self) -> Option<Value> {
@@ -747,6 +794,7 @@ impl Shim {
                     return Ok(text(&lines.join("\n"), false));
                 }
                 let all = bool_arg(args, "all")? == Some(true);
+                self.call("whoami", json!({})).await?;
                 let listed = self
                     .call("list", json!({ "all": all, "historic": true }))
                     .await?;
@@ -1505,7 +1553,7 @@ impl Shim {
         Ok(())
     }
 
-    fn initialize(&self, params: &Map<String, Value>) -> String {
+    fn initialize(self: &Rc<Self>, params: &Map<String, Value>) -> String {
         let asked = params.get("protocolVersion").and_then(Value::as_str);
         let protocol = asked
             .filter(|v| MCP_PROTOCOLS.contains(v))
@@ -1530,21 +1578,32 @@ impl Shim {
         } else {
             None
         };
-        let wake = if self.options.channels && channel_client {
-            Some(self.options.wake.clone().unwrap_or_else(|| {
-                if named == Some("pi") {
-                    "pi".into()
-                } else {
-                    "channels".into()
-                }
-            }))
+        let via = if self.options.channels && channel_client {
+            let default = if named == Some("pi") {
+                "pi"
+            } else {
+                "channels"
+            };
+            self.options.wake.as_deref().unwrap_or(default)
         } else if inbox.is_some() {
-            Some("claude-inbox".into())
+            "claude-inbox"
         } else {
-            None
+            "none"
         };
         *self.inbox.borrow_mut() = inbox;
-        *self.wake.borrow_mut() = Some(wake);
+        if self
+            .wake
+            .borrow()
+            .as_ref()
+            .map_or("none", |w| w.via.as_ref())
+            != via
+        {
+            *self.wake.borrow_mut() = Some(Wake {
+                via: Rc::from(via),
+                pending: Weak::new(),
+                advertised: Weak::new(),
+            });
+        }
         self.advertise();
         let experimental = if self.options.channels {
             ",\"experimental\":{\"claude/channel\":{}}"
@@ -1687,6 +1746,17 @@ fn status_text(view: &Value) -> String {
     )
 }
 
+pub fn peer_presence_text(presence: String, note: Option<&str>, wake_on: Option<&str>) -> String {
+    match (note, wake_on) {
+        (Some("split"), Some(address)) if !address.is_empty() => {
+            format!("{presence} (turn, wake on {address})")
+        }
+        (Some("split"), _) => format!("{presence} (turn, split)"),
+        (Some("no_tool_surface"), _) => format!("{presence} (turn, no MCP)"),
+        _ => presence,
+    }
+}
+
 fn peer_line(p: &Value) -> String {
     let title = get(p, "title")
         .filter(|t| truthy(Some(t)))
@@ -1698,7 +1768,13 @@ fn peer_line(p: &Value) -> String {
     [
         shown("address"),
         shown("kind"),
-        shown("presence"),
+        shown("presence").map(|presence| {
+            peer_presence_text(
+                presence,
+                get(p, "wake_note").and_then(Value::as_str),
+                get(p, "wake_on").and_then(Value::as_str),
+            )
+        }),
         title,
         status,
         shown("reason"),
@@ -1735,19 +1811,14 @@ fn channel_line(message: &Value, seq: &Value, content: &str) -> String {
     )
 }
 
-/// serves MCP on `input` until it ends, writing each JSON-RPC line (newline included) with `output`; runs on a tokio LocalSet
-pub async fn run<R>(options: Options, mut input: R, output: Rc<dyn Fn(&str)>)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let heartbeat_ms = options.heartbeat_ms.max(1);
+fn new_shim(options: Options, output: Rc<dyn Fn(&str)>) -> Rc<Shim> {
     let bound = (!options.defer_claim).then(|| options.claim.clone());
     let instance = (!options.defer_claim
         && options.thread_claim.is_none()
         && options.claim.get("exact") != Some(&Value::Bool(true))
         && !options.claim.contains_key("subagent"))
     .then(|| format!("mcp-{}", hex::encode(rand::random::<[u8; 16]>())));
-    let shim = Rc::new(Shim {
+    Rc::new(Shim {
         spawns: options.spawn.is_some(),
         home: options.env.get("HOME").cloned(),
         options,
@@ -1766,13 +1837,21 @@ where
         channel_pushed: RefCell::new(Recent::new(DELIVERED_KEEP)),
         channel_loop: Cell::new(false),
         wake: RefCell::new(None),
-        advertised: RefCell::new(None),
         bound: RefCell::new(bound),
         rebound: Cell::new(false),
         in_flight: watch::Sender::new(0),
         instance,
         retired: RefCell::new(None),
-    });
+    })
+}
+
+/// serves MCP on `input` until it ends, writing each JSON-RPC line (newline included) with `output`; runs on a tokio LocalSet
+pub async fn run<R>(options: Options, mut input: R, output: Rc<dyn Fn(&str)>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let heartbeat_ms = options.heartbeat_ms.max(1);
+    let shim = new_shim(options, output);
     if shim.session_claim().is_ok() {
         let first = shim.clone();
         tokio::task::spawn_local(async move {
@@ -1793,10 +1872,7 @@ where
             if beat.retired.borrow().is_some() {
                 break;
             }
-            let shim = beat.clone();
-            tokio::task::spawn_local(async move {
-                let _ = shim.call("whoami", json!({})).await;
-            });
+            tokio::task::spawn_local(beat.clone().heartbeat());
         }
     });
 
@@ -1848,6 +1924,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Feed;
     use scp_core::protocol::BROKER_STOPPING;
     use std::cell::RefCell;
 
@@ -2073,12 +2150,8 @@ mod tests {
     const INITIALIZE: &str = r#"{"id":0,"method":"initialize","params":{}}"#;
     const WHOAMI: &str = r#"{"id":1,"method":"tools/call","params":{"name":"relay_whoami"}}"#;
 
-    /// serves `lines` over `connect` as a shim claiming `claim`, each sent once the one before was answered; what the server wrote
-    fn serve_each(connect: Connect, claim: Claim, lines: &[&str]) -> Vec<Value> {
-        use tokio::io::AsyncWriteExt;
-        let written = Rc::new(RefCell::new(String::new()));
-        let sink = written.clone();
-        let options = Options {
+    fn options(connect: Connect, claim: Claim) -> Options {
+        Options {
             connect,
             claim,
             membership: None,
@@ -2094,7 +2167,15 @@ mod tests {
             spawn: None,
             log: Rc::new(|_| {}),
             heartbeat_ms: 60_000,
-        };
+        }
+    }
+
+    /// serves `lines` over `connect` as a shim claiming `claim`, each sent once the one before was answered; what the server wrote
+    fn serve_each(connect: Connect, claim: Claim, lines: &[&str]) -> Vec<Value> {
+        use tokio::io::AsyncWriteExt;
+        let written = Rc::new(RefCell::new(String::new()));
+        let sink = written.clone();
+        let options = options(connect, claim);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2135,6 +2216,215 @@ mod tests {
             out[1]["result"]["content"][0]["text"],
             "unavailable: the relay broker cannot be reached (the relay broker is stopping)"
         );
+    }
+
+    #[test]
+    fn peer_line_shows_only_the_wake_hint_and_public_fields() {
+        let peer = json!({
+            "address": "local/agent", "kind": "agent", "presence": "online", "reason": "open",
+            "wake_note": "split", "wake_on": "local/tool", "session": "env:team",
+            "process": "pid:7:start", "harness_session": "thread", "token_hash": "hidden"
+        });
+        assert_eq!(
+            peer_line(&peer),
+            "local/agent  agent  online (turn, wake on local/tool)  open"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resume_uses_bound_claim() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let keys = json!({
+                    "session": "env:team", "process": "pid:7:start", "harness_session": "thread"
+                });
+                for (deferred, claim) in [(false, keys.clone()), (true, keys), (true, json!({}))] {
+                    let hellos = Rc::new(RefCell::new(Vec::new()));
+                    let seen = hellos.clone();
+                    let connect = broker(Rc::new(move |at, method, params| {
+                        if method != "hello" {
+                            return Ok(json!({}));
+                        }
+                        seen.borrow_mut().push(params.clone());
+                        match at {
+                            0 => Ok(json!({"token":"first"})),
+                            1 => Err(("unauthorized", BROKER_STOPPING)),
+                            2 if params.get("resume").is_some() => Err(("unauthorized", "expired")),
+                            2 => Ok(json!({"token":"next"})),
+                            _ => Err(("superseded", "retired")),
+                        }
+                    }));
+                    let bound = claim.as_object().unwrap().clone();
+                    let mut opts = options(connect, bound.clone());
+                    if deferred {
+                        opts.defer_claim = true;
+                        opts.claim = json!({"session":"default"}).as_object().unwrap().clone();
+                    }
+                    let shim = new_shim(opts, Rc::new(|_| {}));
+                    if deferred {
+                        shim.bind(bound);
+                    }
+                    shim.ensure().await.unwrap().close();
+                    let error = shim.call("whoami", json!({})).await.unwrap_err();
+                    assert!(error.is_broker_stopping());
+                    shim.ensure().await.unwrap().close();
+                    for _ in 0..2 {
+                        let reply = shim.call("whoami", json!({})).await;
+                        assert!(matches!(reply, Err(CallError::Relay { code, .. }) if code == "superseded"));
+                    }
+                    let hellos = hellos.borrow();
+                    assert_eq!(hellos.len(), 5);
+                    assert_eq!(hellos[0]["claim"], claim);
+                    assert_eq!(hellos[3]["claim"], claim);
+                    for (i, token) in [(1, "first"), (2, "first"), (4, "next")] {
+                        let resume = &hellos[i];
+                        assert_eq!(resume["resume"], token);
+                        assert_eq!(resume.get("session"), claim.get("session"));
+                        assert_eq!(resume.get("process"), claim.get("process"));
+                        assert_eq!(resume.get("instance"), hellos[0].get("instance"));
+                        assert_eq!(resume.get("instance").is_some(), !deferred);
+                        assert_eq!(
+                            resume.get("harness_session").and_then(Value::as_str),
+                            (!deferred).then_some("thread")
+                        );
+                    }
+                }
+            })
+            .await;
+    }
+
+    struct Wire {
+        requests: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        feed: Feed,
+    }
+
+    impl Wire {
+        fn pair() -> (Client, Self) {
+            let (client, requests, feed) = Client::framed();
+            (client, Self { requests, feed })
+        }
+
+        async fn next(&mut self, method: &str) -> Value {
+            let line = self.requests.recv().await.unwrap();
+            let request: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(request["method"], method);
+            request
+        }
+
+        fn reply(&self, request: &Value, result: Value) {
+            self.feed.message(
+                json!({"id":request["id"], "result":result})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+
+        fn refuse(&self, request: &Value, message: &str) {
+            let reply = json!({
+                "id":request["id"], "error":{"message":message, "data":{"code":"unauthorized"}}
+            });
+            self.feed.message(reply.to_string().as_bytes());
+        }
+
+        async fn answer(&mut self, method: &str, result: Value) {
+            let request = self.next(method).await;
+            self.reply(&request, result);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wake_retries_and_refreshes_self() {
+        let local = tokio::task::LocalSet::new();
+        let test = local.run_until(async {
+            let (first, mut old) = Wire::pair();
+            let (second, mut new) = Wire::pair();
+            let clients = RefCell::new(VecDeque::from([first, second]));
+            let connect: Connect = Rc::new(move || {
+                let client = clients.borrow_mut().pop_front().unwrap();
+                Box::pin(async move { Ok(client) })
+            });
+            let mut opts = options(connect, Map::new());
+            opts.channels = true;
+            let shim = new_shim(opts, Rc::new(|_| {}));
+            let a = json!({"id":"a","kind":"agent","address":"local/tool","presence":"online"});
+            let b =
+                json!({"id":"b","kind":"agent","address":"local/coordinator","presence":"online"});
+            let (opened, ()) = tokio::join!(shim.ensure(), async {
+                old.answer("hello", json!({"endpoint":a, "token":"first"}))
+                    .await;
+                old.answer("status", json!({})).await;
+            });
+            opened.unwrap();
+            shim.initialize(&Map::new());
+            assert!(old.requests.is_empty());
+            let init = json!({"capabilities":{"experimental":{"claude/channel":{}}}});
+            shim.initialize(init.as_object().unwrap());
+            let wake = old.next("wake").await;
+            assert_eq!(wake["params"]["via"], "channels");
+            shim.initialize(init.as_object().unwrap());
+            shim.ensure().await.unwrap();
+            assert!(old.requests.is_empty());
+            let wake_pending = || {
+                let state = shim.wake.borrow();
+                state.as_ref().unwrap().pending.upgrade().is_some()
+            };
+            old.refuse(&wake, "try later");
+            while wake_pending() {
+                tokio::task::yield_now().await;
+            }
+            assert!(old.requests.is_empty());
+
+            let ((), retry) = tokio::join!(shim.clone().heartbeat(), async {
+                let retry = old.next("wake").await;
+                assert_eq!(retry["params"], wake["params"]);
+                old.answer("whoami", a.clone()).await;
+                retry
+            });
+            let list = json!({"name":"relay_list"});
+            let (listed, ()) = tokio::join!(shim.call_tool(list.as_object().unwrap()), async {
+                old.answer("whoami", b.clone()).await;
+                old.answer("list", json!({"endpoints":[a, b]})).await;
+            });
+            assert!(listed.text.contains("local/coordinator (you)"));
+            assert!(!listed.text.contains("local/tool (you)"));
+            assert_eq!(shim.me_view(), Some(b.clone()));
+
+            let waiting = shim.clone();
+            let late =
+                tokio::task::spawn_local(async move { waiting.call("whoami", json!({})).await });
+            let stale = old.next("whoami").await;
+            let who = json!({"name":"relay_whoami"});
+            let (result, pending) = tokio::join!(shim.call_tool(who.as_object().unwrap()), async {
+                let request = old.next("whoami").await;
+                old.refuse(&request, BROKER_STOPPING);
+                let resume = new.next("hello").await;
+                assert_eq!(resume["params"]["resume"], "first");
+                new.reply(&resume, json!({"endpoint":b}));
+                let pending = new.next("wake").await;
+                assert_eq!(pending["params"], wake["params"]);
+                new.answer("whoami", a.clone()).await;
+                pending
+            });
+            assert!(result.text.starts_with("address: local/tool\n"));
+            assert_eq!(shim.me_view(), Some(a.clone()));
+            old.reply(&retry, json!({"changed":true}));
+            old.reply(&stale, b.clone());
+            late.await.unwrap().unwrap();
+            assert_eq!(shim.me_view(), Some(a));
+            shim.ensure().await.unwrap();
+            assert!(new.requests.is_empty());
+            new.reply(&pending, json!({"changed":false}));
+            while wake_pending() {
+                tokio::task::yield_now().await;
+            }
+            tokio::join!(shim.clone().heartbeat(), new.answer("whoami", b.clone()));
+            assert_eq!(shim.me_view(), Some(b));
+            assert!(new.requests.is_empty());
+        });
+        tokio::time::timeout(Duration::from_secs(5), test)
+            .await
+            .unwrap();
     }
 
     #[test]

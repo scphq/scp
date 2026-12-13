@@ -658,6 +658,37 @@ pub async fn connect_within(
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn resume_forwards_session_and_process() {
+        for extra in [
+            json!({"session":"env:team", "process":"pid:7:start", "instance":"shim", "harness_session":"thread"}),
+            json!({"session":"env:team", "process":"pid:7:start"}),
+            json!({}),
+        ] {
+            let (client, mut requests, feed) = Client::framed();
+            let mut fields = extra.as_object().unwrap().clone();
+            fields.insert("resume".into(), json!("token"));
+            let mut expected = fields.clone();
+            expected.insert("protocol".into(), PROTOCOL.into());
+            expected.insert(
+                "capabilities".into(),
+                json!([scp_core::address::LOCAL_ADDRESSES]),
+            );
+            let (hello, ()) = tokio::join!(client.hello(fields), async {
+                let line = requests.recv().await.unwrap();
+                let request: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(request["method"], "hello");
+                assert_eq!(request["params"], Value::Object(expected));
+                feed.message(
+                    json!({"id":request["id"], "result":{}})
+                        .to_string()
+                        .as_bytes(),
+                );
+            });
+            assert_eq!(hello, Ok(json!({})));
+        }
+    }
+
     #[test]
     fn retries_double_with_jitter_under_the_cap() {
         assert_eq!(retry_delay(0, 10_000.0, 0.0), 50.0);

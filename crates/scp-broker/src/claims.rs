@@ -1,4 +1,5 @@
 use crate::core::{Core, integer, now_ms, text};
+use crate::identity::{SessionCall, SessionProof};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -152,6 +153,7 @@ pub fn busy_since(row: &Row, since: i64, created: bool, now: i64, grace_ms: i64)
 
 struct Claimed {
     row: Row,
+    proof: Option<SessionProof>,
     resume: Option<String>,
     retired: Option<String>,
     created: bool,
@@ -243,6 +245,16 @@ impl Core {
         }
         Ok(Vec::new())
     }
+    async fn exact_alias(&self, handle: &str) -> Result<Option<Row>, RpcError> {
+        if !valid_handle(handle) {
+            return Ok(None);
+        }
+        Ok(self
+            .mail_handle(handle)
+            .await?
+            .filter(|row| text(row, "handle") != Some(handle)))
+    }
+
     pub async fn place_lineage(
         &self,
         value: Option<&Value>,
@@ -706,7 +718,7 @@ impl Core {
         };
         self.store
             .all(
-                "UPDATE endpoints SET handle = ?, peek = NULL WHERE id = ?",
+                "UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL, peek = NULL WHERE id = ?",
                 &[
                     opt(Some(&format!("{}{id}", crate::world::GONE))),
                     opt(Some(id)),
@@ -718,6 +730,9 @@ impl Core {
                 "DELETE FROM peek_turns WHERE endpoint = ?",
                 &[opt(Some(id))],
             )
+            .await?;
+        self.store
+            .all("DELETE FROM aliases WHERE endpoint = ?", &[opt(Some(id))])
             .await?;
         Box::pin(self.obj_release(id)).await?;
         Ok(true)
@@ -894,6 +909,25 @@ impl Core {
         transient: bool,
     ) -> Result<Claimed, RpcError> {
         self.end_exited().await?;
+        let mut proof = if harness == "claude-code"
+            && !scope.exact
+            && scope.subagent.is_none()
+            && scope.ticket.is_none()
+        {
+            self.session_proof(
+                if transient {
+                    SessionCall::Hook
+                } else {
+                    SessionCall::Claim
+                },
+                fields.process.as_deref(),
+                fields.session.as_deref(),
+                fields.harness_session.as_deref(),
+            )
+            .await?
+        } else {
+            None
+        };
         let ticketed = match &scope.ticket {
             Some(ticket) if !transient => Some(self.ticketed(ticket, harness).await?),
             _ => None,
@@ -913,7 +947,7 @@ impl Core {
         let open = row
             .as_ref()
             .is_none_or(|r| presence(r, now_ms()) == "offline");
-        let superseded = match &row {
+        let mut superseded = match &row {
             Some(held) if !transient && !open => {
                 self.supersedes(held, harness, fields, scope, ticketed.is_some())?
             }
@@ -923,7 +957,23 @@ impl Core {
             Some(held) => text(held, "session").map(str::to_owned),
             None => fields.session.clone(),
         };
-        if let Some(held) = &row {
+        let direct = if !transient
+            && let Some(hooks) = &row
+            && let Some(attempt) = proof.as_mut()
+            && let Some(tool) = attempt.tool_for(text(hooks, "id").unwrap_or_default())
+            && (integer(hooks, "named").is_some()
+                || self
+                    .resumed_for(harness, scope, fields, hooks)
+                    .await?
+                    .is_none())
+        {
+            superseded |= self.supersedes(tool, harness, fields, scope, false)?;
+            attempt.direct = true;
+            true
+        } else {
+            false
+        };
+        if !direct && let Some(held) = &row {
             if presence(held, now_ms()) == "offline" {
                 self.store
                     .all(
@@ -971,6 +1021,7 @@ impl Core {
         let mut returned = false;
         if !transient
             && !superseded
+            && !direct
             && let Some(hooks) = row.clone()
             && text(&hooks, "token_hash").is_none()
             && integer(&hooks, "named").is_none()
@@ -996,7 +1047,7 @@ impl Core {
             } {
                 let handle = suffixed(&scope.handle, n);
                 let free = match self.by_handle(&handle).await? {
-                    None => true,
+                    None => self.alias_target(&handle).await?.is_none(),
                     Some(held) => {
                         if self.claimable_back(&held, scope, harness, &hooks).await?
                             && self
@@ -1075,6 +1126,9 @@ impl Core {
             for n in 1..if exact { 2 } else { 1000 } {
                 let handle = suffixed(&scope.handle, n);
                 let Some(held) = self.by_handle(&handle).await? else {
+                    if self.alias_target(&handle).await?.is_some() {
+                        continue;
+                    }
                     let id = token("ep");
                     self.store.all("INSERT INTO endpoints (id,handle,kind,harness,labels,created_at) VALUES (?,?,'agent',?,'{}',?)",&[opt(Some(&id)),opt(Some(&handle)),opt(Some(harness)),SqlValue::Int(now_ms())]).await?;
                     row = self.by_id(&id).await?;
@@ -1238,7 +1292,7 @@ impl Core {
                 .await?;
             self.store
                 .all(
-                    "UPDATE endpoints SET session = NULL,hook_seen = NULL,harness_session = NULL,harness_origin = NULL,process = NULL WHERE id = ?",
+                    "UPDATE endpoints SET session = NULL,session_key = NULL,hook_seen = NULL,harness_session = NULL,harness_origin = NULL,process = NULL WHERE id = ?",
                     &[opt(text(&hooks, "id"))],
                 )
                 .await?;
@@ -1252,7 +1306,11 @@ impl Core {
                 )
                 .await?;
         }
-        let by_session = joined && text(&row, "token_hash").is_none();
+        let foreign_hook = transient
+            && joined
+            && text(&row, "process").is_some()
+            && !self.hook_owns(&row, fields.process.as_deref());
+        let by_session = joined && !foreign_hook && text(&row, "token_hash").is_none();
         let fresh = if created || joined || resumed {
             None
         } else if revivable(&row) {
@@ -1261,6 +1319,18 @@ impl Core {
             self.incarnates(&row, scope, fields.process.as_deref())
                 .await?
         };
+        if fresh.is_some() || foreign_hook {
+            proof = None;
+        } else if !created {
+            proof = proof.and_then(|attempt| attempt.with_claimed_row(&row));
+            if let Some(attempt) = proof.as_mut()
+                && !attempt.direct
+                && let Some(tool) = attempt.tool_for(id)
+            {
+                superseded |= self.supersedes(tool, harness, fields, scope, false)?;
+                attempt.direct = true;
+            }
+        }
         let resume = if transient || live {
             None
         } else {
@@ -1279,10 +1349,17 @@ impl Core {
                 "?".into()
             }
         };
-        if let Some(session) = &session {
-            self.store.all("UPDATE endpoints SET session = NULL WHERE session = ? AND harness = ? AND id != ?",&[opt(Some(session)),opt(Some(harness)),opt(Some(id))]).await?;
-        }
         let labels = fields.labels.to_string();
+        let hook_id = proof
+            .as_ref()
+            .and_then(|attempt| attempt.hook_for_transfer(id, session.as_deref()?));
+        let live_session = if let Some(hook) = hook_id
+            && text(&self.must_endpoint(hook).await?, "session") == session.as_deref()
+        {
+            None
+        } else {
+            session.as_deref()
+        };
         let query = format!(
             "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,surface = CASE WHEN ? = 1 THEN ? ELSE surface END WHERE id = ?",
             field("model"),
@@ -1303,7 +1380,7 @@ impl Core {
             } else {
                 opt(Some(&labels))
             },
-            opt(session.as_deref()),
+            opt(live_session),
             opt(fields.harness_origin.as_deref()),
             opt(fields.process.as_deref()),
         ];
@@ -1360,6 +1437,28 @@ impl Core {
         }
         if let Some(kind) = fresh {
             self.reset(&row, scope, kind, &moved).await?;
+        }
+        if let Some(key) = session.as_deref().filter(|v| !v.is_empty())
+            && !foreign_hook
+            && Core::is_local_row(&row)
+            && text(&row, "kind") == Some("agent")
+        {
+            self.store
+                .all(
+                    "UPDATE endpoints SET session = NULL WHERE session = ? AND harness = ? AND remote IS NULL AND id != ? AND id IS NOT ?",
+                    &[opt(Some(key)), opt(Some(kept_harness)), opt(Some(id)), opt(hook_id)],
+                )
+                .await?;
+            if scope.subagent.is_none() && !key.starts_with("sub:") {
+                self.clear_other_session_keys(key, Some(kept_harness), id, hook_id)
+                    .await?;
+                self.store
+                    .all(
+                        "UPDATE endpoints SET session_key = ? WHERE id = ?",
+                        &[opt(Some(key)), opt(Some(id))],
+                    )
+                    .await?;
+            }
         }
         if created || fresh == Some("grant") {
             self.place(&self.must_endpoint(id).await?, scope, fields)
@@ -1433,9 +1532,9 @@ impl Core {
         if retired.is_some() {
             result = self.must_endpoint(id).await?;
         }
-        self.state.addresses.insert(id.into(), address(&result));
         Ok(Claimed {
             row: result,
+            proof,
             resume,
             membership: rehomed || retired.is_some(),
             retired,
@@ -1949,8 +2048,24 @@ impl Core {
                 fields.derived = false;
             }
         }
+        let alias = if exact {
+            self.exact_alias(&scope.handle).await?
+        } else {
+            None
+        };
+        if let Some(target) = &alias {
+            scope.handle = text(target, "handle")
+                .ok_or_else(RpcError::internal)?
+                .into();
+        }
         let claimed = self.claim_row(&harness, &fields, &scope, transient).await?;
         let row = &claimed.row;
+        if alias
+            .as_ref()
+            .is_some_and(|target| text(target, "id") != text(row, "id"))
+        {
+            return Err(RpcError::new(ErrorCode::Unauthorized, "handle is reserved"));
+        }
         if let Some(under) = &fields.under {
             if let Some(pending) = self.claim_under(row, under).await? {
                 let tried = if self.federation.bridge.is_some() {
@@ -2223,31 +2338,56 @@ pub async fn hello_claim(
         } else if let Some(claim) = params.get("claim").and_then(Value::as_object)
             && !claim.contains_key("process")
             && let Some(handle) = claim.get("handle").and_then(Value::as_str)
-            && let Some(id) = core
+        {
+            let alias = if claim.get("exact") == Some(&Value::Bool(true))
+                && claim.get("subagent").is_none_or(Value::is_null)
+            {
+                core.exact_alias(handle).await?
+            } else {
+                None
+            };
+            let handle = alias
+                .as_ref()
+                .and_then(|row| text(row, "handle"))
+                .unwrap_or(handle);
+            if let Some(id) = core
                 .place_lineage(claim.get("lineage"), Some(handle), None)
                 .await?
-            && (claim.get("grant").is_none()
-                || core
-                    .grant_binds(claim.get("grant").unwrap_or(&Value::Null), Some(&id))
-                    .await?)
-        {
-            let own = core
-                .place_lineage(params.get("self"), Some(handle), None)
-                .await?
-                == Some(id.clone());
-            bind_lineage(core, conn, &id, params, own)?;
-            return Ok(core.hello_result(core.view(&core.must_endpoint(&id).await?).await?, None));
+                && (claim.get("grant").is_none()
+                    || core
+                        .grant_binds(claim.get("grant").unwrap_or(&Value::Null), Some(&id))
+                        .await?)
+            {
+                let own = core
+                    .place_lineage(params.get("self"), Some(handle), None)
+                    .await?
+                    == Some(id.clone());
+                bind_lineage(core, conn, &id, params, own)?;
+                return Ok(
+                    core.hello_result(core.view(&core.must_endpoint(&id).await?).await?, None)
+                );
+            }
         }
     }
+    if params.contains_key("resume") || params.get("claim").and_then(|c| c.get("process")).is_some()
+    {
+        core.load_policy().await?;
+    }
     core.state.deferred = None;
-    let claimed = match crate::store::transaction(
-        core.store.clone(),
-        hello_transaction(core, conn, params, transient),
-    )
+    let addresses = core.state.addresses.clone();
+    let (claimed, merged) = match crate::store::transaction(core.store.clone(), async {
+        let mut claimed = Box::pin(hello_transaction(core, params, transient)).await?;
+        let merged = match claimed.proof.take() {
+            Some(proof) => Box::pin(core.reconcile(proof, &mut claimed.row)).await?,
+            None => None,
+        };
+        Ok::<_, RpcError>((claimed, merged))
+    })
     .await
     {
         Ok(claimed) => claimed,
         Err(error) => {
+            core.state.addresses = addresses;
             if let Some((endpoint, detail)) = core.state.deferred.take() {
                 core.audit("scope_refused", endpoint.as_deref(), None, detail)
                     .await?;
@@ -2255,10 +2395,17 @@ pub async fn hello_claim(
             return Err(error);
         }
     };
-    let row = claimed.row;
-    if claimed.membership {
-        core.note_membership(&row, text(&row, "session"), true);
-    }
+    drop(addresses);
+    let repaired = merged.is_some();
+    let row = if let Some(merged) = merged {
+        core.apply_merge(&merged);
+        merged.row
+    } else {
+        if claimed.membership {
+            core.note_membership(&claimed.row, text(&claimed.row, "session"), true);
+        }
+        claimed.row
+    };
     let id = text(&row, "id").ok_or_else(RpcError::internal)?.to_owned();
     let mode = if transient {
         Mode::Transient
@@ -2314,7 +2461,7 @@ pub async fn hello_claim(
     if let Some(retired) = claimed.retired {
         core.state.close_endpoint(&retired, conn);
     }
-    core.state.addresses.insert(id, address(&row));
+    core.state.addresses.insert(id.clone(), address(&row));
     if let Some(c) = core.state.connections.get_mut(&conn) {
         c.brief = params.get("brief") == Some(&Value::Bool(true));
         c.cwd = params
@@ -2322,15 +2469,32 @@ pub async fn hello_claim(
             .and_then(Value::as_str)
             .or_else(|| text(&row, "cwd"))
             .map(str::to_owned);
-        c.process = params
-            .get("claim")
-            .and_then(|v| v.get("process"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let claim = params.get("claim");
+        c.session_hook = transient
+            && !claimed.subagent
+            && claim.is_some_and(|v| {
+                v.get("exact") != Some(&Value::Bool(true)) && v.get("ticket").is_none()
+            });
+        if params.contains_key("resume") {
+            c.process = text(&row, "process").map(str::to_owned);
+            c.harness_session = session.map(str::to_owned);
+        } else {
+            c.process = claim
+                .and_then(|v| v.get("process"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            c.harness_session = claim
+                .and_then(|v| v.get("harness_session"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         c.holder = params.get("claim").is_some_and(|v| {
             v.get("grant").is_some_and(Value::is_string)
                 || v.get("ticket").is_some_and(Value::is_string)
         });
+    }
+    if repaired {
+        core.report_merge(&id).await?;
     }
     let mut result = core.hello_result(core.view(&row).await?, claimed.resume);
     if claimed.subagent {
@@ -2360,9 +2524,111 @@ fn bind_lineage(
     }
     Ok(())
 }
+impl Core {
+    async fn clear_other_session_keys(
+        &self,
+        key: &str,
+        harness: Option<&str>,
+        id: &str,
+        hook_id: Option<&str>,
+    ) -> Result<(), RpcError> {
+        self.store
+            .all(
+                "UPDATE endpoints SET session_key = NULL WHERE session_key = ? AND harness = ? AND remote IS NULL AND id != ? AND id IS NOT ?",
+                &[opt(Some(key)), opt(harness), opt(Some(id)), opt(hook_id)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn resume_session(
+        &self,
+        row: &Row,
+        params: &Map<String, Value>,
+    ) -> Result<Option<SessionProof>, RpcError> {
+        if !Core::is_local_row(row) || text(row, "kind") != Some("agent") {
+            return Ok(None);
+        }
+        let cwd = clean_text(params.get("cwd"), "cwd", 1024)?;
+        let session = clean_text(params.get("session"), "session", 128)?;
+        let process = clean_text(params.get("process"), "process", 128)?;
+        let reported = clean_text(params.get("harness_session"), "harness_session", 128)?;
+        if process.as_deref().is_some_and(|p| !process_key(p, false)) {
+            return Err(RpcError::invalid_params(
+                "process is a key pid:<pid>[:<start time>]",
+            ));
+        }
+        if reported.as_deref().is_some_and(|h| !harness_session(h)) {
+            return Err(RpcError::invalid_params(
+                "harness session is not a valid id",
+            ));
+        }
+        if [&session, &cwd, &reported]
+            .into_iter()
+            .flatten()
+            .any(|v| crate::scrub::find_secret(v).is_some())
+        {
+            return Err(RpcError::new(
+                ErrorCode::SecretRefused,
+                "the claim carries a credential",
+            ));
+        }
+        let stored = text(row, "process");
+        if process
+            .as_deref()
+            .zip(stored)
+            .is_some_and(|(p, held)| p != held)
+            || [
+                text(row, "session"),
+                text(row, "session_key"),
+                session.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| s.starts_with("sub:"))
+        {
+            return Ok(None);
+        }
+        let proof = if text(row, "harness") == Some("claude-code") {
+            self.session_proof(
+                SessionCall::Resume,
+                stored,
+                session.as_deref(),
+                reported.as_deref(),
+            )
+            .await?
+        } else {
+            None
+        };
+        if text(row, "session").is_none()
+            && let Some(key) = session
+                .as_deref()
+                .or_else(|| text(row, "session_key"))
+                .filter(|s| !s.is_empty())
+        {
+            let id = text(row, "id").ok_or_else(RpcError::internal)?;
+            let restored = self.store
+                .all(
+                    "UPDATE endpoints SET session = ?,session_key = ? WHERE id = ? AND session IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM endpoints e WHERE e.session = ? AND e.id != ?
+                     AND substr(e.handle,1,6) != '_gone_' AND substr(e.handle,1,5) != 'gone:') RETURNING id",
+                    &[opt(Some(key)), opt(Some(key)), opt(Some(id)), opt(Some(key)), opt(Some(id))],
+                )
+                .await?;
+            if !restored.is_empty() {
+                let hook_id = proof
+                    .as_ref()
+                    .and_then(|attempt| attempt.hook_for_transfer(id, key));
+                self.clear_other_session_keys(key, text(row, "harness"), id, hook_id)
+                    .await?;
+            }
+        }
+        Ok(proof)
+    }
+}
+
 async fn hello_transaction(
     core: &mut Core,
-    _conn: ConnectionId,
     params: &Map<String, Value>,
     transient: bool,
 ) -> Result<Claimed, RpcError> {
@@ -2370,6 +2636,7 @@ async fn hello_transaction(
         if let Some(resume) = params.get("resume").and_then(Value::as_str) {
             let row=core.store.all("SELECT * FROM endpoints WHERE token_hash = ? AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'",&[opt(Some(&hash(resume)))]).await?.into_iter().next().ok_or_else(||RpcError::new(ErrorCode::Unauthorized,"unknown resume token"))?;
             let id = text(&row, "id").ok_or_else(RpcError::internal)?;
+            let proof = core.resume_session(&row, params).await?;
             core.store
                 .all(
                     "UPDATE endpoints SET connections = connections + 1,last_seen = ? WHERE id = ?",
@@ -2378,6 +2645,7 @@ async fn hello_transaction(
                 .await?;
             core.audit("resume", Some(id), None, json!({})).await?;
             return Ok(Claimed {
+                proof,
                 row: core.must_endpoint(id).await?,
                 resume: None,
                 retired: None,
@@ -2392,6 +2660,7 @@ async fn hello_transaction(
             core.audit("claim",text(&row,"id"),None,json!({"handle":"","harness":"human","tty":params.get("tty")==Some(&Value::Bool(true))})).await?;
             return Ok(Claimed {
                 row,
+                proof: None,
                 resume: None,
                 retired: None,
                 created: false,
@@ -2450,11 +2719,8 @@ async fn hello_transaction(
         return Ok(Claimed {
             row: core.must_endpoint(text(&row, "id").unwrap_or("")).await?,
             resume: None,
-            retired: claimed.retired,
-            created: claimed.created,
-            subagent: false,
-            superseded: false,
             membership: true,
+            ..claimed
         });
     }
     core.claim_agent(
