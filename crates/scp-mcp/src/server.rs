@@ -1,6 +1,7 @@
 //! The stdio MCP server: newline-delimited JSON-RPC 2.0 to the client, one broker connection behind it.
 
-use crate::client::{CallError, Client};
+pub use crate::client::Connect;
+use crate::client::{CallError, Client, RETIRED_CLOSE, is_broker_read};
 use crate::inbox::{SessionInbox, send_to_session_inbox};
 use crate::render::{
     INSTRUCTIONS, PREAMBLE, delivery_text, list_of, reach_lines, receipt_lines, short_id, strings,
@@ -70,7 +71,6 @@ pub struct Spawned {
     pub pid: u32,
 }
 
-pub type Connect = Rc<dyn Fn() -> LocalFuture<'static, Result<Client, CallError>>>;
 pub type SpawnFn = Rc<dyn Fn(SpawnRequest) -> LocalFuture<'static, Result<Spawned, String>>>;
 pub type MembershipFn = Rc<dyn Fn(&str) -> Membership>;
 pub type ThreadClaimFn = Rc<dyn Fn(&Map<String, Value>) -> Option<Claim>>;
@@ -103,9 +103,6 @@ const DELIVERED_KEEP: usize = 500;
 const ASK_WAIT_DEFAULT_S: u64 = 30;
 const RETRY_MAX_MS: u64 = 300_000;
 const SESSION_INBOX_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// how long a connection a stopping broker refused a call over stays open for the answers still due on it
-const RETIRED_CLOSE: Duration = Duration::from_secs(5);
 
 /// the channel poll's pause after its `failures`-th failure in a row: a refusal (a refused claim or grant) doubles up to five minutes; a
 /// stopping broker's refusal is a lost connection
@@ -646,7 +643,9 @@ impl Shim {
         if let Some(error) = self.superseded() {
             return Err(error);
         }
-        if let Some(client) = self.client.borrow().clone() {
+        if let Some(client) = self.client.borrow().clone()
+            && !client.closed()
+        {
             self.advertise();
             return Ok(client);
         }
@@ -686,29 +685,52 @@ impl Shim {
         Ok(result)
     }
 
-    /// a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call
-    /// tried once more
+    fn disconnect(&self, first: Rc<Client>, error: &CallError) {
+        let refused = error.is_broker_stopping();
+        if !self.current(&first) || (error.is_relay() && !refused) {
+            return;
+        }
+        self.client.borrow_mut().take();
+        if refused {
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(RETIRED_CLOSE).await;
+                first.close();
+            });
+        } else {
+            first.close();
+        }
+    }
+
     async fn call(self: &Rc<Self>, method: &str, params: Value) -> Result<Value, CallError> {
         let first = self.ensure().await?;
-        match self.request(&first, method, params.clone()).await {
-            Ok(result) => Ok(result),
-            Err(error) if self.stopped.get() => Err(error),
-            Err(error) if error.is_relay() && !error.is_broker_stopping() => Err(error),
-            Err(error) => {
-                if self.current(&first) {
-                    self.client.borrow_mut().take();
-                    if error.is_broker_stopping() {
-                        tokio::task::spawn_local(async move {
-                            tokio::time::sleep(RETIRED_CLOSE).await;
-                            first.close();
-                        });
-                    } else {
-                        first.close();
-                    }
-                }
-                self.request(&self.ensure().await?, method, params).await
-            }
+        let endpoint = || {
+            self.me
+                .borrow()
+                .as_ref()
+                .and_then(|me| me.get("id").cloned())
+        };
+        let id = endpoint();
+        let error = match self.request(&first, method, params.clone()).await {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        self.disconnect(first, &error);
+        error.check_replay(method, &params, self.stopped.get())?;
+        if self.stopped.get() {
+            return Err(error);
         }
+        let next = self.ensure().await?;
+        if endpoint() != id && !is_broker_read(method, &params) {
+            return Err(CallError::Io(format!(
+                "the relay endpoint changed while reconnecting for {method}"
+            )));
+        }
+        let result = self.request(&next, method, params.clone()).await;
+        if let Err(error) = &result {
+            self.disconnect(next, error);
+            error.check_replay(method, &params, true)?;
+        }
+        result
     }
 
     async fn heartbeat(self: Rc<Self>) {
@@ -2119,7 +2141,7 @@ mod tests {
         );
     }
 
-    /// what a broker answers a request on its nth connection: the result, or a refusal's code and message
+    /// A result, a refusal's code and message, or EOF after taking the request.
     type Answer = dyn Fn(usize, &str, &Value) -> Result<Value, (&'static str, &'static str)>;
 
     /// a broker on framed connections, numbered from 0 as they open
@@ -2135,6 +2157,10 @@ mod tests {
                     let method = request["method"].as_str().unwrap_or_default();
                     let reply = match answer(at, method, &request["params"]) {
                         Ok(result) => json!({ "id": request["id"], "result": result }),
+                        Err(("EOF", message)) => {
+                            feed.fail(message);
+                            break;
+                        }
                         Err((code, message)) => json!({
                             "id": request["id"],
                             "error": { "message": message, "data": { "code": code } },
@@ -2149,6 +2175,8 @@ mod tests {
 
     const INITIALIZE: &str = r#"{"id":0,"method":"initialize","params":{}}"#;
     const WHOAMI: &str = r#"{"id":1,"method":"tools/call","params":{"name":"relay_whoami"}}"#;
+    const ACCEPT: &str = r#"{"id":2,"method":"tools/call","params":{"name":"relay_link_accept","arguments":{"id":"request"}}}"#;
+    const SEND: &str = r#"{"id":3,"method":"tools/call","params":{"name":"relay_send","arguments":{"to":"other","body":"hi"}}}"#;
 
     fn options(connect: Connect, claim: Claim) -> Options {
         Options {
@@ -2206,6 +2234,153 @@ mod tests {
         out.lines()
             .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
             .collect()
+    }
+
+    #[test]
+    fn relay_inbox_shows_the_messages_after_an_applied_ack_loses_its_answer() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        let connect = broker(Rc::new(move |at, method, params| match method {
+            "inbox" => {
+                seen.borrow_mut()
+                    .push((at, method.to_owned(), params.clone()));
+                Ok(json!({ "messages": [{
+                    "id": "msg_1", "seq": 7, "thread": "t", "kind": "message",
+                    "from": { "address": "local/y" },
+                    "body": { "text": "read this once", "mime": "text/markdown" }
+                }] }))
+            }
+            "ack" => {
+                seen.borrow_mut()
+                    .push((at, method.to_owned(), params.clone()));
+                if at == 0 {
+                    return Err(("EOF", "lost ack answer"));
+                }
+                Ok(json!({ "acked": 0 }))
+            }
+            _ => Ok(json!({})),
+        }));
+        let inbox = r#"{"id":1,"method":"tools/call","params":{"name":"relay_inbox"}}"#;
+        let out = serve_each(connect, Map::new(), &[INITIALIZE, inbox]);
+        let text = out[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("read this once"), "{text}");
+        assert_eq!(
+            calls.take(),
+            [
+                (0, "inbox".to_owned(), json!({ "wait_s": 0 })),
+                (0, "ack".to_owned(), json!({ "seqs": [7] })),
+                (1, "ack".to_owned(), json!({ "seqs": [7] })),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lost_link_answer_is_unknown_but_reads_and_keyed_sends_can_repeat() {
+        let links = Rc::new(Cell::new(0));
+        let sends = Rc::new(RefCell::new(Vec::new()));
+        let (applied, sent) = (links.clone(), sends.clone());
+        let connect = broker(Rc::new(move |at, method, params| match method {
+            "link_accept" => {
+                applied.set(applied.get() + 1);
+                Err(("EOF", "lost answer"))
+            }
+            "whoami" if at == 1 => Err(("EOF", "lost answer")),
+            "whoami" => Ok(json!({ "address": "local/x" })),
+            "send" => {
+                sent.borrow_mut().push((at, params.clone()));
+                if at == 2 {
+                    return Err(("EOF", "lost answer"));
+                }
+                Ok(json!({ "id": "msg_1", "thread": "t", "deliveries": [] }))
+            }
+            _ => Ok(json!({})),
+        }));
+        let out = serve_each(connect, Map::new(), &[INITIALIZE, ACCEPT, WHOAMI, SEND]);
+        let text = |at: usize| {
+            out[at]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+        };
+        assert!(text(1).contains("outcome is unknown"));
+        assert_eq!(links.get(), 1);
+        assert!(text(2).contains("address: local/x"));
+        assert!(text(3).contains("sent msg_1"));
+        let calls = sends.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].0, calls[1].0), (2, 3));
+        assert!(calls[0].1["client_id"].is_string());
+        assert_eq!(calls[0].1, calls[1].1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_endpoint_blocks_a_keyed_send_but_whoami_retries_and_refreshes_self() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let seen = calls.clone();
+                let connect = broker(Rc::new(move |at, method, _| {
+                    if method == "hello" {
+                        let endpoint = json!({"id":format!("ep{at}")});
+                        return Ok(json!({"endpoint":endpoint, "token":"resume"}));
+                    }
+                    if method == "status" {
+                        return Ok(json!({}));
+                    }
+                    seen.borrow_mut().push((at, method.to_owned()));
+                    match (at, method) {
+                        (_, "send") | (1, "whoami") => Err(("EOF", "lost answer")),
+                        (2, "whoami") => Ok(json!({"id":"survivor"})),
+                        _ => Err(("invalid_params", "unexpected call")),
+                    }
+                }));
+                let shim = new_shim(options(connect, Map::new()), Rc::new(|_| {}));
+                let send = json!({"to":"other", "body":"hi", "client_id":"key"});
+                let error = shim.call("send", send).await.unwrap_err();
+                assert_eq!(
+                    error.message(),
+                    "the relay endpoint changed while reconnecting for send"
+                );
+                let me = shim.call("whoami", json!({})).await.unwrap();
+                assert_eq!(me, json!({"id":"survivor"}));
+                assert_eq!(shim.me_view(), Some(me));
+                assert_eq!(
+                    calls.take(),
+                    [
+                        (0, "send".to_owned()),
+                        (1, "whoami".to_owned()),
+                        (2, "whoami".to_owned()),
+                    ]
+                );
+            })
+            .await;
+    }
+
+    #[test]
+    fn only_a_stopping_refusal_permits_a_second_link_attempt() {
+        for refusal in [BROKER_STOPPING, "denied"] {
+            let count = Rc::new(Cell::new(0));
+            let calls = count.clone();
+            let connect = broker(Rc::new(move |at, method, _| {
+                if method != "link_accept" {
+                    return Ok(json!({}));
+                }
+                calls.set(calls.get() + 1);
+                if at == 0 {
+                    return Err(("unauthorized", refusal));
+                }
+                Err(("EOF", "lost answer"))
+            }));
+            let out = serve_each(connect, Map::new(), &[INITIALIZE, ACCEPT]);
+            let text = &out[1]["result"]["content"][0]["text"];
+            if refusal == BROKER_STOPPING {
+                assert!(text.as_str().unwrap_or("").contains("outcome is unknown"));
+                assert_eq!(count.get(), 2);
+            } else {
+                assert_eq!(text, "unauthorized: denied");
+                assert_eq!(count.get(), 1);
+            }
+        }
     }
 
     #[test]

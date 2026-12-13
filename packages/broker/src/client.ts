@@ -143,7 +143,7 @@ export class RelayClient {
 
   /** whether the connection is closed, by either side */
   get closed(): boolean {
-    return this.closedError !== undefined
+    return this.closedError !== undefined || this.socket?.isFinishing === true
   }
 
   request<T = unknown>(method: string, params: object = {}): Promise<T> {

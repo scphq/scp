@@ -27,6 +27,7 @@ export {
   type WakeJob,
 } from "./core"
 export * from "./protocol"
+export { checkBrokerReplay, isBrokerRead } from "./broker-replay"
 export * from "./rollout"
 export {
   clock,
