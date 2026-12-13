@@ -13,6 +13,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 const LAUNCHERS = ["claude", "codex", "muse", "pi", "t3code", "opencode", "agy", "grok"]
 const BROKER_VERBS = ["spawn-wake", "codex-wake", "claude-wake", "claude-bg-task"]
+const NATIVE_ONLY = ["notify-telegram"]
 const verbs = [...Object.keys(VERBS), ...LAUNCHERS, "setup", "hook"]
 
 const CASES: string[][] = [
@@ -141,9 +142,9 @@ describe.skipIf(!swarmBinary)("help and version on both engines", () => {
     expect(lines.filter((line) => line.split(" ")[1] === "ts")).toEqual([])
   })
 
-  test("a word is a verb on both engines or on neither", () => {
+  test("a word is a verb on both engines or on neither, but for the native-only ones", () => {
     const registry = JSON.parse(Bun.spawnSync([swarmBinary!, "__verbs", "--json"]).stdout.toString()) as { verbs: string[]; ts_verbs: string[] }
-    const known = [...verbs, ...BROKER_VERBS, "spawn", "help", "--help", "-h", "version", "--version"]
+    const known = [...verbs, ...BROKER_VERBS, ...NATIVE_ONLY, "spawn", "help", "--help", "-h", "version", "--version"]
     expect([...new Set(known)].sort()).toEqual([...registry.verbs].sort())
     expect(registry.ts_verbs).toEqual(["mesh", "obj-chat", "dashboard"])
   })
