@@ -9340,7 +9340,7 @@ export class RelayCore {
     })
   }
 
-  /** Policy groups can select runtime groups and whole fleets. Only grants bound to the current group count. */
+  /** policy groups can select runtime groups and whole fleets. Only grants bound to the current group count. */
   private groupAuthorityChange(endpoint?: string, rename = false): (() => void) | undefined {
     if (this.objHome() !== "local") return
     const grants = this.sql.all<{ subject: string; scope: string; scope_id: string }>(

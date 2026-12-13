@@ -36,6 +36,7 @@ import {
   type PublishResult,
   type TopicView,
   parsePolicy,
+  type Policy,
   PREAMBLE,
   type Presence,
   PROTOCOL,
@@ -823,23 +824,22 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       text = null
     }
-    if (text === policyText) return
-    policyText = text
-    if (text === null) {
-      core.setPolicy(null)
-      judge.configure(undefined)
-      policyError = null
-      bridge?.resync()
+    if (text === policyText && !policyError) return
+    let policy: Policy | null
+    try {
+      policy = text === null ? null : parsePolicy(JSON.parse(text))
+    } catch (error) {
+      policyError = `the relay policy at ${policyFile} is invalid (${error instanceof Error ? error.message : String(error)}); messages are refused until it is fixed`
       return
     }
     try {
-      const policy = parsePolicy(JSON.parse(text))
       core.setPolicy(policy)
-      judge.configure(policy.judge)
+      judge.configure(policy?.judge)
+      policyText = text
       policyError = null
       bridge?.resync()
     } catch (error) {
-      policyError = `the relay policy at ${policyFile} is invalid (${error instanceof Error ? error.message : String(error)}); messages are refused until it is fixed`
+      policyError = `the relay policy at ${policyFile} could not be applied (${error instanceof Error ? error.message : String(error)}); messages are refused until it loads`
     }
   }
 

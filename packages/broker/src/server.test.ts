@@ -255,6 +255,35 @@ describe("broker", () => {
     expect(await code(grok.client.request("send", { to: "rev", body: "open again" }))).toBeUndefined()
   })
 
+  for (const change of ["removed", "changed"]) {
+    test(`a ${change} policy retries after a failed swap without another file change`, async () => {
+      const { broker, policyPath } = await setup({ policy: { rules: [{ match: "handle:a", send_to: ["kind:human"] }] } })
+      const { client } = await agent(broker, "a")
+      await agent(broker, "b")
+      expect(broker.core.checkPolicy("a", "b")).not.toBeNull()
+      if (change === "removed") rmSync(policyPath)
+      else writeFileSync(policyPath, JSON.stringify({ rules: [] }))
+      const failure = spyOn(broker.core, "setPolicy").mockImplementationOnce(() => {
+        throw new Error("review failed")
+      })
+      expect(await client.request("policy")).toMatchObject({ state: "error", error: expect.stringContaining("could not be applied (review failed)") })
+      failure.mockRestore()
+      expect(broker.core.checkPolicy("a", "b")).not.toBeNull()
+      expect(await client.request("policy")).toMatchObject({ state: change === "removed" ? "open" : "loaded" })
+      expect(broker.core.checkPolicy("a", "b")).toBeNull()
+    })
+  }
+
+  test("restoring the last loaded policy clears a parse error", async () => {
+    const policy = { rules: [] }
+    const { broker, policyPath } = await setup({ policy })
+    const { client } = await agent(broker, "a")
+    writeFileSync(policyPath, "{")
+    expect(await client.request("policy")).toMatchObject({ state: "error", error: expect.stringContaining("invalid") })
+    writeFileSync(policyPath, JSON.stringify(policy))
+    expect(await client.request("policy")).toMatchObject({ state: "loaded" })
+  })
+
   test("attachments must exist inside the sender's cwd", async () => {
     const { root, broker } = await setup()
     const work = join(root, "work")

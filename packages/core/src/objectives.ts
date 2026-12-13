@@ -109,9 +109,9 @@ export interface ObjHost {
   reviews?: boolean
   /** spawn ancestors of an agent endpoint, nearest first */
   ancestors(endpoint: string): string[]
-  /** All descendants of the changed endpoints, or null if the host cannot bound them. */
+  /** all descendants of the changed endpoints, or null if the host cannot bound them */
   descendants?(endpoints: string[]): string[] | null
-  /** Run a page of eligibility checks with the host's identity facts loaded together. */
+  /** runs a page of eligibility checks with the host's identity facts loaded together */
   reviewPass?(principals: string[], check: () => void): void
   /** whether agent `a` has authority over endpoint `b` (SPEC 10.6): an ancestor, or an admin of its tree or of a group it is in */
   authority(a: string, b: string): boolean
@@ -2061,7 +2061,7 @@ export class Objectives {
     this.emit(ctx)
   }
 
-  /** Run inside the identity transaction. The host enlists the returned events in its outbox. */
+  /** runs inside the identity transaction. The host enlists the returned events in its outbox. */
   identityChanged(endpoints: string[], binding?: string): Ctx["events"] {
     if (!this.reviewsEnabled || !endpoints.length) return []
     const revision = this.host.identityRevision?.() ?? 0
@@ -2075,9 +2075,8 @@ export class Objectives {
     return ctx.events
   }
 
-  /** A controller transfer also records the new binding on items without a round. */
+  /** a controller transfer also records the new binding on items without a round */
   controllerChanged(principal: string): Ctx["events"] {
-    this.checkWriter()
     let after = ""
     for (;;) {
       const items = this.sql.all<ItemRow>(
@@ -2965,7 +2964,6 @@ export class Objectives {
     if (to !== "parent" && parent !== null && this.host.principal(parent)?.kind !== "agent")
       throw new RelayError("invalid_params", "items are handed to an agent")
     const run = () => {
-      if (!outer || outer === true) this.checkWriter()
       let moved = 0
       let after = ""
       for (;;) {
@@ -3039,7 +3037,6 @@ export class Objectives {
     const ctx: Ctx = { caller: granter, events: [], deliveries: [], inTx: true }
     try {
       return this.tx(() => {
-        this.checkWriter()
         const out = this.mapInto(ctx, endpoint, spec, title, granterItem)
         this.deliver(ctx)
         return out
@@ -5987,7 +5984,9 @@ export class Objectives {
     if (target && dispatch) {
       const send = dispatch
       ctx.deliveries.push(() => {
-        if (this.principalRole(target, this.spaceById(space.id)!) && reviewDispatch(send) !== false) return true
+        const current = this.itemRow(item.id)
+        const eligible = current && this.wakeTarget(current) === target && this.principalRole(target, this.spaceById(space.id)!)
+        if (eligible && reviewDispatch(send) !== false) return true
         result.outcome = changes.wake.to.outcome = "skipped"
         this.sql.all("UPDATE obj_wakes SET outcome = 'skipped' WHERE rowid = ?", row.rowid)
         this.sql.all("UPDATE obj_events SET changes = ? WHERE space = ? AND seq = ?", JSON.stringify(changes), space.id, seq)

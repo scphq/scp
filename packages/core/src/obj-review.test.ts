@@ -364,6 +364,18 @@ test("controller transfers leave dismissal publication to the enclosing transact
   f.blocked()
 })
 
+test("unknown descendants trigger a full sweep for changes above the worker", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  const parent = f.agent("ep_parent", f.owner)
+  f.parents.set(f.worker.principal, parent.principal)
+  f.host.descendants = () => null
+  f.decide(f.ask())
+  f.parents.set(parent.principal, f.root.principal)
+  f.identityChanged()
+  const events = f.db.transaction(() => f.obj.identityChanged([parent.principal]))()
+  expect(events).toMatchObject([{ item: f.id, event: { changes: { review: { to: { dismissal: "ineligible" } } } } }])
+})
+
 test("outstanding rounds reconcile on startup and once per identity revision", () => {
   const f = fixture()
   f.ask()
@@ -486,6 +498,30 @@ function localRounds() {
   core.takeObjOutbox()
   return { core, db, tty, item, call, approve, claim }
 }
+
+test("a failed review reconciliation restores the policy, group bindings and approval", () => {
+  const { core, tty, item, call } = localRounds()
+  core.setPolicy({ rules: [{ match: "handle:worker", send_to: ["group:late"] }], groups: [{ name: "team", members: ["handle:other"] }] })
+  core.group(tty, { action: "create", name: "late" })
+  core.group(tty, { action: "add", name: "late", endpoint: "other" })
+  core.admin(tty, { action: "grant", subject: "reviewer", group: "team" })
+  const revision = core.revision()
+  const load = () => core.setPolicy({ rules: [], groups: [{ name: "team", members: ["handle:worker"] }] })
+  const reconcile = core.objectives.identityChanged.bind(core.objectives)
+  const failure = spyOn(core.objectives, "identityChanged").mockImplementationOnce((ids) => {
+    reconcile(ids)
+    throw new Error("review failed")
+  })
+  expect(load).toThrow("review failed")
+  failure.mockRestore()
+  expect(core.checkPolicy("worker", "other")).not.toBeNull()
+  expect(core.revision()).toBe(revision)
+  expect(core.takeObjOutbox().events).toEqual([])
+  expect(call("obj_reviews", { item }).reviews).toMatchObject([{ state: "approved" }])
+  load()
+  expect(core.checkPolicy("worker", "other")).toBeNull()
+  expect(call("obj_reviews", { item }).reviews).toMatchObject([{ state: "dismissed", dismissal: "ineligible" }])
+})
 
 test("temporary authority between calls permanently dismisses an approval in the host transaction", () => {
   for (const kind of ["tree", "group", "indirect", "policy", "descendant", "last_agent"]) {
@@ -1115,6 +1151,34 @@ test("the writer fence survives disablement, migration and restart without scann
   }
 })
 
+test("the writer fence blocks RPC releases but allows host releases with or without controller bindings", () => {
+  for (const bound of [true, false]) {
+    const f = fixture(required, "org_write", { agent: "ep_worker" })
+    f.parents.set(f.worker.principal, f.root.principal)
+    const host = { ...f.host, reviews: false }
+    if (!bound) delete host.controller
+    const writer = f.reopen(host)
+    const agent = f.worker.principal
+    refused(() => writer.call(f.admin, "obj_release", { agent }), "unavailable")
+    expect(f.db.transaction(() => writer.release(agent, "parent", true))()).toBe(1)
+    expect(f.get()).toMatchObject({ agent: f.root.principal, last_agent: agent })
+    const ids = bound ? [f.admin.principal, f.owner.principal, f.peer.principal] : [f.admin.principal, f.owner.principal]
+    expect(f.db.query("SELECT review_contributors FROM obj_items").get()).toEqual({ review_contributors: JSON.stringify(ids) })
+    expect(writer.release(f.root.principal)).toBe(1)
+  }
+})
+
+test("the writer fence allows host grant mapping and records controller transfers", () => {
+  const f = fixture()
+  const writer = f.reopen({ ...f.host, reviews: false })
+  expect(writer.mapObjective(f.admin, f.worker.principal, { item: f.id }, "Task", null)).toMatchObject({ item: f.id })
+  f.bindings.set(f.worker.principal, f.peer.principal)
+  f.db.transaction(() => writer.controllerChanged(f.worker.principal))()
+  expect(f.db.query("SELECT review_contributors FROM obj_items").get()).toEqual({
+    review_contributors: JSON.stringify([f.admin.principal, f.owner.principal, f.peer.principal]),
+  })
+})
+
 test("migration is additive and idempotent and unbound hosts refuse gated writes", () => {
   const f = fixture(null)
   const before = f.get()
@@ -1520,10 +1584,12 @@ test("E6 one send-back dispatch on changed or unchanged work for a human or agen
   }
 })
 
-test("E6 revoked send-back targets receive nothing and every replay reports skipped", () => {
+test.each(["revoked", "reassigned"])("E6 %s send-back targets skip the wake and every replay reports skipped", (change) => {
+  const reassign = change === "reassigned"
   for (const presence of ["online", "hibernated"] as const) {
     const f = fixture(required, "private")
     f.member(f.worker)
+    if (reassign) f.member(f.root)
     f.member(f.peer, "admin")
     const target = f.worker.principal
     f.endpoints.set(target, endpoint(presence))
@@ -1533,11 +1599,13 @@ test("E6 revoked send-back targets receive nothing and every replay reports skip
     const params = { item: f.id, review: request.id, decision: "changes_requested", comment: "Please revise", client_id: "verdict" }
     const ops = [
       { method: "obj_review_decide", params },
-      { method: "obj_space_member", params: { space: f.space.id, principal: target, remove: true } },
+      reassign
+        ? { method: "obj_update", params: { item: f.id, set: { agent: f.root.principal } } }
+        : { method: "obj_space_member", params: { space: f.space.id, principal: target, remove: true } },
     ]
     const batch = () => f.call("obj_batch", { ops, client_id: "send-back" }, f.peer)
     const result = batch()
-    expect(f.delivered).toEqual([])
+    expect(reassign ? f.delivered.filter((d) => d.obj.type === "woke") : f.delivered).toEqual([])
     expect(f.requests).toEqual([])
     const wake = { target, outcome: "skipped" }
     expect(result.results[0].wake).toEqual(wake)
