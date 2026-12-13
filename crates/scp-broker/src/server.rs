@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::core::{Core, SharedCore};
+use crate::core::{Core, SharedCore, now_ms};
 use crate::hooks::{HookCalls, HookHandler};
 use crate::paths::{BrokerLock, Paths};
 use crate::proto::{Limits, RpcError};
@@ -281,7 +281,7 @@ impl Broker {
     }
 }
 
-/// The broker's timed passes: due wakes, the judge sweep and retention. They take the core lock off the accept loop, so a busy core
+/// The broker's timed passes: due wakes and notifiers, the judge sweep and retention. They take the core lock off the accept loop, so a busy core
 /// never keeps a connection waiting in the listen backlog.
 async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
     let mut sweeper = tokio::time::interval(SWEEP_INTERVAL);
@@ -299,14 +299,17 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
                 }
             },
             _ = presence.tick() => {
-                let core = core.lock().await;
-                if let Err(error) = core.store.flush().await {
-                    tracing::error!(%error, "touch write failed");
+                {
+                    let core = core.lock().await;
+                    if let Err(error) = core.store.flush().await {
+                        tracing::error!(%error, "touch write failed");
+                    }
+                    match core.wakeable().await {
+                        Ok(ids) => for id in ids { core.wakers.kick(&id); },
+                        Err(error) => tracing::error!(%error, "wake pass failed"),
+                    }
                 }
-                match core.wakeable().await {
-                    Ok(ids) => for id in ids { core.wakers.kick(&id); },
-                    Err(error) => tracing::error!(%error, "wake pass failed"),
-                }
+                crate::notify::pass(&core, now_ms()).await;
             },
             _ = judge.tick() => {
                 if let Err(error) = core.lock().await.judge_sweep().await {

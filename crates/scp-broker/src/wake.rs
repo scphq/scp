@@ -52,36 +52,103 @@ pub fn parse_wakers(value: &Value) -> Result<WakerConfigs, String> {
         let entry = entry
             .as_object()
             .ok_or_else(|| format!("waker {provider} is not an object"))?;
-        let command = entry
-            .get("command")
-            .and_then(Value::as_array)
-            .filter(|c| !c.is_empty())
-            .and_then(|c| {
-                c.iter()
-                    .map(|part| part.as_str().filter(|p| !p.is_empty()).map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| format!("waker {provider}: command is a nonempty array of strings"))?;
-        let timeout_s = match entry.get("timeout_s") {
-            None | Some(Value::Null) => TIMEOUT_DEFAULT_S,
-            Some(value) => value
-                .as_f64()
-                .filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n <= TIMEOUT_MAX_S as f64)
-                .map(|n| n as u64)
-                .ok_or_else(|| {
-                    format!("waker {provider}: timeout_s is a whole number of seconds from 1 to {TIMEOUT_MAX_S}")
-                })?,
-        };
-        out.insert(provider.clone(), WakerConfig { command, timeout_s });
+        out.insert(
+            provider.clone(),
+            hook_command(entry, &format!("waker {provider}"))?,
+        );
     }
     Ok(out)
 }
 
+/// an entry's `command` (a nonempty array of nonempty strings) and `timeout_s` (whole seconds, 1 to 3600, default 60)
+pub(crate) fn hook_command(entry: &Map<String, Value>, what: &str) -> Result<WakerConfig, String> {
+    let command = entry
+        .get("command")
+        .and_then(Value::as_array)
+        .filter(|c| !c.is_empty())
+        .and_then(|c| {
+            c.iter()
+                .map(|part| part.as_str().filter(|p| !p.is_empty()).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| format!("{what}: command is a nonempty array of strings"))?;
+    let timeout_s = whole_seconds(entry, "timeout_s", TIMEOUT_DEFAULT_S, 1, TIMEOUT_MAX_S)
+        .map_err(|e| format!("{what}: {e}"))?;
+    Ok(WakerConfig { command, timeout_s })
+}
+
+/// the whole number of seconds `entry[key]` gives from `min` to `max`, `default` when absent or null
+pub(crate) fn whole_seconds(
+    entry: &Map<String, Value>,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    match entry.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && *n >= min as f64 && *n <= max as f64)
+            .map(|n| n as u64)
+            .ok_or_else(|| format!("{key} is a whole number of seconds from {min} to {max}")),
+    }
+}
+
+/// a JSON configuration file beside the policy file, read again when its mtime or size changes; a malformed one configures nothing and
+/// is logged once
+pub struct ConfigFile<T> {
+    path: PathBuf,
+    parse: fn(&Value) -> Result<T, String>,
+    invalid: &'static str,
+    loaded: StdMutex<Option<(SystemTime, u64, T)>>,
+}
+
+impl<T: Clone + Default> ConfigFile<T> {
+    pub fn new(path: PathBuf, parse: fn(&Value) -> Result<T, String>, invalid: &'static str) -> Self {
+        Self {
+            path,
+            parse,
+            invalid,
+            loaded: StdMutex::new(None),
+        }
+    }
+
+    /// the same file, not read yet
+    pub fn detached(&self) -> Self {
+        Self::new(self.path.clone(), self.parse, self.invalid)
+    }
+
+    pub fn get(&self) -> T {
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            *loaded = None;
+            return T::default();
+        };
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Some((at, size, value)) = loaded.as_ref()
+            && *at == mtime
+            && *size == meta.len()
+        {
+            return value.clone();
+        }
+        let value = std::fs::read_to_string(&self.path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
+            .and_then(|value| (self.parse)(&value))
+            .unwrap_or_else(|error| {
+                tracing::warn!(path = %self.path.display(), %error, "{}", self.invalid);
+                T::default()
+            });
+        *loaded = Some((mtime, meta.len(), value.clone()));
+        value
+    }
+}
+
 /// the configured wakers and the queue the waker task reads endpoints to kick from
 pub struct Wakers {
-    path: PathBuf,
+    file: ConfigFile<WakerConfigs>,
     builtin: WakerConfigs,
-    loaded: StdMutex<Option<(SystemTime, u64, WakerConfigs)>>,
     tx: StdMutex<Option<mpsc::UnboundedSender<String>>>,
 }
 
@@ -94,9 +161,12 @@ pub fn cli_argv(env: &std::collections::BTreeMap<String, String>) -> Option<Vec<
 impl Wakers {
     pub fn new(path: PathBuf, builtin: WakerConfigs) -> Self {
         Self {
-            path,
+            file: ConfigFile::new(
+                path,
+                parse_wakers,
+                "the wakers are invalid; no wake hook runs until they are fixed",
+            ),
             builtin,
-            loaded: StdMutex::new(None),
             tx: StdMutex::new(None),
         }
     }
@@ -128,7 +198,11 @@ impl Wakers {
 
     /// the same configuration with no runner attached: kicks go nowhere
     pub fn detached(&self) -> Self {
-        Self::new(self.path.clone(), self.builtin.clone())
+        Self {
+            file: self.file.detached(),
+            builtin: self.builtin.clone(),
+            tx: StdMutex::new(None),
+        }
     }
 
     pub fn set_builtin(&mut self, builtin: WakerConfigs) {
@@ -138,33 +212,8 @@ impl Wakers {
     /// the built-in wakers under those of the file, read again when its mtime or size changes; a malformed file configures nothing
     pub fn configs(&self) -> WakerConfigs {
         let mut out = self.builtin.clone();
-        out.extend(self.configured());
+        out.extend(self.file.get());
         out
-    }
-
-    fn configured(&self) -> WakerConfigs {
-        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(meta) = std::fs::metadata(&self.path) else {
-            *loaded = None;
-            return WakerConfigs::new();
-        };
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if let Some((at, size, wakers)) = loaded.as_ref()
-            && *at == mtime
-            && *size == meta.len()
-        {
-            return wakers.clone();
-        }
-        let wakers = std::fs::read_to_string(&self.path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
-            .and_then(|value| parse_wakers(&value))
-            .unwrap_or_else(|error| {
-                tracing::warn!(path = %self.path.display(), %error, "the wakers are invalid; no wake hook runs until they are fixed");
-                WakerConfigs::new()
-            });
-        *loaded = Some((mtime, meta.len(), wakers.clone()));
-        wakers
     }
 
     pub fn known(&self, provider: &str) -> bool {
@@ -218,10 +267,10 @@ pub struct WakeOutcome {
 }
 
 #[derive(Debug, Default)]
-struct RunResult {
-    ok: bool,
-    code: Option<i32>,
-    error: Option<String>,
+pub(crate) struct RunResult {
+    pub(crate) ok: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) error: Option<String>,
     stdout: String,
 }
 
@@ -252,7 +301,7 @@ fn opt(value: Option<&str>) -> SqlValue {
 }
 
 /// the host name up to its first dot
-fn short_hostname() -> String {
+pub(crate) fn short_hostname() -> String {
     let mut buf = [0u8; 256];
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
     let name = if ok {
@@ -334,7 +383,11 @@ impl Drop for Group {
 }
 
 /// runs the waker from its argv with `input` on stdin, killing its process group on timeout
-async fn exec(config: &WakerConfig, input: String, env: Vec<(String, String)>) -> RunResult {
+pub(crate) async fn exec(
+    config: &WakerConfig,
+    input: String,
+    env: Vec<(String, String)>,
+) -> RunResult {
     let mut command = tokio::process::Command::new(&config.command[0]);
     command
         .args(&config.command[1..])
@@ -427,6 +480,13 @@ async fn exec(config: &WakerConfig, input: String, env: Vec<(String, String)>) -
             }
         }
     }
+}
+
+/// a hook's error as the audit keeps it: cleaned, on one line, redacted and cut to 200 characters
+pub(crate) fn audit_error(error: &str) -> String {
+    let clean = strip_control(error);
+    let spaced = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact_secrets(&spaced).chars().take(200).collect()
 }
 
 /// the decline a waker's exit 77 and stdout carry
@@ -961,14 +1021,7 @@ impl Core {
         let Some(row) = self.by_id(endpoint).await? else {
             return Ok(false);
         };
-        let error = result.error.as_deref().map(|e| {
-            let clean = strip_control(e);
-            let spaced = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-            redact_secrets(&spaced)
-                .chars()
-                .take(200)
-                .collect::<String>()
-        });
+        let error = result.error.as_deref().map(audit_error);
         let declined = if result.ok {
             None
         } else {

@@ -250,6 +250,8 @@ const MIGRATION = [
   `CREATE INDEX IF NOT EXISTS topic_subs_endpoint ON topic_subs (endpoint)`,
   `CREATE TABLE IF NOT EXISTS topic_retained (topic TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (topic, seq))`,
   `CREATE INDEX IF NOT EXISTS topic_retained_message ON topic_retained (message_id)`,
+  // the native broker's decision notifiers; this engine runs none
+  `CREATE TABLE IF NOT EXISTS decision_notices (message_id TEXT NOT NULL, notifier TEXT NOT NULL, notified_at INTEGER, tried_at INTEGER, fails INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (message_id, notifier))`,
   `CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END`,
   AUDIT_NO_DELETE,
 ]

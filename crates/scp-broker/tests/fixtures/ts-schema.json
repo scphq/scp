@@ -403,6 +403,12 @@
   },
   {
     "type": "index",
+    "name": "sqlite_autoindex_decision_notices_1",
+    "tbl_name": "decision_notices",
+    "sql": null
+  },
+  {
+    "type": "index",
     "name": "sqlite_autoindex_endpoints_1",
     "tbl_name": "endpoints",
     "sql": null
@@ -670,6 +676,12 @@
     "name": "blocks",
     "tbl_name": "blocks",
     "sql": "CREATE TABLE blocks (pair TEXT PRIMARY KEY, until INTEGER NOT NULL)"
+  },
+  {
+    "type": "table",
+    "name": "decision_notices",
+    "tbl_name": "decision_notices",
+    "sql": "CREATE TABLE decision_notices (message_id TEXT NOT NULL, notifier TEXT NOT NULL, notified_at INTEGER, tried_at INTEGER, fails INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (message_id, notifier))"
   },
   {
     "type": "table",
