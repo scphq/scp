@@ -10,7 +10,7 @@ use crate::world::caps_of;
 use scp_core::protocol::CLI_NAME;
 use scp_core::protocol::ErrorCode;
 use scp_core::protocol::{ScopeCap, ScopeDirection, ScopePreset};
-use scp_core::scope::{admits, has_scope, matches, preset_lists};
+use scp_core::scope::{PolicySubject, admits, has_scope, matches, preset_lists};
 use scp_mcp::membership::{SessionMarker, write_session_marker};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -1479,6 +1479,14 @@ pub(crate) struct SessionTree {
     aliases: HashSet<String>,
     selectors: Vec<String>,
     judge_selectors: Vec<String>,
+    tree_relations: bool,
+}
+
+fn same_tree(tool: &PolicySubject, hook: &PolicySubject) -> bool {
+    let (Some(a), Some(b)) = (&tool.scope, &hook.scope) else {
+        return false;
+    };
+    a.ancestors.last().unwrap_or(&a.id) == b.ancestors.last().unwrap_or(&b.id)
 }
 
 fn compatible_rules(tool: &Row, hook: &Row) -> bool {
@@ -1596,6 +1604,7 @@ impl SessionTree {
         let hook = world.subject(id)?;
         let bound = |name: &str| world.bound(name);
         let compatible = compatible_rules(a, b)
+            && (!self.tree_relations || same_tree(tool, hook))
             && self.selectors.iter().all(|sel| {
                 matches(sel, tool, None, Some(&bound)) == matches(sel, hook, None, Some(&bound))
             })
@@ -1618,7 +1627,7 @@ impl Core {
         &self,
         world: &crate::world::World,
     ) -> Result<SessionTree, RpcError> {
-        let (selectors, judge_selectors) = world
+        let (selectors, judge_selectors, tree_relations) = world
             .policy
             .as_ref()
             .map(crate::policy::session_selectors)
@@ -1626,6 +1635,7 @@ impl Core {
         let mut tree = SessionTree {
             selectors,
             judge_selectors,
+            tree_relations,
             ..SessionTree::default()
         };
         for row in world.agents() {

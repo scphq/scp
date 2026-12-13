@@ -374,6 +374,8 @@ test("conflicting rules leave a visible split and equal rules keep the hook sett
 
 test("asymmetric policy selectors veto repair without hiding the split", () => {
   const { core, b, live, repair, merges, aliases } = split()
+  core.claim({ handle: "lead", harness: "codex" })
+  for (const endpoint of ["tool", "coordinator"]) core.adopt(human, { endpoint, parent: "lead" })
   for (const policy of [
     { rules: [{ match: "handle:to*", accept_from: ["kind:human"] }] },
     { rules: [{ match: "ep:coordinator", scope: ["tree:self"] }] },
@@ -407,6 +409,43 @@ test("a judge boundary matching only the hook allows repair", () => {
     core.setPolicy(parsePolicy({ rules: [], judge: { boundaries: [boundary] } }))
     expect(repair().merge?.survivor).toBe(b)
   }
+})
+
+const acrossTrees = { rules: [], judge: { boundaries: [{ across: "tree" }] } }
+
+for (const [name, policy] of [
+  ["an across-tree judge boundary", acrossTrees],
+  ["a tree selector in send_to", { rules: [{ match: "harness:claude-code", send_to: ["tree:self"] }] }],
+  ["a tree selector in a group", { rules: [], groups: [{ name: "ops", out: ["tree:descendants:2"] }] }],
+  ["a tree selector in a judge boundary", { rules: [], judge: { boundaries: [{ from: "tree:parent" }] } }],
+] as const) {
+  test(`${name} keeps endpoints in different trees split`, () => {
+    const { core, b, live, repair, merges, aliases } = split()
+    core.setPolicy(parsePolicy(policy))
+    expect(repair().merge).toBeUndefined()
+    expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
+    expect(merges()).toEqual([])
+    expect(aliases()).toEqual([])
+  })
+}
+
+test("an across-tree judge boundary allows repair within one tree", () => {
+  for (const [endpoint, parent] of [
+    ["coordinator", "tool"],
+    ["tool", "coordinator"],
+  ] as const) {
+    const { core, b, repair } = split()
+    core.adopt(human, { endpoint, parent })
+    core.setPolicy(parsePolicy(acrossTrees))
+    expect(repair().merge?.survivor).toBe(b)
+  }
+})
+
+test("a policy without tree relations allows repair across trees", () => {
+  const { core, b, repair } = split()
+  core.setPolicy(parsePolicy(acrossTrees))
+  core.setPolicy(parsePolicy({ rules: [{ match: "harness:claude-code", send_to: ["kind:agent"] }] }))
+  expect(repair().merge?.survivor).toBe(b)
 })
 
 test("repair preserves B and rolls back together", () => {

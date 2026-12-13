@@ -1643,6 +1643,10 @@ async fn conflicting_rules_or_policy_leave_a_visible_split() {
         json!({"rules":[],"groups":[{"name":"ops","members":["handle:coordinator"]}]}),
         json!({"rules":[],"judge":{"boundaries":[{"from":"ep:tool"}]}}),
         json!({"rules":[],"judge":{"boundaries":[{"to":"ep:tool"}]}}),
+        json!({"rules":[],"judge":{"boundaries":[{"across":"tree"}]}}),
+        json!({"rules":[{"match":"harness:claude-code","send_to":["tree:self"]}]}),
+        json!({"rules":[],"groups":[{"name":"ops","out":["tree:descendants:2"]}]}),
+        json!({"rules":[],"judge":{"boundaries":[{"from":"tree:parent"}]}}),
     ] {
         let (mut core, dir) = fixture().await;
         let token = seed_split(&core).await;
@@ -1687,6 +1691,40 @@ async fn judge_boundary_matching_only_the_hook_allows_repair() {
         drop(core);
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
+}
+
+#[tokio::test]
+async fn across_tree_judge_boundary_allows_repair_within_one_tree() {
+    for placement in [
+        "UPDATE endpoints SET parent_ep = 'a',tree = 'a',depth = 1 WHERE id = 'b'",
+        "UPDATE endpoints SET parent_ep = 'b',tree = 'b',depth = 1 WHERE id = 'a'",
+    ] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        core.store.all(placement, &[]).await.expect("placement");
+        let policy = json!({"rules":[],"judge":{"boundaries":[{"across":"tree"}]}});
+        tokio::fs::write(&core.policy_file, policy.to_string())
+            .await
+            .expect("policy");
+        let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
+        assert_eq!(resumed["endpoint"]["id"], "b", "{placement}");
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn policy_without_tree_relations_allows_repair_across_trees() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    let policy = json!({"rules":[{"match":"harness:claude-code","send_to":["kind:agent"]}]});
+    tokio::fs::write(&core.policy_file, policy.to_string())
+        .await
+        .expect("policy");
+    let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(resumed["endpoint"]["id"], "b");
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -1819,10 +1857,13 @@ async fn repair_preserves_inherited_policy_limits() {
     ] {
         let (mut core, dir) = fixture().await;
         let token = seed_split(&core).await;
-        core.store.all(
-            "INSERT INTO endpoints (id,handle,kind,parent_ep,tree,depth,created_at) VALUES ('child','child','agent','a','a',1,0)",
-            &[],
-        ).await.expect("child");
+        for sql in [
+            "INSERT INTO endpoints (id,handle,kind,created_at) VALUES ('lead','lead','agent',0)",
+            "UPDATE endpoints SET parent_ep = 'lead',tree = 'lead',depth = 1 WHERE id IN ('a','b')",
+            "INSERT INTO endpoints (id,handle,kind,parent_ep,tree,depth,created_at) VALUES ('child','child','agent','a','lead',2,0)",
+        ] {
+            core.store.all(sql, &[]).await.expect("placement");
+        }
         let parsed = Policy::parse(&policy).expect("valid policy");
         core.set_policy(Some(parsed.0)).await.expect("policy");
         let (_, resumed) = hello(&mut core, json!({"resume":token})).await;

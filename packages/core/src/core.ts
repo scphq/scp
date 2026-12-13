@@ -854,6 +854,7 @@ export class RelayCore {
   private policy: Policy | null = null
   private policySelectors: string[] = []
   private judgeSelectors: string[] = []
+  private policyHasTreeRelations = false
   /** the identity each policy `group:<name>` naming no policy group bound to when the policy's text first loaded: that group's then, or `none` */
   private policyBinds = new Map<string, string>()
   private scopeDepth = 0
@@ -1146,7 +1147,9 @@ export class RelayCore {
     this.policy = policy
     this.policyBinds = new Map()
     this.policySelectors = []
-    this.judgeSelectors = policy?.judge?.boundaries.flatMap(({ from, to }) => [from, to]) ?? []
+    const boundaries = policy?.judge?.boundaries ?? []
+    this.judgeSelectors = boundaries.flatMap(({ from, to }) => [from, to])
+    this.policyHasTreeRelations = boundaries.some((boundary) => boundary.across === "tree")
     if (!policy) return
     const key = this.hash(canonicalPolicy(policy))
     const fixed = new Set((policy.groups ?? []).map((group) => group.name))
@@ -1155,6 +1158,8 @@ export class RelayCore {
       ...(policy.groups ?? []).flatMap((group) => [...group.members, ...(group.rules ?? []), ...(group.in ?? []), ...(group.out ?? [])]),
     ]
     this.policySelectors = sels
+    const isTree = (sel: string) => sel.startsWith("tree:")
+    this.policyHasTreeRelations ||= sels.some(isTree) || this.judgeSelectors.some(isTree)
     this.tx(() => {
       this.sql.all(`DELETE FROM policy_loads WHERE policy = ?`, key)
       this.sql.all(`INSERT INTO policy_loads (policy, at) VALUES (?, ?)`, key, this.now())
@@ -2732,6 +2737,7 @@ export class RelayCore {
     if (!this.policySelectors.length && !this.judgeSelectors.length) return true
     const from = this.subjectOf(tool)
     const to = this.subjectOf(hook)
+    if (this.policyHasTreeRelations && (from.scope?.ancestors.at(-1) ?? tool.id) !== (to.scope?.ancestors.at(-1) ?? hook.id)) return false
     // The survivor may gain judge coverage but must keep the tool's coverage.
     return (
       this.policySelectors.every((sel) => matches(sel, from, undefined, this.policyBound) === matches(sel, to, undefined, this.policyBound)) &&
