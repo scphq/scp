@@ -1823,15 +1823,14 @@ impl Objectives {
                     )
                     .await?
             }
-            Dialect::Postgres => {
-                self.sql
-                    .all(
-                        "UPDATE obj_wakes SET outcome = 'skipped' WHERE item = ? AND at = ? AND by = ?
+            Dialect::Postgres => self
+                .sql
+                .all(
+                    "UPDATE obj_wakes SET outcome = 'skipped' WHERE item = ? AND at = ? AND by = ?
                          AND reason = 'sent_back' AND outcome != 'throttled' RETURNING item",
-                        &sql_args![&item.id, wake.key, &ctx.caller.principal],
-                    )
-                    .await?
-            }
+                    &sql_args![&item.id, wake.key, &ctx.caller.principal],
+                )
+                .await?,
         };
         let [row] = rows.as_slice() else {
             return Err(sql::storage("expected one wake row"));

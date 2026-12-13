@@ -79,7 +79,10 @@ async fn batch_and_op_share_client_id() {
         let first = w.ok(&human(), "obj_batch", batch.clone()).await;
         assert_eq!(first["results"][0]["number"], 1);
         assert_eq!(w.ok(&human(), "obj_batch", batch).await, first);
-        assert_eq!(w.code(&human(), "obj_create", params).await, "invalid_params");
+        assert_eq!(
+            w.code(&human(), "obj_create", params).await,
+            "invalid_params"
+        );
     }
 }
 
