@@ -1,0 +1,462 @@
+import { Database } from "bun:sqlite";
+import { expect } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { waitFor } from "../targets";
+import { type BrokerFixture, brokerSuite, type Start, test } from "./suite";
+import { type BrokerWire, refusal, type View } from "./wire";
+
+const pid = process.pid;
+const instance = "surface";
+const harness = "zone-session";
+const wake = "claude-inbox";
+const tool = "local/tool";
+const hook = "local/coordinator";
+
+function startIn(TZ: string) {
+  return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ, LC_ALL: "C" } }).trim();
+}
+
+function observation() {
+  const second = Date.parse(`${startIn("UTC0")} GMT`) / 1000;
+  expect(Number.isInteger(second)).toBe(true);
+  const legacy = (offset: number) => {
+    const [day, date, month, year, time] = new Date((second + offset) * 1000).toUTCString().split(" ");
+    return `pid:${pid}:${day!.slice(0, 3)}-${month}-${Number(date)}-${time}-${year}`;
+  };
+  const summer = startIn("Etc/GMT-2");
+  const winter = startIn("Etc/GMT-1");
+  expect(Date.parse(`${summer} GMT`) - Date.parse(`${winter} GMT`)).toBe(3_600_000);
+  const a = legacy(7200);
+  const b = legacy(3600);
+  expect(a).toBe(`pid:${pid}:${summer.replace(/\s+/g, "-")}`);
+  expect(b).toBe(`pid:${pid}:${winter.replace(/\s+/g, "-")}`);
+  if (process.platform === "darwin") return { second, legacy, a, b, key: `pid:${pid}:u${second}`, wrong: [`pid:${pid}:u${second + 1}`] };
+  expect(process.platform).toBe("linux");
+  const boot = BigInt(`0x${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim().replaceAll("-", "")}`);
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  const ticks = BigInt(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]!);
+  const key = (id: bigint, start: bigint) => `pid:${pid}:b${id.toString(36).padStart(25, "0")}-${start.toString(36)}`;
+  return { second, legacy, a, b, key: key(boot, ticks), wrong: [key(boot ^ 1n, ticks), key(boot, ticks ^ 1n)] };
+}
+
+function database<T>(broker: BrokerFixture, query: (db: Database) => T): T {
+  if (broker.target.running) throw new Error("stop the broker before opening relay.db");
+  const db = new Database(join(broker.target.dir, "relay.db"), { readwrite: true });
+  try {
+    return query(db);
+  } finally {
+    db.close();
+  }
+}
+
+function stored(db: Database, id: string) {
+  return db.query("SELECT * FROM endpoints WHERE id = ?").get(id);
+}
+
+function literal(process: string, session = process) {
+  return { process, session, session_key: session };
+}
+
+function history(db: Database, survivor?: string) {
+  expect(db.query("SELECT endpoint FROM audit WHERE event = 'merge'").all()).toEqual(survivor ? [{ endpoint: survivor }] : []);
+  expect(db.query("SELECT handle, endpoint FROM aliases").all()).toEqual(survivor ? [{ handle: "tool", endpoint: survivor }] : []);
+}
+
+function claim(process: string, id: string | null, key?: string) {
+  return { process, session: process, ...(id && { harness_session: id }), ...(key && { process_key: key }) };
+}
+
+async function direct(broker: BrokerFixture, process: string, id: string | null, key?: string) {
+  const wire = await broker.hook({ handle: "coordinator", ...claim(process, id, key) });
+  await wire.close();
+  return wire.hello.endpoint!;
+}
+
+async function resume(broker: BrokerFixture, token: string, fields: Record<string, unknown> = {}) {
+  const wire = await broker.wire();
+  const hello = await wire.hello({ resume: token, ...fields });
+  expect(hello.token).toBeUndefined();
+  return { wire, endpoint: hello.endpoint! };
+}
+
+async function agents(reader: BrokerWire) {
+  const { endpoints } = await reader.request<{ endpoints: View[] }>("list", { all: true });
+  return endpoints.filter((e) => e.kind === "agent");
+}
+
+async function discovery(reader: BrokerWire) {
+  const { peers } = await reader.request<{ peers: { address: string; wake_note?: string; wake_on?: string }[] }>("peers", { all: true });
+  return [await agents(reader), peers] as const;
+}
+
+type Sent = { id: string; deliveries: { address: string; endpoint: string; seq: number }[] };
+type Page = { messages: { id: string; seq: number; body: { text: string } }[]; hold: string | null };
+
+async function delivery(wire: BrokerWire, human: BrokerWire, to: string | string[], id: string, address: string) {
+  const waiting = wire.request<Page>("inbox", { offer: true, wait_s: 3 });
+  const body = crypto.randomUUID();
+  const sent = await human.request<Sent>("send", { to, body });
+  const { messages, hold } = await waiting;
+  expect(sent.deliveries).toMatchObject([{ endpoint: id, address, wake }]);
+  const seq = sent.deliveries[0]!.seq;
+  expect(messages).toMatchObject([{ id: sent.id, seq, body: { text: body } }]);
+  expect(hold).toBeString();
+  expect(await wire.request("injected", { seqs: [seq], hold })).toEqual({ injected: 1 });
+  expect(await wire.request("inbox", { offer: true })).toMatchObject({ messages: [], hold: null });
+  expect(await wire.request("inbox")).toMatchObject({ messages: [{ id: sent.id, seq }] });
+  expect(await wire.request("ack", { seqs: [seq] })).toEqual({ acked: 1 });
+  expect(await wire.request("inbox")).toMatchObject({ messages: [] });
+}
+
+async function prompt(broker: BrokerFixture, human: BrokerWire, processKey: string, id: string | null) {
+  const body = crypto.randomUUID();
+  await human.request("send", { to: tool, body });
+  const wire = await broker.observer();
+  expect(wire.hello.capabilities).toContain("hook");
+  const origin = Date.now();
+  const result = await wire.request<{ stdout?: string; commit?: string }>("hook", {
+    args: ["claude"],
+    payload: { hook_event_name: "UserPromptSubmit", prompt: "go on", cwd: broker.target.home, ...(id && { session_id: id }) },
+    cwd: broker.target.home,
+    env: { CLAUDECODE: "1", CLAUDE_PID: String(pid), SCP_NAME: "tool", SCP_TLDR_EVERY: "0", HOME: broker.target.home, SCP_DIR: broker.target.dir },
+    origin,
+    ends: origin + 3500,
+    ppid: pid,
+    procs: [{ pid, ppid: process.ppid, start: processKey.slice(`pid:${pid}:`.length), args: "bun test", comm: "bun" }],
+  });
+  expect(result.stdout ?? "", `prompt under ${processKey}`).toContain(body);
+  expect(result.commit).toBeString();
+  await wire.request("hook_commit", { commit: result.commit });
+  await wire.close();
+}
+
+async function singleton(start: Start, id: string | null, hints: "both" | "neither" | "tool" | "hook") {
+  const reconnect = hints === "tool" || hints === "hook";
+  const { a, b, key } = observation();
+  const broker = await start();
+  const agent = await broker.agent("tool", "claude-code", { instance }, claim(a, id, hints === "both" || hints === "tool" ? key : undefined));
+  const expected = { id: agent.id, address: tool, wake };
+  let wire: BrokerWire = agent;
+  if (reconnect) {
+    await broker.target.stop();
+    await broker.closeWires();
+    await broker.target.start();
+    const resumed = await resume(broker, agent.hello.token!);
+    expect(resumed.endpoint.id).toBe(agent.id);
+    wire = resumed.wire;
+  }
+  await wire.request("wake", { via: wake });
+  const human = await broker.human();
+  const hint = hints === "both" || hints === "hook" ? key : undefined;
+  for (const spelling of [a, b]) {
+    if (reconnect) expect(await direct(broker, spelling, id, hint)).toMatchObject(expected);
+    await prompt(broker, human, spelling, id);
+    if (!reconnect) expect(await direct(broker, spelling, id, hint)).toMatchObject(expected);
+    expect(await agents(human)).toEqual([expect.objectContaining({ ...expected, presence: "online" })]);
+  }
+  expect(await wire.request("whoami")).toMatchObject(expected);
+  await delivery(wire, human, tool, agent.id, tool);
+  await broker.target.stop();
+  database(broker, (db) => {
+    history(db);
+    expect(db.query("SELECT endpoint FROM audit WHERE event = 'take_over'").all()).toEqual([]);
+    expect(stored(db, agent.id)).toMatchObject({ ...literal(a), process_key: key, connections: 1, wakers: 1, token_hash: expect.any(String) });
+  });
+}
+
+type Seed = {
+  a?: string;
+  b?: string;
+  toolId?: string | null;
+  hookId?: string | null;
+  liveId?: string;
+  session?: string;
+  created?: number;
+  wrong?: string;
+  third?: string;
+  resumeFirst?: boolean;
+  silent?: boolean;
+  hookRules?: boolean;
+};
+
+async function seed(start: Start, options: Seed = {}) {
+  const obs = observation();
+  const { a = obs.a, b = obs.b, toolId = harness, hookId = harness, session = a } = options;
+  const broker = await start();
+  const agent = await broker.agent("tool", "claude-code", { instance }, claim(`pid:${pid}:fixture`, harness));
+  const token = agent.hello.token!;
+  expect(token).toBeString();
+  const owner = await broker.hook({ handle: "coordinator", ...claim(`pid:${process.ppid}:other`, harness) });
+  const survivor = owner.hello.endpoint!.id;
+  expect(survivor).not.toBe(agent.id);
+  expect(owner.hello.token).toBeUndefined();
+  await owner.request("event", { kind: "stop", session_id: harness });
+  const third = options.third && (await broker.hook({ handle: "third", ...claim(`pid:${pid}:third`, null) })).hello.endpoint!.id;
+  await broker.closeWires();
+  await broker.target.stop();
+  database(broker, (db) => {
+    const now = Date.now();
+    const update = db.query(`UPDATE endpoints SET process = ?, session = ?, session_key = ?, harness_session = ?, surface = ?,
+      created_at = ?, last_seen = ?, hook_seen = ? WHERE id = ?`);
+    update.run(a, a === b ? null : session, session, toolId, toolId, options.created ?? now, now, now, agent.id);
+    update.run(b, b, b, hookId, null, now, now, now, survivor);
+    if (third && options.third) update.run(options.third, options.third, options.third, harness, null, now, now, now, third);
+    if (options.hookRules) db.query("UPDATE endpoints SET rules = ? WHERE id = ?").run(JSON.stringify({ in: ["*"] }), survivor);
+    const columns = db.query<{ name: string }, []>("PRAGMA table_info(endpoints)").all();
+    if (columns.some((column) => column.name === "process_key")) {
+      db.query("UPDATE endpoints SET process_key = CASE WHEN id = ? THEN ? END").run(agent.id, options.wrong ?? null);
+    }
+    if (!options.resumeFirst) db.query("UPDATE endpoints SET hibernate = 'fixture', hibernated_at = ? WHERE id = ?").run(now, survivor);
+    expect(stored(db, agent.id)).toMatchObject({ process: a, session_key: session, token_hash: expect.any(String), harness_session: toolId });
+    expect(stored(db, survivor)).toMatchObject({ ...literal(b), token_hash: null, connections: 0, wakers: 0, harness_session: hookId });
+  });
+  await broker.target.start();
+  return { broker, id: agent.id, token, survivor, a, b, session, key: obs.key };
+}
+
+async function held(start: Start, options: Seed = {}) {
+  const pair = await seed(start, options);
+  const { broker, id, survivor, token } = pair;
+  const { wire, endpoint } = await resume(broker, token, { instance, harness_session: options.liveId ?? options.toolId ?? undefined });
+  expect(endpoint).toMatchObject({ id, address: tool });
+  if (!options.silent) await wire.request("wake", { via: wake });
+  const human = await broker.human();
+  await human.request("hibernate", { endpoint: hook, wake: "none" });
+  const rows = await agents(human);
+  expect(rows.find((e) => e.id === id)).toMatchObject({ address: tool, wake: options.silent ? null : wake });
+  expect(rows.find((e) => e.id === survivor)).toMatchObject({ address: hook, wake: null });
+  return { ...pair, wire, human };
+}
+
+type Pair = Awaited<ReturnType<typeof seed>>;
+
+async function merged(pair: Pair, wire: BrokerWire, token: string) {
+  const { broker, id, survivor, b, key } = pair;
+  const expected = { id: survivor, address: hook, wake };
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass) {
+      await broker.closeWires();
+      await broker.target.start();
+      const again = await resume(broker, token);
+      expect(again.endpoint).toMatchObject({ id: survivor, address: hook });
+      wire = again.wire;
+      await wire.request("wake", { via: wake });
+    }
+    expect(await wire.request("whoami")).toMatchObject(expected);
+    expect(await direct(broker, b, harness)).toMatchObject(expected);
+    const human = await broker.human();
+    expect(await agents(human)).toEqual([expect.objectContaining(expected)]);
+    for (const to of [tool, hook, [tool, hook]]) await delivery(wire, human, to, survivor, hook);
+    await broker.target.stop();
+    database(broker, (db) => {
+      history(db, survivor);
+      expect(stored(db, id)).toMatchObject({ token_hash: null, process_key: null, connections: 0, wakers: 0 });
+      expect(stored(db, survivor)).toMatchObject({ ...literal(b), process_key: key, connections: 1, wakers: 1 });
+    });
+  }
+}
+
+async function raceHooks(start: Start) {
+  const pair = await held(start);
+  const { broker, human, wire, id, token, survivor, b } = pair;
+  for (const rows of await discovery(human)) expect(rows.find((e) => e.address === hook)).toMatchObject({ wake_note: "split", wake_on: tool });
+  const queued = [];
+  for (const to of [tool, hook, [tool, hook]]) {
+    const body = crypto.randomUUID();
+    const sent = await human.request<Sent>("send", { to, body });
+    expect(sent.deliveries.map((d) => d.endpoint).sort()).toEqual(to === tool ? [id] : to === hook ? [survivor] : [id, survivor].sort());
+    queued.push([sent.id, sent.deliveries.find((d) => d.endpoint === (to === tool ? id : survivor))!.seq, body]);
+  }
+  const expected = { id: survivor, address: hook, wake };
+  const hooks = await Promise.all([direct(broker, b, harness), direct(broker, b, harness)]);
+  expect(hooks).toMatchObject([expected, expected]);
+  const { messages } = await wire.request<Page>("inbox");
+  expect(messages.map((m) => [m.id, m.seq, m.body.text])).toEqual(queued);
+  expect(await wire.request("ack", { seqs: messages.map((m) => m.seq) })).toEqual({ acked: 3 });
+  await merged(pair, wire, token);
+}
+
+async function fresh(start: Start, onHook: boolean) {
+  const pair = await held(start);
+  const { broker, a, b, key, wire, token, survivor } = pair;
+  const next = await broker.agent(onHook ? "coordinator" : "tool", "claude-code", { instance: "next" }, claim(onHook ? b : a, harness, key));
+  expect(next.hello.endpoint).toMatchObject({ id: survivor, address: hook });
+  expect(next.hello.token).toBeString();
+  expect(next.hello.token).not.toBe(token);
+  await waitFor(() => wire.closed, "superseded tool surface");
+  expect(wire.frames.some((f) => f.method === "superseded")).toBe(true);
+  expect(await refusal(resume(broker, token))).toBe("unauthorized");
+  await next.request("wake", { via: wake });
+  await merged(pair, next, next.hello.token!);
+}
+
+async function noRepair(start: Start, options: Seed, caller = options.hookId ?? harness) {
+  const { broker, human, wire, id, survivor, a, b, session } = await held(start, options);
+  expect(await direct(broker, b, caller)).toMatchObject({ id: survivor, address: hook, wake: null });
+  expect(await wire.request("whoami")).toMatchObject({ id, address: tool, wake });
+  // A conflict from the call alone is no longer visible to subsequent discovery.
+  const callerConflict = caller !== (options.hookId ?? harness);
+  if (callerConflict) await wire.request("rules_set", { in: ["tree:children"] });
+  for (const rows of await discovery(callerConflict ? await broker.human(false) : human)) {
+    const row = rows.find((e) => e.address === hook);
+    expect(row).toBeDefined();
+    expect(row).not.toHaveProperty("wake_on");
+  }
+  await broker.target.stop();
+  database(broker, (db) => {
+    history(db);
+    expect(stored(db, id)).toMatchObject({ ...literal(a, session), token_hash: expect.any(String) });
+    expect(stored(db, survivor)).toMatchObject({ ...literal(b), token_hash: null });
+  });
+}
+
+async function heals(start: Start, options: Seed) {
+  const { broker, wire, survivor, a, b, key } = await held(start, options);
+  const expected = { id: survivor, address: hook, wake };
+  expect(await direct(broker, b, harness)).toMatchObject(expected);
+  expect(await wire.request("whoami")).toMatchObject(expected);
+  await broker.target.stop();
+  database(broker, (db) => {
+    history(db, survivor);
+    expect(stored(db, survivor)).toMatchObject({ ...literal(b), ...(a !== b && { process_key: key }) });
+  });
+}
+
+async function noNote(reader: BrokerWire) {
+  for (const rows of await discovery(reader)) {
+    const row = rows.find((e) => e.address === hook);
+    expect(row).toBeDefined();
+    expect(row).not.toHaveProperty("wake_note");
+    expect(row).not.toHaveProperty("wake_on");
+  }
+}
+
+async function draining(start: Start) {
+  const { human, wire } = await held(start);
+  for (let i = 0; i < 100; i++) await human.request("send", { to: tool, body: "x".repeat(16_000) });
+  const stalled = wire.stall();
+  const reply = wire.request<Page>("inbox");
+  await stalled;
+  const closing = wire.close();
+  try {
+    await waitFor(async () => !(await agents(human)).find((e) => e.address === hook)?.wake_note, "draining tool");
+    await noNote(human);
+    expect(wire.closed).toBe(false);
+  } finally {
+    wire.resume();
+    await Promise.all([closing, reply]);
+  }
+}
+
+brokerSuite("broker session zone", (start) => {
+  test("a zone change between the MCP server's start and a hook does not split the session", async () => {
+    for (const id of [harness, null]) {
+      await singleton(start, id, "neither");
+      await singleton(start, id, "both");
+    }
+  });
+
+  test("a pair split by an earlier zone change heals at its next call, mail to both names arrives once and wakes", async () => {
+    await raceHooks(start);
+    for (const onHook of [false, true]) await fresh(start, onHook);
+    for (const hinted of [false, true]) {
+      const pair = await seed(start, { resumeFirst: true });
+      const { broker, token, a, key, survivor } = pair;
+      const { wire, endpoint } = await resume(broker, token, hinted ? claim(a, harness, key) : {});
+      expect(endpoint).toMatchObject({ id: survivor, address: hook });
+      await wire.request("wake", { via: wake });
+      await merged(pair, wire, token);
+    }
+  }, 90_000);
+
+  test("a legacy-spelling MCP server and a new hook are one session", async () => {
+    await singleton(start, harness, "hook");
+    await singleton(start, harness, "tool");
+  });
+
+  test("same pid, different harness session id never merges", async () => {
+    const { legacy } = observation();
+    const pair = { a: legacy(19800), b: legacy(20700) };
+    for (const variant of [{ hookId: "other" }, { toolId: null }, { hookId: null }, { liveId: "other" }, { session: "env:custom" }]) {
+      await noRepair(start, { ...pair, ...variant });
+    }
+    await noRepair(start, pair, "other");
+    await heals(start, { ...pair, b: pair.a, toolId: "other" });
+    await heals(start, pair);
+  });
+
+  test("a reused pid never merges", async () => {
+    const { second, legacy, wrong } = observation();
+    const pair = { a: legacy(-3600), b: legacy(0) };
+    await noRepair(start, { ...pair, toolId: "other" });
+    await noRepair(start, { ...pair, created: second * 1000 - 1 });
+    await noRepair(start, { a: legacy(-3593), b: legacy(7) });
+    for (const key of wrong) await noRepair(start, { ...pair, wrong: key });
+    await heals(start, pair);
+  });
+
+  test("discovery distinguishes a blocked split from a lone hook", async () => {
+    const { broker, human, wire, survivor, a, b, key, token } = await held(start, { hookRules: true });
+    const solo = await broker.hook({ handle: "solo", ...claim(`pid:${process.ppid}:solo`, null) });
+    await solo.close();
+    await wire.request("rules_set", { in: ["tree:children"] });
+    expect(await direct(broker, b, harness)).toMatchObject({ id: survivor, wake: null });
+    const visible = await discovery(human);
+    expect(visible[0].find((e) => e.address === hook)).toMatchObject({ wake: null });
+    expect(visible[1].find((e) => e.address === hook)).toMatchObject({ reason: expect.any(String) });
+    for (const rows of visible) {
+      expect(rows.find((e) => e.address === hook)).toMatchObject({ wake_note: "split", wake_on: tool });
+      const lone = rows.find((e) => e.address === "local/solo");
+      expect(lone).toMatchObject({ wake_note: "no_tool_surface" });
+      expect(lone).not.toHaveProperty("wake_on");
+    }
+    const hidden = await discovery(await broker.human(false));
+    for (const rows of hidden) {
+      expect(JSON.stringify(rows)).not.toContain(tool);
+      const row = rows.find((e) => e.address === hook);
+      expect(row).toMatchObject({ wake_note: "split" });
+      expect(row).not.toHaveProperty("wake_on");
+    }
+    for (const secret of [a, b, key, harness, token]) expect(JSON.stringify([visible, hidden])).not.toContain(secret);
+    await wire.request("rules_set", { in: ["*"] });
+    expect(await direct(broker, b, harness)).toMatchObject({ id: survivor, address: hook, wake });
+    await noNote(human);
+    const { legacy } = observation();
+    for (const variant of [{ silent: true }, { third: legacy(0) }, { hookId: null }]) {
+      const pair = await held(start, variant);
+      await noNote(pair.human);
+      await pair.broker.target.stop();
+    }
+    await draining(start);
+  }, 60_000);
+
+  test("a one-second render difference joins only with an equal harness session id", async () => {
+    const { a, legacy } = observation();
+    const b = legacy(3601);
+    for (const [toolId, hookId] of [
+      [null, null],
+      [null, harness],
+      [harness, null],
+      [harness, "other"],
+      [harness, harness],
+    ] as const) {
+      const broker = await start();
+      const agent = await broker.agent("tool", "claude-code", { instance }, claim(a, toolId));
+      const endpoint = await direct(broker, b, hookId);
+      if (toolId && toolId === hookId) expect(endpoint.id).toBe(agent.id);
+      else expect(endpoint.id).not.toBe(agent.id);
+      await broker.target.stop();
+      database(broker, (db) => {
+        history(db);
+        expect(stored(db, agent.id)).toMatchObject(literal(a));
+        if (endpoint.id !== agent.id) expect(stored(db, endpoint.id)).toMatchObject(literal(b));
+      });
+    }
+    await noRepair(start, { a, b, hookId: null });
+    await noRepair(start, { a, b, toolId: "other" });
+    await heals(start, { a, b });
+    await heals(start, { a, b: legacy(3599) });
+  });
+});
