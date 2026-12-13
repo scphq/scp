@@ -1805,6 +1805,78 @@ test("out-of-order directory reads across a revocation both use the newer member
   expect(sql.all("SELECT role FROM obj_member_names WHERE id = 'mb_n'")).toEqual([{ role: "ended" }])
 })
 
+test("a review and a dashboard share one fresh directory read after a revocation", async () => {
+  const { hub, deps, members, create, request, approve, code, m, sql } = await reviewHub()
+  members.push({ id: "z", name: "Z", role: "member", since: 3 })
+  const round = await request((await create()).id, "mb_n")
+  const pending = Promise.withResolvers<typeof members>()
+  const owner = { ...members[0]!, name: "New" }
+  let reads = 0
+  deps.objDirectory = () => (++reads === 1 ? pending.promise : [owner])
+  const vote = code(approve(round))
+  const dashboard = hub.objBootstrap(m)
+  hub.revoke({ actorId: "z" })
+  pending.resolve([owner, members[2]!])
+  expect(await vote).toBe("not_found")
+  expect(await dashboard).toMatchObject({ member: { name: "New" } })
+  expect(reads).toBe(2)
+  expect(sql.all("SELECT decision, dismissal FROM obj_reviews")).toEqual([{ decision: null, dismissal: "ineligible" }])
+  expect(sql.all("SELECT role FROM obj_member_names WHERE id = 'mb_z'")).toEqual([{ role: "ended" }])
+})
+
+test("a discarded directory read cannot clear an outage for a waiting review", async () => {
+  const { hub, deps, members, create, request, approve, code, m, sql } = await reviewHub()
+  members.push({ id: "z", name: "Z", role: "member", since: 3 })
+  const round = await request((await create()).id, "mb_n")
+  deps.objDirectory = () => Promise.reject(new Error("offline"))
+  expect(await code(hub.objBootstrap(m))).toBe("unavailable")
+  const pending = Promise.withResolvers<typeof members>()
+  deps.objDirectory = () => pending.promise
+  const dashboard = code(hub.objBootstrap(m))
+  const vote = code(approve(round))
+  hub.revoke({ actorId: "z" })
+  pending.resolve(members)
+  expect(await Promise.all([dashboard, vote])).toEqual(["unavailable", "unavailable"])
+  expect(sql.all("SELECT state, decision FROM obj_reviews")).toEqual([{ state: "requested", decision: null }])
+  expect(sql.all("SELECT role FROM obj_member_names WHERE id = 'mb_z'")).toEqual([{ role: "ended" }])
+})
+
+test("a second revocation overtaking the directory retry refuses the review", async () => {
+  const { hub, deps, members, create, request, approve, code, sql } = await reviewHub()
+  members.push({ id: "y", name: "Y", role: "member", since: 3 }, { id: "z", name: "Z", role: "member", since: 4 })
+  const round = await request((await create()).id, "mb_n")
+  let reads = 0
+  deps.objDirectory = () => {
+    if (++reads === 1) return members
+    if (reads === 2) queueMicrotask(() => hub.revoke({ actorId: "y" }))
+    return members.slice(0, 3)
+  }
+  const vote = code(approve(round))
+  hub.revoke({ actorId: "z" })
+  expect(await vote).toBe("unavailable")
+  expect(reads).toBe(2)
+  expect(sql.all("SELECT decision FROM obj_reviews")).toEqual([{ decision: null }])
+})
+
+test("a rolled-back revocation leaves the pending directory read in charge", async () => {
+  const { hub, deps, members, m, db, sql, link } = await reviewHub()
+  await link("laptop", "n")
+  db.run("CREATE TRIGGER fail_revoke BEFORE DELETE ON machines BEGIN SELECT RAISE(ABORT, 'rollback'); END")
+  const pending = Promise.withResolvers<typeof members>()
+  let reads = 0
+  deps.objDirectory = () => {
+    reads++
+    return pending.promise
+  }
+  const first = hub.objBootstrap(m)
+  expect(() => hub.revoke({ actorId: "n" })).toThrow("rollback")
+  const second = hub.objBootstrap(m)
+  pending.resolve([{ ...members[0]!, name: "New" }, members[1]!])
+  for (const result of await Promise.all([first, second])) expect(result).toMatchObject({ member: { name: "New" } })
+  expect(reads).toBe(1)
+  expect(sql.all("SELECT role FROM obj_member_names WHERE id = 'mb_n'")).toEqual([{ role: "member" }])
+})
+
 test("a directory outage still lets the alarm expire idle machines and re-arm", async () => {
   const { hub, deps, clock, connect, ok, sql } = await reviewHub()
   const socket = connect("grant", "m")
@@ -1823,6 +1895,56 @@ test("a directory outage still lets the alarm expire idle machines and re-arm", 
   expect(next).toBeGreaterThan(clock.now)
   expect(next).toBe(hub.nextAlarm())
 })
+
+test("a shared directory timeout releases callers and lets the alarm expire machines and re-arm", async () => {
+  const { hub, deps, clock, connect, ok, sql, link, members, m, code, asM } = await reviewHub()
+  const socket = connect("grant", "m")
+  await ok(socket, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  socket.close()
+  hub.closed(socket)
+  const bridge = await link("laptop", "n")
+  bridge.close()
+  hub.closed(bridge)
+  deps.machineWake = async () => ({ ok: true })
+  sql.all("INSERT INTO machine_wakes (machine, next, fails, retry_at) VALUES ('laptop', 0, 0, ?)", clock.now)
+  clock.now += HUB_LIMITS.clientMachineIdleS * 1000
+  deps.objDirectoryTimeoutMs = 10
+  let reads = 0
+  deps.objDirectory = () => {
+    reads++
+    return new Promise<never>(() => {})
+  }
+  const [next, dashboard, spaces] = await Promise.all([hub.alarm(async () => true), code(hub.objBootstrap(m)), code(asM("obj_spaces"))])
+  expect([dashboard, spaces]).toEqual(["unavailable", "unavailable"])
+  expect(reads).toBe(1)
+  expect(sql.all("SELECT name FROM machines")).toEqual([{ name: "laptop" }])
+  expect(sql.all("SELECT machine FROM machine_wakes WHERE retry_at > ?", clock.now)).toEqual([{ machine: "laptop" }])
+  expect(next).toBeGreaterThan(clock.now)
+  expect(next).toBe(hub.nextAlarm())
+  deps.objDirectory = () => [{ ...members[0]!, name: "New" }, members[1]!]
+  expect(await hub.objBootstrap(m)).toMatchObject({ member: { name: "New" } })
+}, 1000)
+
+test("a timed-out directory read holds publication until recovery and cannot overwrite it", async () => {
+  const { hub, deps, members, m, code, sql, frames, request, create } = await reviewHub()
+  await request((await create()).id, "mb_n")
+  frames.length = 0
+  const late = Promise.withResolvers<typeof members>()
+  deps.objDirectoryTimeoutMs = 10
+  deps.objDirectory = () => late.promise
+  expect(await code(hub.objBootstrap(m))).toBe("unavailable")
+  hub.revoke({ actorId: "n" })
+  expect(frames).toEqual([])
+  deps.objDirectory = () => [{ ...members[0]!, name: "New" }]
+  expect(await hub.objBootstrap(m)).toMatchObject({ member: { name: "New" } })
+  expect(frames.map((f) => (f.frame.event as any).actor)).toEqual(["system"])
+  late.resolve(members)
+  await Bun.sleep(0)
+  expect(sql.all("SELECT name, role FROM obj_member_names ORDER BY id")).toEqual([
+    { name: "New", role: "owner" },
+    { name: "N", role: "ended" },
+  ])
+}, 1000)
 
 test("plain inbox, message and subscribe need no directory even on a hub with objectives", async () => {
   const { deps, connect, ok, link } = await reviewHub()

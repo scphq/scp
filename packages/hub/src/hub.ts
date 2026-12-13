@@ -258,6 +258,8 @@ export interface HubDeps {
    * called objectives; without it objectives knows only the members it has seen
    */
   objDirectory?: () => readonly AccountMember[] | Promise<readonly AccountMember[]>
+  /** optional shorter deadline for a shared directory read (at most 10 seconds) */
+  objDirectoryTimeoutMs?: number
   /**
    * an objectives frame for the dashboards of members who may see it: `sees` says whether a member does, given its id and role. The frame is
    * `{type: "obj", ...}`, `{type: "obj_inbox", member, unread}` or `{type: "obj_chat", ...}`. When given, `render` produces the member's view.
@@ -1021,12 +1023,9 @@ export class RelayHub {
     const columns = match.tokenId !== undefined ? [["token_id", match.tokenId]] : keys.map(([key, value]) => [key === "userId" ? "user_id" : "actor_id", value])
     const where = columns.map(([column]) => `${column} = ?`).join(" AND ")
     const now = this.now()
+    const member = match.actorId !== undefined && match.tokenId === undefined && this.deps.objectives !== false ? `mb_${match.actorId}` : null
     this.relay.identityTransaction(() => {
-      if (match.actorId !== undefined && match.tokenId === undefined && this.deps.objectives !== false) {
-        this.directoryApplied = ++this.directoryRead
-        this.directoryPending = null
-        this.relay.endMember(`mb_${match.actorId}`)
-      }
+      if (member) this.relay.endMember(member)
       const values = columns.map(([, value]) => value!)
       const rows = this.deps.sql.all<{ name: string; token_id: string; actor_id: string | null; user_id: string | null }>(
         `SELECT name, token_id, actor_id, user_id FROM machines WHERE ${where}`,
@@ -1050,6 +1049,11 @@ export class RelayHub {
         },
       )
     })
+    if (member) {
+      // A committed removal invalidates older reads. Only a full snapshot advances directoryApplied.
+      this.directoryRead++
+      this.directoryPending = null
+    }
     if (this.deps.objectives !== false) this.objFlush()
     const denied = this.deniedGrants()
     for (const token of tokens) {
@@ -1114,8 +1118,8 @@ export class RelayHub {
     this.setState("last_validated", now)
     const retry = this.objRetryAt !== null && this.objRetryAt <= now
     if (retry) this.objRetryAt = null
-    if (this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives()) await this.tryObjDirectory()
-    if (retry && this.directoryUnavailable) this.objRetryAt ??= this.now() + FederatedCore.OBJ_RETRY_MS
+    const listed = this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives() ? await this.tryObjDirectory() : undefined
+    if (retry && (this.directoryUnavailable || this.directoryPending)) this.objRetryAt ??= this.now() + FederatedCore.OBJ_RETRY_MS
     if (now - (this.state("last_sweep") ?? 0) >= SWEEP_MS) {
       this.relay.sweep()
       if (this.deps.objectives !== false) {
@@ -1164,7 +1168,7 @@ export class RelayHub {
       now,
     )
     const retrying = new Set(retried.map((row) => row.machine))
-    await this.wakeQueued([...new Set([...unheld.map((row) => row.machine), ...retrying])], retrying)
+    await this.wakeQueued([...new Set([...unheld.map((row) => row.machine), ...retrying])], retrying, listed)
     return this.nextAlarm()
   }
 
@@ -2685,19 +2689,21 @@ export class RelayHub {
   }
 
   /** Maintenance can use the last directory. Hold publication until a complete read succeeds. */
-  private async tryObjDirectory(): Promise<void> {
+  private async tryObjDirectory(): Promise<boolean> {
     try {
-      await this.objListMembers()
+      await this.objListMembers(false)
+      return true
     } catch {
       this.deps.log?.("relay_obj_directory_unavailable", { account: this.account })
+      return false
     }
   }
 
-  private async objListMembers(): Promise<void> {
+  private async objListMembers(retry = true): Promise<void> {
     if (!this.deps.objDirectory) return
-    if (this.directoryPending) return this.directoryPending
-    const pending = this.readDirectory(this.deps.objDirectory, ++this.directoryRead)
-    this.directoryPending = pending
+    this.directoryPending ??= this.readDirectory(this.deps.objDirectory, ++this.directoryRead)
+    const pending = this.directoryPending
+    const revision = this.directoryRead
     try {
       await pending
     } finally {
@@ -2706,18 +2712,31 @@ export class RelayHub {
         this.objFlush()
       }
     }
+    if (this.directoryUnavailable) throw new RelayError("unavailable", "objectives directory unavailable")
+    if (this.directoryApplied < revision) {
+      if (!retry) throw new RelayError("unavailable", "stale objectives directory")
+      return this.objListMembers(false)
+    }
   }
 
   private async readDirectory(read: NonNullable<HubDeps["objDirectory"]>, revision: number): Promise<void> {
+    const maxWaitMs = 10_000
+    const timeoutMs = Math.min(this.deps.objDirectoryTimeoutMs ?? maxWaitMs, maxWaitMs)
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const members = await read()
-      if (revision < this.directoryApplied) return
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("directory read timed out")), timeoutMs)
+      })
+      const members = await Promise.race([read(), timeout])
+      if (revision !== this.directoryRead) return
       this.relay.setObjDirectory(members)
       this.directoryApplied = revision
       this.directoryUnavailable = false
     } catch {
       if (revision >= this.directoryApplied) this.directoryUnavailable = true
       throw new RelayError("unavailable", "objectives directory unavailable")
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -3435,7 +3454,7 @@ export class RelayHub {
    * same debounce, waking and per-hour caps; another account's only with cross-account wakes on, against the contacts as they are now.
    * A `retrying` machine whose scan a racing call or a failed contacts load cut short keeps a retry a debounce (at least a minute) later
    */
-  private async wakeQueued(machines: string[], retrying: ReadonlySet<string> = new Set()): Promise<void> {
+  private async wakeQueued(machines: string[], retrying: ReadonlySet<string> = new Set(), listed?: boolean): Promise<void> {
     if (!machines.length || (!this.deps.machineWake && !this.deps.fetch)) return
     const before = new Map(machines.map((machine) => [machine, this.wakeCall(machine)]))
     let loaded = true
@@ -3450,9 +3469,8 @@ export class RelayHub {
       }
     }
     if (this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives()) {
-      try {
-        await this.objListMembers()
-      } catch {
+      const current = listed ?? (await this.tryObjDirectory())
+      if (!current || this.directoryUnavailable || this.directoryPending) {
         for (const machine of machines) this.retryWake(machine, this.now() + this.declineRetryMs())
         return
       }
