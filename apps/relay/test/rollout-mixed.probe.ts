@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { Miniflare } from "miniflare";
+import { LIMITS, PROTOCOL, RelayCore, sha256Hex, type SqlValue } from "@scp-dev/core";
+import { Miniflare, type WebSocket } from "miniflare";
 import { strict as assert } from "node:assert";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -22,14 +23,17 @@ function snapshot() {
   const db = new Database(join(durableObjectsPersist, files[0]!), { readonly: true });
   try {
     const rows = (table: string) => db.query<Record<string, unknown>, []>(`SELECT * FROM obj_${table} ORDER BY id`).all();
-    return { items: rows("items"), spaces: rows("spaces"), reviews: rows("reviews"), events: rows("events") };
+    const marked = !!db.query("SELECT 1 FROM obj_review_policy WHERE space = ''").get();
+    const receipts = db.query<{ op_id: string }, []>("SELECT op_id FROM obj_grant_receipts ORDER BY op_id").all();
+    return { items: rows("items"), spaces: rows("spaces"), reviews: rows("reviews"), events: rows("events"), marked, receipts };
   } finally {
     db.close();
   }
 }
 
-async function step(bundle: keyof typeof bundles, call: string, method: string, params: Record<string, unknown>, expected: string | null = null, actor = "m") {
-  const before = snapshot();
+type ReviewObject = Awaited<ReturnType<typeof reviewObject>>;
+
+async function withBundle<T>(bundle: keyof typeof bundles, invoke: (object: ReviewObject) => Promise<T>) {
   const mf = new Miniflare({
     modules: true,
     script: bundles[bundle],
@@ -46,20 +50,26 @@ async function step(bundle: keyof typeof bundles, call: string, method: string, 
       stderr.pipe(process.stderr, { end: false });
     },
   });
-  let answer: Answer;
   try {
     if (!initialized) {
       await migrateDirectory(mf);
       await seedReviewMembers(mf);
       initialized = true;
     }
-    const { id, hub, rpc } = await reviewObject(mf);
-    objectId ??= id;
-    assert.equal(id, objectId);
-    answer = method === "raw" ? ((await (await hub.fetch("https://hub.internal/test/drop-review")).json()) as Answer) : await rpc(method, params, actor);
+    const object = await reviewObject(mf);
+    objectId ??= object.id;
+    assert.equal(object.id, objectId);
+    return await invoke(object);
   } finally {
     await mf.dispose();
   }
+}
+
+async function step(bundle: keyof typeof bundles, call: string, method: string, params: Record<string, unknown>, expected: string | null = null, actor = "m") {
+  const before = snapshot();
+  const answer = await withBundle(bundle, async ({ hub, rpc }) =>
+    method === "raw" ? ((await (await hub.fetch("https://hub.internal/test/drop-review")).json()) as Answer) : rpc(method, params, actor),
+  );
   const after = snapshot();
   const error = answer.error?.data.code ?? null;
   console.log(JSON.stringify({ bundle, head, base, mode, objectId, call, method, params, actor, error, message: answer.error?.message, before, after }));
@@ -72,7 +82,118 @@ async function step(bundle: keyof typeof bundles, call: string, method: string, 
   return answer.result!;
 }
 
+async function bindBridge(ws: WebSocket, lead: string, worker: string) {
+  let id = 0;
+  const rpc = <T>(method: string, params: Record<string, unknown>) =>
+    new Promise<{ result?: T; error?: Answer["error"] }>((resolve, reject) => {
+      const request = ++id;
+      const timeout = setTimeout(() => reject(new Error(`${method} timed out`)), 10_000);
+      const receive = (event: { data: unknown }) => {
+        const frame = JSON.parse(String(event.data));
+        if (frame.id !== request) return;
+        clearTimeout(timeout);
+        ws.removeEventListener("message", receive);
+        resolve(frame);
+      };
+      ws.addEventListener("message", receive);
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id: request, method, params }));
+    });
+  const hello = await rpc<{ grant_maps: { binding: string } }>("hello", { protocol: PROTOCOL, machine: "desk", bridge: true, objectives: true });
+  assert(hello.result?.grant_maps, hello.error?.message ?? "missing grant binding");
+  const agent = { kind: "agent", harness: "cli", presence: "online", tree: "lead" };
+  const endpoints = [
+    { address: "local/", kind: "human", presence: "online" },
+    { ...agent, address: "local/lead", incarnation: `${lead}.0`, parent_ep: null, depth: 0 },
+    { ...agent, address: "local/worker", incarnation: `${worker}.0`, parent_ep: "lead", depth: 1 },
+  ];
+  const mirror = await rpc("mirror", { full: true, endpoints });
+  assert(mirror.result, mirror.error?.message ?? "mirror failed");
+  return { rpc, binding: hello.result.grant_maps.binding };
+}
+
+async function grantStep(bundle: keyof typeof bundles, item: string) {
+  const before = snapshot()!;
+  assert.equal(before.marked, bundle === "old");
+  const method = "bridge_grant_map";
+  const db = new Database(":memory:");
+  let now = Date.now();
+  try {
+    const core = new RelayCore(
+      { all: <T>(q: string, ...args: SqlValue[]) => db.query(q).all(...args) as T[] },
+      { now: () => now, hash: sha256Hex, transaction: (fn) => db.transaction(fn)() },
+    );
+    core.migrate();
+    core.objRefHome = () => "org";
+    core.objBridge = { target: "desk", redact: false, connected: () => true, drain: () => {} };
+    const lead = core.claim({ handle: "lead", harness: "cli" }).endpoint;
+    const grant = core.grant({ kind: "endpoint", id: lead.id, auth: "session" }, { name: "worker", objective: { item } });
+    const worker = core.claim({ handle: "worker", harness: "cli", grant: grant.token }).endpoint;
+    const job = core.objGrantDue()[0]!;
+    assert(core.objGrantActive(job));
+    assert.equal(job.expires_at, now + LIMITS.idempotencyS * 1000);
+    const { granter, ...spend } = job.spend!;
+    assert.equal(granter, lead.id);
+    const params = { ...spend, op_id: job.op_id, from: "lead", child: "worker", child_holder: job.holder };
+    const { answer, retried, expired } = await withBundle(bundle, async ({ hub }) => {
+      const login = { tokenId: "dev_m", userId: "org", actorId: "m", role: "owner", scoped: false, expiresAt: job.expires_at };
+      const response = await hub.fetch("https://hub.internal/ws", {
+        headers: { upgrade: "websocket", "x-scp-hub-org": "reviewco", "x-scp-hub-grant": JSON.stringify(login) },
+      });
+      const ws = response.webSocket;
+      assert(ws);
+      ws.accept();
+      try {
+        const { rpc, binding } = await bindBridge(ws, spend.from_holder!, job.holder);
+        const map = () => rpc<{ endpoint: string; mapping: { item: string; address: string } }>(method, { ...params, binding });
+        const answer = await map();
+        if (answer.error?.data.code !== "unavailable") return { answer };
+        core.objGrantRetry(job, 1000);
+        now += 1000;
+        const retry = core.objGrantDue()[0]!;
+        assert.equal(retry.op_id, job.op_id);
+        assert(core.objGrantActive(retry));
+        const retried = await map();
+        core.objGrantRetry(retry, 1000);
+        now = job.expires_at;
+        assert(!core.objGrantActive(retry));
+        core.sweep();
+        assert.deepEqual(core.objGrantDue(), []);
+        const expired = { mapping: core.whoami(worker.id).objective ?? null };
+        return { answer, retried, expired };
+      } finally {
+        ws.close();
+      }
+    });
+    const after = snapshot()!;
+    const error = answer.error?.data.code ?? null;
+    const call = before.marked ? "map grant after downgrade" : "map grant before required review";
+    const record = { bundle, head, base, mode, objectId, call, method, params, expires_at: job.expires_at, error, message: answer.error?.message };
+    console.log(JSON.stringify({ ...record, result: answer.result, retried, expired, before, after }));
+    if (bundle === "old" && mode === "fenced") {
+      assert.equal(error, "unavailable");
+      assert.match(answer.error!.message, /this home requires review support/);
+      assert.equal(retried?.error?.data.code, "unavailable");
+      assert.deepEqual(expired, { mapping: null });
+      assert.deepEqual(after, before);
+    } else {
+      assert.equal(error, null);
+      const result = answer.result;
+      assert(result?.mapping && result.endpoint);
+      assert.equal(result.mapping.address, item);
+      assert.equal(after.items.find((row) => row.id === result.mapping.item)?.agent, result.endpoint);
+      assert(after.receipts.some((row) => row.op_id === job.op_id));
+    }
+  } finally {
+    db.close();
+  }
+}
+
+await step("new", "create G", "obj_space_create", { slug: "g", key: "G", access: "org_write", settings: { agents_edit: "all" } });
+await step("new", "create grant target", "obj_create", { space: "g", title: "before", kind: "issue" });
+await step("new", "create rollback target", "obj_create", { space: "g", title: "after", kind: "issue" });
+await grantStep("new", "reviewco/g/G-1");
 await step("new", "create P", "obj_space_create", { slug: "p", key: "P", access: "org_write", settings: { review: reviewPolicy } });
+await grantStep("old", "reviewco/g/G-2");
 await step("new", "create Q", "obj_space_create", { slug: "q", key: "Q" });
 for (const [space, title] of [
   ["p", "X"],

@@ -5,6 +5,7 @@ import {
   emptyHubStats,
   GRAPH_MINUTES,
   type HubConn,
+  type HubDeps,
   type HubLimits,
   type HubSocket,
   parseHubLimits,
@@ -187,6 +188,7 @@ const text = (v: unknown, max: number): string | null => (typeof v === "string" 
  * hibernating. Only the Worker reaches it, with the grant and org handle in internal headers.
  */
 export class OrgHub extends DurableObject<Env> {
+  private readonly deps: HubDeps;
   private readonly hub: RelayHub;
   private org: string | null = null;
   /** the org's judge flag as stored, loaded once */
@@ -200,11 +202,10 @@ export class OrgHub extends DurableObject<Env> {
     const sql: Sql = {
       all: <T>(query: string, ...params: SqlValue[]) => storage.exec(query, ...params).toArray() as T[],
     };
-    this.hub = new RelayHub({
+    this.deps = {
       sql,
       hash: sha256Hex,
       transaction: (fn) => ctx.storage.transactionSync(fn),
-      reviews: supportsReviewGuards(ctx.storage),
       sockets: () =>
         ctx.getWebSockets(HUB_TAG).flatMap((ws) => {
           const socket = hubSocketOf(ws);
@@ -261,14 +262,25 @@ export class OrgHub extends DurableObject<Env> {
         if (failed && !sent && frame.type !== "obj_inbox") throw new Error("dashboard delivery failed");
         return sent;
       },
-    });
+    };
+    this.hub = new RelayHub(this.deps);
+  }
+
+  private init(user: string): void {
+    if (this.deps.reviews !== true) {
+      const supported = supportsReviewGuards(this.ctx.storage);
+      // The core captures review support at init and repairs guards during migration.
+      if (supported && this.deps.reviews === false) this.hub.reset();
+      this.deps.reviews = supported;
+    }
+    this.hub.init({ user });
   }
 
   /** inits the hub with the stored org handle; false when the object never served a request */
   private async ready(): Promise<boolean> {
     this.org ??= (await this.ctx.storage.get<string>(ORG_KEY)) ?? null;
     if (!this.org) return false;
-    this.hub.init({ user: this.org });
+    this.init(this.org);
     await this.judge();
     return true;
   }
@@ -405,7 +417,7 @@ export class OrgHub extends DurableObject<Env> {
       await this.ctx.storage.put(ORG_KEY, org);
       this.org = org;
     }
-    this.hub.init({ user: org });
+    this.init(org);
     const judged = request.headers.get(JUDGE_HEADER);
     await this.judge(judged === "1" ? true : judged === "0" ? false : undefined);
     if (route === "ws") {

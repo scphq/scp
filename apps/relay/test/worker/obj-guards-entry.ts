@@ -1,11 +1,24 @@
+import type { Env } from "../../src/env";
 import { OrgHub as Hub } from "../../src/hub/object";
 
 export { default } from "../../src/index";
 
 export class OrgHub extends Hub {
+  constructor(ctx: DurableObjectState, env: Env & { FAIL_FIRST_PROBE?: string }) {
+    if (env.FAIL_FIRST_PROBE) ctx.storage.sql.exec("CREATE TABLE obj_review_probe (blocked INTEGER)");
+    super(ctx, env);
+  }
+
   override async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).pathname !== "/test/guards") return super.fetch(request);
+    const url = new URL(request.url);
     const { sql } = this.ctx.storage;
+    if (url.searchParams.has("unblock")) {
+      const response = await super.fetch(request);
+      sql.exec("DROP TABLE obj_review_probe");
+      sql.exec("INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)");
+      return response;
+    }
+    if (url.pathname !== "/test/guards") return super.fetch(request);
     const valid = '{"review":{"mode":"required"}}';
     const json = [valid, "{bad"].map((settings) => {
       const probe = (expression: string) => {
