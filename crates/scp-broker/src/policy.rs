@@ -336,8 +336,16 @@ fn group_selectors(policy: &Value) -> Vec<String> {
     sels
 }
 
-pub(crate) fn session_selectors(policy: &Value) -> (Vec<String>, Vec<String>, bool) {
-    let selectors = group_selectors(policy);
+#[derive(Default)]
+pub(crate) struct SessionSelectors {
+    pub(crate) ordinary: Vec<String>,
+    pub(crate) judge: Vec<String>,
+    pub(crate) tree_relations: bool,
+    pub(crate) named_fleet: bool,
+}
+
+pub(crate) fn session_selectors(policy: &Value) -> SessionSelectors {
+    let ordinary = group_selectors(policy);
     let mut judge = Vec::new();
     let mut tree_relations = false;
     if let Some(boundaries) = policy
@@ -353,11 +361,17 @@ pub(crate) fn session_selectors(policy: &Value) -> (Vec<String>, Vec<String>, bo
             }
         }
     }
-    tree_relations |= selectors
-        .iter()
-        .chain(&judge)
-        .any(|s| s.starts_with("tree:"));
-    (selectors, judge, tree_relations)
+    let mut named_fleet = false;
+    for sel in ordinary.iter().chain(&judge) {
+        tree_relations |= sel.starts_with("tree:");
+        named_fleet |= sel.starts_with("fleet:") && sel != "fleet:*";
+    }
+    SessionSelectors {
+        ordinary,
+        judge,
+        tree_relations,
+        named_fleet,
+    }
 }
 
 /// `SCP_TEST_JUDGE_URL` (with `SCP_TEST_HOOKS=1`): a test's stand-in for the judge model's API base (http on a loopback host)

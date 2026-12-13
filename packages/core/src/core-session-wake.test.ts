@@ -392,14 +392,18 @@ test("asymmetric policy selectors veto repair without hiding the split", () => {
   expect(repair().merge?.survivor).toBe(b)
 })
 
+function expectPolicySplit({ core, b, live, repair, merges, aliases }: ReturnType<typeof split>) {
+  expect(repair().merge).toBeUndefined()
+  expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
+  expect(merges()).toEqual([])
+  expect(aliases()).toEqual([])
+}
+
 test("a judge boundary matching only the tool keeps the split visible", () => {
   for (const boundary of [{ from: "ep:tool" }, { to: "ep:tool" }]) {
-    const { core, b, live, repair, merges, aliases } = split()
-    core.setPolicy(parsePolicy({ rules: [], judge: { boundaries: [boundary] } }))
-    expect(repair().merge).toBeUndefined()
-    expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
-    expect(merges()).toEqual([])
-    expect(aliases()).toEqual([])
+    const pair = split()
+    pair.core.setPolicy(parsePolicy({ rules: [], judge: { boundaries: [boundary] } }))
+    expectPolicySplit(pair)
   }
 })
 
@@ -420,25 +424,42 @@ for (const [name, policy] of [
   ["a tree selector in a judge boundary", { rules: [], judge: { boundaries: [{ from: "tree:parent" }] } }],
 ] as const) {
   test(`${name} keeps endpoints in different trees split`, () => {
-    const { core, b, live, repair, merges, aliases } = split()
-    core.setPolicy(parsePolicy(policy))
-    expect(repair().merge).toBeUndefined()
-    expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
-    expect(merges()).toEqual([])
-    expect(aliases()).toEqual([])
+    const pair = split()
+    pair.core.setPolicy(parsePolicy(policy))
+    expectPolicySplit(pair)
   })
 }
 
-test("an across-tree judge boundary allows repair within one tree", () => {
-  for (const [endpoint, parent] of [
-    ["coordinator", "tool"],
-    ["tool", "coordinator"],
-  ] as const) {
-    const { core, b, repair } = split()
-    core.adopt(human, { endpoint, parent })
-    core.setPolicy(parsePolicy(acrossTrees))
-    expect(repair().merge?.survivor).toBe(b)
-  }
+test("an across-tree judge boundary allows the hook to take the tool's place", () => {
+  const { core, b, repair } = split()
+  core.adopt(human, { endpoint: "coordinator", parent: "tool" })
+  core.setPolicy(parsePolicy(acrossTrees))
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("an across-tree judge boundary allows repair between siblings", () => {
+  const { core, b, repair } = split()
+  core.claim({ handle: "lead", harness: "codex" })
+  for (const endpoint of ["tool", "coordinator"]) core.adopt(human, { endpoint, parent: "lead" })
+  core.setPolicy(parsePolicy(acrossTrees))
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("an across-tree judge boundary keeps a tool below the hook split", () => {
+  const pair = split()
+  pair.core.adopt(human, { endpoint: "tool", parent: "coordinator" })
+  pair.core.setPolicy(parsePolicy(acrossTrees))
+  expectPolicySplit(pair)
+})
+
+test("a tree selector keeps different branches of the same tree split", () => {
+  const pair = split()
+  pair.core.claim({ handle: "lead", harness: "codex" })
+  pair.core.claim({ handle: "sibling", harness: "codex" })
+  for (const endpoint of ["tool", "sibling"]) pair.core.adopt(human, { endpoint, parent: "lead" })
+  pair.core.adopt(human, { endpoint: "coordinator", parent: "sibling" })
+  pair.core.setPolicy(parsePolicy({ rules: [{ match: "*", send_to: ["tree:parent"] }] }))
+  expectPolicySplit(pair)
 })
 
 test("a policy without tree relations allows repair across trees", () => {
@@ -446,6 +467,42 @@ test("a policy without tree relations allows repair across trees", () => {
   core.setPolicy(parsePolicy(acrossTrees))
   core.setPolicy(parsePolicy({ rules: [{ match: "harness:claude-code", send_to: ["kind:agent"] }] }))
   expect(repair().merge?.survivor).toBe(b)
+})
+
+for (const [name, policy] of [
+  ["a rule", { rules: [{ match: "fleet:tool" }] }],
+  ["a judge boundary", { rules: [], judge: { boundaries: [{ to: "fleet:tool" }] } }],
+] as const) {
+  test(`fleet:tool in ${name} keeps the split visible when the hook would replace the root`, () => {
+    const pair = split()
+    pair.core.adopt(human, { endpoint: "coordinator", parent: "tool" })
+    pair.core.setPolicy(parsePolicy(policy))
+    expectPolicySplit(pair)
+  })
+}
+
+test("a named fleet in a group keeps different trees split even when neither root matches", () => {
+  const pair = split()
+  pair.core.setPolicy(parsePolicy({ rules: [], groups: [{ name: "ops", members: ["fleet:elsewhere"] }] }))
+  expectPolicySplit(pair)
+})
+
+test("fleet:* allows the hook to replace the root", () => {
+  const { core, b, repair } = split()
+  core.adopt(human, { endpoint: "coordinator", parent: "tool" })
+  core.setPolicy(parsePolicy({ rules: [{ match: "fleet:tool" }] }))
+  core.setPolicy(parsePolicy({ rules: [{ match: "fleet:*" }] }))
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("a named fleet allows repair below an unchanged root", () => {
+  const { core, b, repair, row } = split()
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  core.adopt(human, { endpoint: "tool", parent: "lead" })
+  core.adopt(human, { endpoint: "coordinator", parent: "tool" })
+  core.setPolicy(parsePolicy({ rules: [{ match: "fleet:lead" }] }))
+  expect(repair().merge?.survivor).toBe(b)
+  expect(row(b)).toMatchObject({ parent_ep: lead, tree: lead, depth: 1 })
 })
 
 test("repair preserves B and rolls back together", () => {

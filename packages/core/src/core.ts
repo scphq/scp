@@ -855,6 +855,7 @@ export class RelayCore {
   private policySelectors: string[] = []
   private judgeSelectors: string[] = []
   private policyHasTreeRelations = false
+  private policyHasNamedFleet = false
   /** the identity each policy `group:<name>` naming no policy group bound to when the policy's text first loaded: that group's then, or `none` */
   private policyBinds = new Map<string, string>()
   private scopeDepth = 0
@@ -1146,20 +1147,19 @@ export class RelayCore {
   setPolicy(policy: Policy | null): void {
     this.policy = policy
     this.policyBinds = new Map()
-    this.policySelectors = []
     const boundaries = policy?.judge?.boundaries ?? []
     this.judgeSelectors = boundaries.flatMap(({ from, to }) => [from, to])
-    this.policyHasTreeRelations = boundaries.some((boundary) => boundary.across === "tree")
+    const sels = [
+      ...(policy?.rules ?? []).flatMap((rule) => [rule.match, ...(rule.scope ?? []), ...(rule.send_to ?? []), ...(rule.accept_from ?? [])]),
+      ...(policy?.groups ?? []).flatMap((group) => [...group.members, ...(group.rules ?? []), ...(group.in ?? []), ...(group.out ?? [])]),
+    ]
+    this.policySelectors = sels
+    const hasSelector = (test: (sel: string) => boolean) => sels.some(test) || this.judgeSelectors.some(test)
+    this.policyHasTreeRelations = boundaries.some((boundary) => boundary.across === "tree") || hasSelector((sel) => sel.startsWith("tree:"))
+    this.policyHasNamedFleet = hasSelector((sel) => sel.startsWith("fleet:") && sel !== "fleet:*")
     if (!policy) return
     const key = this.hash(canonicalPolicy(policy))
     const fixed = new Set((policy.groups ?? []).map((group) => group.name))
-    const sels = [
-      ...policy.rules.flatMap((rule) => [rule.match, ...(rule.scope ?? []), ...(rule.send_to ?? []), ...(rule.accept_from ?? [])]),
-      ...(policy.groups ?? []).flatMap((group) => [...group.members, ...(group.rules ?? []), ...(group.in ?? []), ...(group.out ?? [])]),
-    ]
-    this.policySelectors = sels
-    const isTree = (sel: string) => sel.startsWith("tree:")
-    this.policyHasTreeRelations ||= sels.some(isTree) || this.judgeSelectors.some(isTree)
     this.tx(() => {
       this.sql.all(`DELETE FROM policy_loads WHERE policy = ?`, key)
       this.sql.all(`INSERT INTO policy_loads (policy, at) VALUES (?, ?)`, key, this.now())
@@ -2732,12 +2732,13 @@ export class RelayCore {
     return { children, parents, aliases }
   }
 
-  private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow): boolean {
+  private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
     if (tool.rules !== null && hook.rules !== null && tool.rules !== hook.rules && normalizedRules(tool.rules) !== normalizedRules(hook.rules)) return false
+    if (this.policyHasTreeRelations && !detach && (tool.parent_ep === null || tool.parent_ep !== hook.parent_ep)) return false
     if (!this.policySelectors.length && !this.judgeSelectors.length) return true
     const from = this.subjectOf(tool)
+    if (this.policyHasNamedFleet && from.scope?.rootHandle !== rootHandle) return false
     const to = this.subjectOf(hook)
-    if (this.policyHasTreeRelations && (from.scope?.ancestors.at(-1) ?? tool.id) !== (to.scope?.ancestors.at(-1) ?? hook.id)) return false
     // The survivor may gain judge coverage but must keep the tool's coverage.
     return (
       this.policySelectors.every((sel) => matches(sel, from, undefined, this.policyBound) === matches(sel, to, undefined, this.policyBound)) &&
@@ -2750,7 +2751,7 @@ export class RelayCore {
     const { tool, hook } = pair
     const visited = new Set([hook.id])
     let detach = false
-    let root = hook.id
+    let root = hook
     let depth = 0
     let parent = hook.parent_ep
     while (parent) {
@@ -2760,10 +2761,10 @@ export class RelayCore {
       if (!row) return
       if (row.id === tool.id) {
         detach = true
-        root = hook.id
+        root = hook
         depth = 0
       } else {
-        root = row.id
+        root = row
         depth++
       }
       parent = row.parent_ep
@@ -2792,7 +2793,7 @@ export class RelayCore {
         depths.set(id, depth + 1)
       }
     }
-    return { detach, depths, root, compatible: this.sessionSettingsMatch(tool, hook) }
+    return { detach, depths, root: root.id, compatible: this.sessionSettingsMatch(tool, hook, detach, root.handle) }
   }
 
   private mergeMail(from: string, to: string): void {

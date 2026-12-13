@@ -10,7 +10,7 @@ use crate::world::caps_of;
 use scp_core::protocol::CLI_NAME;
 use scp_core::protocol::ErrorCode;
 use scp_core::protocol::{ScopeCap, ScopeDirection, ScopePreset};
-use scp_core::scope::{PolicySubject, admits, has_scope, matches, preset_lists};
+use scp_core::scope::{admits, has_scope, matches, preset_lists};
 use scp_mcp::membership::{SessionMarker, write_session_marker};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -1477,16 +1477,7 @@ pub(crate) struct SessionTree {
     children: std::collections::HashMap<String, Vec<String>>,
     parents: std::collections::HashMap<String, Vec<String>>,
     aliases: HashSet<String>,
-    selectors: Vec<String>,
-    judge_selectors: Vec<String>,
-    tree_relations: bool,
-}
-
-fn same_tree(tool: &PolicySubject, hook: &PolicySubject) -> bool {
-    let (Some(a), Some(b)) = (&tool.scope, &hook.scope) else {
-        return false;
-    };
-    a.ancestors.last().unwrap_or(&a.id) == b.ancestors.last().unwrap_or(&b.id)
+    selectors: crate::policy::SessionSelectors,
 }
 
 fn compatible_rules(tool: &Row, hook: &Row) -> bool {
@@ -1514,22 +1505,23 @@ impl SessionTree {
         }
         let mut path = HashSet::new();
         let mut next = text(b, "parent_ep");
-        let mut root = id;
+        let mut root = b;
         let mut detach = false;
         let mut depth = 0;
         while let Some(parent) = next {
             if parent == id || !path.insert(parent) {
                 return None;
             }
+            let row = world.row(parent)?;
             if parent == old {
                 detach = true;
-                root = id;
+                root = b;
                 depth = 0;
             } else {
-                root = parent;
+                root = row;
                 depth += 1;
             }
-            next = text(world.row(parent)?, "parent_ep");
+            next = text(row, "parent_ep");
         }
         let place = if detach { a } else { b };
         let fits = |child: &str, parent: Option<&str>| {
@@ -1602,20 +1594,24 @@ impl SessionTree {
         // Different rules prevent a merge but leave a recognizable split for discovery.
         let tool = world.subject(old)?;
         let hook = world.subject(id)?;
+        let siblings = text(a, "parent_ep").is_some_and(|p| text(b, "parent_ep") == Some(p));
+        let root_handle = text(root, "handle")?;
         let bound = |name: &str| world.bound(name);
         let compatible = compatible_rules(a, b)
-            && (!self.tree_relations || same_tree(tool, hook))
-            && self.selectors.iter().all(|sel| {
+            && (!self.selectors.tree_relations || detach || siblings)
+            && (!self.selectors.named_fleet
+                || tool.scope.as_ref().is_some_and(|s| s.root_handle == root_handle))
+            && self.selectors.ordinary.iter().all(|sel| {
                 matches(sel, tool, None, Some(&bound)) == matches(sel, hook, None, Some(&bound))
             })
             // The survivor may gain judge coverage but must keep the tool's coverage.
-            && self.judge_selectors.iter().all(|sel| {
+            && self.selectors.judge.iter().all(|sel| {
                 !matches(sel, tool, None, Some(&bound)) || matches(sel, hook, None, Some(&bound))
             });
         Some(MergeGraph {
             compatible,
             detach,
-            root: root.into(),
+            root: text(root, "id")?.into(),
             depth,
             descendants,
         })
@@ -1627,15 +1623,12 @@ impl Core {
         &self,
         world: &crate::world::World,
     ) -> Result<SessionTree, RpcError> {
-        let (selectors, judge_selectors, tree_relations) = world
-            .policy
-            .as_ref()
-            .map(crate::policy::session_selectors)
-            .unwrap_or_default();
         let mut tree = SessionTree {
-            selectors,
-            judge_selectors,
-            tree_relations,
+            selectors: world
+                .policy
+                .as_ref()
+                .map(crate::policy::session_selectors)
+                .unwrap_or_default(),
             ..SessionTree::default()
         };
         for row in world.agents() {

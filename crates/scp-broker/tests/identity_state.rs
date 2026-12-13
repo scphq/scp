@@ -1693,24 +1693,58 @@ async fn judge_boundary_matching_only_the_hook_allows_repair() {
     }
 }
 
-#[tokio::test]
-async fn across_tree_judge_boundary_allows_repair_within_one_tree() {
-    for placement in [
-        "UPDATE endpoints SET parent_ep = 'a',tree = 'a',depth = 1 WHERE id = 'b'",
-        "UPDATE endpoints SET parent_ep = 'b',tree = 'b',depth = 1 WHERE id = 'a'",
-    ] {
-        let (mut core, dir) = fixture().await;
-        let token = seed_split(&core).await;
-        core.store.all(placement, &[]).await.expect("placement");
-        let policy = json!({"rules":[],"judge":{"boundaries":[{"across":"tree"}]}});
-        tokio::fs::write(&core.policy_file, policy.to_string())
-            .await
-            .expect("policy");
-        let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
-        assert_eq!(resumed["endpoint"]["id"], "b", "{placement}");
-        drop(core);
-        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+const HOOK_UNDER_TOOL: &str =
+    "UPDATE endpoints SET parent_ep = 'a',tree = 'a',depth = 1 WHERE id = 'b'";
+const ADD_LEAD: &str =
+    "INSERT INTO endpoints (id,handle,kind,created_at) VALUES ('r','lead','agent',0)";
+
+async fn assert_policy_placement(policy: &Value, placement: &[&str], expected: &str) {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    for sql in placement {
+        core.store.all(sql, &[]).await.expect("placement");
     }
+    tokio::fs::write(&core.policy_file, policy.to_string())
+        .await
+        .expect("policy");
+    let (tool, resumed) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(
+        resumed["endpoint"]["id"], expected,
+        "{policy} {placement:?}"
+    );
+    if expected == "a" {
+        assert_no_merge(&core, &policy.to_string()).await;
+        call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+        assert_split_note(&mut core, true).await;
+    }
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn across_tree_judge_boundary_allows_descendant_hooks_and_siblings() {
+    let policy = json!({"rules":[],"judge":{"boundaries":[{"across":"tree"}]}});
+    assert_policy_placement(&policy, &[HOOK_UNDER_TOOL], "b").await;
+    let siblings = [
+        ADD_LEAD,
+        "UPDATE endpoints SET parent_ep = 'r',tree = 'r',depth = 1 WHERE id IN ('a','b')",
+    ];
+    assert_policy_placement(&policy, &siblings, "b").await;
+    let tool_under_hook =
+        ["UPDATE endpoints SET parent_ep = 'b',tree = 'b',depth = 1 WHERE id = 'a'"];
+    assert_policy_placement(&policy, &tool_under_hook, "a").await;
+}
+
+#[tokio::test]
+async fn tree_selector_keeps_different_branches_of_the_same_tree_split() {
+    let policy = json!({"rules":[{"match":"*","send_to":["tree:parent"]}]});
+    let placement = [
+        ADD_LEAD,
+        "INSERT INTO endpoints (id,handle,kind,parent_ep,tree,depth,created_at) VALUES ('s','sibling','agent','r','r',1,0)",
+        "UPDATE endpoints SET parent_ep = 'r',tree = 'r',depth = 1 WHERE id = 'a'",
+        "UPDATE endpoints SET parent_ep = 's',tree = 'r',depth = 2 WHERE id = 'b'",
+    ];
+    assert_policy_placement(&policy, &placement, "a").await;
 }
 
 #[tokio::test]
@@ -1725,6 +1759,39 @@ async fn policy_without_tree_relations_allows_repair_across_trees() {
     assert_eq!(resumed["endpoint"]["id"], "b");
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn named_fleet_keeps_the_split_visible_when_the_hook_would_replace_the_root() {
+    for policy in [
+        json!({"rules":[{"match":"fleet:tool"}]}),
+        json!({"rules":[],"judge":{"boundaries":[{"to":"fleet:tool"}]}}),
+    ] {
+        assert_policy_placement(&policy, &[HOOK_UNDER_TOOL], "a").await;
+    }
+}
+
+#[tokio::test]
+async fn named_fleet_in_a_group_keeps_different_trees_split_even_if_neither_root_matches() {
+    let policy = json!({"rules":[],"groups":[{"name":"ops","members":["fleet:elsewhere"]}]});
+    assert_policy_placement(&policy, &[], "a").await;
+}
+
+#[tokio::test]
+async fn wildcard_fleet_allows_the_hook_to_replace_the_root() {
+    let policy = json!({"rules":[{"match":"fleet:*"}]});
+    assert_policy_placement(&policy, &[HOOK_UNDER_TOOL], "b").await;
+}
+
+#[tokio::test]
+async fn named_fleet_allows_repair_below_an_unchanged_root() {
+    let policy = json!({"rules":[{"match":"fleet:lead"}]});
+    let placement = [
+        ADD_LEAD,
+        "UPDATE endpoints SET parent_ep = 'r',tree = 'r',depth = 1 WHERE id = 'a'",
+        "UPDATE endpoints SET parent_ep = 'a',tree = 'r',depth = 2 WHERE id = 'b'",
+    ];
+    assert_policy_placement(&policy, &placement, "b").await;
 }
 
 #[tokio::test]
