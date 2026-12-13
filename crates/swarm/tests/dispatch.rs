@@ -748,3 +748,93 @@ fn a_permission_request_waits_for_the_operator_that_started_its_agent() {
     assert_eq!(text(&out.stdout), "", "withdrawn with its operator");
     quiet("perm", "rm -rf build");
 }
+
+#[test]
+fn a_permission_request_reaches_only_a_broker_that_serves_approvals_and_never_the_cli() {
+    let cli = |temp: &Temp| {
+        let script = temp.0.join("cli.sh");
+        fs::write(&script, "echo cli ran\n").unwrap();
+        json!(["/bin/sh", script.to_str().unwrap()]).to_string()
+    };
+    for capabilities in [json!(["hook"]), json!([])] {
+        let temp = Temp::new();
+        fs::create_dir(temp.0.join("r")).unwrap();
+        let listener = UnixListener::bind(temp.0.join("r/relay.sock")).unwrap();
+        let caps = capabilities.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            line(&mut reader);
+            send(
+                &mut reader,
+                json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":caps}}),
+            );
+            let mut rest = String::new();
+            let _ = reader.read_line(&mut rest);
+            rest
+        });
+        let mut hook = temp.swarm(&["hook", "claude", "PermissionRequest"]);
+        hook.env("SCP_CLI_ARGV", cli(&temp));
+        let mut child = hook.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"hook_event_name":"PermissionRequest"}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), "", "{capabilities}");
+        assert_eq!(
+            server.join().unwrap(),
+            "",
+            "no hook request: {capabilities}"
+        );
+    }
+    let temp = Temp::new();
+    let mut hook = temp.swarm(&["hook", "claude", "PermissionRequest"]);
+    hook.env("SCP_ENGINE", "ts").env("SCP_CLI_ARGV", cli(&temp));
+    let mut child = hook.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        text(&out.stdout),
+        "",
+        "the TypeScript engine's CLI is not run"
+    );
+}
+
+#[test]
+fn a_permission_request_tries_a_silent_broker_once_and_briefly() {
+    let temp = Temp::new();
+    fs::create_dir(temp.0.join("r")).unwrap();
+    let listener = UnixListener::bind(temp.0.join("r/relay.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        drop(stream);
+    });
+    let started = std::time::Instant::now();
+    let mut child = temp
+        .swarm(&["hook", "claude", "PermissionRequest"])
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"PermissionRequest"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "");
+    assert!(
+        started.elapsed() < Duration::from_millis(2000),
+        "{:?}",
+        started.elapsed()
+    );
+    server.join().unwrap();
+}

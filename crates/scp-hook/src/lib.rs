@@ -856,6 +856,12 @@ pub fn run(origin: u64, argv: &[String], caller: Caller) -> io::Result<()> {
     if subagent_skip(args, &raw) {
         return Ok(());
     }
+    let payload: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
+    if event_of(args, &payload) == "permissionrequest" {
+        let result = permission_rpc(origin, caller, args, &raw, payload, &env, &deadline);
+        deadline.print(None);
+        return result;
+    }
     if env.get("SCP_ENGINE").is_some_and(|s| s == "ts") {
         let result = fallback(origin, launcher, args, raw, &env, &deadline, caller);
         deadline.print(None);
@@ -941,7 +947,6 @@ fn run_rpc(
     env: &HashMap<String, String>,
     deadline: &Deadline,
 ) -> io::Result<()> {
-    let raw_len = raw.len();
     let mut payload: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
     if !payload.is_object() {
         payload = json!({});
@@ -968,6 +973,21 @@ fn run_rpc(
         drop(rpc);
         return fallback(origin, launcher, args, raw, env, deadline, caller);
     }
+    let params = hook_params(origin, args, payload, env, deadline, ppid, procs)?;
+    rpc.send(&hook_frame(params))?;
+    deliver(rpc, deadline)
+}
+
+/// the `hook` params of this run
+fn hook_params(
+    origin: u64,
+    args: &[String],
+    payload: Value,
+    env: &HashMap<String, String>,
+    deadline: &Deadline,
+    ppid: i32,
+    procs: Vec<process::Proc>,
+) -> io::Result<Value> {
     let names: Vec<String> = serde_json::from_str(include_str!(
         "../../../packages/spec/schema/broker/hook-env.json"
     ))?;
@@ -979,16 +999,61 @@ fn run_rpc(
     {
         params["cwd"] = json!(cwd);
     }
-    let frame = if event_of(args, &params["payload"]) == "permissionrequest" {
-        let complete = (raw_len as u64) < STDIN_CAP;
-        match whole_frame(params).filter(|_| complete) {
-            Some(frame) => frame,
-            None => return Ok(()),
-        }
-    } else {
-        hook_frame(params)
+    Ok(params)
+}
+
+/// the connect and hello budget of a permission request: a broker that does not answer at once gets no request
+const PERMISSION_REACH_MS: u64 = 500;
+
+/// a Claude Code permission request (SPEC 8.11): sent whole, only to a broker that serves approvals and answers at once, and never
+/// to the CLI, which would print nothing for it; anything else prints nothing and leaves Claude Code's own dialog to decide
+fn permission_rpc(
+    origin: u64,
+    caller: Caller,
+    args: &[String],
+    raw: &[u8],
+    payload: Value,
+    env: &HashMap<String, String>,
+    deadline: &Deadline,
+) -> io::Result<()> {
+    if raw.len() as u64 >= STDIN_CAP
+        || !payload.is_object()
+        || env.get("SCP_TRANSPORT").is_some_and(|s| s == "cloud")
+        || env.get("SCP_ENGINE").is_some_and(|s| s == "ts")
+    {
+        return Ok(());
+    }
+    let reach = Deadline::new(now() + PERMISSION_REACH_MS, false);
+    let path = socket_path(&relay_dir(env), unsafe { libc::getuid() });
+    let Ok(stream) = timed_connect(&path, reach.ends()) else {
+        return Ok(());
+    };
+    let mut rpc = Rpc {
+        reader: BufReader::new(stream),
+        deadline: reach,
+    };
+    rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"observe":true}}))?;
+    let hello = rpc.response(1)?;
+    let serves = |name: &str| {
+        hello["capabilities"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == name))
+    };
+    if !serves("hook") || !serves("approvals") {
+        return Ok(());
+    }
+    rpc.deadline = deadline.clone();
+    let procs = process::collect(caller.ppid, env);
+    let params = hook_params(origin, args, payload, env, deadline, caller.ppid, procs)?;
+    let Some(frame) = whole_frame(params) else {
+        return Ok(());
     };
     rpc.send(&frame)?;
+    deliver(rpc, deadline)
+}
+
+/// prints the `hook` result and confirms what was printed
+fn deliver(mut rpc: Rpc, deadline: &Deadline) -> io::Result<()> {
     let result = rpc.response(2)?;
     if let Some(stderr) = result["stderr"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(io::stderr(), "{}", stderr.lines().next().unwrap_or(""));
