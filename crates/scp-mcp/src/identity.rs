@@ -968,7 +968,10 @@ where
     F: std::future::Future<Output = Result<T, CallError>>,
 {
     if !fields.contains_key("process_key")
-        && fields.get("claim").and_then(|c| c.get("process_key")).is_none()
+        && fields
+            .get("claim")
+            .and_then(|c| c.get("process_key"))
+            .is_none()
     {
         return send(fields).await;
     }
@@ -1015,11 +1018,12 @@ mod tests {
                 (&plain, "invalid_params", false),
             ] {
                 let sent = RefCell::new(Vec::new());
-                let result = hello_with_process_key(request.as_object().unwrap().clone(), |fields| {
-                    sent.borrow_mut().push(Value::Object(fields));
-                    std::future::ready(Err::<(), _>(CallError::relay(code, "refused")))
-                })
-                .await;
+                let result =
+                    hello_with_process_key(request.as_object().unwrap().clone(), |fields| {
+                        sent.borrow_mut().push(Value::Object(fields));
+                        std::future::ready(Err::<(), _>(CallError::relay(code, "refused")))
+                    })
+                    .await;
                 assert_eq!(result, Err(CallError::relay(code, "refused")));
                 let mut expected = vec![request.clone()];
                 if retry {

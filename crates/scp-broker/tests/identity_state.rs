@@ -3488,7 +3488,8 @@ mod zone {
                 assert_eq!(bound["endpoint"]["id"], id);
                 Some(owner)
             } else {
-                let wrong = json!({"resume":first["token"],"process":old,"process_key":key(pid, 1)});
+                let wrong =
+                    json!({"resume":first["token"],"process":old,"process_key":key(pid, 1)});
                 let (_, resumed) = with_observer(observe, hello(&mut core, wrong)).await;
                 assert_eq!(resumed["endpoint"]["id"], id);
                 None
@@ -3504,7 +3505,8 @@ mod zone {
                 )
                 .await;
             } else {
-                let resume = json!({"resume":first["token"],"process":old,"process_key":key(pid, 0)});
+                let resume =
+                    json!({"resume":first["token"],"process":old,"process_key":key(pid, 0)});
                 let (_, resumed) = with_observer(observe, hello(&mut core, resume)).await;
                 assert_eq!(resumed["endpoint"]["id"], id);
             }
@@ -3690,7 +3692,10 @@ mod zone {
             );
             let mut different = hook(&shifted);
             different["claim"]["process_key"] = json!(stale);
-            assert_eq!(refuse_hello(&mut core, different).await, ErrorCode::NotFound);
+            assert_eq!(
+                refuse_hello(&mut core, different).await,
+                ErrorCode::NotFound
+            );
             hello(&mut core, hook(&old)).await;
             assert_eq!(
                 text(&core.must_endpoint(id).await.unwrap(), "process_key"),

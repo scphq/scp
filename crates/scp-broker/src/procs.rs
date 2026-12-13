@@ -169,7 +169,8 @@ impl Procs {
                 }
             }
             if let Some(o) = observe(pid) {
-                return start_key::canonical(platform, process_key, None, Some(&o), false).is_some();
+                return start_key::canonical(platform, process_key, None, Some(&o), false)
+                    .is_some();
             }
             if canonical {
                 return true;

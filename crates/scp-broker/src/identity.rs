@@ -1553,7 +1553,11 @@ impl Core {
                 .is_some_and(|key| {
                     token_only
                         || (hint.is_none_or(|h| h == key)
-                            && self.state.checked_starts.get(process).is_some_and(|k| k == key))
+                            && self
+                                .state
+                                .checked_starts
+                                .get(process)
+                                .is_some_and(|k| k == key))
                 });
             if (derived && alternate) || (consistent && !checked) {
                 proof.observed = crate::procs::sample(pid);
