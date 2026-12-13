@@ -8,3 +8,4 @@ dist
 crates/target
 crates/*/target
 .cargo-target*
+.env
