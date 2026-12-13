@@ -204,6 +204,7 @@ async function fixture(provider = false, legacy = false, sources = false, env?: 
   return {
     fake,
     bridge: broker.bridge!,
+    core: broker.core,
     mirror,
     pid: () => Number(readFileSync(join(dir, "pid"), "utf8")),
     dir,
@@ -365,6 +366,24 @@ test("chat sources mirror only launchable modes and rotate on source changes, in
   expect(f.latest()?.modes).toEqual(["fork"])
   expect(JSON.stringify(f.mirrors())).not.toMatch(/revived|never-run|private-session|jsonl|peek/)
   expect(f.calls.flatMap((c) => c.params.endpoints ?? []).find((v) => v.kind === "human")).not.toHaveProperty("chat_source")
+})
+
+test("a Codex session with peek turns needs its own transcript to offer seeded hub chats", async () => {
+  const f = await fixture(false, false, true)
+  const latest = () => f.calls.flatMap((c) => c.params.endpoints ?? []).findLast((v) => v.address.endsWith("/lead"))?.chat_source
+  const event = { kind: "tool", session_id: "cx-session" }
+  await f.agent.request("event", event)
+  await f.agent.request("peek_set", { level: "on" })
+  expect(f.core.peekTurn(f.source, { role: "user", text: "before" })).toEqual({ stored: true })
+  expect(f.core.objLocalSource(f.source, true)).toMatchObject({ session: event.session_id, transcript: null })
+  expect(await f.bridge.mirrorNow!([f.source])).toBe(true)
+  expect(latest()).toBeNull()
+
+  const path = join(f.dir, "cx-session.jsonl")
+  writeFileSync(path, "history\n")
+  await f.agent.request("event", { ...event, transcript_path: path })
+  await until(() => !!latest())
+  expect(latest()).toMatchObject({ harness: "codex", modes: ["seeded"] })
 })
 
 test("chat sources require a supported harness, available launcher and cwd, and readable history for a seed", async () => {
