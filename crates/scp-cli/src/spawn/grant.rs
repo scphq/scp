@@ -13,7 +13,7 @@ const SPAWN_GRANT_TTL_S: i64 = 3600;
 const PRESETS: [&str; 4] = ["open", "tree", "parent", "none"];
 
 /// the spawner's own identity, which the harness it starts must not inherit
-const SPAWNER_IDENTITY: [&str; 21] = [
+const SPAWNER_IDENTITY: [&str; 29] = [
     "CLAUDE_BG_SOURCE",
     "CLAUDE_CODE_SESSION_KIND",
     "CLAUDE_CODE_IS_COWORK",
@@ -22,6 +22,14 @@ const SPAWNER_IDENTITY: [&str; 21] = [
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_WORKSPACE_HOST_PATHS",
+    "CLAUDECODE",
+    "CODEX_THREAD_ID",
+    "GROK_SESSION_ID",
+    "GROK_HOOK_EVENT",
+    "MUSE_SESSION_ID",
+    "OPENCODE",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
     "SCP_NAME",
     "SCP_SESSION",
     "SCP_GRANT",
@@ -190,6 +198,34 @@ pub fn spawn_environment(parent: &Env, grant: &Map<String, Value>, labels: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spawned_kimi_shell_inherits_no_parent_harness_markers() {
+        let parent = [
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_IS_COWORK", "1"),
+            ("CLAUDE_CODE_ENTRYPOINT", "remote_cowork"),
+            ("CODEX_THREAD_ID", "t"),
+            ("GROK_SESSION_ID", "g"),
+            ("GROK_HOOK_EVENT", "post_tool_use"),
+            ("MUSE_SESSION_ID", "m"),
+            ("OPENCODE", "1"),
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "c"),
+            ("KIMI_CODE_SESSION_ID", "parent"),
+            ("OPENCODE_CONFIG", "/config"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let mut child = spawn_environment(&parent, &Map::new(), None);
+        assert_eq!(
+            child,
+            Env::from([("OPENCODE_CONFIG".into(), "/config".into())])
+        );
+        child.insert("KIMI_CODE_SESSION_ID".into(), "child".into());
+        assert_eq!(scp_mcp::identity::detect_harness(&child), Some("kimi"));
+    }
 
     #[test]
     fn spawn_params_keep_the_cli_key_order() {
