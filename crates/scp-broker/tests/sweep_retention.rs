@@ -624,3 +624,112 @@ async fn sweep_purges_counters_grants_memberships_peek_turns_and_idle_groups() {
     );
     cleanup(core, dir).await;
 }
+
+#[tokio::test]
+async fn release_preserves_session_key() {
+    use scp_broker::state::Mode;
+    use serde_json::json;
+    let (mut core, dir) = fixture().await;
+    let now = now_ms();
+    for id in ["eof", "end", "swept", "worker"] {
+        endpoint(&core, id, id, None, now).await;
+    }
+    core.store
+        .all(
+            "UPDATE endpoints SET session = handle,session_key = handle WHERE kind = 'agent'",
+            &[],
+        )
+        .await
+        .expect("keys");
+    core.store
+        .all(
+            "UPDATE endpoints SET hook_seen = ? WHERE id = 'swept'",
+            &[SqlValue::Int(now)],
+        )
+        .await
+        .expect("hook");
+    core.store
+        .all("UPDATE endpoints SET connections = 1 WHERE id = 'eof'", &[])
+        .await
+        .expect("live");
+    let conn = core.state.connect();
+    core.state.bind(conn, Some("eof".into()), Mode::Agent);
+    core.disconnect(conn).await;
+    let conn = core.state.connect();
+    core.state.bind(conn, Some("end".into()), Mode::Agent);
+    core.event(
+        conn,
+        json!({"kind":"session_end"}).as_object().expect("params"),
+    )
+    .await
+    .expect("end");
+    let grant = scp_broker::claims::token("krt");
+    core.store.all("INSERT INTO grants (token_hash,issuer,under,used_by,created_at,expires_at,spawn) VALUES (?,'end','end','worker',?,?,1)",&[
+        t(&scp_broker::claims::hash(&grant)), SqlValue::Int(now), SqlValue::Int(now+DAY)
+    ]).await.expect("grant");
+    core.spawn_exit(
+        conn,
+        json!({"grant":grant,"code":0}).as_object().expect("params"),
+    )
+    .await
+    .expect("exit");
+    endpoint(&core, "stale-id", "stale", None, now - 31 * DAY).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET session_key = 'abandoned' WHERE id = 'stale-id'",
+            &[],
+        )
+        .await
+        .expect("remember");
+    core.store
+        .all(
+            "INSERT INTO aliases (handle,endpoint,created_at) VALUES ('former','stale-id',0)",
+            &[],
+        )
+        .await
+        .expect("alias");
+    let other = core.state.connect();
+    let hello = json!({"protocol":"scp/1","claim":{"handle":"stale","harness":"codex"}});
+    let fresh = core
+        .dispatch(other, "hello", hello.as_object().expect("params"))
+        .await
+        .expect("retire");
+    assert_eq!(fresh["endpoint"]["address"], "local/stale");
+    assert_ne!(fresh["endpoint"]["id"], "stale-id");
+    assert_eq!(
+        count(
+            &core,
+            "SELECT COUNT(*) AS n FROM endpoints WHERE id = 'stale-id' AND session_key IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &core,
+            "SELECT COUNT(*) AS n FROM aliases WHERE handle = 'former'"
+        )
+        .await,
+        0
+    );
+    endpoint(&core, "old", "old", None, now - 31 * DAY).await;
+    endpoint(&core, "child", "child", Some("end"), now - 3 * DAY).await;
+    core.store.all("INSERT INTO aliases (handle,endpoint,created_at) VALUES ('alias1','old',0),('alias2','child',0),('alias3','swept',0)",&[]).await.expect("aliases");
+    core.sweep().await.expect("sweep");
+    assert_eq!(count(&core, "SELECT COUNT(*) AS n FROM aliases").await, 1);
+    assert!(!exists(&core, "child").await && !exists(&core, "old").await);
+    let query = "SELECT COUNT(*) AS n FROM endpoints WHERE kind = 'agent' AND session IS NULL AND session_key = handle";
+    assert_eq!(count(&core, query).await, 4);
+    drop(core);
+    let paths = Paths::new(dir.clone());
+    let core = Core::new(
+        Arc::new(SqliteStore::open(&paths.database).expect("store")),
+        Limits::default(),
+        paths,
+        dir.join("policy.json"),
+    )
+    .await
+    .expect("reboot");
+    assert_eq!(count(&core, query).await, 4);
+    cleanup(core, dir).await;
+}

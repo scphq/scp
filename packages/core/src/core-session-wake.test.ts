@@ -1,0 +1,592 @@
+import { Database } from "bun:sqlite"
+import { afterEach, expect, test } from "bun:test"
+import { type EndpointRow, RelayCore, type SessionPresence } from "./core"
+import { parsePolicy } from "./policy"
+import { LIMITS, RelayError, type ScopeActor } from "./protocol"
+import type { Sql, SqlValue } from "./sql"
+
+const processKey = "pid:123:fixture"
+const session = "env:team"
+const harness = "claude-code"
+const hook = { handle: "coordinator", harness, process: processKey, session }
+const human: ScopeActor = { kind: "human", tty: true }
+const self = (id: string): ScopeActor => ({ kind: "endpoint", id, auth: "session" })
+const opened: Database[] = []
+afterEach(() => {
+  for (const db of opened.splice(0)) db.close()
+})
+
+function setup() {
+  const db = new Database(":memory:")
+  opened.push(db)
+  const sql: Sql = { all: <T>(query: string, ...args: SqlValue[]) => db.query(query).all(...args) as T[] }
+  const clock = { now: Date.now(), alive: true }
+  const core = new RelayCore(sql, {
+    hash: (value) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
+    now: () => clock.now,
+    alive: () => clock.alive,
+    endpointRetireS: 3600,
+    transaction: (fn) => db.transaction(fn)(),
+  })
+  core.migrate()
+  const row = (id: string) => sql.all<EndpointRow>("SELECT * FROM endpoints WHERE id = ?", id)[0]!
+  const aliases = () => sql.all("SELECT handle, endpoint FROM aliases ORDER BY handle")
+  return { core, db, sql, clock, row, aliases }
+}
+
+function split() {
+  const state = setup()
+  const { core, sql } = state
+  const tool = core.claim({ handle: "tool", harness, process: processKey, harness_session: "one" }, { instance: "tool" })
+  const a = tool.endpoint.id
+  const b = core.joinSession(hook, "coordinator").id
+  core.setWake(a, "claude-inbox")
+  core.waker(a, true)
+  const live = new Map<string, SessionPresence>([[a, { connections: 1, wakers: 1, sessions: ["one"] }]])
+  const repair = () =>
+    core.sessionOperation(
+      () => live,
+      (probe) => core.claim(hook, { transient: true, probe }),
+    )
+  const merges = () => sql.all("SELECT endpoint, ref, detail FROM audit WHERE event = 'merge'")
+  return { ...state, a, b, live, token: tool.token!, repair, merges }
+}
+
+function refusal(run: () => unknown) {
+  try {
+    run()
+  } catch (error) {
+    if (error instanceof RelayError) return error.code
+    throw error
+  }
+  throw new Error("expected refusal")
+}
+
+test("migration remembers only eligible local keys", () => {
+  const { db, sql, row, core, aliases } = setup()
+  expect(sql.all("SELECT session_key FROM endpoints")).toEqual([{ session_key: null }, { session_key: null }])
+  expect(sql.all("SELECT name FROM sqlite_master WHERE name IN ('aliases','sqlite_autoindex_aliases_1','endpoints_session_key')")).toHaveLength(3)
+  db.exec("DROP INDEX endpoints_session_key; ALTER TABLE endpoints DROP COLUMN session_key; ALTER TABLE endpoints ADD COLUMN remote TEXT")
+  for (const name of ["custom", "idle", "root", "bare", "invalid", "remote", "_gone_old", "gone:old", "child", "left", "sub"])
+    sql.all("INSERT INTO endpoints (id,handle,kind,process,created_at) VALUES (?,?,'agent',?,0)", name, name, processKey)
+  db.exec(`UPDATE endpoints SET session = 'env:team' WHERE id = 'custom';
+    UPDATE endpoints SET process = 'pid:123' WHERE id = 'bare';
+    UPDATE endpoints SET process = 'pid:123:bad_suffix' WHERE id = 'invalid';
+    UPDATE endpoints SET remote = 'other/remote' WHERE id = 'remote';
+    UPDATE endpoints SET parent_ep = 'root' WHERE id IN ('idle','child');
+    UPDATE endpoints SET token_hash = 'kept' WHERE id = 'idle';
+    UPDATE endpoints SET hook_ended = 1 WHERE id IN ('left','idle');
+    UPDATE endpoints SET session = 'sub:one:root' WHERE id = 'sub';
+    INSERT INTO aliases VALUES ('old','idle',0),('lost','missing',0),('gone','gone:old',0),('other','remote',0),('root','idle',0)`)
+  core.migrate()
+  expect(sql.all("SELECT id, session_key FROM endpoints WHERE session_key IS NOT NULL ORDER BY id")).toEqual([
+    { id: "custom", session_key: session },
+    { id: "idle", session_key: processKey },
+    { id: "root", session_key: processKey },
+  ])
+  expect(aliases()).toEqual([{ handle: "old", endpoint: "idle" }])
+  db.exec("UPDATE endpoints SET session_key = NULL; INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('old','old','agent',0)")
+  core.migrate()
+  expect(row("custom").session_key).toBeNull()
+  expect(aliases()).toEqual([])
+})
+
+test("only the holder changes session memory", () => {
+  const { core, row, sql, clock } = setup()
+  const b = core.joinSession(hook).id
+  expect(row(b).session_key).toBe(session)
+  sql.all("UPDATE endpoints SET session_key = NULL WHERE id = ?", b)
+  core.claim({ ...hook, process: "pid:125:foreign" }, { transient: true })
+  expect(row(b)).toMatchObject({ process: processKey, session_key: null })
+  core.claim(hook, { transient: true })
+  expect(row(b).session_key).toBe(session)
+  const other = core.claim({ handle: "other", harness, session: "other", process: "pid:444:other" }).endpoint.id
+  sql.all("UPDATE endpoints SET session_key = ? WHERE id = ?", session, other)
+  core.claim(hook, { transient: true })
+  expect(row(other)).toMatchObject({ session: "other", session_key: null })
+  const denied = core.claim({ ...hook, process: "pid:777:other" })
+  expect(row(denied.endpoint.id)).toMatchObject({ session: null, session_key: null })
+  core.event(b, { kind: "session_end" })
+  expect(core.leaveSession(self(b)).session).toBe(session)
+  expect(row(b).session_key).toBeNull()
+  clock.now += 100_000
+  const owner = core.claim({ ...hook, process: "pid:555:next" })
+  expect(owner.endpoint.id).toBe(b)
+  expect(row(b).session_key).toBe(session)
+  core.disconnect(b)
+  expect(core.claim({ handle: hook.handle, harness, process: "pid:556:next" }).endpoint.id).toBe(b)
+  expect(row(b).session_key).toBeNull()
+  core.disconnect(b)
+  core.adopt(human, { endpoint: hook.handle, parent: "other" })
+  const grant = core.grant(self(other), { name: hook.handle })
+  const worker = core.claim({ ...hook, process: "pid:557:grant", grant: grant.token })
+  expect(worker.endpoint.id).toBe(b)
+  expect(row(b)).toMatchObject({ session_key: session, parent_ep: other })
+  const target = core.claim({ handle: "old", harness, session: "old" }).endpoint.id
+  core.disconnect(target)
+  sql.all("INSERT INTO aliases VALUES ('older',?,0)", target)
+  core.rename(human, { endpoint: "other", handle: "old", take_over: true })
+  expect(row(target).session_key).toBeNull()
+  expect(sql.all("SELECT * FROM aliases")).toEqual([])
+})
+
+test("a subagent claim clears duplicate live bindings without moving session memory", () => {
+  const { core, row, sql } = setup()
+  core.joinSession(hook)
+  const claim = { ...hook, subagent: { id: "child" } }
+  const child = core.claim(claim, { transient: true }).endpoint.id
+  const duplicate = core.claim({ handle: "duplicate", harness }).endpoint.id
+  const key = `sub:child:${session}`
+  sql.all("UPDATE endpoints SET session = ?, session_key = ?, last_seen = 0 WHERE id = ?", key, key, duplicate)
+  expect(core.claim(claim, { transient: true }).endpoint.id).toBe(child)
+  expect(row(child)).toMatchObject({ session: key, session_key: null })
+  expect(row(duplicate)).toMatchObject({ session: null, session_key: key })
+})
+
+test("a foreign hook cannot take a session or merge it with its own tool", () => {
+  const { core, sql, clock, row, a, b, live, merges, aliases } = split()
+  const holder = "pid:125:holder"
+  sql.all("UPDATE endpoints SET process = ?, session_key = NULL WHERE id = ?", holder, b)
+  const joined = core.sessionOperation(
+    () => {
+      // The holder exits after the dead-process sweep, while the claim is in progress.
+      clock.alive = false
+      return live
+    },
+    (probe) => core.claim(hook, { transient: true, probe }),
+  )
+  expect(joined.endpoint.id).toBe(b)
+  expect(joined.merge).toBeUndefined()
+  expect(core.hookOwns(b, processKey)).toBe(false)
+  expect(core.hookOwns(b, holder)).toBe(true)
+  expect(row(b)).toMatchObject({ process: holder, session, session_key: null, token_hash: null })
+  expect(row(a)).toMatchObject({ handle: "tool", process: processKey })
+  expect(merges()).toEqual([])
+  expect(aliases()).toEqual([])
+})
+
+test("idle releases only the live key", () => {
+  const { core, clock, row, sql, aliases } = setup()
+  const agent = core.claim(hook)
+  const id = agent.endpoint.id
+  core.disconnect(id)
+  expect(row(id)).toMatchObject({ session: null, session_key: session })
+  core.resume(agent.token!)
+  core.resetConnections()
+  expect(row(id)).toMatchObject({ session, session_key: session, connections: 0 })
+  core.event(id, { kind: "session_end" })
+  expect(row(id)).toMatchObject({ session: null, session_key: session })
+  core.joinSession(hook)
+  clock.alive = false
+  core.sweep()
+  expect(row(id)).toMatchObject({ session: null, session_key: session })
+  clock.alive = true
+  const worker = { handle: "worker", harness, session: "work", process: "pid:456:work" }
+  const grant = core.grant(self(id), { name: "worker", spawn: true })
+  const child = core.claim({ ...worker, grant: grant.token }, { transient: true }).endpoint.id
+  core.spawnExit(self(id), { grant: grant.token, code: 0 })
+  expect(row(child)).toMatchObject({ session: null, session_key: "work" })
+  sql.all("INSERT INTO aliases VALUES ('old',?,0),('young',?,0)", id, child)
+  clock.alive = false
+  sql.all("DELETE FROM deliveries")
+  sql.all("DELETE FROM messages")
+  clock.now += (LIMITS.grantTtlS + 3601) * 1000
+  core.sweep()
+  expect(row(child)).toBeUndefined()
+  expect(aliases()).toEqual([{ handle: "old", endpoint: id }])
+  clock.now += (LIMITS.handleBoundS + LIMITS.purgeAfterS + 1) * 1000
+  core.sweep()
+  expect(aliases()).toEqual([])
+  const stale = core.claim(hook).endpoint.id
+  core.disconnect(stale)
+  sql.all("INSERT INTO aliases VALUES ('stale',?,0)", stale)
+  clock.now += (LIMITS.handleBoundS + 1) * 1000
+  core.claim({ handle: hook.handle, harness: "codex" })
+  expect(row(stale)).toMatchObject({ handle: `_gone_${stale}`, session_key: null })
+  expect(aliases()).toEqual([])
+})
+
+test("repair requires one consistent pair", () => {
+  const { core, db, sql, a, b, live, repair, merges, aliases } = split()
+  db.exec("ALTER TABLE endpoints ADD COLUMN remote TEXT")
+  const failures = [
+    "UPDATE endpoints SET process = 'pid:123' WHERE handle = 'tool'",
+    "UPDATE endpoints SET process = 'pid:123' WHERE handle = 'coordinator'",
+    "UPDATE endpoints SET harness = 'claude-cowork' WHERE handle = 'tool'",
+    "UPDATE endpoints SET remote = 'desk/tool' WHERE handle = 'tool'",
+    "UPDATE endpoints SET surface = 'two' WHERE handle = 'tool'",
+    "UPDATE endpoints SET harness_session = 'two' WHERE handle = 'coordinator'",
+    "UPDATE endpoints SET session_key = 'elsewhere' WHERE handle = 'tool'",
+    "UPDATE endpoints SET session = 'sub:child:one' WHERE handle = 'tool'",
+    "UPDATE endpoints SET token_hash = 'another' WHERE handle = 'coordinator'",
+    ...["hibernate", "wake_ticket", "wake_tickets", "hold_ref"].map((column) => `UPDATE endpoints SET ${column} = 'held' WHERE handle = 'tool'`),
+    "INSERT INTO endpoints (id,handle,kind,harness,process,session,created_at) VALUES ('third','third','agent','claude-code','pid:123:fixture','third',1)",
+    "INSERT INTO endpoints (id,handle,kind,harness,process,session,created_at) VALUES ('third','third','agent','codex','pid:456:other','env:team',1)",
+  ]
+  for (const statement of failures) {
+    db.exec("SAVEPOINT scenario")
+    db.exec(statement)
+    expect(repair().merge, statement).toBeUndefined()
+    expect(merges()).toEqual([])
+    expect(aliases()).toEqual([])
+    db.exec("ROLLBACK TO scenario; RELEASE scenario")
+  }
+  live.set(b, { connections: 0, wakers: 1, sessions: [] })
+  expect(repair().merge).toBeUndefined()
+  live.delete(b)
+  live.get(a)!.sessions.push("different")
+  expect(repair().merge).toBeUndefined()
+  live.get(a)!.sessions.pop()
+  const before = sql.all("SELECT id FROM endpoints")
+  core.claim({ ...hook, handle: "foreign", harness: "codex", session: "another" })
+  expect(repair().endpoint.id).toBe(b)
+  expect(merges()).toHaveLength(1)
+  expect(core.list({ all: true }).length).toBe(before.length - 1)
+})
+
+test("a shared session key permits harness session drift in discovery and repair", () => {
+  const { core, sql, a, b, live, repair, row } = split()
+  sql.all("UPDATE endpoints SET harness_session = 'two' WHERE id = ?", b)
+  const note = () => core.list({ all: true }, live).find((view) => view.id === b)?.wake_note
+  expect(note()).toBeUndefined()
+  expect(repair().merge).toBeUndefined()
+  sql.all("UPDATE endpoints SET session_key = ? WHERE id = ?", session, a)
+  expect(note()).toBe("split")
+  expect(repair().merge?.survivor).toBe(b)
+  expect(row(b)).toMatchObject({ surface: "one", harness_session: "two" })
+})
+
+test("a connecting claim cannot prove a pair by replacing a bare process key", () => {
+  const { core, row, aliases } = setup()
+  const a = core.claim({ handle: "tool", harness, process: "pid:123" }).endpoint.id
+  core.disconnect(a)
+  const b = core.joinSession(hook, hook.handle).id
+  const claimed = core.sessionOperation(
+    () => new Map(),
+    (probe) => core.claim({ handle: "tool", harness, process: processKey }, { probe }),
+  )
+  expect(claimed.merge).toBeUndefined()
+  expect(claimed.endpoint.id).toBe(a)
+  expect(row(a).process).toBe(processKey)
+  expect(row(b).token_hash).toBeNull()
+  expect(aliases()).toEqual([])
+})
+
+test("a connecting tool leaves the hook binding intact when rules veto repair", () => {
+  for (const binding of ["remembered", "live"]) {
+    const { core, sql, a, b, live, row, repair, merges } = split()
+    core.rulesSet(self(a), { in: ["tree:children"] })
+    core.rulesSet(self(b), { in: ["tree:parent"] })
+    core.disconnect(a)
+    live.clear()
+    if (binding === "remembered") sql.all("UPDATE endpoints SET session = NULL WHERE id = ?", b)
+    else sql.all("UPDATE endpoints SET hook_seen = 1 WHERE id = ?", b)
+    const claimed = core.sessionOperation(
+      () => live,
+      (probe) => core.claim({ ...hook, handle: "tool", harness_session: "one" }, { instance: "new", probe }),
+    )
+    expect(claimed.endpoint.id).toBe(a)
+    expect(row(a).session).toBeNull()
+    expect(row(b)).toMatchObject({ session, session_key: session, token_hash: null })
+    live.set(a, { connections: 1, wakers: 1, sessions: ["one"] })
+    expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
+    expect(repair().endpoint.id).toBe(b)
+    expect(merges()).toEqual([])
+  }
+})
+
+test("returning a tool to a process preserves earlier evidence for the merge check", () => {
+  for (const column of ["surface", "session_key"]) {
+    const { core, sql, aliases } = setup()
+    const a = core.claim({ handle: "tool", harness }).endpoint.id
+    core.event(a, { kind: "stop", session_id: "one" })
+    core.disconnect(a)
+    sql.all(`UPDATE endpoints SET ${column} = 'different', hook_seen = NULL WHERE id = ?`, a)
+    const b = core.joinSession(hook, hook.handle).id
+    sql.all("UPDATE endpoints SET session = NULL WHERE id = ?", b)
+    const claimed = core.sessionOperation(
+      () => new Map(),
+      (probe) => core.claim({ handle: "tool", harness, process: processKey, harness_session: "one", session }, { instance: "new", probe }),
+    )
+    expect(claimed.merge, column).toBeUndefined()
+    expect(claimed.endpoint.id).toBe(a)
+    expect(aliases()).toEqual([])
+  }
+})
+
+test("a socket remaining after leave cannot supply the tool half of a repair", () => {
+  const { core, a, repair, aliases } = split()
+  core.leaveSession(self(a))
+  expect(repair().merge).toBeUndefined()
+  expect(aliases()).toEqual([])
+})
+
+test("repair cannot lift a child's inherited policy restriction", () => {
+  const { core, repair, aliases, a, row } = split()
+  const child = core.claim({ handle: "child", harness: "codex" }).endpoint.id
+  core.adopt(human, { endpoint: "child", parent: "tool" })
+  core.setPolicy(parsePolicy({ rules: [{ match: "handle:tool", scope: ["tree:self"] }] }))
+  expect(repair().merge).toBeUndefined()
+  expect(row(child).parent_ep).toBe(a)
+  expect(aliases()).toEqual([])
+})
+
+test("repair fills missing hook settings and preserves inbound restrictions", () => {
+  const { core, row, a, b, repair } = split()
+  const peer = core.claim({ handle: "peer" }).endpoint.id
+  core.rulesSet(self(a), { in: ["tree:children"] })
+  core.title(a, "Tool title")
+  core.status(a, "waiting", "review")
+  core.peekSet(self(a), { level: "local" })
+  const rules = row(a).rules
+  expect(repair().endpoint).toMatchObject({ id: b, title: "Tool title", status: { state: "waiting", note: "review" } })
+  expect(row(b)).toMatchObject({ rules, peek: "local" })
+  for (const to of ["tool", "coordinator"]) expect(refusal(() => core.send(peer, { to, body: "blocked" }))).toBe("not_found")
+  expect(core.inferTitle(b, { text: "Summary", from: "summary" })).toBe(false)
+})
+
+test("an inherited automatic title can still be refreshed by the hook", () => {
+  const { core, a, b, repair } = split()
+  core.inferTitle(a, { text: "First prompt", from: "prompt" })
+  expect(repair().endpoint.title).toBe("First prompt")
+  expect(core.inferTitle(b, { text: "Summary", from: "summary" })).toBe(true)
+})
+
+test("conflicting rules leave a visible split and equal rules keep the hook settings", () => {
+  const { core, row, sql, a, b, live, repair, aliases } = split()
+  core.rulesSet(self(a), { in: ["tree:children"], out: ["tree:self"] })
+  core.rulesSet(self(b), { in: ["tree:parent"] })
+  expect(repair().merge).toBeUndefined()
+  expect(aliases()).toEqual([])
+  expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
+  const rules = JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(row(a).rules!)).reverse()))
+  expect(rules).not.toBe(row(a).rules)
+  sql.all("UPDATE endpoints SET rules = ? WHERE id = ?", rules, b)
+  core.title(a, "Tool title")
+  core.title(b, "Hook title")
+  core.status(a, "working", "tool")
+  core.status(b, "waiting", "hook")
+  core.peekSet(self(a), { level: "on" })
+  core.peekSet(self(b), { level: "local" })
+  expect(repair().merge?.survivor).toBe(b)
+  expect(row(b)).toMatchObject({ rules, title: "Hook title", status_state: "waiting", status_note: "hook", peek: "local" })
+})
+
+test("asymmetric policy selectors veto repair without hiding the split", () => {
+  const { core, b, live, repair, merges, aliases } = split()
+  for (const policy of [
+    { rules: [{ match: "handle:to*", accept_from: ["kind:human"] }] },
+    { rules: [{ match: "ep:coordinator", scope: ["tree:self"] }] },
+    { rules: [{ match: "*", send_to: ["ep:tool"] }] },
+    { rules: [], groups: [{ name: "staff", members: ["ep:coordinator"] }] },
+    { rules: [], judge: { boundaries: [{ from: "ep:tool" }] } },
+  ]) {
+    core.setPolicy(parsePolicy(policy))
+    expect(repair().merge).toBeUndefined()
+    expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
+  }
+  expect(merges()).toEqual([])
+  expect(aliases()).toEqual([])
+  core.setPolicy(parsePolicy({ rules: [{ match: "harness:claude-code", scope: ["tree:self"] }] }))
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("repair preserves B and rolls back together", () => {
+  const { core, db, sql, a, b, row, repair, aliases, merges } = split()
+  const child = core.claim({ handle: "child", harness: "codex" }).endpoint.id
+  core.adopt(human, { endpoint: "child", parent: "tool" })
+  core.adopt(human, { endpoint: "coordinator", parent: "child" })
+  core.title(b, "Coordinator")
+  core.rulesSet(self(b), { in: ["tree:children"] })
+  core.status(b, "working", "testing")
+  sql.all("UPDATE endpoints SET harness_session = 'one', harness_transcript = 'one.jsonl', peek = 'local' WHERE id = ?", a)
+  sql.all("INSERT INTO groups (name,owner,tree,created_at) VALUES ('g',?,?,0)", a, a)
+  sql.all("INSERT INTO group_members VALUES ('g',?,?,0),('g',?,?,1)", a, a, b, b)
+  sql.all("INSERT INTO grants (token_hash,issuer,under,used_by,created_at,expires_at) VALUES ('grant',?,?,?,0,1)", a, a, child)
+  sql.all(
+    "INSERT INTO spawn_via (spawner,name,runner,created_at) VALUES (?,'one','first',1),(?,'one','second',1),(?,'two','first',1),(?,'two','second',2)",
+    a,
+    b,
+    a,
+    b,
+  )
+  const before = [row(a), row(b), row(child)]
+  const audit = sql.all("SELECT * FROM audit")
+  db.exec("CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.event = 'merge' BEGIN SELECT RAISE(ABORT, 'late'); END")
+  expect(repair).toThrow("late")
+  expect([row(a), row(b), row(child)]).toEqual(before)
+  expect(sql.all("SELECT * FROM audit")).toEqual(audit)
+  expect(aliases()).toEqual([])
+  db.exec("DROP TRIGGER refuse")
+  const released: string[] = []
+  core.objExternal = { mapGrant() {}, answered() {}, release: (id) => released.push(id) }
+  expect(repair().endpoint).toMatchObject({ id: b, address: "local/coordinator", title: "Coordinator", wake: "claude-inbox" })
+  expect(released).toEqual([a])
+  expect(row(a)).toMatchObject({
+    token_hash: null,
+    process: null,
+    session: null,
+    session_key: null,
+    wake: null,
+    surface: null,
+    peek: null,
+    connections: 0,
+    wakers: 0,
+  })
+  expect(row(b)).toMatchObject({
+    token_hash: before[0]!.token_hash,
+    parent_ep: null,
+    tree: null,
+    depth: 0,
+    rules: before[1]!.rules,
+    named: before[1]!.named,
+    status_state: "working",
+    harness_session: "one",
+    harness_transcript: "one.jsonl",
+    connections: 1,
+    wakers: 1,
+  })
+  expect(row(child)).toMatchObject({ tree: b, depth: 1, parent_ep: b })
+  expect(sql.all("SELECT owner,tree FROM groups")).toEqual([{ owner: b, tree: b }])
+  expect(sql.all("SELECT endpoint FROM group_members")).toEqual([{ endpoint: b }])
+  expect(sql.all("SELECT issuer,under,used_by FROM grants")).toEqual([{ issuer: b, under: b, used_by: child }])
+  expect(sql.all("SELECT spawner,runner FROM spawn_via ORDER BY name")).toEqual([
+    { spawner: b, runner: "first" },
+    { spawner: b, runner: "second" },
+  ])
+  expect(merges()).toEqual([{ endpoint: b, ref: null, detail: JSON.stringify({ from: "local/tool", to: "local/coordinator", reason: "session" }) }])
+
+  const nested = split()
+  nested.core.adopt(human, { endpoint: "tool", parent: "coordinator" })
+  nested.core.claim({ handle: "kid", harness: "codex" })
+  nested.core.adopt(human, { endpoint: "kid", parent: "tool" })
+  expect(nested.repair().merge?.survivor).toBe(nested.b)
+  expect(nested.sql.all("SELECT parent_ep,tree,depth FROM endpoints WHERE handle = 'kid'")).toEqual([{ parent_ep: nested.b, tree: nested.b, depth: 1 }])
+
+  const cyclic = split()
+  cyclic.sql.all("UPDATE endpoints SET parent_ep = ? WHERE id = ?", cyclic.b, cyclic.b)
+  expect(cyclic.repair().merge).toBeUndefined()
+  const unsafe = split()
+  unsafe.sql.all("INSERT INTO grants (token_hash,issuer,under,used_by,created_at,expires_at) VALUES ('bound',?,?,?,0,1)", unsafe.a, unsafe.a, unsafe.b)
+  expect(unsafe.repair().merge).toBeUndefined()
+  unsafe.db.exec("DELETE FROM grants")
+  let parent = unsafe.a
+  for (let i = 0; i < LIMITS.depthMax; i++) {
+    const id = `child-${i}`
+    unsafe.sql.all("INSERT INTO endpoints (id,handle,parent_ep,tree,depth,kind,created_at) VALUES (?,?,?,?,?,'agent',0)", id, id, parent, unsafe.a, i + 1)
+    parent = id
+  }
+  unsafe.core.claim({ handle: "above", harness: "codex" })
+  unsafe.core.adopt(human, { endpoint: "coordinator", parent: "above" })
+  expect(unsafe.repair().merge).toBeUndefined()
+  expect(unsafe.aliases()).toEqual([])
+})
+
+test("repair unions deliveries and thread access", () => {
+  const { core, sql, a, b, repair } = split()
+  const peer = core.claim({ handle: "peer" }).endpoint.id
+  core.topicCreate(self(a), { topic: "local/#owned" })
+  core.topicCreate(human, { topic: "local/#shared", subscribe: false })
+  core.topicAdd(human, { topic: "local/#owned", endpoint: "tool", publish: true })
+  core.topicAdd(human, { topic: "local/#shared", endpoint: "tool", publish: true, subscribe: true })
+  core.topicAdd(human, { topic: "local/#shared", endpoint: "coordinator", publish: false, subscribe: true })
+  sql.all("UPDATE topic_subs SET cursor = 7, muted = 1 WHERE endpoint = ?", a)
+  sql.all("UPDATE topic_subs SET cursor = 3 WHERE endpoint = ?", b)
+  const send = (body: string) => core.send(peer, { to: ["tool", "coordinator"], body })
+  const sent = { to: "peer", body: "question", kind: "request" as const, client_id: "retry" }
+  const ask = core.send(a, sent)
+  const read = core.send(peer, { to: "tool", body: "read" })
+  core.ack(a, [read.deliveries[0]!.seq])
+  const first = send("offered")
+  const second = send("both held")
+  const third = send("acknowledged")
+  const fourth = send("injected")
+  const only = core.send(peer, { to: "tool", body: "only" })
+  const deferred = send("deferred")
+  const settled = send("settled")
+  const offered = core.offer(a)
+  const other = core.offer(b)
+  sql.all("UPDATE deliveries SET offered_hold = NULL, offered_until = NULL WHERE seq = ?", first.deliveries[1]!.seq)
+  core.ack(a, [third.deliveries[0]!.seq])
+  core.injected([fourth.deliveries[0]!.seq], offered.hold)
+  const deferredSeq = deferred.deliveries[0]!.seq
+  const settledSeq = settled.deliveries[1]!.seq
+  core.injected([deferredSeq], offered.hold, { endpoint: a, read: [deferredSeq], deferred: true })
+  core.injected([settledSeq], other.hold, { endpoint: b, read: [settledSeq], deferred: true })
+  core.ack(a, [settled.deliveries[0]!.seq])
+  sql.all(
+    "INSERT INTO deliveries (message_id, endpoint, expires_at) SELECT message_id, endpoint, expires_at FROM deliveries WHERE seq = ?",
+    second.deliveries[0]!.seq,
+  )
+  const collision = { to: "peer", body: "mine", client_id: "same" }
+  const prior = core.send(b, collision)
+  core.send(a, { ...collision, body: "other" })
+  expect(repair().merge?.survivor).toBe(b)
+  expect(sql.all("SELECT owner FROM topics WHERE name = 'owned'")).toEqual([{ owner: b }])
+  expect(sql.all("SELECT name, endpoint, topic_members.publish FROM topic_members JOIN topics ON topic = id ORDER BY name")).toEqual([
+    { name: "owned", endpoint: b, publish: 1 },
+    { name: "shared", endpoint: b, publish: 0 },
+  ])
+  expect(sql.all("SELECT name, endpoint, cursor, muted FROM topic_subs JOIN topics ON topic = id ORDER BY name")).toEqual([
+    { name: "owned", endpoint: b, cursor: 7, muted: 1 },
+    { name: "shared", endpoint: b, cursor: 3, muted: 0 },
+  ])
+  expect(core.inbox(b).map((m) => m.seq)).toEqual([
+    first.deliveries[0]!.seq,
+    second.deliveries[1]!.seq,
+    fourth.deliveries[1]!.seq,
+    only.deliveries[0]!.seq,
+    deferred.deliveries[1]!.seq,
+  ])
+  expect(core.receipts(peer, deferred.id).recipients[0]!).toMatchObject({ read_at: null, delivered_at: expect.any(String) })
+  expect(core.receipts(peer, settled.id).recipients[0]!.read_at).toBeString()
+  expect(core.injected([first.deliveries[0]!.seq, only.deliveries[0]!.seq], offered.hold)).toBe(2)
+  expect(sql.all("SELECT offered_hold, offered_until FROM deliveries WHERE message_id IN (?,?)", third.id, fourth.id)).toEqual([
+    { offered_hold: null, offered_until: null },
+    { offered_hold: null, offered_until: null },
+  ])
+  expect(core.receipts(peer, third.id).recipients[0]!.read_at).toBeString()
+  expect(core.receipts(peer, fourth.id).recipients[0]!.shown_at).toBeString()
+  expect(core.threadMessage(b, read.id)?.thread).toBe(read.thread)
+  expect(core.threadMessage(peer, ask.id)?.from.address).toBe("local/coordinator")
+  expect(core.receipts(b, ask.id).id).toBe(ask.id)
+  expect(core.send(b, sent).id).toBe(ask.id)
+  expect(core.send(b, collision).id).toBe(prior.id)
+  const reply = core.send(peer, { to: "tool", body: "answer", kind: "reply", reply_to: ask.id })
+  expect(core.replyTo(b, ask.id)?.id).toBe(reply.id)
+})
+
+test("aliases forward only messages", () => {
+  const { core, a, b, repair, aliases, live, sql } = split()
+  const peer = core.claim({ handle: "peer" }).endpoint.id
+  core.grant(self(peer), { name: "tool", spawn: true })
+  repair()
+  expect(aliases()).toEqual([{ handle: "tool", endpoint: b }])
+  expect(core.send(peer, { to: ["tool", "me/tool", "local/tool", "coordinator"], body: "one" }).deliveries.map((d) => d.endpoint)).toEqual([b])
+  expect(refusal(() => core.claim({ handle: "tool", exact: true }))).toBe("unauthorized")
+  expect(refusal(() => core.rename(human, { endpoint: "peer", handle: "tool", take_over: true }))).toBe("invalid_params")
+  expect(refusal(() => core.joinSession({ handle: "another", session: "other" }, "tool"))).toBe("invalid_params")
+  expect(refusal(() => core.grant(self(peer), { name: "tool" }))).toBe("invalid_params")
+  expect(core.claim({ handle: "tool" }).endpoint.address).toBe("local/tool-2")
+  core.claim({ handle: "other", harness, process: "pid:1:test", session: "other" }, { transient: true })
+  expect(core.claim({ handle: "tool", harness, process: "pid:1:test", session: "other" }).endpoint.address).toBe("local/tool-3")
+  core.rename(self(b), { handle: "leader" })
+  expect(core.send(peer, { to: "tool", body: "forward" }).deliveries[0]!.address).toBe("local/leader")
+  core.rulesSet(self(b), { in: ["tree:children"] })
+  expect(refusal(() => core.send(peer, { to: "tool", body: "blocked" }))).toBe("not_found")
+  expect(refusal(() => core.send(peer, { to: "leader", body: "blocked" }))).toBe("not_found")
+  sql.all("UPDATE endpoints SET session = NULL, session_key = NULL WHERE id = ?", b)
+  const c = core.joinSession(hook, "coordinator").id
+  live.set(b, live.get(a)!)
+  live.delete(a)
+  expect(repair().merge?.survivor).toBe(c)
+  expect(aliases()).toEqual([
+    { handle: "leader", endpoint: c },
+    { handle: "tool", endpoint: c },
+  ])
+  core.rename(self(c), { handle: "tool" })
+  expect(aliases()).toEqual([{ handle: "leader", endpoint: c }])
+  core.leaveSession(self(c))
+  expect(aliases()).toEqual([])
+  expect(core.claim({ handle: "leader", exact: true }).endpoint.address).toBe("local/leader")
+})

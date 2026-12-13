@@ -736,7 +736,11 @@ pub(crate) async fn serve_connection(
     if let Some(frame) = farewell {
         output.seal(frame);
     }
-    core.lock().await.disconnect(conn).await;
+    {
+        let mut core = core.lock().await;
+        core.state.closing |= *stopping.borrow();
+        core.disconnect(conn).await;
+    }
     while requests.join_next().await.is_some() {}
     drop(output);
     let mut writer_task = writer_task;
@@ -897,6 +901,94 @@ mod tests {
             ]
         );
         tokio::fs::remove_dir_all(dir).await.ok();
+    }
+
+    #[tokio::test]
+    async fn planned_drain_preserves_connected_rows() {
+        use crate::core::{integer, now_ms, text};
+        for mode in ["eof", "drain", "signal"] {
+            let dir =
+                std::env::temp_dir().join(format!("scp-drain-{:016x}", rand::random::<u64>()));
+            tokio::fs::create_dir(&dir).await.expect("dir");
+            let paths = Paths::new(dir.clone());
+            let store = Arc::new(SqliteStore::open(&paths.database).expect("store"));
+            let core = Core::new(
+                store.clone(),
+                Limits::default(),
+                paths,
+                dir.join("policy.json"),
+            )
+            .await
+            .expect("core");
+            let shared = Arc::new(Mutex::new(core));
+            let (stop, stopping) = watch::channel(false);
+            let (socket, mut client) = UnixStream::pair().expect("sockets");
+            let task = tokio::spawn(serve_connection(
+                socket,
+                shared.clone(),
+                stopping,
+                None,
+                false,
+            ));
+            let hello = call(&mut client,1,"hello",json!({"protocol":"scp/1","claim":{"handle":"tool","harness":"claude-code","session":"warm","process":format!("pid:{}:surface",std::process::id())}})).await;
+            let id = hello["result"]["endpoint"]["id"].as_str().expect("bound");
+            let wake = call(&mut client, 2, "wake", json!({"via":"claude-inbox"})).await;
+            assert!(wake.get("result").is_some(), "{wake}");
+            store.all("UPDATE endpoints SET hook_seen = ?,status_state = 'working' WHERE handle = 'tool'",&[SqlValue::Int(now_ms()-1_801_000)]).await.expect("stale");
+            client
+                .write_all(b"{\"id\":3,\"method\":\"inbox\",\"params\":{\"wait_s\":30}}\n")
+                .await
+                .expect("wait");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !shared.lock().await.state.waiters.contains_key(id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("waiter");
+            if mode == "eof" {
+                drop(client);
+            } else {
+                let mut guard = shared.lock().await;
+                guard.state.closing = mode == "drain";
+                stop.send(true).expect("signal");
+            }
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("drain wakes waiter")
+                .expect("served");
+            let guard = shared.lock().await;
+            assert!(guard.state.connections.is_empty());
+            assert_eq!(guard.state.presence.get(id), Some(&0));
+            let row = guard.must_endpoint(id).await.expect("saved");
+            let planned = mode != "eof";
+            assert_eq!(integer(&row, "connections"), Some(i64::from(planned)));
+            assert_eq!(integer(&row, "wakers"), Some(i64::from(planned)));
+            assert_eq!(text(&row, "session"), planned.then_some("warm"));
+            assert_eq!(text(&row, "session_key"), Some("warm"));
+            assert_eq!(text(&row, "status_state"), planned.then_some("working"));
+            drop(guard);
+            drop(shared);
+            let before = now_ms();
+            let reopened = Core::new(
+                store.clone(),
+                Limits::default(),
+                Paths::new(dir.clone()),
+                dir.join("policy.json"),
+            )
+            .await
+            .expect("restart");
+            let row = reopened.must_endpoint(id).await.expect("startup");
+            assert_eq!(integer(&row, "connections"), Some(0));
+            assert_eq!(integer(&row, "wakers"), Some(0));
+            if planned {
+                assert!(integer(&row, "hook_seen").is_some_and(|at| at >= before - 1_740_000));
+                assert!(integer(&row, "waker_left").is_some_and(|at| at >= before));
+            }
+            drop(reopened);
+            drop(store);
+            tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+        }
     }
 
     #[tokio::test]

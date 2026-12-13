@@ -54,6 +54,7 @@ const VOLATILE: &[&str] = &[
     "last_received_hop",
     "created_at",
     "session",
+    "session_key",
     "hook_seen",
     "hook_ended",
     "process",

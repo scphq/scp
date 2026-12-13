@@ -493,3 +493,19 @@ describe("judge gate", () => {
     }
   })
 })
+
+test("judge checks the survivor", async () => {
+  const refused = answer({ verdict: "refuse", categories: ["private"], reason: "denied" })
+  const { broker, fake } = await setup({ mode: "enforce", model: MODEL, boundaries: [{ to: "ep:coordinator" }] }, [answer({}), refused, refused])
+  const key = `pid:${process.pid}:fixture`
+  const claim = { harness: "claude-code", process: key }
+  const tool = await connect(broker, { claim: { ...claim, handle: "tool" } })
+  const hook = await connect(broker, { transient: true, claim: { ...claim, handle: "coordinator", session: key } })
+  expect((await tool.client.request<{ id: string }>("whoami")).id).toBe(hook.id)
+  const sender = await agent(broker, "sender")
+  const sent = await sender.client.request<SendResult>("send", { to: ["tool", "coordinator"], body: "accepted" })
+  expect(sent.deliveries.map((d) => d.address)).toEqual(["local/coordinator"])
+  for (const to of ["tool", "coordinator"]) expect((await failure(sender.client.request("send", { to, body: `deny ${to}` }))).code).toBe("judge_refused")
+  expect(fake.calls).toBe(3)
+  expect((await inbox(tool)).map((m) => m.id)).toEqual([sent.id])
+})

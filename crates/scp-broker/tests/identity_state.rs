@@ -731,3 +731,1339 @@ async fn claims_read_the_rows_as_written_since_and_never_a_rolled_back_one() {
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
+
+fn process() -> String {
+    format!("pid:{}:fixture", std::process::id())
+}
+
+async fn seed_split(core: &Core) -> String {
+    let token = scp_broker::claims::token("kre");
+    let now = scp_broker::core::now_ms();
+    core.store.all("INSERT INTO endpoints (id,handle,kind,harness,process,session,session_key,token_hash,hook_seen,named,created_at)
+        VALUES ('a','tool','agent','claude-code',?,NULL,NULL,?,NULL,NULL,?),
+               ('b','coordinator','agent','claude-code',?,'env:team','env:team',NULL,?,?,?)",
+        &[SqlValue::Text(process()),SqlValue::Text(scp_broker::claims::hash(&token)),SqlValue::Int(now),
+          SqlValue::Text(process()),SqlValue::Int(now),SqlValue::Int(now),SqlValue::Int(now)]).await.expect("split");
+    token
+}
+
+async fn leave_connected_tool(core: &mut Core) -> (u64, String) {
+    let (conn, claimed) = hello(
+        core,
+        json!({"claim":{"handle":"previous","harness":"claude-code","process":process(),"session":"env:previous"}}),
+    )
+    .await;
+    call(core, conn, "leave", json!({})).await;
+    (conn, claimed["endpoint"]["id"].as_str().expect("id").into())
+}
+
+async fn assert_no_merge(core: &Core, case: &str) {
+    for sql in [
+        "SELECT handle FROM aliases",
+        "SELECT id FROM audit WHERE event = 'merge'",
+    ] {
+        assert!(
+            core.store.all(sql, &[]).await.expect("query").is_empty(),
+            "{case}: {sql}"
+        );
+    }
+}
+
+async fn assert_split_note(core: &mut Core, split: bool) {
+    let (human, _) = hello(core, json!({"human":true,"tty":true})).await;
+    for (method, field) in [("list", "endpoints"), ("peers", "peers")] {
+        let listing = call(core, human, method, json!({})).await;
+        let hook = listing[field]
+            .as_array()
+            .expect("listing")
+            .iter()
+            .find(|row| row["address"] == "local/coordinator")
+            .expect("hook");
+        if split {
+            assert_eq!(hook["wake_note"], "split", "{method}");
+            assert_eq!(hook["wake_on"], "local/tool", "{method}");
+        } else {
+            assert!(hook.get("wake_note").is_none(), "{method}");
+            assert!(hook.get("wake_on").is_none(), "{method}");
+        }
+    }
+}
+
+async fn refuse_hello(core: &mut Core, mut params: Value) -> scp_core::protocol::ErrorCode {
+    let conn = core.state.connect();
+    params["protocol"] = json!("scp/1");
+    core.dispatch(conn, "hello", params.as_object().expect("params"))
+        .await
+        .expect_err("refused")
+        .data
+        .expect("error")
+        .code
+}
+
+#[tokio::test]
+async fn a_foreign_hook_cannot_take_or_merge_a_session() {
+    use scp_broker::core::text;
+    let (mut core, dir) = fixture().await;
+    let exited = "pid:4194304:holder";
+    let running = process();
+    let (_, tool) = hello(
+        &mut core,
+        json!({"claim":{"handle":"lane","harness":"claude-code","session":"env:lane","process":exited}}),
+    )
+    .await;
+    let lane = tool["endpoint"]["id"].as_str().expect("id");
+    seed_split(&core).await;
+    for (id, session, holder, foreign) in [
+        (lane, "env:lane", exited, running.as_str()),
+        ("b", "env:team", running.as_str(), exited),
+    ] {
+        core.store
+            .all(
+                "UPDATE endpoints SET session_key = NULL WHERE id = ?",
+                &[SqlValue::Text(id.into())],
+            )
+            .await
+            .expect("clear remembered key");
+        let (_, joined) = hello(
+            &mut core,
+            json!({"transient":true,"claim":{"harness":"claude-code","session":session,"process":foreign}}),
+        )
+        .await;
+        assert_eq!(joined["endpoint"]["id"], id);
+        let row = core.must_endpoint(id).await.expect("joined");
+        assert!(!core.hook_owns(&row, Some(foreign)));
+        assert!(core.hook_owns(&row, Some(holder)));
+        assert_eq!(text(&row, "process"), Some(holder));
+        assert_eq!(text(&row, "session"), Some(session));
+        assert_eq!(text(&row, "session_key"), None);
+        assert_no_merge(&core, session).await;
+    }
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn only_the_owning_hook_can_place_an_unplaced_session_with_a_grant() {
+    use scp_broker::core::text;
+    for own in [false, true] {
+        let (mut core, dir) = fixture().await;
+        let (parent, issuer) = hello(&mut core, json!({"claim":{"handle":"parent"}})).await;
+        let (_, hook) = hello(
+            &mut core,
+            json!({"transient":true,"claim":{"handle":"worker","harness":"claude-code","session":"env:team","process":process()}}),
+        )
+        .await;
+        let grant = call(&mut core, parent, "grant", json!({"title":"assigned"})).await;
+        let claimant = if own {
+            process()
+        } else {
+            "pid:4194304:other".into()
+        };
+        let (_, joined) = hello(
+            &mut core,
+            json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":claimant,"grant":grant["token"]}}),
+        )
+        .await;
+        assert_eq!(joined["endpoint"]["id"], hook["endpoint"]["id"]);
+        let id = hook["endpoint"]["id"].as_str().expect("hook id");
+        let row = core.must_endpoint(id).await.expect("hook");
+        assert_eq!(text(&row, "process"), Some(process().as_str()));
+        assert_eq!(text(&row, "title"), Some("assigned"));
+        assert_eq!(
+            text(&row, "parent_ep"),
+            if own {
+                issuer["endpoint"]["id"].as_str()
+            } else {
+                None
+            }
+        );
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn session_key_follows_accepted_owner() {
+    use scp_broker::core::text;
+    let (mut core, dir) = fixture().await;
+    let claim = json!({"handle":"coordinator","harness":"claude-code","session":"env:team","process":process()});
+    let (hook, joined) = hello(
+        &mut core,
+        json!({"transient":true,"claim":claim,"join":{"handle":"coordinator"}}),
+    )
+    .await;
+    let id = joined["endpoint"]["id"].as_str().expect("id");
+    assert_eq!(
+        text(&core.must_endpoint(id).await.expect("join"), "session_key"),
+        Some("env:team")
+    );
+    core.store
+        .all(
+            "UPDATE endpoints SET session_key = 'other' WHERE id = ?",
+            &[SqlValue::Text(id.into())],
+        )
+        .await
+        .expect("prior");
+    hello(&mut core,json!({"transient":true,"claim":{"handle":"foreign","harness":"claude-code","session":"env:team","process":"pid:4194304:other"}})).await;
+    assert_eq!(
+        text(
+            &core.must_endpoint(id).await.expect("foreign"),
+            "session_key"
+        ),
+        Some("other")
+    );
+    core.store.all("INSERT INTO endpoints (id,handle,kind,harness,session,session_key,created_at) VALUES ('old','old','agent','claude-code','other','env:team',1)",&[]).await.expect("old key");
+    hello(&mut core, json!({"transient":true,"claim":claim})).await;
+    let old = core.must_endpoint("old").await.expect("old");
+    assert_eq!(text(&old, "session"), Some("other"));
+    assert_eq!(text(&old, "session_key"), None);
+    call(&mut core, hook, "event", json!({"kind":"session_end"})).await;
+    let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+    call(&mut core, human, "leave", json!({"endpoint":"coordinator"})).await;
+    assert_eq!(
+        text(&core.must_endpoint(id).await.expect("left"), "session_key"),
+        None
+    );
+    let marker = scp_mcp::membership::read_session_marker(&dir.to_string_lossy(), "env:team")
+        .expect("marker");
+    assert!(!marker.joined);
+    assert_eq!(marker.handle.as_deref(), Some("coordinator"));
+
+    for (n, key) in [Some("new"), None].into_iter().enumerate() {
+        let handle = format!("worker{n}");
+        let (c,before) = hello(&mut core,json!({"claim":{"handle":handle,"session":format!("old{n}"),"process":"pid:4194304:dead"}})).await;
+        core.disconnect(c).await;
+        let (_, after) = hello(
+            &mut core,
+            json!({"claim":{"handle":handle,"session":key,"process":process()}}),
+        )
+        .await;
+        assert_eq!(before["endpoint"]["id"], after["endpoint"]["id"]);
+        let row = core
+            .by_handle(&handle)
+            .await
+            .expect("worker")
+            .expect("exists");
+        assert_eq!(text(&row, "session_key"), key);
+    }
+    let (parent, _) = hello(&mut core, json!({"claim":{"handle":"parent"}})).await;
+    let grant = call(&mut core, parent, "grant", json!({"name":"grantee"})).await;
+    core.store.all("INSERT INTO endpoints (id,handle,kind,harness,parent_ep,tree,depth,process,session_key,created_at)
+         SELECT 'grantee','grantee','agent','codex',id,id,1,'pid:4194304:old','previous',created_at FROM endpoints WHERE handle = 'parent'", &[]).await.expect("grant placement");
+    let (_, worker) = hello(&mut core, json!({"claim":{"handle":"grantee","harness":"codex","process":process(),"grant":grant["token"],"session":"granted"}})).await;
+    assert_eq!(worker["endpoint"]["id"], "grantee");
+    assert_eq!(
+        text(
+            &core.must_endpoint("grantee").await.expect("worker"),
+            "session_key"
+        ),
+        Some("granted")
+    );
+    let (_, target) = hello(&mut core, json!({"claim":{"handle":"target"}})).await;
+    let row = core
+        .must_endpoint(target["endpoint"]["id"].as_str().expect("id"))
+        .await
+        .expect("target");
+    let held = core
+        .by_handle("worker0")
+        .await
+        .expect("worker")
+        .expect("exists");
+    core.store.all("INSERT INTO aliases (handle,endpoint,created_at) SELECT 'previous',id,1 FROM endpoints WHERE handle = 'worker0'", &[]).await.expect("reserve");
+    let retired = core
+        .take_over(&row, &held, "human")
+        .await
+        .expect("takeover");
+    assert_eq!(
+        text(
+            &core.must_endpoint(&retired).await.expect("retired"),
+            "session_key"
+        ),
+        None
+    );
+    assert!(
+        core.store
+            .all("SELECT handle FROM aliases WHERE handle = 'previous'", &[])
+            .await
+            .expect("released")
+            .is_empty()
+    );
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn subagent_claim_clears_only_duplicate_live_bindings() {
+    use scp_broker::core::text;
+    let (mut core, dir) = fixture().await;
+    let claim =
+        json!({"handle":"root","harness":"claude-code","session":"root-key","process":process()});
+    hello(&mut core, json!({"transient":true,"claim":claim})).await;
+    let mut request = json!({"transient":true,"claim":claim});
+    request["claim"]["subagent"] = json!({"id":"child"});
+    let (_, first) = hello(&mut core, request.clone()).await;
+    assert_eq!(first["subagent"], true);
+    let id = first["endpoint"]["id"].as_str().expect("child");
+    core.store
+        .all(
+            "INSERT INTO endpoints (id,handle,kind,harness,session,session_key,created_at)
+             SELECT 'duplicate','duplicate',kind,harness,session,session,1 FROM endpoints WHERE id = ?",
+            &[SqlValue::Text(id.into())],
+        )
+        .await
+        .expect("duplicate");
+    let (_, next) = hello(&mut core, request).await;
+    assert_eq!(next["endpoint"]["id"], id);
+    let child = core.must_endpoint(id).await.expect("child");
+    let other = core.must_endpoint("duplicate").await.expect("duplicate");
+    assert_eq!(text(&child, "session"), Some("sub:child:root-key"));
+    assert_eq!(text(&child, "session_key"), None);
+    assert_eq!(text(&other, "session"), None);
+    assert_eq!(text(&other, "session_key"), Some("sub:child:root-key"));
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn resume_clears_duplicate_memory_only_after_restoring_the_key() {
+    use scp_broker::core::text;
+    let (mut core, dir) = fixture().await;
+    let (tool, first) = hello(
+        &mut core,
+        json!({"claim":{"handle":"tool","harness":"codex","session":"saved"}}),
+    )
+    .await;
+    core.disconnect(tool).await;
+    core.store
+        .all(
+            "INSERT INTO endpoints (id,handle,kind,harness,session,session_key,remote,created_at) VALUES
+             ('holder','holder','agent','codex','saved','saved',NULL,1),
+             ('other','other','agent','codex','unrelated','saved',NULL,1),
+             ('remote','remote','agent','codex',NULL,'saved','desk/remote',1),
+             ('different','different','agent','cli',NULL,'saved',NULL,1)",
+            &[],
+        )
+        .await
+        .expect("duplicate keys");
+    let resume = json!({"resume":first["token"]});
+    let (blocked, _) = hello(&mut core, resume.clone()).await;
+    let holder = core.must_endpoint("holder").await.expect("holder");
+    assert_eq!(text(&holder, "session"), Some("saved"));
+    assert_eq!(text(&holder, "session_key"), Some("saved"));
+    core.disconnect(blocked).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET session = NULL WHERE id = 'holder'",
+            &[],
+        )
+        .await
+        .expect("release");
+    let (_, result) = hello(&mut core, resume).await;
+    let id = result["endpoint"]["id"].as_str().expect("resumed");
+    let restored = core.must_endpoint(id).await.expect("restored");
+    assert_eq!(text(&restored, "session"), Some("saved"));
+    assert_eq!(text(&restored, "session_key"), Some("saved"));
+    for (id, session, remembered) in [
+        ("holder", None, None),
+        ("other", Some("unrelated"), None),
+        ("remote", None, Some("saved")),
+        ("different", None, Some("saved")),
+    ] {
+        let row = core.must_endpoint(id).await.expect("other row");
+        assert_eq!(text(&row, "session"), session, "{id}");
+        assert_eq!(text(&row, "session_key"), remembered, "{id}");
+    }
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn resume_keeps_the_hook_candidate_when_its_remembered_key_moves() {
+    use scp_broker::core::text;
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    core.store
+        .all("UPDATE endpoints SET session = NULL WHERE id = 'b'", &[])
+        .await
+        .expect("remembered only");
+    core.store
+        .all(
+            "INSERT INTO endpoints (id,handle,kind,harness,session_key,created_at)
+             VALUES ('stale','stale','agent','claude-code','env:team',1)",
+            &[],
+        )
+        .await
+        .expect("stale memory");
+    let (_, resumed) = hello(&mut core, json!({"resume":token,"session":"env:team"})).await;
+    assert_eq!(resumed["endpoint"]["id"], "b");
+    let row = core.must_endpoint("b").await.expect("survivor");
+    assert_eq!(text(&row, "session"), Some("env:team"));
+    assert_eq!(text(&row, "session_key"), Some("env:team"));
+    let stale = core.must_endpoint("stale").await.expect("stale");
+    assert_eq!(text(&stale, "session_key"), None);
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn vetoed_repair_keeps_the_hook_key_and_the_next_hook_claim() {
+    use scp_broker::core::text;
+    for resume in [true, false] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        core.store
+            .all(
+                r#"UPDATE endpoints SET session = NULL, rules = CASE id WHEN 'a' THEN '{"in":["tree:children"]}'
+                   ELSE '{"in":["*"]}' END WHERE id IN ('a','b')"#,
+                &[],
+            )
+            .await
+            .expect("remembered hook with different rules");
+        let request = if resume {
+            json!({"resume":token,"session":"env:team"})
+        } else {
+            json!({"claim":{"handle":"tool","harness":"claude-code","session":"env:team","process":process()}})
+        };
+        let (tool, result) = hello(&mut core, request).await;
+        assert_eq!(result["endpoint"]["id"], "a");
+        let surface = core.must_endpoint("a").await.expect("tool");
+        assert_eq!(text(&surface, "session"), None);
+        assert_eq!(text(&surface, "session_key"), Some("env:team"));
+        let hook = core.must_endpoint("b").await.expect("hook");
+        assert_eq!(text(&hook, "session"), Some("env:team"));
+        assert_eq!(text(&hook, "session_key"), Some("env:team"));
+        assert_eq!(text(&hook, "token_hash"), None);
+        call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+        assert_split_note(&mut core, true).await;
+        let (_, joined) = hello(
+            &mut core,
+            json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}}),
+        )
+        .await;
+        assert_eq!(joined["endpoint"]["id"], "b");
+        assert_no_merge(&core, "different rules").await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn resume_key_precedence_and_conflicts() {
+    use scp_broker::core::text;
+    use scp_core::protocol::ErrorCode;
+    let (mut core, dir) = fixture().await;
+    let (conn, first) = hello(
+        &mut core,
+        json!({"claim":{"handle":"tool","session":"custom","process":process()}}),
+    )
+    .await;
+    let id = first["endpoint"]["id"].as_str().expect("id");
+    let token = &first["token"];
+    core.disconnect(conn).await;
+    for (hints, expected) in [
+        (json!({}), Some("custom")),
+        (json!({"session":"next","process":process()}), Some("next")),
+        (json!({"session":"sub:1:next"}), None),
+        (
+            json!({"process":"pid:12:elsewhere","session":"wrong"}),
+            None,
+        ),
+        (json!({}), Some("next")),
+    ] {
+        let mut hints = hints;
+        hints["resume"] = token.clone();
+        let (c, resumed) = hello(&mut core, hints).await;
+        assert!(resumed.get("token").is_none());
+        assert_eq!(resumed["endpoint"]["id"], id);
+        assert_eq!(
+            text(&core.must_endpoint(id).await.expect("resumed"), "session"),
+            expected
+        );
+        assert_eq!(
+            core.connection(c).expect("connection").process,
+            Some(process())
+        );
+        if expected.is_some() {
+            let (other, _) = hello(&mut core, json!({"resume":token,"session":"different"})).await;
+            assert_eq!(
+                text(&core.must_endpoint(id).await.expect("live"), "session"),
+                expected
+            );
+            core.disconnect(other).await;
+        }
+        core.disconnect(c).await;
+    }
+    for (field, value, code) in [
+        ("process", json!("123"), ErrorCode::InvalidParams),
+        ("session", json!(true), ErrorCode::InvalidParams),
+        ("session", json!("k".repeat(129)), ErrorCode::TooLarge),
+        (
+            "session",
+            json!("scp_abcdefghijklmnop"),
+            ErrorCode::SecretRefused,
+        ),
+        ("harness_session", json!("bad id"), ErrorCode::InvalidParams),
+    ] {
+        let mut request = json!({"resume":token});
+        request[field] = value;
+        assert_eq!(refuse_hello(&mut core, request).await, code);
+    }
+    core.store.all("INSERT INTO endpoints (id,handle,kind,session,created_at) VALUES ('held','held','agent','next',0)",&[]).await.expect("holder");
+    let (c, _) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(
+        text(&core.must_endpoint(id).await.expect("occupied"), "session"),
+        None
+    );
+    assert_eq!(
+        text(
+            &core.must_endpoint("held").await.expect("holder"),
+            "session"
+        ),
+        Some("next")
+    );
+    core.disconnect(c).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET session_key = NULL WHERE handle = 'tool'",
+            &[],
+        )
+        .await
+        .expect("missing");
+    let (c, _) = hello(&mut core, json!({"resume":token,"process":process()})).await;
+    assert_eq!(
+        text(
+            &core.must_endpoint(id).await.expect("no inference"),
+            "session"
+        ),
+        None
+    );
+    core.disconnect(c).await;
+    core.state.superseded.push_back("superseded".into());
+    assert_eq!(
+        refuse_hello(&mut core, json!({"resume":token,"instance":"superseded"})).await,
+        ErrorCode::Superseded
+    );
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn conflicting_resume_hints_keep_the_token_bound_until_a_matching_retry() {
+    use scp_broker::core::text;
+    for left_open in [false, true] {
+        let (mut core, dir) = fixture().await;
+        if left_open {
+            leave_connected_tool(&mut core).await;
+        }
+        let token = seed_split(&core).await;
+        let hash = scp_broker::claims::hash(&token);
+        core.store
+            .all(
+                "UPDATE endpoints SET surface = 'one', session_key = 'env:team' WHERE id = 'a'",
+                &[],
+            )
+            .await
+            .expect("tool");
+        for mut hints in [
+            json!({"process":format!("pid:{}", std::process::id())}),
+            json!({"process":format!("pid:{}:other", std::process::id())}),
+            json!({"process":"pid:12:elsewhere","session":"env:free"}),
+            json!({"session":"sub:test:one"}),
+        ] {
+            hints["resume"] = json!(token);
+            let (conn, resumed) = hello(&mut core, hints).await;
+            assert_eq!(resumed["endpoint"]["id"], "a");
+            assert!(resumed.get("token").is_none());
+            assert_eq!(
+                core.connection(conn).expect("bound").process,
+                Some(process())
+            );
+            let tool = core.must_endpoint("a").await.expect("tool");
+            assert_eq!(text(&tool, "process"), Some(process().as_str()));
+            assert_eq!(text(&tool, "session"), None);
+            assert_eq!(text(&tool, "session_key"), Some("env:team"));
+            assert_eq!(text(&tool, "token_hash"), Some(hash.as_str()));
+            core.disconnect(conn).await;
+        }
+        let hook = core.must_endpoint("b").await.expect("hook");
+        assert_eq!(text(&hook, "session"), Some("env:team"));
+        assert_eq!(text(&hook, "token_hash"), None);
+        core.store
+            .all(
+                "UPDATE endpoints SET session = CASE WHEN id = 'a' THEN session_key END WHERE id IN ('a','b')",
+                &[],
+            )
+            .await
+            .expect("tool holds the live key");
+        let (conn, live) = hello(&mut core, json!({"resume":token,"session":"env:other"})).await;
+        assert_eq!(live["endpoint"]["id"], "a");
+        let tool = core.must_endpoint("a").await.expect("live");
+        assert_eq!(text(&tool, "session"), Some("env:team"));
+        assert_eq!(text(&tool, "token_hash"), Some(hash.as_str()));
+        assert_no_merge(&core, "conflicting hints").await;
+        let (_, retry) = hello(
+            &mut core,
+            json!({"resume":token,"process":process(),"session":"env:team","harness_session":"one"}),
+        )
+        .await;
+        assert_eq!(retry["endpoint"]["id"], "b", "left open: {left_open}");
+        assert_eq!(
+            core.connection(conn).expect("rebound").endpoint.as_deref(),
+            Some("b")
+        );
+        let merged = core.must_endpoint("b").await.expect("merged");
+        assert_eq!(text(&merged, "token_hash"), Some(hash.as_str()));
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn harness_session_drift_requires_a_shared_session_key() {
+    for known in [false, true] {
+        for hook in [false, true] {
+            let (mut core, dir) = fixture().await;
+            let token = seed_split(&core).await;
+            core.store
+                .all(
+                    "UPDATE endpoints SET surface = 'first',connections = 1,wakers = 1,wake = 'claude-inbox',
+                     session_key = CASE WHEN ? THEN 'env:team' END WHERE id = 'a'",
+                    &[SqlValue::Int(i64::from(known))],
+                )
+                .await
+                .expect("tool session");
+            core.store
+                .all(
+                    "UPDATE endpoints SET harness_session = 'second' WHERE id = 'b'",
+                    &[],
+                )
+                .await
+                .expect("new harness session");
+            assert_split_note(&mut core, known).await;
+            let request = if hook {
+                json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process(),"harness_session":"second"}})
+            } else {
+                json!({"resume":token,"harness_session":"second"})
+            };
+            let (_, result) = hello(&mut core, request).await;
+            assert_eq!(
+                result["endpoint"]["id"],
+                if hook || known { "b" } else { "a" }
+            );
+            if known {
+                let row = core.must_endpoint("b").await.expect("merged");
+                assert_eq!(scp_broker::core::text(&row, "surface"), Some("first"));
+                assert_eq!(
+                    scp_broker::core::text(&row, "harness_session"),
+                    Some("second")
+                );
+            } else {
+                assert_no_merge(&core, "missing tool key").await;
+            }
+            drop(core);
+            tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+        }
+    }
+}
+
+#[tokio::test]
+async fn repair_requires_one_consistent_pair() {
+    for statement in [
+        "live waker",
+        "live conflicting session",
+        "UPDATE endpoints SET session_key = 'other' WHERE id = 'a'",
+        "UPDATE endpoints SET surface = 'other' WHERE id = 'a'",
+        "UPDATE endpoints SET harness_session = 'other' WHERE id = 'b'",
+        "UPDATE endpoints SET process = 'pid:1' WHERE id = 'a'",
+        "UPDATE endpoints SET process = 'pid:1' WHERE id = 'b'",
+        "UPDATE endpoints SET process = process || 'x' WHERE id = 'b'",
+        "UPDATE endpoints SET harness = 'codex' WHERE id = 'b'",
+        "UPDATE endpoints SET remote = 'desk/coordinator' WHERE id = 'b'",
+        "UPDATE endpoints SET hibernate = 'fixture' WHERE id = 'b'",
+        "UPDATE endpoints SET hold_ref = 'ref' WHERE id = 'a'",
+        "UPDATE endpoints SET wake_ticket = 'held' WHERE id = 'b'",
+        "UPDATE endpoints SET wake_tickets = '[\"held\"]' WHERE id = 'a'",
+        "UPDATE endpoints SET session = 'sub:1:env:team' WHERE id = 'b'",
+        "UPDATE endpoints SET token_hash = 'independent' WHERE id = 'b'",
+        "UPDATE endpoints SET hook_seen = NULL WHERE id = 'b'",
+        "INSERT INTO endpoints (id,handle,kind,harness,process,session,created_at) SELECT 'c','third',kind,harness,process,'other',0 FROM endpoints WHERE id = 'b'",
+        "INSERT INTO endpoints (id,handle,kind,session,created_at) VALUES ('c','third','agent','env:team',0)",
+        "INSERT INTO grants (token_hash,issuer,under,used_by,created_at,expires_at) VALUES ('grant','p','p','a',0,1)",
+        "UPDATE endpoints SET parent_ep = CASE id WHEN 'a' THEN 'b' ELSE 'a' END WHERE id IN ('a','b')",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 33) INSERT INTO endpoints (id,handle,kind,parent_ep,created_at) SELECT 'e'||i,'x'||i,'agent',CASE i WHEN 1 THEN 'a' ELSE 'e'||(i-1) END,0 FROM n",
+    ] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        match statement {
+            "live waker" => {
+                let waker = core.state.connect();
+                core.state.connections.get_mut(&waker).expect("waker").waker = Some("b".into());
+            }
+            "live conflicting session" => {
+                let holder = core.state.connect();
+                core.state
+                    .bind(holder, Some("a".into()), scp_broker::state::Mode::Agent);
+                core.state
+                    .connections
+                    .get_mut(&holder)
+                    .expect("holder")
+                    .harness_session = Some("different".into());
+            }
+            _ => {
+                core.store.all(statement, &[]).await.expect("veto");
+            }
+        }
+        let (_, result) = hello(&mut core, json!({"resume":token,"harness_session":"one"})).await;
+        assert_eq!(result["endpoint"]["id"], "a", "{statement}");
+        assert_no_merge(&core, statement).await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn leave_disqualifies_old_hooks_even_after_the_endpoint_rejoins() {
+    let (mut core, dir) = fixture().await;
+    seed_split(&core).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET hibernate = 'held' WHERE id = 'a'",
+            &[],
+        )
+        .await
+        .expect("hold tool");
+    let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
+    let (first, _) = hello(&mut core, hook.clone()).await;
+    let (second, _) = hello(&mut core, hook.clone()).await;
+    let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+    call(&mut core, human, "leave", json!({"endpoint":"coordinator"})).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET session = 'env:team',hook_seen = ?,hook_ended = NULL WHERE id = 'b'",
+            &[SqlValue::Int(scp_broker::core::now_ms())],
+        )
+        .await
+        .expect("rejoined");
+    let (current, _) = hello(&mut core, hook).await;
+    core.store
+        .all("UPDATE endpoints SET hibernate = NULL WHERE id = 'a'", &[])
+        .await
+        .expect("release tool");
+    for stale in [first, second] {
+        call(&mut core, stale, "event", json!({"kind":"stop"})).await;
+        assert_no_merge(&core, "old hook").await;
+    }
+    call(&mut core, current, "event", json!({"kind":"stop"})).await;
+    let row = core.must_endpoint("b").await.expect("merged");
+    assert!(scp_broker::core::text(&row, "token_hash").is_some());
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn leave_excludes_the_still_connected_tool_from_repair() {
+    let (mut core, dir) = fixture().await;
+    let (conn, id) = leave_connected_tool(&mut core).await;
+    let (_, hook) = hello(
+        &mut core,
+        json!({"transient":true,"claim":{"handle":"coordinator","harness":"claude-code","process":process(),"session":"env:team"}}),
+    )
+    .await;
+    assert_eq!(hook["endpoint"]["address"], "local/coordinator");
+    assert_eq!(
+        core.connection(conn).expect("open").endpoint.as_deref(),
+        Some(id.as_str())
+    );
+    assert_no_merge(&core, "leave").await;
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn returning_tool_preserves_evidence_from_before_the_claim() {
+    use scp_broker::core::text;
+    for (prior, expected) in [
+        ("process = NULL, surface = 'different'", "a"),
+        ("process = NULL, session_key = 'different'", "a"),
+        ("process = NULL", "b"),
+    ] {
+        let (mut core, dir) = fixture().await;
+        seed_split(&core).await;
+        core.store
+            .all(
+                &format!("UPDATE endpoints SET {prior}, harness_session = 'one' WHERE id = 'a'"),
+                &[],
+            )
+            .await
+            .expect("returning tool");
+        core.store
+            .all("UPDATE endpoints SET session = NULL WHERE id = 'b'", &[])
+            .await
+            .expect("remembered key");
+        let (_, claimed) = hello(
+            &mut core,
+            json!({"instance":"new","claim":{"handle":"tool","harness":"claude-code","process":process(),"session":"env:team","harness_session":"one"}}),
+        )
+        .await;
+        assert_eq!(claimed["endpoint"]["id"], expected, "{prior}");
+        let row = core.must_endpoint(expected).await.expect("claimed");
+        assert_eq!(text(&row, "process"), Some(process().as_str()));
+        assert_eq!(text(&row, "surface"), Some("one"));
+        assert_eq!(text(&row, "session_key"), Some("env:team"));
+        if expected == "a" {
+            let hook = core.must_endpoint("b").await.expect("hook");
+            assert_eq!(text(&hook, "session_key"), Some("env:team"), "{prior}");
+            assert_eq!(text(&hook, "session"), None, "{prior}");
+            assert_no_merge(&core, prior).await;
+        }
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_bare_process_does_not_prove_a_pair() {
+    use scp_broker::core::text;
+    let (mut core, dir) = fixture().await;
+    seed_split(&core).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET process = ? WHERE id = 'a'",
+            &[SqlValue::Text(format!("pid:{}", std::process::id()))],
+        )
+        .await
+        .expect("bare pid");
+    let (_, claimed) = hello(
+        &mut core,
+        json!({"claim":{"handle":"tool","harness":"claude-code","process":process()}}),
+    )
+    .await;
+    assert_eq!(claimed["endpoint"]["id"], "a");
+    let row = core.must_endpoint("a").await.expect("claimed");
+    assert_eq!(text(&row, "process"), Some(process().as_str()));
+    assert_no_merge(&core, "bare pid").await;
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hook_selected_by_handle_keeps_the_proven_pair() {
+    use scp_broker::core::text;
+    let (mut core, dir) = fixture().await;
+    seed_split(&core).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET session = NULL, hook_seen = 1 WHERE id = 'b'",
+            &[],
+        )
+        .await
+        .expect("offline hook");
+    let (_, claimed) = hello(
+        &mut core,
+        json!({"claim":{"handle":"coordinator","harness":"claude-code","process":process(),"session":"env:team"}}),
+    )
+    .await;
+    assert_eq!(claimed["endpoint"]["id"], "b");
+    let aliases = core
+        .store
+        .all("SELECT endpoint FROM aliases WHERE handle = 'tool'", &[])
+        .await
+        .expect("aliases");
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(text(&aliases[0], "endpoint"), Some("b"));
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repair_preserves_self_set_rules_and_session_details() {
+    use scp_broker::core::text;
+    let tool_rules = r#"{"in":["tree:children"],"out":["*"]}"#;
+    let hook_rules = r#"{"out":["*"],"in":["tree:children"]}"#;
+    for existing in [false, true] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET rules = ?,title = 'tool title',title_auto = 'tool title',status_state = 'working',
+                 status_note = 'tool note',peek = 'local' WHERE id = 'a'",
+                &[SqlValue::Text(tool_rules.into())],
+            )
+            .await
+            .expect("tool settings");
+        if existing {
+            core.store
+                .all(
+                    "UPDATE endpoints SET rules = ?,title = 'hook title',status_state = 'blocked',
+                     status_note = 'hook note',peek = 'local' WHERE id = 'b'",
+                    &[SqlValue::Text(hook_rules.into())],
+                )
+                .await
+                .expect("hook settings");
+        }
+        let (_, merged) = hello(&mut core, json!({"resume":token})).await;
+        assert_eq!(merged["endpoint"]["id"], "b");
+        let row = core.must_endpoint("b").await.expect("merged");
+        let (rules, title, state, note) = if existing {
+            (hook_rules, "hook title", "blocked", "hook note")
+        } else {
+            (tool_rules, "tool title", "working", "tool note")
+        };
+        assert_eq!(text(&row, "rules"), Some(rules));
+        assert_eq!(text(&row, "title"), Some(title));
+        assert_eq!(text(&row, "status_state"), Some(state));
+        assert_eq!(text(&row, "status_note"), Some(note));
+        assert_eq!(text(&row, "peek"), Some("local"));
+        let summary = json!({"text":"Summary","from":"summary"});
+        let refreshed = core
+            .title_infer("b", summary.as_object().expect("params"))
+            .await
+            .expect("title");
+        assert_eq!(refreshed["changed"], !existing);
+        let human = core.human_id().await.expect("human").expect("id");
+        assert!(
+            !core
+                .world()
+                .await
+                .expect("scope")
+                .may_message(&human, "b", true, false)
+        );
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn conflicting_rules_or_policy_leave_a_visible_split() {
+    for policy in [
+        Value::Null,
+        json!({"rules":[{"match":"handle:to*","scope":["tree:self"]}]}),
+        json!({"rules":[{"match":"ep:coordinator","send_to":[]}]}),
+        json!({"rules":[{"match":"ep:elsewhere","accept_from":["ep:tool"]}]}),
+        json!({"rules":[],"groups":[{"name":"ops","members":["handle:coordinator"]}]}),
+        json!({"rules":[],"judge":{"boundaries":[{"to":"ep:coordinator"}]}}),
+    ] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        if policy.is_null() {
+            core.store
+                .all(
+                    r#"UPDATE endpoints SET rules = CASE id WHEN 'a' THEN '{"in":["tree:children"]}'
+                       ELSE '{"in":["*"]}' END WHERE id IN ('a','b')"#,
+                    &[],
+                )
+                .await
+                .expect("different rules");
+        } else {
+            tokio::fs::write(&core.policy_file, policy.to_string())
+                .await
+                .expect("policy");
+        }
+        let (tool, resumed) = hello(&mut core, json!({"resume":token})).await;
+        assert_eq!(resumed["endpoint"]["id"], "a", "{policy}");
+        assert_no_merge(&core, &policy.to_string()).await;
+        call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+        assert_split_note(&mut core, true).await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn owning_events_and_claims_check_the_current_policy() {
+    let (mut core, dir) = fixture().await;
+    seed_split(&core).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET hibernate = 'held' WHERE id = 'a'",
+            &[],
+        )
+        .await
+        .expect("hold tool");
+    let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
+    let (owner, _) = hello(&mut core, hook.clone()).await;
+    core.store
+        .all("UPDATE endpoints SET hibernate = NULL WHERE id = 'a'", &[])
+        .await
+        .expect("release tool");
+    tokio::fs::write(
+        &core.policy_file,
+        r#"{"rules":[{"match":"ep:coordinator","scope":"tree"}]}"#,
+    )
+    .await
+    .expect("limit hook");
+    call(&mut core, owner, "event", json!({"kind":"stop"})).await;
+    assert_no_merge(&core, "policy changed before event").await;
+    tokio::fs::write(&core.policy_file, r#"{"rules":[]}"#)
+        .await
+        .expect("relax policy");
+    hello(&mut core, hook).await;
+    let survivor = core.must_endpoint("b").await.expect("merged");
+    assert!(scp_broker::core::text(&survivor, "token_hash").is_some());
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repair_reports_the_old_address_offline_only_to_its_watchers() {
+    use tokio::sync::mpsc;
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    core.store
+        .all(
+            "UPDATE endpoints SET hibernate = 'held' WHERE id = 'b'",
+            &[],
+        )
+        .await
+        .expect("hold hook");
+    let (tool, _) = hello(&mut core, json!({"resume":token})).await;
+    let (terminal, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+    let (hidden, _) = hello(&mut core, json!({"human":true})).await;
+    let (peer, _) = hello(&mut core, json!({"claim":{"handle":"peer"}})).await;
+    call(&mut core, tool, "rules_set", json!({"in":["ep:peer"]})).await;
+    core.store
+        .all("UPDATE endpoints SET hibernate = NULL WHERE id = 'b'", &[])
+        .await
+        .expect("release hook");
+    let mut watchers = Vec::new();
+    for (conn, visible) in [(terminal, true), (peer, true), (hidden, false)] {
+        let (events, receiver) = mpsc::unbounded_channel();
+        core.state
+            .connections
+            .get_mut(&conn)
+            .expect("watcher")
+            .events = Some(events);
+        let snapshot = core.watch(conn).await.expect("snapshot");
+        let shown = snapshot["endpoints"]
+            .as_array()
+            .expect("endpoints")
+            .iter()
+            .any(|row| row["address"] == "local/tool");
+        assert_eq!(shown, visible);
+        watchers.push((receiver, visible));
+    }
+    let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
+    hello(&mut core, hook).await;
+    for (mut receiver, visible) in watchers {
+        let frames: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        let retired: Vec<_> = frames
+            .iter()
+            .map(|frame| &frame["params"])
+            .filter(|event| event["endpoint"] == "local/tool")
+            .collect();
+        assert_eq!(retired.len(), usize::from(visible));
+        if visible {
+            assert_eq!(retired[0]["type"], "presence");
+            assert_eq!(retired[0]["presence"], "offline");
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame["params"]["endpoint"] == "local/coordinator"
+                        && frame["params"]["presence"] == "online")
+            );
+        }
+    }
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repair_preserves_inherited_policy_limits() {
+    use scp_broker::core::text;
+    use scp_broker::policy::Policy;
+    for (policy, expected) in [
+        (
+            json!({"rules":[{"match":"handle:tool","scope":["tree:self"]}]}),
+            "a",
+        ),
+        (
+            json!({"rules":[{"match":"handle:tool","scope":["tree:self"]},{"match":"handle:coordinator","scope":["*"]}]}),
+            "a",
+        ),
+        (
+            json!({"rules":[],"groups":[{"name":"ops","members":["handle:tool"],"out":["tree:self"]}]}),
+            "a",
+        ),
+        (
+            json!({"rules":[],"groups":[{"name":"ops","members":["handle:tool"],"in":[]}]}),
+            "a",
+        ),
+        (
+            json!({"rules":[],"groups":[{"name":"ops","members":["handle:tool"]}]}),
+            "a",
+        ),
+        (
+            json!({"rules":[{"match":"harness:claude-code","scope":["tree:self"]}],"groups":[{"name":"ops","members":["harness:claude-code"],"out":["tree:self"]}]}),
+            "b",
+        ),
+    ] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        core.store.all(
+            "INSERT INTO endpoints (id,handle,kind,parent_ep,tree,depth,created_at) VALUES ('child','child','agent','a','a',1,0)",
+            &[],
+        ).await.expect("child");
+        let parsed = Policy::parse(&policy).expect("valid policy");
+        core.set_policy(Some(parsed.0)).await.expect("policy");
+        let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
+        assert_eq!(resumed["endpoint"]["id"], expected, "{policy}");
+        let child = core.must_endpoint("child").await.expect("child");
+        assert_eq!(text(&child, "parent_ep"), Some(expected), "{policy}");
+        if expected == "a" {
+            assert_no_merge(&core, &policy.to_string()).await;
+        }
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn merge_keeps_hook_identity_and_rolls_back() {
+    use scp_broker::core::{integer, text};
+    for nested_hook in [true, false] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+        let shared = Arc::new(tokio::sync::Mutex::new(core));
+        for (method, params) in [
+            ("obj_space_create", json!({"slug":"scp","key":"SCP"})),
+            (
+                "obj_create",
+                json!({"space":"scp","kind":"issue","title":"work"}),
+            ),
+        ] {
+            let guard = shared.clone().lock_owned().await;
+            Box::pin(Core::execute(
+                shared.clone(),
+                guard,
+                human,
+                method.into(),
+                params.as_object().expect("params").clone(),
+            ))
+            .await
+            .expect("objective");
+        }
+        let mut core = shared.lock().await;
+        for sql in [
+            "UPDATE obj_items SET agent = 'a'",
+            "UPDATE endpoints SET title = 'hook title', rules = '{}' WHERE id = 'b'",
+            "UPDATE endpoints SET title = 'tool title', harness_session = 'h', harness_transcript = '/trace', peek = 'local' WHERE id = 'a'",
+            if nested_hook {
+                "UPDATE endpoints SET parent_ep = 'a',tree = 'a',depth = 1 WHERE id = 'b'"
+            } else {
+                "UPDATE endpoints SET parent_ep = 'b',tree = 'b',depth = 1 WHERE id = 'a'"
+            },
+            "INSERT INTO endpoints (id,handle,kind,parent_ep,created_at) VALUES ('child','child','agent','a',1),('grand','grand','agent','child',2)",
+            "INSERT INTO groups (name,owner,tree,created_at) VALUES ('team','a','a',1)",
+            "INSERT INTO group_members (name,endpoint,added_by,at) VALUES ('team','a','a',1),('team','b','b',1)",
+            "INSERT INTO grants (token_hash,issuer,under,used_by,created_at,expires_at) VALUES ('g','a','a','child',1,2)",
+            "INSERT INTO spawn_via (spawner,name,runner,created_at) VALUES ('a','child','first',1),('b','child','second',1),('a','job','first',1),('b','job','second',2)",
+            "CREATE TEMP TRIGGER fail_merge BEFORE INSERT ON audit WHEN NEW.event = 'merge' BEGIN SELECT RAISE(ABORT,'rollback'); END",
+        ] {
+            core.store.all(sql, &[]).await.expect("setup");
+        }
+        let pending = core.state.connect();
+        let resume = json!({"protocol":"scp/1","resume":token});
+        assert!(
+            core.dispatch(pending, "hello", resume.as_object().expect("params"))
+                .await
+                .is_err()
+        );
+        assert!(!core.connection(pending).expect("pending").bound());
+        let original = core.must_endpoint("a").await.expect("original");
+        assert_eq!(text(&original, "handle"), Some("tool"));
+        assert_eq!(integer(&original, "connections"), Some(0));
+        assert_eq!(
+            text(&original, "token_hash"),
+            Some(scp_broker::claims::hash(&token).as_str())
+        );
+        for sql in [
+            "SELECT * FROM aliases",
+            "SELECT id FROM audit WHERE event IN ('merge','resume')",
+            "SELECT id FROM obj_items WHERE agent IS NOT 'a'",
+        ] {
+            assert!(core.store.all(sql, &[]).await.expect("rollback").is_empty());
+        }
+        assert!(
+            scp_mcp::membership::read_session_marker(&dir.to_string_lossy(), "env:team").is_none()
+        );
+        core.store
+            .all("DROP TRIGGER fail_merge", &[])
+            .await
+            .expect("retry");
+        let merged = core
+            .dispatch(pending, "hello", resume.as_object().expect("params"))
+            .await
+            .expect("merge");
+        assert_eq!(merged["endpoint"]["id"], "b");
+        assert_eq!(merged["endpoint"]["address"], "local/coordinator");
+        assert_eq!(merged["endpoint"]["title"], "hook title");
+        let b = core.must_endpoint("b").await.expect("survivor");
+        assert_eq!(text(&b, "rules"), Some("{}"));
+        assert_eq!(text(&b, "harness_transcript"), Some("/trace"));
+        assert_eq!(text(&b, "parent_ep"), None);
+        assert_eq!(text(&b, "tree"), None);
+        for (child, parent, depth) in [("child", "b", 1), ("grand", "child", 2)] {
+            let row = core.must_endpoint(child).await.expect("descendant");
+            assert_eq!(text(&row, "parent_ep"), Some(parent));
+            assert_eq!(text(&row, "tree"), Some("b"));
+            assert_eq!(integer(&row, "depth"), Some(depth));
+        }
+        for sql in [
+            "SELECT id FROM endpoints WHERE id = 'a' AND handle = '_gone_a' AND token_hash IS NULL AND session_key IS NULL AND process IS NULL AND peek IS NULL AND parent_ep IS NULL",
+            "SELECT id FROM obj_items WHERE agent IS NOT 'a'",
+            "SELECT name FROM groups WHERE owner = 'b' AND tree = 'b'",
+            "SELECT endpoint FROM group_members WHERE endpoint = 'b'",
+            "SELECT issuer FROM grants WHERE issuer = 'b' AND under = 'b' AND used_by = 'child'",
+            "SELECT runner FROM spawn_via WHERE spawner = 'b' AND name = 'child' AND runner = 'first'",
+            "SELECT runner FROM spawn_via WHERE spawner = 'b' AND name = 'job' AND runner = 'second'",
+        ] {
+            assert_eq!(
+                core.store.all(sql, &[]).await.expect("transferred").len(),
+                1,
+                "{sql}"
+            );
+        }
+        drop(core);
+        drop(shared);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn aliases_only_route_mail() {
+    use scp_core::protocol::ErrorCode;
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    let (sender, _) = hello(&mut core, json!({"claim":{"handle":"sender"}})).await;
+    call(
+        &mut core,
+        sender,
+        "grant",
+        json!({"name":"tool","spawn":true}),
+    )
+    .await;
+    let (tool, merged) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(merged["endpoint"]["id"], "b");
+    assert!(core.lookup("tool").await.is_err());
+    let sent = call(
+        &mut core,
+        sender,
+        "send",
+        json!({"to":["tool","local/tool","me/tool","coordinator"],"body":"one"}),
+    )
+    .await;
+    assert_eq!(sent["deliveries"].as_array().expect("deliveries").len(), 1);
+    assert_eq!(sent["deliveries"][0]["address"], "local/coordinator");
+    let ask = call(
+        &mut core,
+        sender,
+        "ask",
+        json!({"to":"tool","body":"there?"}),
+    )
+    .await;
+    call(
+        &mut core,
+        tool,
+        "send",
+        json!({"kind":"reply","reply_to":ask["id"],"to":"sender","body":"yes"}),
+    )
+    .await;
+    assert_eq!(
+        call(&mut core, sender, "ask_wait", json!({"id":ask["id"]})).await["reply"]["body"]["text"],
+        "yes"
+    );
+    assert_eq!(
+        refuse_hello(&mut core, json!({"claim":{"handle":"tool","exact":true}})).await,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        refuse_hello(
+            &mut core,
+            json!({"transient":true,"claim":{"handle":"other"},"join":{"handle":"tool"}})
+        )
+        .await,
+        ErrorCode::InvalidParams
+    );
+    for (method, params) in [
+        ("rename", json!({"handle":"tool","take_over":true})),
+        ("grant", json!({"name":"tool"})),
+    ] {
+        assert_eq!(
+            core.dispatch(sender, method, params.as_object().expect("params"))
+                .await
+                .expect_err("reserved")
+                .data
+                .expect("error")
+                .code,
+            ErrorCode::InvalidParams
+        );
+    }
+    let (_, suffix) = hello(&mut core, json!({"claim":{"handle":"tool"}})).await;
+    assert_eq!(suffix["endpoint"]["address"], "local/tool-2");
+    call(&mut core, tool, "rename", json!({"handle":"new"})).await;
+    assert_eq!(
+        call(
+            &mut core,
+            sender,
+            "send",
+            json!({"to":"tool","body":"forward"})
+        )
+        .await["deliveries"][0]["address"],
+        "local/new"
+    );
+    core.store
+        .all(
+            "UPDATE endpoints SET session = NULL,session_key = NULL WHERE id = 'b'",
+            &[],
+        )
+        .await
+        .expect("release");
+    core.store.all("INSERT INTO endpoints (id,handle,kind,harness,process,session,hook_seen,named,created_at)
+        SELECT 'c','latest',kind,harness,process,'env:team',hook_seen,1,1 FROM endpoints WHERE id = 'b'",&[]).await.expect("next hook");
+    let (_, again) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(again["endpoint"]["id"], "c");
+    assert_eq!(
+        core.store
+            .all("SELECT handle FROM aliases WHERE endpoint = 'c'", &[])
+            .await
+            .expect("flattened")
+            .len(),
+        2
+    );
+    call(&mut core, tool, "rename", json!({"handle":"tool"})).await;
+    assert!(
+        core.store
+            .all("SELECT handle FROM aliases WHERE handle = 'tool'", &[])
+            .await
+            .expect("consumed")
+            .is_empty()
+    );
+    call(
+        &mut core,
+        tool,
+        "rules_set",
+        json!({"in":["tree:children"]}),
+    )
+    .await;
+    for name in ["tool", "new"] {
+        let params = json!({"to":name,"body":"hidden"});
+        assert!(
+            core.dispatch(sender, "send", params.as_object().expect("params"))
+                .await
+                .is_err()
+        );
+    }
+    call(&mut core, tool, "leave", json!({})).await;
+    assert!(
+        core.store
+            .all("SELECT handle FROM aliases", &[])
+            .await
+            .expect("released")
+            .is_empty()
+    );
+    let (_, free) = hello(&mut core, json!({"claim":{"handle":"new","exact":true}})).await;
+    assert_eq!(free["endpoint"]["address"], "local/new");
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}

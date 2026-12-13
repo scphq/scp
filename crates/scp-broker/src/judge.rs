@@ -140,7 +140,7 @@ impl Core {
             } else if value.starts_with("group:") || value == "tree:children" {
                 self.expand(sender, value, parent.as_ref()).await?
             } else {
-                let row = self.lookup(value).await?;
+                let row = self.mail_target(value).await?;
                 self.check_scope(sender, &row, value, parent.as_ref(), unverified)
                     .await?;
                 vec![row]

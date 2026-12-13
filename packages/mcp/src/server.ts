@@ -50,6 +50,7 @@ import {
   type PublishResult,
   type SendResult,
   type PeerView,
+  peerPresenceText,
   PREAMBLE,
   reachLines,
   receiptLines,
@@ -256,9 +257,10 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
   /** seqs this shim pushed, so a push whose confirm was lost is not pushed again */
   const channelPushed = new Set<number>()
   let channelLoop: Promise<void> | undefined
-  /** what the endpoint advertises once initialize said whether the client takes channel pushes; null advertises nothing */
-  let wake: Wake | null | undefined
-  let advertised: { client: RelayClient; via: Wake } | undefined
+  type Advertisement = { client: RelayClient; via: Wake }
+  let wake: Wake | undefined
+  let advertising: Advertisement | undefined
+  let advertised: Advertisement | undefined
   /** the connections a stopping broker refused a call over, each with the timer that closes it */
   const retiring = new Map<RelayClient, ReturnType<typeof setTimeout>>()
   /** the claim the shim acts as; undefined while a deferred shim waits for a tools/call */
@@ -351,13 +353,15 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         try {
           hello = await next.hello({
             resume: token,
+            ...(claim.session === undefined ? {} : { session: claim.session }),
+            ...(claim.process === undefined ? {} : { process: claim.process }),
             ...(instance === undefined ? {} : { instance }),
             ...(instance === undefined || claim.harness_session === undefined ? {} : { harness_session: claim.harness_session }),
             ...(claim.cwd === undefined ? {} : { cwd: claim.cwd }),
           })
         } catch (error) {
           if (!(error instanceof RelayError)) throw error
-          if (error.code === "superseded") throw error
+          if (error.code === "superseded" || brokerStopping(error)) throw error
         }
       }
       hello ??= await claimHello(next, claim)
@@ -382,31 +386,48 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       throw new Error("the relay MCP shim is stopping")
     }
     client = next
-    advertise()
+    void advertise()
     return next
   }
 
   /** tells the broker how a message wakes this session, once per connection and value, when both it and the client's capabilities are known */
-  function advertise() {
+  async function advertise() {
     if (!client || wake === undefined) return
-    const via = wake ?? "none"
-    if ((advertised?.client === client && advertised.via === via) || (via === "none" && !advertised)) return
-    advertised = { client, via }
-    client.request("wake", { via }).catch(() => {})
+    if (advertising?.client === client && advertising.via === wake) return
+    if (advertised?.client === client && advertised.via === wake) return
+    const attempt = { client, via: wake }
+    advertising = attempt
+    advertised = undefined
+    try {
+      await client.request("wake", { via: wake })
+      if (advertising === attempt && client === attempt.client && wake === attempt.via) advertised = attempt
+    } catch {
+      // The next call or heartbeat retries.
+    } finally {
+      if (advertising === attempt) advertising = undefined
+    }
   }
 
   function ensure(): Promise<RelayClient> {
     if (retired) return Promise.reject(new RelayError("superseded", retired))
-    if (client) return Promise.resolve(client)
+    if (client) {
+      void advertise()
+      return Promise.resolve(client)
+    }
     connecting ??= open().finally(() => (connecting = undefined))
     return connecting
   }
 
   /** a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call tried once more */
   async function call<T>(method: string, params: object = {}): Promise<T> {
+    const request = async (connection: RelayClient) => {
+      const result = await connection.request<T>(method, params)
+      if (method === "whoami" && connection === client) me = result as EndpointView
+      return result
+    }
     const first = await ensure()
     try {
-      return await first.request<T>(method, params)
+      return await request(first)
     } catch (error) {
       const refused = brokerStopping(error)
       if ((error instanceof RelayError && !refused) || stopped) throw error
@@ -422,7 +443,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
           retiring.set(first, timer)
         } else first.close()
       }
-      return (await ensure()).request<T>(method, params)
+      return request(await ensure())
     }
   }
 
@@ -464,6 +485,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
           )
         }
         const all = bool(args, "all") === true
+        await call("whoami")
         const { endpoints } = await call<{ endpoints: EndpointView[] }>("list", { all, historic: true })
         const listed = endpoints.filter((e) => e.kind === "agent")
         const { shown: agents, notes: hidden } = shownRows(listed, { all, historic: bool(args, "historic") === true })
@@ -722,7 +744,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
           [
             p.address,
             p.kind,
-            p.presence,
+            peerPresenceText(p),
             p.title ? `title ${quote(p.title)}` : "",
             p.status ? statusLine(p.status) : "",
             p.reason,
@@ -851,8 +873,9 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
               clientInfo.name.startsWith("claude")))
             ? options.sessionInbox
             : undefined
-        wake = options.channels && channelClient ? (options.wake ?? (clientInfo?.name === "pi" ? "pi" : "channels")) : inbox ? "claude-inbox" : null
-        advertise()
+        const via = options.channels && channelClient ? (options.wake ?? (clientInfo?.name === "pi" ? "pi" : "channels")) : inbox ? "claude-inbox" : "none"
+        if (via !== "none" || wake !== undefined) wake = via
+        void advertise()
         return respond({
           protocolVersion,
           capabilities: { tools: {}, ...(options.channels ? { experimental: { "claude/channel": {} } } : {}) },

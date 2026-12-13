@@ -22,6 +22,8 @@ export {
   type LinkPending,
   type Relinked,
   type Surface,
+  type SessionProbe,
+  type SessionPresence,
   type WakeJob,
 } from "./core"
 export * from "./protocol"
@@ -33,6 +35,7 @@ export {
   depthText,
   PREAMBLE,
   PREAMBLE_BRIEF,
+  peerPresenceText,
   presenceText,
   reachLines,
   receiptLines,

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BROKER_STOPPING, type Claim, CLI_NAME, LIMITS, OBJ_PARTS, PREAMBLE, RelayError, type Wake } from "@scp-dev/core"
+import { BROKER_STOPPING, type Claim, CLI_NAME, LIMITS, LOCAL_ADDRESSES, OBJ_PARTS, PREAMBLE, PROTOCOL, RelayError, type Wake } from "@scp-dev/core"
 import { type Broker, readSessionMarker, RelayClient, startBroker } from "@scp-dev/broker"
 import { createServer } from "node:net"
 import { type NativeSpec, type ServerMode, serverModes, startNative } from "./native-test"
@@ -670,6 +670,59 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     },
   )
 
+  test.skipIf(native)("resume forwards bound keys", async () => {
+    const keys = { session: "env:bound", process: `pid:${process.pid}:bound` }
+    const surface = { instance: "surface", harness_session: "harness-id" }
+    for (const mode of ["surface", "thread", "plain"]) {
+      const handle = `bound-${mode}`
+      const clients: RelayClient[] = []
+      const hellos: object[] = []
+      const connect = async () => {
+        const client = await RelayClient.connect(broker.socket)
+        clients.push(client)
+        const request = client.request.bind(client)
+        client.request = (async (method: string, params: object) => {
+          if (method === "hello") {
+            hellos.push(params)
+            if (hellos.length === 3) throw new RelayError("unauthorized", BROKER_STOPPING)
+            if (hellos.length === 4) throw new RelayError("superseded", "retired")
+          }
+          return request(method, params)
+        }) as RelayClient["request"]
+        return client
+      }
+      const thread = { handle, harness: "codex", session: "codex:thread", process: `pid:${process.pid}:thread` }
+      const s = shim(broker, {
+        handle,
+        connect,
+        claim: mode === "plain" ? {} : { ...keys, harness_session: surface.harness_session },
+        extra: mode === "surface" ? { instance: surface.instance } : mode === "thread" ? { deferClaim: true, threadClaim: () => thread } : { deferClaim: true },
+      })
+      try {
+        expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
+        clients[0]!.close()
+        expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
+        expect(hellos[1]).toEqual({
+          protocol: PROTOCOL,
+          capabilities: [LOCAL_ADDRESSES],
+          resume: expect.stringMatching(/^kre_/),
+          ...(mode === "thread" ? { session: thread.session, process: thread.process } : { cwd: "/work/proj" }),
+          ...(mode === "surface" ? { ...keys, ...surface } : {}),
+        })
+        clients[1]!.close()
+        expect(textOf(await s.call("relay_whoami"))).toContain(BROKER_STOPPING)
+        expect(hellos).toHaveLength(3)
+        expect(textOf(await s.call("relay_whoami"))).toStartWith("superseded: ")
+        expect(textOf(await s.call("relay_whoami"))).toStartWith("superseded: ")
+        expect(hellos.slice(2)).toEqual([hellos[1]!, hellos[1]!])
+        expect(clients).toHaveLength(4)
+      } finally {
+        s.close()
+        await s.done
+      }
+    }
+  })
+
   test.skipIf(native)("a call a stopping broker refuses is made again on a new connection, as after a dropped one", async () => {
     let connects = 0
     let refusals = 1
@@ -962,6 +1015,61 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     } finally {
       for (const s of [launched, pi, codex, deaf]) s.close()
       await Promise.all([launched.done, pi.done, codex.done, deaf.done])
+    }
+  })
+
+  test.skipIf(native)("wake retries and self follows a merge", async () => {
+    const clients: RelayClient[] = []
+    const wakes: object[] = []
+    const calls: string[] = []
+    const pending = Promise.withResolvers<void>()
+    const heartbeat = Promise.withResolvers<void>()
+    let merged = false
+    const survivor = { id: "survivor", address: "local/coordinator", kind: "agent", presence: "online", labels: {} }
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      clients.push(client)
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params: object) => {
+        calls.push(method)
+        if (method === "wake") {
+          wakes.push(params)
+          if (wakes.length === 1) throw new RelayError("unavailable", "try again")
+          if (wakes.length === 2) await pending.promise
+          return { changed: false }
+        }
+        if (method === "whoami" && wakes.length) heartbeat.resolve()
+        if (merged && method === "whoami") return survivor
+        if (merged && method === "list") return { endpoints: [survivor] }
+        if (merged && method === "peers") return { peers: [{ ...survivor, reason: "allowed", wake_note: "split", wake_on: "local/tool" }] }
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const s = shim(broker, { handle: "wake-retry", channels: true, connect, extra: { heartbeatMs: 250 } })
+    try {
+      await s.call("relay_whoami")
+      expect(wakes).toEqual([])
+      await s.request("initialize", { capabilities: { experimental: { "claude/channel": {} } } })
+      await heartbeat.promise
+      expect(calls.slice(-2)).toEqual(["wake", "whoami"])
+      await s.call("relay_whoami")
+      expect(wakes).toHaveLength(2)
+      clients[0]!.close()
+      await s.call("relay_whoami")
+      expect(wakes).toHaveLength(3)
+      pending.resolve()
+      merged = true
+      calls.length = 0
+      expect(textOf(await s.call("relay_list"))).toContain("local/coordinator (you)")
+      expect(calls[calls.indexOf("list") - 1]).toBe("whoami")
+      expect(textOf(await s.call("relay_whoami"))).toContain("address: local/coordinator")
+      expect(textOf(await s.call("relay_peers"))).toContain("online (turn, wake on local/tool)  allowed")
+      expect(wakes).toEqual([{ via: "channels" }, { via: "channels" }, { via: "channels" }])
+    } finally {
+      pending.resolve()
+      s.close()
+      await s.done
     }
   })
 

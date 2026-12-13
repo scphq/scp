@@ -10,7 +10,7 @@ use crate::world::caps_of;
 use scp_core::protocol::CLI_NAME;
 use scp_core::protocol::ErrorCode;
 use scp_core::protocol::{ScopeCap, ScopeDirection, ScopePreset};
-use scp_core::scope::{admits, has_scope, preset_lists};
+use scp_core::scope::{admits, has_scope, matches, preset_lists};
 use scp_mcp::membership::{SessionMarker, write_session_marker};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -124,6 +124,19 @@ impl Core {
                 ErrorCode::ScopeRefused,
                 "a spawned agent's name is set by its spawner",
             ));
+        }
+        if let Some(owner) = self.alias_target(handle).await? {
+            if owner != id {
+                return Err(RpcError::invalid_params(
+                    "handle is held by another endpoint",
+                ));
+            }
+            self.store
+                .all(
+                    "DELETE FROM aliases WHERE handle = ? AND endpoint = ?",
+                    &[opt(Some(handle)), opt(Some(id))],
+                )
+                .await?;
         }
         let mut retired = None;
         if let Some(held) = self.by_handle(handle).await? {
@@ -404,6 +417,26 @@ impl Core {
                 &[opt(Some(id)), opt(Some(retired))],
             )
             .await?;
+        self.transfer_references(held, id, retired).await?;
+        self.store
+            .all(
+                "DELETE FROM aliases WHERE endpoint = ?",
+                &[opt(Some(retired))],
+            )
+            .await?;
+        self.store.all("UPDATE endpoints SET handle = ?,session = NULL,session_key = NULL,token_hash = NULL,peek = NULL WHERE id = ?",&[opt(Some(&format!("{}{retired}", crate::world::GONE))),opt(Some(retired))]).await?;
+        Box::pin(self.obj_release(retired)).await?;
+        self.wake_done(retired, "retired").await?;
+        self.audit("take_over",Some(id),None,json!({"from":text(row,"handle"),"to":text(held,"handle"),"retired":retired,"children":children,"by":by})).await?;
+        Ok(retired.into())
+    }
+
+    async fn transfer_references(
+        &self,
+        held: &Row,
+        id: &str,
+        retired: &str,
+    ) -> Result<(), RpcError> {
         for column in ["issuer", "under", "used_by"] {
             self.store
                 .all(
@@ -434,11 +467,7 @@ impl Core {
             )
             .await?;
         self.store.all("UPDATE endpoints SET harness_session = ?,harness_transcript = ? WHERE id = ? AND harness_session IS NULL",&[opt(text(held,"harness_session")),opt(text(held,"harness_transcript")),opt(Some(id))]).await?;
-        self.store.all("UPDATE endpoints SET handle = ?,session = NULL,token_hash = NULL,peek = NULL WHERE id = ?",&[opt(Some(&format!("{}{retired}", crate::world::GONE))),opt(Some(retired))]).await?;
-        Box::pin(self.obj_release(retired)).await?;
-        self.wake_done(retired, "retired").await?;
-        self.audit("take_over",Some(id),None,json!({"from":text(row,"handle"),"to":text(held,"handle"),"retired":retired,"children":children,"by":by})).await?;
-        Ok(retired.into())
+        Ok(())
     }
     pub async fn retake(&mut self, row: &Row, held: &Row, human: bool) -> Result<String, RpcError> {
         if !human && text(row, "parent_ep").is_some() && self.default_of("rename") != Some("self") {
@@ -458,7 +487,7 @@ impl Core {
         Ok(retired)
     }
     pub async fn leave(
-        &self,
+        &mut self,
         conn: ConnectionId,
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
@@ -498,20 +527,39 @@ impl Core {
                 "a spawned worker stays joined while it runs",
             ));
         }
-        self.store.all("UPDATE endpoints SET session = NULL,token_hash = NULL,hook_seen = NULL,hook_ended = ?,wake = NULL,hold_ref = NULL WHERE id = ?",&[SqlValue::Int(now_ms()),opt(text(&target,"id"))]).await?;
-        self.wake_done(text(&target, "id").unwrap_or(""), "leave")
-            .await?;
-        self.audit(
-            "leave",
-            text(&target, "id"),
-            None,
-            json!({"handle":text(&target,"handle")}),
-        )
+        let id = text(&target, "id").ok_or_else(RpcError::internal)?;
+        crate::store::transaction(self.store.clone(), async {
+            self.store
+                .all("DELETE FROM aliases WHERE endpoint = ?", &[opt(Some(id))])
+                .await?;
+            self.store
+                .all(
+                    "UPDATE endpoints SET session = NULL,session_key = NULL,token_hash = NULL,
+                     hook_seen = NULL,hook_ended = ?,wake = NULL,hold_ref = NULL WHERE id = ?",
+                    &[SqlValue::Int(now_ms()), opt(Some(id))],
+                )
+                .await?;
+            self.wake_done(id, "leave").await?;
+            self.audit(
+                "leave",
+                Some(id),
+                None,
+                json!({"handle":text(&target,"handle")}),
+            )
+            .await
+        })
         .await?;
-        let left = self
-            .must_endpoint(text(&target, "id").unwrap_or(""))
-            .await?;
-        self.note_membership(&left, text(&target, "session"), false);
+        for connection in self.state.connections.values_mut() {
+            if connection.endpoint.as_deref() == Some(id) {
+                connection.session_hook = false;
+            }
+        }
+        let left = self.must_endpoint(id).await?;
+        self.note_membership(
+            &left,
+            text(&target, "session").or_else(|| text(&target, "session_key")),
+            false,
+        );
         self.view(&left).await
     }
     fn actor_detail(actor: &Actor, me: &Row) -> Value {
@@ -997,5 +1045,776 @@ impl Core {
             relinked.push(pair);
         }
         Ok(json!({"relinked":relinked}))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionCall {
+    Hook,
+    Claim,
+    Resume,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct SessionPair {
+    pub tool: String,
+    pub hook: String,
+    pub key: String,
+}
+
+impl SessionPair {
+    fn includes(&self, id: &str) -> bool {
+        self.tool == id || self.hook == id
+    }
+}
+
+/// Evidence a successful claim can overwrite before the final consistency check.
+pub(crate) struct SessionProof {
+    call: SessionCall,
+    process: String,
+    key: Option<String>,
+    reported: Option<String>,
+    before: Vec<Row>,
+    holders: Vec<String>,
+    selected: Option<SessionPair>,
+    pub(crate) direct: bool,
+}
+
+impl SessionProof {
+    pub(crate) fn with_claimed_row(mut self, row: &Row) -> Option<Self> {
+        if !session_agent(row) {
+            return None;
+        }
+        let process = text(row, "process");
+        if process != Some(self.process.as_str()) {
+            if self.call == SessionCall::Claim && process.is_some() {
+                return None;
+            }
+            // The process lookup missed this row before the claim overwrote its surface and keys.
+            self.before.push(row.clone());
+        }
+        Some(self)
+    }
+
+    pub(crate) fn tool_for(&self, hook: &str) -> Option<&Row> {
+        let pair = self.selected.as_ref().filter(|p| p.hook == hook)?;
+        self.before
+            .iter()
+            .find(|r| text(r, "id") == Some(pair.tool.as_str()))
+    }
+
+    pub(crate) fn hook_for_transfer(&self, tool: &str, key: &str) -> Option<&str> {
+        if self.call == SessionCall::Hook || self.direct {
+            return None;
+        }
+        let mut hooks = self.before.iter().filter(|row| {
+            text(row, "id") != Some(tool)
+                && text(row, "process") == Some(self.process.as_str())
+                && session_agent(row)
+                && !tool_holder(row)
+                && integer(row, "hook_seen").is_some()
+                && integer(row, "wakers").unwrap_or(0) == 0
+                && session_key(row) == Some(key)
+        });
+        let hook = text(hooks.next()?, "id")?;
+        hooks.next().is_none().then_some(hook)
+    }
+}
+
+pub(crate) fn session_key(row: &Row) -> Option<&str> {
+    text(row, "session")
+        .or_else(|| text(row, "session_key"))
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn tool_holder(row: &Row) -> bool {
+    text(row, "token_hash").is_some() || integer(row, "connections").unwrap_or(0) > 0
+}
+
+fn session_agent(row: &Row) -> bool {
+    Core::is_local_row(row)
+        && !crate::world::is_gone(row)
+        && text(row, "kind") == Some("agent")
+        && text(row, "harness") == Some("claude-code")
+        && !["session", "session_key"]
+            .iter()
+            .any(|k| text(row, k).is_some_and(|s| s.starts_with("sub:")))
+        && !["hibernate", "wake_ticket", "wake_tickets", "hold_ref"]
+            .iter()
+            .any(|k| text(row, k).is_some_and(|s| !s.is_empty()))
+}
+
+pub(crate) fn session_candidate(row: &Row) -> bool {
+    // The socket can outlive the session it explicitly left.
+    if integer(row, "hook_ended").is_some()
+        && integer(row, "hook_seen").is_none()
+        && text(row, "token_hash").is_none()
+        && session_key(row).is_none()
+    {
+        return false;
+    }
+    session_agent(row) && (session_key(row).is_some() || tool_holder(row))
+}
+
+fn conflicts(row: &Row, key: &str) -> bool {
+    ["session", "session_key"]
+        .iter()
+        .filter_map(|k| text(row, k))
+        .any(|k| !k.is_empty() && k != key)
+}
+
+fn consistent_sessions<'a>(
+    rows: impl IntoIterator<Item = &'a Row>,
+    surfaces: &'a crate::state::SurfaceSessions,
+    reported: Option<&'a str>,
+) -> bool {
+    let mut known = reported;
+    for row in rows {
+        let live = surfaces
+            .get(text(row, "id").unwrap_or_default())
+            .into_iter()
+            .flatten()
+            .map(String::as_str);
+        for id in [text(row, "harness_session"), text(row, "surface")]
+            .into_iter()
+            .flatten()
+            .chain(live)
+        {
+            if known.is_some_and(|h| h != id) {
+                return false;
+            }
+            known = Some(id);
+        }
+    }
+    true
+}
+
+pub(crate) fn session_pair(
+    cohort: &[&Row],
+    surfaces: &crate::state::SurfaceSessions,
+    owner: Option<&str>,
+    reported: Option<&str>,
+    before: &[Row],
+) -> Option<SessionPair> {
+    let &[first, second] = cohort else {
+        return None;
+    };
+    let (a, b) = match (tool_holder(first), tool_holder(second)) {
+        (true, false) => (first, second),
+        (false, true) => (second, first),
+        _ => return None,
+    };
+    let process = text(a, "process")?;
+    let key = session_key(b)?;
+    let tool = text(a, "id")?;
+    let hook = text(b, "id")?;
+    if tool == hook
+        || !crate::claims::process_key(process, true)
+        || text(b, "process") != Some(process)
+        || integer(b, "wakers").unwrap_or(0) != 0
+        || owner.map_or_else(|| integer(b, "hook_seen").is_none(), |id| id != hook)
+        || conflicts(a, key)
+        || conflicts(b, key)
+    {
+        return None;
+    }
+    let pair = SessionPair {
+        tool: tool.into(),
+        hook: hook.into(),
+        key: key.into(),
+    };
+    // The harness session id can change while both endpoints hold the same key.
+    let shared = [a, b].into_iter().all(|row| {
+        let prior = before
+            .iter()
+            .find(|old| text(old, "id") == text(row, "id"))
+            .unwrap_or(row);
+        session_key(prior) == Some(key)
+    });
+    if !shared {
+        let previous = before
+            .iter()
+            .filter(|row| pair.includes(text(row, "id").unwrap_or_default()));
+        if !consistent_sessions(previous.chain([a, b]), surfaces, reported) {
+            return None;
+        }
+    }
+    Some(pair)
+}
+
+pub(crate) struct SessionMerge {
+    pair: SessionPair,
+    offline: Vec<(ConnectionId, String)>,
+    pub row: Row,
+}
+
+impl Core {
+    async fn session_cohort(&self, process: &str) -> Result<Vec<Row>, RpcError> {
+        let mut rows = self.store.all("SELECT * FROM endpoints WHERE process = ? AND harness = 'claude-code' AND kind = 'agent' AND remote IS NULL", &[opt(Some(process))]).await?;
+        let mut counts = std::collections::HashMap::<&str, (i64, i64)>::new();
+        for c in self.state.connections.values() {
+            if c.counts_presence()
+                && let Some(id) = c.endpoint.as_deref()
+            {
+                counts.entry(id).or_default().0 += 1;
+            }
+            if let Some(id) = c.waker.as_deref() {
+                counts.entry(id).or_default().1 += 1;
+            }
+        }
+        for row in &mut rows {
+            let id = text(row, "id").ok_or_else(RpcError::internal)?;
+            let (connections, wakers) = counts.get(id).copied().unwrap_or_default();
+            row.insert("connections".into(), SqlValue::Int(connections));
+            row.insert("wakers".into(), SqlValue::Int(wakers));
+        }
+        Ok(rows)
+    }
+
+    async fn session_holders(&self, key: &str) -> Result<Vec<String>, RpcError> {
+        Ok(self.store.all(
+            "SELECT id FROM endpoints WHERE session = ? AND substr(handle,1,6) != '_gone_' AND substr(handle,1,5) != 'gone:'",
+            &[opt(Some(key))],
+        ).await?.iter().filter_map(|row| text(row,"id").map(str::to_owned)).collect())
+    }
+
+    pub(crate) async fn session_proof(
+        &self,
+        call: SessionCall,
+        process: Option<&str>,
+        key: Option<&str>,
+        reported: Option<&str>,
+    ) -> Result<Option<SessionProof>, RpcError> {
+        let Some(process) = process.filter(|p| crate::claims::process_key(p, true)) else {
+            return Ok(None);
+        };
+        if key.is_some_and(|k| k.starts_with("sub:")) {
+            return Ok(None);
+        }
+        let before = self.session_cohort(process).await?;
+        let cohort: Vec<_> = before.iter().filter(|r| session_candidate(r)).collect();
+        if cohort.len() > 2 {
+            return Ok(None);
+        }
+        let key = key.filter(|s| !s.is_empty());
+        let selected = if call == SessionCall::Claim && key.is_some() && cohort.len() == 2 {
+            session_pair(&cohort, &self.state.surface_sessions(), None, reported, &[])
+        } else {
+            None
+        };
+        let holders = match key {
+            Some(key) => self.session_holders(key).await?,
+            None => Vec::new(),
+        };
+        let mut selected = selected.filter(|pair| {
+            key == Some(pair.key.as_str()) && holders.iter().all(|id| pair.includes(id))
+        });
+        if let Some(pair) = &selected
+            && self.merge_graph(pair).await?.is_none()
+        {
+            selected = None;
+        }
+        Ok(Some(SessionProof {
+            call,
+            process: process.into(),
+            key: key.map(str::to_owned),
+            reported: reported.map(str::to_owned),
+            before,
+            holders,
+            selected,
+            direct: false,
+        }))
+    }
+
+    pub(crate) async fn reconcile(
+        &self,
+        proof: SessionProof,
+        trigger: &mut Row,
+    ) -> Result<Option<SessionMerge>, RpcError> {
+        let id = text(trigger, "id").ok_or_else(RpcError::internal)?;
+        if text(trigger, "process") != Some(proof.process.as_str()) || !session_agent(trigger) {
+            return Ok(None);
+        }
+        let mut rows = self.session_cohort(&proof.process).await?;
+        // The connecting claim can be the hook endpoint's only tool connection.
+        let direct = proof.direct;
+        if proof.call != SessionCall::Hook {
+            let Some(current) = rows.iter_mut().find(|r| text(r, "id") == Some(id)) else {
+                return Ok(None);
+            };
+            let connections = integer(current, "connections").unwrap_or(0);
+            if direct {
+                if connections != 0
+                    || text(current, "token_hash").is_none()
+                    || proof.selected.as_ref().is_none_or(|p| p.hook != id)
+                {
+                    return Ok(None);
+                }
+                current.insert("token_hash".into(), SqlValue::Null);
+            } else {
+                current.insert("connections".into(), SqlValue::Int(connections + 1));
+            }
+        }
+        let cohort: Vec<_> = rows.iter().filter(|r| session_candidate(r)).collect();
+        let surfaces = self.state.surface_sessions();
+        let hook = (proof.call == SessionCall::Hook).then_some(id);
+        let Some(pair) = session_pair(
+            &cohort,
+            &surfaces,
+            hook,
+            proof.reported.as_deref(),
+            &proof.before,
+        ) else {
+            return Ok(None);
+        };
+        if !pair.includes(id)
+            || (proof.call != SessionCall::Hook && !direct && pair.tool != id)
+            || proof.key.as_ref().is_some_and(|key| *key != pair.key)
+            || proof.selected.as_ref().is_some_and(|p| p != &pair)
+            || proof.holders.iter().any(|other| !pair.includes(other))
+            || self
+                .session_holders(&pair.key)
+                .await?
+                .iter()
+                .any(|other| !pair.includes(other))
+        {
+            return Ok(None);
+        }
+        for old in &proof.before {
+            if pair.includes(text(old, "id").unwrap_or_default()) {
+                if !session_agent(old)
+                    || conflicts(old, &pair.key)
+                    || (text(old, "id") == Some(pair.hook.as_str())
+                        && (tool_holder(old) || integer(old, "wakers").unwrap_or(0) > 0))
+                {
+                    return Ok(None);
+                }
+            } else if session_candidate(old) {
+                return Ok(None);
+            }
+        }
+        let a = self.must_endpoint(&pair.tool).await?;
+        let b = self.must_endpoint(&pair.hook).await?;
+        let Some((graph, world)) = self.merge_graph(&pair).await? else {
+            // Only a live binding routes the next hook back to its endpoint.
+            if pair.tool == id
+                && text(&a, "session") == Some(pair.key.as_str())
+                && text(&b, "session").is_none()
+                && !proof.before.iter().any(|row| {
+                    text(row, "id") == Some(id) && text(row, "session") == Some(pair.key.as_str())
+                })
+            {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET session = CASE WHEN id = ? THEN ? END WHERE id IN (?, ?)",
+                        &[opt(Some(&pair.hook)), opt(Some(&pair.key)), opt(Some(id)), opt(Some(&pair.hook))],
+                    )
+                    .await?;
+                trigger.insert("session".into(), SqlValue::Null);
+            }
+            return Ok(None);
+        };
+        let mut offline = Vec::new();
+        for c in self.state.connections.values().filter(|c| c.watching) {
+            if self
+                .viewer_of(c.id)
+                .is_none_or(|v| world.visible_row(&v, &pair.tool))
+            {
+                offline.push((c.id, address(&a)));
+            }
+        }
+        drop(world);
+        let winner: &Row = if proof.call == SessionCall::Claim {
+            trigger
+        } else {
+            &a
+        };
+        self.merge_session(
+            &pair,
+            &a,
+            &b,
+            winner,
+            graph,
+            proof.call != SessionCall::Hook,
+        )
+        .await?;
+        let row = self.must_endpoint(&pair.hook).await?;
+        Ok(Some(SessionMerge { pair, offline, row }))
+    }
+
+    pub(crate) fn apply_merge(&mut self, merged: &SessionMerge) {
+        let pair = &merged.pair;
+        self.state
+            .rebind(&pair.tool, &pair.hook, address(&merged.row));
+        for (conn, from) in &merged.offline {
+            let event = json!({"type":"presence","endpoint":from,"presence":"offline"});
+            self.state
+                .notify_watcher(*conn, event, crate::core::timestamp(now_ms()));
+        }
+        self.note_membership(&merged.row, Some(&pair.key), true);
+        self.bridge_resync();
+    }
+
+    pub(crate) async fn report_merge(&mut self, id: &str) -> Result<(), RpcError> {
+        self.presence_moved(id, true, true).await?;
+        for sub in self.subagents_of(id).await? {
+            self.presence_moved(&sub, true, false).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct MergeGraph {
+    compatible: bool,
+    detach: bool,
+    root: String,
+    depth: i64,
+    descendants: Vec<(String, i64)>,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionTree {
+    children: std::collections::HashMap<String, Vec<String>>,
+    parents: std::collections::HashMap<String, Vec<String>>,
+    aliases: HashSet<String>,
+    selectors: Vec<String>,
+}
+
+fn compatible_rules(tool: &Row, hook: &Row) -> bool {
+    let (Some(left), Some(right)) = (text(tool, "rules"), text(hook, "rules")) else {
+        return true;
+    };
+    left == right
+        || matches!(
+            (serde_json::from_str::<Value>(left), serde_json::from_str::<Value>(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
+impl SessionTree {
+    pub(crate) fn project(
+        &self,
+        world: &crate::world::World,
+        pair: &SessionPair,
+    ) -> Option<MergeGraph> {
+        let (old, id) = (pair.tool.as_str(), pair.hook.as_str());
+        let a = world.row(old)?;
+        let b = world.row(id)?;
+        if self.aliases.contains(text(a, "handle")?) {
+            return None;
+        }
+        let mut path = HashSet::new();
+        let mut next = text(b, "parent_ep");
+        let mut root = id;
+        let mut detach = false;
+        let mut depth = 0;
+        while let Some(parent) = next {
+            if parent == id || !path.insert(parent) {
+                return None;
+            }
+            if parent == old {
+                detach = true;
+                root = id;
+                depth = 0;
+            } else {
+                root = parent;
+                depth += 1;
+            }
+            next = text(world.row(parent)?, "parent_ep");
+        }
+        let place = if detach { a } else { b };
+        let fits = |child: &str, parent: Option<&str>| {
+            self.parents
+                .get(child)
+                .into_iter()
+                .flatten()
+                .all(|under| Some(if under == old { id } else { under.as_str() }) == parent)
+        };
+        let parent = text(place, "parent_ep");
+        let different = text(a, "caps") != text(b, "caps");
+        if depth > 32
+            || !fits(old, parent)
+            || !fits(id, parent)
+            || (self.parents.contains_key(old) && different && !caps_of(a).caps.is_empty())
+        {
+            return None;
+        }
+        if world.defaults.child_default == "inherit" {
+            let inherited = |ep: &str| {
+                world
+                    .node_of(ep)
+                    .is_some_and(|node| node.caps.caps.iter().any(|cap| cap.by == "inherited"))
+            };
+            let moved = self
+                .children
+                .get(old)
+                .is_some_and(|children| children.iter().any(|child| child != id));
+            if (text(a, "parent_ep") != parent && inherited(old)) || (detach && inherited(id)) {
+                return None;
+            }
+            if moved {
+                let from = world.node_of(old)?;
+                let limited = !from.caps.caps.is_empty()
+                    || !from.policy.is_empty()
+                    || from
+                        .groups
+                        .iter()
+                        .any(|g| g.r#in.is_some() || g.out.is_some());
+                if different && limited {
+                    return None;
+                }
+            }
+        }
+        let mut descendants = Vec::new();
+        let mut pending = vec![(id, depth)];
+        let mut visited = HashSet::new();
+        while let Some((parent, level)) = pending.pop() {
+            if !visited.insert(parent) || level > 32 {
+                return None;
+            }
+            if parent != id {
+                descendants.push((parent.to_owned(), level));
+            }
+            for source in [Some(parent), (parent == id).then_some(old)]
+                .into_iter()
+                .flatten()
+            {
+                for child in self.children.get(source).into_iter().flatten() {
+                    if child == old || (detach && child == id) {
+                        continue;
+                    }
+                    if !fits(child, Some(parent)) {
+                        return None;
+                    }
+                    pending.push((child.as_str(), level + 1));
+                }
+            }
+        }
+        // Different rules prevent a merge but leave a recognizable split for discovery.
+        let tool = world.subject(old)?;
+        let hook = world.subject(id)?;
+        let bound = |name: &str| world.bound(name);
+        let compatible = compatible_rules(a, b)
+            && self.selectors.iter().all(|sel| {
+                matches(sel, tool, None, Some(&bound)) == matches(sel, hook, None, Some(&bound))
+            });
+        Some(MergeGraph {
+            compatible,
+            detach,
+            root: root.into(),
+            depth,
+            descendants,
+        })
+    }
+}
+
+impl Core {
+    pub(crate) async fn session_tree(
+        &self,
+        world: &crate::world::World,
+    ) -> Result<SessionTree, RpcError> {
+        let mut tree = SessionTree {
+            selectors: world
+                .policy
+                .as_ref()
+                .map(crate::policy::session_selectors)
+                .unwrap_or_default(),
+            ..SessionTree::default()
+        };
+        for row in world.agents() {
+            if let (Some(parent), Some(id)) = (text(row, "parent_ep"), text(row, "id")) {
+                tree.children
+                    .entry(parent.into())
+                    .or_default()
+                    .push(id.into());
+            }
+        }
+        for row in self
+            .store
+            .all(
+                "SELECT used_by,under FROM grants WHERE used_by IS NOT NULL",
+                &[],
+            )
+            .await?
+        {
+            if let (Some(id), Some(parent)) = (text(&row, "used_by"), text(&row, "under")) {
+                tree.parents
+                    .entry(id.into())
+                    .or_default()
+                    .push(parent.into());
+            }
+        }
+        for row in self.store.all("SELECT handle FROM aliases", &[]).await? {
+            if let Some(name) = text(&row, "handle") {
+                tree.aliases.insert(name.into());
+            }
+        }
+        Ok(tree)
+    }
+
+    async fn merge_graph(
+        &self,
+        pair: &SessionPair,
+    ) -> Result<Option<(MergeGraph, crate::world::World)>, RpcError> {
+        let world = self.world().await?;
+        Ok(self
+            .session_tree(&world)
+            .await?
+            .project(&world, pair)
+            .filter(|graph| graph.compatible)
+            .map(|graph| (graph, world)))
+    }
+
+    async fn merge_session(
+        &self,
+        pair: &SessionPair,
+        a: &Row,
+        b: &Row,
+        winner: &Row,
+        graph: MergeGraph,
+        connecting: bool,
+    ) -> Result<(), RpcError> {
+        let (old, id) = (pair.tool.as_str(), pair.hook.as_str());
+        let handle = text(a, "handle").ok_or_else(RpcError::internal)?;
+        let redirect = [opt(Some(id)), opt(Some(old))];
+        let connections = self
+            .state
+            .connections
+            .values()
+            .filter(|c| {
+                c.counts_presence() && c.endpoint.as_deref().is_some_and(|ep| pair.includes(ep))
+            })
+            .count() as i64
+            + i64::from(connecting);
+        let wakers = self
+            .state
+            .connections
+            .values()
+            .filter(|c| c.waker.as_deref().is_some_and(|ep| pair.includes(ep)))
+            .count() as i64;
+
+        self.store
+            .all(
+                "UPDATE aliases SET endpoint = ? WHERE endpoint = ?",
+                &redirect,
+            )
+            .await?;
+        self.store
+            .all(
+                "INSERT INTO aliases (handle,endpoint,created_at) VALUES (?,?,?)",
+                &[opt(Some(handle)), opt(Some(id)), SqlValue::Int(now_ms())],
+            )
+            .await?;
+        Box::pin(self.obj_release(old)).await?;
+        self.wake_done(old, "retired").await?;
+        self.store
+            .all(
+                "DELETE FROM peek_turns WHERE endpoint = ?",
+                &[opt(Some(old))],
+            )
+            .await?;
+        if graph.detach {
+            self.store.all("UPDATE endpoints SET parent_ep = ?,parent_addr = ?,linked = ?,link_under = ? WHERE id = ?", &[
+                opt(text(a,"parent_ep")),opt(text(a,"parent_addr")), integer(a,"linked").map_or(SqlValue::Null,SqlValue::Int),
+                opt(text(a,"link_under")),opt(Some(id))
+            ]).await?;
+        }
+        self.store
+            .all(
+                "UPDATE endpoints SET parent_ep = ? WHERE parent_ep = ?",
+                &redirect,
+            )
+            .await?;
+        self.store
+            .all(
+                "UPDATE endpoints SET tree = ?,depth = ? WHERE id = ?",
+                &[
+                    opt((graph.depth != 0).then_some(graph.root.as_str())),
+                    SqlValue::Int(graph.depth),
+                    opt(Some(id)),
+                ],
+            )
+            .await?;
+        for (child, depth) in graph.descendants {
+            self.store
+                .all(
+                    "UPDATE endpoints SET tree = ?,depth = ? WHERE id = ?",
+                    &[
+                        opt(Some(&graph.root)),
+                        SqlValue::Int(depth),
+                        opt(Some(&child)),
+                    ],
+                )
+                .await?;
+        }
+        self.merge_mail(old, id).await?;
+        self.transfer_references(a, id, old).await?;
+        self.store
+            .all("UPDATE topics SET owner = ? WHERE owner = ?", &redirect)
+            .await?;
+        for (table, columns) in [
+            ("topic_members", "publish,added_by,at"),
+            ("topic_subs", "cursor,muted,at"),
+        ] {
+            self.store
+                .all(
+                    &format!(
+                        "INSERT OR IGNORE INTO {table} (topic,endpoint,{columns})
+                        SELECT topic,?,{columns} FROM {table} WHERE endpoint = ?"
+                    ),
+                    &redirect,
+                )
+                .await?;
+            self.store
+                .all(
+                    &format!("DELETE FROM {table} WHERE endpoint = ?"),
+                    &[opt(Some(old))],
+                )
+                .await?;
+        }
+        self.store
+            .all(
+                "UPDATE groups SET tree = ? WHERE tree = ?",
+                &[opt(Some(&graph.root)), opt(Some(old))],
+            )
+            .await?;
+        self.store.all("UPDATE endpoints SET handle = ?,token_hash = NULL,session = NULL,session_key = NULL,process = NULL,
+            surface = NULL,hook_seen = NULL,wake = NULL,waker_left = NULL,peek = NULL,connections = 0,wakers = 0,
+            parent_ep = NULL,parent_addr = NULL,linked = NULL,link_under = NULL,tree = NULL,depth = 0 WHERE id = ?",
+            &[opt(Some(&format!("{}{old}",crate::world::GONE))), opt(Some(old))]
+        ).await?;
+        self.store
+            .all(
+                "UPDATE endpoints SET token_hash = ?,surface = ?,session = ?,session_key = ?,
+                 wake = ?,waker_left = ?,connections = ?,wakers = ?,rules = COALESCE(rules,?),
+                 title = COALESCE(title,?),title_auto = CASE WHEN title IS NULL THEN ? ELSE title_auto END,
+                 status_state = COALESCE(status_state,?),status_note = CASE WHEN status_state IS NULL THEN ? ELSE status_note END,
+                 peek = COALESCE(peek,?) WHERE id = ?",
+                &[
+                    opt(text(winner, "token_hash")),
+                    opt(text(winner, "surface")),
+                    opt(Some(&pair.key)),
+                    opt(Some(&pair.key)),
+                    opt(text(a, "wake")),
+                    integer(a, "waker_left").map_or(SqlValue::Null, SqlValue::Int),
+                    SqlValue::Int(connections),
+                    SqlValue::Int(wakers),
+                    opt(text(a, "rules")),
+                    opt(text(a, "title")),
+                    opt(text(a, "title_auto")),
+                    opt(text(a, "status_state")),
+                    opt(text(a, "status_note")),
+                    opt(text(a, "peek")),
+                    opt(Some(id)),
+                ],
+            )
+            .await?;
+        self.audit(
+            "merge",
+            Some(id),
+            None,
+            json!({"from":address(a),"to":address(b),"reason":"session"}),
+        )
+        .await
     }
 }
