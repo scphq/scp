@@ -14,7 +14,8 @@ use crate::proto::RpcError;
 use crate::store::SqlValue;
 use crate::views::address;
 use crate::wake::{
-    ConfigFile, WakerConfig, audit_error, exec, hook_command, short_hostname, whole_seconds,
+    ConfigFile, WakeOutcome, WakerConfig, audit_error, exec, hook_command, short_hostname,
+    whole_seconds,
 };
 
 const AFTER_DEFAULT_S: u64 = 300;
@@ -173,21 +174,27 @@ impl Core {
     pub async fn notice_result(
         &mut self,
         job: &NoticeJob,
-        outcome: Option<(bool, Option<i32>, Option<String>, i64)>,
+        outcome: Option<WakeOutcome>,
         now: i64,
     ) -> Result<(), RpcError> {
         self.notifiers
             .running
             .remove(&(job.decision.clone(), job.notifier.clone()));
-        let Some((ok, code, error, ms)) = outcome else {
+        let Some(outcome) = outcome else {
             return Ok(());
         };
+        let ok = outcome.ok;
         let mut detail = json!({"notifier": job.notifier, "decision": job.decision, "ok": ok});
-        if let Some(code) = code {
+        if let Some(code) = outcome.code {
             detail["code"] = json!(code);
         }
-        detail["ms"] = json!(ms.max(0));
-        if let Some(error) = error.as_deref().map(audit_error).filter(|e| !e.is_empty()) {
+        detail["ms"] = json!(outcome.ms.max(0));
+        if let Some(error) = outcome
+            .error
+            .as_deref()
+            .map(audit_error)
+            .filter(|e| !e.is_empty())
+        {
             detail["error"] = json!(error);
         }
         self.audit("notify", None, Some(&job.decision), detail)
@@ -254,7 +261,13 @@ pub async fn run(core: SharedCore, job: NoticeJob, now: i64) {
         Ok(Some((event, dir))) => {
             let started = now_ms();
             let result = exec(&job.config.hook, format!("{event}\n"), child_env(&dir)).await;
-            Some((result.ok, result.code, result.error, now_ms() - started))
+            Some(WakeOutcome {
+                ok: result.ok,
+                code: result.code,
+                error: result.error,
+                ms: now_ms() - started,
+                ..WakeOutcome::default()
+            })
         }
         Ok(None) => None,
         Err(error) => {

@@ -60,7 +60,7 @@ fn bot_token(token: &str) -> bool {
 
 /// the bot token and chat id: `$SCP_TELEGRAM_BOT_TOKEN` and `$SCP_TELEGRAM_CHAT_ID`, else `bot_token` and `chat_id` of telegram.json
 /// in the config directory, which no one but its owner may read or write
-pub fn credentials(env: &Env) -> Result<(String, String), Fail> {
+fn credentials(env: &Env) -> Result<(String, String), Fail> {
     let var = |key: &str| {
         env.get(key)
             .map(|v| v.trim().to_owned())
@@ -130,7 +130,7 @@ fn waited(seconds: i64) -> String {
 }
 
 /// the plain text sent: who asks, how long it waited, the question and its options, and where it is answered
-pub fn message(event: &Value) -> String {
+fn message(event: &Value) -> String {
     let field = |key: &str| event[key].as_str().unwrap_or("");
     let machine = match field("machine") {
         "" => String::new(),
@@ -176,7 +176,7 @@ fn hide(text: &str, token: &str) -> String {
 }
 
 /// posts `text` to `chat` through `base`; a failure names the HTTP status and Telegram's description, never the token
-pub async fn send(base: &str, token: &str, chat: &str, text: &str) -> Done {
+async fn send(base: &str, token: &str, chat: &str, text: &str) -> Done {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(REQUEST_S))

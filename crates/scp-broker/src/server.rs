@@ -281,8 +281,8 @@ impl Broker {
     }
 }
 
-/// The broker's timed passes: due wakes and notifiers, the judge sweep and retention. They take the core lock off the accept loop, so a busy core
-/// never keeps a connection waiting in the listen backlog.
+/// The broker's timed passes: due wakes and notifiers, the judge sweep and retention. They take the core lock off the accept loop, so a
+/// busy core never keeps a connection waiting in the listen backlog.
 async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
     let mut sweeper = tokio::time::interval(SWEEP_INTERVAL);
     sweeper.tick().await;
