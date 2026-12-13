@@ -2749,8 +2749,9 @@ async fn malformed_bridge_spend_and_host_records_do_not_interrupt_resume() {
     seed_host_job(&core, "obj_idem_store", json!({"caller":"a"})).await;
     for sql in [
         r#"UPDATE obj_host_jobs SET payload = '{"caller":"a"' WHERE kind = 'obj_idem_store'"#,
-        "CREATE TABLE obj_bridge_grants (worker TEXT, spend TEXT)",
-        r#"INSERT INTO obj_bridge_grants VALUES ('worker', '{"granter":"a"')"#,
+        r#"INSERT INTO obj_bridge_grants (op_id, worker, holder, target, spend, next_at, expires_at)
+           VALUES ('g_8000000000000_0123456789abcdef0123456789abcdef', 'worker', 'holder', 'target',
+                   '{"granter":"a"', 8000000000000, 8000086400000)"#,
         "CREATE TABLE obj_host_sends (caller TEXT NOT NULL, key TEXT NOT NULL,
          value TEXT NOT NULL, PRIMARY KEY (caller, key))",
         r#"INSERT INTO obj_host_sends VALUES ('a', 'key', '{"expires":9000000000000')"#,
