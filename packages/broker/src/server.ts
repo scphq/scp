@@ -1656,8 +1656,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
         const asked: SendParams = { ...(params as unknown as SendParams), ...(attachments ? { attachments } : {}) }
         if (method === "ask") asked.kind = "request"
-        const send = core.decided(me, asked)
-        const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
+        const { params: send, decided } = core.decided(me, asked)
+        const origin = {
+          ...(s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }),
+          ...(decided ? { decided } : {}),
+        }
         const result = await judge.send(me, send, origin, deliver)
         if (method === "send" || result.held || result.queued) return result
         return awaitReply(s, result.id, waitSeconds(params.wait_s), result)

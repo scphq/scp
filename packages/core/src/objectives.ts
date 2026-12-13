@@ -6257,7 +6257,7 @@ function replaceShortId(text: string, id: string, by: string): string {
 const ILL_FORMED = /\0|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 
 /** whether every string in a value, keys too, is free of U+0000 and unpaired surrogates */
-function wellFormed(v: unknown): boolean {
+export function wellFormed(v: unknown): boolean {
   if (typeof v === "string") return !ILL_FORMED.test(v)
   if (Array.isArray(v)) return v.every(wellFormed)
   if (isObj(v)) return Object.entries(v).every(([k, x]) => !ILL_FORMED.test(k) && wellFormed(x))

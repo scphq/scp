@@ -1071,6 +1071,9 @@ export function startBridge(options: BridgeOptions): Bridge {
     const sent: SendParams = { ...params, to: targets.map((to) => core.route(to)!) }
     delete (sent as { wait_s?: unknown }).wait_s
     delete sent.attachments
+    // decisions stay on one broker, even in a forward queued before they existed
+    delete sent.decision
+    delete sent.choice
     return sent
   }
 

@@ -158,15 +158,15 @@ describe("decisions", () => {
       id: "msg_abcdef123456",
       kind: "request",
       from: { ...base.from, address: "local/a" },
-      body: { text: "Pick\n\nOptions:\n- a: A", mime: "text/markdown" },
+      body: { text: "Pick\n\nOptions:\n- [a] A", mime: "text/markdown" },
       decision: { type: "plan", title: "Pick", options: [{ id: "a", label: "A" }] },
     }
     expect(wrapMessage(asked)).toBe(
-      '<relay-message from="local/a" harness="claude-code" auth="local-uid" kind="request" decision="plan" class="public" id="msg_abcdef123456" short="123456" thread="thr_1" seq="7">\nPick\n\nOptions:\n- a: A\n</relay-message>\n[the sender asked a question (relay_reply if you answer)]',
+      '<relay-message from="local/a" harness="claude-code" auth="local-uid" kind="request" decision="plan" class="public" id="msg_abcdef123456" short="123456" thread="thr_1" seq="7">\nPick\n\nOptions:\n- [a] A\n</relay-message>\n[the sender asked a question (relay_reply if you answer)]',
     )
     const { decision: _, ...rest } = asked
-    expect(wrapMessage({ ...rest, kind: "reply", reply_to: "msg_x", choice: "a", body: { text: "a: A", mime: "text/markdown" } })).toBe(
-      '<relay-message from="local/a" harness="claude-code" auth="local-uid" kind="reply" choice="a" class="public" id="msg_abcdef123456" short="123456" thread="thr_1" reply_to="msg_x" seq="7">\na: A\n</relay-message>\n[for your information; reply only if useful]',
+    expect(wrapMessage({ ...rest, kind: "reply", reply_to: "msg_x", choice: "a", body: { text: "[a] A", mime: "text/markdown" } })).toBe(
+      '<relay-message from="local/a" harness="claude-code" auth="local-uid" kind="reply" choice="a" class="public" id="msg_abcdef123456" short="123456" thread="thr_1" reply_to="msg_x" seq="7">\n[a] A\n</relay-message>\n[for your information; reply only if useful]',
     )
   })
 })

@@ -760,6 +760,15 @@ export interface Decision {
   refs?: string[]
 }
 
+/** a decision as a sender writes it: `type` optional, `null` as absent; the broker cleans it into a {@link Decision} */
+export interface DecisionInput {
+  type?: string | null
+  title: string
+  context?: string | null
+  options: { id: string; label: string; effect?: string | null; recommended?: boolean | null }[]
+  refs?: string[] | null
+}
+
 /** a message in a thread the caller sent or got a message in, as `message` with `member` finds it: enough to reply to it, never its body */
 export type ThreadMessage = Pick<Envelope, "id" | "thread" | "kind" | "created_at"> & { from: Pick<Envelope["from"], "address" | "endpoint"> }
 
@@ -791,7 +800,8 @@ export interface StopWaitResult {
 
 export interface SendParams {
   to: string | string[]
-  body: string
+  /** absent with a decision and optional with a choice: the broker writes those bodies */
+  body?: string
   kind?: MessageKind
   thread?: string
   reply_to?: string
@@ -805,9 +815,9 @@ export interface SendParams {
   /** refuse `not_live`, queueing nothing, when an agent recipient has no live session */
   live?: boolean
   /** a request to the local human only: the broker writes the body from it */
-  decision?: Decision
+  decision?: DecisionInput | null
   /** a reply to a decision only: the option it picks */
-  choice?: string
+  choice?: string | null
 }
 
 /** what ask and ask_wait answer: the reply; or pending, with `ended` once every recipient present at the send went offline without replying; or expired */

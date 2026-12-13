@@ -1588,9 +1588,6 @@ export class RelayHub {
         noTopic(params.to)
         const send = { ...(params as unknown as SendParams) }
         delete (send as Params).wait_s
-        // a hub serves no decisions and ignores their members
-        delete send.decision
-        delete send.choice
         if (method === "ask") send.kind = "request"
         const origin = conn.tty === undefined ? {} : { tty: conn.tty }
         const gate = this.judgeGate()
@@ -2122,7 +2119,7 @@ export class RelayHub {
           machine: sender.machine,
           harness: sender.harness,
         },
-        body: send.body,
+        body: send.body ?? "",
         kind: send.kind ?? "message",
         thread: result.thread,
         hop: result.hop,
