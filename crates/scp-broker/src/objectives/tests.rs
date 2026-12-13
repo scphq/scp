@@ -2558,8 +2558,17 @@ async fn chat_registry(store: Arc<dyn Storage>, dir: PathBuf) {
         .unwrap();
     let key = hub_chat("chat_fullabcdef");
     let hint = format!("hubchat:{}", key.chat);
-    assert!(core.reserve_chat(&key, "chat-abcdef", "ep_a").await.unwrap());
-    assert!(!core.reserve_chat(&key, "chat-abcdef", "ep_b").await.unwrap());
+    assert!(
+        core.reserve_chat(&key, "chat-abcdef", "ep_a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !core
+            .reserve_chat(&key, "chat-abcdef", "ep_b")
+            .await
+            .unwrap()
+    );
     let rows = core
         .store
         .all("SELECT * FROM broker_chat_launches", &[])
@@ -2595,14 +2604,23 @@ async fn chat_registry(store: Arc<dyn Storage>, dir: PathBuf) {
     );
     assert!(core.bind_chat(&key, "ep_bound").await.is_err());
     core.sweep_chat_markers(at + 86_399_999).await;
-    assert!(!core.reserve_chat(&key, "chat-abcdef", "ep_a").await.unwrap());
+    assert!(
+        !core
+            .reserve_chat(&key, "chat-abcdef", "ep_a")
+            .await
+            .unwrap()
+    );
     assert_eq!(
         core.obj_state(&hint, None).await.unwrap().as_deref(),
         Some("1")
     );
     core.sweep_chat_markers(at + 86_400_000).await;
     assert!(core.obj_state(&hint, None).await.unwrap().is_none());
-    assert!(core.reserve_chat(&key, "chat-abcdef", "ep_a").await.unwrap());
+    assert!(
+        core.reserve_chat(&key, "chat-abcdef", "ep_a")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2630,7 +2648,9 @@ async fn a_failed_stop_stays_fenced_before_provider_routing_and_retries_the_firs
     let conn = core.state.connect();
     core.state
         .bind(conn, None, crate::state::Mode::Human { tty: true });
-    core.reserve_chat(&key, "chat-abcdef", "ep_a").await.unwrap();
+    core.reserve_chat(&key, "chat-abcdef", "ep_a")
+        .await
+        .unwrap();
     let at = crate::core::now_ms();
     store.arm(Some("UPDATE broker_chat_launches"));
     core.stop_hub_chat(&key, at).await;

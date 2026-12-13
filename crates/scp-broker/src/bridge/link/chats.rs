@@ -25,9 +25,15 @@ impl Bridge {
         generation: u64,
         request: Value,
     ) -> Result<Value, RpcError> {
-        self.request_until("obj_forward", request, None, Duration::ZERO, Some(generation))
-            .await
-            .map_err(|failure| failure.error)
+        self.request_until(
+            "obj_forward",
+            request,
+            None,
+            Duration::ZERO,
+            Some(generation),
+        )
+        .await
+        .map_err(|failure| failure.error)
     }
 
     async fn sync_batch(
@@ -70,7 +76,9 @@ impl Bridge {
         for ((key, endpoint), state) in batch.iter().zip(&states) {
             if !self.sync_link(generation)
                 || !key.owns(&guard)
-                || !guard.bridge().is_some_and(|b| std::ptr::eq(b.as_ref(), self))
+                || !guard
+                    .bridge()
+                    .is_some_and(|b| std::ptr::eq(b.as_ref(), self))
             {
                 return Err(chat_sync::unavailable());
             }
@@ -321,15 +329,10 @@ impl Bridge {
             return false;
         };
         let origin = if let Some((key, generation)) = synced {
-            let expected = core
-                .by_id(&source)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|row| {
-                    let handle = crate::core::text(&row, "handle")?;
-                    Some(format!("{}/{}/{handle}", key.account, key.machine))
-                });
+            let expected = core.by_id(&source).await.ok().flatten().and_then(|row| {
+                let handle = crate::core::text(&row, "handle")?;
+                Some(format!("{}/{}/{handle}", key.account, key.machine))
+            });
             if state.retired
                 || expected.as_deref() != Some(address.as_str())
                 || !core.live_chat(key).is_ok_and(|r| r.source == source)

@@ -971,7 +971,10 @@ impl Core {
             };
             let remove = || {
                 let mut children = locked(&chats);
-                if children.get(&id).is_some_and(|c| Arc::ptr_eq(&c.stop, &stop)) {
+                if children
+                    .get(&id)
+                    .is_some_and(|c| Arc::ptr_eq(&c.stop, &stop))
+                {
                     children.remove(&id);
                     true
                 } else {

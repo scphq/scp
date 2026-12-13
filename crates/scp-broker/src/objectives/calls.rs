@@ -590,11 +590,7 @@ pub(super) fn call_home<'a>(
     })
 }
 
-fn launcher<'a>(
-    core: &'a Core,
-    method: &str,
-    params: &Map<String, Value>,
-) -> Option<&'a HubChat> {
+fn launcher<'a>(core: &'a Core, method: &str, params: &Map<String, Value>) -> Option<&'a HubChat> {
     if !matches!(method, "obj_chat_state" | "obj_chat_reply") {
         return None;
     }

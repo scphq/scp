@@ -42,7 +42,12 @@ impl HubChat {
     }
 
     fn params(&self) -> [SqlValue; 4] {
-        [s(&self.hub), s(&self.account), s(&self.machine), s(&self.chat)]
+        [
+            s(&self.hub),
+            s(&self.account),
+            s(&self.machine),
+            s(&self.chat),
+        ]
     }
 }
 
@@ -336,9 +341,7 @@ impl Core {
             .obj
             .reservations
             .iter()
-            .filter(|(_, r)| {
-                !r.dirty && r.stopped_at.is_some_and(|at| at <= now - RETENTION_MS)
-            })
+            .filter(|(_, r)| !r.dirty && r.stopped_at.is_some_and(|at| at <= now - RETENTION_MS))
             .map(|(key, _)| key.clone())
             .collect();
         for key in expired {

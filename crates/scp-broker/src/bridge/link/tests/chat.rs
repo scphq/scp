@@ -52,7 +52,10 @@ fn answer(bridge: &Bridge, frame: &Value, result: Value) {
 async fn reserve(core: &SharedCore) -> HubChat {
     let mut guard = core.lock().await;
     let key = HubChat::current(&guard, CHAT).unwrap();
-    guard.reserve_chat(&key, "chat-abcdef", "lead").await.unwrap();
+    guard
+        .reserve_chat(&key, "chat-abcdef", "lead")
+        .await
+        .unwrap();
     key
 }
 
@@ -616,7 +619,8 @@ async fn a_reused_handle_and_the_full_label_do_not_replace_the_bound_endpoint_id
         .await
         .unwrap();
     let conn = core.state.connect();
-    core.state.bind(conn, Some("replacement".into()), Mode::Agent);
+    core.state
+        .bind(conn, Some("replacement".into()), Mode::Agent);
     let signal = core.connection(conn).unwrap().closed;
     let closed = signal.notified();
     tokio::pin!(closed);
