@@ -1528,7 +1528,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           return bindLineage(s, placed, params)
         }
       } else if (params.human !== true && params.resume === undefined && claim?.process === undefined && typeof claim?.handle === "string") {
-        const handle = claim.exact === true && !claim.subagent ? (core.exactAlias(claim.handle)?.handle ?? claim.handle) : claim.handle
+        const handle = claim.exact === true && claim.subagent == null ? (core.exactAlias(claim.handle)?.handle ?? claim.handle) : claim.handle
         const placed = claim.lineage === undefined ? null : core.placeLineage(claim.lineage, handle)
         if (placed && (claim.grant === undefined || core.grantBinds(claim.grant, placed))) {
           return bindLineage(s, placed, { cwd: claim.cwd, ...params }, params.self !== undefined && core.placeLineage(params.self, handle) === placed)

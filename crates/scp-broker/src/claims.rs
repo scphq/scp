@@ -2340,7 +2340,7 @@ pub async fn hello_claim(
             && let Some(handle) = claim.get("handle").and_then(Value::as_str)
         {
             let alias = if claim.get("exact") == Some(&Value::Bool(true))
-                && !claim.contains_key("subagent")
+                && claim.get("subagent").is_none_or(Value::is_null)
             {
                 core.exact_alias(handle).await?
             } else {

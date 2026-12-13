@@ -1776,7 +1776,7 @@ impl Core {
         &self,
         old: &str,
         id: &str,
-        root: &str,
+        move_pause: bool,
     ) -> Result<(), RpcError> {
         let tree = format!("tree:{old}");
         for row in self
@@ -1788,24 +1788,25 @@ impl Core {
             .await?
         {
             let pair = text(&row, "pair").ok_or_else(RpcError::internal)?;
-            let next = if pair == tree {
-                format!("tree:{root}")
+            let next = if move_pause && pair == tree {
+                Some(format!("tree:{id}"))
             } else if let Some((a, b)) = pair.split_once('|')
                 && (a == old || b == old)
             {
-                crate::limits::pair_key(
-                    if a == old { id } else { a },
-                    if b == old { id } else { b },
-                )
+                let other = if a == old { b } else { a };
+                (other != id && other != old).then(|| crate::limits::pair_key(id, other))
             } else {
                 continue;
             };
-            self.store
-                .all(
-                    "UPDATE OR IGNORE blocks SET pair = ? WHERE pair = ?",
-                    &[string(next), string(pair)],
-                )
-                .await?;
+            if let Some(next) = next {
+                self.store
+                    .all(
+                        "INSERT INTO blocks (pair, until) SELECT ?, until FROM blocks WHERE pair = ?
+                         ON CONFLICT (pair) DO UPDATE SET until = MAX(blocks.until, excluded.until)",
+                        &[string(next), string(pair)],
+                    )
+                    .await?;
+            }
             self.store
                 .all("DELETE FROM blocks WHERE pair = ?", &[string(pair)])
                 .await?;

@@ -1470,6 +1470,7 @@ impl Core {
 pub(crate) struct MergeGraph {
     compatible: bool,
     detach: bool,
+    move_pause: bool,
     root: String,
     depth: i64,
     descendants: Vec<(String, i64)>,
@@ -1480,6 +1481,7 @@ pub(crate) struct SessionTree {
     children: std::collections::HashMap<String, Vec<String>>,
     parents: std::collections::HashMap<String, Vec<String>>,
     aliases: HashSet<String>,
+    paused: bool,
     selectors: crate::policy::SessionSelectors,
 }
 
@@ -1496,7 +1498,7 @@ fn compatible_rules(tool: &Row, hook: &Row) -> bool {
 
 // Cap ids are local to the row. Preserve each issuer's restrictions, including selector bindings.
 fn preserves_caps(tool: &Row, hook: &Row) -> bool {
-    if text(tool, "caps").is_none_or(str::is_empty) || text(tool, "caps") == text(hook, "caps") {
+    if text(tool, "caps") == text(hook, "caps") {
         return true;
     }
     let tool = caps_of(tool);
@@ -1626,8 +1628,13 @@ impl SessionTree {
         let hook = &to.subject;
         let siblings = text(a, "parent_ep").is_some_and(|p| text(b, "parent_ep") == Some(p));
         let root_handle = text(root, "handle")?;
+        let root_id = text(root, "id")?;
+        let prior_root = text(a, "tree").unwrap_or(old);
+        let same_tree = prior_root == text(b, "tree").unwrap_or(id);
+        let move_pause = self.paused && same_tree && prior_root == old && detach && root_id == id;
         let bound = |name: &str| world.bound(name);
         let compatible = caps_compatible
+            && (!self.paused || move_pause || (same_tree && root_id == prior_root))
             && compatible_rules(a, b)
             && (!placement.tree_relations || detach || siblings)
             && (!placement.named_fleet
@@ -1642,7 +1649,8 @@ impl SessionTree {
         Some(MergeGraph {
             compatible,
             detach,
-            root: text(root, "id")?.into(),
+            move_pause,
+            root: root_id.into(),
             depth,
             descendants,
         })
@@ -1698,14 +1706,26 @@ impl Core {
         pair: &SessionPair,
     ) -> Result<Option<(MergeGraph, crate::world::World)>, RpcError> {
         let world = self.world().await?;
-        if let Some(tool) = world.row(&pair.tool)
-            && self.holds_objective(tool).await?
-        {
+        let (Some(tool), Some(hook)) = (world.row(&pair.tool), world.row(&pair.hook)) else {
+            return Ok(None);
+        };
+        if self.holds_objective(tool).await? {
             return Ok(None);
         }
-        Ok(self
-            .session_tree(&world)
+        let mut tree = self.session_tree(&world).await?;
+        tree.paused = !self
+            .store
+            .all(
+                "SELECT 1 FROM blocks WHERE pair IN (?, ?) AND until > ? LIMIT 1",
+                &[
+                    SqlValue::Text(format!("tree:{}", Self::tree_of(tool))),
+                    SqlValue::Text(format!("tree:{}", Self::tree_of(hook))),
+                    SqlValue::Int(now_ms()),
+                ],
+            )
             .await?
+            .is_empty();
+        Ok(tree
             .project(&world, pair)
             .filter(|graph| graph.compatible)
             .map(|graph| (graph, world)))
@@ -1794,7 +1814,7 @@ impl Core {
                 .await?;
         }
         self.merge_mail(old, id).await?;
-        self.merge_blocks(old, id, &graph.root).await?;
+        self.merge_blocks(old, id, graph.move_pause).await?;
         self.store
             .all(
                 "UPDATE OR IGNORE admins SET subject = ? WHERE subject = ?",

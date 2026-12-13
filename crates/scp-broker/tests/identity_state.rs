@@ -789,15 +789,16 @@ async fn assert_split_note(core: &mut Core, split: bool) {
     }
 }
 
-async fn refuse_hello(core: &mut Core, mut params: Value) -> scp_core::protocol::ErrorCode {
+async fn hello_error(core: &mut Core, mut params: Value) -> scp_broker::proto::RpcError {
     let conn = core.state.connect();
     params["protocol"] = json!("scp/1");
     core.dispatch(conn, "hello", params.as_object().expect("params"))
         .await
         .expect_err("refused")
-        .data
-        .expect("error")
-        .code
+}
+
+async fn refuse_hello(core: &mut Core, params: Value) -> scp_core::protocol::ErrorCode {
+    hello_error(core, params).await.data.expect("error").code
 }
 
 #[tokio::test]
@@ -1900,35 +1901,50 @@ async fn repair_moves_judged_sends_and_keeps_the_hooks_result_on_collision() {
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
 
+async fn pauses(core: &Core) -> Vec<(String, i64)> {
+    use scp_broker::core::{integer, text};
+    core.store
+        .all("SELECT pair,until FROM blocks ORDER BY until", &[])
+        .await
+        .expect("blocks")
+        .iter()
+        .map(|r| {
+            (
+                text(r, "pair").expect("pair").to_owned(),
+                integer(r, "until").expect("until"),
+            )
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn repair_rekeys_pair_and_tree_blocks() {
     let (mut core, dir) = fixture().await;
     let token = seed_split(&core).await;
-    core.store.all("INSERT INTO blocks (pair,until) VALUES ('0|a',1),('a|z',2),('b|z',3),('tree:a',4),('aa|z',5),('a|aa',6)", &[]).await.expect("blocks");
-    let (_, merged) = hello(&mut core, json!({"resume":token})).await;
-    assert_eq!(merged["endpoint"]["id"], "b");
-    let rows = core
-        .store
-        .all("SELECT pair,until FROM blocks ORDER BY until", &[])
+    core.store
+        .all(HOOK_UNDER_TOOL, &[])
+        .await
+        .expect("descendant");
+    let until = scp_broker::core::now_ms() + 60_000;
+    core.store
+        .all(
+            "INSERT INTO blocks (pair,until) VALUES
+             ('0|b',?1+1),('a|z',?1+2),('b|z',?1+3),('0|a',?1+4),
+             ('aa|z',?1+5),('a|aa',?1+6),('a|b',?1+7),('tree:b',?1+8),('tree:a',?1+9)",
+            &[SqlValue::Int(until)],
+        )
         .await
         .expect("blocks");
-    let blocks: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            (
-                scp_broker::core::text(r, "pair"),
-                scp_broker::core::integer(r, "until"),
-            )
-        })
-        .collect();
+    let (_, merged) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(merged["endpoint"]["id"], "b");
     assert_eq!(
-        blocks,
+        pauses(&core).await,
         [
-            (Some("0|b"), Some(1)),
-            (Some("b|z"), Some(3)),
-            (Some("tree:b"), Some(4)),
-            (Some("aa|z"), Some(5)),
-            (Some("aa|b"), Some(6))
+            ("b|z".to_owned(), until + 3),
+            ("0|b".to_owned(), until + 4),
+            ("aa|z".to_owned(), until + 5),
+            ("aa|b".to_owned(), until + 6),
+            ("tree:b".to_owned(), until + 9),
         ]
     );
     drop(core);
@@ -1958,6 +1974,85 @@ const HOOK_UNDER_TOOL: &str =
     "UPDATE endpoints SET parent_ep = 'a',tree = 'a',depth = 1 WHERE id = 'b'";
 const ADD_LEAD: &str =
     "INSERT INTO endpoints (id,handle,kind,created_at) VALUES ('r','lead','agent',0)";
+const SIBLINGS: &str =
+    "UPDATE endpoints SET parent_ep = 'r',tree = 'r',depth = 1 WHERE id IN ('a','b')";
+
+#[tokio::test]
+async fn a_shared_tree_pause_stays_on_the_root_when_siblings_merge() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    for sql in [ADD_LEAD, SIBLINGS] {
+        core.store.all(sql, &[]).await.expect("siblings");
+    }
+    let until = scp_broker::core::now_ms() + 60_000;
+    core.store
+        .all(
+            "INSERT INTO blocks (pair,until) VALUES ('tree:r',?)",
+            &[SqlValue::Int(until)],
+        )
+        .await
+        .expect("pause");
+    let (_, merged) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(merged["endpoint"]["id"], "b");
+    assert_eq!(pauses(&core).await, [("tree:r".to_owned(), until)]);
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_pause_on_either_tree_keeps_a_cross_tree_move_split_until_expiry() {
+    use scp_broker::core::{now_ms, text};
+    for paused in ["a", "x", "r"] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        for sql in [
+            ADD_LEAD,
+            "UPDATE endpoints SET parent_ep = 'r',tree = 'r',depth = 1 WHERE id = 'b'",
+            "INSERT INTO endpoints (id,handle,kind,parent_ep,tree,depth,created_at) VALUES ('child','child','agent','a','a',1,0)",
+        ] {
+            core.store.all(sql, &[]).await.expect("placement");
+        }
+        if paused == "x" {
+            for sql in [
+                "INSERT INTO endpoints (id,handle,kind,created_at) VALUES ('x','other','agent',0)",
+                "UPDATE endpoints SET parent_ep = 'x',tree = 'x',depth = 1 WHERE id = 'a'",
+                "UPDATE endpoints SET tree = 'x',depth = 2 WHERE id = 'child'",
+            ] {
+                core.store.all(sql, &[]).await.expect("tool parent");
+            }
+        }
+        let key = format!("tree:{paused}");
+        let until = now_ms() + 60_000;
+        core.store
+            .all(
+                "INSERT INTO blocks (pair,until) VALUES (?,?)",
+                &[SqlValue::Text(key.clone()), SqlValue::Int(until)],
+            )
+            .await
+            .expect("pause");
+        let (tool, resumed) = hello(&mut core, json!({"resume":token})).await;
+        assert_eq!(resumed["endpoint"]["id"], "a", "{key}");
+        assert_no_merge(&core, &key).await;
+        call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+        assert_split_note(&mut core, true).await;
+        assert_eq!(pauses(&core).await, [(key, until)]);
+        let child = core.must_endpoint("child").await.expect("child");
+        assert_eq!(text(&child, "parent_ep"), Some("a"));
+        core.store
+            .all("UPDATE blocks SET until = ?", &[SqlValue::Int(now_ms())])
+            .await
+            .expect("expire");
+        hello(&mut core, json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}})).await;
+        let child = core.must_endpoint("child").await.expect("moved child");
+        assert_eq!(text(&child, "parent_ep"), Some("b"));
+        assert_eq!(text(&child, "tree"), Some("r"));
+        if paused == "a" {
+            assert!(!pauses(&core).await.iter().any(|(key, _)| key == "tree:r"));
+        }
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
 
 async fn assert_policy_placement(policy: &Value, placement: &[&str], expected: &str) {
     let (mut core, dir) = fixture().await;
@@ -1982,6 +2077,26 @@ async fn assert_policy_placement(policy: &Value, placement: &[&str], expected: &
     }
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_different_cap_issuer_with_the_same_selectors_keeps_the_pair_split() {
+    let cap = r#"UPDATE endpoints SET caps = '{"caps":[{"id":"cap_tool","dir":"out","by":"human","sels":[{"sel":"ep:lead"}]}],"allow":{}}' WHERE id IN ('a','b')"#;
+    let issuer =
+        "UPDATE endpoints SET caps = json_set(caps, '$.caps[0].by', 'other') WHERE id = 'b'";
+    assert_policy_placement(&Value::Null, &[cap, issuer], "a").await;
+}
+
+#[tokio::test]
+async fn a_lift_or_allowance_on_the_hook_keeps_an_inheriting_sibling_split() {
+    let policy = json!({"rules":[],"defaults":{"child_default":"inherit"}});
+    let cap = r#"UPDATE endpoints SET caps = '{"caps":[{"id":"cap_lead","dir":"out","by":"human","sels":[]}],"allow":{}}' WHERE id = 'r'"#;
+    for exception in [
+        r#"UPDATE endpoints SET caps = '{"caps":[],"allow":{},"lifted":["out"]}' WHERE id = 'b'"#,
+        r#"UPDATE endpoints SET caps = '{"caps":[],"allow":{"inherited:out":[{"sel":"*","via":"human"}]}}' WHERE id = 'b'"#,
+    ] {
+        assert_policy_placement(&policy, &[ADD_LEAD, SIBLINGS, cap, exception], "a").await;
+    }
 }
 
 #[tokio::test]
@@ -2030,11 +2145,7 @@ async fn hook_and_group_named_fleet_rules_prevent_replacing_the_root() {
 async fn across_tree_judge_boundary_allows_descendant_hooks_and_siblings() {
     let policy = json!({"rules":[],"judge":{"boundaries":[{"across":"tree"}]}});
     assert_policy_placement(&policy, &[HOOK_UNDER_TOOL], "b").await;
-    let siblings = [
-        ADD_LEAD,
-        "UPDATE endpoints SET parent_ep = 'r',tree = 'r',depth = 1 WHERE id IN ('a','b')",
-    ];
-    assert_policy_placement(&policy, &siblings, "b").await;
+    assert_policy_placement(&policy, &[ADD_LEAD, SIBLINGS], "b").await;
     let tool_under_hook =
         ["UPDATE endpoints SET parent_ep = 'b',tree = 'b',depth = 1 WHERE id = 'a'"];
     assert_policy_placement(&policy, &tool_under_hook, "a").await;
@@ -2559,11 +2670,34 @@ async fn exact_alias_claim_checks_the_survivors_lineage_or_process() {
     assert_eq!(bound["endpoint"]["address"], "local/lead");
     assert!(bound.get("token").is_none());
     assert!(core.connection(conn).expect("shell").own);
+    let mut sub = shell(&process());
+    sub["claim"]["subagent"] = Value::Null;
+    let (conn, bound) = hello(&mut core, sub.clone()).await;
+    assert_eq!(bound["endpoint"]["id"], "b");
+    assert!(bound.get("token").is_none());
+    assert!(core.connection(conn).expect("shell").own);
+    sub["claim"]["subagent"] = json!(false);
+    assert_eq!(refuse_hello(&mut core, sub).await, ErrorCode::InvalidParams);
     let claim = |key: &str| json!({"claim":{"handle":"tool","exact":true,"harness":"claude-code","session":"env:team","process":key}});
     assert_eq!(
         refuse_hello(&mut core, claim("pid:999:elsewhere")).await,
         ErrorCode::Unauthorized
     );
+    let other = format!("pid:{}:other", std::process::id());
+    hello(
+        &mut core,
+        json!({
+            "transient":true,
+            "join":{"handle":"other"},
+            "claim":{"handle":"other","harness":"claude-code","session":"env:other","process":other}
+        }),
+    )
+    .await;
+    let mut wrong = claim(&other);
+    wrong["claim"]["session"] = json!("env:other");
+    let error = hello_error(&mut core, wrong).await;
+    assert_eq!(error.data.expect("error").code, ErrorCode::Unauthorized);
+    assert_eq!(error.message, "handle is reserved");
     let (_, claimed) = hello(&mut core, claim(&process())).await;
     assert_eq!(claimed["endpoint"]["id"], "b");
     assert_eq!(claimed["endpoint"]["address"], "local/lead");

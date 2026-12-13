@@ -2697,7 +2697,7 @@ export class RelayCore {
       this.sql.all(`DELETE FROM ${table} WHERE endpoint = ?`, tool.id)
     }
     this.mergeMail(tool.id, hook.id)
-    this.mergeBlocks(tool.id, hook.id, graph.root)
+    this.mergeBlocks(tool.id, hook.id, graph.movePause)
     this.sql.all(`UPDATE aliases SET endpoint = ? WHERE endpoint = ?`, hook.id, tool.id)
     this.sql.all(`INSERT INTO aliases (handle, endpoint, created_at) VALUES (?, ?, ?)`, tool.handle, hook.id, this.now())
     this.transferIdentity(hook, tool)
@@ -2776,7 +2776,16 @@ export class RelayCore {
         renaming.add(id)
     }
     const objective = pair && this.holdsObjective(pair.tool)
-    return { children, parents, aliases, bridge, renaming, objective }
+    const paused =
+      !!pair &&
+      !!one(
+        this.sql,
+        "SELECT 1 FROM blocks WHERE pair IN (?, ?) AND until > ? LIMIT 1",
+        `tree:${pair.tool.tree ?? pair.tool.id}`,
+        `tree:${pair.hook.tree ?? pair.hook.id}`,
+        this.now(),
+      )
+    return { children, parents, aliases, bridge, renaming, objective, paused }
   }
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
@@ -2828,7 +2837,7 @@ export class RelayCore {
     }
     if (!fits(tool.id, place.parent_ep) || !fits(hook.id, place.parent_ep)) return
     const different = tool.caps !== hook.caps
-    let capsCompatible = !tool.caps || !different || preservesCaps(this.capsOf(tool), this.capsOf(hook))
+    let capsCompatible = !different || preservesCaps(this.capsOf(tool), this.capsOf(hook))
     if (different && tree.parents.has(tool.id) && this.capsOf(tool).caps.length) capsCompatible = false
     if (this.defaults().childDefault === "inherit") {
       if (tool.parent_ep !== place.parent_ep && this.inheritedCaps(tool, this.capsOf(tool)).length) capsCompatible = false
@@ -2846,24 +2855,36 @@ export class RelayCore {
       }
     }
     const bridgeBound = (row: EndpointRow) => row.obj_spend != null || tree.bridge.has(row.id)
+    const priorRoot = tool.tree ?? tool.id
+    const sameTree = priorRoot === (hook.tree ?? hook.id)
+    const movePause = tree.paused && sameTree && priorRoot === tool.id && detach && root.id === hook.id
     const compatible =
       capsCompatible &&
+      (!tree.paused || movePause || (sameTree && root.id === priorRoot)) &&
       !tree.objective &&
       !tree.renaming.has(tool.id) &&
       !bridgeBound(tool) &&
       !bridgeBound(hook) &&
       this.sessionSettingsMatch(tool, hook, detach, root.handle)
-    return { detach, depths, root: root.id, compatible }
+    return { detach, depths, root: root.id, compatible, movePause }
   }
 
-  private mergeBlocks(from: string, to: string, root: string): void {
+  private mergeBlocks(from: string, to: string, movePause: boolean): void {
     for (const { pair } of this.sql.all<{ pair: string }>("SELECT pair FROM blocks WHERE instr(pair, ?) > 0", from)) {
       const [a, b] = pair.split("|")
-      let next: string
-      if (pair === `tree:${from}`) next = `tree:${root}`
-      else if (a && b && (a === from || b === from)) next = pairKey(a === from ? to : a, b === from ? to : b)
-      else continue
-      this.sql.all("UPDATE OR IGNORE blocks SET pair = ? WHERE pair = ?", next, pair)
+      let next: string | undefined
+      if (movePause && pair === `tree:${from}`) next = `tree:${to}`
+      else if (a && b && (a === from || b === from)) {
+        const other = a === from ? b : a
+        if (other !== to && other !== from) next = pairKey(to, other)
+      } else continue
+      if (next)
+        this.sql.all(
+          `INSERT INTO blocks (pair, until) SELECT ?, until FROM blocks WHERE pair = ?
+           ON CONFLICT (pair) DO UPDATE SET until = MAX(blocks.until, excluded.until)`,
+          next,
+          pair,
+        )
       this.sql.all("DELETE FROM blocks WHERE pair = ?", pair)
     }
   }
@@ -5912,7 +5933,7 @@ export class RelayCore {
     const fields = (typeof claim === "object" && claim !== null ? claim : {}) as Record<string, unknown>
     const key = (name: string): string | null => (typeof fields[name] === "string" ? (fields[name] as string) : null)
     const handle = human ? HUMAN_HANDLE : key("handle")
-    const alias = handle && fields.exact === true && !fields.subagent ? this.exactAlias(handle) : undefined
+    const alias = handle && fields.exact === true && fields.subagent == null ? this.exactAlias(handle) : undefined
     const now = this.now()
     this.endExited(now)
     this.settleOffline(now)

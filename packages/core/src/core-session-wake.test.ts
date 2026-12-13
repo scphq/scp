@@ -444,6 +444,30 @@ test("equal caps or an unset tool cap allow repair", () => {
   }
 })
 
+test("the same selectors from a different cap issuer keep the pair split", () => {
+  const pair = split()
+  const { core, sql, a, b } = pair
+  core.rulesSet(human, { endpoint: "tool", out: ["ep:lead"] })
+  sql.all("UPDATE endpoints SET caps = json_set((SELECT caps FROM endpoints WHERE id = ?), '$.caps[0].by', 'other') WHERE id = ?", a, b)
+  expectSplit(pair)
+})
+
+for (const exception of ["lift", "allow"]) {
+  test(`an inherited outbound ${exception} on the hook keeps a sibling with no stored caps split`, () => {
+    const pair = split()
+    const { core, row, a } = pair
+    core.setPolicy(parsePolicy({ rules: [], defaults: { child_default: "inherit" } }))
+    core.claim({ handle: "lead", harness: "codex" })
+    for (const endpoint of ["tool", "coordinator"]) core.adopt(human, { endpoint, parent: "lead" })
+    core.rulesSet(human, { endpoint: "lead", out: [] })
+    expect(row(a).caps).toBeNull()
+    expect(core.scopeView(human, "tool").caps.map((cap) => cap.id)).toContain("inherited:out")
+    if (exception === "lift") core.rulesLift(human, { endpoint: "coordinator", cap: "inherited:out" })
+    else expect(core.rulesWiden(human, { endpoint: "coordinator", out: ["*"] }).added).toEqual(["*"])
+    expectSplit(pair)
+  })
+}
+
 test("a cap conflict stays visible when a child inherits the tool's limit", () => {
   for (const endpoint of ["child", "coordinator"]) {
     const pair = split()
@@ -902,18 +926,63 @@ test("a judged retry follows its sender and the hook wins collisions", async () 
   expect(await gate.send(b, shared, {}, deliver)).toMatchObject({ duplicate: true, id: second.id })
 })
 
-test("repair rekeys pair and tree blocks and keeps the hook's existing pause", () => {
-  const { a, b, sql, repair } = split()
+test("repair drops the pair's own pause and keeps the later expiry on either side", () => {
+  const { a, b, sql, repair, clock } = split()
   const key = (x: string, y: string) => [x, y].sort().join("|")
-  const keys = [key("aaa", a), key(a, "zzz"), key("zzz", b), `tree:${a}`, key(`${a}0`, "zzz")]
-  for (const [i, pair] of keys.entries()) sql.all("INSERT INTO blocks (pair, until) VALUES (?, ?)", pair, i + 1)
+  const keys = [key("aaa", b), key(a, "zzz"), key("zzz", b), key("aaa", a), key(`${a}0`, "zzz"), key(a, b), key(a, "peer")]
+  for (const [i, pair] of keys.entries()) sql.all("INSERT INTO blocks (pair, until) VALUES (?, ?)", pair, clock.now + i + 1)
   expect(repair().merge?.survivor).toBe(b)
   expect(sql.all("SELECT pair, until FROM blocks ORDER BY until")).toEqual([
-    { pair: key("aaa", b), until: 1 },
-    { pair: key(b, "zzz"), until: 3 },
-    { pair: `tree:${b}`, until: 4 },
-    { pair: key(`${a}0`, "zzz"), until: 5 },
+    { pair: key(b, "zzz"), until: clock.now + 3 },
+    { pair: key("aaa", b), until: clock.now + 4 },
+    { pair: key(`${a}0`, "zzz"), until: clock.now + 5 },
+    { pair: key(b, "peer"), until: clock.now + 7 },
   ])
+})
+
+for (const paused of ["tool", "tool parent", "hook parent"]) {
+  test(`a pause on the ${paused} tree prevents moving the tool's children into another tree`, () => {
+    const pair = split()
+    const { core, a, b, sql, row, repair, clock } = pair
+    const root = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+    core.adopt(human, { endpoint: "coordinator", parent: "lead" })
+    const child = core.claim({ handle: "child", harness: "codex" }).endpoint.id
+    core.adopt(human, { endpoint: "child", parent: "tool" })
+    if (paused === "tool parent") {
+      core.claim({ handle: "other", harness: "codex" })
+      core.adopt(human, { endpoint: "tool", parent: "other" })
+    }
+    const key = `tree:${paused === "hook parent" ? root : (row(a).tree ?? a)}`
+    const until = clock.now + 1000
+    sql.all("INSERT INTO blocks (pair, until) VALUES (?, ?)", key, until)
+    expectSplit(pair)
+    expect(sql.all("SELECT pair, until FROM blocks")).toEqual([{ pair: key, until }])
+    expect(row(child).parent_ep).toBe(a)
+    clock.now = until
+    expect(repair().merge?.survivor).toBe(b)
+    expect(row(child)).toMatchObject({ parent_ep: b, tree: root })
+    if (paused === "tool") expect(sql.all("SELECT pair FROM blocks WHERE pair = ?", `tree:${root}`)).toEqual([])
+  })
+}
+
+test("a shared tree pause stays on its root when siblings merge", () => {
+  const { core, b, sql, clock, repair } = split()
+  const root = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  for (const endpoint of ["tool", "coordinator"]) core.adopt(human, { endpoint, parent: "lead" })
+  const until = clock.now + 1000
+  sql.all("INSERT INTO blocks (pair, until) VALUES (?, ?)", `tree:${root}`, until)
+  expect(repair().merge?.survivor).toBe(b)
+  expect(sql.all("SELECT pair, until FROM blocks")).toEqual([{ pair: `tree:${root}`, until }])
+})
+
+test("a descendant hook takes over the paused root and keeps the later expiry", () => {
+  const { core, a, b, row, sql, clock, repair } = split()
+  core.adopt(human, { endpoint: "coordinator", parent: "tool" })
+  const until = clock.now + 1000
+  sql.all("INSERT INTO blocks (pair, until) VALUES (?, ?), (?, ?)", `tree:${a}`, until, `tree:${b}`, until - 1)
+  expect(repair().merge?.survivor).toBe(b)
+  expect(row(b)).toMatchObject({ parent_ep: null, tree: null })
+  expect(sql.all("SELECT pair, until FROM blocks")).toEqual([{ pair: `tree:${b}`, until }])
 })
 
 test("repair unions deliveries and thread access", () => {
@@ -995,7 +1064,12 @@ test("an exact claim of an alias checks the process against the current handle",
   expect(repair().merge?.survivor).toBe(b)
   core.rename(self(b), { handle: "lead" })
   const claim = { ...hook, handle: "tool", exact: true }
-  expect(refusal(() => core.claim({ ...claim, process: "pid:999:other" }))).toBe("unauthorized")
+  expect(() => core.claim({ ...claim, process: "pid:999:other" })).toThrow(
+    expect.objectContaining({ code: "unauthorized", message: expect.stringContaining("local/lead is held by a live session") }),
+  )
+  const other = { harness, process: "pid:999:other", session: "env:other" }
+  core.joinSession({ handle: "other", ...other }, "other")
+  expect(() => core.claim({ ...claim, ...other })).toThrow(expect.objectContaining({ code: "unauthorized", message: "tool is reserved" }))
   expect(core.claim(claim).endpoint).toMatchObject({ id: b, address: "local/lead" })
   expect(aliases()).toEqual([{ handle: "tool", endpoint: b }])
 })

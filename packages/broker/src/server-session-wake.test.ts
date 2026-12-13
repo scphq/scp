@@ -365,6 +365,26 @@ test("fleet watchers see the former address go offline only if visible at repair
   }
 })
 
+test("exact alias lineage treats a null subagent as absent and rejects false", async () => {
+  const s = await setup()
+  await s.hello({ claim: tool })
+  const b = s.core.joinSession(hook, hook.handle)
+  await s.hello({ claim: hook, transient: true })
+  const shell = async (subagent: null | false) => {
+    const client = await s.connect()
+    return client.request<HelloResult>("hello", {
+      protocol: PROTOCOL,
+      self: [processKey],
+      claim: { handle: "tool", exact: true, harness: "cli", lineage: [processKey], subagent },
+    })
+  }
+  const bound = await shell(null)
+  expect(bound.endpoint?.id).toBe(b.id)
+  expect(bound.token).toBeUndefined()
+  await expect(shell(false)).rejects.toMatchObject({ code: "invalid_params" })
+  expect(s.row(b.id).connections).toBe(1)
+})
+
 test("owning calls converge on B once", async () => {
   for (const trigger of ["resume", "claim", "remembered", "legacy", "hook", "join", "race", "supersede"]) {
     const s = await setup()
