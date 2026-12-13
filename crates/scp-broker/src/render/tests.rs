@@ -713,8 +713,11 @@ struct FakeHost {
     prints: bool,
     stopping: bool,
     answer: Option<bool>,
-    asked: Mutex<Vec<(String, String, Map<String, Value>)>>,
+    asked: Mutex<Vec<Asked>>,
 }
+
+/// a permission prompt the renderer asked for: harness instance, harness session and what it shows
+type Asked = (String, String, Map<String, Value>);
 
 #[async_trait]
 impl Host for FakeHost {
@@ -1203,4 +1206,86 @@ async fn a_subagent_hears_its_address_once_and_takes_its_own_mail() {
     let stop = stop.run().await;
     assert_eq!(stop.reply, None);
     assert_eq!(stop.sent("status"), vec![json!({"state": "done"})]);
+}
+
+#[tokio::test]
+async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_or_deny() {
+    let request = |extra: Value| {
+        with(
+            json!({"hook_event_name": "PermissionRequest", "session_id": "s1", "permission_mode": "default", "tool_name": "Bash", "tool_input": {"command": "rm -rf build", "n": 3}}),
+            extra,
+        )
+    };
+    let case = |payload: Value, words: &[&str], answer: Option<bool>| Case {
+        payload,
+        answer,
+        ..Case::stop(words, json!({}), vec![])
+    };
+    let whole = ["claude", "PermissionRequest", WHOLE];
+    let allowed = case(request(json!({})), &whole, Some(true)).run().await;
+    assert_eq!(
+        allowed.reply.as_deref(),
+        Some(
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
+        )
+    );
+    let asked = lock(&allowed.host.asked).clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, format!("pid:{}", std::process::id()));
+    assert_eq!(asked[0].1, "s1");
+    assert_eq!(
+        asked[0].2["tool_input"],
+        json!({"command": "rm -rf build", "n": 3})
+    );
+    assert_eq!(asked[0].2["permission_mode"], "default");
+    assert!(
+        lock(&allowed.host.client.calls).is_empty(),
+        "it claims nothing"
+    );
+    let denied = case(request(json!({})), &whole, Some(false)).run().await;
+    assert_eq!(
+        denied.reply.as_deref(),
+        Some(
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}"#
+        )
+    );
+    assert_eq!(
+        case(request(json!({})), &whole, None).run().await.reply,
+        None
+    );
+    let big = "x".repeat(65_536);
+    for (payload, words) in [
+        (request(json!({})), &["claude", "PermissionRequest"][..]),
+        (
+            request(json!({"agent_id": "a1", "agent_type": "Explore"})),
+            &whole,
+        ),
+        (request(json!({"permission_mode": "dontAsk"})), &whole),
+        (request(json!({"tool_name": "AskUserQuestion"})), &whole),
+        (request(json!({"tool_name": "ExitPlanMode"})), &whole),
+        (request(json!({"tool_name": "Monitor"})), &whole),
+        (request(json!({"tool_name": "x".repeat(257)})), &whole),
+        (request(json!({"tool_input": "rm -rf build"})), &whole),
+        (request(json!({"tool_input": {"ratio": 0.5}})), &whole),
+        (
+            request(json!({"tool_input": {"n": 9_007_199_254_740_992_u64}})),
+            &whole,
+        ),
+        (request(json!({"tool_input": {"text": big}})), &whole),
+        (
+            request(json!({})),
+            &["opencode", "PermissionRequest", WHOLE],
+        ),
+    ] {
+        let ran = case(payload.clone(), words, Some(true)).run().await;
+        assert_eq!(ran.reply, None, "{payload} {words:?}");
+        assert!(lock(&ran.host.asked).is_empty(), "{payload} {words:?}");
+    }
+    let mut grok = case(request(json!({})), &whole, Some(true));
+    grok.env = vec![("GROK_SESSION_ID".into(), "g1".into())];
+    assert_eq!(
+        grok.run().await.reply,
+        None,
+        "Grok runs Claude Code's hooks"
+    );
 }
