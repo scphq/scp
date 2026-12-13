@@ -151,6 +151,9 @@ brokerSuite("broker decisions", (start) => {
       [{ decision: { ...decision, title: "a\ud800b" } }, "invalid_params"],
       [{ decision: { ...decision, options: [{ id: "x", label: "a\udc00" }] } }, "invalid_params"],
       [{ decision: { ...decision, context: "a\u0000b" } }, "invalid_params"],
+      [{ thread: "t\ud800" }, "invalid_params"],
+      [{ client_id: "c\udc00" }, "invalid_params"],
+      [{ mime: "x\u0000" }, "invalid_params"],
       [{ decision: { ...decision, title: "t".repeat(201) } }, "too_large"],
       [{ decision: { ...decision, context: "c".repeat(4097) } }, "too_large"],
       [{ decision: { ...decision, options: [{ id: "a", label: "a", effect: "e".repeat(281) }] } }, "too_large"],
@@ -185,7 +188,7 @@ brokerSuite("broker decisions", (start) => {
     expect((await ask(a, { to: ["local/"] })).pending).toBe(true);
   });
 
-  test("a choice comes only from the human the decision asked, to the decision's sender", async () => {
+  test("a reply to a decision, with a choice or without, comes only from the human it asked and goes to its sender alone", async () => {
     const broker = await start();
     const a = await broker.agent("a");
     const b = await broker.agent("b");
@@ -196,20 +199,39 @@ brokerSuite("broker decisions", (start) => {
     expect(await refusal(b.request("send", { to: "local/a", kind: "reply", reply_to: asked.id, choice: "pg" }))).toBe("not_found");
     expect(await refusal(answer(human, asked.id, { to: "local/b", choice: "pg" }))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { to: "local/b", body: "in my own words, to b" }))).toBe("invalid_params");
-    expect(await a.request("send", { to: "local/a", kind: "reply", reply_to: asked.id, body: "a note to itself" })).toMatchObject({
-      id: expect.stringMatching(/^msg_/),
-    });
+    expect(await refusal(a.request("send", { to: "local/a", kind: "reply", reply_to: asked.id, body: "a note to itself" }))).toBe("invalid_params");
+    expect(await refusal(a.request("send", { to: "local/", kind: "reply", reply_to: asked.id, body: "to the human" }))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { to: ["local/a", "local/b"], choice: "pg" }))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { choice: "zz" }))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { choice: "Bad!" }, true))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { choice: "pg", body: 5 }, true))).toBe("invalid_params");
     expect(await refusal(answer(human, asked.id, { choice: "pg", body: "a\ud800 note" }))).toBe("invalid_params");
+    expect(await refusal(answer(human, asked.id, { choice: "pg", thread: "t\udc00" }))).toBe("invalid_params");
     expect(await refusal(answer(human, plain.id, { choice: "pg" }))).toBe("invalid_params");
     expect(await refusal(human.request("send", { to: "local/a", kind: "message", reply_to: asked.id, choice: "pg", body: "x" }))).toBe("invalid_params");
     expect(await refusal(human.request("send", { to: "local/a", choice: "pg", body: "x" }))).toBe("invalid_params");
     expect(await inbox(b)).toEqual([]);
     expect((await listed(human)).decisions.map((d) => d.id)).toEqual([asked.id]);
     expect(await answer(human, asked.id, { choice: "pg" })).toMatchObject({ id: expect.stringMatching(/^msg_/) });
+  });
+
+  test("each string of a decision or a choice is scanned on its own, and the body joined from them is not scanned again", async () => {
+    const broker = await start();
+    const a = await broker.agent("a");
+    const human = await broker.human();
+    const joined = {
+      title: "Token type: opaque or bearer",
+      context: "packages/core/src/core.ts sends it",
+      options: [
+        { id: "a", label: "Keep opaque" },
+        { id: "b", label: "Use Bearer" },
+      ],
+    };
+    const asked = await ask(a, { decision: joined });
+    expect(await refusal(answer(human, asked.id, { choice: "b", body: `sk-ant-${"x".repeat(30)}` }))).toBe("secret_refused");
+    await answer(human, asked.id, { choice: "b", body: "definitely-go-with-this" });
+    const done = await a.request<Asked>("ask_wait", { id: asked.id, wait_s: 5 });
+    expect(done.reply!.body.text).toBe("[b] Use Bearer\n\ndefinitely-go-with-this");
   });
 
   test("of two answers racing from two human connections exactly one is stored", async () => {
@@ -228,7 +250,7 @@ brokerSuite("broker decisions", (start) => {
     expect((await listed(first)).decisions).toEqual([]);
   });
 
-  test("a reply to a decision that expired is refused not_found, whoever sends it", async () => {
+  test("a reply to a decision that expired is refused not_found, with a choice or without", async () => {
     const broker = await start();
     const a = await broker.agent("a");
     const human = await broker.human();
@@ -238,7 +260,6 @@ brokerSuite("broker decisions", (start) => {
     await waitFor(async () => !(await listed(human)).decisions.length, "the decision's expiry", 10_000);
     expect(await refusal(answer(human, expiring.id, { choice: "pg" }))).toBe("not_found");
     expect(await refusal(answer(human, expiring.id, { body: "late" }))).toBe("not_found");
-    expect(await refusal(a.request("send", { to: "local/a", kind: "reply", reply_to: expiring.id, body: "late" }))).toBe("not_found");
   });
 
   for (const judged of [false, true]) {
@@ -328,7 +349,7 @@ brokerSuite("broker decisions", (start) => {
     expect(await answer(legacy, asked.id, { to: "me/a", choice: "a" })).toMatchObject({ id: expect.stringMatching(/^msg_/) });
   });
 
-  test("a decision for another machine sends no frame to the hub and leaves no outbox row", async () => {
+  test("a decision, or a reply to one, for another machine sends no frame to the hub and leaves no outbox row, linked or queueing", async () => {
     const hub = startFakeHubServer({ tokens: { t: { tokenId: "tok", user: "ada" } } });
     try {
       const linked = (machine: string) =>
@@ -339,29 +360,49 @@ brokerSuite("broker decisions", (start) => {
       const desk = await linked("desk");
       const lap = await linked("lap");
       const a = await desk.agent("a");
+      const human = await desk.human();
       await lap.agent("bob");
       await waitFor(
         async () => (await a.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/lap/bob"),
         "lap's agent on desk",
         15_000,
       );
+      const asked = await ask(a);
+      const refused = async () => {
+        for (const to of ["lap/bob", "ada/lap/bob", "lap/", "ada/lap/me"]) expect([to, await refusal(ask(a, { to }))]).toEqual([to, "invalid_params"]);
+        for (const params of [{ body: "elsewhere" }, { choice: "pg" }])
+          expect([params, await refusal(answer(human, asked.id, { to: "lap/bob", ...params }))]).toEqual([params, "invalid_params"]);
+      };
+      const queued = () => {
+        const db = new Database(join(desk.target.dir, "relay.db"), { readonly: true });
+        try {
+          return db.query("SELECT name FROM sqlite_master WHERE name = 'outbox'").get()
+            ? (db.query("SELECT COUNT(*) AS n FROM outbox").get() as { n: number }).n
+            : 0;
+        } finally {
+          db.close();
+        }
+      };
       let framed = false;
       const trap = hub.dropOn("ada", "desk", "forward").then(() => (framed = true));
-      for (const to of ["lap/bob", "ada/lap/bob", "lap/", "ada/lap/me"]) expect([to, await refusal(ask(a, { to }))]).toEqual([to, "invalid_params"]);
+      await refused();
       await Bun.sleep(300);
       expect(framed).toBe(false);
-      const db = new Database(join(desk.target.dir, "relay.db"), { readonly: true });
-      try {
-        const outbox = db.query("SELECT name FROM sqlite_master WHERE name = 'outbox'").get()
-          ? (db.query("SELECT COUNT(*) AS n FROM outbox").get() as { n: number }).n
-          : 0;
-        expect(outbox).toBe(0);
-      } finally {
-        db.close();
-      }
+      expect(queued()).toBe(0);
+      const upgrades = hub.upgrades.length;
       void a.request("ask", { to: "lap/bob", body: "plain", wait_s: 0 }).catch(() => {});
       await trap;
       expect(framed).toBe(true);
+      const state = async () => (await human.request<{ state?: string }>("cloud_status")).state;
+      await waitFor(async () => hub.upgrades.length > upgrades && (await state()) === "linked", "desk linked again", 15_000);
+      const rollout = { id: "r1", wait_s: 300, poll_s: 1, jitter_s: 0 };
+      hub.rollout({ ...rollout, state: "updating" });
+      hub.drain("ada", rollout);
+      await waitFor(async () => (await state()) === "updating", "desk queueing for the update", 15_000);
+      expect(await a.request<{ queued?: true }>("send", { to: "lap/bob", body: "queued", client_id: "q1" })).toMatchObject({ queued: true });
+      expect(queued()).toBe(1);
+      await refused();
+      expect(queued()).toBe(1);
     } finally {
       await hub.stop();
     }
