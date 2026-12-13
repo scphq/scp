@@ -1,6 +1,9 @@
 export {
   cleanLabels,
   cleanText,
+  decisionBody,
+  decisionKey,
+  decisionParam,
   GONE_PREFIX,
   HUMAN_HANDLE,
   judgeDetailForAgents,

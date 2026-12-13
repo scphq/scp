@@ -1,6 +1,7 @@
 import {
   applyRedactions,
   DEFAULT_JUDGE_BUDGET,
+  decisionKey,
   findSecret,
   HttpJudgeClient,
   JUDGE_PROMPT_VERSION,
@@ -221,7 +222,9 @@ export class JudgeGate {
     from = sender[0]!
     if (!this.o.core.objEndpointLive(from)) throw new RelayError("unauthorized", "endpoint released")
     const detail = this.detail(verdict, params, groups)
-    switch (verdict.verdict) {
+    // shortcut: a decision or choice the judge would hold or redact is refused instead; upgrade to reviewable holds that show and purge the decision
+    const decided = params.decision != null || params.choice != null
+    switch (decided && verdict.verdict !== "pass" ? "refuse" : verdict.verdict) {
       case "refuse":
         this.o.core.auditJudge("judge_refuse", from, null, detail)
         throw new RelayError(
@@ -599,6 +602,8 @@ const fingerprint = (p: SendParams): string =>
       p.mime ?? null,
       p.ttl_s ?? LIMITS.ttlDefaultS,
       p.require_reply ?? null,
+      ...(p.decision ? [["decision", decisionKey(p.decision)]] : []),
+      ...(p.choice ? [["choice", p.choice]] : []),
     ]),
   )
 

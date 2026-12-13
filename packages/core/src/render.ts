@@ -75,6 +75,8 @@ export function wrapMessage(message: Envelope): string {
     ["auth", message.from.auth],
     ...(message.from.claims.tty === false ? [["tty", "false"]] : []),
     ["kind", message.kind],
+    ...(message.decision ? [["decision", message.decision.type ?? "choice"]] : []),
+    ...(message.choice ? [["choice", message.choice]] : []),
     ["class", message.data_class],
     ["id", message.id],
     ["short", shortId(message.id)],

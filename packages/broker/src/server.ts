@@ -1654,8 +1654,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const attachments = checkAttachments(params.attachments, s)
         const topic = [params.to].flat().find(isTopicAddress)
         if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
-        const send: SendParams = { ...(params as unknown as SendParams), ...(attachments ? { attachments } : {}) }
-        if (method === "ask") send.kind = "request"
+        const asked: SendParams = { ...(params as unknown as SendParams), ...(attachments ? { attachments } : {}) }
+        if (method === "ask") asked.kind = "request"
+        const send = core.decided(me, asked)
         const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
         const result = await judge.send(me, send, origin, deliver)
         if (method === "send" || result.held || result.queued) return result
@@ -1664,6 +1665,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       case "publish": {
         for (const field of SERVER_FIELDS) if (field in params) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
         if ("to" in params) throw new RelayError("invalid_params", "a publish names its topic, not to")
+        if ("decision" in params || "choice" in params) throw new RelayError("invalid_params", "a publish carries no decision or choice")
         if (!isTopicAddress(params.topic)) throw new RelayError("invalid_params", "topic is local/#<name> or <org>/#<name>")
         if (/#obj\./.test(String(params.topic))) throw new RelayError("invalid_params", "objectives topics are published by the relay alone")
         loadPolicy()
@@ -1772,6 +1774,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       case "ack":
         return { acked: core.ack(me, params.seqs) }
+      case "decisions":
+        return core.decisions(me, { after: params.after, limit: params.limit })
       case "title": {
         const view = core.title(me, params.text)
         bridge?.changed(me)
