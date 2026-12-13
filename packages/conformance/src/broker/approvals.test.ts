@@ -53,27 +53,36 @@ async function notified(wire: BrokerWire, method: string, after = 0) {
   return frame.params as Record<string, unknown>;
 }
 
-/** a hook call held open on its own plain observer, as the native hook client makes it */
-async function held(broker: BrokerFixture) {
+/** a hook call held open on its own plain observer, as the native hook client makes it, from harness process `pid` started at `start` */
+async function held(broker: BrokerFixture, session = "perm-session", pid = process.pid, start = lstart(process.pid)) {
   const wire = await broker.wire();
   await wire.hello({ observe: true });
-  const vars: Record<string, string | undefined> = env(broker);
+  const vars: Record<string, string | undefined> = { ...env(broker), CLAUDE_PID: String(pid) };
   const origin = Date.now();
   const call = wire.call(
     "hook",
     {
       args: ARGS,
-      payload: request(broker),
+      payload: request(broker, session),
       cwd: broker.target.home,
       env: Object.fromEntries(hookEnv.flatMap((key) => (vars[key] === undefined ? [] : [[key, vars[key]!]]))),
       origin,
       ends: origin + 3500,
       ppid: process.pid,
-      procs: [{ pid: process.pid, ppid: process.ppid, start: lstart(process.pid), args: "bun test", comm: "bun" }],
+      procs: [
+        { pid: process.pid, ppid: process.ppid, start: lstart(process.pid), args: "bun test", comm: "bun" },
+        ...(pid === process.pid ? [] : [{ pid, ppid: 1, start, args: "claude", comm: "claude" }]),
+      ],
     },
     { timeoutMs: 30_000 },
   );
-  return { wire, call: call.catch(() => undefined) };
+  return {
+    wire,
+    call: call.then(
+      (frame) => (frame.result as { stdout?: string } | undefined)?.stdout ?? "",
+      () => "",
+    ),
+  };
 }
 
 brokerSuite("broker approvals", (start) => {
@@ -202,5 +211,43 @@ brokerSuite("broker approvals", (start) => {
     await broker.agent("lead", "claude-code", { instance: "mcp-2" }, claim);
     expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
     expect(operator.frames.slice(seen).some((f) => f.method === "prompt" || f.method === "started")).toBe(false);
+  });
+
+  test("an agent a member starts with its grant is a member; a takeover ends approvals and withdraws the open prompt", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    const minted = await agent.request<{ token: string }>("grant", { name: "w1" });
+    await broker.agent("w1", "claude-code", { instance: "mcp-w1" }, { grant: minted.token, process: harnessKey(), session: "env:w1", harness_session: "w1-session" });
+    let seen = operator.frames.length;
+    const worker = hookRpc(broker, ARGS, request(broker, "w1-session"), env(broker, "w1"));
+    const asked = (await notified(operator, "prompt", seen)).prompt as Prompt;
+    expect(asked.endpoint.address).toBe("local/w1");
+    await operator.request("prompt_answer", { id: asked.id, choice: "allow" });
+    expect((await worker).stdout).toBe(ALLOW);
+    const old = await broker.agent("old");
+    await old.close();
+    seen = operator.frames.length;
+    const hook = await held(broker);
+    const open = (await notified(operator, "prompt", seen)).prompt as Prompt;
+    await (await broker.human()).request("rename", { endpoint: "local/lead", handle: "old", take_over: true });
+    expect(await notified(operator, "prompt_end", seen)).toEqual({ id: open.id, reason: "withdrawn" });
+    expect(await hook.call).toBe("");
+    expect(await refusal(operator.request("prompt_answer", { id: open.id, choice: "allow" }))).toBe("not_found");
+    expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
+    expect(operator.frames.slice(seen).filter((f) => f.method === "prompt")).toHaveLength(1);
+  });
+
+  test("another process taking over a member's endpoint is no member", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    await agent.close();
+    const seen = operator.frames.length;
+    const next = await broker.agent("lead", "claude-code", { instance: "mcp-next" }, { process: "pid:999992:other", session: "env:next", harness_session: "next-session" });
+    expect(next.id).toBe(agent.id);
+    const hook = await held(broker, "next-session", 999992, "other");
+    expect(await hook.call).toBe("");
+    expect(operator.frames.slice(seen).some((f) => f.method === "prompt")).toBe(false);
   });
 });
