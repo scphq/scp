@@ -10,7 +10,6 @@ pub const OBJ_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS obj_members (space TEXT NOT NULL, principal TEXT NOT NULL, role TEXT NOT NULL, tree INTEGER NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (space, principal))",
     "CREATE INDEX IF NOT EXISTS obj_members_principal ON obj_members (principal)",
     "CREATE TABLE IF NOT EXISTS obj_items (id TEXT PRIMARY KEY, space TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT, status TEXT, state_cat TEXT NOT NULL, priority INTEGER NOT NULL, prio_rank INTEGER NOT NULL, estimate REAL, due TEXT, start_on TEXT, target_on TEXT, owner TEXT, agent TEXT, creator TEXT NOT NULL, parent TEXT, project TEXT, path TEXT NOT NULL, depth INTEGER NOT NULL, cycle TEXT, milestone TEXT, members TEXT, rank TEXT NOT NULL, ext_key TEXT, last_agent TEXT, health TEXT, health_at INTEGER, r_issues INTEGER NOT NULL DEFAULT 0, r_completed INTEGER NOT NULL DEFAULT 0, r_started INTEGER NOT NULL DEFAULT 0, r_canceled INTEGER NOT NULL DEFAULT 0, p_total REAL NOT NULL DEFAULT 0, p_completed REAL NOT NULL DEFAULT 0, p_started REAL NOT NULL DEFAULT 0, p_canceled REAL NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, canceled_at INTEGER, archived_at INTEGER, version INTEGER NOT NULL, review_contributors TEXT NOT NULL DEFAULT '[]', child_epoch INTEGER NOT NULL DEFAULT 0 CHECK(child_epoch >= 0))",
-
     "CREATE TABLE IF NOT EXISTS obj_review_policy (space TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS obj_review_items (item TEXT PRIMARY KEY, latest_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS obj_reviews (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, requested_by TEXT NOT NULL, reviewer TEXT NOT NULL, reviewer_controller TEXT NOT NULL, version INTEGER NOT NULL, material TEXT NOT NULL, generation INTEGER NOT NULL, request_seq INTEGER NOT NULL, requested_at INTEGER NOT NULL, request_note TEXT, state TEXT NOT NULL, decided_at INTEGER, decision TEXT, comment TEXT, dismissed_at INTEGER, dismissal TEXT, used_version INTEGER, UNIQUE(space, request_seq))",
@@ -19,7 +18,6 @@ pub const OBJ_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS obj_reviews_space ON obj_reviews (space, state, item)",
     "CREATE INDEX IF NOT EXISTS obj_reviews_open ON obj_reviews (item) WHERE used_version IS NULL AND state IN ('requested', 'approved')",
     "CREATE INDEX IF NOT EXISTS obj_items_last_agent ON obj_items (last_agent) WHERE last_agent IS NOT NULL",
-
     "CREATE UNIQUE INDEX IF NOT EXISTS obj_items_number ON obj_items (space, number)",
     "CREATE UNIQUE INDEX IF NOT EXISTS obj_items_ext ON obj_items (space, ext_key) WHERE ext_key IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS obj_items_updated ON obj_items (space, archived_at, state_cat, updated_at, id)",
@@ -80,7 +78,11 @@ pub const OBJ_SCHEMA: &[&str] = &[
 pub const OBJ_COLUMNS: &[(&str, &str, &str)] = &[
     ("obj_items", "ext_key", "TEXT"),
     ("obj_items", "last_agent", "TEXT"),
-    ("obj_items", "review_contributors", "TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "obj_items",
+        "review_contributors",
+        "TEXT NOT NULL DEFAULT '[]'",
+    ),
     (
         "obj_items",
         "child_epoch",

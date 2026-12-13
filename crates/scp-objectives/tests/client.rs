@@ -514,7 +514,9 @@ async fn review_wire_options() {
     assert_eq!(f.last().1, json!({"item":"itm_1"}));
     c.context("itm_1", None, None).await.unwrap();
     assert_eq!(f.last().1, json!({"item":"itm_1"}));
-    c.space_update("local/scp", &SpaceSet::default()).await.unwrap();
+    c.space_update("local/scp", &SpaceSet::default())
+        .await
+        .unwrap();
     assert_eq!(f.last().1, json!({"space":"local/scp","set":{}}));
     assert_eq!(json!(SpacesQuery::default()), json!({}));
     assert_eq!(json!(ObjItemsQuery::default()), json!({}));
@@ -535,11 +537,20 @@ async fn review_wire_options() {
     .unwrap();
     assert_eq!(f.last().1, json!({"view":"decisions","reviews":false}));
     let got = c
-        .get_with_options("itm_1", &[ObjInclude::Children], &GetOptions { reviews: Some(true) })
+        .get_with_options(
+            "itm_1",
+            &[ObjInclude::Children],
+            &GetOptions {
+                reviews: Some(true),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(got.item.review.unwrap().mode, ObjReviewMode::Required);
-    assert_eq!(f.last().1, json!({"item":"itm_1","include":["children"],"reviews":true}));
+    assert_eq!(
+        f.last().1,
+        json!({"item":"itm_1","include":["children"],"reviews":true})
+    );
     let ctx = c
         .context_with_options(
             "itm_1",
@@ -552,7 +563,10 @@ async fn review_wire_options() {
         .await
         .unwrap();
     assert_eq!(ctx.reason, Some(ObjDecisionReason::PeerReview));
-    assert_eq!(f.last().1, json!({"item":"itm_1","events":5,"related":2,"reviews":true}));
+    assert_eq!(
+        f.last().1,
+        json!({"item":"itm_1","events":5,"related":2,"reviews":true})
+    );
     let set = SpaceSet {
         settings: Some(ObjSpaceSettingsPatch {
             review: Some(ObjReviewPolicy::Required {
@@ -586,7 +600,10 @@ async fn review_wire_options() {
         request_note: None,
         client_id: Some("request".into()),
     };
-    let requested = c.review_request("itm_1", "ep_peer", &request).await.unwrap();
+    let requested = c
+        .review_request("itm_1", "ep_peer", &request)
+        .await
+        .unwrap();
     assert_eq!(requested.review.state, ObjReviewState::Requested);
     assert_eq!(
         f.last().1,
@@ -623,7 +640,10 @@ async fn review_wire_options() {
         )
         .await
         .unwrap();
-    assert_eq!(f.last().1, json!({"item":"itm_1","cursor":"next","limit":1}));
+    assert_eq!(
+        f.last().1,
+        json!({"item":"itm_1","cursor":"next","limit":1})
+    );
     assert_eq!(page.reviews, [decided.review]);
     assert_eq!(page.version, 5);
     assert_eq!(page.material, material);
@@ -635,7 +655,9 @@ async fn review_wire_options() {
         request_note: Some("Ready".into()),
         client_id: None,
     };
-    c.review_request("itm_1", "ep_peer", &replacement).await.unwrap();
+    c.review_request("itm_1", "ep_peer", &replacement)
+        .await
+        .unwrap();
     assert_eq!(
         f.last().1,
         json!({"item":"itm_1","reviewer":"ep_peer","if_version":5,"if_material":material,

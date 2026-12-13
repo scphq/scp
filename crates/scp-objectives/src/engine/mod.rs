@@ -722,7 +722,8 @@ fn named_ids(v: &Value, prefix: &str, out: &mut IndexSet<String>) {
                 if is_id(k, prefix) {
                     out.insert(k.clone());
                 }
-                let verdict = k == "comment" && x.is_string()
+                let verdict = k == "comment"
+                    && x.is_string()
                     && (o.contains_key("request_seq")
                         || (o.contains_key("decision") && o.contains_key("review")));
                 if !verdict && !FREE_TEXT.contains(&k.as_str()) {
@@ -824,9 +825,13 @@ impl Objectives {
             return Ok(());
         }
         if !self.review_required.load(Ordering::Acquire) {
-            if sql::one(self.sql(), "SELECT 1 FROM obj_review_policy WHERE space = ''", &[])
-                .await?
-                .is_none()
+            if sql::one(
+                self.sql(),
+                "SELECT 1 FROM obj_review_policy WHERE space = ''",
+                &[],
+            )
+            .await?
+            .is_none()
             {
                 return Ok(());
             }
@@ -835,7 +840,10 @@ impl Objectives {
                 self.review_required.store(true, Ordering::Release);
             }
         }
-        Err(err(ErrorCode::Unavailable, "this home requires review support"))
+        Err(err(
+            ErrorCode::Unavailable,
+            "this home requires review support",
+        ))
     }
 
     pub(in crate::engine) async fn pin_reviews(
@@ -856,7 +864,11 @@ impl Objectives {
 
     fn check_revision(&self, expected: Option<u64>) -> Res<()> {
         if let Some(expected) = expected
-            && self.review_facts()?.identity_revision().map_err(lookup_error)? != expected
+            && self
+                .review_facts()?
+                .identity_revision()
+                .map_err(lookup_error)?
+                != expected
         {
             return Err(err(
                 ErrorCode::Unavailable,
@@ -867,7 +879,11 @@ impl Objectives {
     }
 
     async fn reconcile_host(&self, revision: u64) -> Res<()> {
-        let cached = || self.reconciled_revision.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = || {
+            self.reconciled_revision
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         if *cached() == Some(revision) {
             return Ok(());
         }
@@ -889,7 +905,8 @@ impl Objectives {
             self.check_revision(Some(revision))?;
             self.stage(local);
             Ok(Value::Null)
-        })).await?;
+        }))
+        .await?;
         self.enqueue(ctx.outbox());
         *cached() = Some(revision);
         Ok(())
@@ -902,7 +919,8 @@ impl Objectives {
 
     /// Invoke on both sides of a binding change, in the same writer.
     pub async fn controller_changed_in_tx(&self, principal: &str) -> Res<ObjOutbox> {
-        self.identity_delta(&[principal.to_owned()], Some(principal)).await
+        self.identity_delta(&[principal.to_owned()], Some(principal))
+            .await
     }
 
     async fn identity_delta(&self, ids: &[String], binding: Option<&str>) -> Res<ObjOutbox> {
@@ -1000,7 +1018,10 @@ impl Objectives {
     }
 
     async fn transact<'a>(&'a self, work: sql::TxWork<'a>) -> Res<Value> {
-        let mut guard = Committing { engine: self, armed: true };
+        let mut guard = Committing {
+            engine: self,
+            armed: true,
+        };
         let out = self.sql.transaction(work).await;
         guard.armed = false;
         self.lock_committing().take();
@@ -1187,14 +1208,23 @@ impl Objectives {
             }
             passes += 1;
             if failed.is_some() || passes > 3 {
-                if out.is_ok() && self.reviews_enabled()
-                    && matches!(method, "obj_reviews" | "obj_get" | "obj_items" | "obj_spaces" | "obj_context")
+                if out.is_ok()
+                    && self.reviews_enabled()
+                    && matches!(
+                        method,
+                        "obj_reviews" | "obj_get" | "obj_items" | "obj_spaces" | "obj_context"
+                    )
                 {
-                    return Err(err(ErrorCode::Unavailable, "review read needs fresh upkeep"));
+                    return Err(err(
+                        ErrorCode::Unavailable,
+                        "review read needs fresh upkeep",
+                    ));
                 }
                 break;
             }
-            out = self.unit(&mut ctx, method, params.clone(), false, revision).await;
+            out = self
+                .unit(&mut ctx, method, params.clone(), false, revision)
+                .await;
         }
         match failed {
             Some(e) => Err(e),
@@ -1219,7 +1249,10 @@ impl Objectives {
                 let out = reader
                     .read_only(self.read_pass(ctx, method, params, revision))
                     .await;
-                if !ctx.outbox().is_empty() || !ctx.deliveries.is_empty() || !ctx.review_wakes.is_empty() {
+                if !ctx.outbox().is_empty()
+                    || !ctx.deliveries.is_empty()
+                    || !ctx.review_wakes.is_empty()
+                {
                     ctx.review_wakes.clear();
                     ctx.deliveries.clear();
                     return Err(sql::storage("snapshot read produced side effects"));
@@ -1311,7 +1344,10 @@ impl Objectives {
 
     async fn idempotent_now(&self, ctx: &mut Ctx, method: &str, mut params: Params) -> Res<Value> {
         if method.starts_with("obj_review") && !self.reviews_enabled() {
-            return Err(err(ErrorCode::MethodNotFound, format!("unknown method {method}")));
+            return Err(err(
+                ErrorCode::MethodNotFound,
+                format!("unknown method {method}"),
+            ));
         }
         let Some(client_id) = params.get("client_id").cloned() else {
             return self.dispatch(ctx, method, params).await;
@@ -1640,7 +1676,10 @@ impl Objectives {
     }
 
     async fn deliver_result(&self, ctx: &mut Ctx, out: &mut Value) -> Res<()> {
-        let mut deliveries = std::mem::take(&mut ctx.deliveries).into_iter().enumerate().peekable();
+        let mut deliveries = std::mem::take(&mut ctx.deliveries)
+            .into_iter()
+            .enumerate()
+            .peekable();
         for wake in std::mem::take(&mut ctx.review_wakes) {
             while let Some((index, d)) = deliveries.next_if(|(i, _)| *i < wake.delivery) {
                 self.deliver_event(ctx, index, d).await?;
@@ -1664,10 +1703,12 @@ impl Objectives {
         } else {
             self.host.deliver(d).await.map_err(enlist_error)
         };
-        result.map_err(|e| match ctx.delivery_ends.iter().position(|end| index < *end) {
-            Some(op) => decisions::op_error(e, op),
-            None => e,
-        })
+        result.map_err(
+            |e| match ctx.delivery_ends.iter().position(|end| index < *end) {
+                Some(op) => decisions::op_error(e, op),
+                None => e,
+            },
+        )
     }
 
     /// A committed change's events, for live watchers, and the side chats it starts or ends.
@@ -1703,10 +1744,17 @@ impl Objectives {
         Box::pin(async move {
             let enabled = self.reviews_enabled();
             if method.starts_with("obj_review") && !enabled {
-                return Err(err(ErrorCode::MethodNotFound, format!("unknown method {method}")));
+                return Err(err(
+                    ErrorCode::MethodNotFound,
+                    format!("unknown method {method}"),
+                ));
             }
             if let Some(value) = p.get("reviews")
-                && (!enabled || !matches!(method, "obj_get" | "obj_items" | "obj_spaces" | "obj_context")
+                && (!enabled
+                    || !matches!(
+                        method,
+                        "obj_get" | "obj_items" | "obj_spaces" | "obj_context"
+                    )
                     || !value.is_boolean())
             {
                 return Err(invalid("reviews is an optional boolean on supported reads"));

@@ -1,9 +1,7 @@
 //! Pinned identity facts and reconciliation of outstanding rounds.
 use super::{ReviewWrite, contributor_text, refused};
 use crate::engine::*;
-use crate::types::{
-    ObjAccess, ObjCategory, ObjReviewDismissal, ObjReviewPolicy, ObjReviewerClass,
-};
+use crate::types::{ObjAccess, ObjCategory, ObjReviewDismissal, ObjReviewPolicy, ObjReviewerClass};
 use std::collections::HashMap;
 
 #[allow(dead_code)]
@@ -42,7 +40,10 @@ pub(in crate::engine) fn lookup_error(_: RelayError) -> RelayError {
 }
 
 fn verified_root(p: &ReviewPlacement) -> bool {
-    p.complete && p.depth == Some(0) && p.parent_ep.is_none() && p.parent_addr.is_none()
+    p.complete
+        && p.depth == Some(0)
+        && p.parent_ep.is_none()
+        && p.parent_addr.is_none()
         && p.ancestors.is_empty()
 }
 
@@ -59,7 +60,8 @@ impl ReviewPage {
 
     fn add_member(&mut self, row: &Row) -> Res<()> {
         let role = spaces::parse_role(&row.str("role")?)?;
-        self.members.insert(row.str("principal")?, (role, row.int("tree")? == 1));
+        self.members
+            .insert(row.str("principal")?, (role, row.int("tree")? == 1));
         Ok(())
     }
 
@@ -78,7 +80,8 @@ impl ReviewPage {
             .flat_map(|path| &path.ancestors)
             .filter_map(|a| self.members.get(a))
             .filter_map(|(role, tree)| (agent && *tree).then_some(*role));
-        let best = base.into_iter()
+        let best = base
+            .into_iter()
             .chain((!agent && p.steward).then_some(ObjRole::Admin))
             .chain(self.members.get(id).map(|m| m.0))
             .chain(inherited)
@@ -106,7 +109,10 @@ impl ReviewPage {
         let agent = p.view.kind == ObjPrincipalKind::Agent;
         if agent {
             if *reviewer == ObjReviewerClass::Human
-                || p.view.address.as_deref().is_none_or(|a| js_trim(a).is_empty())
+                || p.view
+                    .address
+                    .as_deref()
+                    .is_none_or(|a| js_trim(a).is_empty())
                 || !verified_root(self.path(host, id).await?)
             {
                 return Ok(None);
@@ -124,13 +130,20 @@ impl ReviewPage {
             return Ok(None);
         };
         if human.retired
-            || !matches!(human.view.kind, ObjPrincipalKind::Human | ObjPrincipalKind::Member)
+            || !matches!(
+                human.view.kind,
+                ObjPrincipalKind::Human | ObjPrincipalKind::Member
+            )
             || !self.member(space, &p)
             || !self.member(space, &human)
         {
             return Ok(None);
         }
-        Ok(Some(Candidate { id: id.into(), controller, agent }))
+        Ok(Some(Candidate {
+            id: id.into(),
+            controller,
+            agent,
+        }))
     }
 
     async fn independent_reviewer(
@@ -151,7 +164,12 @@ impl ReviewPage {
         path.push(id.clone());
         for worker in [&item.agent, &item.last_agent].into_iter().flatten() {
             if path.contains(worker)
-                || self.path(host, worker).await?.ancestors.iter().any(|a| path.contains(a))
+                || self
+                    .path(host, worker)
+                    .await?
+                    .ancestors
+                    .iter()
+                    .any(|a| path.contains(a))
                 || host.authority(id, worker).await.map_err(lookup_error)?
                 || host.authority(worker, id).await.map_err(lookup_error)?
             {
@@ -178,7 +196,9 @@ impl ReviewPage {
             }
         };
         if let Some(candidate) = candidate
-            && self.independent_reviewer(obj.review_facts()?, &candidate, item, ids).await?
+            && self
+                .independent_reviewer(obj.review_facts()?, &candidate, item, ids)
+                .await?
         {
             return Ok(Some(candidate.controller));
         }
@@ -218,14 +238,17 @@ impl ReviewPage {
 
 impl Objectives {
     pub(in crate::engine) fn review_facts(&self) -> Res<&dyn ReviewHost> {
-        self.host.review_host().ok_or_else(|| {
-            err(ErrorCode::Unavailable, "review identities unavailable")
-        })
+        self.host
+            .review_host()
+            .ok_or_else(|| err(ErrorCode::Unavailable, "review identities unavailable"))
     }
 
     fn home_reviewer(&self, input: &str) -> bool {
-        !input.is_empty() && !input.starts_with("contact:")
-            && input.split_once('/').is_none_or(|(home, _)| self.host.is_home(home))
+        !input.is_empty()
+            && !input.starts_with("contact:")
+            && input
+                .split_once('/')
+                .is_none_or(|(home, _)| self.host.is_home(home))
     }
 
     async fn home_principal(&self, id: &str) -> Res<Option<ReviewPrincipal>> {
@@ -238,7 +261,11 @@ impl Objectives {
             .await
             .map_err(lookup_error)?;
         Ok(p.filter(|p| {
-            p.view.id == id && p.view.address.as_deref().is_none_or(|a| self.home_reviewer(a))
+            p.view.id == id
+                && p.view
+                    .address
+                    .as_deref()
+                    .is_none_or(|a| self.home_reviewer(a))
         }))
     }
 
@@ -268,7 +295,11 @@ impl Objectives {
         space: &Space,
         policy: ObjReviewPolicy,
     ) -> Res<ObjReviewPolicy> {
-        let ObjReviewPolicy::Required { reviewer, default_reviewer: Some(input) } = &policy else {
+        let ObjReviewPolicy::Required {
+            reviewer,
+            default_reviewer: Some(input),
+        } = &policy
+        else {
             return Ok(policy);
         };
         let id = self.reviewer_input(ctx, input).await?;
@@ -276,7 +307,10 @@ impl Objectives {
         if page.candidate(self, space, &policy, &id).await?.is_none() {
             return Err(refused("review_ineligible", "Reviewer is ineligible"));
         }
-        Ok(ObjReviewPolicy::Required { reviewer: *reviewer, default_reviewer: Some(id) })
+        Ok(ObjReviewPolicy::Required {
+            reviewer: *reviewer,
+            default_reviewer: Some(id),
+        })
     }
 
     pub(in crate::engine) async fn add_contributors(
@@ -332,21 +366,30 @@ impl Objectives {
             return Err(sql::storage("lost review contributors"));
         }
         if ids.len() != prior.len() {
-            self.sql.all(
-                "UPDATE obj_items SET review_contributors = ? WHERE id = ?",
-                &sql_args![contributor_text(&ids), &item.id],
-            ).await?;
+            self.sql
+                .all(
+                    "UPDATE obj_items SET review_contributors = ? WHERE id = ?",
+                    &sql_args![contributor_text(&ids), &item.id],
+                )
+                .await?;
             item.review_contributors = ids;
         }
         Ok(())
     }
 
     async fn single_page(&self, space: &Space) -> Res<ReviewPage> {
-        let mut page = ReviewPage { generation: self.generation(space).await?, ..Default::default() };
-        for row in self.sql.all(
-            "SELECT principal, role, tree FROM obj_members WHERE space = ?",
-            &sql_args![&space.row.id],
-        ).await? {
+        let mut page = ReviewPage {
+            generation: self.generation(space).await?,
+            ..Default::default()
+        };
+        for row in self
+            .sql
+            .all(
+                "SELECT principal, role, tree FROM obj_members WHERE space = ?",
+                &sql_args![&space.row.id],
+            )
+            .await?
+        {
             page.add_member(&row)?;
         }
         Ok(page)
@@ -398,7 +441,8 @@ impl Objectives {
         ).await?;
         if let Some(row) = row {
             let dismissed = ReviewRow::from_row(&row)?;
-            self.review_change(ctx, space, item, Some(round), (&dismissed).into()).await?;
+            self.review_change(ctx, space, item, Some(round), (&dismissed).into())
+                .await?;
         }
         Ok(())
     }
@@ -412,10 +456,14 @@ impl Objectives {
         item: &ItemRow,
     ) -> Res<()> {
         if space.review.required()
-            && let Some(round) = self.latest_review(item).await?.filter(ReviewRow::outstanding)
+            && let Some(round) = self
+                .latest_review(item)
+                .await?
+                .filter(ReviewRow::outstanding)
             && let Some(reason) = self.dismissal(write, space, item, &round, true).await?
         {
-            self.dismiss(write, ctx, space, item, &round, reason).await?;
+            self.dismiss(write, ctx, space, item, &round, reason)
+                .await?;
         }
         Ok(())
     }
@@ -424,12 +472,16 @@ impl Objectives {
         let ids: IndexSet<_> = rounds.iter().map(|r| r.space.as_str()).collect();
         let ids = SqlValue::json_list(&ids.into_iter().collect::<Vec<_>>());
         let mut pages = HashMap::new();
-        for row in self.sql.all(
-            "SELECT s.*, IFNULL(p.generation, 0) AS generation FROM obj_spaces s
+        for row in self
+            .sql
+            .all(
+                "SELECT s.*, IFNULL(p.generation, 0) AS generation FROM obj_spaces s
              LEFT JOIN obj_review_policy p ON p.space = s.id
              WHERE s.id IN (SELECT value FROM json_each(?))",
-            std::slice::from_ref(&ids),
-        ).await? {
+                std::slice::from_ref(&ids),
+            )
+            .await?
+        {
             let space = Space::from_row(&row)?;
             let page = ReviewPage {
                 generation: rows::nonnegative(&row, "generation")?,
@@ -437,12 +489,18 @@ impl Objectives {
             };
             pages.insert(space.row.id.clone(), (space, page));
         }
-        for row in self.sql.all(
-            "SELECT space, principal, role, tree FROM obj_members
+        for row in self
+            .sql
+            .all(
+                "SELECT space, principal, role, tree FROM obj_members
              WHERE space IN (SELECT value FROM json_each(?))",
-            &[ids],
-        ).await? {
-            let (_, page) = pages.get_mut(&row.str("space")?).ok_or_else(|| spaces::gone("space"))?;
+                &[ids],
+            )
+            .await?
+        {
+            let (_, page) = pages
+                .get_mut(&row.str("space")?)
+                .ok_or_else(|| spaces::gone("space"))?;
             page.add_member(&row)?;
         }
         Ok(pages)
@@ -481,31 +539,47 @@ impl Objectives {
              AND r.item > ? {filter} ORDER BY r.item LIMIT ?"
         );
         loop {
-            let rounds = self.sql.all(&query, &args).await?.iter().map(|row| {
-                let round = ReviewRow::from_row(row)?;
-                if round.id != row.str("latest_id")? {
-                    return Err(sql::storage("outstanding review is not the latest round"));
-                }
-                Ok(round)
-            }).collect::<Res<Vec<_>>>()?;
+            let rounds = self
+                .sql
+                .all(&query, &args)
+                .await?
+                .iter()
+                .map(|row| {
+                    let round = ReviewRow::from_row(row)?;
+                    if round.id != row.str("latest_id")? {
+                        return Err(sql::storage("outstanding review is not the latest round"));
+                    }
+                    Ok(round)
+                })
+                .collect::<Res<Vec<_>>>()?;
             let Some(last) = rounds.last() else { break };
             args[0] = (&last.item).into();
             let ids: Vec<_> = rounds.iter().map(|r| r.item.as_str()).collect();
             let mut items = HashMap::new();
-            for row in self.sql.all(
-                "SELECT * FROM obj_items WHERE id IN (SELECT value FROM json_each(?))",
-                &[SqlValue::json_list(&ids)],
-            ).await? {
+            for row in self
+                .sql
+                .all(
+                    "SELECT * FROM obj_items WHERE id IN (SELECT value FROM json_each(?))",
+                    &[SqlValue::json_list(&ids)],
+                )
+                .await?
+            {
                 let item = ItemRow::from_row(&row)?;
                 items.insert(item.id.clone(), item);
             }
             let mut pages = self.review_page(&rounds).await?;
             for round in &rounds {
-                let item = items.get_mut(&round.item).filter(|i| i.space == round.space)
+                let item = items
+                    .get_mut(&round.item)
+                    .filter(|i| i.space == round.space)
                     .ok_or_else(|| spaces::gone("review item"))?;
-                let (space, page) = pages.get_mut(&round.space).ok_or_else(|| spaces::gone("space"))?;
+                let (space, page) = pages
+                    .get_mut(&round.space)
+                    .ok_or_else(|| spaces::gone("space"))?;
                 if matches!(scope, Scope::All) {
-                    let ids = self.add_contributors(item, ContributionChange::Rebind).await?;
+                    let ids = self
+                        .add_contributors(item, ContributionChange::Rebind)
+                        .await?;
                     self.save_contributors(write, item, ids).await?;
                 }
                 if let Some(reason) = page.dismissal(self, space, item, round, false).await? {
@@ -532,7 +606,9 @@ impl Objectives {
             ).await?;
             for row in &rows {
                 let mut item = ItemRow::from_row(row)?;
-                let ids = self.add_contributors(&item, ContributionChange::Rebind).await?;
+                let ids = self
+                    .add_contributors(&item, ContributionChange::Rebind)
+                    .await?;
                 self.save_contributors(write, &mut item, ids).await?;
                 after = item.id;
             }

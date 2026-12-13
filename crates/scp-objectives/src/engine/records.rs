@@ -1968,7 +1968,10 @@ impl Objectives {
             let id = e.str("id")?;
             let old_kind = e.str("kind")?;
             let old_meta = json_stored(e.opt_str("meta")?.as_deref(), json!({}))?;
-            let before = e.opt_int("removed_at")?.is_none().then_some((old_kind.as_str(), &old_meta));
+            let before = e
+                .opt_int("removed_at")?
+                .is_none()
+                .then_some((old_kind.as_str(), &old_meta));
             let material = review::link_changes_material(before, (kind, &meta));
             review::protect_completed(&space.review, &item, material)?;
             self.sql
@@ -2456,7 +2459,10 @@ impl Objectives {
                     let (filter, q) = match f {
                         Value::String(s) => {
                             let ObjQuery { filter, q } = parse_obj_query(&s)?;
-                            (json!(filter), if q.is_empty() { Value::Null } else { q.into() })
+                            (
+                                json!(filter),
+                                if q.is_empty() { Value::Null } else { q.into() },
+                            )
                         }
                         other => (other, Value::Null),
                     };

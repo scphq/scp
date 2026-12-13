@@ -22,24 +22,42 @@ async fn setup(private: bool, concurrent: bool) -> (World, Arc<Counting>) {
     let sql = Arc::new(Counting::new(store().await));
     let w = World::with_reviews(sql.clone(), concurrent).await;
     let pg = std::env::var("SCP_TEST_PG_URL").or_else(|_| std::env::var("SCP_RELAY_TEST_PG"));
-    let expected = if pg.is_ok() { Dialect::Postgres } else { Dialect::Sqlite };
+    let expected = if pg.is_ok() {
+        Dialect::Postgres
+    } else {
+        Dialect::Sqlite
+    };
     assert_eq!(w.obj.sql().dialect(), expected);
     assert!(w.obj.reviews_enabled());
     for (agent, controller) in [(ROOT, PEER), (WORKER, OWNER), (LEAD, OWNER)] {
         w.agent(agent);
         w.member(controller);
-        w.state.lock().unwrap().controllers.insert(agent.into(), Some(controller.into()));
+        w.state
+            .lock()
+            .unwrap()
+            .controllers
+            .insert(agent.into(), Some(controller.into()));
     }
     let access = if private { "private" } else { "org_write" };
-    w.ok(&human(), "obj_space_create", json!({
-        "slug":"work", "key":"WK", "access":access,
-        "settings":{"review":{"mode":"required","reviewer":"either"}}
-    })).await;
+    w.ok(
+        &human(),
+        "obj_space_create",
+        json!({
+            "slug":"work", "key":"WK", "access":access,
+            "settings":{"review":{"mode":"required","reviewer":"either"}}
+        }),
+    )
+    .await;
     if private {
         for id in [PEER, ROOT, WORKER, OWNER] {
-            w.ok(&human(), "obj_space_member", json!({
-                "space":"work", "principal":id, "role":"member"
-            })).await;
+            w.ok(
+                &human(),
+                "obj_space_member",
+                json!({
+                    "space":"work", "principal":id, "role":"member"
+                }),
+            )
+            .await;
         }
     }
     (w, sql)
@@ -47,16 +65,23 @@ async fn setup(private: bool, concurrent: bool) -> (World, Arc<Counting>) {
 
 async fn create(w: &World, fields: Value) -> String {
     let mut p = json!({"space":"work","title":"Work","kind":"issue"});
-    p.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-    w.ok(&human(), "obj_create", p).await["id"].as_str().unwrap().to_owned()
+    p.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    w.ok(&human(), "obj_create", p).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 async fn get(w: &World, item: &str) -> Value {
-    w.ok(&human(), "obj_get", json!({"item":item,"reviews":true})).await
+    w.ok(&human(), "obj_get", json!({"item":item,"reviews":true}))
+        .await
 }
 
 async fn set(w: &World, item: &str, fields: Value) -> Value {
-    w.ok(&human(), "obj_update", json!({"item":item,"set":fields})).await
+    w.ok(&human(), "obj_update", json!({"item":item,"set":fields}))
+        .await
 }
 
 async fn history(w: &World, item: &str) -> Value {
@@ -64,8 +89,15 @@ async fn history(w: &World, item: &str) -> Value {
 }
 
 async fn events(w: &World, item: &str) -> Vec<Value> {
-    let page = w.ok(&human(), "obj_events", json!({"space":"work","item":item})).await;
-    let frames: Vec<_> = w.state.lock().unwrap().emitted.iter()
+    let page = w
+        .ok(&human(), "obj_events", json!({"space":"work","item":item}))
+        .await;
+    let frames: Vec<_> = w
+        .state
+        .lock()
+        .unwrap()
+        .emitted
+        .iter()
         .filter(|e| e.item.as_deref() == Some(item))
         .map(|e| json!(e.event))
         .collect();
@@ -83,13 +115,25 @@ struct Effects {
 async fn effects(w: &World) -> Effects {
     let mut rows = Vec::new();
     for table in [
-        "obj_spaces ORDER BY id", "obj_items ORDER BY id", "obj_reviews ORDER BY id",
-        "obj_review_items ORDER BY item", "obj_events ORDER BY space, seq",
-        "obj_notifs ORDER BY id", "obj_wakes ORDER BY item, at, outcome",
-        "obj_idem ORDER BY caller, client_id", "obj_subs ORDER BY target, principal",
-        "obj_comments ORDER BY id", "obj_links ORDER BY id",
+        "obj_spaces ORDER BY id",
+        "obj_items ORDER BY id",
+        "obj_reviews ORDER BY id",
+        "obj_review_items ORDER BY item",
+        "obj_events ORDER BY space, seq",
+        "obj_notifs ORDER BY id",
+        "obj_wakes ORDER BY item, at, outcome",
+        "obj_idem ORDER BY caller, client_id",
+        "obj_subs ORDER BY target, principal",
+        "obj_comments ORDER BY id",
+        "obj_links ORDER BY id",
     ] {
-        rows.push(w.obj.sql().all(&format!("SELECT * FROM {table}"), &[]).await.unwrap());
+        rows.push(
+            w.obj
+                .sql()
+                .all(&format!("SELECT * FROM {table}"), &[])
+                .await
+                .unwrap(),
+        );
     }
     Effects {
         rows,
@@ -107,9 +151,16 @@ async fn refused(w: &World, caller: &ObjCaller, method: &str, p: Value, reason: 
 }
 
 async fn blocked(w: &World, item: &str) {
-    refused(w, &human(), "obj_update", json!({
-        "item":item,"set":{"state":"done"}
-    }), "review_required").await;
+    refused(
+        w,
+        &human(),
+        "obj_update",
+        json!({
+            "item":item,"set":{"state":"done"}
+        }),
+        "review_required",
+    )
+    .await;
 }
 
 async fn pins(w: &World, item: &str, reviewer: &str) -> Value {
@@ -160,26 +211,47 @@ async fn e2_rounds() {
     p["client_id"] = json!("first");
     let mark = effects(&w).await;
     for (note, code) in [
-        (Value::Null, "invalid_params"), (json!(" "), "invalid_params"),
-        (json!("é".repeat(8193)), "too_large"), (json!("scp_t_secret"), "secret_refused"),
+        (Value::Null, "invalid_params"),
+        (json!(" "), "invalid_params"),
+        (json!("é".repeat(8193)), "too_large"),
+        (json!("scp_t_secret"), "secret_refused"),
     ] {
         p["request_note"] = note;
-        assert_eq!(w.code(&human(), "obj_review_request", p.clone()).await, code);
+        assert_eq!(
+            w.code(&human(), "obj_review_request", p.clone()).await,
+            code
+        );
     }
     assert_eq!(effects(&w).await, mark);
     p["request_note"] = json!("é".repeat(8192));
     w.advance(1000);
     let first = w.ok(&human(), "obj_review_request", p.clone()).await;
     let second = request(&w, &id, ROOT, &human()).await;
-    refused(&w, &root, "obj_review_decide", approve(&first["review"]), "review_stale").await;
+    refused(
+        &w,
+        &root,
+        "obj_review_decide",
+        approve(&first["review"]),
+        "review_stale",
+    )
+    .await;
     let mark = effects(&w).await;
     let mut vote = send_back(&second);
     vote.as_object_mut().unwrap().remove("comment");
-    assert_eq!(w.code(&root, "obj_review_decide", vote.clone()).await, "invalid_params");
+    assert_eq!(
+        w.code(&root, "obj_review_decide", vote.clone()).await,
+        "invalid_params"
+    );
     vote["comment"] = json!("🧪".repeat(4097));
-    assert_eq!(w.code(&root, "obj_review_decide", vote.clone()).await, "too_large");
+    assert_eq!(
+        w.code(&root, "obj_review_decide", vote.clone()).await,
+        "too_large"
+    );
     vote["comment"] = json!("scp_t_secret");
-    assert_eq!(w.code(&root, "obj_review_decide", vote).await, "secret_refused");
+    assert_eq!(
+        w.code(&root, "obj_review_decide", vote).await,
+        "secret_refused"
+    );
     assert_eq!(effects(&w).await, mark);
     let current = get(&w, &id).await;
     assert_eq!(current["version"], before["version"]);
@@ -199,15 +271,26 @@ async fn e2_rounds() {
     set(&w, &id, json!({"priority":1})).await;
     let done = set(&w, &id, json!({"state":"done"})).await;
     assert_eq!(done["version"], third["version"].as_i64().unwrap() + 3);
-    let page = w.ok(&root, "obj_reviews", json!({"item":id,"limit":2})).await;
+    let page = w
+        .ok(&root, "obj_reviews", json!({"item":id,"limit":2}))
+        .await;
     let mut used = answer["review"].clone();
     used["used_version"] = done["version"].clone();
     assert_eq!(page["reviews"], json!([used, sent["review"]]));
     assert_eq!(page["latest_id"], third["id"]);
     assert_eq!(page["principals"][ROOT]["kind"], "agent");
     assert!(!page.to_string().contains("reviewer_controller"));
-    assert_eq!(page["cursor"], query::encode_cursor(&[json!(id), second["request_seq"].clone()]));
-    let rest = w.ok(&root, "obj_reviews", json!({"item":id,"cursor":page["cursor"]})).await;
+    assert_eq!(
+        page["cursor"],
+        query::encode_cursor(&[json!(id), second["request_seq"].clone()])
+    );
+    let rest = w
+        .ok(
+            &root,
+            "obj_reviews",
+            json!({"item":id,"cursor":page["cursor"]}),
+        )
+        .await;
     assert_eq!(rest["cursor"], Value::Null);
     assert_eq!(rest["latest_id"], third["id"]);
     assert_eq!(rest["reviews"].as_array().unwrap().len(), 1);
@@ -219,7 +302,8 @@ async fn e2_rounds() {
     for bad in [
         json!({"item":other,"cursor":page["cursor"]}),
         json!({"item":id,"cursor":query::encode_cursor(&[json!(id),json!(0)])}),
-        json!({"item":id,"limit":0}), json!({"item":id,"client_id":"read"}),
+        json!({"item":id,"limit":0}),
+        json!({"item":id,"client_id":"read"}),
     ] {
         assert_eq!(w.code(&root, "obj_reviews", bad).await, "invalid_params");
     }
@@ -229,7 +313,10 @@ async fn e2_rounds() {
     assert_eq!(w.ok(&human(), "obj_review_request", p.clone()).await, first);
     assert_eq!(w.ok(&root, "obj_review_decide", vote).await, answer);
     p["request_note"] = json!("Other");
-    assert_eq!(w.code(&human(), "obj_review_request", p).await, "invalid_params");
+    assert_eq!(
+        w.code(&human(), "obj_review_request", p).await,
+        "invalid_params"
+    );
     assert_eq!(effects(&w).await, mark);
 
     let original = approved(&w, &other, &root).await;
@@ -254,7 +341,15 @@ async fn e3_revert() {
     let (w, _) = setup(false, true).await;
     let peer = w.member(PEER);
     for decide in [false, true] {
-        for cause in ["title", "body", "head", "remove", "child", "ineligible", "canceled"] {
+        for cause in [
+            "title",
+            "body",
+            "head",
+            "remove",
+            "child",
+            "ineligible",
+            "canceled",
+        ] {
             let id = create(&w, json!({"state":"todo"})).await;
             let pr = w.ok(&human(), "obj_put", link(&id, "1")).await;
             let round = if decide {
@@ -273,13 +368,25 @@ async fn e3_revert() {
                     set(&w, &id, json!({"title":"Other","owner":PEER})).await;
                 }
                 "canceled" => {
-                    set(&w, &id, json!({"title":"Other","owner":PEER,"state":"canceled"})).await;
+                    set(
+                        &w,
+                        &id,
+                        json!({"title":"Other","owner":PEER,"state":"canceled"}),
+                    )
+                    .await;
                 }
-                "title" => { set(&w, &id, json!({"title":"Other"})).await; }
-                "body" => { set(&w, &id, json!({"body":"More"})).await; }
-                "head" => { w.ok(&human(), "obj_put", link(&id, "2")).await; }
+                "title" => {
+                    set(&w, &id, json!({"title":"Other"})).await;
+                }
+                "body" => {
+                    set(&w, &id, json!({"body":"More"})).await;
+                }
+                "head" => {
+                    w.ok(&human(), "obj_put", link(&id, "2")).await;
+                }
                 "remove" => {
-                    w.ok(&human(), "obj_rm", json!({"type":"link","id":pr["id"]})).await;
+                    w.ok(&human(), "obj_rm", json!({"type":"link","id":pr["id"]}))
+                        .await;
                 }
                 "child" => child = Some(create(&w, json!({"parent":id})).await),
                 _ => unreachable!(),
@@ -298,55 +405,92 @@ async fn e3_revert() {
             assert_eq!(dismissed["decided_at"], round["decided_at"]);
             w.advance(1000);
             match cause {
-                "head" | "remove" => { w.ok(&human(), "obj_put", link(&id, "1")).await; }
-                "child" => { set(&w, &child.unwrap(), json!({"parent":null})).await; }
+                "head" | "remove" => {
+                    w.ok(&human(), "obj_put", link(&id, "1")).await;
+                }
+                "child" => {
+                    set(&w, &child.unwrap(), json!({"parent":null})).await;
+                }
                 _ => {
-                    set(&w, &id, json!({
-                        "title":"Work","body":"","state":"todo","owner":"me"
-                    })).await;
+                    set(
+                        &w,
+                        &id,
+                        json!({
+                            "title":"Work","body":"","state":"todo","owner":"me"
+                        }),
+                    )
+                    .await;
                 }
             }
             let reverted = history(&w, &id).await;
             assert_eq!(reverted["reviews"], after["reviews"]);
             assert_eq!(reverted["material"] == round["material"], cause != "child");
             let log = events(&w, &id).await;
-            let dismissals: Vec<_> = log.iter().filter(|e| {
-                e["changes"]["review"]["to"]["state"] == "dismissed"
-            }).collect();
+            let dismissals: Vec<_> = log
+                .iter()
+                .filter(|e| e["changes"]["review"]["to"]["state"] == "dismissed")
+                .collect();
             assert_eq!(dismissals.len(), 1);
-            assert_eq!(dismissals[0]["changes"]["review"]["to"]["dismissal"], expected);
-            assert_eq!(dismissals[0]["changes"]["review"]["from"]["state"], round["state"]);
+            assert_eq!(
+                dismissals[0]["changes"]["review"]["to"]["dismissal"],
+                expected
+            );
+            assert_eq!(
+                dismissals[0]["changes"]["review"]["from"]["state"],
+                round["state"]
+            );
             blocked(&w, &id).await;
         }
     }
     for (reason, change, undo) in [
-        ("space_archived", json!({"archived":true,"access":"private"}),
-         json!({"archived":false,"access":"org_write"})),
-        ("policy_changed", json!({"settings":{"review":{"mode":"none"}}}),
-         json!({"settings":{"review":{"mode":"required","reviewer":"either"}}})),
+        (
+            "space_archived",
+            json!({"archived":true,"access":"private"}),
+            json!({"archived":false,"access":"org_write"}),
+        ),
+        (
+            "policy_changed",
+            json!({"settings":{"review":{"mode":"none"}}}),
+            json!({"settings":{"review":{"mode":"required","reviewer":"either"}}}),
+        ),
     ] {
         let id = create(&w, json!({})).await;
         approved(&w, &id, &peer).await;
         for fields in [change, undo] {
-            w.ok(&human(), "obj_space_update", json!({
-                "space":"work","set":fields,"reason":"Adjust review"
-            })).await;
+            w.ok(
+                &human(),
+                "obj_space_update",
+                json!({
+                    "space":"work","set":fields,"reason":"Adjust review"
+                }),
+            )
+            .await;
             w.advance(1000);
         }
         assert_eq!(history(&w, &id).await["reviews"][0]["dismissal"], reason);
         let log = events(&w, &id).await;
-        assert_eq!(log.iter().filter(|e| e["summary"] == "Independent review dismissed").count(), 1);
+        assert_eq!(
+            log.iter()
+                .filter(|e| e["summary"] == "Independent review dismissed")
+                .count(),
+            1
+        );
         blocked(&w, &id).await;
     }
 }
 
 async fn default_reviewer(w: &World, reviewer: &str) {
-    w.ok(&human(), "obj_space_update", json!({
-        "space":"work","reason":"Route hand-backs",
-        "set":{"settings":{"review":{
-            "mode":"required","reviewer":"either","default_reviewer":reviewer
-        }}}
-    })).await;
+    w.ok(
+        &human(),
+        "obj_space_update",
+        json!({
+            "space":"work","reason":"Route hand-backs",
+            "set":{"settings":{"review":{
+                "mode":"required","reviewer":"either","default_reviewer":reviewer
+            }}}
+        }),
+    )
+    .await;
 }
 
 fn handback(id: &str, links: usize) -> Value {
@@ -371,17 +515,27 @@ async fn handback_notice(cause: &str) {
     let id = create(&w, json!({"agent":WORKER})).await;
     match cause {
         "gone" => {
-            w.change(&[ROOT.into()], None, |s| { s.principals.remove(ROOT); }).await.unwrap();
+            w.change(&[ROOT.into()], None, |s| {
+                s.principals.remove(ROOT);
+            })
+            .await
+            .unwrap();
         }
         "unbound" => {
             w.change(&[ROOT.into()], Some(ROOT), |s| {
                 s.controllers.insert(ROOT.into(), None);
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
         }
         "parent" => w.set_parent(WORKER, ROOT),
         _ => {}
     }
-    let caller = if cause == "system" { Ctx::system().caller } else { human() };
+    let caller = if cause == "system" {
+        Ctx::system().caller
+    } else {
+        human()
+    };
     let mut batch = handback(&id, 1);
     batch["client_id"] = json!("batch");
     let comment = &mut batch["ops"][0]["params"];
@@ -390,15 +544,28 @@ async fn handback_notice(cause: &str) {
         comment["body"] = json!("🧪".repeat(16384));
     }
     let out = w.ok(&caller, "obj_batch", batch.clone()).await;
-    let prefix = if cause == "gone" { "🧪".repeat(16377) } else { "Ready".to_owned() };
+    let prefix = if cause == "gone" {
+        "🧪".repeat(16377)
+    } else {
+        "Ready".to_owned()
+    };
     let expected = format!("{prefix}\n\nA reviewer must be named.");
     assert_eq!(out["results"][0]["body"], expected);
     assert_eq!(out["results"][3], json!({"moved":1}));
-    let stored = w.ok(&human(), "obj_records", json!({"item":id,"type":"comment"})).await;
+    let stored = w
+        .ok(&human(), "obj_records", json!({"item":id,"type":"comment"}))
+        .await;
     assert_eq!(stored["records"][0]["body"], expected);
     let item = get(&w, &id).await;
     assert_eq!(item["state"], "in_review");
-    assert_eq!(item["agent"], if cause == "parent" { json!(ROOT) } else { Value::Null });
+    assert_eq!(
+        item["agent"],
+        if cause == "parent" {
+            json!(ROOT)
+        } else {
+            Value::Null
+        }
+    );
     assert_eq!(history(&w, &id).await["reviews"], json!([]));
     let before = effects(&w).await;
     let p = batch["ops"][0]["params"].clone();
@@ -413,7 +580,9 @@ async fn handback_mismatch() {
     let plain = w.ok(&human(), "obj_batch", handback(&id, 0)).await;
     assert_eq!(plain["results"][0]["body"], "Ready");
     default_reviewer(&w, PEER).await;
-    for case in ["noop", "blocked", "canceled", "gap", "none", "comment", "move", "release"] {
+    for case in [
+        "noop", "blocked", "canceled", "gap", "none", "comment", "move", "release",
+    ] {
         let state = match case {
             "noop" => "in_review",
             "canceled" => "canceled",
@@ -440,7 +609,8 @@ async fn handback_mismatch() {
             }
             "release" => {
                 ops[3]["params"]["client_id"] = json!("prior-release");
-                w.ok(&human(), "obj_release", ops[3]["params"].clone()).await;
+                w.ok(&human(), "obj_release", ops[3]["params"].clone())
+                    .await;
                 set(&w, &id, json!({"agent":WORKER})).await;
             }
             _ => {}
@@ -502,7 +672,10 @@ async fn e4_handback() {
     assert_eq!(log.last().unwrap()["seq"], fresh["request_seq"]);
     let mark = effects(&w).await;
     assert_eq!(w.ok(&worker, "obj_batch", batch).await, out);
-    let err = w.call(&human(), "obj_review_request", stale).await.unwrap_err();
+    let err = w
+        .call(&human(), "obj_review_request", stale)
+        .await
+        .unwrap_err();
     assert_eq!(err.code.as_str(), "conflict");
     assert_eq!(err.detail.unwrap()["version"], after["version"]);
     assert_eq!(effects(&w).await, mark);
@@ -510,21 +683,31 @@ async fn e4_handback() {
     for n in [0, 2] {
         let item = create(&w, json!({"agent":WORKER})).await;
         let mut p = handback(&item, n);
-        p["ops"][n + 2]["params"].as_object_mut().unwrap().remove("to");
+        p["ops"][n + 2]["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("to");
         w.ok(&human(), "obj_batch", p).await;
         let got = get(&w, &item).await;
         assert_eq!(got["links_count"], n);
         assert_eq!(got["review"]["latest"]["reviewer"], ROOT);
-        assert_eq!(got["review"]["latest"]["material"], got["review"]["material"]);
+        assert_eq!(
+            got["review"]["latest"]["material"],
+            got["review"]["material"]
+        );
     }
     let item = create(&w, json!({"agent":WORKER})).await;
     let mut batch = handback(&item, 2);
     batch["client_id"] = json!("failed");
     batch["ops"][0]["params"]["client_id"] = json!("failed-comment");
     let fault = match w.obj.sql().dialect() {
-        Dialect::Sqlite => "CREATE TRIGGER fail_request BEFORE INSERT ON obj_reviews
-                            BEGIN SELECT RAISE(ABORT, 'no storage'); END",
-        Dialect::Postgres => "ALTER TABLE obj_reviews ADD CONSTRAINT fail_request CHECK (false) NOT VALID",
+        Dialect::Sqlite => {
+            "CREATE TRIGGER fail_request BEFORE INSERT ON obj_reviews
+                            BEGIN SELECT RAISE(ABORT, 'no storage'); END"
+        }
+        Dialect::Postgres => {
+            "ALTER TABLE obj_reviews ADD CONSTRAINT fail_request CHECK (false) NOT VALID"
+        }
     };
     w.obj.sql().all(fault, &[]).await.unwrap();
     let before = effects(&w).await;
@@ -550,28 +733,37 @@ async fn e5_grants() {
     let initial = approved(&w, &id, &root).await;
     let before = effects(&w).await;
     sql.fail_group.store(true, Ordering::Relaxed);
-    assert_eq!(w.code(&system, "obj_grant_map", rpc.clone()).await, "unavailable");
+    assert_eq!(
+        w.code(&system, "obj_grant_map", rpc.clone()).await,
+        "unavailable"
+    );
     assert_eq!(effects(&w).await, before);
 
     let barrier = w.state.lock().unwrap().barrier.clone();
     let pin = barrier.read().await;
     let mut pending = None;
-    w.obj.sql().transaction(Box::pin(async {
-        sql.fail_group.store(true, Ordering::Relaxed);
-        let failed = w.obj.map_objective(
-            &human(), WORKER, spec.as_object().unwrap(), "Part", None,
-        ).await;
-        assert_eq!(failed.unwrap_err().code.as_str(), "unavailable");
-        assert_eq!(effects(&w).await, before);
-        let (mapped, out) = w.obj.map_objective(
-            &human(), WORKER, spec.as_object().unwrap(), "Part", None,
-        ).await?;
-        assert_eq!(mapped["short_id"], "WK-2");
-        assert!(!out.is_empty());
-        assert_eq!(w.state.lock().unwrap().emitted.len(), before.emitted);
-        pending = Some(out);
-        Ok(Value::Null)
-    })).await.unwrap();
+    w.obj
+        .sql()
+        .transaction(Box::pin(async {
+            sql.fail_group.store(true, Ordering::Relaxed);
+            let failed = w
+                .obj
+                .map_objective(&human(), WORKER, spec.as_object().unwrap(), "Part", None)
+                .await;
+            assert_eq!(failed.unwrap_err().code.as_str(), "unavailable");
+            assert_eq!(effects(&w).await, before);
+            let (mapped, out) = w
+                .obj
+                .map_objective(&human(), WORKER, spec.as_object().unwrap(), "Part", None)
+                .await?;
+            assert_eq!(mapped["short_id"], "WK-2");
+            assert!(!out.is_empty());
+            assert_eq!(w.state.lock().unwrap().emitted.len(), before.emitted);
+            pending = Some(out);
+            Ok(Value::Null)
+        }))
+        .await
+        .unwrap();
     drop(pin);
     w.obj.publish(pending.unwrap()).await;
     let rounds = history(&w, &id).await;
@@ -580,24 +772,36 @@ async fn e5_grants() {
     assert_ne!(rounds["material"], initial["material"]);
     approved(&w, &id, &root).await;
     set(&w, &id, json!({"state":"done"})).await;
-    refused(&w, &human(), "obj_create", json!({
-        "kind":"issue","parent":id,"title":"Refused","agent":WORKER
-    }), "reopen_first").await;
+    refused(
+        &w,
+        &human(),
+        "obj_create",
+        json!({
+            "kind":"issue","parent":id,"title":"Refused","agent":WORKER
+        }),
+        "reopen_first",
+    )
+    .await;
     let before = effects(&w).await;
     // Force upkeep inside each savepoint before the completed parent rejects the child.
     w.advance(86_400_000);
     assert_eq!(w.ok(&system, "obj_grant_map", rpc).await, Value::Null);
     assert_eq!(effects(&w).await, before);
     let pin = barrier.read().await;
-    w.obj.sql().transaction(Box::pin(async {
-        let (mapped, out) = w.obj.map_objective(
-            &human(), WORKER, spec.as_object().unwrap(), "Refused", None,
-        ).await?;
-        assert!(mapped.is_null() && out.is_empty());
-        assert_eq!(w.obj.sql().in_write_transaction(), Some(true));
-        assert_eq!(effects(&w).await, before);
-        Ok(Value::Null)
-    })).await.unwrap();
+    w.obj
+        .sql()
+        .transaction(Box::pin(async {
+            let (mapped, out) = w
+                .obj
+                .map_objective(&human(), WORKER, spec.as_object().unwrap(), "Refused", None)
+                .await?;
+            assert!(mapped.is_null() && out.is_empty());
+            assert_eq!(w.obj.sql().in_write_transaction(), Some(true));
+            assert_eq!(effects(&w).await, before);
+            Ok(Value::Null)
+        }))
+        .await
+        .unwrap();
     drop(pin);
     assert_eq!(effects(&w).await, before);
     let next = create(&w, json!({})).await;
@@ -606,8 +810,12 @@ async fn e5_grants() {
     set(&w, &id, json!({"state":"todo"})).await;
     request(&w, &id, ROOT, &human()).await;
     w.ok(&root, "obj_claim", json!({"item":id})).await;
-    assert_eq!(history(&w, &id).await["reviews"][0]["dismissal"], "ineligible");
-    w.ok(&root, "obj_claim", json!({"item":id,"release":true})).await;
+    assert_eq!(
+        history(&w, &id).await["reviews"][0]["dismissal"],
+        "ineligible"
+    );
+    w.ok(&root, "obj_claim", json!({"item":id,"release":true}))
+        .await;
     let p = pins(&w, &id, ROOT).await;
     refused(&w, &human(), "obj_review_request", p, "review_ineligible").await;
     let prior = approved(&w, &id, &w.member(OWNER)).await;
@@ -616,25 +824,42 @@ async fn e5_grants() {
     let mark = w.state.lock().unwrap().emitted.len();
     let pin = barrier.read().await;
     let mut pending = None;
-    w.obj.sql().transaction(Box::pin(async {
-        let (moved, out) = w.obj.release_in_tx(ROOT, Some(WORKER)).await?;
-        assert_eq!(moved, 1);
-        assert_eq!(w.state.lock().unwrap().emitted.len(), mark);
-        pending = Some(out);
-        Ok(Value::Null)
-    })).await.unwrap();
+    w.obj
+        .sql()
+        .transaction(Box::pin(async {
+            let (moved, out) = w.obj.release_in_tx(ROOT, Some(WORKER)).await?;
+            assert_eq!(moved, 1);
+            assert_eq!(w.state.lock().unwrap().emitted.len(), mark);
+            pending = Some(out);
+            Ok(Value::Null)
+        }))
+        .await
+        .unwrap();
     drop(pin);
     w.obj.publish(pending.unwrap()).await;
     let log = events(&w, &id).await;
     let tail = &log[log.len() - 2..];
-    assert_eq!(tail[0]["changes"]["agent"], json!({"from":ROOT,"to":WORKER}));
+    assert_eq!(
+        tail[0]["changes"]["agent"],
+        json!({"from":ROOT,"to":WORKER})
+    );
     assert_eq!(tail[1]["actor"], "system");
-    assert_eq!(tail[1]["changes"]["review"]["to"]["dismissal"], "ineligible");
-    let rows = w.obj.sql().all(
-        "SELECT last_agent, review_contributors FROM obj_items WHERE id = ?", &[id.as_str().into()],
-    ).await.unwrap();
+    assert_eq!(
+        tail[1]["changes"]["review"]["to"]["dismissal"],
+        "ineligible"
+    );
+    let rows = w
+        .obj
+        .sql()
+        .all(
+            "SELECT last_agent, review_contributors FROM obj_items WHERE id = ?",
+            &[id.as_str().into()],
+        )
+        .await
+        .unwrap();
     assert_eq!(rows[0].str("last_agent").unwrap(), ROOT);
-    let ids: Vec<String> = serde_json::from_str(&rows[0].str("review_contributors").unwrap()).unwrap();
+    let ids: Vec<String> =
+        serde_json::from_str(&rows[0].str("review_contributors").unwrap()).unwrap();
     for controller in [PEER, OWNER, "ep_human"] {
         assert!(ids.iter().any(|id| id == controller));
     }
@@ -646,38 +871,62 @@ async fn e5_grants() {
 }
 
 fn endpoint(w: &World, presence: &str) {
-    w.state.lock().unwrap().endpoints.insert(WORKER.into(), ObjEndpointState {
-        presence: presence.into(),
-        ..Default::default()
-    });
+    w.state.lock().unwrap().endpoints.insert(
+        WORKER.into(),
+        ObjEndpointState {
+            presence: presence.into(),
+            ..Default::default()
+        },
+    );
 }
 
-async fn check_wake(w: &World, round: &Value, out: &Value, target: Option<&str>, outcome: &str) -> Value {
+async fn check_wake(
+    w: &World,
+    round: &Value,
+    out: &Value,
+    target: Option<&str>,
+    outcome: &str,
+) -> Value {
     let item = round["item"].as_str().unwrap();
     assert_eq!(out["wake"], json!({"target":target,"outcome":outcome}));
     assert_eq!(out["review"]["state"], "changes_requested");
     assert_eq!(history(w, item).await["reviews"][0], out["review"]);
     let log = events(w, item).await;
     let wakes: Vec<_> = log.iter().filter(|e| e["type"] == "woke").collect();
-    let rows = w.obj.sql().all(
-        "SELECT by, reason, outcome FROM obj_wakes WHERE item = ? ORDER BY at", &[item.into()],
-    ).await.unwrap();
+    let rows = w
+        .obj
+        .sql()
+        .all(
+            "SELECT by, reason, outcome FROM obj_wakes WHERE item = ? ORDER BY at",
+            &[item.into()],
+        )
+        .await
+        .unwrap();
     assert_eq!(rows.len(), wakes.len());
     let seq = round["request_seq"].as_i64().unwrap();
     let verdict = log.iter().find(|e| e["seq"] == seq + 1).unwrap();
     assert_eq!(verdict["actor"], round["reviewer"]);
     assert_eq!(verdict["type"], "updated");
     assert_eq!(verdict["summary"], "Independent review requested changes");
-    assert_eq!(verdict["changes"]["review"]["to"], json!({
-        "id":round["id"],"state":"changes_requested","dismissal":null,"used_version":null
-    }));
-    let after: Vec<_> = wakes.iter().filter(|e| e["seq"].as_i64().unwrap() > seq).collect();
+    assert_eq!(
+        verdict["changes"]["review"]["to"],
+        json!({
+            "id":round["id"],"state":"changes_requested","dismissal":null,"used_version":null
+        })
+    );
+    let after: Vec<_> = wakes
+        .iter()
+        .filter(|e| e["seq"].as_i64().unwrap() > seq)
+        .collect();
     assert_eq!(after.len(), 1);
     let wake = wakes.last().unwrap();
     assert_eq!(wake["actor"], round["reviewer"]);
-    assert_eq!(wake["changes"]["wake"], json!({
-        "from":null, "to":{"reason":"sent_back","target":target,"outcome":outcome}
-    }));
+    assert_eq!(
+        wake["changes"]["wake"],
+        json!({
+            "from":null, "to":{"reason":"sent_back","target":target,"outcome":outcome}
+        })
+    );
     let row = rows.last().unwrap();
     assert_eq!(row.str("reason").unwrap(), "sent_back");
     assert_eq!(row.str("outcome").unwrap(), outcome);
@@ -701,9 +950,11 @@ async fn dispatch_once(w: &World, presence: &str, outcome: &str, same: bool) {
     assert_eq!(after["agent"], WORKER);
     assert_eq!(after["owner"], human().principal);
     let log = events(w, &id).await;
-    let changes: Vec<_> = log.iter()
+    let changes: Vec<_> = log
+        .iter()
         .filter(|e| e["seq"].as_i64() > round["request_seq"].as_i64())
-        .map(|e| e["type"].as_str().unwrap()).collect();
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
     if same {
         assert_eq!(changes, ["updated", "woke"]);
     } else {
@@ -734,9 +985,14 @@ async fn late_change(presence: &str, reassign: bool) {
     let (w, _) = setup(true, true).await;
     endpoint(&w, presence);
     let peer = w.member(PEER);
-    w.ok(&human(), "obj_space_member", json!({
-        "space":"work","principal":PEER,"role":"admin"
-    })).await;
+    w.ok(
+        &human(),
+        "obj_space_member",
+        json!({
+            "space":"work","principal":PEER,"role":"admin"
+        }),
+    )
+    .await;
     let id = create(&w, json!({"state":"in_review","agent":WORKER})).await;
     let round = request(&w, &id, PEER, &w.agent(WORKER)).await;
     let params = send_back(&round);
@@ -761,11 +1017,23 @@ async fn late_change(presence: &str, reassign: bool) {
         assert_eq!(kind, "delivery");
         assert_eq!(msg["obj"]["type"], "assigned");
     }
-    let cached = w.obj.sql().all("SELECT client_id, result FROM obj_idem", &[]).await.unwrap();
+    let cached = w
+        .obj
+        .sql()
+        .all("SELECT client_id, result FROM obj_idem", &[])
+        .await
+        .unwrap();
     assert_eq!(cached.len(), 2);
     for row in cached {
         let saved: Value = serde_json::from_str(&row.str("result").unwrap()).unwrap();
-        assert_eq!(&saved, if row.str("client_id").unwrap() == "batch" { &out } else { result });
+        assert_eq!(
+            &saved,
+            if row.str("client_id").unwrap() == "batch" {
+                &out
+            } else {
+                result
+            }
+        );
     }
     let mark = effects(&w).await;
     assert_eq!(w.ok(&peer, "obj_batch", batch).await, out);
@@ -781,7 +1049,10 @@ async fn dispatch_failure(w: &World, presence: &str) {
     let p = send_back(&round);
     let before = effects(w).await;
     w.state.lock().unwrap().fail_after_enlist = true;
-    assert_eq!(w.code(&root, "obj_review_decide", p.clone()).await, "unavailable");
+    assert_eq!(
+        w.code(&root, "obj_review_decide", p.clone()).await,
+        "unavailable"
+    );
     assert_eq!(effects(w).await, before);
     {
         let mut state = w.state.lock().unwrap();
@@ -805,11 +1076,22 @@ async fn fresh_lane() {
         if cause == "retired" || cause == "roleless" {
             endpoint(&w, "online");
             if cause == "retired" {
-                w.state.lock().unwrap().endpoints.get_mut(WORKER).unwrap().retired = true;
+                w.state
+                    .lock()
+                    .unwrap()
+                    .endpoints
+                    .get_mut(WORKER)
+                    .unwrap()
+                    .retired = true;
             } else {
-                w.ok(&human(), "obj_space_member", json!({
-                    "space":"work","principal":WORKER,"remove":true
-                })).await;
+                w.ok(
+                    &human(),
+                    "obj_space_member",
+                    json!({
+                        "space":"work","principal":WORKER,"remove":true
+                    }),
+                )
+                .await;
             }
         }
         let round = request(&w, &id, PEER, &human()).await;
@@ -846,13 +1128,25 @@ async fn released_wake() {
     let out = w.ok(&root, "obj_review_decide", send_back(&second)).await;
     check_wake(&w, &second, &out, Some(WORKER), "throttled").await;
     let journal = w.journal().await;
-    let requests: Vec<_> = journal[mark..].iter().filter(|(k, _)| k == "request").collect();
+    let requests: Vec<_> = journal[mark..]
+        .iter()
+        .filter(|(k, _)| k == "request")
+        .collect();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].1["to"], WORKER);
-    assert!(journal[mark..].iter().all(|(_, d)| d["to"] != json!([WORKER])));
-    assert!(w.obj.sql().all(
-        "SELECT id FROM obj_notifs WHERE event = ''", &[],
-    ).await.unwrap().is_empty());
+    assert!(
+        journal[mark..]
+            .iter()
+            .all(|(_, d)| d["to"] != json!([WORKER]))
+    );
+    assert!(
+        w.obj
+            .sql()
+            .all("SELECT id FROM obj_notifs WHERE event = ''", &[],)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     w.advance(3_601_000);
     set(&w, &id, json!({"state":"in_review"})).await;
@@ -872,9 +1166,14 @@ async fn released_wake() {
 async fn state_fallbacks() {
     let (w, _) = setup(false, false).await;
     let peer = w.member(PEER);
-    w.ok(&human(), "obj_put", json!({
-        "type":"state","space":"work","id":"in_progress","needs_human":true
-    })).await;
+    w.ok(
+        &human(),
+        "obj_put",
+        json!({
+            "type":"state","space":"work","id":"in_progress","needs_human":true
+        }),
+    )
+    .await;
     let id = create(&w, json!({"state":"in_review","agent":WORKER})).await;
     let round = request(&w, &id, PEER, &human()).await;
     let out = w.ok(&peer, "obj_review_decide", send_back(&round)).await;
@@ -882,9 +1181,15 @@ async fn state_fallbacks() {
     let same = get(&w, &id).await;
     assert_eq!(same["version"], 1);
     assert_eq!(same["state"], "in_review");
-    let other = w.ok(&human(), "obj_put", json!({
-        "type":"state","space":"work","category":"started","name":"Working","position":1
-    })).await;
+    let other = w
+        .ok(
+            &human(),
+            "obj_put",
+            json!({
+                "type":"state","space":"work","category":"started","name":"Working","position":1
+            }),
+        )
+        .await;
     w.advance(1000);
     let round = request(&w, &id, PEER, &human()).await;
     let out = w.ok(&peer, "obj_review_decide", send_back(&round)).await;
@@ -893,9 +1198,14 @@ async fn state_fallbacks() {
     assert_eq!(after["state"], other["id"]);
     assert_eq!(after["agent"], WORKER);
     assert_eq!(after["version"], 2);
-    w.ok(&human(), "obj_put", json!({
-        "type":"state","space":"work","id":"in_progress","needs_human":false
-    })).await;
+    w.ok(
+        &human(),
+        "obj_put",
+        json!({
+            "type":"state","space":"work","id":"in_progress","needs_human":false
+        }),
+    )
+    .await;
     for kind in ["issue", "project", "initiative"] {
         let id = create(&w, json!({"kind":kind})).await;
         let round = request(&w, &id, PEER, &human()).await;
@@ -909,7 +1219,11 @@ async fn state_fallbacks() {
 #[tokio::test]
 async fn e6_dispatch() {
     let (w, _) = setup(false, true).await;
-    for (presence, outcome) in [("online", "live"), ("hibernated", "waking"), ("offline", "queued")] {
+    for (presence, outcome) in [
+        ("online", "live"),
+        ("hibernated", "waking"),
+        ("offline", "queued"),
+    ] {
         for same in [false, true] {
             dispatch_once(&w, presence, outcome, same).await;
         }
@@ -934,15 +1248,21 @@ async fn peer_pages(concurrent: bool) {
     let peer = w.member(PEER);
     let id = create(&w, json!({})).await;
     w.ok(&human(), "obj_put", link(&id, "1")).await;
-    w.ok(&human(), "obj_put", json!({
-        "type":"link","item":id,"kind":"doc","url":"https://example.invalid/docs"
-    })).await;
+    w.ok(
+        &human(),
+        "obj_put",
+        json!({
+            "type":"link","item":id,"kind":"doc","url":"https://example.invalid/docs"
+        }),
+    )
+    .await;
     let mut owned = Vec::new();
     for sha in ["2", "3"] {
         let other = create(&w, json!({"owner":PEER,"state":"in_review","priority":1})).await;
         let pr = w.ok(&human(), "obj_put", link(&other, sha)).await;
         if sha == "3" {
-            w.ok(&human(), "obj_rm", json!({"type":"link","id":pr["id"]})).await;
+            w.ok(&human(), "obj_rm", json!({"type":"link","id":pr["id"]}))
+                .await;
         }
         owned.push(other);
     }
@@ -954,8 +1274,11 @@ async fn peer_pages(concurrent: bool) {
         let queries = sql.signed.lock().unwrap();
         assert_eq!(sql.take(), queries.values().sum::<usize>());
         for source in ["FROM obj_links", "FROM obj_review_items"] {
-            let reads: usize = queries.iter().filter(|(q, _)| q.contains(source))
-                .map(|(_, n)| *n).sum();
+            let reads: usize = queries
+                .iter()
+                .filter(|(q, _)| q.contains(source))
+                .map(|(_, n)| *n)
+                .sum();
             assert_eq!(reads, 1, "{queries:?}");
         }
     }
@@ -964,7 +1287,13 @@ async fn peer_pages(concurrent: bool) {
         let single = get(&w, item["id"].as_str().unwrap()).await;
         assert_eq!(item["review"], single["review"]);
         assert_eq!(item["links_count"], single["links_count"]);
-        let count = if item["id"] == id { 2 } else if item["id"] == owned[0] { 1 } else { 0 };
+        let count = if item["id"] == id {
+            2
+        } else if item["id"] == owned[0] {
+            1
+        } else {
+            0
+        };
         assert_eq!(item["links_count"], count);
     }
     for (filter, count) in [
@@ -975,35 +1304,61 @@ async fn peer_pages(concurrent: bool) {
         (json!({"field":"reviewer","op":"null"}), 2),
         (json!({"field":"reviewer","op":"not_null"}), 1),
         (json!({"field":"reviewer","op":"in","value":[null,PEER]}), 3),
-        (json!({"field":"reviewer","op":"nin","value":[null,PEER]}), 0),
+        (
+            json!({"field":"reviewer","op":"nin","value":[null,PEER]}),
+            0,
+        ),
         (json!({"field":"review","op":"neq","value":"requested"}), 2),
     ] {
-        let page = w.ok(&peer, "obj_items", json!({"filter":filter,"count":true})).await;
+        let page = w
+            .ok(&peer, "obj_items", json!({"filter":filter,"count":true}))
+            .await;
         assert_eq!(page["total"], count, "{filter}");
         assert!(page["items"][0].get("review").is_none());
     }
-    for bad in [json!("review:pending"), json!({"field":"reviewer","op":"lt","value":"me"})] {
-        assert_eq!(w.code(&peer, "obj_items", json!({"filter":bad})).await, "invalid_params");
+    for bad in [
+        json!("review:pending"),
+        json!({"field":"reviewer","op":"lt","value":"me"}),
+    ] {
+        assert_eq!(
+            w.code(&peer, "obj_items", json!({"filter":bad})).await,
+            "invalid_params"
+        );
     }
     let inbox = w.ok(&peer, "obj_inbox", json!({"unread":true})).await;
-    assert!(inbox["notifications"].as_array().unwrap().iter().any(|n| {
-        n["seq"] == round["request_seq"] && n["reason"] == "assigned"
-    }));
-    w.ok(&peer, "obj_inbox_mark", json!({"all":true,"read":true})).await;
+    assert!(
+        inbox["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| { n["seq"] == round["request_seq"] && n["reason"] == "assigned" })
+    );
+    w.ok(&peer, "obj_inbox_mark", json!({"all":true,"read":true}))
+        .await;
     assert_eq!(w.obj.unread(PEER).await.unwrap(), 0);
-    w.ok(&peer, "obj_inbox_mark", json!({"all":true,"archived":true})).await;
-    let first = w.ok(&peer, "obj_items", decisions(true, &Value::Null)).await;
+    w.ok(&peer, "obj_inbox_mark", json!({"all":true,"archived":true}))
+        .await;
+    let first = w
+        .ok(&peer, "obj_items", decisions(true, &Value::Null))
+        .await;
     assert_eq!(first["total"], 3);
     let item = &first["items"][0];
     assert_eq!(item["id"], id);
     assert_eq!(item["decision_reason"], "peer_review");
-    assert_eq!(item["review"]["latest"], json!({
-        "id":round["id"],"reviewer":PEER,"requested_by":human().principal,
-        "state":"requested","material":round["material"],"version":1,"used_version":null
-    }));
+    assert_eq!(
+        item["review"]["latest"],
+        json!({
+            "id":round["id"],"reviewer":PEER,"requested_by":human().principal,
+            "state":"requested","material":round["material"],"version":1,"used_version":null
+        })
+    );
     assert_eq!(first["principals"][PEER]["kind"], "member");
-    let second = w.ok(&peer, "obj_items", decisions(true, &first["cursor"])).await;
-    let last = w.ok(&peer, "obj_items", decisions(true, &second["cursor"])).await;
+    let second = w
+        .ok(&peer, "obj_items", decisions(true, &first["cursor"]))
+        .await;
+    let last = w
+        .ok(&peer, "obj_items", decisions(true, &second["cursor"]))
+        .await;
     owned.sort();
     for (page, expected) in [&second, &last].into_iter().zip(&owned) {
         assert_eq!(page["total"], 3);
@@ -1011,7 +1366,9 @@ async fn peer_pages(concurrent: bool) {
         assert_eq!(page["items"][0]["id"], expected.as_str());
     }
     assert!(last["cursor"].is_null());
-    let legacy = w.ok(&peer, "obj_items", decisions(false, &Value::Null)).await;
+    let legacy = w
+        .ok(&peer, "obj_items", decisions(false, &Value::Null))
+        .await;
     assert_eq!(legacy["total"], 2);
     assert_eq!(legacy["items"][0]["id"], owned[0]);
     assert!(legacy["items"][0].get("review").is_none());
@@ -1019,13 +1376,18 @@ async fn peer_pages(concurrent: bool) {
     assert_eq!(bad[6], "peer_review");
     bad[6] = json!("review");
     for invalid in [
-        decisions(false, &first["cursor"]), decisions(true, &legacy["cursor"]),
+        decisions(false, &first["cursor"]),
+        decisions(true, &legacy["cursor"]),
         decisions(true, &json!(query::encode_cursor(&bad))),
     ] {
         assert_eq!(w.code(&peer, "obj_items", invalid).await, "invalid_params");
     }
     let root = w.agent(ROOT);
-    assert_eq!(w.ok(&root, "obj_items", decisions(true, &Value::Null)).await["total"], 0);
+    assert_eq!(
+        w.ok(&root, "obj_items", decisions(true, &Value::Null))
+            .await["total"],
+        0
+    );
     for method in ["obj_context", "obj_get"] {
         for reviews in [true, false] {
             let mut p = json!({"item":id,"reviews":reviews});
@@ -1044,22 +1406,48 @@ async fn peer_pages(concurrent: bool) {
         }
     }
     w.ok(&peer, "obj_review_decide", approve(&round)).await;
-    assert_eq!(w.ok(&peer, "obj_items", decisions(true, &Value::Null)).await["total"], 2);
+    assert_eq!(
+        w.ok(&peer, "obj_items", decisions(true, &Value::Null))
+            .await["total"],
+        2
+    );
     let done = set(&w, &id, json!({"state":"done"})).await;
     let approved = json!({"filter":"review:approved reviewer:me"});
-    assert_eq!(w.ok(&peer, "obj_items", approved.clone()).await["items"][0]["id"], id);
+    assert_eq!(
+        w.ok(&peer, "obj_items", approved.clone()).await["items"][0]["id"],
+        id
+    );
     set(&w, &id, json!({"state":"todo"})).await;
     assert_eq!(w.ok(&peer, "obj_items", approved).await["items"], json!([]));
-    let page = w.ok(&peer, "obj_items", json!({
-        "reviews":true,"filter":"review:none reviewer:null"
-    })).await;
-    let reopened = page["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap();
-    assert_eq!(reopened["review"]["latest"]["used_version"], done["version"]);
+    let page = w
+        .ok(
+            &peer,
+            "obj_items",
+            json!({
+                "reviews":true,"filter":"review:none reviewer:null"
+            }),
+        )
+        .await;
+    let reopened = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap();
+    assert_eq!(
+        reopened["review"]["latest"]["used_version"],
+        done["version"]
+    );
 
-    w.ok(&human(), "obj_space_create", json!({
-        "slug":"other","key":"OT","access":"org_write",
-        "settings":{"review":{"mode":"required","reviewer":"either"}}
-    })).await;
+    w.ok(
+        &human(),
+        "obj_space_create",
+        json!({
+            "slug":"other","key":"OT","access":"org_write",
+            "settings":{"review":{"mode":"required","reviewer":"either"}}
+        }),
+    )
+    .await;
     let other = create(&w, json!({"space":"other","title":"Alpha"})).await;
     request(&w, &other, PEER, &human()).await;
     request(&w, &id, PEER, &human()).await;
@@ -1103,10 +1491,15 @@ async fn round_events() {
     for pair in log.windows(2) {
         assert_eq!(pair[1]["seq"], pair[0]["seq"].as_i64().unwrap() + 1);
     }
-    let reviews: Vec<_> = log.iter().filter(|e| !e["changes"]["review"].is_null()).collect();
-    let side = |r: &Value, state: &str| json!({
-        "id":r["id"],"state":state,"used_version":null,"dismissal":null
-    });
+    let reviews: Vec<_> = log
+        .iter()
+        .filter(|e| !e["changes"]["review"].is_null())
+        .collect();
+    let side = |r: &Value, state: &str| {
+        json!({
+            "id":r["id"],"state":state,"used_version":null,"dismissal":null
+        })
+    };
     let r1 = side(&first["review"], "requested");
     let a1 = side(&first["review"], "approved");
     let mut dismissed = side(&first["review"], "dismissed");
@@ -1134,9 +1527,16 @@ async fn round_events() {
     }
     assert!(!json!(reviews).to_string().contains(note));
     let inbox = w.ok(&root, "obj_inbox", json!({})).await;
-    let reasons: Vec<_> = inbox["notifications"].as_array().unwrap().iter()
-        .map(|n| n["reason"].as_str().unwrap()).collect();
-    assert_eq!(reasons, ["subscribed", "assigned", "subscribed", "assigned"]);
+    let reasons: Vec<_> = inbox["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        ["subscribed", "assigned", "subscribed", "assigned"]
+    );
     assert!(!inbox.to_string().contains(note));
     let page = w.ok(&root, "obj_reviews", json!({"item":id})).await;
     assert_eq!(page["reviews"][1]["comment"], note);
@@ -1147,50 +1547,93 @@ async fn round_events() {
     let round = request(&w, &id, ROOT, &w.agent(WORKER)).await;
     let seq = round["request_seq"].as_i64().unwrap();
     for principal in [WORKER, ROOT] {
-        w.ok(&human(), "obj_space_member", json!({
-            "space":"work","principal":principal,"remove":true
-        })).await;
+        w.ok(
+            &human(),
+            "obj_space_member",
+            json!({
+                "space":"work","principal":principal,"remove":true
+            }),
+        )
+        .await;
     }
-    assert_eq!(history(&w, &id).await["reviews"][0]["dismissal"], "ineligible");
-    assert!(w.obj.sql().all(
-        "SELECT id FROM obj_notifs WHERE item = ? AND seq > ? AND principal IN (?, ?)",
-        &[id.as_str().into(), seq.into(), WORKER.into(), ROOT.into()],
-    ).await.unwrap().is_empty());
+    assert_eq!(
+        history(&w, &id).await["reviews"][0]["dismissal"],
+        "ineligible"
+    );
+    assert!(
+        w.obj
+            .sql()
+            .all(
+                "SELECT id FROM obj_notifs WHERE item = ? AND seq > ? AND principal IN (?, ?)",
+                &[id.as_str().into(), seq.into(), WORKER.into(), ROOT.into()],
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 async fn redaction() {
     let (w, _) = setup(true, true).await;
     let root = w.agent(ROOT);
     let id = create(&w, json!({})).await;
-    w.ok(&human(), "obj_space_create", json!({"slug":"hidden","key":"HD"})).await;
+    w.ok(
+        &human(),
+        "obj_space_create",
+        json!({"slug":"hidden","key":"HD"}),
+    )
+    .await;
     let hidden = create(&w, json!({"space":"hidden","title":"Private neighbor"})).await;
     w.ok(&root, "obj_subscribe", json!({"item":id})).await;
-    w.ok(&human(), "obj_put", json!({
-        "type":"relation","relation":"blocks","item":id,"to":hidden
-    })).await;
+    w.ok(
+        &human(),
+        "obj_put",
+        json!({
+            "type":"relation","relation":"blocks","item":id,"to":hidden
+        }),
+    )
+    .await;
     let mut p = pins(&w, &id, ROOT).await;
     p["request_note"] = json!(hidden);
     p["client_id"] = json!("original");
     let requested = w.ok(&human(), "obj_review_request", p).await;
     let read = json!({"item":id,"reviews":true,"include":["events","relations"]});
     let view = w.ok(&root, "obj_get", read.clone()).await;
-    let ctx = w.ok(&root, "obj_context", json!({"item":id,"reviews":true})).await;
+    let ctx = w
+        .ok(&root, "obj_context", json!({"item":id,"reviews":true}))
+        .await;
     assert_eq!(ctx["related"], json!([]));
     let inbox = w.ok(&root, "obj_inbox", json!({})).await;
-    let topic = w.ok(&root, "obj_subscribe", json!({"topic":"local/#obj.work.1","replay":20})).await;
+    let topic = w
+        .ok(
+            &root,
+            "obj_subscribe",
+            json!({"topic":"local/#obj.work.1","replay":20}),
+        )
+        .await;
     let target = ObjTarget::Item(id.clone());
     let recent = w.obj.recent_events(&root, &target, 20).await.unwrap();
     assert_eq!(topic["events"], json!(recent));
     assert_eq!(topic["events"], view["events"]["events"]);
     let frames = w.state.lock().unwrap().emitted.clone();
     let mut rendered = Vec::new();
-    for frame in frames.iter().filter(|f| f.item.as_deref() == Some(id.as_str())) {
+    for frame in frames
+        .iter()
+        .filter(|f| f.item.as_deref() == Some(id.as_str()))
+    {
         rendered.push(w.obj.event_for(&root, &frame.event).await.unwrap());
     }
     assert_eq!(rendered, recent);
-    let relation = topic["events"].as_array().unwrap().iter()
-        .find(|e| e["type"] == "related").unwrap();
-    assert_eq!(relation["changes"]["relation"]["to"]["to"], json!({"hidden":true}));
+    let relation = topic["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "related")
+        .unwrap();
+    assert_eq!(
+        relation["changes"]["relation"]["to"]["to"],
+        json!({"hidden":true})
+    );
     assert_eq!(relation["summary"], format!("blocks {HIDDEN_ITEM_TEXT}"));
     let journal = w.journal().await;
     assert!(journal.iter().any(|(_, d)| {
@@ -1198,7 +1641,12 @@ async fn redaction() {
     }));
     for v in [view, ctx, topic, inbox, json!(journal)] {
         let text = v.to_string();
-        for secret in [hidden.as_str(), "HD-1", "Private neighbor", "reviewer_controller"] {
+        for secret in [
+            hidden.as_str(),
+            "HD-1",
+            "Private neighbor",
+            "reviewer_controller",
+        ] {
             assert!(!text.contains(secret), "{text}");
         }
     }
@@ -1212,31 +1660,52 @@ async fn redaction() {
     let answer = w.ok(&root, "obj_batch", batch.clone()).await;
     assert_eq!(answer["results"][0]["review"]["request_note"], hidden);
     assert_eq!(w.ok(&root, "obj_batch", batch.clone()).await, answer);
-    assert_eq!(w.ok(&root, "obj_review_decide", vote.clone()).await, answer["results"][0]);
+    assert_eq!(
+        w.ok(&root, "obj_review_decide", vote.clone()).await,
+        answer["results"][0]
+    );
     let p = pins(&w, &id, ROOT).await;
     let before = w.journal().await;
-    w.ok(&human(), "obj_batch", json!({"ops":[
-        {"method":"obj_review_request","params":p},
-        {"method":"obj_space_member","params":{"space":"work","principal":ROOT,"remove":true}}
-    ]})).await;
+    w.ok(
+        &human(),
+        "obj_batch",
+        json!({"ops":[
+            {"method":"obj_review_request","params":p},
+            {"method":"obj_space_member","params":{"space":"work","principal":ROOT,"remove":true}}
+        ]}),
+    )
+    .await;
     assert_eq!(w.journal().await, before);
     let page = history(&w, &id).await;
     assert_eq!(page["reviews"][0]["dismissal"], "ineligible");
     let seq = page["reviews"][0]["request_seq"].as_i64().unwrap();
-    assert!(w.obj.sql().all(
-        "SELECT id FROM obj_notifs WHERE principal = ? AND item = ? AND seq > ?",
-        &[ROOT.into(), id.as_str().into(), seq.into()],
-    ).await.unwrap().is_empty());
+    assert!(
+        w.obj
+            .sql()
+            .all(
+                "SELECT id FROM obj_notifs WHERE principal = ? AND item = ? AND seq > ?",
+                &[ROOT.into(), id.as_str().into(), seq.into()],
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let before = effects(&w).await;
     for (method, params) in [
-        ("obj_get", read), ("obj_context", json!({"item":id,"reviews":true})),
-        ("obj_reviews", json!({"item":id})), ("obj_review_decide", vote), ("obj_batch", batch),
+        ("obj_get", read),
+        ("obj_context", json!({"item":id,"reviews":true})),
+        ("obj_reviews", json!({"item":id})),
+        ("obj_review_decide", vote),
+        ("obj_batch", batch),
     ] {
         assert_eq!(w.code(&root, method, params).await, "not_found");
     }
     let lost = w.obj.recent_events(&root, &target, 20).await.unwrap_err();
     assert_eq!(lost.code.as_str(), "not_found");
-    assert_eq!(w.ok(&root, "obj_inbox", json!({})).await["notifications"], json!([]));
+    assert_eq!(
+        w.ok(&root, "obj_inbox", json!({})).await["notifications"],
+        json!([])
+    );
     assert_eq!(effects(&w).await, before);
 }
 

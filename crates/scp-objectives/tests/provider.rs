@@ -515,7 +515,10 @@ async fn the_typed_client_keeps_an_errors_details_and_sends_its_bearer() {
         )
         .await
         .unwrap_err();
-    assert_eq!(ObjReviewRefusal::from_error(&error), Some(ObjReviewRefusal::Stale));
+    assert_eq!(
+        ObjReviewRefusal::from_error(&error),
+        Some(ObjReviewRefusal::Stale)
+    );
     assert_eq!(error.detail.unwrap()["op"], 1);
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen[0].path, "/v1/obj/rpc");

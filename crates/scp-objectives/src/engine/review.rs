@@ -18,12 +18,15 @@ pub(in crate::engine) fn refused(reason: &str, message: &str) -> RelayError {
 }
 
 pub(in crate::engine) fn parse_policy(value: &Value) -> Res<ObjReviewPolicy> {
-    let p = value.as_object().ok_or_else(|| invalid("review is a policy object"))?;
+    let p = value
+        .as_object()
+        .ok_or_else(|| invalid("review is a policy object"))?;
     if p.get("mode").and_then(Value::as_str) == Some("none") && p.len() == 1 {
         return Ok(ObjReviewPolicy::None);
     }
     if p.get("mode").and_then(Value::as_str) != Some("required")
-        || p.keys().any(|k| !matches!(k.as_str(), "mode" | "reviewer" | "default_reviewer"))
+        || p.keys()
+            .any(|k| !matches!(k.as_str(), "mode" | "reviewer" | "default_reviewer"))
     {
         return Err(invalid("review requires a mode and only its policy fields"));
     }
@@ -42,7 +45,10 @@ pub(in crate::engine) fn parse_policy(value: &Value) -> Res<ObjReviewPolicy> {
                 .ok_or_else(|| invalid("default_reviewer names one home principal"))
         })
         .transpose()?;
-    Ok(ObjReviewPolicy::Required { reviewer, default_reviewer })
+    Ok(ObjReviewPolicy::Required {
+        reviewer,
+        default_reviewer,
+    })
 }
 
 pub(in crate::engine) fn check_defaults(
@@ -50,11 +56,15 @@ pub(in crate::engine) fn check_defaults(
     settings: &ObjSpaceSettings,
     states: &[ObjState],
 ) -> Res<()> {
-    if policy.required() && states.iter().any(|s| {
-        s.category == ObjCategory::Completed
-            && (s.id == settings.default_state || s.id == settings.triage_state)
-    }) {
-        return Err(invalid("default and triage states cannot be completed under required review"));
+    if policy.required()
+        && states.iter().any(|s| {
+            s.category == ObjCategory::Completed
+                && (s.id == settings.default_state || s.id == settings.triage_state)
+        })
+    {
+        return Err(invalid(
+            "default and triage states cannot be completed under required review",
+        ));
     }
     Ok(())
 }
@@ -76,14 +86,17 @@ pub(in crate::engine) fn check_review_filter(filter: &ObjFilter, enabled: bool) 
             let values: &[Value] = match c.op {
                 ObjOp::Null | ObjOp::NotNull if reviewer => return Ok(()),
                 ObjOp::Eq | ObjOp::Neq => std::slice::from_ref(c.value.as_ref().ok_or_else(bad)?),
-                ObjOp::In | ObjOp::Nin => c.value.as_ref().and_then(Value::as_array).ok_or_else(bad)?,
+                ObjOp::In | ObjOp::Nin => {
+                    c.value.as_ref().and_then(Value::as_array).ok_or_else(bad)?
+                }
                 _ => return Err(invalid(format!("{} takes no {}", c.field, c.op))),
             };
             for v in values {
                 let valid = if reviewer {
                     v.is_null() || v.as_str().is_some_and(|s| !js_trim(s).is_empty())
                 } else {
-                    v.as_str().is_some_and(|s| s == "none" || s.parse::<ObjReviewState>().is_ok())
+                    v.as_str()
+                        .is_some_and(|s| s == "none" || s.parse::<ObjReviewState>().is_ok())
                 };
                 if !valid {
                     return Err(bad());
@@ -101,7 +114,10 @@ pub(in crate::engine) fn protect_completed(
     material: bool,
 ) -> Res<()> {
     if policy.required() && item.state_cat == ObjCategory::Completed && material {
-        return Err(refused("reopen_first", "Reopen before changing reviewed work"));
+        return Err(refused(
+            "reopen_first",
+            "Reopen before changing reviewed work",
+        ));
     }
     Ok(())
 }
@@ -125,7 +141,9 @@ pub(in crate::engine) fn contributor_text(ids: &IndexSet<String>) -> String {
 }
 
 pub(in crate::engine) fn valid_material(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub(in crate::engine) fn head<'a>(kind: &str, meta: &'a Value) -> Option<&'a str> {
@@ -180,7 +198,10 @@ impl Objectives {
                 .map_err(facts::lookup_error)?
                 .is_none_or(|p| p.retired || p.view.kind == ObjPrincipalKind::System)
         {
-            return Err(err(ErrorCode::ScopeRefused, "only members may write reviews"));
+            return Err(err(
+                ErrorCode::ScopeRefused,
+                "only members may write reviews",
+            ));
         }
         Ok(())
     }
@@ -223,11 +244,13 @@ impl Objectives {
             schema::fence_writers(self.sql(), self.host.sqlite_review_guards()).await?;
         }
         let generation = (before.is_some() || after.required()) as i64;
-        self.sql.all(
-            "INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)
+        self.sql
+            .all(
+                "INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)
              ON CONFLICT(space) DO UPDATE SET generation = obj_review_policy.generation + 1",
-            &sql_args![space, generation],
-        ).await?;
+                &sql_args![space, generation],
+            )
+            .await?;
         Ok(())
     }
 
@@ -246,21 +269,31 @@ impl Objectives {
         ids: &SqlValue,
     ) -> Res<HashMap<String, Vec<MaterialLink>>> {
         let mut links = HashMap::<String, Vec<MaterialLink>>::new();
-        for row in self.sql.all(
-            "SELECT item, url, kind, meta FROM obj_links
+        for row in self
+            .sql
+            .all(
+                "SELECT item, url, kind, meta FROM obj_links
              WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL",
-            std::slice::from_ref(ids),
-        ).await? {
+                std::slice::from_ref(ids),
+            )
+            .await?
+        {
             let meta: Value = serde_json::from_str(&row.str("meta")?).map_err(sql::storage)?;
             let sha = head(&row.str("kind")?, &meta).map(str::to_owned);
-            links.entry(row.str("item")?).or_default().push((row.str("url")?, sha));
+            links
+                .entry(row.str("item")?)
+                .or_default()
+                .push((row.str("url")?, sha));
         }
         Ok(links)
     }
 
     pub(in crate::engine) async fn material(&self, item: &ItemRow) -> Res<String> {
         let links = self.review_links(&SqlValue::json_list(&[&item.id])).await?;
-        material_digest(item, links.get(&item.id).map(Vec::as_slice).unwrap_or_default())
+        material_digest(
+            item,
+            links.get(&item.id).map(Vec::as_slice).unwrap_or_default(),
+        )
     }
 
     pub(in crate::engine) async fn latest_review(&self, item: &ItemRow) -> Res<Option<ReviewRow>> {
@@ -280,14 +313,19 @@ impl Objectives {
             .collect();
         let ids: Vec<_> = spaces.keys().copied().collect();
         let mut latest = HashMap::new();
-        for row in self.sql.all(
-            "SELECT p.item AS pointer_item, p.latest_id, r.* FROM obj_review_items p
+        for row in self
+            .sql
+            .all(
+                "SELECT p.item AS pointer_item, p.latest_id, r.* FROM obj_review_items p
              LEFT JOIN obj_reviews r ON r.id = p.latest_id
              WHERE p.item IN (SELECT value FROM json_each(?))",
-            &[SqlValue::json_list(&ids)],
-        ).await? {
+                &[SqlValue::json_list(&ids)],
+            )
+            .await?
+        {
             let round = ReviewRow::from_row(&row)?;
-            if round.item != row.str("pointer_item")? || round.id != row.str("latest_id")?
+            if round.item != row.str("pointer_item")?
+                || round.id != row.str("latest_id")?
                 || spaces.get(round.item.as_str()).copied() != Some(round.space.as_str())
             {
                 return Err(sql::storage("invalid latest review pointer"));
@@ -298,13 +336,16 @@ impl Objectives {
     }
 
     pub(in crate::engine) async fn review_list(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
-        if p.keys().any(|k| !matches!(k.as_str(), "item" | "limit" | "cursor")) {
+        if p.keys()
+            .any(|k| !matches!(k.as_str(), "item" | "limit" | "cursor"))
+        {
             return Err(invalid("unknown review parameter"));
         }
         let max = self.limits.obj_page_max;
         let limit = match p.get("limit") {
             None => max.min(50) as i64,
-            Some(value) => js_int(value).filter(|n| *n >= 1 && (*n as u64) <= max)
+            Some(value) => js_int(value)
+                .filter(|n| *n >= 1 && (*n as u64) <= max)
                 .ok_or_else(|| invalid(format!("limit is 1 to {max}")))?,
         };
         let found = self
@@ -317,31 +358,40 @@ impl Objectives {
             Some(cursor) => {
                 let a = query::decode_cursor(cursor, 2)?;
                 js_int(&a[1])
-                    .filter(|n| a[0].as_str() == Some(item.id.as_str()) && (1..=MAX_SAFE).contains(n))
+                    .filter(|n| {
+                        a[0].as_str() == Some(item.id.as_str()) && (1..=MAX_SAFE).contains(n)
+                    })
                     .ok_or_else(|| invalid("invalid review cursor"))?
             }
         };
-        let rows = self.sql.all(
-            "SELECT * FROM obj_reviews WHERE item = ? AND request_seq < ?
+        let rows = self
+            .sql
+            .all(
+                "SELECT * FROM obj_reviews WHERE item = ? AND request_seq < ?
              ORDER BY request_seq DESC LIMIT ?",
-            &sql_args![&item.id, before, limit.saturating_add(1)],
-        ).await?;
+                &sql_args![&item.id, before, limit.saturating_add(1)],
+            )
+            .await?;
         let latest = self.latest_review(&item).await?;
         let mut reviews = Vec::new();
         let mut principals = Vec::new();
         for row in rows.iter().take(limit as usize) {
             let round = ReviewRow::from_row(row)?;
-            if round.item != item.id || round.space != item.space
-                || latest.as_ref().is_none_or(|last| round.request_seq > last.request_seq)
+            if round.item != item.id
+                || round.space != item.space
+                || latest
+                    .as_ref()
+                    .is_none_or(|last| round.request_seq > last.request_seq)
             {
                 return Err(sql::storage("inconsistent review history"));
             }
             principals.extend([round.requested_by.clone(), round.reviewer.clone()]);
             reviews.push(round.view());
         }
-        let cursor = reviews.last().filter(|_| rows.len() > reviews.len()).map(|r| {
-            query::encode_cursor(&[json!(item.id), json!(r.request_seq)])
-        });
+        let cursor = reviews
+            .last()
+            .filter(|_| rows.len() > reviews.len())
+            .map(|r| query::encode_cursor(&[json!(item.id), json!(r.request_seq)]));
         let principals = self.principal_map(principals).await?;
         let material = self.material(&item).await?;
         Ok(json!({
@@ -402,9 +452,14 @@ mod tests {
     async fn approve(w: &World, item: &ItemRow, peer: &ObjCaller) {
         let request = request_params(w, item, peer).await;
         let round = w.ok(&human(), "obj_review_request", request).await;
-        w.ok(peer, "obj_review_decide", json!({
-            "item":item.id, "review":round["review"]["id"], "decision":"approved"
-        })).await;
+        w.ok(
+            peer,
+            "obj_review_decide",
+            json!({
+                "item":item.id, "review":round["review"]["id"], "decision":"approved"
+            }),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -412,17 +467,32 @@ mod tests {
         let (w, peer) = capable(true).await;
         let item = issue(&w).await;
         let close = json!({"item":item.id, "set":{"state":"done"}, "client_id":"close"});
-        let error = w.call(&human(), "obj_update", close.clone()).await.unwrap_err();
+        let error = w
+            .call(&human(), "obj_update", close.clone())
+            .await
+            .unwrap_err();
         assert_eq!(error.detail.unwrap()["reason"], "review_required");
         let request = request_params(&w, &item, &peer).await;
         let requested = w.ok(&human(), "obj_review_request", request.clone()).await;
         let id = &requested["review"]["id"];
-        let page = w.ok(&peer, "obj_items", json!({
-            "view":"decisions", "reviews":true, "filter":"reviewer:me"
-        })).await;
+        let page = w
+            .ok(
+                &peer,
+                "obj_items",
+                json!({
+                    "view":"decisions", "reviews":true, "filter":"reviewer:me"
+                }),
+            )
+            .await;
         assert_eq!(page["items"][0]["decision_reason"], "peer_review");
         assert_eq!(&page["items"][0]["review"]["latest"]["id"], id);
-        let context = w.ok(&peer, "obj_context", json!({"item":item.id, "reviews":true})).await;
+        let context = w
+            .ok(
+                &peer,
+                "obj_context",
+                json!({"item":item.id, "reviews":true}),
+            )
+            .await;
         assert_eq!(context["reason"], "peer_review");
         let verdict = json!({
             "item":item.id, "review":id, "decision":"approved", "client_id":"verdict"
@@ -435,7 +505,10 @@ mod tests {
         let history = w.ok(&peer, "obj_reviews", json!({"item":item.id})).await;
         assert_eq!(history["reviews"][0]["used_version"], done["version"]);
         let emitted = w.state.lock().unwrap().emitted.len();
-        assert_eq!(w.ok(&human(), "obj_review_request", request).await, requested);
+        assert_eq!(
+            w.ok(&human(), "obj_review_request", request).await,
+            requested
+        );
         assert_eq!(w.ok(&peer, "obj_review_decide", verdict).await, answer);
         assert_eq!(w.ok(&human(), "obj_update", close).await, done);
         assert_eq!(w.state.lock().unwrap().emitted.len(), emitted);
@@ -448,9 +521,13 @@ mod tests {
         approve(&w, &item, &peer).await;
         let sql = w.obj.sql();
         let fault = match sql.dialect() {
-            Dialect::Sqlite => "CREATE TRIGGER lose_use BEFORE UPDATE OF used_version ON obj_reviews
-                               BEGIN SELECT RAISE(IGNORE); END",
-            Dialect::Postgres => "ALTER TABLE obj_reviews ADD CONSTRAINT lose_use CHECK (used_version IS NULL)",
+            Dialect::Sqlite => {
+                "CREATE TRIGGER lose_use BEFORE UPDATE OF used_version ON obj_reviews
+                               BEGIN SELECT RAISE(IGNORE); END"
+            }
+            Dialect::Postgres => {
+                "ALTER TABLE obj_reviews ADD CONSTRAINT lose_use CHECK (used_version IS NULL)"
+            }
         };
         sql.all(fault, &[]).await.unwrap();
         let emitted = w.state.lock().unwrap().emitted.len();
@@ -460,9 +537,23 @@ mod tests {
         assert_eq!(w.code(&human(), "obj_update", close).await, "unavailable");
         assert_eq!(w.obj.item_fresh(&item.id).await.unwrap(), item);
         assert_eq!(w.obj.space_fresh(&item.space).await.unwrap(), space);
-        assert!(w.obj.latest_review(&item).await.unwrap().unwrap().outstanding());
-        assert!(sql.all("SELECT 1 FROM obj_idem WHERE client_id = 'failed_close'", &[])
-            .await.unwrap().is_empty());
+        assert!(
+            w.obj
+                .latest_review(&item)
+                .await
+                .unwrap()
+                .unwrap()
+                .outstanding()
+        );
+        assert!(
+            sql.all(
+                "SELECT 1 FROM obj_idem WHERE client_id = 'failed_close'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
         assert_eq!(w.state.lock().unwrap().emitted.len(), emitted);
         assert_eq!(w.journal().await, journal);
     }
@@ -488,12 +579,23 @@ mod tests {
             w.obj.sql(),
             "SELECT review_contributors, child_epoch FROM obj_items WHERE id = ?",
             &sql_args![batch["results"][22]["id"].as_str().unwrap()],
-        ).await.unwrap().unwrap();
-        assert_eq!(raw.str("review_contributors").unwrap(), r#"["mb_peer","ep_human"]"#);
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            raw.str("review_contributors").unwrap(),
+            r#"["mb_peer","ep_human"]"#
+        );
         assert_eq!(raw.int("child_epoch").unwrap(), 0);
-        w.ok(&human(), "obj_create", json!({
-            "kind":"issue","parent":parent,"title":"Last","archived":true
-        })).await;
+        w.ok(
+            &human(),
+            "obj_create",
+            json!({
+                "kind":"issue","parent":parent,"title":"Last","archived":true
+            }),
+        )
+        .await;
         assert_eq!(w.obj.item_fresh(parent).await.unwrap().child_epoch, 23);
     }
 
@@ -502,27 +604,49 @@ mod tests {
         let (w, peer) = capable(true).await;
         let item = issue(&w).await;
         approve(&w, &item, &peer).await;
-        w.ok(&human(), "obj_update", json!({"item":item.id,"set":{"state":"done"}})).await;
+        w.ok(
+            &human(),
+            "obj_update",
+            json!({"item":item.id,"set":{"state":"done"}}),
+        )
+        .await;
         let worker = w.agent("ep_worker");
         let spec = json!({"item":item.id,"kind":"issue"});
         let before = w.obj.space_fresh(&item.space).await.unwrap();
         let emitted = w.state.lock().unwrap().emitted.len();
         let journal = w.journal().await;
         w.advance(86_400_000);
-        let rpc = w.ok(&Ctx::system().caller, "obj_grant_map", json!({
-            "granter":human().principal, "endpoint":worker.principal, "objective":spec
-        })).await;
+        let rpc = w
+            .ok(
+                &Ctx::system().caller,
+                "obj_grant_map",
+                json!({
+                    "granter":human().principal, "endpoint":worker.principal, "objective":spec
+                }),
+            )
+            .await;
         assert!(rpc.is_null());
         assert_eq!(w.obj.space_fresh(&item.space).await.unwrap(), before);
         let (pin, _) = w.obj.pin_reviews().await.unwrap();
-        w.obj.sql().transaction(Box::pin(async {
-            let (mapped, out) = w.obj.map_objective(
-                &human(), &worker.principal, spec.as_object().unwrap(), "Part", None,
-            ).await?;
-            assert!(mapped.is_null() && out.is_empty());
-            assert_eq!(w.obj.space_fresh(&item.space).await?, before);
-            Ok(Value::Null)
-        })).await.unwrap();
+        w.obj
+            .sql()
+            .transaction(Box::pin(async {
+                let (mapped, out) = w
+                    .obj
+                    .map_objective(
+                        &human(),
+                        &worker.principal,
+                        spec.as_object().unwrap(),
+                        "Part",
+                        None,
+                    )
+                    .await?;
+                assert!(mapped.is_null() && out.is_empty());
+                assert_eq!(w.obj.space_fresh(&item.space).await?, before);
+                Ok(Value::Null)
+            }))
+            .await
+            .unwrap();
         drop(pin);
         assert_eq!(w.obj.space_fresh(&item.space).await.unwrap(), before);
         assert_eq!(w.obj.item_fresh(&item.id).await.unwrap().child_epoch, 0);
@@ -579,16 +703,44 @@ mod tests {
         assert!(!w.obj.reviews_enabled());
         let item = issue(&w).await;
         let policy = json!({"mode":"required","reviewer":"human"});
-        assert_eq!(w.code(&human(), "obj_space_update", json!({
-            "space":"scp","set":{"settings":{"review":policy}},"reason":"Check"
-        })).await, "invalid_params");
-        assert_eq!(w.code(&human(), "obj_review_request", json!({})).await, "method_not_found");
-        assert_eq!(w.code(&human(), "obj_batch", json!({
-            "ops":[{"method":"obj_review_decide","params":{}}]
-        })).await, "method_not_found");
-        assert_eq!(w.code(&human(), "obj_get", json!({"item":item.id,"reviews":false})).await,
-            "invalid_params");
-        let done = w.ok(&human(), "obj_update", json!({"item":item.id,"set":{"state":"done"}})).await;
+        assert_eq!(
+            w.code(
+                &human(),
+                "obj_space_update",
+                json!({
+                    "space":"scp","set":{"settings":{"review":policy}},"reason":"Check"
+                })
+            )
+            .await,
+            "invalid_params"
+        );
+        assert_eq!(
+            w.code(&human(), "obj_review_request", json!({})).await,
+            "method_not_found"
+        );
+        assert_eq!(
+            w.code(
+                &human(),
+                "obj_batch",
+                json!({
+                    "ops":[{"method":"obj_review_decide","params":{}}]
+                })
+            )
+            .await,
+            "method_not_found"
+        );
+        assert_eq!(
+            w.code(&human(), "obj_get", json!({"item":item.id,"reviews":false}))
+                .await,
+            "invalid_params"
+        );
+        let done = w
+            .ok(
+                &human(),
+                "obj_update",
+                json!({"item":item.id,"set":{"state":"done"}}),
+            )
+            .await;
         assert_eq!(done["state"], "done");
     }
 
@@ -606,13 +758,22 @@ mod tests {
             copy.number = n;
             copy.path = format!("/{}/", copy.id);
             copy.child_epoch = n;
-            copy.review_contributors.extend(["ep_z".to_owned(), format!("ep_{n}")]);
+            copy.review_contributors
+                .extend(["ep_z".to_owned(), format!("ep_{n}")]);
             copies.push(copy);
         }
-        w.obj.insert_items(&copies.iter().collect::<Vec<_>>()).await.unwrap();
+        w.obj
+            .insert_items(&copies.iter().collect::<Vec<_>>())
+            .await
+            .unwrap();
         let raw = sql::one(sql, "SELECT * FROM obj_items WHERE id = 'obj_copy_22'", &[])
-            .await.unwrap().unwrap();
-        assert_eq!(raw.str("review_contributors").unwrap(), r#"["ep_z","ep_22"]"#);
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            raw.str("review_contributors").unwrap(),
+            r#"["ep_z","ep_22"]"#
+        );
         assert_eq!(ItemRow::from_row(&raw).unwrap(), copies[20]);
         let mut broken = raw.clone();
         broken.0.insert("child_epoch".into(), SqlValue::Int(-1));
@@ -624,7 +785,8 @@ mod tests {
         }
 
         let mut row = w.obj.space_fresh(&item.space).await.unwrap().row;
-        row.settings = r#"{"x":[1.20e+2, 9007199254740993],"review":{"mode":"none"},"y":null}"#.into();
+        row.settings =
+            r#"{"x":[1.20e+2, 9007199254740993],"review":{"mode":"none"},"y":null}"#.into();
         let policy = parse_policy(&json!({"mode":"required","reviewer":"either"})).unwrap();
         row.settings = row.updated_review(&policy).unwrap();
         assert_eq!(
@@ -634,16 +796,28 @@ mod tests {
         let space = Space::load(row.clone()).unwrap();
         assert_eq!(space.review, policy);
         assert!(space.set.review.is_none());
-        assert!(space.row.updated_settings(&space.set).unwrap().ends_with(&row.settings[1..]));
-        for bad in ["null", "[]", r#"{"mode":"none","reviewer":"human"}"#,
-            r#"{"mode":"required","reviewer":"either","default_reviewer":null}"#] {
+        assert!(
+            space
+                .row
+                .updated_settings(&space.set)
+                .unwrap()
+                .ends_with(&row.settings[1..])
+        );
+        for bad in [
+            "null",
+            "[]",
+            r#"{"mode":"none","reviewer":"human"}"#,
+            r#"{"mode":"required","reviewer":"either","default_reviewer":null}"#,
+        ] {
             row.settings = format!(r#"{{"review":{bad}}}"#);
             assert!(sql::is_storage(&Space::load(row.clone()).unwrap_err()));
         }
 
-        let material = material_digest(&item, &[(
-            "https://example.invalid/pr/8".into(), Some("1".repeat(40))
-        )]).unwrap();
+        let material = material_digest(
+            &item,
+            &[("https://example.invalid/pr/8".into(), Some("1".repeat(40)))],
+        )
+        .unwrap();
         assert_eq!(
             material,
             "07bd3982ea04530f0616e4d301115877abb79836b5658f2641842fb04f21fdc3"
@@ -652,7 +826,10 @@ mod tests {
         unicode.title = "e\u{301}\"\\".into();
         unicode.body = "\x08\t\n\x0c\r\x01\x1f".into();
         unicode.child_epoch = 12;
-        let links = [("https://x/😀".into(), None), ("https://x/\u{e000}".into(), None)];
+        let links = [
+            ("https://x/😀".into(), None),
+            ("https://x/\u{e000}".into(), None),
+        ];
         assert_eq!(
             material_digest(&unicode, &links).unwrap(),
             "4118c5ec330ff51a4217a5faaa16ae0db777c67cfc7b6da651623e7e6c85cd04"
@@ -672,8 +849,12 @@ mod tests {
              VALUES ('rvw_new', ?, ?, 'ep_human', 'ep_bob', 'ep_bob', 1, ?, 1, 11, ?, 'requested', 'note')",
             &sql_args![&item.space, &item.id, &material, START],
         ).await.unwrap();
-        sql.all("INSERT INTO obj_review_items (item, latest_id) VALUES (?, 'rvw_new')",
-            &sql_args![&item.id]).await.unwrap();
+        sql.all(
+            "INSERT INTO obj_review_items (item, latest_id) VALUES (?, 'rvw_new')",
+            &sql_args![&item.id],
+        )
+        .await
+        .unwrap();
         let mut ctx = Ctx::new(human());
         ctx.snapshot = true;
         let mut params = Params::new();
@@ -692,14 +873,21 @@ mod tests {
         assert_eq!(older["reviews"][0]["decision"], "approved");
         assert_eq!(older["reviews"][0]["dismissal"], "replaced");
         assert!(older["cursor"].is_null());
-        let views = w.obj.views_with_reviews(std::slice::from_ref(&item), &human(), false, true)
-            .await.unwrap();
+        let views = w
+            .obj
+            .views_with_reviews(std::slice::from_ref(&item), &human(), false, true)
+            .await
+            .unwrap();
         let summary = json!(views[0].review);
         assert_eq!(summary["latest"]["id"], "rvw_new");
         assert!(summary["latest"].get("request_note").is_none());
         assert_eq!(summary["material"], page["material"]);
-        sql.all("UPDATE obj_review_items SET latest_id = 'missing'", &[]).await.unwrap();
-        assert!(sql::is_storage(&w.obj.latest_review(&item).await.unwrap_err()));
+        sql.all("UPDATE obj_review_items SET latest_id = 'missing'", &[])
+            .await
+            .unwrap();
+        assert!(sql::is_storage(
+            &w.obj.latest_review(&item).await.unwrap_err()
+        ));
     }
 
     #[tokio::test]
@@ -709,23 +897,44 @@ mod tests {
         item.agent = Some("ep_worker".into());
         item.review_contributors.insert("ep_prior".into());
         assert!(off.obj.host().review_host().is_none());
-        let prior = off.obj.add_contributors(&item, ContributionChange::Create).await.unwrap();
+        let prior = off
+            .obj
+            .add_contributors(&item, ContributionChange::Create)
+            .await
+            .unwrap();
         assert_eq!(prior, item.review_contributors);
 
         let w = World::with_reviews(store().await, false).await;
         w.agent("ep_worker");
-        w.state.lock().unwrap().controllers.insert("ep_worker".into(), None);
+        w.state
+            .lock()
+            .unwrap()
+            .controllers
+            .insert("ep_worker".into(), None);
         let facts = w.obj.host().review_host().unwrap();
         assert_eq!(facts.controller("ep_worker").await.unwrap(), None);
-        let known = w.obj.add_contributors(&item, ContributionChange::Create).await.unwrap();
+        let known = w
+            .obj
+            .add_contributors(&item, ContributionChange::Create)
+            .await
+            .unwrap();
         assert_eq!(contributor_text(&known), r#"["ep_prior","ep_human"]"#);
         w.state.lock().unwrap().lookup_fails = true;
-        let failure = w.obj.add_contributors(&item, ContributionChange::Create).await.unwrap_err();
+        let failure = w
+            .obj
+            .add_contributors(&item, ContributionChange::Create)
+            .await
+            .unwrap_err();
         assert_eq!(failure.code, ErrorCode::Unavailable);
         w.state.lock().unwrap().lookup_fails = false;
-        w.ok(&human(), "obj_space_create", json!({
-            "slug":"scp", "key":"SCP", "access":"org_write"
-        })).await;
+        w.ok(
+            &human(),
+            "obj_space_create",
+            json!({
+                "slug":"scp", "key":"SCP", "access":"org_write"
+            }),
+        )
+        .await;
         let worker_item = issue(&w).await;
         w.obj.sql().all(
             "UPDATE obj_items SET agent = 'ep_worker', owner = NULL, review_contributors = '[]' WHERE id = ?",
@@ -733,30 +942,49 @@ mod tests {
         ).await.unwrap();
         for controller in ["ep_human", "ep_bob"] {
             w.change(&[], Some("ep_worker"), |s| {
-                s.controllers.insert("ep_worker".into(), Some(controller.into()));
-            }).await.unwrap();
+                s.controllers
+                    .insert("ep_worker".into(), Some(controller.into()));
+            })
+            .await
+            .unwrap();
         }
         let fresh = w.obj.item_fresh(&worker_item.id).await.unwrap();
-        assert_eq!(contributor_text(&fresh.review_contributors), r#"["ep_human","ep_bob"]"#);
+        assert_eq!(
+            contributor_text(&fresh.review_contributors),
+            r#"["ep_human","ep_bob"]"#
+        );
         assert_eq!(fresh.version, worker_item.version);
         assert_eq!(fresh.updated_at, worker_item.updated_at);
-        let failed = w.change(&[], Some("ep_worker"), |s| {
-            s.controllers.insert("ep_worker".into(), None);
-            s.lookup_fails = true;
-        }).await;
+        let failed = w
+            .change(&[], Some("ep_worker"), |s| {
+                s.controllers.insert("ep_worker".into(), None);
+                s.lookup_fails = true;
+            })
+            .await;
         assert_eq!(failed.unwrap_err().code, ErrorCode::Unavailable);
-        assert_eq!(facts.controller("ep_worker").await.unwrap().as_deref(), Some("ep_bob"));
+        assert_eq!(
+            facts.controller("ep_worker").await.unwrap().as_deref(),
+            Some("ep_bob")
+        );
         w.state.lock().unwrap().change_during_pin = true;
-        assert_eq!(w.code(&human(), "obj_spaces", json!({})).await, "unavailable");
+        assert_eq!(
+            w.code(&human(), "obj_spaces", json!({})).await,
+            "unavailable"
+        );
         assert!(w.obj.controller_changed_in_tx("ep_worker").await.is_err());
     }
 
     #[tokio::test]
     async fn review_writer_evidence_and_effects() {
         let w = World::with_reviews(store().await, true).await;
-        w.ok(&human(), "obj_space_create", json!({
-            "slug":"scp", "key":"SCP", "access":"org_write"
-        })).await;
+        w.ok(
+            &human(),
+            "obj_space_create",
+            json!({
+                "slug":"scp", "key":"SCP", "access":"org_write"
+            }),
+        )
+        .await;
         let item = issue(&w).await;
         let obj = &w.obj;
         let sql = obj.sql();
@@ -768,43 +996,54 @@ mod tests {
             assert_eq!(sql.in_write_transaction(), Some(false));
             assert!(obj.review_write(&ctx).is_err());
             Ok(Value::Null)
-        })).await.unwrap();
+        }))
+        .await
+        .unwrap();
         let before = w.journal().await;
         w.state.lock().unwrap().fail_after_enlist = true;
-        let failed = sql.transaction(Box::pin(async {
-            let write = obj.review_write(&ctx)?;
-            let mut space = obj.space_fresh(&item.space).await?;
-            let policy = parse_policy(&json!({
-                "mode":"required", "reviewer":"either", "default_reviewer":"local/bob"
-            }))?;
-            let resolved = obj.resolve_policy(&ctx, &space, policy).await?;
-            assert_eq!(json!(resolved)["default_reviewer"], "ep_bob");
-            obj.write_generation(&write, &item.space, Some(&space.review), &resolved).await?;
-            space.review = resolved;
-            assert_eq!(obj.generation(&space).await?, 1);
-            let principal = obj.eligible_controller(
-                &write, &space, &item, "ep_bob", &item.review_contributors,
-            ).await?;
-            assert_eq!(principal.as_deref(), Some("ep_bob"));
-            obj.review_facts()?.deliver_status(ObjDelivery {
-                actor: "ep_human".into(),
-                to: vec!["ep_worker".into()],
-                text: "Independent review requested".into(),
-                via: obj.item_topic(&space, Some(&item)),
-                obj: ObjRef {
-                    space: obj.space_address(&space),
-                    item: item.id.clone(),
-                    seq: 1,
-                    kind: crate::types::ObjEventType::Updated,
-                },
-            }).await?;
-            Ok(Value::Null)
-        })).await;
+        let failed = sql
+            .transaction(Box::pin(async {
+                let write = obj.review_write(&ctx)?;
+                let mut space = obj.space_fresh(&item.space).await?;
+                let policy = parse_policy(&json!({
+                    "mode":"required", "reviewer":"either", "default_reviewer":"local/bob"
+                }))?;
+                let resolved = obj.resolve_policy(&ctx, &space, policy).await?;
+                assert_eq!(json!(resolved)["default_reviewer"], "ep_bob");
+                obj.write_generation(&write, &item.space, Some(&space.review), &resolved)
+                    .await?;
+                space.review = resolved;
+                assert_eq!(obj.generation(&space).await?, 1);
+                let principal = obj
+                    .eligible_controller(&write, &space, &item, "ep_bob", &item.review_contributors)
+                    .await?;
+                assert_eq!(principal.as_deref(), Some("ep_bob"));
+                obj.review_facts()?
+                    .deliver_status(ObjDelivery {
+                        actor: "ep_human".into(),
+                        to: vec!["ep_worker".into()],
+                        text: "Independent review requested".into(),
+                        via: obj.item_topic(&space, Some(&item)),
+                        obj: ObjRef {
+                            space: obj.space_address(&space),
+                            item: item.id.clone(),
+                            seq: 1,
+                            kind: crate::types::ObjEventType::Updated,
+                        },
+                    })
+                    .await?;
+                Ok(Value::Null)
+            }))
+            .await;
         drop(pin);
         assert_eq!(failed.unwrap_err().message, "review host failed");
         assert_eq!(w.journal().await, before);
-        assert!(sql::one(sql, "SELECT 1 FROM obj_review_policy WHERE space = ''", &[])
-            .await.unwrap().is_none());
+        assert!(
+            sql::one(sql, "SELECT 1 FROM obj_review_policy WHERE space = ''", &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -818,52 +1057,84 @@ mod tests {
         for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
             assert_eq!(w.code(&h, method, json!({})).await, "method_not_found");
         }
-        assert_eq!(w.code(&h, "obj_spaces", json!({"reviews": false})).await, "invalid_params");
-        for filter in [json!("review:requested"), json!({"field":"reviewer","value":"me"})] {
-            assert_eq!(w.code(&h, "obj_items", json!({"filter":filter})).await, "invalid_params");
+        assert_eq!(
+            w.code(&h, "obj_spaces", json!({"reviews": false})).await,
+            "invalid_params"
+        );
+        for filter in [
+            json!("review:requested"),
+            json!({"field":"reviewer","value":"me"}),
+        ] {
+            assert_eq!(
+                w.code(&h, "obj_items", json!({"filter":filter})).await,
+                "invalid_params"
+            );
         }
         let create = json!({"slug":"scp", "key":"SCP", "client_id":"first"});
         let space = w.ok(&h, "obj_space_create", create.clone()).await;
         let item = issue(&w).await;
-        let result = sql.transaction(Box::pin(async {
-            assert_eq!(sql.in_write_transaction(), Some(true));
-            schema::fence_writers(sql, false).await?;
-            assert_eq!(w.code(&h, "obj_release", json!({})).await, "unavailable");
-            Err(invalid("rollback"))
-        })).await;
+        let result = sql
+            .transaction(Box::pin(async {
+                assert_eq!(sql.in_write_transaction(), Some(true));
+                schema::fence_writers(sql, false).await?;
+                assert_eq!(w.code(&h, "obj_release", json!({})).await, "unavailable");
+                Err(invalid("rollback"))
+            }))
+            .await;
         assert_eq!(result.unwrap_err().code, ErrorCode::InvalidParams);
         assert_eq!(w.ok(&h, "obj_space_create", create.clone()).await, space);
         sql.all(
             "INSERT INTO obj_review_policy (space, generation) VALUES (?, 1)
              ON CONFLICT(space) DO UPDATE SET generation = 1",
             &sql_args![&item.space],
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         w.obj.migrate().await.unwrap();
-        sql.all("UPDATE obj_review_policy SET generation = 0", &[]).await.unwrap();
+        sql.all("UPDATE obj_review_policy SET generation = 0", &[])
+            .await
+            .unwrap();
         let e = w.call(&h, "obj_space_create", create).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Unavailable);
         assert_eq!(e.message, "this home requires review support");
         for method in OBJ_MUTATING {
             if !method.starts_with("obj_review") {
-                assert_eq!(w.code(&h, method, json!({})).await, "unavailable", "{method}");
+                assert_eq!(
+                    w.code(&h, method, json!({})).await,
+                    "unavailable",
+                    "{method}"
+                );
             }
         }
         let mut reader = human();
         reader.read_only = true;
-        assert_eq!(w.code(&reader, "obj_update", json!({})).await, "unauthorized");
+        assert_eq!(
+            w.code(&reader, "obj_update", json!({})).await,
+            "unauthorized"
+        );
         w.ok(&h, "obj_get", json!({"item": item.id})).await;
         if sql.dialect() == Dialect::Sqlite {
             let triggers = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'obj_review_guard_v1_%'";
             assert!(sql.all(triggers, &[]).await.unwrap().is_empty());
             let repair = World::with_reviews(w.obj.sql.clone(), false).await;
             assert_eq!(sql.all(triggers, &[]).await.unwrap().len(), 3);
-            sql.all("DROP TRIGGER obj_review_guard_v1_done", &[]).await.unwrap();
-            sql.all("DROP TRIGGER obj_review_guard_v1_insert", &[]).await.unwrap();
+            sql.all("DROP TRIGGER obj_review_guard_v1_done", &[])
+                .await
+                .unwrap();
+            sql.all("DROP TRIGGER obj_review_guard_v1_insert", &[])
+                .await
+                .unwrap();
             sql.all("CREATE TRIGGER obj_review_guard_v1_insert BEFORE INSERT ON obj_items BEGIN SELECT 1; END", &[]).await.unwrap();
             repair.obj.migrate().await.unwrap();
             assert_eq!(sql.all(triggers, &[]).await.unwrap().len(), 3);
-            let restored = sql::one(sql, "SELECT sql FROM sqlite_master WHERE name = 'obj_review_guard_v1_insert'", &[])
-                .await.unwrap().unwrap();
+            let restored = sql::one(
+                sql,
+                "SELECT sql FROM sqlite_master WHERE name = 'obj_review_guard_v1_insert'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert!(restored.str("sql").unwrap().contains("review required:"));
         } else {
             assert!(schema::migrate_with_guards(sql, true).await.is_err());

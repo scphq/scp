@@ -6,7 +6,8 @@ use super::{
 };
 use crate::types::{
     ObjAccess, ObjAgentsEdit, ObjCategory, ObjCycleSettings, ObjReview, ObjReviewDecision,
-    ObjReviewDismissal, ObjReviewLatest, ObjReviewPolicy, ObjReviewState, ObjSpaceSettings, ObjState,
+    ObjReviewDismissal, ObjReviewLatest, ObjReviewPolicy, ObjReviewState, ObjSpaceSettings,
+    ObjState,
 };
 use indexmap::{IndexMap, IndexSet};
 use serde::de::{MapAccess, Visitor};
@@ -351,7 +352,10 @@ pub(in crate::engine) fn nonnegative(row: &Row, column: &str) -> Res<i64> {
 
 fn contributors(r: &Row) -> Res<IndexSet<String>> {
     let ids: Vec<String> = serde_json::from_str(&r.str("review_contributors")?).map_err(storage)?;
-    if ids.iter().any(|id| super::js_trim(id).is_empty() || id.contains('\0')) {
+    if ids
+        .iter()
+        .any(|id| super::js_trim(id).is_empty() || id.contains('\0'))
+    {
         return Err(storage("invalid review contributor"));
     }
     Ok(ids.into_iter().collect())
@@ -670,7 +674,8 @@ impl ReviewRow {
             material: r.str("material")?,
             generation: nonnegative(r, "generation")?,
             request_seq: nonnegative(r, "request_seq")?,
-            requested_at: optional("requested_at")?.ok_or_else(|| storage("missing request time"))?,
+            requested_at: optional("requested_at")?
+                .ok_or_else(|| storage("missing request time"))?,
             request_note: r.opt_str("request_note")?,
             state: parse(r, "state")?,
             decided_at: optional("decided_at")?,
@@ -707,9 +712,9 @@ impl ReviewRow {
             || (row.comment.is_some() && row.decision.is_none())
             || row.dismissal.is_some() != row.dismissed_at.is_some()
             || row.dismissal.is_some() != (row.state == ObjReviewState::Dismissed)
-            || row.used_version.is_some_and(|v| {
-                row.state != ObjReviewState::Approved || v <= row.version
-            })
+            || row
+                .used_version
+                .is_some_and(|v| row.state != ObjReviewState::Approved || v <= row.version)
         {
             return Err(storage("invalid review round"));
         }
@@ -718,7 +723,10 @@ impl ReviewRow {
 
     pub fn outstanding(&self) -> bool {
         self.used_version.is_none()
-            && matches!(self.state, ObjReviewState::Requested | ObjReviewState::Approved)
+            && matches!(
+                self.state,
+                ObjReviewState::Requested | ObjReviewState::Approved
+            )
     }
 
     pub fn latest(&self) -> ObjReviewLatest {

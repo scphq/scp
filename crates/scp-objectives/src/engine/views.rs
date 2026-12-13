@@ -425,7 +425,11 @@ impl Objectives {
             )
             .await?;
         let (links, material_links, latest) = if reviews {
-            (HashMap::new(), self.review_links(&ids).await?, self.latest_reviews(rows).await?)
+            (
+                HashMap::new(),
+                self.review_links(&ids).await?,
+                self.latest_reviews(rows).await?,
+            )
         } else {
             let counts = self
                 .count_by(
@@ -489,7 +493,10 @@ impl Objectives {
             view.relations_count = (n(&rel_src, &r.id) + n(&rel_dst, &r.id)) as u64;
             view.comments_count = n(&comments, &r.id) as u64;
             if reviews {
-                let live = material_links.get(&r.id).map(Vec::as_slice).unwrap_or_default();
+                let live = material_links
+                    .get(&r.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
                 view.links_count = live.len() as u64;
                 view.review = Some(crate::types::ObjReviewSummary {
                     mode: space.review.mode(),
@@ -873,7 +880,10 @@ impl Objectives {
             let (admit, rank) = if peer_reviews {
                 args.push(me.clone());
                 gargs.push(me.clone());
-                (format!("{PEER_REVIEW} OR "), format!("WHEN {PEER_REVIEW} THEN 0 "))
+                (
+                    format!("{PEER_REVIEW} OR "),
+                    format!("WHEN {PEER_REVIEW} THEN 0 "),
+                )
             } else {
                 (String::new(), String::new())
             };
@@ -1021,8 +1031,8 @@ impl Objectives {
         let mut page_args = args.clone();
         if let Some(cursor) = p.get("cursor").filter(|c| !c.is_null()) {
             let mut raw = decode_cursor(cursor, sort_keys.len() + usize::from(peer_reviews))?;
-            let tagged = raw.last().and_then(Value::as_str)
-                == Some(ObjDecisionReason::PeerReview.as_str());
+            let tagged =
+                raw.last().and_then(Value::as_str) == Some(ObjDecisionReason::PeerReview.as_str());
             if decisions && tagged != peer_reviews {
                 return Err(invalid("invalid review cursor"));
             }
@@ -1094,7 +1104,9 @@ impl Objectives {
         let body =
             matches!(p.get("fields"), Some(Value::Array(f)) if f.contains(&Value::from("body")));
         let caller = ctx.caller.clone();
-        let mut views = self.views_with_reviews(&items, &caller, body, reviews).await?;
+        let mut views = self
+            .views_with_reviews(&items, &caller, body, reviews)
+            .await?;
         if decisions {
             const REASONS: [ObjDecisionReason; 5] = [
                 ObjDecisionReason::PeerReview,

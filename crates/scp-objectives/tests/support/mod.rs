@@ -85,7 +85,8 @@ impl Host {
         sql.all(
             "INSERT INTO test_review_journal (id, kind, payload) VALUES (?, ?, ?)",
             &[(&id).into(), kind.into(), payload.into()],
-        ).await?;
+        )
+        .await?;
         if self.s().fail_after_enlist {
             return Err(fault());
         }
@@ -394,9 +395,9 @@ impl World {
 
     pub fn member(&self, id: &str) -> ObjCaller {
         let mut s = self.state.lock().unwrap();
-        s.principals.entry(id.into()).or_insert_with(|| {
-            principal(id, ObjPrincipalKind::Member, &format!("local/{id}"), id)
-        });
+        s.principals
+            .entry(id.into())
+            .or_insert_with(|| principal(id, ObjPrincipalKind::Member, &format!("local/{id}"), id));
         ObjCaller {
             principal: id.into(),
             kind: ObjCallerKind::Member,
@@ -454,31 +455,49 @@ impl ReviewPin for Pin {}
 
 impl State {
     fn lookup(&self) -> Res<()> {
-        if self.lookup_fails { Err(fault()) } else { Ok(()) }
+        if self.lookup_fails {
+            Err(fault())
+        } else {
+            Ok(())
+        }
     }
 
     fn path(&self, endpoint: &str) -> ReviewPlacement {
-        let mut path = self.placements.get(endpoint).cloned().unwrap_or_else(|| ReviewPlacement {
-            depth: Some(0),
-            complete: self.principals.contains_key(endpoint),
-            ..Default::default()
-        });
+        let mut path = self
+            .placements
+            .get(endpoint)
+            .cloned()
+            .unwrap_or_else(|| ReviewPlacement {
+                depth: Some(0),
+                complete: self.principals.contains_key(endpoint),
+                ..Default::default()
+            });
         let mut seen = BTreeSet::from([endpoint.to_owned()]);
         let mut todo = std::collections::VecDeque::from([endpoint.to_owned()]);
         let mut ancestors = Vec::new();
         while let Some(id) = todo.pop_front() {
             let placement = self.placements.get(&id);
-            let direct = self.parents.get(&id).or_else(|| placement?.parent_ep.as_ref());
-            let remote = self.remote_parents.get(&id).or_else(|| placement?.parent_addr.as_ref());
+            let direct = self
+                .parents
+                .get(&id)
+                .or_else(|| placement?.parent_ep.as_ref());
+            let remote = self
+                .remote_parents
+                .get(&id)
+                .or_else(|| placement?.parent_addr.as_ref());
             if id == endpoint {
                 path.parent_ep = direct.cloned();
                 path.parent_addr = remote.cloned();
             }
             let resolved = remote.map(|address| {
-                self.principals.values().find(|p| p.address.as_ref() == Some(address))
+                self.principals
+                    .values()
+                    .find(|p| p.address.as_ref() == Some(address))
                     .map_or(address, |p| &p.id)
             });
-            for parent in direct.into_iter().chain(resolved)
+            for parent in direct
+                .into_iter()
+                .chain(resolved)
                 .chain(placement.into_iter().flat_map(|p| &p.ancestors))
             {
                 if !seen.insert(parent.clone()) {
@@ -504,7 +523,9 @@ impl State {
 impl ReviewHost for Host {
     async fn pin(&self) -> Res<Box<dyn ReviewPin>> {
         let barrier = self.s().barrier.clone();
-        Ok(Box::new(Pin { _guard: barrier.read_owned().await }))
+        Ok(Box::new(Pin {
+            _guard: barrier.read_owned().await,
+        }))
     }
 
     fn identity_revision(&self) -> Res<u64> {
@@ -522,9 +543,10 @@ impl ReviewHost for Host {
     async fn controller(&self, principal: &str) -> Res<Option<String>> {
         let s = self.s();
         s.lookup()?;
-        if s.principals.get(principal).is_some_and(|p| {
-            matches!(p.kind, ObjPrincipalKind::Human | ObjPrincipalKind::Member)
-        }) {
+        if s.principals
+            .get(principal)
+            .is_some_and(|p| matches!(p.kind, ObjPrincipalKind::Human | ObjPrincipalKind::Member))
+        {
             return Ok(Some(principal.to_owned()));
         }
         Ok(s.controllers.get(principal).cloned().flatten())
@@ -533,10 +555,16 @@ impl ReviewHost for Host {
     async fn resolve_home(&self, _caller: &ObjCaller, input: &str) -> Res<Option<String>> {
         let s = self.s();
         s.lookup()?;
-        Ok(s.principals.values().find(|p| {
-            p.id == input || p.name == input || p.address.as_deref() == Some(input)
-                || (p.kind == ObjPrincipalKind::Member && input.strip_prefix("member:") == Some(p.name.as_str()))
-        }).map(|p| p.id.clone()))
+        Ok(s.principals
+            .values()
+            .find(|p| {
+                p.id == input
+                    || p.name == input
+                    || p.address.as_deref() == Some(input)
+                    || (p.kind == ObjPrincipalKind::Member
+                        && input.strip_prefix("member:") == Some(p.name.as_str()))
+            })
+            .map(|p| p.id.clone()))
     }
 
     async fn principal_facts(&self, id: &str) -> Res<Option<ReviewPrincipal>> {
@@ -566,18 +594,25 @@ impl ReviewHost for Host {
         if s.unknown_descendants {
             return Ok(None);
         }
-        Ok(Some(s.principals.keys().filter(|id| {
-            s.path(id).ancestors.iter().any(|a| changed.contains(a))
-        }).cloned().collect()))
+        Ok(Some(
+            s.principals
+                .keys()
+                .filter(|id| s.path(id).ancestors.iter().any(|a| changed.contains(a)))
+                .cloned()
+                .collect(),
+        ))
     }
 
     async fn human_count(&self) -> Res<usize> {
         let s = self.s();
         s.lookup()?;
-        Ok(s.principals.values().filter(|p| {
-            matches!(p.kind, ObjPrincipalKind::Human | ObjPrincipalKind::Member)
-                && !s.retired.contains(&p.id)
-        }).count())
+        Ok(s.principals
+            .values()
+            .filter(|p| {
+                matches!(p.kind, ObjPrincipalKind::Human | ObjPrincipalKind::Member)
+                    && !s.retired.contains(&p.id)
+            })
+            .count())
     }
 
     async fn deliver_status(&self, delivery: ObjDelivery) -> Res<bool> {
@@ -604,10 +639,22 @@ impl ReviewHost for Host {
 #[allow(dead_code)]
 impl World {
     pub async fn journal(&self) -> Vec<(String, Value)> {
-        self.obj.sql().all("SELECT kind, payload FROM test_review_journal ORDER BY id", &[])
-            .await.unwrap().iter().map(|row| {
-                (row.str("kind").unwrap(), serde_json::from_str(&row.str("payload").unwrap()).unwrap())
-            }).collect()
+        self.obj
+            .sql()
+            .all(
+                "SELECT kind, payload FROM test_review_journal ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.str("kind").unwrap(),
+                    serde_json::from_str(&row.str("payload").unwrap()).unwrap(),
+                )
+            })
+            .collect()
     }
 
     pub async fn change(
@@ -621,23 +668,33 @@ impl World {
         let old = self.state.lock().unwrap().clone();
         let mut out = ObjOutbox::default();
         let pending = &mut out;
-        let result = self.obj.sql().transaction(Box::pin(async move {
-            if let Some(id) = binding {
-                pending.events.extend(self.obj.controller_changed_in_tx(id).await?.events);
-            }
-            {
-                let mut s = self.state.lock().unwrap();
-                apply(&mut s);
-                s.revision += 1;
-            }
-            if let Some(id) = binding {
-                pending.events.extend(self.obj.controller_changed_in_tx(id).await?.events);
-            }
-            if !ids.is_empty() {
-                pending.events.extend(self.obj.identity_changed_in_tx(ids).await?.events);
-            }
-            Ok(Value::Null)
-        })).await;
+        let result = self
+            .obj
+            .sql()
+            .transaction(Box::pin(async move {
+                if let Some(id) = binding {
+                    pending
+                        .events
+                        .extend(self.obj.controller_changed_in_tx(id).await?.events);
+                }
+                {
+                    let mut s = self.state.lock().unwrap();
+                    apply(&mut s);
+                    s.revision += 1;
+                }
+                if let Some(id) = binding {
+                    pending
+                        .events
+                        .extend(self.obj.controller_changed_in_tx(id).await?.events);
+                }
+                if !ids.is_empty() {
+                    pending
+                        .events
+                        .extend(self.obj.identity_changed_in_tx(ids).await?.events);
+                }
+                Ok(Value::Null)
+            }))
+            .await;
         if let Err(e) = result {
             *self.state.lock().unwrap() = old;
             return Err(e);
