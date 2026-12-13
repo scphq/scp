@@ -407,7 +407,15 @@ pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String), F
             hello.insert(key.into(), value.clone());
         }
     }
-    client.hello(hello).await?;
+    let bound = client.hello(hello).await?;
+    let serves = bound["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c == "approvals"));
+    if !serves || !bound["endpoint"].is_null() {
+        return Err(failed(
+            "the relay broker did not take the connection as an operator",
+        ));
+    }
     let grant = client
         .request("grant", json!({"name": name, "ttl_s": 600}))
         .await?;
@@ -415,6 +423,15 @@ pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String), F
         .as_str()
         .ok_or_else(|| failed("the relay broker minted no start grant"))?;
     Ok(((client, notes), token.to_owned()))
+}
+
+/// the environment of the `swarm claude --bg` a start grant places: this shell's without the spawner identity, with the grant, and
+/// marked a root so that background cleanup keeps the session as it keeps a `--root` one
+fn start_env(env: &Env, grant: &str) -> Env {
+    let mut vars = serde_json::Map::new();
+    vars.insert("SCP_GRANT".into(), json!(grant));
+    vars.insert("SCP_ROOT".into(), json!("1"));
+    scp_cli::spawn::grant::spawn_environment(env, &vars, None)
 }
 
 /// `swarm claude --bg` words that start a headless, wakeable Claude Code root named `name` with claude arguments `args`: placed by
@@ -438,10 +455,7 @@ fn start_claude(name: &str, args: &[String], env: &Env, grant: Option<&str>) -> 
     let mut command = std::process::Command::new(exe);
     command.args(start_words(name, args, grant.is_some()));
     if let Some(grant) = grant {
-        let mut vars = serde_json::Map::new();
-        vars.insert("SCP_GRANT".into(), json!(grant));
-        let env = scp_cli::spawn::grant::spawn_environment(env, &vars, None);
-        command.env_clear().envs(env);
+        command.env_clear().envs(start_env(env, grant));
     }
     let status = command
         .status()
@@ -547,6 +561,30 @@ mod tests {
             "the start grant places it, not --root"
         );
         assert_eq!(scp_cli::spawn::argv::MESSAGING.len(), 13);
+    }
+
+    #[test]
+    fn a_start_grant_reaches_the_launcher_alone_with_no_identity_of_this_shell() {
+        let shell: Env = [
+            ("PATH", "/bin"),
+            ("SCP_NAME", "me"),
+            ("SCP_UNDER", "lead"),
+            ("SCP_SESSION", "s"),
+            ("SCP_PARENT", "p"),
+            ("SCP_GRANT", "krt_old"),
+            ("CLAUDE_CODE_SESSION_ID", "x"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let env = start_env(&shell, "krt_new");
+        let mut keys: Vec<&str> = env.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["PATH", "SCP_GRANT", "SCP_ROOT"]);
+        assert_eq!(
+            (env["SCP_GRANT"].as_str(), env["SCP_ROOT"].as_str()),
+            ("krt_new", "1")
+        );
     }
 
     #[test]

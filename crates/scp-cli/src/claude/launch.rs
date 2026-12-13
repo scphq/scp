@@ -213,6 +213,10 @@ pub fn bg_mount(env: &Env, name: Option<&str>, origin: Option<&str>, launch: &[S
     let given = |key: &str| Json::str(env.get(key).map_or("", String::as_str));
     vars.set("SCP_UNDER", given("SCP_UNDER"));
     vars.set("SCP_GRANT", given("SCP_GRANT"));
+    // a grant that places a root (swarm meta's start grant) keeps the session as protected from cleanup as --root does
+    if set(env, "SCP_ROOT") == Some("1") && set(env, "SCP_GRANT").is_some() {
+        vars.set("SCP_ROOT", Json::str("1"));
+    }
     if let Some(origin) = origin {
         vars.set("SCP_HARNESS_ORIGIN", Json::str(origin));
     }
@@ -1002,6 +1006,26 @@ mod tests {
 
     fn w(list: &[&str]) -> Vec<String> {
         words(list)
+    }
+
+    #[test]
+    fn a_start_grant_marked_root_keeps_its_session_a_root_for_cleanup() {
+        let parented = |vars: &[(&str, &str)]| {
+            let env: Env = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let mount = bg_mount(&env, Some("lead"), None, &w(&["swarm"]));
+            let record = Json::object(vec![("mcpServers", Json::object(vec![("scp", mount)]))]);
+            super::super::bg_state::BgRecord::parse("r.json".into(), &record.pretty())
+                .unwrap()
+                .parented
+        };
+        assert!(!parented(&[("SCP_GRANT", "krt_start"), ("SCP_ROOT", "1")]));
+        assert!(parented(&[("SCP_GRANT", "krt_spawn")]));
+        assert!(parented(&[("SCP_UNDER", "lead"), ("SCP_ROOT", "1")]));
+        assert!(!parented(&[("SCP_ROOT", "1")]));
+        assert!(!parented(&[]));
     }
 
     #[test]

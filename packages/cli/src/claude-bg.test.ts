@@ -477,6 +477,20 @@ describe("planning", () => {
       expect(plan(orphan({ config: { stopAfterS: 600, idleAfterS: 600, remove: "on_stop" } }))).toMatchObject([{ kind: "orphan", id }])
       expect(plan(orphan({ agents: [agent({ harness_session: "another", handle: "w2" })] }))).toMatchObject([{ kind: "orphan", id }])
     })
+    test("keeps a stopped root a start grant placed, and still removes a granted worker", () => {
+      const f = fixture()
+      const write = (vars: Record<string, string>) => {
+        rmSync(join(bgDir(f.env), `${id}.json`), { force: true })
+        const file = join(bgDir(f.env), `${crypto.randomUUID()}.json`)
+        writeFileSync(file, JSON.stringify({ mcpServers: { scp: { env: { SCP_NAME: "lead", ...vars } } } }), { mode: 0o600 })
+        symlinkSync(file, join(bgDir(f.env), `${id}.json`))
+        return readRecords(f.env)
+      }
+      expect(plan(orphan({ records: write({ SCP_GRANT: "krt_start", SCP_ROOT: "1" }) }))).toMatchObject([
+        { kind: "keep", reason: "no endpoint, and it started as a root" },
+      ])
+      expect(plan(orphan({ records: write({ SCP_GRANT: "krt_spawn" }) }))).toMatchObject([{ kind: "orphan", id }])
+    })
     test("keeps a root, a live one, an attached one, the caller's own, a held refusal, and any with remove false or stop only", () => {
       const states = new Map([[id, { sessionId, cwd: "/work", rmRefused: { at: now - 1000, reason: "unpushed" } }]])
       for (const [reason, overrides] of [

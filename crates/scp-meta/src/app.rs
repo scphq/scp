@@ -538,6 +538,13 @@ pub async fn run<B: Backend>(
     // a quit draws once more, to say what it waits for, and then no more
     let mut farewell = false;
     loop {
+        if let (Some(text), Some(orch)) = (model.relay.take(), model.orch.clone()) {
+            let to = model
+                .address_of(&orch.id, &orch.address)
+                .unwrap_or(orch.address);
+            let params = json!({"to": to, "body": text, "kind": "message"});
+            link.push(What::Message(text), orch.id, params);
+        }
         let draws = quit_at.is_none() || std::mem::take(&mut farewell);
         if draws
             && signalled.load(Ordering::SeqCst) == 0
@@ -572,6 +579,7 @@ pub async fn run<B: Backend>(
                         }
                     }
                     Some("prompt") => model.prompt(&params["prompt"]),
+                    Some("member_end") => model.member_end(params),
                     Some("prompt_end") => model.prompt_end(
                         params["id"].as_str().unwrap_or_default(),
                         params["reason"].as_str().unwrap_or_default(),
