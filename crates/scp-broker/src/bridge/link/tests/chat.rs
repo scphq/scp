@@ -15,7 +15,7 @@ fn start() -> Map<String, Value> {
     .clone()
 }
 
-async fn fixture() -> (Arc<Bridge>, SharedCore, mpsc::UnboundedReceiver<Message>) {
+async fn chat_bridge() -> (Arc<Bridge>, SharedCore) {
     let mut core = core().await;
     insert_agent(&core, "lead", 1, false, None).await;
     let bridge = Bridge::attach(
@@ -23,11 +23,16 @@ async fn fixture() -> (Arc<Bridge>, SharedCore, mpsc::UnboundedReceiver<Message>
         &mut core,
     );
     core.federation.account = Some("ada".into());
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    let _ = shared.lock().await.obj.shared.set(Arc::downgrade(&shared));
+    (bridge, shared)
+}
+
+async fn fixture() -> (Arc<Bridge>, SharedCore, mpsc::UnboundedReceiver<Message>) {
+    let (bridge, shared) = chat_bridge().await;
     let sent = linked(&bridge, &["lead"]);
     bridge.link().objectives = true;
     bridge.link().chat_sync = true;
-    let shared = Arc::new(tokio::sync::Mutex::new(core));
-    let _ = shared.lock().await.obj.shared.set(Arc::downgrade(&shared));
     (bridge, shared, sent)
 }
 
@@ -57,6 +62,94 @@ async fn reserve(core: &SharedCore) -> HubChat {
         .await
         .unwrap();
     key
+}
+
+async fn before_snapshot(
+    bridge: &Arc<Bridge>,
+    core: &SharedCore,
+    chat_sync: bool,
+    frame: Value,
+) -> mpsc::UnboundedReceiver<Message> {
+    let (writer, mut sent) = mpsc::unbounded_channel();
+    bridge.link().writer = Some(writer);
+    let handshake = bridge.handshake_steps(core, 0);
+    tokio::pin!(handshake);
+    assert!(futures_util::poll!(handshake.as_mut()).is_pending());
+    let hello = next(&mut sent, "hello").await;
+
+    // Queue hello, then inbound, on the FIFO core lock before snapshot can take it.
+    let guard = core.lock().await;
+    answer(
+        bridge,
+        &hello,
+        json!({"account": "ada", "capabilities": ["objectives"], "chat_sync": chat_sync}),
+    );
+    assert!(futures_util::poll!(handshake.as_mut()).is_pending());
+    let (tx, rx) = mpsc::unbounded_channel();
+    bridge.on_frame(&frame.to_string(), &tx, &mpsc::unbounded_channel().0);
+    drop(tx);
+    let inbound = bridge.clone().inbound(core.clone(), rx);
+    tokio::pin!(inbound);
+    assert!(futures_util::poll!(inbound.as_mut()).is_pending());
+    drop(guard);
+    tokio::select! {
+        () = inbound => {}
+        _ = handshake => panic!("handshake finished without a mirror reply"),
+    }
+    assert_eq!(bridge.ready_generation(), None);
+    sent
+}
+
+#[tokio::test]
+async fn a_hub_chat_starts_after_hello_before_the_snapshot() {
+    for negotiated in [false, true] {
+        let (bridge, shared) = chat_bridge().await;
+        shared.lock().await.obj.chat_command = Some(vec!["cat".into()]);
+        let frame = json!({"method": "obj_chat", "params": start()});
+        let mut sent = before_snapshot(&bridge, &shared, negotiated, frame).await;
+        if negotiated {
+            let check = next(&mut sent, "obj_chat_sync").await;
+            answer(&bridge, &check, json!({"states": ["starting"]}));
+        }
+        let exit = next(&mut sent, "obj_forward").await;
+        assert_eq!(exit["params"]["method"], "obj_chat_state");
+        assert_eq!(exit["params"]["params"]["chat"], CHAT);
+        assert_eq!(exit["params"]["params"]["clean"], true);
+        answer(&bridge, &exit, json!({"state": "ended"}));
+    }
+}
+
+fn end_frame() -> Value {
+    json!({"method": "obj_chat_end", "params": {"chat": CHAT, "endpoint": "chat-abcdef"}})
+}
+
+#[tokio::test]
+async fn a_hub_chat_ends_after_hello_before_the_snapshot_and_reconciliation() {
+    let (bridge, shared) = chat_bridge().await;
+    let key = reserve(&shared).await;
+    let _sent = before_snapshot(&bridge, &shared, true, end_frame()).await;
+    let core = shared.lock().await;
+    assert!(core.obj.reservations[&key].stopped_at.is_some());
+}
+
+#[tokio::test]
+async fn queued_chat_frames_from_a_replaced_link_are_ignored() {
+    let (bridge, shared, _sent) = fixture().await;
+    let key = reserve(&shared).await;
+    let mut params = start();
+    params.insert("chat".into(), json!("chat_fullghijkl"));
+    params.insert("chat_endpoint".into(), json!("chat-ghijkl"));
+    let start_frame = json!({"method": "obj_chat", "params": params});
+    let (tx, rx) = mpsc::unbounded_channel();
+    for frame in [start_frame, end_frame()] {
+        bridge.on_frame(&frame.to_string(), &tx, &mpsc::unbounded_channel().0);
+    }
+    drop(tx);
+    bridge.link().generation += 1;
+    bridge.inbound(shared.clone(), rx).await;
+    let core = shared.lock().await;
+    assert_eq!(core.obj.reservations.len(), 1);
+    assert!(core.live_chat(&key).is_ok());
 }
 
 async fn batches(bridge: &Bridge, sent: &mut mpsc::UnboundedReceiver<Message>) {

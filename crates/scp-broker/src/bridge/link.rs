@@ -449,6 +449,8 @@ struct Link {
     hang_up: Option<Arc<Notify>>,
     generation: u64,
     connected: bool,
+    /// Hub chats can arrive after hello, before the mirror is queued.
+    hello_complete: bool,
     ready: bool,
     /// the hub turned this bridge away: it tries again every `parked`, keeping that state message until it links
     parked: bool,
@@ -491,6 +493,10 @@ struct Link {
 impl Link {
     fn current(&self, generation: u64) -> bool {
         self.generation == generation && self.writer.is_some()
+    }
+
+    fn hello_generation(&self) -> Option<u64> {
+        (self.hello_complete && self.writer.is_some()).then_some(self.generation)
     }
 }
 
@@ -549,6 +555,7 @@ impl Bridge {
                 hang_up: None,
                 generation: 0,
                 connected: false,
+                hello_complete: false,
                 ready: false,
                 parked: false,
                 yielding: false,
@@ -842,6 +849,7 @@ impl Bridge {
             link.chat_sync = false;
             link.local_queue.clear();
             link.connected = false;
+            link.hello_complete = false;
             link.ready = false;
             link.writer.take()
         };
@@ -1334,6 +1342,7 @@ impl Bridge {
             link.writer = Some(writer);
             link.hang_up = Some(hang_up.clone());
             link.generation += 1;
+            link.hello_complete = false;
             link.chat_sync = false;
             link.revoked_reason = None;
             link.handshake_error = None;
@@ -1384,6 +1393,7 @@ impl Bridge {
                 link.writer = None;
                 link.hang_up = None;
             }
+            link.hello_complete = false;
             link.ready = false;
             link.chat_sync = false;
             link.flushing = false;
@@ -1610,6 +1620,7 @@ impl Bridge {
                     .is_some_and(|caps| caps.iter().any(|c| c == "objectives"));
                 link.chat_sync = link.objectives && hello["chat_sync"] == true;
                 link.chat_retry = Arc::default();
+                link.hello_complete = true;
             }
             super::set_others(&account, others);
             let follow: HashSet<String> = hello["follow"]
@@ -2365,12 +2376,12 @@ impl Bridge {
                 }
                 Inbound::Fleet(event) => self.remote_fleet(&guard, event).await,
                 Inbound::ObjChat(generation, params) => {
-                    if self.ready_generation() == Some(generation) {
+                    if self.link().hello_generation() == Some(generation) {
                         self.obj_chat(&mut guard, params).await;
                     }
                 }
                 Inbound::ObjChatEnd(generation, params) => {
-                    if self.ready_generation() == Some(generation) {
+                    if self.link().hello_generation() == Some(generation) {
                         self.obj_chat_end(&mut guard, params).await;
                     }
                 }
@@ -2890,6 +2901,7 @@ mod tests {
         let mut link = bridge.link();
         link.writer = Some(writer);
         link.connected = true;
+        link.hello_complete = true;
         link.ready = true;
         link.known = known.iter().map(|h| (*h).to_owned()).collect();
         sent
@@ -3035,6 +3047,7 @@ mod tests {
         let mut sent = linked(bridge, &[]);
         let generation = {
             let mut link = bridge.link();
+            link.hello_complete = false;
             link.ready = false;
             link.connected = false;
             link.generation += 1;
