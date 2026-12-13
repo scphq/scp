@@ -5,7 +5,7 @@
  *   bun packages/conformance/src/objectives/reference-provider.ts --port 8799 --secret-env MY_SECRET
  */
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   type ObjCaller,
   type ObjHost,
@@ -17,7 +17,15 @@ import {
   RelayError,
 } from "@scp-dev/core";
 
+type Rpc = { method: string; params: Record<string, unknown>; caller: ObjProviderCaller };
+interface Barriers {
+  before?: (rpc: Rpc) => void | Promise<void>;
+  after?: (rpc: Rpc, result: unknown) => undefined | "drop" | Promise<undefined | "drop">;
+}
+
 export interface ReferenceProvider {
+  db: Database;
+  barriers: Barriers;
   url: string;
   secret: string;
   /** runs the chat upkeep its timer runs every minute: idle chats end, retained ones are purged, old asks expire */
@@ -35,8 +43,26 @@ export interface ReferenceProvider {
   stop(): void;
 }
 
-export function startReferenceProvider(options: { port?: number; secret: string; now?: () => number; limits?: Partial<ObjLimits> }): ReferenceProvider {
-  const db = new Database(":memory:");
+export function startReferenceProvider(options: {
+  port?: number;
+  secret: string;
+  providerOps?: boolean;
+  database?: string;
+  now?: () => number;
+  limits?: Partial<ObjLimits>;
+}): ReferenceProvider {
+  const db = new Database(options.database ?? ":memory:");
+  const barriers: Barriers = {};
+  db.exec("PRAGMA busy_timeout=5000");
+  const home = options.providerOps
+    ? db
+        .transaction(() => {
+          db.exec("CREATE TABLE IF NOT EXISTS provider_home (id INTEGER PRIMARY KEY, home TEXT NOT NULL)");
+          db.query("INSERT OR IGNORE INTO provider_home VALUES (1, ?)").run(`h_${randomBytes(16).toString("hex")}`);
+          return (db.query("SELECT home FROM provider_home WHERE id = 1").get() as { home: string }).home;
+        })
+        .immediate()
+    : null;
   const principals = new Map<string, ObjPrincipalView>();
   /** the host's principal records (Appendix I, principals): parents, trees, groups, administered trees and groups, endpoint state */
   const records = new Map<string, Record<string, unknown>>();
@@ -53,7 +79,12 @@ export function startReferenceProvider(options: { port?: number; secret: string;
   const frames: { cursor: number; frame: ObjProviderFrame }[] = [];
   let cursor = 0;
   const waiters = new Set<() => void>();
+  let staged: ObjProviderFrame[] | null = null;
   const push = (frame: ObjProviderFrame) => {
+    if (staged) {
+      staged.push(frame);
+      return;
+    }
     frames.push({ cursor: ++cursor, frame });
     if (frames.length > 10_000) frames.splice(0, frames.length - 10_000);
     for (const w of waiters) w();
@@ -93,7 +124,7 @@ export function startReferenceProvider(options: { port?: number; secret: string;
     redact: (t) => t,
     endpoint: (id) => (records.get(id)?.endpoint as ReturnType<ObjHost["endpoint"]>) ?? null,
     request: (d) => {
-      const id = `ref-${cursor + 1}`;
+      const id = `ref-${cursor + (staged?.length ?? 0) + 1}`;
       push({ type: "message", id, from: d.actor, to: d.to, kind: d.kind, text: d.text, thread: d.thread, via: d.via, obj: d.obj });
       return { id };
     },
@@ -101,7 +132,7 @@ export function startReferenceProvider(options: { port?: number; secret: string;
       for (const to of d.to)
         push({
           type: "message",
-          id: `ref-${cursor + 1}-${to}`,
+          id: `ref-${cursor + (staged?.length ?? 0) + 1}-${to}`,
           from: d.actor,
           to,
           kind: "status",
@@ -164,7 +195,19 @@ export function startReferenceProvider(options: { port?: number; secret: string;
   };
   engine = new Objectives(
     { all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] },
-    (fn) => db.transaction(fn)(),
+    (fn) => {
+      if (staged) return db.transaction(fn)();
+      const batch: ObjProviderFrame[] = [];
+      staged = batch;
+      try {
+        const result = db.transaction(fn).immediate();
+        staged = null;
+        for (const frame of batch) push(frame);
+        return result;
+      } finally {
+        staged = null;
+      }
+    },
     host,
     options.limits,
   );
@@ -180,10 +223,15 @@ export function startReferenceProvider(options: { port?: number; secret: string;
     async fetch(request) {
       if (request.headers.get("authorization") !== `Bearer ${options.secret}`) return json({ error: "unauthorized" }, 401);
       const url = new URL(request.url);
-      if (url.pathname === "/capabilities") return json({ capabilities: PARTS, limits: engine.limits });
+      if (url.pathname === "/capabilities")
+        return json({ capabilities: PARTS, limits: engine.limits, ...(home ? { provider_ops: { version: 1, home } } : {}) });
       if (url.pathname === "/principals" && request.method === "POST") {
         if (control.failPrincipals) return json({ error: "unavailable" }, 503);
         const body = (await request.json()) as { principals?: Record<string, unknown>[] };
+        if (home) {
+          records.clear();
+          principals.clear();
+        }
         for (const r of body.principals ?? []) {
           if (typeof r.id !== "string") continue;
           records.set(r.id, r);
@@ -221,7 +269,10 @@ export function startReferenceProvider(options: { port?: number; secret: string;
       } catch {
         return json({ error: "no caller" }, 400);
       }
-      if (caller.principal !== "system" && !principals.has(caller.principal))
+      const body = (await request.json()) as { id?: unknown; method?: unknown; params?: unknown };
+      const method = String(body.method);
+      const operation = home && ["provider_send", "provider_idem_store", "provider_grant_map"].includes(method);
+      if (!operation && caller.principal !== "system" && !principals.has(caller.principal))
         principals.set(caller.principal, {
           id: caller.principal,
           kind: caller.kind,
@@ -229,7 +280,6 @@ export function startReferenceProvider(options: { port?: number; secret: string;
           name: caller.name,
         });
       if (control.failHostCalls && caller.principal === "system") return json({ error: "unavailable" }, 503);
-      const body = (await request.json()) as { id?: unknown; method?: unknown; params?: unknown };
       const asked: ObjCaller = {
         principal: caller.principal,
         kind: caller.kind,
@@ -240,7 +290,20 @@ export function startReferenceProvider(options: { port?: number; secret: string;
       if (delay) await new Promise((r) => setTimeout(r, delay));
       try {
         const { wait_s: _, ...params } = (body.params ?? {}) as Record<string, unknown>;
-        const result = engine.call(asked, String(body.method), params);
+        const rpc = { method, params, caller };
+        await barriers.before?.(rpc);
+        if (operation && caller.principal !== "system") {
+          const principal = records.get(caller.principal);
+          if (!principal || principal.kind !== caller.kind || (caller.steward && principal.steward !== true) || host.endpoint(caller.principal)?.retired)
+            throw new RelayError("unauthorized", "unknown or inactive principal");
+        }
+        if (operation && method === "provider_grant_map") {
+          for (const id of [params.granter, params.endpoint]) {
+            if (typeof id === "string" && (!records.has(id) || host.endpoint(id)?.retired)) throw new RelayError("unauthorized", "inactive grant principal");
+          }
+        }
+        const result = operation && home ? engine.providerCall(home, asked, method, params) : engine.call(asked, method, params);
+        if ((await barriers.after?.(rpc, result)) === "drop") return json({ error: "unavailable" }, 503);
         if (control.dropHostAnswers && caller.principal === "system") return json({ error: "unavailable" }, 503);
         return json({ jsonrpc: "2.0", id: body.id ?? null, result });
       } catch (error) {
@@ -254,6 +317,8 @@ export function startReferenceProvider(options: { port?: number; secret: string;
     },
   });
   return {
+    db,
+    barriers,
     url: `http://127.0.0.1:${server.port}`,
     secret: options.secret,
     sweep: () => engine.sweepChats(),
@@ -285,6 +350,7 @@ export function startReferenceProvider(options: { port?: number; secret: string;
     stop: () => {
       clearInterval(sweeper);
       server.stop(true);
+      db.close();
     },
   };
 }
@@ -295,6 +361,6 @@ if (import.meta.main) {
   const env = args.includes("--secret-env") ? args[args.indexOf("--secret-env") + 1]! : "SCP_OBJECTIVES_SECRET";
   const secret = process.env[env];
   if (!secret) throw new Error(`set ${env} to the provider's secret`);
-  const p = startReferenceProvider({ port, secret });
+  const p = startReferenceProvider({ port, secret, providerOps: args.includes("--provider-ops") });
   console.log(`objectives reference provider on ${p.url}`);
 }

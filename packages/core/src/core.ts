@@ -268,6 +268,7 @@ export interface EndpointRow {
   /** the objectives item a spawn grant mapped this agent to, `{item, short_id, address}` as JSON */
   objective?: string | null
   obj_spend?: string | null
+  obj_provider?: string | null
   id: string
   handle: string
   kind: EndpointKind
@@ -538,6 +539,32 @@ export interface CoreOptions {
   historicAfterS?: number
 }
 
+interface ProviderBinding {
+  target: string
+  /** Null until the first successful capabilities read. */
+  home: string | null
+}
+
+interface ProviderGrant extends ProviderBinding {
+  op_id: string
+  endpoint: string
+  holder: string
+  from: string | null
+  expires: number
+  spend: Omit<BridgeSpend, "from_holder">
+  mapping?: NonNullable<EndpointView["objective"]>
+}
+
+interface ProviderSend {
+  target: string
+  home: string
+  op_id?: string
+  expires: number
+  state: "planning" | "planned" | "stored" | "forget"
+  result?: Record<string, unknown>
+  job?: number
+}
+
 interface BridgeSpend {
   granter: string
   from_holder?: string
@@ -584,6 +611,7 @@ interface GrantRow {
   /** the objective the claim that spends it maps: `{item?, kind?, brief?}` or `false` */
   objective?: string | null
   obj_bridge?: string | null
+  obj_provider?: string | null
   /** the handback a spawn_exit sent for this grant: there is one at most */
   handback: string | null
   /** when a push last showed a message from the grant's spender */
@@ -931,6 +959,7 @@ export class RelayCore {
       ["revive", "TEXT"],
       ["objective", "TEXT"],
       ["obj_spend", "TEXT"],
+      ["obj_provider", "TEXT"],
     ] as const) {
       if (!endpointColumns.includes(column)) this.sql.all(`ALTER TABLE endpoints ADD COLUMN ${column} ${type}`)
     }
@@ -945,6 +974,7 @@ export class RelayCore {
     if (!grantColumns.includes("pushed_at")) this.sql.all(`ALTER TABLE grants ADD COLUMN pushed_at INTEGER`)
     if (!grantColumns.includes("steer")) this.sql.all(`ALTER TABLE grants ADD COLUMN steer TEXT`)
     if (!grantColumns.includes("objective")) this.sql.all(`ALTER TABLE grants ADD COLUMN objective TEXT`)
+    if (!grantColumns.includes("obj_provider")) this.sql.all(`ALTER TABLE grants ADD COLUMN obj_provider TEXT`)
     if (!grantColumns.includes("obj_bridge")) this.sql.all(`ALTER TABLE grants ADD COLUMN obj_bridge TEXT`)
     this.sql.all(`CREATE TABLE IF NOT EXISTS obj_bridge_grants (
       id INTEGER PRIMARY KEY, op_id TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, holder TEXT NOT NULL, target TEXT NOT NULL,
@@ -5915,7 +5945,7 @@ export class RelayCore {
     const steer = p.spawn === true ? steerKey() : null
     const now = this.now()
     this.sql.all(
-      `INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups, created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer, objective, obj_bridge) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups, created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer, objective, obj_bridge, obj_provider) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       this.hash(token),
       me.id,
       under.id,
@@ -5934,6 +5964,7 @@ export class RelayCore {
       steer,
       objective,
       objective && this.objBridge?.target ? JSON.stringify([this.objBridge.target, this.mirrorHolder(me)]) : null,
+      objective && this.objExternal?.binding ? JSON.stringify({ ...this.objExternal.binding(), holder: this.mirrorHolder(me) }) : null,
     )
     this.audit("scope_grant", under.id, null, {
       ...this.actorDetail(actor, me),
@@ -8683,6 +8714,11 @@ export class RelayCore {
         ? { objective }
         : {}
     }
+    if (row.obj_provider) {
+      const current = this.objExternal?.binding?.()
+      const saved = JSON.parse(row.obj_provider) as ProviderBinding & { holder: string }
+      if (!current?.home || current.target !== saved.target || current.home !== saved.home || saved.holder !== this.mirrorHolder(row)) return {}
+    }
     if (this.objExternal) return { objective }
     return this.objectives.objectiveOpen(objective.item, row.id) ? { objective } : {}
   }
@@ -8785,6 +8821,8 @@ export class RelayCore {
    * instead of to the local engine
    */
   objExternal: {
+    binding?(): ProviderBinding | undefined
+    drain?(): void
     mapGrant(d: { granter: string; endpoint: string; objective: unknown; title: string; granter_item?: string }): void
     release(agent: string, parent: string | null): void
     answered(message: string, from: string, body: string): void
@@ -8799,9 +8837,53 @@ export class RelayCore {
   }
 
   /** a host job for an external provider (a release, a grant mapping, an answer) that failed, retried until it reaches it */
-  objJobAdd(kind: string, payload: unknown, delayMs: number | undefined = 30_000): void {
+  objJobAdd(kind: string, payload: unknown, delayMs: number | undefined = 30_000): number {
     this.objHostTable()
-    this.sql.all(`INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES (?, ?, 0, ?)`, kind, JSON.stringify(payload), this.now() + delayMs)
+    return one<{ id: number }>(
+      this.sql,
+      `INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES (?, ?, 0, ?) RETURNING id`,
+      kind,
+      JSON.stringify(payload),
+      this.now() + delayMs,
+    )!.id
+  }
+
+  /** A v1 operation stays separate from the legacy copy and its generation counter. */
+  objProviderSend(caller: string, key: string, value?: ProviderSend | null): ProviderSend | null {
+    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_sends (caller TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (caller, key))`)
+    if (value === null) this.sql.all(`DELETE FROM obj_host_sends WHERE caller = ? AND key = ?`, caller, key)
+    else if (value) {
+      // A fresh plan tells us the provider's time. A host clock cannot expire a pending forget.
+      if (value.state === "planned")
+        this.sql.all(
+          `DELETE FROM obj_host_sends WHERE json_extract(value,'$.home') = ? AND json_extract(value,'$.expires') <= ?
+           AND json_extract(value,'$.state') != 'forget'`,
+          value.home,
+          value.expires - LIMITS.idempotencyS * 1000,
+        )
+      this.sql.all(`INSERT OR REPLACE INTO obj_host_sends VALUES (?,?,?)`, caller, key, JSON.stringify(value))
+    }
+    const row = one<{ value: string }>(this.sql, `SELECT value FROM obj_host_sends WHERE caller = ? AND key = ?`, caller, key)
+    return row ? (JSON.parse(row.value) as ProviderSend) : null
+  }
+
+  objQueueFinish(caller: string, key: string, send: ProviderSend, result: Record<string, unknown> | null): void {
+    this.tx(() => {
+      const job = this.objJobAdd("provider_idem_store", { target: send.target, home: send.home, caller, key, expected_op: send.op_id, result }, 0)
+      this.objProviderSend(caller, key, result ? { ...send, state: "stored", result, job } : { ...send, state: "forget", job })
+    })
+  }
+
+  objFinishDone(id: number, caller: string, key: string, op: string, status: "stored" | "forgotten" | "stale" | "refused"): void {
+    this.tx(() => {
+      this.objJobDone(id, false, 0)
+      const current = this.objProviderSend(caller, key)
+      if (current?.op_id !== op || current.job !== id) return
+      if (status === "stored" || status === "refused") {
+        delete current.job
+        this.objProviderSend(caller, key, current)
+      } else this.objProviderSend(caller, key, null)
+    })
   }
 
   /** drops the queued host calls of `kind` for one caller's `client_id` key, which a newer call for that key replaces */
@@ -8824,10 +8906,18 @@ export class RelayCore {
   /** the due host calls, oldest first, answers after the rest so the registrations they wait for always run first */
   objJobsDue(limit = 50): { id: number; kind: string; payload: unknown; attempts: number }[] {
     this.objHostTable()
+    const now = this.now()
     return this.sql
       .all<{ id: number; kind: string; payload: string; attempts: number }>(
-        `SELECT id, kind, payload, attempts FROM obj_host_jobs WHERE next_at <= ? ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?`,
-        this.now(),
+        `SELECT id, kind, payload, attempts FROM obj_host_jobs j
+         WHERE (next_at <= ? OR (kind = 'provider_grant_map' AND json_extract(payload,'$.mapping') IS NULL AND json_extract(payload,'$.expires') <= ?))
+         AND (kind != 'provider_grant_map' OR NOT EXISTS (
+           SELECT 1 FROM obj_host_jobs e WHERE e.kind = j.kind AND e.id < j.id
+             AND json_extract(e.payload,'$.target') = json_extract(j.payload,'$.target')
+             AND json_extract(e.payload,'$.endpoint') = json_extract(j.payload,'$.endpoint')))
+         ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?`,
+        now,
+        now,
         limit,
       )
       .map((r) => ({ ...r, payload: JSON.parse(r.payload) as unknown }))
@@ -9105,9 +9195,47 @@ export class RelayCore {
     this.objConfirmed.set(job.op_id, { holder: job.holder, until: now + 60_000 })
   }
 
+  objProviderGrantLive(job: ProviderGrant): boolean {
+    const held = (id: string, holder: string | null) => {
+      const row = this.byId(id)
+      return row && this.localRow(row) && !row.handle.startsWith(GONE_PREFIX) && this.mirrorHolder(row) === holder
+    }
+    return !!held(job.endpoint, job.holder) && (job.mapping ? this.objProviderCurrent(job) : this.now() < job.expires && !!held(job.spend.granter, job.from))
+  }
+
+  private objProviderCurrent(job: ProviderGrant): boolean {
+    const current = this.byId(job.endpoint)?.obj_provider
+    return !!current && JSON.parse(current).op_id === job.op_id
+  }
+
+  /** Pin a pending binding, or save the remote answer before checking the worker's assignment. */
+  objProviderGrantSave(id: number, job: ProviderGrant): void {
+    this.sql.all(`UPDATE obj_host_jobs SET payload = ? WHERE id = ?`, JSON.stringify(job), id)
+  }
+
+  objProviderGrantDone(id: number, job: ProviderGrant, confirmed = false): void {
+    this.tx(() => {
+      this.objJobDone(id, false, 0)
+      if (!this.objProviderCurrent(job)) return
+      const { target, home, holder, op_id } = job
+      if (confirmed && job.mapping && this.objProviderGrantLive(job))
+        this.sql.all(
+          `UPDATE endpoints SET objective = ?, obj_provider = ? WHERE id = ?`,
+          JSON.stringify(job.mapping),
+          JSON.stringify({ target, home, holder, op_id }),
+          job.endpoint,
+        )
+      else this.sql.all(`UPDATE endpoints SET obj_provider = NULL WHERE id = ?`, job.endpoint)
+    })
+  }
+
   /** an endpoint's objective as an external provider mapped it */
   objSetObjective(endpoint: string, objective: { item: string; short_id: string; address: string } | null): void {
-    this.sql.all(`UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL`, objective ? JSON.stringify(objective) : null, endpoint)
+    this.sql.all(
+      `UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL AND obj_provider IS NULL`,
+      objective ? JSON.stringify(objective) : null,
+      endpoint,
+    )
   }
 
   /** maps a spent spawn grant's objective onto the endpoint that spent it; never refuses the claim */
@@ -9158,14 +9286,66 @@ export class RelayCore {
             now,
             now + LIMITS.idempotencyS * 1000,
           )
-          this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = ? WHERE id = ?`, opId, endpoint)
+          this.sql.all(`UPDATE endpoints SET objective = NULL, obj_provider = NULL, obj_spend = ? WHERE id = ?`, opId, endpoint)
           this.sql.all(`UPDATE obj_bridge_grants SET next_at = 0 WHERE worker = ? AND spend IS NULL`, endpoint)
         })
         queueMicrotask(() => bridge.drain())
         return
       }
       if (this.objExternal) {
-        if (row.obj_spend) this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = NULL WHERE id = ?`, endpoint)
+        const issued = grant.obj_provider ? (JSON.parse(grant.obj_provider) as ProviderBinding & { holder: string | null }) : null
+        const binding = this.objExternal.binding?.() ?? (issued?.home ? { target: issued.target, home: issued.home } : undefined)
+        if (binding) {
+          const holder = this.mirrorHolder(row)
+          if (
+            !holder ||
+            !issued ||
+            issued.holder !== this.mirrorHolder(granter) ||
+            (issued.target && issued.target !== binding.target) ||
+            (issued.home && binding.home && issued.home !== binding.home)
+          )
+            return
+          let home = issued.home ?? binding.home
+          if (!objective.item) {
+            if (!granterItem) return
+            if (granter.obj_provider) {
+              const parent = JSON.parse(granter.obj_provider) as ProviderBinding & { holder: string }
+              if (parent.holder !== issued.holder || parent.target !== binding.target || (home && parent.home !== home)) return
+              home = parent.home
+            }
+          }
+          const now = this.now()
+          const op_id = grantSpendId(now)
+          const job: ProviderGrant = {
+            ...binding,
+            home,
+            op_id,
+            endpoint,
+            holder,
+            from: issued.holder,
+            expires: now + LIMITS.idempotencyS * 1000,
+            spend: {
+              granter: grant.issuer,
+              objective,
+              title: row.title ?? grant.title ?? row.handle,
+              ...(!objective.item && granterItem ? { granter_item: granterItem } : {}),
+            },
+          }
+          this.tx(() => {
+            this.objJobAdd("provider_grant_map", job, 0)
+            this.sql.all(
+              `UPDATE obj_host_jobs SET next_at = 0 WHERE kind = 'provider_grant_map'
+              AND json_extract(payload,'$.endpoint') = ? AND json_extract(payload,'$.mapping') IS NOT NULL`,
+              endpoint,
+            )
+            this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = NULL, obj_provider = ? WHERE id = ?`, JSON.stringify({ op_id }), endpoint)
+          })
+          const drain = this.objExternal.drain
+          if (drain) queueMicrotask(drain)
+          return
+        }
+        if (row.obj_spend || row.obj_provider)
+          this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = NULL, obj_provider = NULL WHERE id = ?`, endpoint)
         this.objExternal.mapGrant({
           granter: grant.issuer,
           endpoint,
@@ -9183,7 +9363,7 @@ export class RelayCore {
           row.title ?? row.handle,
           granterItem,
         )
-        if (mapped) this.sql.all(`UPDATE endpoints SET objective = ?, obj_spend = NULL WHERE id = ?`, JSON.stringify(mapped), endpoint)
+        if (mapped) this.sql.all(`UPDATE endpoints SET objective = ?, obj_spend = NULL, obj_provider = NULL WHERE id = ?`, JSON.stringify(mapped), endpoint)
       })
     } catch {}
   }

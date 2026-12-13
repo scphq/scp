@@ -1,5 +1,7 @@
 /** a broker in front of an external objectives provider (SPEC Appendix I): principals, messages, asks and answers cross the binding */
 import { Database } from "bun:sqlite";
+import { type Broker, startBroker } from "@scp-dev/broker";
+import { HttpObjectivesProvider } from "@scp-dev/core";
 import { join } from "node:path";
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { ensureBuilt } from "../../../cli/src/testing/fixtures";
@@ -187,4 +189,256 @@ for (const engine of engines)
     db.close();
     await target.start();
     await waitFor(async () => (await agent()) === null, "the deleted agent's issue released");
+  });
+
+/** The TS host uses the real socket with an independent clock and a barrier before the job sweep. */
+async function operations(engine: string) {
+  const clock = { now: Date.now() };
+  const provider = startReferenceProvider({ providerOps: true, secret: crypto.randomUUID(), now: () => clock.now });
+  cleanups.push(() => provider.stop());
+  const host = { now: clock.now, paused: false };
+  class LocalTarget extends BrokerTarget {
+    server?: Broker;
+    override async start() {
+      this.server = await startBroker({
+        dir: this.dir,
+        policyPath: this.policyPath,
+        idleMs: 0,
+        now: () => host.now,
+        objectivesRetryMs: 100,
+        objectivesProvider: new HttpObjectivesProvider({ url: provider.url, secret: () => provider.secret }),
+      });
+      const core = this.server.core;
+      const due = core.objJobsDue.bind(core);
+      core.objJobsDue = (limit) => (host.paused ? [] : due(limit));
+    }
+    override async stop() {
+      await this.server?.stop();
+    }
+  }
+  const target = engine === "ts" ? new LocalTarget(engine) : new BrokerTarget(engine);
+  target.env.SCP_OBJECTIVES_URL = provider.url;
+  target.env.SCP_OBJECTIVES_REF_SECRET = provider.secret;
+  target.env.SCP_OBJECTIVES_SECRET_ENV = "SCP_OBJECTIVES_REF_SECRET";
+  await target.start();
+  const broker = new BrokerFixture(target);
+  cleanups.push(async () => {
+    await broker.closeWires();
+    await target.dispose();
+  });
+  const human = await broker.human();
+  const key = (n: number) => `pid:${n}:Thu-Oct-15-10:00:00-2026`;
+  const lead = await broker.agent("lead", "codex", {}, { process: key(100), lineage: [key(100)] });
+  await human.request("obj_space_create", { slug: "scp", key: "SCP" });
+  await human.request("obj_space_member", { space: "local/scp", principal: "local/lead", role: "member", tree: true });
+  const parent = (title: string) => human.request<{ id: string }>("obj_create", { space: "local/scp", kind: "project", title, agent: "local/lead" });
+  const one = await parent("one");
+  const two = await parent("two");
+  const grant = async (item: string) => (await lead.request<{ token: string }>("grant", { name: "worker", objective: { kind: "issue", item } })).token;
+  const claim = (token: string) => broker.agent("worker", "codex", {}, { process: key(200), session: key(200), lineage: [key(200), key(100)], grant: token });
+  const db = new Database(join(target.dir, "relay.db"));
+  cleanups.push(() => db.close());
+  return { broker, provider, clock, host, human, lead, one, two, grant, claim, db };
+}
+
+for (const engine of engines) {
+  for (const changed of [false, true])
+    test(`two grants on one worker with ${changed ? "different" : "identical"} parents survive a lost answer [${engine}]`, async () => {
+      const s = await operations(engine);
+      const counts: number[] = [];
+      const calls: string[] = [];
+      const first = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      cleanups.push(() => release.resolve());
+      s.provider.barriers.after = async ({ method, params }) => {
+        if (method !== "provider_grant_map" && method !== "obj_grant_map") return;
+        counts.push(s.provider.db.query("SELECT seq FROM obj_events").all().length);
+        calls.push(String(params.op_id));
+        if (calls.length === 1) {
+          first.resolve();
+          await release.promise;
+          return "drop";
+        }
+      };
+      const grant = await s.grant(s.one.id);
+      const worker = await s.claim(grant);
+      await first.promise;
+      expect(calls[0]).toMatch(/^g_[0-9]+_[0-9a-f]{32}$/);
+
+      await worker.close();
+      const reclaimed = await s.claim(grant);
+      expect(reclaimed.id).toBe(worker.id);
+      await reclaimed.close();
+      const second = await s.claim(await s.grant(changed ? s.two.id : s.one.id));
+      expect(second.id).toBe(worker.id);
+      expect(calls).toHaveLength(1);
+      await s.broker.closeWires();
+      await s.broker.target.stop();
+      release.resolve();
+      await s.broker.target.start();
+      const human = await s.broker.human();
+      const children = () =>
+        s.provider.db.query("SELECT id,parent FROM obj_items WHERE kind='issue' ORDER BY number").all() as { id: string; parent: string }[];
+      await waitFor(() => calls.length >= 3, "first receipt replay and second spend");
+      expect(calls).toHaveLength(3);
+      expect(calls[1]).toBe(calls[0]);
+      expect(calls[2]).not.toBe(calls[0]);
+      expect(children().map((c) => c.parent)).toEqual([s.one.id, changed ? s.two.id : s.one.id]);
+      expect(counts[1]).toBe(counts[0]!);
+      expect(counts[2]).toBe(counts[0]! + 2);
+      expect(s.provider.db.query("SELECT * FROM obj_grant_receipts").all()).toHaveLength(2);
+      await waitFor(async () => {
+        const list = await human.request<{ endpoints: { id: string; objective?: { item: string } }[] }>("list", { all: true });
+        return list.endpoints.some((e) => e.id === worker.id && e.objective?.item === children()[1]!.id);
+      }, "the second mapping on the worker");
+    });
+}
+
+if (engines.includes("ts")) {
+  test("a provider grant rolls back with the claim and survives a stop before dispatch [ts]", async () => {
+    const s = await operations("ts");
+    const calls: string[] = [];
+    s.provider.barriers.before = ({ method }) => {
+      if (method.endsWith("grant_map")) calls.push(method);
+    };
+    const token = await s.grant(s.one.id);
+    s.db.exec("CREATE TRIGGER reject_claim BEFORE INSERT ON audit WHEN NEW.event='scope_place' BEGIN SELECT RAISE(ABORT,'rollback'); END");
+    await expect(s.claim(token)).rejects.toThrow();
+    expect(s.db.query("SELECT * FROM obj_host_jobs").all()).toHaveLength(0);
+    expect(calls).toEqual([]);
+    s.db.exec("DROP TRIGGER reject_claim");
+    s.host.paused = true;
+    await s.claim(token);
+    const jobs = () => s.db.query("SELECT * FROM obj_host_jobs WHERE kind='provider_grant_map'").all();
+    expect(jobs()).toHaveLength(1);
+    expect(calls).toEqual([]);
+    s.host.paused = false;
+    await s.broker.restart();
+    await waitFor(() => jobs().length === 0, "the recovered grant");
+    expect(calls).toEqual(["provider_grant_map"]);
+    expect(s.provider.db.query("SELECT * FROM obj_items WHERE kind='issue'").all()).toHaveLength(1);
+  });
+
+  test("a final copy and finish survive a stop before dispatch [ts]", async () => {
+    const s = await operations("ts");
+    const calls: string[] = [];
+    s.provider.barriers.before = ({ method }) => {
+      if (method.endsWith("idem_store")) calls.push(method);
+    };
+    s.host.paused = true;
+    const params = { item: s.one.id, text: "ready?", client_id: "copy" };
+    const sent = await s.human.request<{ message: string }>("obj_ask", params);
+    const jobs = () => s.db.query("SELECT * FROM obj_host_jobs WHERE kind='provider_idem_store'").all();
+    expect(jobs()).toHaveLength(1);
+    expect(calls).toEqual([]);
+    s.host.paused = false;
+    await s.broker.restart();
+    await waitFor(() => jobs().length === 0, "the recovered finish");
+    expect(calls).toEqual(["provider_idem_store"]);
+    const human = await s.broker.human();
+    expect(await human.request("obj_ask", params)).toEqual(sent);
+    expect(s.db.query("SELECT id FROM messages WHERE kind='request'").all()).toEqual([{ id: sent.message }]);
+  });
+}
+
+for (const engine of engines) {
+  for (const mode of ["store", "forget", "lost plan"])
+    test(`a later sequence-one turn is isolated from an earlier ${mode} [${engine}]`, async () => {
+      const s = await operations(engine);
+      const db = s.provider.db;
+      s.provider.holdFrames = true;
+      s.db.query("UPDATE endpoints SET harness_session='sess-1' WHERE id=?").run(s.lead.id);
+      const chat = async (valid: boolean) => {
+        const { id } = await s.human.request<{ id: string }>("obj_chat_start", { item: s.one.id });
+        db.query("UPDATE obj_chats SET state='ready',endpoint_id=? WHERE id=?").run(valid ? s.lead.id : "ep_missing", id);
+        return id;
+      };
+      const a = await chat(mode !== "forget");
+      const b = await chat(true);
+      const send = (chat: string) => s.human.request<{ id?: string; seq: number }>("obj_chat_send", { chat, text: "hello", client_id: "same" });
+      const release = Promise.withResolvers<void>();
+      cleanups.push(() => release.resolve());
+      const ops: string[] = [];
+      const statuses: string[] = [];
+      let lost = false;
+      s.provider.barriers.before = async ({ method, params }) => {
+        if (method === "provider_idem_store") {
+          ops.push(String(params.expected_op));
+          if (mode !== "lost plan" && ops.length === 1) await release.promise;
+        }
+      };
+      s.provider.barriers.after = ({ method, params }, answer) => {
+        if (method === "provider_idem_store") statuses.push((answer as { status: string }).status);
+        if (mode === "lost plan" && method === "provider_send" && (params.params as { chat: string }).chat === b && !lost) {
+          lost = true;
+          return "drop";
+        }
+      };
+      if (mode === "forget") expect(await refusal(send(a))).toBe("not_found");
+      else expect(await send(a)).toMatchObject({ id: expect.any(String), seq: 1 });
+      await waitFor(() => ops.length > 0, "A's finish");
+      if (mode === "lost plan") {
+        await waitFor(() => statuses.length > 0, "A stored");
+        expect(await send(a)).toMatchObject({ seq: 1 });
+      }
+      if (mode !== "forget") s.clock.now += 86_400_000;
+      if (mode === "lost plan") expect(await refusal(send(b))).toBe("unavailable");
+      const next = await send(b);
+      const messages = () => s.db.query("SELECT id FROM messages WHERE thread=?").all(`chat:${b}`);
+      if (mode === "lost plan") {
+        expect(next).toEqual({ seq: 1 });
+        expect(messages()).toEqual([]);
+      } else {
+        expect(next).toMatchObject({ id: expect.any(String), seq: 1 });
+        release.resolve();
+        await waitFor(() => statuses.includes("stale") && statuses.includes("stored"), "A stale and B stored");
+        expect(ops.filter((op) => op === ops[0])).toHaveLength(mode === "forget" ? 2 : 1);
+        expect(new Set(ops).size).toBe(2);
+        expect(messages()).toEqual([{ id: next.id }]);
+      }
+      expect(await send(b)).toEqual(next);
+      expect(db.query("SELECT seq FROM obj_chat_messages WHERE chat=?").all(b)).toEqual([{ seq: 1 }]);
+    });
+}
+
+if (engines.includes("ts"))
+  test("a provider mapping whose confirmation was lost retries only the read [ts]", async () => {
+    const s = await operations("ts");
+    let maps = 0;
+    let reads = 0;
+    s.provider.barriers.after = ({ method }) => {
+      if (method.endsWith("grant_map")) maps++;
+      if (method === "obj_get" && ++reads === 1) return "drop";
+    };
+    await s.claim(await s.grant(s.one.id));
+    const pending = () => s.db.query("SELECT payload FROM obj_host_jobs WHERE kind='provider_grant_map' AND attempts=1").get() as { payload: string } | null;
+    const job = await waitFor(pending, "the saved grant answer");
+    expect(JSON.parse(job.payload).mapping.item).toMatch(/^obj_/);
+    s.host.now += 1000;
+    await s.broker.restart();
+    await waitFor(() => reads === 2, "second read");
+    expect(maps).toBe(1);
+    expect(s.provider.db.query("SELECT * FROM obj_grant_receipts").all()).toHaveLength(1);
+  });
+
+if (engines.includes("ts"))
+  test("a grant whose answer was lost expires even if the provider collected its receipt [ts]", async () => {
+    const s = await operations("ts");
+    let calls = 0;
+    s.provider.barriers.after = ({ method }) => {
+      if (method.endsWith("grant_map")) {
+        calls++;
+        return "drop";
+      }
+    };
+    await s.claim(await s.grant(s.one.id));
+    const jobs = () => s.db.query("SELECT attempts FROM obj_host_jobs WHERE kind='provider_grant_map'").all() as { attempts: number }[];
+    await waitFor(() => jobs()[0]?.attempts === 1, "lost answer queued");
+    s.provider.db.exec("DELETE FROM obj_grant_receipts");
+    s.clock.now += 86_400_000;
+    s.host.now += 86_400_000;
+    await s.broker.restart();
+    await waitFor(() => jobs().length === 0, "expired spend retired");
+    expect(calls).toBe(1);
+    expect(s.provider.db.query("SELECT * FROM obj_items WHERE kind='issue'").all()).toHaveLength(1);
   });

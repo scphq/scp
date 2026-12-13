@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { FakeJudgeClient, type ObjProviderFrame, RelayError } from "@scp-dev/core"
+import { FakeJudgeClient, type ObjectivesProvider, type ObjProviderFrame, RelayError } from "@scp-dev/core"
 import { startBridge } from "./bridge"
 import { RelayClient } from "./client"
 import { type Broker, type BrokerOptions, startBroker } from "./server"
@@ -446,4 +446,141 @@ test("a broker restarted after a side chat went idle ends the chat at startup an
   await again.hello({ human: true, tty: true })
   const { chats } = await again.request<{ chats: { id: string; state: string }[] }>("obj_chats", { item: item.id })
   expect(chats.find((c) => c.id === chat.id)?.state).toBe("ended")
+})
+
+const home = `h_${"1".repeat(32)}`
+const a = `s_${"1".repeat(32)}`
+const b = `s_${"2".repeat(32)}`
+
+async function providerTurns(call: ObjectivesProvider["call"]) {
+  const root = mkdtempSync(join(tmpdir(), "broker-provider-"))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const clock = { now: Date.now() }
+  const start = async (binding: string | null = home) => {
+    const broker = await startBroker({
+      dir: root,
+      policyPath: join(root, "policy.json"),
+      idleMs: 0,
+      now: () => clock.now,
+      objectivesRetryMs: 100,
+      objectivesProvider: {
+        name: "test",
+        capabilities: () => ["objectives.chat"],
+        limits: () => ({}),
+        providerOps: () => (binding ? { version: 1, home: binding } : undefined),
+        call,
+      },
+    })
+    cleanups.push(() => broker.stop())
+    const human = await RelayClient.connect(broker.socket)
+    cleanups.push(() => human.close())
+    await human.hello({ human: true, tty: true })
+    const send = () => human.request<{ id: string }>("obj_chat_send", { chat: "chat_test", text: "turn", client_id: "key" })
+    return { broker, send }
+  }
+  const first = await start()
+  const lead = await RelayClient.connect(first.broker.socket)
+  cleanups.push(() => lead.close())
+  await lead.hello({ claim: { handle: "lead", harness: "codex" } })
+  return { ...first, clock, start }
+}
+
+function plan(op_id: string, address: string | null = "local/lead") {
+  return {
+    op_id,
+    state: "planned",
+    expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+    result: { seq: 1, send: { to: "ep_lead", address, text: "turn", thread: "chat:chat_test" } },
+  }
+}
+
+test("a refused replay cannot see the host copy and a stale acknowledgement keeps the replacement job", async () => {
+  const pause = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  const next = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  cleanups.push(() => {
+    pause.resolve()
+    release.resolve()
+  })
+  let request = 0
+  const finishes: unknown[] = []
+  const s = await providerTurns(async (_, method, p) => {
+    if (method === "provider_send") {
+      request++
+      if (request === 2) throw new RelayError("not_found", "read revoked")
+      return plan(request === 1 ? a : b)
+    }
+    if (method === "provider_idem_store") {
+      finishes.push(p.expected_op)
+      if (p.expected_op === a) {
+        started.resolve()
+        await pause.promise
+        return { status: "stale" }
+      }
+      next.resolve()
+      await release.promise
+      return { status: "stored" }
+    }
+    if (method === "obj_chat_sent") return { ok: true }
+    throw new RelayError("method_not_found", method)
+  })
+  const first = await s.send()
+  await started.promise
+  await expect(s.send()).rejects.toMatchObject({ code: "not_found" })
+  const core = s.broker.core
+  expect(core.objProviderSend(core.humanId(), "key")?.result).toEqual(first)
+  s.clock.now += 86_400_000
+  const second = await s.send()
+  expect(second.id).not.toBe(first.id)
+  expect(core.objJobsDue()).toHaveLength(2)
+  pause.resolve()
+  await next.promise
+  expect(core.objJobsDue()).toMatchObject([{ payload: { expected_op: b, result: second } }])
+  expect(core.objProviderSend(core.humanId(), "key")?.result).toEqual(second)
+  expect(finishes).toEqual([a, b])
+  release.resolve()
+})
+
+test("a failed synchronous forget survives restart, clock expiry and a changed binding", async () => {
+  const paused = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  cleanups.push(() => release.resolve())
+  const calls: string[] = []
+  let forgotten = false
+  const s = await providerTurns(async (_, method, p) => {
+    calls.push(method)
+    if (method === "provider_send") return forgotten ? plan(b) : plan(a, null)
+    if (method === "obj_chat_unsend" || method === "obj_chat_sent") return { ok: true }
+    if (method === "provider_idem_store") {
+      if (p.expected_op === b) return { status: "stored" }
+      expect(p.expected_op).toBe(a)
+      expect(p.result).toBeNull()
+      const tries = calls.filter((c) => c === method).length
+      if (tries === 1) {
+        paused.resolve()
+        await release.promise
+      }
+      if (tries < 3) throw new RelayError("unavailable", "offline")
+      forgotten = true
+      return { status: "forgotten" }
+    }
+    throw new RelayError("method_not_found", method)
+  })
+  await expect(s.send()).rejects.toMatchObject({ code: "not_found" })
+  await paused.promise
+  await expect(s.send()).rejects.toMatchObject({ code: "unavailable" })
+  await s.broker.stop()
+  release.resolve()
+  s.clock.now += 2 * 86_400_000
+  for (const other of [null, `h_${"2".repeat(32)}`]) {
+    const reboot = await s.start(other)
+    await expect(reboot.send()).rejects.toMatchObject({ code: "unavailable" })
+    await reboot.broker.stop()
+  }
+  expect(calls).toEqual(["provider_send", "obj_chat_unsend", "provider_idem_store", "provider_idem_store"])
+  const reboot = await s.start()
+  expect(await reboot.send()).toMatchObject({ id: expect.any(String) })
+  expect(forgotten).toBe(true)
+  expect(calls.slice(4, 6)).toEqual(["provider_idem_store", "provider_send"])
 })
