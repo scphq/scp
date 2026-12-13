@@ -1326,8 +1326,13 @@ async fn review_fence(engine: Engine) {
     let conn = core.state.connect();
     core.state
         .bind(conn, Some(human), crate::state::Mode::Human { tty: true });
+    let observer = core.state.connect();
+    core.state.bind(observer, None, crate::state::Mode::Observer);
+    let lineage = core.state.connect();
+    core.state.bind(lineage, None, crate::state::Mode::Observer);
+    core.state.connections.get_mut(&lineage).unwrap().lineage = Some("ep_alice".into());
     let shared = Arc::new(tokio::sync::Mutex::new(core));
-    let call = async |method: &str, args: Value| {
+    let call_as = async |conn, method: &str, args: Value| {
         let guard = shared.clone().lock_owned().await;
         Box::pin(Core::execute(
             shared.clone(),
@@ -1338,6 +1343,7 @@ async fn review_fence(engine: Engine) {
         ))
         .await
     };
+    let call = async |method: &str, args: Value| call_as(conn, method, args).await;
     let refused = async |method: &str, args: Value| {
         let error = call(method, args).await.expect_err(method);
         let code = error.data.expect("code").code;
@@ -1391,6 +1397,13 @@ async fn review_fence(engine: Engine) {
         .expect("home marker");
 
     let update = json!({"item": item["id"], "set": {"state": "done"}});
+    for reader in [observer, lineage] {
+        let error = call_as(reader, "obj_update", update.clone())
+            .await
+            .expect_err("read-only update");
+        assert_eq!(error.data.expect("code").code, ErrorCode::Unauthorized);
+        assert_eq!(error.message, "this session only reads objectives");
+    }
     for &method in OBJ_MUTATING {
         let args = match method {
             "obj_update" => update.clone(),
@@ -1412,7 +1425,7 @@ async fn review_fence(engine: Engine) {
         .expect("items");
     let target = json!({"item": item["id"]});
     call("obj_context", target.clone()).await.expect("context");
-    let after = call("obj_get", target).await.expect("item");
+    let after = call_as(observer, "obj_get", target).await.expect("item");
     assert_eq!(after["state"], item["state"]);
     assert_eq!(after["version"], item["version"]);
 

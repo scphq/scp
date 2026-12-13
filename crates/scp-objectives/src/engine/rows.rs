@@ -7,8 +7,11 @@ use super::{
 use crate::types::{
     ObjAccess, ObjAgentsEdit, ObjCategory, ObjCycleSettings, ObjSpaceSettings, ObjState,
 };
+use indexmap::IndexMap;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json, value::RawValue};
-use std::{collections::BTreeMap, str::FromStr};
+use std::{fmt, str::FromStr};
 
 fn parse<T: FromStr>(row: &Row, column: &str) -> Res<T> {
     let text = row.str(column)?;
@@ -21,6 +24,42 @@ fn opt_parse<T: FromStr>(row: &Row, column: &str) -> Res<Option<T>> {
         Some(text) => T::from_str(&text)
             .map(Some)
             .map_err(|_| super::sql::storage(format!("{column} holds {text:?}"))),
+    }
+}
+
+/// Keep stored key order and borrow unknown values verbatim, including numeric literals.
+#[derive(Default)]
+struct SettingsObject<'a> {
+    fields: IndexMap<String, &'a RawValue>,
+}
+
+impl<'de> Deserialize<'de> for SettingsObject<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SettingsVisitor;
+
+        impl<'a> Visitor<'a> for SettingsVisitor {
+            type Value = SettingsObject<'a>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a settings object")
+            }
+
+            fn visit_map<A: MapAccess<'a>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = IndexMap::new();
+                while let Some((key, raw)) = map.next_entry()? {
+                    fields.insert(key, raw);
+                }
+                Ok(SettingsObject { fields })
+            }
+        }
+
+        deserializer.deserialize_map(SettingsVisitor)
+    }
+}
+
+impl Serialize for SettingsObject<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(&self.fields)
     }
 }
 
@@ -66,9 +105,9 @@ impl SpaceRow {
         })
     }
 
-    fn settings_object(text: &str) -> Res<BTreeMap<String, &RawValue>> {
+    fn settings_object(text: &str) -> Res<SettingsObject<'_>> {
         if text.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(SettingsObject::default());
         }
         serde_json::from_str::<Option<_>>(text)
             .map(Option::unwrap_or_default)
@@ -78,8 +117,10 @@ impl SpaceRow {
     pub(super) fn updated_settings(&self, settings: &ObjSpaceSettings) -> Res<String> {
         let bad = |e| storage(format!("serialize space settings: {e}"));
         let known = serde_json::to_string(settings).map_err(bad)?;
-        let mut merged = Self::settings_object(&self.settings)?;
-        merged.extend(Self::settings_object(&known)?);
+        let mut merged = Self::settings_object(&known)?;
+        for (key, raw) in Self::settings_object(&self.settings)?.fields {
+            merged.fields.entry(key).or_insert(raw);
+        }
         serde_json::to_string(&merged).map_err(bad)
     }
 }
@@ -204,7 +245,7 @@ impl Space {
             Ok(Value::Object(m)) => m,
             _ => Default::default(),
         };
-        for (key, raw) in SpaceRow::settings_object(&row.settings)? {
+        for (key, raw) in SpaceRow::settings_object(&row.settings)?.fields {
             if let Some(value) = set.get_mut(&key) {
                 *value =
                     js_normalize(serde_json::from_str(raw.get()).map_err(|e| bad("settings", e))?);

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use scp_core::protocol::{BROKER_STOPPING, CLI_NAME, ErrorCode, LIMITS};
 use scp_objectives::engine::{AskSent, OBJ_MUTATING};
+use scp_objectives::types::ObjCaller;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
@@ -182,8 +183,8 @@ async fn objectives(
         drop(guard);
         return provider_call(&shared, conn, external, actor, method, &params, local, wait).await;
     }
-    guard.check_obj_review(method).await?;
     let caller = guard.obj_caller(actor.as_ref()).await?;
+    guard.check_obj_write(&caller, method).await?;
     let sending = match params.get("client_id").and_then(Value::as_str) {
         Some(key) if method == "obj_ask" || method == "obj_chat_send" => {
             Some(Sending::begin(&guard.obj.sending, &caller.principal, key)?)
@@ -1525,9 +1526,12 @@ pub(crate) async fn provider_subscription(
 }
 
 impl Core {
-    async fn check_obj_review(&mut self, method: &str) -> Result<(), RpcError> {
+    async fn check_obj_write(&mut self, caller: &ObjCaller, method: &str) -> Result<(), RpcError> {
         if !OBJ_MUTATING.contains(&method) {
             return Ok(());
+        }
+        if caller.read_only {
+            return Err(unauthorized("this session only reads objectives"));
         }
         if self.obj.review == ReviewPolicy::Unknown {
             let table = self
@@ -1572,8 +1576,8 @@ impl Core {
         if self.obj.external.is_some() {
             return Ok(None);
         }
-        self.check_obj_review("obj_subscribe").await?;
         let caller = self.obj_conn_caller(conn).await?;
+        self.check_obj_write(&caller, "obj_subscribe").await?;
         let target = self
             .lend(self.obj.engine.for_host().topic_target(&caller, &name))
             .await

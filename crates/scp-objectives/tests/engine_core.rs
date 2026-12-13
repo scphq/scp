@@ -1366,9 +1366,10 @@ async fn space_settings_preserve_unknown_stored_values_on_update() {
     let (w, space) = World::seeded().await;
     let h = human();
     let stored = r#"{
-        "notify_ancestors": true,
         "review": {"reviewer":"human", "mode":"required"},
+        "fleet": false,
         "future_flag": 3,
+        "notify_ancestors": true,
         "future_list": [null,true,9007199254740993,1.20e+2],
         "future_null": null
     }"#;
@@ -1383,6 +1384,16 @@ async fn space_settings_preserve_unknown_stored_values_on_update() {
         )
         .await;
     let text = stored_settings(&w).await;
+    assert_eq!(
+        text,
+        concat!(
+            r#"{"agents_edit":"own","notify_ancestors":false,"update_stale_days":14,"#,
+            r#""default_state":"backlog","triage_state":"triage","repo":null,"fleet":false,"#,
+            r#""chat_retention_days":30,"pr_source":null,"mirrors":{},"#,
+            r#""review":{"reviewer":"human", "mode":"required"},"future_flag":3,"#,
+            r#""future_list":[null,true,9007199254740993,1.20e+2],"future_null":null}"#,
+        )
+    );
     let mut saved: Value = serde_json::from_str(&text).unwrap();
     let original: Value = serde_json::from_str(stored).unwrap();
     for key in ["review", "future_flag", "future_list", "future_null"] {
@@ -1392,11 +1403,9 @@ async fn space_settings_preserve_unknown_stored_values_on_update() {
             "{key}"
         );
     }
-    assert!(text.contains(r#"{"reviewer":"human", "mode":"required"}"#));
-    assert!(text.contains("[null,true,9007199254740993,1.20e+2]"));
-
     let mut known = space["settings"].clone();
     known["notify_ancestors"] = json!(false);
+    known["fleet"] = json!(false);
     assert_eq!(saved, known);
     assert_eq!(updated["settings"], known);
     assert_eq!(
