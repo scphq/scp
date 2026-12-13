@@ -2896,6 +2896,7 @@ dependencies = [
  "scp-dev-core",
  "scp-hook",
  "scp-mcp",
+ "scp-meta",
  "serde_json",
  "tokio",
  "tracing-subscriber",

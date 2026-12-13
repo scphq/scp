@@ -27,6 +27,7 @@ const HOST: scp_cli::Host = scp_cli::Host {
     daemon: daemon_command,
     beside: beside_cli,
     hook: hook_command,
+    meta: scp_meta::main,
 };
 
 fn hook_command(argv: &[String], parent: i64) -> i32 {
