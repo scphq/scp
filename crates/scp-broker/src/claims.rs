@@ -841,8 +841,7 @@ impl Core {
                 .then_some((parent, false)),
         })
     }
-    /// a new row's tree, caps (besides those a reset kept), own rules and the grant's groups
-    /// places `row` and spends the grant that placed it, which it returns
+    /// a new row's tree, caps (besides those a reset kept), own rules and the grant's groups; returns the grant it spent
     pub(crate) async fn place(
         &mut self,
         row: &Row,

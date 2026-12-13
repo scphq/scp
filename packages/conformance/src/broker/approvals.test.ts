@@ -159,7 +159,12 @@ brokerSuite("broker approvals", (start) => {
     const { operator } = await started(broker);
     const human = await broker.human();
     const minted = await human.request<{ token: string }>("grant", { name: "w1", under: "local/lead" });
-    await broker.agent("w1", "claude-code", { instance: "mcp-w1" }, { grant: minted.token, process: harnessKey(), session: "env:w1", harness_session: "w1-session" });
+    await broker.agent(
+      "w1",
+      "claude-code",
+      { instance: "mcp-w1" },
+      { grant: minted.token, process: harnessKey(), session: "env:w1", harness_session: "w1-session" },
+    );
     await broker.agent("solo", "claude-code", { instance: "mcp-solo" }, { process: harnessKey(), session: "env:solo", harness_session: "solo-session" });
     const quiet = async (args: string[], payload: Record<string, unknown>, session?: string) => {
       const run = await hookRpc(broker, args, payload, env(broker, session));
@@ -218,7 +223,12 @@ brokerSuite("broker approvals", (start) => {
     if (!native(broker)) return;
     const { operator, agent } = await started(broker);
     const minted = await agent.request<{ token: string }>("grant", { name: "w1" });
-    await broker.agent("w1", "claude-code", { instance: "mcp-w1" }, { grant: minted.token, process: harnessKey(), session: "env:w1", harness_session: "w1-session" });
+    await broker.agent(
+      "w1",
+      "claude-code",
+      { instance: "mcp-w1" },
+      { grant: minted.token, process: harnessKey(), session: "env:w1", harness_session: "w1-session" },
+    );
     let seen = operator.frames.length;
     const worker = hookRpc(broker, ARGS, request(broker, "w1-session"), env(broker, "w1"));
     const asked = (await notified(operator, "prompt", seen)).prompt as Prompt;
@@ -244,7 +254,12 @@ brokerSuite("broker approvals", (start) => {
     const { operator, agent } = await started(broker);
     await agent.close();
     const seen = operator.frames.length;
-    const next = await broker.agent("lead", "claude-code", { instance: "mcp-next" }, { process: "pid:999992:other", session: "env:next", harness_session: "next-session" });
+    const next = await broker.agent(
+      "lead",
+      "claude-code",
+      { instance: "mcp-next" },
+      { process: "pid:999992:other", session: "env:next", harness_session: "next-session" },
+    );
     expect(next.id).toBe(agent.id);
     const hook = await held(broker, "next-session", 999992, "other");
     expect(await hook.call).toBe("");

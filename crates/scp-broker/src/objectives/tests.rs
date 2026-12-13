@@ -474,7 +474,8 @@ async fn hello_lists_objectives_and_its_limits() {
         .iter()
         .position(|c| c == "objectives")
         .expect("objectives");
-    assert_eq!(hook + 1, objectives);
+    assert_eq!(caps[hook + 1], "approvals");
+    assert_eq!(hook + 2, objectives);
     core.obj
         .served
         .store(false, std::sync::atomic::Ordering::SeqCst);

@@ -180,8 +180,9 @@ async fn observer_hello_limits_and_line_cap() {
     let capabilities = hello["result"]["capabilities"]
         .as_array()
         .expect("capabilities");
-    assert_eq!(capabilities.len(), 16);
+    assert_eq!(capabilities.len(), 17);
     assert!(capabilities.contains(&json!("hook")));
+    assert!(capabilities.contains(&json!("approvals")));
     assert!(capabilities.contains(&json!("objectives")));
     assert!(
         !hello["result"]["preamble"]
