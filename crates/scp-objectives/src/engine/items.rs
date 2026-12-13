@@ -2912,9 +2912,13 @@ impl Objectives {
         title: &str,
         granter_item: Option<&str>,
     ) -> Res<Value> {
-        let result = self
-            .sql
-            .transaction(Box::pin(async move {
+        let result = self.sql.transaction(Box::pin(async move {
+            match self.map_into(ctx, endpoint, spec, title, granter_item).await {
+                Ok(v) if !v.is_null() => Ok(v),
+                Err(e) if e.code == ErrorCode::Unavailable => Err(e),
+                _ => Err(err(ErrorCode::ScopeRefused, MAPPING_FAILED)),
+            }
+        })).await;
         match result {
             Err(e) if e.code == ErrorCode::ScopeRefused && e.message == MAPPING_FAILED => {
                 Ok(Value::Null)
