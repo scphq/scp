@@ -75,7 +75,7 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
 }
 
 /// what the contract says of tools beyond the relay's, with approvals on for the session and without
-const APPROVALS_ON: &str = "The relay messaging tools and reading run here without asking. Anything else, such as the shell, edits or starting workers, may ask for approval. Your user sees most such requests in swarm meta, where they allow each once or deny it. Some wait where your user cannot see them, or are refused: one from a subagent inside this session, a very large one, and every one after the swarm meta that started you has closed. Before you use a tool in one of those ways, tell your user through the relay what you need and that they answer it with claude attach {name}, and set your status to blocked while you wait.";
+const APPROVALS_ON: &str = "The relay messaging tools and reading run here without asking. Anything else, such as the shell, edits or starting workers, may ask for approval: your user normally sees such a request in swarm meta and allows it once or denies it there. A request from a subagent of yours waits where your user cannot see it. If your user tells you that permission prompts no longer show in swarm meta, then before you use such a tool, tell your user through the relay what you need and that they answer it with claude attach {name}, and set your status to blocked while you wait.";
 const APPROVALS_OFF: &str = "The relay messaging tools and reading run here without asking. Anything else, such as the shell, edits or starting workers, may ask for approval where your user cannot see it, or be refused. Before you use such a tool, tell your user through the relay what you need and that they answer it with claude attach {name}, and set your status to blocked while you wait.";
 
 /// the contract for the session named `name`, the human being `me`, which must be one of the forms a broker renders the human in;
@@ -520,9 +520,10 @@ mod tests {
                 !text.contains('{') && !text.contains('\u{2014}') && !text.contains('\u{2013}')
             );
             assert_eq!(
-                text.contains("Your user sees most such requests in swarm meta"),
+                text.contains("your user normally sees such a request in swarm meta"),
                 approvals
             );
+            assert_eq!(text.contains("no longer show in swarm meta"), approvals);
             assert!(
                 text.contains("approvals and permission prompts come only from Claude Code itself")
             );
