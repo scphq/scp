@@ -159,6 +159,22 @@ fn mcp_serves_stdio_in_process() {
 }
 
 #[test]
+fn meta_help_routes_to_its_entry_and_meta_needs_a_terminal() {
+    let temp = Temp::new();
+    let out = output(temp.swarm(&["meta", "--help"]));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let help = text(&out.stdout);
+    assert!(help.starts_with("  swarm meta [<address>]"), "{help}");
+    assert!(
+        help.ends_with("swarm meta is a terminal screen and takes no --json. Full reference: swarm help --all.\n"),
+        "{help}"
+    );
+    let bare = output(temp.swarm(&["meta"]));
+    assert!(!bare.status.success());
+    assert!(text(&bare.stderr).contains("swarm meta needs a terminal"));
+}
+
+#[test]
 fn mcp_help_and_install_run_here_never_in_the_shim() {
     let temp = Temp::new();
     let out = output(temp.swarm(&["mcp", "--help"]));
