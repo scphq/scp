@@ -38,7 +38,9 @@ impl Link {
     }
 
     async fn rpc(&self, method: &str, params: &Value) -> Result<Value> {
-        self.hub.execute(&self.local, &self.id, method, params).await
+        self.hub
+            .execute(&self.local, &self.id, method, params)
+            .await
     }
 
     fn spend(&self, item: &Value) -> Value {
@@ -206,16 +208,25 @@ fn invalid_spends_and_changed_holders_never_reserve_a_receipt() {
         }
         let mut bad = p.clone();
         bad["objective"]["brief"] = json!(crate::random("krt_"));
-        assert_eq!(link.rpc(MAP, &bad).await.unwrap_err().code, "secret_refused");
+        assert_eq!(
+            link.rpc(MAP, &bad).await.unwrap_err().code,
+            "secret_refused"
+        );
         for key in ["binding", "from_holder", "child_holder"] {
             let mut wrong = p.clone();
             wrong[key] = json!("different");
-            assert_eq!(link.rpc(MAP, &wrong).await.unwrap_err().code, "unauthorized");
+            assert_eq!(
+                link.rpc(MAP, &wrong).await.unwrap_err().code,
+                "unauthorized"
+            );
         }
         let mut human = p.clone();
         human["from"] = json!("");
         human.as_object_mut().unwrap().remove("from_holder");
-        assert_eq!(link.rpc(MAP, &human).await.unwrap_err().code, "unauthorized");
+        assert_eq!(
+            link.rpc(MAP, &human).await.unwrap_err().code,
+            "unauthorized"
+        );
         let (_, other, _rx) = objectives_bridge(&hub, &g, "another", true).await;
         hub.execute(
             &link.local,
@@ -367,7 +378,10 @@ fn human_uses_the_current_member_and_a_refusal_stays_null() {
             .unwrap();
         assert_eq!(link.rpc(MAP, &p).await.unwrap_err().code, "unauthorized");
         let agent = link.spend(&item["id"]);
-        assert_eq!(link.rpc(MAP, &agent).await.unwrap_err().code, "unauthorized");
+        assert_eq!(
+            link.rpc(MAP, &agent).await.unwrap_err().code,
+            "unauthorized"
+        );
         db.close().await;
         drop(link);
         drop(hub);

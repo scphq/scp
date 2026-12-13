@@ -181,7 +181,10 @@ async fn chat_bridge(
     }
     assert!(hello["result"].get("binding").is_none());
     if objectives && serves {
-        let binding = account.lock().await.connections[&id].binding.clone().unwrap();
+        let binding = account.lock().await.connections[&id]
+            .binding
+            .clone()
+            .unwrap();
         assert!(validation::pattern!(r"^b_[0-9a-f]{32}$", &binding));
         assert_eq!(
             hello["result"]["grant_maps"],

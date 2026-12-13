@@ -50,7 +50,9 @@ fn objective(account: &str, value: &Value) -> Result<Params> {
         spec.remove("brief");
     }
     if let Some(item) = spec.get("item").and_then(Value::as_str)
-        && item.split_once('/').is_some_and(|(home, _)| home != account)
+        && item
+            .split_once('/')
+            .is_some_and(|(home, _)| home != account)
     {
         return Err(invalid("the objective must belong to this account"));
     }
@@ -164,7 +166,9 @@ impl AccountHub {
         let child_holder = p["child_holder"].as_str();
         let issuer = mirror::grant_mirror(&rows, &c.machine, from, from_holder)?;
         let child = mirror::grant_mirror(&rows, &c.machine, string(p, "child"), child_holder)?;
-        let caller = self.bridge_obj_caller(c, issuer, false, Some(&view)).await?;
+        let caller = self
+            .bridge_obj_caller(c, issuer, false, Some(&view))
+            .await?;
         let scope = format!("bridge:{}:{binding}", self.handle);
         let inputs = GrantInputs {
             from: &issuer.id,
