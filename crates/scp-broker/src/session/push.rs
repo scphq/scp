@@ -1292,6 +1292,7 @@ impl Core {
         }
         if !result["endpoint"].is_null() {
             self.notify_watchers(json!({"type": "status", "endpoint": result["endpoint"]["address"], "status": result["endpoint"]["status"]})).await;
+            self.bridge_changed(result["endpoint"]["id"].as_str().unwrap_or(""));
         }
         Ok(result)
     }
