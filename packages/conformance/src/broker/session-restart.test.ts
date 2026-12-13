@@ -3,7 +3,7 @@ import { expect } from "bun:test";
 import { join } from "node:path";
 import { waitFor } from "../targets";
 import { type BrokerFixture, brokerSuite, type Start, test } from "./suite";
-import type { BrokerWire, View } from "./wire";
+import { type BrokerWire, refusal, type View } from "./wire";
 
 const key = `pid:${process.pid}:fixture`;
 const childKey = `pid:${process.ppid}:child`;
@@ -248,6 +248,21 @@ brokerSuite("broker session restart", (start) => {
     });
   }
 
+  test("an exact claim of the old name requires the survivor's lineage", async () => {
+    const { broker, token, survivor, hash } = await seedSplit(start, "resume");
+    const { wire } = await resume(broker, token);
+    await wire.request("rename", { handle: "lead" });
+    const claim = (lineage: string[]) => broker.agent("tool", "cli", { self: lineage, brief: true }, { exact: true, lineage });
+    expect(await refusal(claim([childKey]))).toBe("unauthorized");
+    const shell = await claim([childKey, key]);
+    expect(shell.hello.endpoint).toMatchObject({ id: survivor, address: "local/lead" });
+    expect(shell.hello.token).toBeUndefined();
+    expect(await shell.request("whoami")).toMatchObject({ id: survivor, address: "local/lead" });
+    expect(stored(broker, survivor)).toMatchObject({ token_hash: hash, connections: 1 });
+    await broker.agent("worker", "codex", {}, { process: childKey, session: childKey, lineage: [childKey, key] });
+    expect(await refusal(claim([childKey, key]))).toBe("unauthorized");
+  });
+
   test("an outstanding offer follows the merge", async () => {
     const { broker, wire, human } = await heldSplit(start);
     const waiting = offer(wire);
@@ -307,6 +322,7 @@ brokerSuite("broker session restart", (start) => {
       expect(row).toMatchObject({ wake_note: "split" });
       expect(row).not.toHaveProperty("wake_on");
     }
+    await human.request("adopt", { endpoint: "coordinator", parent: "tool" });
     expect(await owningHook(broker, "coordinator")).toMatchObject({ id: survivor, address: coordinator, wake });
     const healed = await discovery(human);
     for (const rows of healed) {

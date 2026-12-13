@@ -1301,7 +1301,10 @@ export class RelayCore {
       }
       const bound = scope.grant === null && !scope.exact ? this.boundGrant(scope, fields.process) : undefined
       if (bound) Object.assign(scope, { grant: bound.token_hash, handle: bound.name ?? wanted, ...(bound.name ? { derived: false } : {}) })
+      const alias = scope.exact ? this.exactAlias(wanted) : undefined
+      if (alias) scope.handle = alias.handle
       const claimed = this.claimRow(scope.handle, harness, fields, options.transient === true, scope)
+      if (alias && claimed.endpoint.id !== alias.id) throw new RelayError("unauthorized", `${wanted} is reserved`)
       const rehomed = options.transient === true && !scope.exact ? this.rehome(claimed.endpoint.id, harness, fields, scope) : undefined
       const handedOff =
         claim.harness_handoff === true && !scope.exact && !rehomed
@@ -2526,6 +2529,13 @@ export class RelayCore {
     this.sql.all(`UPDATE grants SET used_by = ?, spent_cwd = ?, prompt = NULL WHERE token_hash = ? AND used_by IS NULL`, endpoint, cwd, grant.token_hash)
   }
 
+  /** An exact claim still has to prove the current handle through the usual lineage or claim checks. */
+  exactAlias(handle: string): Pick<EndpointRow, "id" | "handle"> | undefined {
+    if (!validHandle(handle)) return
+    const row = this.localHandle(handle, true)
+    if (row && row.handle !== handle) return { id: row.id, handle: row.handle }
+  }
+
   /**
    * the endpoint a plain shell's lineage lands on, or null; with `handle`, the one holding it among the endpoints on that lineage key; with
    * `harnessSession` (threads of one shared harness instance), the one of that session, else the first that reported none; else the first
@@ -2672,6 +2682,8 @@ export class RelayCore {
     this.sql.all(`UPDATE endpoints SET parent_ep = ? WHERE parent_ep = ?`, hook.id, tool.id)
     for (const [child, depth] of graph.depths) this.sql.all(`UPDATE endpoints SET tree = ?, depth = ? WHERE id = ?`, depth ? graph.root : null, depth, child)
     this.sql.all(`UPDATE groups SET tree = ? WHERE tree = ?`, graph.root, tool.id)
+    this.sql.all(`UPDATE OR IGNORE admins SET subject = ? WHERE subject = ?`, hook.id, tool.id)
+    this.sql.all(`DELETE FROM admins WHERE subject = ?`, tool.id)
     this.sql.all(`UPDATE topics SET owner = ? WHERE owner = ?`, hook.id, tool.id)
     for (const [table, columns] of [
       ["topic_members", "publish, added_by, at"],
@@ -2685,6 +2697,7 @@ export class RelayCore {
       this.sql.all(`DELETE FROM ${table} WHERE endpoint = ?`, tool.id)
     }
     this.mergeMail(tool.id, hook.id)
+    this.mergeBlocks(tool.id, hook.id, graph.root)
     this.sql.all(`UPDATE aliases SET endpoint = ? WHERE endpoint = ?`, hook.id, tool.id)
     this.sql.all(`INSERT INTO aliases (handle, endpoint, created_at) VALUES (?, ?, ?)`, tool.handle, hook.id, this.now())
     this.transferIdentity(hook, tool)
@@ -2762,7 +2775,8 @@ export class RelayCore {
       ))
         renaming.add(id)
     }
-    return { children, parents, aliases, bridge, renaming }
+    const objective = pair && this.holdsObjective(pair.tool)
+    return { children, parents, aliases, bridge, renaming, objective }
   }
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
@@ -2813,11 +2827,13 @@ export class RelayCore {
       return true
     }
     if (!fits(tool.id, place.parent_ep) || !fits(hook.id, place.parent_ep)) return
-    if (tree.parents.has(tool.id) && this.capsOf(tool).caps.length && tool.caps !== hook.caps) return
+    const different = tool.caps !== hook.caps
+    let capsCompatible = !tool.caps || !different || preservesCaps(this.capsOf(tool), this.capsOf(hook))
+    if (different && tree.parents.has(tool.id) && this.capsOf(tool).caps.length) capsCompatible = false
     if (this.defaults().childDefault === "inherit") {
-      if (tool.parent_ep !== place.parent_ep && this.inheritedCaps(tool, this.capsOf(tool)).length) return
-      if (detach && this.inheritedCaps(hook, this.capsOf(hook)).length) return
-      if (tool.caps !== hook.caps && tree.children.get(tool.id)?.some((id) => id !== hook.id) && this.limited(tool, 0)) return
+      if (tool.parent_ep !== place.parent_ep && this.inheritedCaps(tool, this.capsOf(tool)).length) capsCompatible = false
+      if (detach && this.inheritedCaps(hook, this.capsOf(hook)).length) capsCompatible = false
+      if (different && tree.children.get(tool.id)?.some((id) => id !== hook.id) && this.limited(tool, 0)) capsCompatible = false
     }
     const depths = new Map([[hook.id, depth]])
     for (const [parent, depth] of depths) {
@@ -2830,8 +2846,26 @@ export class RelayCore {
       }
     }
     const bridgeBound = (row: EndpointRow) => row.obj_spend != null || tree.bridge.has(row.id)
-    const compatible = !tree.renaming.has(tool.id) && !bridgeBound(tool) && !bridgeBound(hook) && this.sessionSettingsMatch(tool, hook, detach, root.handle)
+    const compatible =
+      capsCompatible &&
+      !tree.objective &&
+      !tree.renaming.has(tool.id) &&
+      !bridgeBound(tool) &&
+      !bridgeBound(hook) &&
+      this.sessionSettingsMatch(tool, hook, detach, root.handle)
     return { detach, depths, root: root.id, compatible }
+  }
+
+  private mergeBlocks(from: string, to: string, root: string): void {
+    for (const { pair } of this.sql.all<{ pair: string }>("SELECT pair FROM blocks WHERE instr(pair, ?) > 0", from)) {
+      const [a, b] = pair.split("|")
+      let next: string
+      if (pair === `tree:${from}`) next = `tree:${root}`
+      else if (a && b && (a === from || b === from)) next = pairKey(a === from ? to : a, b === from ? to : b)
+      else continue
+      this.sql.all("UPDATE OR IGNORE blocks SET pair = ? WHERE pair = ?", next, pair)
+      this.sql.all("DELETE FROM blocks WHERE pair = ?", pair)
+    }
   }
 
   private mergeMail(from: string, to: string): void {
@@ -2880,8 +2914,11 @@ export class RelayCore {
     this.sql.all(`UPDATE messages SET from_ep = ? WHERE from_ep = ?`, to, from)
     if (one(this.sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_holds'`))
       this.sql.all(`UPDATE judge_holds SET from_ep = ? WHERE from_ep = ?`, to, from)
-    this.sql.all(`UPDATE OR IGNORE idempotency SET from_ep = ? WHERE from_ep = ?`, to, from)
-    this.sql.all(`DELETE FROM idempotency WHERE from_ep = ?`, from)
+    const judged = one(this.sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_sent'`)
+    for (const table of judged ? ["idempotency", "judge_sent"] : ["idempotency"]) {
+      this.sql.all(`UPDATE OR IGNORE ${table} SET from_ep = ? WHERE from_ep = ?`, to, from)
+      this.sql.all(`DELETE FROM ${table} WHERE from_ep = ?`, from)
+    }
   }
 
   resume(token: string, hints: { session?: unknown; process?: unknown; harness_session?: unknown; cwd?: unknown } = {}, probe?: SessionProbe): EndpointView {
@@ -5874,6 +5911,8 @@ export class RelayCore {
   claimViews(claim: unknown, human = false): Map<string, EndpointView> {
     const fields = (typeof claim === "object" && claim !== null ? claim : {}) as Record<string, unknown>
     const key = (name: string): string | null => (typeof fields[name] === "string" ? (fields[name] as string) : null)
+    const handle = human ? HUMAN_HANDLE : key("handle")
+    const alias = handle && fields.exact === true && !fields.subagent ? this.exactAlias(handle) : undefined
     const now = this.now()
     this.endExited(now)
     this.settleOffline(now)
@@ -5881,12 +5920,7 @@ export class RelayCore {
       () =>
         new Map(
           this.sql
-            .all<EndpointRow>(
-              `SELECT * FROM endpoints WHERE session = ? OR handle = ? OR process = ?`,
-              key("session"),
-              human ? HUMAN_HANDLE : key("handle"),
-              key("process"),
-            )
+            .all<EndpointRow>(`SELECT * FROM endpoints WHERE session = ? OR handle = ? OR process = ?`, key("session"), alias?.handle ?? handle, key("process"))
             .map((row) => [row.id, this.view(row)]),
         ),
     )
@@ -9613,6 +9647,11 @@ export class RelayCore {
     }
   }
 
+  private holdsObjective(row: EndpointRow): boolean {
+    if (this.objExternal) return row.objective !== null
+    return !!one(this.sql, `SELECT 1 FROM obj_items WHERE agent = ? AND state_cat NOT IN ('completed', 'canceled') AND archived_at IS NULL LIMIT 1`, row.id)
+  }
+
   /** hands a retired agent's items to its spawn parent, in the local engine or through the external provider */
   private objRelease(agent: string): void {
     if (!this.objExternal) {
@@ -10317,6 +10356,17 @@ function sessionRuleSelectors({ rules, groups }: ScopeNode): string[] {
     for (const entry of group.out ?? []) sels.push(entry.sel)
   }
   return sels
+}
+
+/** Cap ids are local to the row. Each restriction must survive with the same issuer and no additional selectors. */
+function preservesCaps(tool: ScopeCaps, hook: ScopeCaps): boolean {
+  const subset = (next: ScopeEntry[], prev: ScopeEntry[]) =>
+    next.every((n) => prev.some((p) => p.sel === n.sel && p.via === n.via && p.group === n.group && p.base === n.base && p.member === n.member))
+  return (
+    tool.caps.every((a) => hook.caps.some((b) => b.dir === a.dir && b.by === a.by && subset(b.sels, a.sels))) &&
+    Object.entries(hook.allow).every(([key, entries]) => subset(entries, tool.allow[key] ?? [])) &&
+    (hook.lifted ?? []).every((dir) => tool.lifted?.includes(dir))
+  )
 }
 
 function normalizedRules(rules: string): string {

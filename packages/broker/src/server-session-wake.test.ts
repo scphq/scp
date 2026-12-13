@@ -577,6 +577,7 @@ test("wake notes respect the reader", async () => {
   s.db.query("UPDATE endpoints SET harness_session='different',surface='mismatch' WHERE id=?").run(b.id)
   for (const views of await read(terminal.client)) expect(views.find((r) => r.address === b.address)).not.toHaveProperty("wake_note")
   s.db.query("UPDATE endpoints SET harness_session=NULL,surface=NULL WHERE id=?").run(b.id)
+  s.core.adopt({ kind: "human", tty: true }, { endpoint: "coordinator", parent: "tool" })
   await s.stop()
   await s.boot()
   const again = await s.hello({ human: true, tty: true })

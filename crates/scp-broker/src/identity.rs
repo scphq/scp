@@ -1171,6 +1171,7 @@ fn consistent_sessions<'a>(
     let mut known = reported;
     for row in rows {
         let live = surfaces
+            .ids
             .get(text(row, "id").unwrap_or_default())
             .into_iter()
             .flatten()
@@ -1192,7 +1193,6 @@ fn consistent_sessions<'a>(
 pub(crate) fn session_pair(
     cohort: &[&Row],
     surfaces: &crate::state::SurfaceSessions,
-    draining: &HashSet<&str>,
     owner: Option<&str>,
     reported: Option<&str>,
     before: &[Row],
@@ -1210,8 +1210,8 @@ pub(crate) fn session_pair(
     let tool = text(a, "id")?;
     let hook = text(b, "id")?;
     if tool == hook
-        || draining.contains(tool)
-        || draining.contains(hook)
+        || surfaces.draining.contains(tool)
+        || surfaces.draining.contains(hook)
         || !crate::claims::process_key(process, true)
         || text(b, "process") != Some(process)
         || integer(b, "wakers").unwrap_or(0) != 0
@@ -1252,18 +1252,6 @@ pub(crate) struct SessionMerge {
 }
 
 impl Core {
-    // A draining socket still owes its original row a disconnect.
-    pub(crate) fn draining_endpoints(&self) -> HashSet<&str> {
-        let mut draining = HashSet::new();
-        for c in self.state.connections.values().filter(|c| c.ended) {
-            if c.counts_presence() {
-                draining.extend(c.endpoint.as_deref());
-            }
-            draining.extend(c.waker.as_deref());
-        }
-        draining
-    }
-
     async fn session_cohort(&self, process: &str) -> Result<Vec<Row>, RpcError> {
         let mut rows = self.store.all("SELECT * FROM endpoints WHERE process = ? AND harness = 'claude-code' AND kind = 'agent' AND remote IS NULL", &[opt(Some(process))]).await?;
         let mut counts = std::collections::HashMap::<&str, (i64, i64)>::new();
@@ -1313,14 +1301,7 @@ impl Core {
         }
         let key = key.filter(|s| !s.is_empty());
         let selected = if call == SessionCall::Claim && key.is_some() && cohort.len() == 2 {
-            session_pair(
-                &cohort,
-                &self.state.surface_sessions(),
-                &self.draining_endpoints(),
-                None,
-                reported,
-                &[],
-            )
+            session_pair(&cohort, &self.state.surface_sessions(), None, reported, &[])
         } else {
             None
         };
@@ -1383,7 +1364,6 @@ impl Core {
         let Some(pair) = session_pair(
             &cohort,
             &surfaces,
-            &self.draining_endpoints(),
             hook,
             proof.reported.as_deref(),
             &proof.before,
@@ -1514,6 +1494,28 @@ fn compatible_rules(tool: &Row, hook: &Row) -> bool {
         )
 }
 
+// Cap ids are local to the row. Preserve each issuer's restrictions, including selector bindings.
+fn preserves_caps(tool: &Row, hook: &Row) -> bool {
+    if text(tool, "caps").is_none_or(str::is_empty) || text(tool, "caps") == text(hook, "caps") {
+        return true;
+    }
+    let tool = caps_of(tool);
+    let hook = caps_of(hook);
+    tool.caps.iter().all(|a| {
+        hook.caps.iter().any(|b| {
+            b.dir == a.dir && b.by == a.by && b.sels.iter().all(|entry| a.sels.contains(entry))
+        })
+    }) && hook.allow.iter().all(|(key, entries)| {
+        entries
+            .iter()
+            .all(|entry| tool.allow.get(key).is_some_and(|prev| prev.contains(entry)))
+    }) && hook
+        .lifted
+        .iter()
+        .flatten()
+        .all(|dir| tool.lifted.as_ref().is_some_and(|prev| prev.contains(dir)))
+}
+
 impl SessionTree {
     pub(crate) fn project(
         &self,
@@ -1556,12 +1558,12 @@ impl SessionTree {
         };
         let parent = text(place, "parent_ep");
         let different = text(a, "caps") != text(b, "caps");
-        if depth > 32
-            || !fits(old, parent)
-            || !fits(id, parent)
-            || (self.parents.contains_key(old) && different && !caps_of(a).caps.is_empty())
-        {
+        if depth > 32 || !fits(old, parent) || !fits(id, parent) {
             return None;
+        }
+        let mut caps_compatible = preserves_caps(a, b);
+        if different && self.parents.contains_key(old) && !caps_of(a).caps.is_empty() {
+            caps_compatible = false;
         }
         if world.defaults.child_default == "inherit" {
             let inherited = |ep: &str| {
@@ -1574,7 +1576,7 @@ impl SessionTree {
                 .get(old)
                 .is_some_and(|children| children.iter().any(|child| child != id));
             if (text(a, "parent_ep") != parent && inherited(old)) || (detach && inherited(id)) {
-                return None;
+                caps_compatible = false;
             }
             if moved {
                 let from = world.node_of(old)?;
@@ -1585,7 +1587,7 @@ impl SessionTree {
                         .iter()
                         .any(|g| g.r#in.is_some() || g.out.is_some());
                 if different && limited {
-                    return None;
+                    caps_compatible = false;
                 }
             }
         }
@@ -1614,7 +1616,7 @@ impl SessionTree {
                 }
             }
         }
-        // Different rules prevent a merge but leave a recognizable split for discovery.
+        // Conflicting settings prevent a merge but leave a recognizable split for discovery.
         let from = world.node_of(old)?;
         let to = world.node_of(id)?;
         let mut placement = self.selectors.placement;
@@ -1625,7 +1627,8 @@ impl SessionTree {
         let siblings = text(a, "parent_ep").is_some_and(|p| text(b, "parent_ep") == Some(p));
         let root_handle = text(root, "handle")?;
         let bound = |name: &str| world.bound(name);
-        let compatible = compatible_rules(a, b)
+        let compatible = caps_compatible
+            && compatible_rules(a, b)
             && (!placement.tree_relations || detach || siblings)
             && (!placement.named_fleet
                 || tool.scope.as_ref().is_some_and(|s| s.root_handle == root_handle))
@@ -1695,6 +1698,11 @@ impl Core {
         pair: &SessionPair,
     ) -> Result<Option<(MergeGraph, crate::world::World)>, RpcError> {
         let world = self.world().await?;
+        if let Some(tool) = world.row(&pair.tool)
+            && self.holds_objective(tool).await?
+        {
+            return Ok(None);
+        }
         Ok(self
             .session_tree(&world)
             .await?
@@ -1786,6 +1794,16 @@ impl Core {
                 .await?;
         }
         self.merge_mail(old, id).await?;
+        self.merge_blocks(old, id, &graph.root).await?;
+        self.store
+            .all(
+                "UPDATE OR IGNORE admins SET subject = ? WHERE subject = ?",
+                &redirect,
+            )
+            .await?;
+        self.store
+            .all("DELETE FROM admins WHERE subject = ?", &[opt(Some(old))])
+            .await?;
         if !self
             .store
             .all(

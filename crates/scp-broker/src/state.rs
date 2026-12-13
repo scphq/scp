@@ -5,7 +5,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
 pub type ConnectionId = u64;
-pub(crate) type SurfaceSessions = HashMap<String, HashSet<String>>;
+#[derive(Clone, Default)]
+pub(crate) struct SurfaceSessions {
+    pub(crate) ids: HashMap<String, HashSet<String>>,
+    pub(crate) draining: HashSet<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -246,12 +250,19 @@ impl State {
     }
 
     pub(crate) fn surface_sessions(&self) -> SurfaceSessions {
-        let mut sessions = SurfaceSessions::new();
-        for c in self
-            .connections
-            .values()
-            .filter(|c| !c.ended && c.counts_presence() && c.mode == Mode::Agent)
-        {
+        let mut sessions = SurfaceSessions::default();
+        for c in self.connections.values() {
+            if c.ended {
+                // A draining socket still owes its original row a disconnect.
+                if c.counts_presence() {
+                    sessions.draining.extend(c.endpoint.iter().cloned());
+                }
+                sessions.draining.extend(c.waker.iter().cloned());
+                continue;
+            }
+            if !c.counts_presence() || c.mode != Mode::Agent {
+                continue;
+            }
             if let (Some(id), Some(session)) = (
                 &c.endpoint,
                 c.surface
@@ -260,6 +271,7 @@ impl State {
                     .or(c.harness_session.as_ref()),
             ) {
                 sessions
+                    .ids
                     .entry(id.clone())
                     .or_default()
                     .insert(session.clone());

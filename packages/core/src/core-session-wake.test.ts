@@ -421,6 +421,75 @@ function expectSplit({ core, b, live, repair, merges, aliases }: ReturnType<type
   expect(aliases()).toEqual([])
 }
 
+test("a human cap on the tool keeps a broader hook split", () => {
+  const pair = split()
+  const { core, row, a, b, repair } = pair
+  core.rulesSet(human, { endpoint: "tool", out: ["ep:lead"] })
+  expectSplit(pair)
+  expect(row(a).caps).not.toBeNull()
+  core.rulesSet(human, { endpoint: "coordinator", out: ["ep:other"] })
+  expectSplit(pair)
+  core.rulesSet(human, { endpoint: "coordinator", out: [] })
+  const narrower = row(b).caps
+  expect(repair().merge?.survivor).toBe(b)
+  expect(row(b).caps).toBe(narrower)
+})
+
+test("equal caps or an unset tool cap allow repair", () => {
+  for (const equal of [true, false]) {
+    const { core, b, repair } = split()
+    if (equal) core.rulesSet(human, { endpoint: "tool", out: ["ep:lead"] })
+    core.rulesSet(human, { endpoint: "coordinator", out: ["ep:lead"] })
+    expect(repair().merge?.survivor).toBe(b)
+  }
+})
+
+test("a cap conflict stays visible when a child inherits the tool's limit", () => {
+  for (const endpoint of ["child", "coordinator"]) {
+    const pair = split()
+    if (endpoint === "child") pair.core.claim({ handle: "child", harness: "codex" })
+    pair.core.adopt(human, { endpoint, parent: "tool" })
+    pair.core.rulesSet(human, { endpoint: "tool", out: [] })
+    expectSplit(pair)
+  }
+})
+
+test("repair keeps the tool's admin rights and group identity", () => {
+  const { core, a, b, sql, repair } = split()
+  core.group(human, { action: "create", name: "ops" })
+  core.admin(human, { action: "grant", subject: "tool", group: "ops" })
+  const grants = sql.all("SELECT scope_kind, scope, scope_id, granted_at FROM admins WHERE subject = ?", a)
+  expect(repair().merge?.survivor).toBe(b)
+  expect(core.admin(self(b), { action: "ls" })).toEqual([{ subject: "local/coordinator", group: "ops", granted_at: expect.any(String) }])
+  expect(sql.all("SELECT scope_kind, scope, scope_id, granted_at FROM admins WHERE subject = ?", b)).toEqual(grants)
+  expect(sql.all("SELECT subject FROM admins WHERE subject = ?", a)).toEqual([])
+})
+
+test("the tool keeps its open objective until it is finished", () => {
+  const pair = split()
+  const { core, a, b, sql, repair } = pair
+  core.objCall(human, "obj_space_create", { slug: "work", key: "WORK" })
+  core.objCall(human, "obj_space_member", { space: "work", principal: "local/tool", role: "member" })
+  core.objCall(human, "obj_create", { space: "work", kind: "issue", title: "work", agent: "local/tool" })
+  expectSplit(pair)
+  expect(sql.all("SELECT agent FROM obj_items")).toEqual([{ agent: a }])
+  core.objCall(human, "obj_update", { item: "WORK-1", set: { state: "done" } })
+  expect(repair().merge?.survivor).toBe(b)
+  expect(sql.all("SELECT agent FROM obj_items")).toEqual([{ agent: a }])
+})
+
+test("an external objective mapping keeps its tool split", () => {
+  const pair = split()
+  const { core, a, b, repair } = pair
+  const released: string[] = []
+  core.objExternal = { mapGrant() {}, answered() {}, release: (id) => released.push(id) }
+  core.objSetObjective(a, { item: "obj_work", short_id: "WORK-1", address: "local/work/WORK-1" })
+  expectSplit(pair)
+  expect(released).toEqual([])
+  core.objClearObjective("obj_work", a)
+  expect(repair().merge?.survivor).toBe(b)
+})
+
 const orgObjective = { item: "acme/work/W-1", kind: "issue" }
 const orgAnswer = { endpoint: "ep_hub", mapping: { item: "obj_org", short_id: "W-2", address: "acme/work/W-2" } }
 
@@ -810,6 +879,43 @@ test("releasing a held request after repair sends from the survivor", async () =
   expect(core.replyTo(b, sent.id)?.id).toBe(reply.id)
 })
 
+test("a judged retry follows its sender and the hook wins collisions", async () => {
+  const { sql, clock, a, b, repair } = split()
+  const now = () => clock.now
+  const core = new FederatedCore(sql, { now, hash: (text) => new Bun.CryptoHasher("sha256").update(text).digest("hex") })
+  core.migrate()
+  core.claim({ handle: "peer", harness: "codex" })
+  const gate = new JudgeGate({ core, sql, now, env: {}, log: () => {}, wake: () => {} })
+  gate.configure(parsePolicy({ rules: [], judge: { mode: "enforce", boundaries: [{}] } }).judge)
+  const deliver: Deliver = async (from, params, origin) => core.send(from, params, origin)
+  const params = { to: "peer", body: "hello", client_id: "first" }
+  const first = await gate.send(a, params, {}, deliver)
+  const shared = { ...params, client_id: "shared" }
+  await gate.send(a, shared, {}, deliver)
+  const second = await gate.send(b, shared, {}, deliver)
+  expect(repair().merge?.survivor).toBe(b)
+  expect(sql.all("SELECT from_ep, client_id FROM judge_sent ORDER BY client_id")).toEqual([
+    { from_ep: b, client_id: "first" },
+    { from_ep: b, client_id: "shared" },
+  ])
+  expect(await gate.send(b, params, {}, deliver)).toMatchObject({ duplicate: true, id: first.id })
+  expect(await gate.send(b, shared, {}, deliver)).toMatchObject({ duplicate: true, id: second.id })
+})
+
+test("repair rekeys pair and tree blocks and keeps the hook's existing pause", () => {
+  const { a, b, sql, repair } = split()
+  const key = (x: string, y: string) => [x, y].sort().join("|")
+  const keys = [key("aaa", a), key(a, "zzz"), key("zzz", b), `tree:${a}`, key(`${a}0`, "zzz")]
+  for (const [i, pair] of keys.entries()) sql.all("INSERT INTO blocks (pair, until) VALUES (?, ?)", pair, i + 1)
+  expect(repair().merge?.survivor).toBe(b)
+  expect(sql.all("SELECT pair, until FROM blocks ORDER BY until")).toEqual([
+    { pair: key("aaa", b), until: 1 },
+    { pair: key(b, "zzz"), until: 3 },
+    { pair: `tree:${b}`, until: 4 },
+    { pair: key(`${a}0`, "zzz"), until: 5 },
+  ])
+})
+
 test("repair unions deliveries and thread access", () => {
   const { core, sql, a, b, repair } = split()
   const peer = core.claim({ handle: "peer" }).endpoint.id
@@ -882,6 +988,16 @@ test("repair unions deliveries and thread access", () => {
   expect(core.send(b, collision).id).toBe(prior.id)
   const reply = core.send(peer, { to: "tool", body: "answer", kind: "reply", reply_to: ask.id })
   expect(core.replyTo(b, ask.id)?.id).toBe(reply.id)
+})
+
+test("an exact claim of an alias checks the process against the current handle", () => {
+  const { core, b, repair, aliases } = split()
+  expect(repair().merge?.survivor).toBe(b)
+  core.rename(self(b), { handle: "lead" })
+  const claim = { ...hook, handle: "tool", exact: true }
+  expect(refusal(() => core.claim({ ...claim, process: "pid:999:other" }))).toBe("unauthorized")
+  expect(core.claim(claim).endpoint).toMatchObject({ id: b, address: "local/lead" })
+  expect(aliases()).toEqual([{ handle: "tool", endpoint: b }])
 })
 
 test("aliases forward only messages", () => {

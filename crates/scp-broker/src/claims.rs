@@ -245,6 +245,16 @@ impl Core {
         }
         Ok(Vec::new())
     }
+    async fn exact_alias(&self, handle: &str) -> Result<Option<Row>, RpcError> {
+        if !valid_handle(handle) {
+            return Ok(None);
+        }
+        Ok(self
+            .mail_handle(handle)
+            .await?
+            .filter(|row| text(row, "handle") != Some(handle)))
+    }
+
     pub async fn place_lineage(
         &self,
         value: Option<&Value>,
@@ -2038,8 +2048,24 @@ impl Core {
                 fields.derived = false;
             }
         }
+        let alias = if exact {
+            self.exact_alias(&scope.handle).await?
+        } else {
+            None
+        };
+        if let Some(target) = &alias {
+            scope.handle = text(target, "handle")
+                .ok_or_else(RpcError::internal)?
+                .into();
+        }
         let claimed = self.claim_row(&harness, &fields, &scope, transient).await?;
         let row = &claimed.row;
+        if alias
+            .as_ref()
+            .is_some_and(|target| text(target, "id") != text(row, "id"))
+        {
+            return Err(RpcError::new(ErrorCode::Unauthorized, "handle is reserved"));
+        }
         if let Some(under) = &fields.under {
             if let Some(pending) = self.claim_under(row, under).await? {
                 let tried = if self.federation.bridge.is_some() {
@@ -2312,20 +2338,35 @@ pub async fn hello_claim(
         } else if let Some(claim) = params.get("claim").and_then(Value::as_object)
             && !claim.contains_key("process")
             && let Some(handle) = claim.get("handle").and_then(Value::as_str)
-            && let Some(id) = core
+        {
+            let alias = if claim.get("exact") == Some(&Value::Bool(true))
+                && !claim.contains_key("subagent")
+            {
+                core.exact_alias(handle).await?
+            } else {
+                None
+            };
+            let handle = alias
+                .as_ref()
+                .and_then(|row| text(row, "handle"))
+                .unwrap_or(handle);
+            if let Some(id) = core
                 .place_lineage(claim.get("lineage"), Some(handle), None)
                 .await?
-            && (claim.get("grant").is_none()
-                || core
-                    .grant_binds(claim.get("grant").unwrap_or(&Value::Null), Some(&id))
-                    .await?)
-        {
-            let own = core
-                .place_lineage(params.get("self"), Some(handle), None)
-                .await?
-                == Some(id.clone());
-            bind_lineage(core, conn, &id, params, own)?;
-            return Ok(core.hello_result(core.view(&core.must_endpoint(&id).await?).await?, None));
+                && (claim.get("grant").is_none()
+                    || core
+                        .grant_binds(claim.get("grant").unwrap_or(&Value::Null), Some(&id))
+                        .await?)
+            {
+                let own = core
+                    .place_lineage(params.get("self"), Some(handle), None)
+                    .await?
+                    == Some(id.clone());
+                bind_lineage(core, conn, &id, params, own)?;
+                return Ok(
+                    core.hello_result(core.view(&core.must_endpoint(&id).await?).await?, None)
+                );
+            }
         }
     }
     if params.contains_key("resume") || params.get("claim").and_then(|c| c.get("process")).is_some()

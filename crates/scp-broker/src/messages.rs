@@ -1755,15 +1755,61 @@ impl Core {
                 &redirect,
             )
             .await?;
-        self.store
+        for table in ["idempotency", "judge_sent"] {
+            self.store
+                .all(
+                    &format!("UPDATE OR IGNORE {table} SET from_ep = ? WHERE from_ep = ?"),
+                    &redirect,
+                )
+                .await?;
+            self.store
+                .all(
+                    &format!("DELETE FROM {table} WHERE from_ep = ?"),
+                    &[string(old)],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn merge_blocks(
+        &self,
+        old: &str,
+        id: &str,
+        root: &str,
+    ) -> Result<(), RpcError> {
+        let tree = format!("tree:{old}");
+        for row in self
+            .store
             .all(
-                "UPDATE OR IGNORE idempotency SET from_ep = ? WHERE from_ep = ?",
-                &redirect,
+                "SELECT pair FROM blocks WHERE instr(pair, ?) > 0",
+                &[string(old)],
             )
-            .await?;
-        self.store
-            .all("DELETE FROM idempotency WHERE from_ep = ?", &[string(old)])
-            .await?;
+            .await?
+        {
+            let pair = text(&row, "pair").ok_or_else(RpcError::internal)?;
+            let next = if pair == tree {
+                format!("tree:{root}")
+            } else if let Some((a, b)) = pair.split_once('|')
+                && (a == old || b == old)
+            {
+                crate::limits::pair_key(
+                    if a == old { id } else { a },
+                    if b == old { id } else { b },
+                )
+            } else {
+                continue;
+            };
+            self.store
+                .all(
+                    "UPDATE OR IGNORE blocks SET pair = ? WHERE pair = ?",
+                    &[string(next), string(pair)],
+                )
+                .await?;
+            self.store
+                .all("DELETE FROM blocks WHERE pair = ?", &[string(pair)])
+                .await?;
+        }
         Ok(())
     }
 }

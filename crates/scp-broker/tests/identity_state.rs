@@ -1798,6 +1798,144 @@ async fn conflicting_rules_or_policy_leave_a_visible_split() {
 }
 
 #[tokio::test]
+async fn repair_preserves_caps_set_by_the_human() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    let (tool, _) = hello(&mut core, json!({"resume":token,"process":"pid:123"})).await;
+    let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+    call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+    let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
+    for (endpoint, allowed) in [("tool", "ep:lead"), ("coordinator", "ep:other")] {
+        call(
+            &mut core,
+            human,
+            "rules_set",
+            json!({"endpoint":endpoint,"out":[allowed]}),
+        )
+        .await;
+        hello(&mut core, hook.clone()).await;
+        assert_no_merge(&core, endpoint).await;
+        assert_split_note(&mut core, true).await;
+    }
+    call(
+        &mut core,
+        human,
+        "rules_set",
+        json!({"endpoint":"coordinator","out":[]}),
+    )
+    .await;
+    hello(&mut core, hook).await;
+    assert_eq!(call(&mut core, tool, "whoami", json!({})).await["id"], "b");
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repair_keeps_the_tools_admin_rights() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+    call(
+        &mut core,
+        human,
+        "group",
+        json!({"action":"create","name":"ops"}),
+    )
+    .await;
+    let mut before = call(
+        &mut core,
+        human,
+        "admin",
+        json!({"action":"grant","subject":"tool","group":"ops"}),
+    )
+    .await;
+    assert_eq!(before[0]["subject"], "local/tool");
+    before[0]["subject"] = json!("local/coordinator");
+    let (tool, merged) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(merged["endpoint"]["id"], "b");
+    assert_eq!(
+        call(&mut core, tool, "admin", json!({"action":"ls"})).await,
+        before
+    );
+    assert!(
+        core.store
+            .all("SELECT subject FROM admins WHERE subject = 'a'", &[])
+            .await
+            .expect("admins")
+            .is_empty()
+    );
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repair_moves_judged_sends_and_keeps_the_hooks_result_on_collision() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    core.store
+        .all(
+            "INSERT INTO judge_sent (from_ep,client_id,fingerprint,result,created_at)
+        VALUES ('a','first','one','1',1),('a','shared','two','2',2),('b','shared','three','3',3)",
+            &[],
+        )
+        .await
+        .expect("judged sends");
+    let (_, merged) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(merged["endpoint"]["id"], "b");
+    let rows = core
+        .store
+        .all("SELECT * FROM judge_sent ORDER BY client_id", &[])
+        .await
+        .expect("judged sends");
+    assert_eq!(rows.len(), 2);
+    for (row, fingerprint, result) in [(&rows[0], "one", "1"), (&rows[1], "three", "3")] {
+        assert_eq!(scp_broker::core::text(row, "from_ep"), Some("b"));
+        assert_eq!(
+            scp_broker::core::text(row, "fingerprint"),
+            Some(fingerprint)
+        );
+        assert_eq!(scp_broker::core::text(row, "result"), Some(result));
+    }
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repair_rekeys_pair_and_tree_blocks() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    core.store.all("INSERT INTO blocks (pair,until) VALUES ('0|a',1),('a|z',2),('b|z',3),('tree:a',4),('aa|z',5),('a|aa',6)", &[]).await.expect("blocks");
+    let (_, merged) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(merged["endpoint"]["id"], "b");
+    let rows = core
+        .store
+        .all("SELECT pair,until FROM blocks ORDER BY until", &[])
+        .await
+        .expect("blocks");
+    let blocks: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                scp_broker::core::text(r, "pair"),
+                scp_broker::core::integer(r, "until"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            (Some("0|b"), Some(1)),
+            (Some("b|z"), Some(3)),
+            (Some("tree:b"), Some(4)),
+            (Some("aa|z"), Some(5)),
+            (Some("aa|b"), Some(6))
+        ]
+    );
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn judge_boundary_matching_only_the_hook_allows_repair() {
     for boundary in [
         json!({"from":"ep:coordinator"}),
@@ -1844,6 +1982,14 @@ async fn assert_policy_placement(policy: &Value, placement: &[&str], expected: &
     }
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn cap_conflict_stays_visible_when_a_child_inherits_the_limit() {
+    let cap = r#"UPDATE endpoints SET caps = '{"caps":[{"id":"cap_tool","dir":"out","by":"human","sels":[]}],"allow":{}}' WHERE id = 'a'"#;
+    let child = "INSERT INTO endpoints (id,handle,kind,parent_ep,tree,depth,created_at) VALUES ('child','child','agent','a','a',1,0)";
+    assert_policy_placement(&Value::Null, &[cap, child], "a").await;
+    assert_policy_placement(&Value::Null, &[cap, HOOK_UNDER_TOOL], "a").await;
 }
 
 #[tokio::test]
@@ -2255,34 +2401,66 @@ async fn releasing_a_held_request_after_repair_sends_from_the_survivor() {
 }
 
 #[tokio::test]
+async fn the_tool_keeps_its_open_objective_until_finished() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    for (method, params) in [
+        ("obj_space_create", json!({"slug":"scp","key":"SCP"})),
+        (
+            "obj_create",
+            json!({"space":"scp","kind":"issue","title":"work"}),
+        ),
+    ] {
+        let guard = shared.clone().lock_owned().await;
+        Box::pin(Core::execute(
+            shared.clone(),
+            guard,
+            human,
+            method.into(),
+            params.as_object().expect("params").clone(),
+        ))
+        .await
+        .expect("objective");
+    }
+    let mut core = shared.lock().await;
+    core.store
+        .all("UPDATE obj_items SET agent = 'a'", &[])
+        .await
+        .expect("assign");
+    let (tool, _) = hello(&mut core, json!({"resume":token,"process":"pid:123"})).await;
+    call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+    let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
+    hello(&mut core, hook.clone()).await;
+    assert_no_merge(&core, "open objective").await;
+    assert_split_note(&mut core, true).await;
+    assert_eq!(
+        core.store
+            .all("SELECT id FROM obj_items WHERE agent = 'a'", &[])
+            .await
+            .expect("still assigned")
+            .len(),
+        1
+    );
+    core.store
+        .all("UPDATE obj_items SET state_cat = 'completed'", &[])
+        .await
+        .expect("finish");
+    hello(&mut core, hook).await;
+    assert_eq!(call(&mut core, tool, "whoami", json!({})).await["id"], "b");
+    drop(core);
+    drop(shared);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn merge_keeps_hook_identity_and_rolls_back() {
     use scp_broker::core::{integer, text};
     for nested_hook in [true, false] {
         let (mut core, dir) = fixture().await;
         let token = seed_split(&core).await;
-        let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
-        let shared = Arc::new(tokio::sync::Mutex::new(core));
-        for (method, params) in [
-            ("obj_space_create", json!({"slug":"scp","key":"SCP"})),
-            (
-                "obj_create",
-                json!({"space":"scp","kind":"issue","title":"work"}),
-            ),
-        ] {
-            let guard = shared.clone().lock_owned().await;
-            Box::pin(Core::execute(
-                shared.clone(),
-                guard,
-                human,
-                method.into(),
-                params.as_object().expect("params").clone(),
-            ))
-            .await
-            .expect("objective");
-        }
-        let mut core = shared.lock().await;
         for sql in [
-            "UPDATE obj_items SET agent = 'a'",
             "UPDATE endpoints SET title = 'hook title', rules = '{}' WHERE id = 'b'",
             "UPDATE endpoints SET title = 'tool title', harness_session = 'h', harness_transcript = '/trace', peek = 'local' WHERE id = 'a'",
             if nested_hook {
@@ -2317,7 +2495,6 @@ async fn merge_keeps_hook_identity_and_rolls_back() {
         for sql in [
             "SELECT * FROM aliases",
             "SELECT id FROM audit WHERE event IN ('merge','resume')",
-            "SELECT id FROM obj_items WHERE agent IS NOT 'a'",
         ] {
             assert!(core.store.all(sql, &[]).await.expect("rollback").is_empty());
         }
@@ -2348,7 +2525,6 @@ async fn merge_keeps_hook_identity_and_rolls_back() {
         }
         for sql in [
             "SELECT id FROM endpoints WHERE id = 'a' AND handle = '_gone_a' AND token_hash IS NULL AND session_key IS NULL AND process IS NULL AND peek IS NULL AND parent_ep IS NULL",
-            "SELECT id FROM obj_items WHERE agent IS NOT 'a'",
             "SELECT name FROM groups WHERE owner = 'b' AND tree = 'b'",
             "SELECT endpoint FROM group_members WHERE endpoint = 'b'",
             "SELECT issuer FROM grants WHERE issuer = 'b' AND under = 'b' AND used_by = 'child'",
@@ -2362,9 +2538,37 @@ async fn merge_keeps_hook_identity_and_rolls_back() {
             );
         }
         drop(core);
-        drop(shared);
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
+}
+
+#[tokio::test]
+async fn exact_alias_claim_checks_the_survivors_lineage_or_process() {
+    use scp_core::protocol::ErrorCode;
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    let (tool, _) = hello(&mut core, json!({"resume":token})).await;
+    call(&mut core, tool, "rename", json!({"handle":"lead"})).await;
+    let shell = |key: &str| json!({"self":[key],"claim":{"handle":"tool","exact":true,"harness":"cli","lineage":[key]}});
+    assert_eq!(
+        refuse_hello(&mut core, shell("pid:999:elsewhere")).await,
+        ErrorCode::Unauthorized
+    );
+    let (conn, bound) = hello(&mut core, shell(&process())).await;
+    assert_eq!(bound["endpoint"]["id"], "b");
+    assert_eq!(bound["endpoint"]["address"], "local/lead");
+    assert!(bound.get("token").is_none());
+    assert!(core.connection(conn).expect("shell").own);
+    let claim = |key: &str| json!({"claim":{"handle":"tool","exact":true,"harness":"claude-code","session":"env:team","process":key}});
+    assert_eq!(
+        refuse_hello(&mut core, claim("pid:999:elsewhere")).await,
+        ErrorCode::Unauthorized
+    );
+    let (_, claimed) = hello(&mut core, claim(&process())).await;
+    assert_eq!(claimed["endpoint"]["id"], "b");
+    assert_eq!(claimed["endpoint"]["address"], "local/lead");
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
 
 #[tokio::test]

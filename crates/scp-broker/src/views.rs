@@ -937,7 +937,6 @@ impl Core {
         let mut holders = HashMap::<&str, Vec<&str>>::new();
         let mut tools = HashSet::<&str>::new();
         let mut hooks = Vec::new();
-        let draining = self.draining_endpoints();
         let sessions = self
             .state
             .frozen_sessions
@@ -992,7 +991,7 @@ impl Core {
                 }
                 continue;
             }
-            let Some(pair) = session_pair(cohort, &sessions, &draining, None, None, &[]) else {
+            let Some(pair) = session_pair(cohort, &sessions, None, None, &[]) else {
                 continue;
             };
             let Some(tool) = world.row(&pair.tool) else {
@@ -1102,6 +1101,19 @@ mod tests {
                 "local/tool"
             );
         }
+        core.state.connections.get_mut(&tool).expect("tool").ended = true;
+        let mut replica = core.replica(terminal).await.expect("pin").expect("reader");
+        core.state.connections.get_mut(&tool).expect("tool").ended = false;
+        for (method, field) in [("list", "endpoints"), ("peers", "peers")] {
+            let listing = replica
+                .read_listing(terminal, method, &empty)
+                .await
+                .expect("pinned drain");
+            let hook = find(&listing, field, "local/coordinator");
+            assert!(hook.get("wake_note").is_none());
+            assert!(hook.get("wake_on").is_none());
+        }
+        drop(replica);
         let snapshot = core.snapshot(&empty, None).await.expect("snapshot");
         assert!(!snapshot.to_string().contains("wake_note"));
         core.rules_set(
