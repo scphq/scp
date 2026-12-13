@@ -1032,7 +1032,7 @@ async fn a_publish_retry_waits_for_its_contact_deliveries() {
         let step =
             l.a.lock()
                 .await
-                .dispatch(&l.ai, "topic_forward", &publish(id), true)
+                .dispatch(&l.ai, id, "topic_forward", &publish(id), true)
                 .await;
         let Ok(crate::hub::xacct::Dispatch::Fanout(fanout)) = step else {
             panic!("the publish has contact deliveries to make");

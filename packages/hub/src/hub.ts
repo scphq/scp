@@ -258,14 +258,14 @@ export interface HubDeps {
   objDirectory?: () => readonly AccountMember[] | Promise<readonly AccountMember[]>
   /**
    * an objectives frame for the dashboards of members who may see it: `sees` says whether a member does, given its id and role. The frame is
-   * `{type: "obj", ...}`, `{type: "obj_inbox", member, unread}` or `{type: "obj_chat", ...}`
+   * `{type: "obj", ...}`, `{type: "obj_inbox", member, unread}` or `{type: "obj_chat", ...}`. When given, `render` produces the member's view.
+   * Return false if no dashboard received the frame so a later offer can still reach one.
    */
-  /** `frame` to every dashboard member `sees` admits; `render`, when given, is the frame as that member may see it */
   objDashboard?: (
     frame: Record<string, unknown>,
     sees: (member: { member: string; role: string | null }) => boolean,
     render?: (member: { member: string; role: string | null }) => Record<string, unknown>,
-  ) => void
+  ) => unknown
 }
 
 /** machine waker options; `Infinity` disables a per-hour cap or makes a decline hold until it clears */
@@ -370,6 +370,8 @@ export const HUB_DURATIONS = [
 ] as const satisfies readonly (keyof HubLimits)[]
 
 const SWEEP_MS = 10 * 60_000
+const OBJ_DASHBOARD_ATTEMPTS = 3
+const OBJ_RETRY_MS = 5000
 const DAY_MS = 86_400_000
 const MIN_ALARM_MS = 60_000
 const REVALIDATE_RETRY_MS = 30_000
@@ -532,6 +534,10 @@ export class RelayHub {
   private readonly endedCredentials = new Map<string, number>()
   /** the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait */
   private readonly objSending = new Set<string>()
+  /** recent events and chat turns published to a dashboard */
+  private readonly objPublished = new Set<string>()
+  /** failed dashboard frames, oldest first */
+  private readonly objRetry: (() => void)[] = []
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
   private readonly syncs = new SyncTracker()
   /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
@@ -644,6 +650,8 @@ export class RelayHub {
   /** forgets the core and in-memory state after the object's storage was deleted; the next init migrates afresh */
   reset(): void {
     this.core = null
+    this.objPublished.clear()
+    this.objRetry.length = 0
     this.account = ""
     this.stored = null
     this.denied = null
@@ -1101,7 +1109,7 @@ export class RelayHub {
       this.deps.sql.all(`DELETE FROM machine_wakes WHERE machine NOT IN (SELECT name FROM machines)`)
       this.judgeGate()?.sweep()
       this.setState("last_sweep", now)
-    }
+    } else if (this.objRetry.length) this.objFlush()
     if (this.idle(now)) {
       if (this.state("idle_since") === null) this.setState("idle_since", now)
     } else {
@@ -1123,7 +1131,7 @@ export class RelayHub {
     return this.nextAlarm()
   }
 
-  /** when the next alarm should fire (earliest grant expiry, revalidation or its retry after an error, sweep, retention, a waking timeout, a decline hold's end or a capped queued wake's retry), or null when the hub holds nothing */
+  /** when the next alarm should fire (grant expiry, revalidation, sweep, retention, dashboard retry or a machine wake deadline), or null when the hub holds nothing */
   nextAlarm(): number | null {
     const now = this.now()
     const trueUp = this.xcounters?.dueAt() ?? null
@@ -1139,10 +1147,9 @@ export class RelayHub {
         this.declineRetryMs(),
         this.declineRetryMs(),
       )?.at ?? null
-    const retention = [held, trueUp, waking === null ? null : Math.max(waking, now), unheld === null ? null : Math.max(unheld, now)].reduce<number | null>(
-      (at, next) => (next === null ? at : at === null ? next : Math.min(at, next)),
-      null,
-    )
+    const retry = this.objRetry.length ? now + OBJ_RETRY_MS : null
+    const deadlines = [held, trueUp, retry, waking === null ? null : Math.max(waking, now), unheld === null ? null : Math.max(unheld, now)]
+    const retention = deadlines.reduce<number | null>((at, next) => (next === null ? at : at === null ? next : Math.min(at, next)), null)
     const sockets = this.deps.sockets()
     if (!sockets.length) return retention
     let validated = this.state("last_validated")
@@ -2572,32 +2579,71 @@ export class RelayHub {
     }
   }
 
+  private objAttempt(kind: "delivery" | "event" | "chat" | "start" | "end", run: () => void, attempt = 1): void {
+    try {
+      run()
+    } catch {
+      if ((kind === "event" || kind === "chat") && attempt < OBJ_DASHBOARD_ATTEMPTS) {
+        this.objRetry.push(() => this.objAttempt(kind, run, attempt + 1))
+      } else {
+        this.deps.log?.("relay_obj_dropped", { account: this.account, kind, attempt })
+      }
+    }
+  }
+
+  /** Remember only completed publications, so the host can retry a failed callback. */
+  private objPublish(kind: "event" | "chat", stream: string, seq: unknown, publish: (emit: NonNullable<HubDeps["objDashboard"]>) => unknown): void {
+    this.objAttempt(kind, () => {
+      const emit = this.deps.objDashboard
+      if (!emit) return
+      const key = Number.isSafeInteger(seq) ? JSON.stringify([this.account, kind, stream, seq]) : null
+      if (key && this.objPublished.has(key)) return
+      if (publish(emit) === false || !key) return
+      this.objPublished.add(key)
+      if (this.objPublished.size > 4096) this.objPublished.delete(this.objPublished.values().next().value!)
+    })
+  }
+
   /** routes objectives messages to machines that serve objectives, tells dashboards of events and chats, and starts chats on their machines */
   objFlush(): void {
+    try {
+      this.objDrain()
+    } catch {
+      this.deps.log?.("relay_obj_flush_failed", { account: this.account })
+    }
+  }
+
+  private objDrain(): void {
     const core = this.relay
     const out = core.takeObjOutbox()
     for (const d of out.deliveries)
       d.endpoints.forEach((endpoint, i) => {
-        const machine = core.machineOf(endpoint)
-        if (machine !== null && !this.objMachine(machine)) return
-        this.route(d.seqs[i]!, endpoint)
+        this.objAttempt("delivery", () => {
+          const machine = core.machineOf(endpoint)
+          if (machine !== null && !this.objMachine(machine)) return
+          this.route(d.seqs[i]!, endpoint)
+        })
       })
-    const emit = this.deps.objDashboard
+    if (this.objRetry.length) for (const retry of this.objRetry.splice(0)) retry()
     for (const e of out.events) {
       const frame = (event: typeof e.event) => ({ type: "obj", at: new Date(this.now()).toISOString(), space: e.event.space, seq: e.seq, event })
-      emit?.(
-        frame(e.event),
-        ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
-        ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
+      this.objPublish("event", e.space, e.seq, (emit) =>
+        emit(
+          frame(e.event),
+          ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
+          ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
+        ),
       )
     }
     for (const entry of out.chats) {
       if ("message" in entry)
-        emit?.({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
-          core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+        this.objPublish("chat", entry.message.chat, entry.message.message.seq, (emit) =>
+          emit({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
+            core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+          ),
         )
-      else if ("start" in entry) this.objChatStart(entry.start)
-      else this.objChatEnd(entry.end)
+      else if ("start" in entry) this.objAttempt("start", () => this.objChatStart(entry.start))
+      else this.objAttempt("end", () => this.objChatEnd(entry.end))
     }
   }
 

@@ -13,6 +13,36 @@ use scp_objectives::types::{
 };
 use std::str::FromStr;
 
+/// Sequence numbers are local to a space or chat within this account.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(super) enum LiveKey {
+    Event(String, i64),
+    Chat(String, i64),
+}
+
+#[derive(Default)]
+pub(super) struct Published {
+    seen: std::collections::HashSet<LiveKey>,
+    order: std::collections::VecDeque<LiveKey>,
+}
+
+impl Published {
+    pub fn contains(&self, key: &LiveKey) -> bool {
+        self.seen.contains(key)
+    }
+
+    pub fn record(&mut self, key: LiveKey) {
+        if self.seen.insert(key.clone()) {
+            self.order.push_back(key);
+        }
+        if self.order.len() > 4096
+            && let Some(old) = self.order.pop_front()
+        {
+            self.seen.remove(&old);
+        }
+    }
+}
+
 /// A message objectives asked for, checked when it was asked and staged with the change that asked for it.
 pub(super) struct Queued {
     pub id: String,
