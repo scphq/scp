@@ -8,7 +8,7 @@ describe.each(targetNames)("%s local address conformance", (name) => {
     return;
   }
   const target = new ProcessTarget(name);
-  beforeAll(() => target.start(), name === "rust-pg" ? 90000 : 20000);
+  beforeAll(() => target.start(), name === "rust-pg" || name === "docker" ? 90000 : 20000);
   afterAll(() => target.stop());
 
   let nextAccount = 0;
