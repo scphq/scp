@@ -8,6 +8,7 @@ use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
 use super::{HookOf, flag, js_whitespace, seq_list, sv, utf16_cut, wrap_message};
+use crate::bridge::LocalDelivery;
 use crate::claims::{hash, valid_token};
 use crate::core::{Core, SharedCore, integer, now_ms, text};
 use crate::proto::RpcError;
@@ -277,6 +278,9 @@ async fn wait_unlocked(
     let guard = shared.clone().lock_owned().await;
     Ok(guard.state.connections.contains_key(&conn).then_some(guard))
 }
+
+/// a posted message's watcher event and its report to the hub, both sent once it is committed
+type Posted = (Value, LocalDelivery);
 
 struct Exit<'a> {
     code: i64,
@@ -822,7 +826,7 @@ impl Core {
             .map_or(hop, |max| hop.min(max as i64))
     }
 
-    /// one plain text message from `from` straight into `to`'s inbox, past every send check; its watcher event, to send once committed
+    /// one plain text message from `from` straight into `to`'s inbox, past every send check
     async fn post(
         &self,
         from: &Row,
@@ -831,7 +835,7 @@ impl Core {
         thread: &str,
         hop: i64,
         reply_to: Option<&str>,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Posted, RpcError> {
         let now = now_ms();
         let id = msg_id(now);
         let expires = now.saturating_add(self.cap("ttlDefaultS", 604_800).saturating_mul(1000));
@@ -850,9 +854,18 @@ impl Core {
                 &[SqlValue::Int(now), sv(recipient)],
             )
             .await?;
-        Ok(
+        let local = LocalDelivery {
+            id: id.clone(),
+            thread: thread.to_owned(),
+            kind: "handback".to_owned(),
+            from: text(from, "id").unwrap_or("").to_owned(),
+            to: vec![recipient.to_owned()],
+            at: now,
+        };
+        Ok((
             json!({"type": "message", "id": id, "thread": thread, "kind": "message", "from": address(from), "to": [address(to)], "hop": hop}),
-        )
+            local,
+        ))
     }
 
     fn stderr_tail(&self, stderr: &str) -> String {
@@ -869,7 +882,7 @@ impl Core {
         grant: &Row,
         spender: Option<&Row>,
         exit: &Exit<'_>,
-    ) -> Result<Option<Value>, RpcError> {
+    ) -> Result<Option<Posted>, RpcError> {
         if text(grant, "handback").is_some() {
             return Ok(None);
         }
@@ -994,7 +1007,7 @@ impl Core {
             .all(
                 "UPDATE grants SET handback = ? WHERE token_hash = ?",
                 &[
-                    sv(posted["id"].as_str().unwrap_or("")),
+                    sv(&posted.1.id),
                     sv(text(grant, "token_hash").unwrap_or("")),
                 ],
             )
@@ -1011,7 +1024,7 @@ impl Core {
         run: i64,
         exit: &Exit<'_>,
         reply_to: Option<&str>,
-    ) -> Result<Option<Value>, RpcError> {
+    ) -> Result<Option<Posted>, RpcError> {
         let token = text(grant, "token_hash").unwrap_or("");
         if self.store.all("UPDATE grants SET run = ? WHERE token_hash = ? AND COALESCE(run, 1) < ? RETURNING token_hash", &[SqlValue::Int(run), sv(token), SqlValue::Int(run)]).await?.is_empty() {
             return Ok(None);
@@ -1201,7 +1214,7 @@ impl Core {
                 } else {
                     self.handback(&spawner, &grant, None, &exit).await?
                 };
-                let handback = posted.as_ref().and_then(|p| p["id"].as_str());
+                let handback = posted.as_ref().map(|(_, local)| local.id.as_str());
                 self.audit(
                     "spawn_exit",
                     text(&me, "id"),
@@ -1249,7 +1262,7 @@ impl Core {
                 self.run_handback(&spawner, &grant, &spender, run, &exit, reply_to)
                     .await?
             };
-            let handback = posted.as_ref().and_then(|p| p["id"].as_str());
+            let handback = posted.as_ref().map(|(_, local)| local.id.as_str());
             if run == 1 && handback.is_some() {
                 self.store
                     .all(
@@ -1272,9 +1285,13 @@ impl Core {
             ))
         })
         .await?;
-        if let Some(posted) = posted {
+        if let Some((event, local)) = posted {
             self.state.wake(&spawner);
-            self.notify_watchers(posted).await;
+            self.bridge_local(local);
+            self.notify_watchers(event).await;
+        }
+        if !result["endpoint"].is_null() {
+            self.notify_watchers(json!({"type": "status", "endpoint": result["endpoint"]["address"], "status": result["endpoint"]["status"]})).await;
         }
         Ok(result)
     }

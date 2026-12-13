@@ -475,6 +475,30 @@ echo late
     await waitFor(async () => (await desk.list()).some((e) => e.address === "acme/sleeper/ada" && e.presence === "online"), "resumed mirror");
     expect((await m.inbox("ada")).filter((e) => e.id === sent.id)).toHaveLength(1);
   }, 60000);
+
+  test("a spawn's handback on a linked broker reaches the hub's watchers as local traffic of kind handback", async () => {
+    const hub = await Wire.connect(target.url, token);
+    sockets.push(hub);
+    await hub.hello({ machine: "onlooker", bridge: true });
+    await hub.result("watch");
+    const lead = await desk.claim("lead");
+    const { token: grant } = await lead.grant({ name: "worker", spawn: true });
+    const worker = await RelayClient.connect(socketPath(desk.env.SCP_DIR!));
+    try {
+      await worker.hello({ claim: { handle: "worker", harness: "cli", grant } });
+      await waitFor(async () => {
+        const rows = (await hub.result<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints.map((e) => e.address);
+        return rows.includes("acme/desk/lead") && rows.includes("acme/desk/worker");
+      }, "spawner and worker mirrored");
+      const exited = await lead.spawnExit({ grant, code: 0, output: "PRIVATE-HANDBACK-OUTPUT" });
+      expect(exited.handback).toMatch(/^msg_/);
+      const event = await waitFor(() => hub.notifications("fleet").find((e) => e.local === true && e.kind === "handback"), "local handback event");
+      expect(event).toMatchObject({ type: "message", local: true, machine: "desk", kind: "handback", from: "acme/desk/worker", to: ["acme/desk/lead"] });
+      expect(JSON.stringify(hub.notifications("fleet"))).not.toContain("PRIVATE-HANDBACK-OUTPUT");
+    } finally {
+      worker.close();
+    }
+  }, 60000);
 });
 
 /** One machine's link. Drop selected responses while leaving its broker and launcher connected. */

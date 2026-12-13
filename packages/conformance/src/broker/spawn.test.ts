@@ -1,13 +1,23 @@
 import { expect, test } from "bun:test";
 import { waitFor } from "../targets";
 import { brokerSuite, type BrokerFixture } from "./suite";
-import { refusal, type View } from "./wire";
+import { type BrokerWire, refusal, type View } from "./wire";
 
 const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`;
 const claim = (pid: number, parents: number[] = []) => ({ process: key(pid), session: key(pid), lineage: [pid, ...parents].map(key) });
 type Grant = { token: string; env?: Record<string, string>; steer?: { key: string; parent: string } };
 type Exit = { joined: boolean; name: string; endpoint: View | null; handback: string | null };
-type Message = { id: string; seq: number; thread: string; reply_to: string | null; from: { address: string }; body: { text: string } };
+type Message = {
+  id: string;
+  seq: number;
+  thread: string;
+  reply_to: string | null;
+  kind: string;
+  to: string;
+  hop: number;
+  from: { address: string };
+  body: { text: string };
+};
 type Steers = { session: string | null; transcript: string | null; joined: boolean; steers: Message[] };
 async function setup(broker: BrokerFixture, extra: Record<string, unknown> = {}) {
   const lead = await broker.agent("lead", "claude-code", {}, claim(1));
@@ -152,34 +162,65 @@ brokerSuite("broker spawn", (start) => {
     expect((await broker.agent("app", "codex", {}, claim(6, [5, 1]))).address).toBe("local/app");
   });
 
-  test("a handback is announced to watchers as a message event, filtered for scoped viewers", async () => {
+  test("a handback is announced to watchers like a send between the same endpoints, with the worker's done status", async () => {
     const broker = await start();
-    const watcher = await broker.human();
-    await watcher.request("watch");
+    const human = await broker.human();
     const scoped = await broker.observer();
-    await scoped.request("watch");
-    const { lead, grant } = await setup(broker);
-    await lead.request("watch");
-    const joined = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "shipped" });
+    const { lead, grant, worker } = await setup(broker);
+    for (const wire of [human, scoped, lead]) await wire.request("watch");
+    const send = await worker.request<{ id: string }>("send", { to: "lead", body: "progress" });
+    const first = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "shipped" });
+    const second = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "again", run: 2 });
     const never = await lead.request<Grant>("grant", { name: "never", spawn: true });
-    const unspent = await lead.request<Exit>("spawn_exit", { grant: never.token, code: 5, output: "boom" });
-    const threads = new Map((await inbox(lead)).map((m) => [m.id, m.thread]));
-    const events = () => watcher.fleet("message").filter((e) => e.id === joined.handback || e.id === unspent.handback);
-    await waitFor(() => events().length === 2, "handback events");
-    const event = (id: string | null, from: string) => ({
-      type: "message",
-      id,
-      thread: threads.get(id!),
-      kind: "message",
-      from,
-      to: ["local/lead"],
-      hop: 0,
-      at: expect.any(String),
-    });
-    expect(events()).toEqual([event(joined.handback, "local/w"), event(unspent.handback, "local/relay")]);
-    await Promise.all([scoped.request("snapshot"), lead.request("snapshot")]);
-    expect(lead.fleet("message").map((e) => e.id)).toEqual([joined.handback]);
-    expect(scoped.fleet("message")).toEqual([]);
+    const relay = await lead.request<Exit>("spawn_exit", { grant: never.token, code: 5, output: "boom" });
+    const mine = await human.request<Grant>("grant", { name: "hw", spawn: true, under: "lead" });
+    const hw = await broker.agent("hw", "codex", {}, { grant: mine.token });
+    const toHuman = await hw.request<{ id: string }>("send", { to: "local/", body: "progress" });
+    const own = await human.request<Exit>("spawn_exit", { grant: mine.token, code: 0, output: "for you" });
+    await lead.request("status", { state: "working", note: "marker" });
+    const names = new Map([
+      [send.id, "send w>lead"],
+      [first.handback, "handback w>lead"],
+      [second.handback, "run 2 w>lead"],
+      [relay.handback, "handback relay>lead"],
+      [toHuman.id, "send hw>human"],
+      [own.handback, "handback hw>human"],
+    ]);
+    const marker = (e: Record<string, unknown>) => e.type === "status" && e.endpoint === "local/lead";
+    const seen = async (wire: BrokerWire) => {
+      await waitFor(() => wire.fleet().some(marker), "marker");
+      const before = wire.fleet().slice(0, wire.fleet().findIndex(marker));
+      return before.flatMap((e) =>
+        e.type === "message"
+          ? [names.get(e.id as string) ?? `other ${e.id}`]
+          : e.type === "status"
+            ? [`${e.endpoint} ${(e.status as { state: string }).state}`]
+            : [],
+      );
+    };
+    const all = [
+      "send w>lead",
+      "handback w>lead",
+      "local/w done",
+      "run 2 w>lead",
+      "local/w done",
+      "handback relay>lead",
+      "send hw>human",
+      "handback hw>human",
+      "local/hw done",
+    ];
+    expect(await seen(human)).toEqual(all);
+    expect(await seen(lead)).toEqual(all.filter((name) => name !== "handback relay>lead"));
+    expect(await seen(scoped)).toEqual(["send hw>human", "handback hw>human", "local/hw done"]);
+    const handbacks = [first, second, relay, own].map((exit) => exit.handback);
+    const stored = [...(await inbox(lead)), ...(await inbox(human))].filter((m) => handbacks.includes(m.id));
+    expect(stored).toHaveLength(4);
+    for (const m of stored) {
+      const event = { type: "message", id: m.id, thread: m.thread, kind: m.kind, from: m.from.address, to: [m.to], hop: m.hop, at: expect.any(String) };
+      expect(human.fleet("message").filter((e) => e.id === m.id)).toEqual([event]);
+    }
+    const thread = (id: string | null) => stored.find((m) => m.id === id)?.thread;
+    expect(thread(second.handback)).toBe(thread(first.handback)!);
   });
 
   test("a harness that never started sends no handback and its grant cannot be redeemed", async () => {
