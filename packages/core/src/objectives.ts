@@ -2093,11 +2093,12 @@ export class Objectives {
 
   /** Retirement during a heal is provisional until the host has moved the session's references. */
   transferSession(transfer: () => void): void {
+    const previous = this.transferringSession
     this.transferringSession = true
     try {
       transfer()
     } finally {
-      this.transferringSession = false
+      this.transferringSession = previous
     }
   }
 
@@ -2131,15 +2132,16 @@ export class Objectives {
 
   /** runs inside the identity transaction. The host enlists the returned events in its outbox. */
   identityChanged(endpoints: string[], binding?: string): Ctx["events"] {
-    if (!this.reviewsEnabled || !endpoints.length) return []
+    if (this.transferringSession || !this.reviewsEnabled || !endpoints.length) return []
     const revision = this.host.identityRevision?.() ?? 0
     const ctx: Ctx = { caller: { principal: "system", kind: "human", steward: true }, events: [], deliveries: [], inTx: true }
-    if (!this.transferringSession && one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1")) {
-      const below = this.host.descendants?.(endpoints)
+    if (one(this.sql, "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1")) {
+      // The endpoint list covers only the latest revision.
+      const below = this.reconciledRevision === revision - 1 ? this.host.descendants?.(endpoints) : undefined
       this.reconcileRounds(ctx, below ? { endpoints: [...endpoints, ...below], binding } : undefined)
     }
     this.checkIdentityRevision(revision)
-    if (this.reconciledRevision === revision - 1) this.reconciledRevision = revision
+    this.reconciledRevision = revision
     return ctx.events
   }
 

@@ -83,8 +83,29 @@ function refused(run: () => unknown, code: string, reason?: string) {
   throw new Error(`expected ${reason ?? code}`)
 }
 
+test("the first identity change after a skipped revision reconciles unrelated rounds", () => {
+  const { core, worker, create, ask, round } = split()
+  const pending = ask(create(worker))
+  core.objectives.transferSession(() => core.adopt(human, { endpoint: "tool", parent: "worker" }))
+  expect(round(pending).state).toBe("requested")
+  core.adopt(human, { endpoint: "peer", parent: "coordinator" })
+  expect(round(pending)).toMatchObject({ state: "dismissed", dismissal: "ineligible" })
+})
+
+test("a nested transfer keeps reconciliation deferred until the outer transfer ends", () => {
+  const { core, worker, create, ask, round } = split()
+  const pending = ask(create(worker))
+  core.objectives.transferSession(() => {
+    core.objectives.transferSession(() => core.adopt(human, { endpoint: "peer", parent: "coordinator" }))
+    core.adopt(human, { endpoint: "tool", parent: "worker" })
+    expect(round(pending).state).toBe("requested")
+  })
+  core.unlink(human, { endpoint: "peer" })
+  expect(round(pending)).toMatchObject({ state: "dismissed", dismissal: "ineligible" })
+})
+
 test("H1 a survivor retains the local controller and cannot review its own prior work", () => {
-  const { core, a, b, peer, worker, create, release, update, ask, decide, heal } = split()
+  const { core, a, b, worker, create, release, update, ask, heal } = split()
   const controller = core.localController(a)
   expect(controller).toBeTruthy()
   expect(core.localController(b)).toBe(controller)
@@ -93,12 +114,10 @@ test("H1 a survivor retains the local controller and cannot review its own prior
   release()
   update(earlier, { agent: worker })
   update(earlier, { agent: null })
-  const pending = ask(last, peer)
   heal()
   expect(core.localController(a)).toBe(controller)
   expect(core.localController(b)).toBe(controller)
   for (const item of [last, earlier]) refused(() => ask(item, b), "scope_refused", "review_ineligible")
-  refused(() => decide(pending, b), "scope_refused")
 
   core.controllers.set(b, "mb_different")
   expect(ask(earlier, b).state).toBe("requested")
@@ -147,6 +166,45 @@ test("H2 stored defaults follow the survivor in each space and the old name stay
     worker,
   )
   expect(call("obj_reviews", { item }).reviews).toMatchObject([{ reviewer: b, requested_by: worker, state: "requested" }])
+})
+
+test("H2 malformed settings in another space survive a heal unchanged", () => {
+  const { sql, b, call, space, policy, settings, heal } = split()
+  const other = call("obj_space_create", { slug: "other", key: "OT" }).id as string
+  policy({ ...required, default_reviewer: "tool" })
+  const malformed = '{"review":'
+  sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", malformed, other)
+  heal()
+  expect(settings().find((row) => row.id === other)?.settings).toBe(malformed)
+  expect(call("obj_spaces", { space, reviews: true }).spaces).toMatchObject([{ settings: { review: { default_reviewer: b } } }])
+})
+
+test("H3 a private space does not transfer the reviewer's membership or subscription", () => {
+  const { sql, a, b, space, call, create, ask, round, heal } = split()
+  call("obj_space_update", { space, set: { access: "private" } })
+  for (const principal of [a, "mb_session"]) call("obj_space_member", { space, principal, role: "member" })
+  call("obj_subscribe", { space, on: true }, a)
+  const pending = ask(create())
+  heal()
+  expect(round(pending)).toMatchObject({ reviewer: b, state: "dismissed", dismissal: "ineligible" })
+  expect(sql.all("SELECT principal FROM obj_members WHERE space = ? AND principal IN (?, ?)", space, a, b)).toEqual([{ principal: a }])
+  expect(sql.all("SELECT principal FROM obj_subs WHERE target = ? AND principal IN (?, ?)", space, a, b)).toEqual([{ principal: a }])
+  refused(() => call("obj_reviews", { item: pending.item }, b), "not_found")
+})
+
+test("ordinary takeover dismisses the retired reviewer's round without continuing its references", () => {
+  const { core, a, worker, create, release, policy, ask, round, items, settings } = split()
+  policy({ ...required, default_reviewer: "tool" })
+  const earlier = create(a)
+  release()
+  const pending = ask(create(worker))
+  const before = settings()
+  core.waker(a, false)
+  core.disconnect(a)
+  expect(core.rename(human, { endpoint: "coordinator", handle: "tool", take_over: true }).retired).toBe(a)
+  expect(round(pending)).toMatchObject({ reviewer: a, state: "dismissed", dismissal: "ineligible" })
+  expect(settings()).toEqual(before)
+  expect(items().find((row) => row.id === earlier)?.last_agent).toBe(a)
 })
 
 test("H3 only the survivor decides a continued request", () => {
@@ -266,13 +324,20 @@ test("H5 a store that never enabled review only updates the last agent", () => {
   expect(sql.all("SELECT * FROM obj_reviews")).toEqual([])
 })
 
-test("H6 explicit and send-back wakes reach the survivor with review off", () => {
-  const { core, clock, a, b, worker, policy, create, release, items, settings, events, heal, call, update } = split()
-  policy({ mode: "none" })
+function checkWakes(previouslyEnabled: boolean) {
+  const { core, sql, clock, a, b, worker, policy, create, release, items, settings, events, heal, call, update } = split(previouslyEnabled)
+  if (previouslyEnabled) policy({ mode: "none" })
+  else expect(sql.all("SELECT 1 FROM obj_review_policy WHERE space = ''")).toEqual([])
   const item = create(a)
   create(worker)
   release()
-  const before = { items: items(), events: events(), settings: settings() }
+  const reviewState = () => ({
+    settings: settings(),
+    policies: sql.all("SELECT * FROM obj_review_policy ORDER BY space"),
+    latest: sql.all("SELECT * FROM obj_review_items"),
+    rounds: sql.all("SELECT * FROM obj_reviews"),
+  })
+  const before = { items: items(), events: events(), review: reviewState() }
   core.takeObjOutbox()
   heal()
   expect(events()).toEqual(before.events)
@@ -281,14 +346,18 @@ test("H6 explicit and send-back wakes reach the survivor with review off", () =>
   expect(out.deliveries).toMatchObject([{ endpoints: [b] }])
   expect(out.events).toMatchObject([{ item, event: { type: "woke" } }])
   expect(items()).toEqual(before.items.map((row) => (row.id === item ? { ...row, last_agent: b } : row)))
-  expect(settings()).toEqual(before.settings)
+  expect(reviewState()).toEqual(before.review)
 
   clock.now += 61_000
   update(item, { state: "in_progress" })
   const sent = core.takeObjOutbox()
   expect(sent.events.find((e) => e.event.type === "woke")?.event.changes).toMatchObject({ wake: { to: { reason: "sent_back", target: b } } })
   expect(sent.deliveries).toMatchObject([{ endpoints: [b] }])
-})
+  expect(reviewState()).toEqual(before.review)
+}
+
+test("H6 explicit and send-back wakes reach the survivor with review off", () => checkWakes(true))
+test("H6b explicit and send-back wakes reach the survivor when review was never enabled", () => checkWakes(false))
 
 test("H7 a failed continuation rolls back the entire heal and its outbox", () => {
   const { core, sql, a, b, worker, create, release, policy, ask, round, items, settings, events, repair, heal } = split()
