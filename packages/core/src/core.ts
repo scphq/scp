@@ -559,6 +559,8 @@ interface ProviderGrant extends ProviderBinding {
   mapping?: NonNullable<EndpointView["objective"]>
 }
 
+const HOST_SEND_JSON = "CASE WHEN json_valid(value) THEN value END"
+
 interface ProviderSend {
   target: string
   home: string
@@ -2757,7 +2759,7 @@ export class RelayCore {
            SELECT worker AS id FROM obj_bridge_grants
            UNION ALL SELECT issuer FROM grants WHERE (obj_bridge IS NOT NULL OR obj_provider IS NOT NULL)
              AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ?
-           UNION ALL SELECT json_extract(spend, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
+           UNION ALL SELECT json_extract(CASE WHEN json_valid(spend) THEN spend END, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
          ) WHERE id IN (?, ?) LIMIT 1`,
         now,
         ...ids,
@@ -2774,7 +2776,7 @@ export class RelayCore {
     )
     if (
       tables.has("obj_host_sends") &&
-      one(this.sql, `SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_valid(value) AND json_extract(value, '$.expires') > ? LIMIT 1`, ...ids, now)
+      one(this.sql, `SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_extract(${HOST_SEND_JSON}, '$.expires') > ? LIMIT 1`, ...ids, now)
     )
       return true
     if (
@@ -2797,7 +2799,7 @@ export class RelayCore {
         this.sql,
         `SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
          WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-           AND json_valid(s.value) AND json_extract(s.value, '$.to') IN (?, ?) LIMIT 1`,
+           AND json_extract(CASE WHEN json_valid(s.value) THEN s.value END, '$.to') IN (?, ?) LIMIT 1`,
         ...ids,
       )
     )
@@ -2807,8 +2809,9 @@ export class RelayCore {
       tables.has("obj_host_jobs") &&
       !!one(
         this.sql,
-        `WITH pair(tool, hook) AS (VALUES (?, ?))
-         SELECT 1 FROM pair, obj_host_jobs WHERE json_valid(payload) AND (
+        `WITH pair(tool, hook) AS (VALUES (?, ?)),
+         jobs AS (SELECT kind, CASE WHEN json_valid(payload) THEN payload END AS payload FROM obj_host_jobs)
+         SELECT 1 FROM pair, jobs WHERE (
            (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
            OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
            OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))
@@ -9583,9 +9586,10 @@ export class RelayCore {
       if (value.state === "planned")
         this.tx(() => {
           const expired = this.sql.all<{ job: number | null }>(
-            `DELETE FROM obj_host_sends WHERE json_extract(value,'$.home') = ? AND json_extract(value,'$.expires') <= ?
-             AND NOT (json_extract(value,'$.state') = 'forget' AND json_extract(value,'$.job') IS NOT NULL AND json_extract(value,'$.target') != ?)
-             RETURNING json_extract(value,'$.job') AS job`,
+            `DELETE FROM obj_host_sends WHERE json_extract(${HOST_SEND_JSON},'$.home') = ? AND json_extract(${HOST_SEND_JSON},'$.expires') <= ?
+             AND NOT (json_extract(${HOST_SEND_JSON},'$.state') = 'forget' AND json_extract(${HOST_SEND_JSON},'$.job') IS NOT NULL
+               AND json_extract(${HOST_SEND_JSON},'$.target') != ?)
+             RETURNING json_extract(${HOST_SEND_JSON},'$.job') AS job`,
             value.home,
             value.expires - LIMITS.idempotencyS * 1000,
             value.target,
@@ -9620,7 +9624,8 @@ export class RelayCore {
         const job = one(
           this.sql,
           `DELETE FROM obj_host_jobs WHERE id = ? AND kind = 'provider_idem_store'
-           AND json_extract(payload,'$.expected_op') = ? AND json_type(payload,'$.result') = 'null' RETURNING id`,
+           AND json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.expected_op') = ?
+           AND json_type(CASE WHEN json_valid(payload) THEN payload END,'$.result') = 'null' RETURNING id`,
           id,
           op,
         )
@@ -9639,13 +9644,24 @@ export class RelayCore {
   /** drops the queued host calls of `kind` for one caller's `client_id` key, which a newer call for that key replaces */
   objJobDrop(kind: string, caller: string, key: string): void {
     this.objHostTable()
-    this.sql.all(`DELETE FROM obj_host_jobs WHERE kind = ? AND json_extract(payload, '$.caller') = ? AND json_extract(payload, '$.key') = ?`, kind, caller, key)
+    this.sql.all(
+      `DELETE FROM obj_host_jobs WHERE kind = ?
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.caller') = ?
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.key') = ?`,
+      kind,
+      caller,
+      key,
+    )
   }
 
   /** whether an ask's `obj_ask_sent` waits for a retry: its answer goes to the provider only after it */
   objAskRegistering(message: string): boolean {
     this.objHostTable()
-    return !!one(this.sql, `SELECT 1 FROM obj_host_jobs WHERE kind = 'obj_ask_sent' AND json_extract(payload, '$.message') = ?`, message)
+    return !!one(
+      this.sql,
+      `SELECT 1 FROM obj_host_jobs WHERE kind = 'obj_ask_sent' AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.message') = ?`,
+      message,
+    )
   }
 
   /** whether a queued host call is still queued, not dropped by a newer one */
@@ -9661,18 +9677,20 @@ export class RelayCore {
     // A known binding change makes the forget deadline take precedence over retry backoff.
     const binding = this.objExternal?.binding?.()
     const legacy = this.objExternal?.binding && !binding
+    const job = "CASE WHEN json_valid(j.payload) THEN j.payload END"
+    const earlier = "CASE WHEN json_valid(e.payload) THEN e.payload END"
     return this.sql
       .all<{ id: number; kind: string; payload: string; attempts: number }>(
         `SELECT id, kind, payload, attempts FROM obj_host_jobs j
-         WHERE (next_at <= ? OR (kind = 'provider_grant_map' AND json_extract(payload,'$.mapping') IS NULL AND json_extract(payload,'$.expires') <= ?)
-           OR (kind = 'provider_idem_store' AND json_type(payload,'$.result') = 'null'
-             AND (? OR json_extract(payload,'$.target') != ? OR json_extract(payload,'$.home') != ?)
-             AND EXISTS (SELECT 1 FROM obj_host_sends WHERE caller = json_extract(j.payload,'$.caller') AND key = json_extract(j.payload,'$.key')
-               AND json_extract(value,'$.job') = j.id AND json_extract(value,'$.expires') <= ?)))
+         WHERE (next_at <= ? OR (kind = 'provider_grant_map' AND json_extract(${job},'$.mapping') IS NULL AND json_extract(${job},'$.expires') <= ?)
+           OR (kind = 'provider_idem_store' AND json_type(${job},'$.result') = 'null'
+             AND (? OR json_extract(${job},'$.target') != ? OR json_extract(${job},'$.home') != ?)
+             AND EXISTS (SELECT 1 FROM obj_host_sends WHERE caller = json_extract(${job},'$.caller') AND key = json_extract(${job},'$.key')
+               AND json_extract(${HOST_SEND_JSON},'$.job') = j.id AND json_extract(${HOST_SEND_JSON},'$.expires') <= ?)))
          AND (kind != 'provider_grant_map' OR NOT EXISTS (
            SELECT 1 FROM obj_host_jobs e WHERE e.kind = j.kind AND e.id < j.id
-             AND json_extract(e.payload,'$.target') = json_extract(j.payload,'$.target')
-             AND json_extract(e.payload,'$.endpoint') = json_extract(j.payload,'$.endpoint')))
+             AND json_extract(${earlier},'$.target') = json_extract(${job},'$.target')
+             AND json_extract(${earlier},'$.endpoint') = json_extract(${job},'$.endpoint')))
          ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?`,
         now,
         now,
@@ -9682,7 +9700,15 @@ export class RelayCore {
         now,
         limit,
       )
-      .map((r) => ({ ...r, payload: JSON.parse(r.payload) as unknown }))
+      .flatMap((r) => {
+        try {
+          return [{ ...r, payload: JSON.parse(r.payload) as unknown }]
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error
+          this.objJobDone(r.id, false, r.attempts)
+          return []
+        }
+      })
   }
 
   objJobDone(id: number, retry: boolean, attempts: number, baseMs = 30_000): void {
@@ -10103,7 +10129,8 @@ export class RelayCore {
             this.objJobAdd("provider_grant_map", job, 0)
             this.sql.all(
               `UPDATE obj_host_jobs SET next_at = 0 WHERE kind = 'provider_grant_map'
-              AND json_extract(payload,'$.endpoint') = ? AND json_extract(payload,'$.mapping') IS NOT NULL`,
+              AND json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.endpoint') = ?
+              AND json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.mapping') IS NOT NULL`,
               endpoint,
             )
             this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = NULL, obj_provider = ? WHERE id = ?`, JSON.stringify({ op_id }), endpoint)
