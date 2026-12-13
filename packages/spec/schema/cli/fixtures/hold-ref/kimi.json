@@ -4,7 +4,8 @@
   "cwd": "/Users/dev/src/app",
   "argv": [
     "/opt/homebrew/bin/kimi",
-    "--auto",
+    "-m",
+    "opus",
     "-S",
     "session_643cfec7-fc73-4d4f-bab7-21a73ea4bdd5",
     "-p"

@@ -41,6 +41,7 @@ struct Spec {
     bin: &'static str,
     refused: &'static [&'static str],
     prompt: &'static [&'static str],
+    /// in pairs of aliases
     ids: &'static [&'static str],
     /// the valued flags only a turn that opens the conversation takes
     opens: &'static [&'static str],
@@ -75,10 +76,15 @@ const GROK: Spec = Spec {
 
 const KIMI: Spec = Spec {
     bin: "SCP_KIMI_BIN",
-    refused: &["-c", "--continue"],
+    refused: &["-c", "--continue", "-C"],
     prompt: &["-p", "--prompt"],
     ids: &["-S", "--session", "-r", "--resume"],
-    opens: &["--agent", "--agent-file"],
+    opens: &[
+        "--agent",
+        "--agent-file",
+        "--environment",
+        "--environment-cwd",
+    ],
     resume: "-S",
 };
 
@@ -234,7 +240,7 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
                 .as_deref()
                 .is_none_or(|id| id.is_empty() || id.starts_with('-'))
         {
-            return Err(refusal(word, valued));
+            return Err(refusal(word, &format!("{valued} without an id")));
         }
         let Some(value) = value else {
             return Err(usage(format!("{CLI_NAME} {word} {valued} takes a value")));
@@ -266,7 +272,11 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
     parsed.env = clean;
     parsed.base = base;
     if harness != Harness::Grok {
-        let id = ids.last().map(|(_, value)| value.clone());
+        // as kimi reads them: its --session ahead of its --resume, the last given of each
+        let id = spec.ids.chunks(2).find_map(|pair| {
+            let given = ids.iter().rev().find(|(flag, _)| pair.contains(flag));
+            given.map(|(_, value)| value.clone())
+        });
         if let (Some(_), Some(flag)) = (&id, opens.first()) {
             return Err(usage(format!(
                 "{CLI_NAME} {word}: {flag} does not go with a session to resume: it keeps the agent it started with"
@@ -778,9 +788,27 @@ mod tests {
                 w(&["--auto", "-S", "s9", "-p", "go"])
             );
         }
+        for (args, id) in [
+            (w(&["-S", "a", "--session", "b"]), "b"),
+            (w(&["-S", "a", "--resume=b", "-r", "c"]), "a"),
+            (w(&["-r", "b", "--resume", "c"]), "c"),
+        ] {
+            let given = resume_launch(Harness::Kimi, &args, &env).unwrap();
+            assert_eq!(given.id.as_deref(), Some(id));
+        }
+        for args in [
+            w(&["--continue"]),
+            w(&["-S", "-p", "hi"]),
+            w(&["--resume="]),
+        ] {
+            assert!(matches!(
+                resume_launch(Harness::Kimi, &args, &env),
+                Err(Fail::Usage(message)) if message.contains("run plain kimi")
+            ));
+        }
         assert!(matches!(
-            resume_launch(Harness::Kimi, &w(&["--continue"]), &env),
-            Err(Fail::Usage(message)) if message.contains("run plain kimi")
+            resume_launch(Harness::Kimi, &w(&["-S", "a", "--agent", "rev"]), &env),
+            Err(Fail::Usage(message)) if message.contains("does not go with a session to resume")
         ));
     }
 

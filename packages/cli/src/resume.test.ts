@@ -50,8 +50,12 @@ test("swarm kimi: a new session takes its agent on the turn that opens it, and a
   }
   expect(resumeLaunch("kimi", ["-S", "a", "--session", "b"], {}).id).toBe("b")
   expect(resumeLaunch("kimi", ["--resume=b", "-S", "a", "-S", "c"], {}).id).toBe("c")
-  for (const args of [["-c"], ["--continue"], ["-S"], ["-S", "-p", "hi"], ["--session="], ["-r", "--auto"]])
+  expect(resumeLaunch("kimi", ["-S", "a", "--resume=b", "-r", "c"], {}).id).toBe("a")
+  expect(resumeLaunch("kimi", ["-r", "b", "--resume", "c"], {}).id).toBe("c")
+  expect(resumeLaunch("kimi", ["--environment", "e", "--environment-cwd=/w", "-m", "m"], {}).opening).toEqual(["--environment", "e", "--environment-cwd", "/w"])
+  for (const args of [["-c"], ["--continue"], ["-C"], ["-S"], ["-S", "-p", "hi"], ["--session="], ["-r", "--auto"]])
     expect(() => resumeLaunch("kimi", args, {})).toThrow("run plain kimi")
+  expect(() => resumeLaunch("kimi", ["-S", "-p", "hi"], {})).toThrow("-S without an id is not supported")
   expect(() => resumeLaunch("kimi", ["--agent", "rev", "-S", "s9", "-p", "hi"], {})).toThrow("--agent does not go with a session to resume")
   expect(() => resumeLaunch("kimi", ["--prompt"], {})).toThrow("--prompt takes a value")
 })

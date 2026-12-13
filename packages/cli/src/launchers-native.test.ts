@@ -762,8 +762,10 @@ describe.skipIf(!swarmBinary || !node)("swarm agy, swarm grok and swarm kimi: th
       each("kimi", [
         [["-c"]],
         [["--continue=x"]],
+        [["-C"]],
         [["--prompt"]],
         [["-S"]],
+        [["-r", "s2", "--environment", "e"]],
         [["-S", "-p", "hi"]],
         [["--resume="]],
         [["-S", "s1", "--agent", "rev", "-p", "hi"]],

@@ -55,6 +55,7 @@ pub fn resumable(command: &[String]) -> Option<&'static str> {
 struct ResumeSpec {
     refused: &'static [&'static str],
     prompt: &'static [&'static str],
+    /// in pairs of aliases
     ids: &'static [&'static str],
     /// the valued flags only a turn that opens the conversation takes
     opens: &'static [&'static str],
@@ -82,10 +83,15 @@ const GROK: ResumeSpec = ResumeSpec {
 };
 
 const KIMI: ResumeSpec = ResumeSpec {
-    refused: &["-c", "--continue"],
+    refused: &["-c", "--continue", "-C"],
     prompt: &["-p", "--prompt"],
     ids: &["-S", "--session", "-r", "--resume"],
-    opens: &["--agent", "--agent-file"],
+    opens: &[
+        "--agent",
+        "--agent-file",
+        "--environment",
+        "--environment-cwd",
+    ],
 };
 
 /// a headless agy, grok or kimi command as its launcher reads its arguments
@@ -170,7 +176,11 @@ pub fn resume_words(
     }
     let id_of = |flag: &str| ids.iter().find(|(f, _)| *f == flag).map(|(_, v)| v.clone());
     if harness != "grok" {
-        let id = ids.last().map(|(_, value)| value.clone());
+        // as kimi reads them: its --session ahead of its --resume, the last given of each
+        let id = spec.ids.chunks(2).find_map(|pair| {
+            let given = ids.iter().rev().find(|(flag, _)| pair.contains(flag));
+            given.map(|(_, value)| value.clone())
+        });
         return (id.is_none() || !opened).then(|| ResumeWords {
             first: prompt.then(|| rest.to_vec()),
             base,
