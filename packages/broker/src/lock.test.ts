@@ -43,11 +43,12 @@ describe("broker lock", () => {
     const path = lockPath()
     const child: ChildProcess = spawn("sleep", ["30"], { stdio: "ignore" })
     cleanups.push(() => void child.kill())
-    writeFileSync(path, `${child.pid}:${now()}`)
+    const content = `${child.pid}:${now()}`
+    writeFileSync(path, content)
     expect(brokerLockHeld(path)).toBe(true)
     expect(() => takeBrokerLock(path)).toThrow(BrokerRunning)
     expect(() => takeBrokerLock(path)).toThrow(`a relay broker already runs (pid ${child.pid})`)
-    expect(readFileSync(path, "utf8")).toBe(`${child.pid}:${now()}`)
+    expect(readFileSync(path, "utf8")).toBe(content)
   })
 
   test("a lock taken before this boot is stale even when its pid runs again", () => {
