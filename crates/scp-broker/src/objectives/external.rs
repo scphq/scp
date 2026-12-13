@@ -118,7 +118,7 @@ impl HostJob {
     }
 }
 
-struct Attempt {
+pub(super) struct Attempt {
     active: Shared<Vec<Arc<HostJob>>>,
     job: Arc<HostJob>,
 }
@@ -337,7 +337,7 @@ impl External {
         Ok(())
     }
 
-    fn attempt(&self, method: &'static str, payload: Value) -> Attempt {
+    pub(super) fn attempt(&self, method: &'static str, payload: Value) -> Attempt {
         let job = Arc::new(HostJob { method, payload });
         locked(&self.attempts).push(job.clone());
         Attempt {
@@ -1314,6 +1314,12 @@ mod tests {
             }
             self.entered.notify_one();
             self.resume.notified().await;
+            if method == "obj_ask" {
+                return Ok(json!({"send":{
+                    "to":"a", "address":"local/tool", "comment":"cmt_1",
+                    "text":"question", "thread":"ask:1"
+                }}));
+            }
             if params.get("message") == Some(&json!("msg_retry")) {
                 return Err(scp_core::protocol::RelayError::new(
                     ErrorCode::Unavailable,
@@ -1393,6 +1399,40 @@ mod tests {
         assert_eq!(send.await.expect("sent")["id"], "b");
         drop(shared);
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn provider_ask_binds_the_tool_before_the_send_takes_the_core() {
+        let keyed = Map::from_iter([("client_id".to_owned(), json!("key"))]);
+        for params in [Map::new(), keyed] {
+            let (dir, shared, external, gate) = fixture().await;
+            let conn = shared.lock().await.state.connect();
+            let mut send = Box::pin(provider_call(
+                &shared,
+                conn,
+                external,
+                Some(Actor::Human { tty: true }),
+                "obj_ask",
+                &params,
+                params.clone(),
+                0.0,
+            ));
+            tokio::select! {
+                _ = gate.entered.notified() => {},
+                result = &mut send => panic!("ask ended before dispatch: {result:?}"),
+            }
+            let core = shared.lock().await;
+            assert!(!core.obj_host_bound("a", "b").await.unwrap());
+            gate.resume.notify_one();
+            assert!(futures_util::poll!(&mut send).is_pending());
+            assert!(core.obj_host_bound("a", "b").await.unwrap());
+            assert!(!core.obj_host_bound("b", "a").await.unwrap());
+            drop(send);
+            assert!(!core.obj_host_bound("a", "b").await.unwrap());
+            drop(core);
+            drop(shared);
+            tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+        }
     }
 
     #[tokio::test]

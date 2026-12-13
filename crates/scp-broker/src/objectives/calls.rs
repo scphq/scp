@@ -962,7 +962,23 @@ async fn send(
     sink: &Sink,
 ) -> Result<Value, RpcError> {
     let client_id = params.get("client_id");
-    if result.get("duplicate").is_some_and(truthy) {
+    let duplicate = result.get("duplicate").is_some_and(truthy);
+    // Both the generation write and the judge can wait without holding the core.
+    let ask = match (sink, method, result["send"]["to"].as_str()) {
+        (Sink::Provider(external), "obj_ask", Some(to)) if !duplicate => {
+            Some(external.attempt("obj_ask_sent", json!({"to": to})))
+        }
+        _ => None,
+    };
+    if let Sink::Provider(_) = sink {
+        if let Some(Value::String(key)) = client_id {
+            shared.lock().await.obj_idem_gen(caller, key, true).await?;
+        }
+        if !result.is_object() {
+            return Ok(result);
+        }
+    }
+    if duplicate {
         let cached = without(&result, &["duplicate", "send"]);
         let (Sink::Provider(_), Some(Value::String(key))) = (sink, client_id) else {
             return Ok(cached);
@@ -1071,6 +1087,8 @@ async fn send(
                 judged_send_held(shared, conn, body).await
             }
         };
+        // A successful send holds the core through registration.
+        drop(ask);
         let sent = match sent {
             Ok((sent, guard)) if !sent["held"].is_object() => {
                 register_delay().await;
@@ -1224,16 +1242,7 @@ pub(super) async fn provider_call(
         .call(&pcaller, method, local.clone())
         .await
     {
-        Ok(out) => {
-            if let Some(key) = &key {
-                shared
-                    .lock()
-                    .await
-                    .obj_idem_gen(&principal, key, true)
-                    .await?;
-            }
-            out
-        }
+        Ok(out) => out,
         Err(error) => {
             if let Some(key) = &key {
                 let core = shared.lock().await;
@@ -1250,7 +1259,7 @@ pub(super) async fn provider_call(
             return Err(rpc(error));
         }
     };
-    if (method == "obj_ask" || method == "obj_chat_send") && out.is_object() {
+    if method == "obj_ask" || method == "obj_chat_send" {
         out = send(
             shared,
             conn,

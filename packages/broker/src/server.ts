@@ -2166,7 +2166,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     } else {
       try {
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
-        const sent = await send({ to: spec.address, body: spec.text, thread: spec.thread, kind: "request" })
+        const attempt = objProvider && spec.to ? { method: "obj_ask_sent", payload: { to: spec.to } } : null
+        if (attempt) objAttempts.add(attempt)
+        let sent: SendResult
+        try {
+          sent = await send({ to: spec.address, body: spec.text, thread: spec.thread, kind: "request" })
+        } finally {
+          if (attempt) objAttempts.delete(attempt)
+        }
         if (sent.held) {
           core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ comment: spec.comment, to: spec.to, via: spec.via ?? null, obj: spec.obj ?? null }))
           await sink.askSent(spec.comment!, { error: "held" })

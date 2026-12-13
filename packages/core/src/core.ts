@@ -2737,8 +2737,14 @@ export class RelayCore {
       if (row.obj_spend != null) return true
       if (!row.obj_provider) continue
       // A pending operation has no holder. A confirmed binding outlives its item.
-      const binding = JSON.parse(row.obj_provider) as { op_id?: string; holder?: string }
-      if (row.objective != null || (binding.op_id && !binding.holder)) return true
+      if (row.objective != null) return true
+      let binding: { op_id?: string; holder?: string } | null
+      try {
+        binding = JSON.parse(row.obj_provider)
+      } catch {
+        continue
+      }
+      if (typeof binding?.op_id === "string" && binding.op_id && !binding.holder) return true
     }
     const ids = [tool.id, hook.id]
     if (this.objExternal?.busy?.(tool.id, hook.id)) return true

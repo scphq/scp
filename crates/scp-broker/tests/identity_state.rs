@@ -2,17 +2,29 @@ use scp_broker::{
     core::Core,
     paths::Paths,
     proto::Limits,
-    store::{SqlValue, sqlite::SqliteStore},
+    store::{SqlValue, Storage, schema::migrate, sqlite::SqliteStore},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 async fn fixture() -> (Core, std::path::PathBuf) {
+    fixture_with_schema(None).await
+}
+
+async fn fixture_with_schema(setup: Option<&str>) -> (Core, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("scp-identity-{:032x}", rand::random::<u128>()));
     tokio::fs::create_dir(&dir)
         .await
         .expect("temporary directory");
     let paths = Paths::new(dir.clone());
+    if let Some(setup) = setup {
+        let store = SqliteStore::open(&paths.database).expect("seed store");
+        migrate(&store, scp_broker::core::now_ms())
+            .await
+            .expect("base schema");
+        store.all(setup, &[]).await.expect("shared schema");
+        store.close().await.expect("close seed store");
+    }
     let core = Core::new(
         Arc::new(SqliteStore::open(&paths.database).expect("store")),
         Limits::default(),
@@ -2810,9 +2822,8 @@ async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled()
             "DELETE FROM obj_host_state",
         ),
     ] {
-        let (mut core, dir) = fixture().await;
+        let (mut core, dir) = fixture_with_schema(Some(setup)).await;
         let token = seed_split(&core).await;
-        core.store.all(setup, &[]).await.expect("shared schema");
         core.store.all(pending, &[]).await.expect("shared binding");
         let tool = assert_host_split(&mut core, &token).await;
         core.store.all(settled, &[]).await.expect("settle binding");

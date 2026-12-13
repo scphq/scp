@@ -553,7 +553,7 @@ test("a keyed provider send keeps either caller split through replay and release
   }
 })
 
-async function waitingProvider(method: "provider_send" | "obj_grant_map" | "obj_ask_sent" | "syncPrincipals", loseAnswer = false) {
+async function waitingProvider(method: "provider_send" | "obj_grant_map" | "obj_ask" | "obj_ask_sent" | "syncPrincipals", loseAnswer = false) {
   const dir = mkdtempSync(join(tmpdir(), "scp-send-"))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const entered = Promise.withResolvers<string>()
@@ -619,7 +619,7 @@ async function waitingProvider(method: "provider_send" | "obj_grant_map" | "obj_
     expect(await repair()).toMatchObject({ id: a })
     resume.resolve()
   }
-  return { core: broker.core, a, b, tool, check, home, clock, repair, callers, entered, resume, connect }
+  return { core: broker.core, judge: broker.judge, a, b, tool, check, home, clock, repair, callers, entered, resume, connect }
 }
 
 test("repair waits for a new plan when the provider key expires during the call", async () => {
@@ -689,6 +689,25 @@ test("an unavailable legacy mapping keeps its granter split through handoff to t
   expect(job).toMatchObject({ kind: "obj_grant_map", attempts: 0, payload: { granter: a, endpoint: worker, client_id: `grant:${worker}` } })
   core.objJobDone(job!.id, false, 0)
   expect(await repair()).toMatchObject({ id: b })
+})
+
+test("a provider ask keeps its target split while the send waits for the judge", async () => {
+  for (const fail of [false, true]) {
+    const { judge, a, b, check, connect, repair, entered, resume } = await waitingProvider("obj_ask")
+    const send = judge.send.bind(judge)
+    judge.send = async (...args) => {
+      entered.resolve(a)
+      await resume.promise
+      if (fail) throw new RelayError("unavailable", "send failed")
+      return send(...args)
+    }
+    const asker = await connect()
+    await asker.hello({ human: true, tty: true })
+    const response = asker.request("obj_ask", { item: "W-1", text: "question" })
+    await check()
+    expect(await response).toMatchObject(fail ? { message: null, error: "unavailable" } : { message: expect.any(String) })
+    expect(await repair()).toMatchObject({ id: b })
+  }
 })
 
 test("a provider ask registration keeps its target split during the first attempt", async () => {
@@ -818,6 +837,14 @@ function providerWorker(side: "a" | "b") {
   expect(job.endpoint).toBe(pair[side])
   return { pair, lead, id, job }
 }
+
+test("a malformed provider binding does not block repair", () => {
+  for (const value of ["{", "null", '{"op_id":42}']) {
+    const { sql, a, b, repair } = split()
+    sql.all("UPDATE endpoints SET obj_provider = ? WHERE id IN (?, ?)", value, a, b)
+    expect(repair().merge?.survivor).toBe(b)
+  }
+})
 
 test("a provider binding keeps either worker split only until the mapped item closes", () => {
   for (const side of ["a", "b"] as const) {
