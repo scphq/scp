@@ -181,9 +181,10 @@ impl Core {
         let Some(policy) = self.judge.policy.clone().filter(|p| p["mode"] != "off") else {
             return self.send_message(endpoint, params, origin).await;
         };
+        let decided = origin.decision.is_some() || origin.choice.is_some();
         let Some(body) = params.get("body").and_then(Value::as_str).filter(|s| {
             crate::messages::body_cap(&self.limits).is_none_or(|cap| s.len() as u64 <= cap)
-                && find_secret(s).is_none()
+                && (decided || find_secret(s).is_none())
         }) else {
             return self.send_message(endpoint, params, origin).await;
         };
@@ -280,7 +281,6 @@ impl Core {
         }
         let mut detail = about(params, judge_detail(&verdict, body, &groups));
         // shortcut: a decision or choice the judge would hold or redact is refused instead; upgrade to reviewable holds that show and purge the decision
-        let decided = origin.decision.is_some() || origin.choice.is_some();
         match if decided && verdict.verdict != "pass" {
             "refuse"
         } else {
@@ -310,6 +310,9 @@ impl Core {
                 let now = now_ms();
                 let mut stored_params = params.clone();
                 stored_params.entry("client_id").or_insert(json!(id));
+                // a hold never keeps a decision or choice: only decided hands them on, and the judge refuses those it would hold
+                stored_params.remove("decision");
+                stored_params.remove("choice");
                 let mut stored_verdict =
                     serde_json::to_value(&verdict).map_err(|_| RpcError::internal())?;
                 stored_verdict["boundary"] = detail["boundary"].clone();

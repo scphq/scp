@@ -371,14 +371,28 @@ async fn a_decision_the_model_would_redact_or_a_failed_judgement_would_hold_is_r
 }
 
 #[tokio::test]
-async fn a_hold_kept_from_before_decisions_releases_without_their_members() {
+async fn a_hold_never_stores_a_decision_or_choice_and_one_kept_from_before_decisions_releases_without_them()
+ {
     let mut test = TestCore::new().await;
     enable(&mut test).await;
-    let held = hold(&mut test, json!({})).await;
+    let raw = json!({"decision": {"title": "Pick", "options": [{"id": "x", "label": "X"}]}, "choice": "x"});
+    let held = hold(&mut test, raw).await;
     let id = held["held"]["hold_id"]
         .as_str()
         .expect("hold id")
         .to_owned();
+    let kept = test
+        .store
+        .all(
+            "SELECT json_type(params, '$.decision') AS d, json_type(params, '$.choice') AS c FROM judge_holds WHERE id = ?",
+            &[SqlValue::Text(id.clone())],
+        )
+        .await
+        .expect("hold");
+    assert_eq!(
+        (&kept[0]["d"], &kept[0]["c"]),
+        (&SqlValue::Null, &SqlValue::Null)
+    );
     test.store
         .all(
             "UPDATE judge_holds SET params = json_set(params, '$.decision', json(?), '$.choice', 'x')",

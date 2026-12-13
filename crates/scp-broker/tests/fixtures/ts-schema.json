@@ -133,15 +133,15 @@
   },
   {
     "type": "index",
-    "name": "messages_open_decisions",
-    "tbl_name": "messages",
-    "sql": "CREATE INDEX messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL"
-  },
-  {
-    "type": "index",
     "name": "messages_expires",
     "tbl_name": "messages",
     "sql": "CREATE INDEX messages_expires ON messages (expires_at)"
+  },
+  {
+    "type": "index",
+    "name": "messages_open_decisions",
+    "tbl_name": "messages",
+    "sql": "CREATE INDEX messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL"
   },
   {
     "type": "index",
