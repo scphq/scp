@@ -1,4 +1,6 @@
 import { expect } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import hookEnv from "../../../spec/schema/broker/hook-env.json";
 import { waitFor } from "../targets";
 import { harnessKey, hookRpc, lstart } from "./hook";
@@ -54,7 +56,7 @@ async function notified(wire: BrokerWire, method: string, after = 0) {
 }
 
 /** a hook call held open on its own plain observer, as the native hook client makes it, from harness process `pid` started at `start` */
-async function held(broker: BrokerFixture, session = "perm-session", pid = process.pid, start = lstart(process.pid)) {
+async function held(broker: BrokerFixture, session = "perm-session", pid = process.pid, start = lstart(process.pid), input: unknown = INPUT) {
   const wire = await broker.wire();
   await wire.hello({ observe: true });
   const vars: Record<string, string | undefined> = { ...env(broker), CLAUDE_PID: String(pid) };
@@ -63,7 +65,7 @@ async function held(broker: BrokerFixture, session = "perm-session", pid = proce
     "hook",
     {
       args: ARGS,
-      payload: request(broker, session),
+      payload: { ...request(broker, session), tool_input: input },
       cwd: broker.target.home,
       env: Object.fromEntries(hookEnv.flatMap((key) => (vars[key] === undefined ? [] : [[key, vars[key]!]]))),
       origin,
@@ -264,5 +266,192 @@ brokerSuite("broker approvals", (start) => {
     const hook = await held(broker, "next-session", 999992, "other");
     expect(await hook.call).toBe("");
     expect(operator.frames.slice(seen).some((f) => f.method === "prompt")).toBe(false);
+  });
+
+  test("a resume or a wake ticket keeps membership; a resume that is no token is refused", async () => {
+    const tickets = `cat > /dev/null; printf %s "$SCP_WAKE_TICKET" >> "$HOME/tickets"`;
+    const broker = await start({ files: { "config/scp/wakers.json": JSON.stringify({ vm: { command: ["sh", "-c", tickets], timeout_s: 2 } }) } });
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    const refused = await broker.wire();
+    const claim = { handle: "lead", harness: "claude-code", process: "pid:999995:other", session: "env:x", harness_session: "x-session" };
+    for (const resume of [null, 0, false]) {
+      expect(await refusal(refused.request("hello", { protocol: "scp/1", capabilities: ["local_addresses"], resume, claim }, { unchecked: true }))).toBe(
+        "invalid_params",
+      );
+    }
+    await agent.close();
+    const again = await broker.wire();
+    const resumed = await again.hello({
+      resume: agent.hello.token,
+      instance: "mcp-again",
+      harness_session: "perm-session",
+      process: harnessKey(),
+      session: "env:perm",
+    });
+    expect(resumed.endpoint?.id).toBe(agent.id);
+    let seen = operator.frames.length;
+    const first = await held(broker);
+    const one = (await notified(operator, "prompt", seen)).prompt as Prompt;
+    await operator.request("prompt_answer", { id: one.id, choice: "allow" });
+    expect(await first.call).toBe(ALLOW.trimEnd());
+    const peer = await broker.agent("peer");
+    const record = JSON.stringify({ via: "vm", harness: "claude-code", session: "s-42", cwd: "/work", argv: ["claude", "--resume", "s-42"] });
+    await again.request("hibernate", { wake: "vm", ref: record });
+    await again.close();
+    await peer.request("send", { to: "lead", body: "back?" });
+    const path = join(broker.target.home, "tickets");
+    await waitFor(() => existsSync(path) && readFileSync(path, "utf8").length > 0, "revive waker run", 5000);
+    const ticket = readFileSync(path, "utf8");
+    const revived = await broker.agent(
+      "lead",
+      "claude-code",
+      { instance: "mcp-revived" },
+      { process: "pid:999993:conformance", session: "after", harness_session: "after-session", ticket },
+    );
+    expect(revived.id).toBe(agent.id);
+    seen = operator.frames.length;
+    const second = await held(broker, "after-session", 999993, "conformance");
+    const two = (await notified(operator, "prompt", seen)).prompt as Prompt;
+    expect(two.endpoint.id).toBe(agent.id);
+    await operator.request("prompt_answer", { id: two.id, choice: "deny" });
+    expect(await second.call).toBe(DENY.trimEnd());
+    expect(operator.frames.some((f) => f.method === "member_end")).toBe(false);
+  });
+
+  test("another operator's start grant, or a newer tool surface of the session, takes a member out first", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator } = await started(broker);
+    const other = await broker.wire();
+    await other.hello({ operator: true });
+    const grant = await other.request<{ token: string }>("grant", { name: "lead" });
+    const hook = await held(broker);
+    const open = (await notified(operator, "prompt")).prompt as Prompt;
+    const newer = await broker.agent(
+      "lead",
+      "claude-code",
+      { instance: "mcp-newer" },
+      { grant: grant.token, process: harnessKey(), session: "env:perm", harness_session: "perm-session" },
+    );
+    expect(await notified(operator, "member_end")).toEqual({ endpoint: { id: newer.id, address: "local/lead" }, reason: "reclaim" });
+    expect(await notified(operator, "prompt_end")).toEqual({ id: open.id, reason: "withdrawn" });
+    expect(await hook.call).toBe("");
+    expect(await notified(other, "started")).toEqual({ endpoint: { id: newer.id, address: "local/lead" }, approvals: false });
+    expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
+  });
+
+  test("a refused takeover leaves its prompt answerable; a committed one takes the member out", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    const worker = await agent.request<{ token: string }>("grant", { name: "w1" });
+    const w1 = await broker.agent(
+      "w1",
+      "claude-code",
+      { instance: "mcp-w1" },
+      { grant: worker.token, process: harnessKey(), session: "env:w1", harness_session: "w1-session" },
+    );
+    const hook = await held(broker, "w1-session");
+    const open = (await notified(operator, "prompt")).prompt as Prompt;
+    await agent.close();
+    const human = await broker.human();
+    expect(await refusal(human.request("rename", { endpoint: "local/w1", handle: "lead", take_over: true }))).toBe("scope_refused");
+    await operator.request("prompt_answer", { id: open.id, choice: "allow" });
+    expect(await hook.call).toBe(ALLOW.trimEnd());
+    expect(operator.frames.some((f) => f.method === "member_end")).toBe(false);
+    const old = await broker.agent("old");
+    await old.close();
+    await human.request("rename", { endpoint: "local/w1", handle: "old", take_over: true });
+    expect(await notified(operator, "member_end")).toEqual({ endpoint: { id: w1.id, address: "local/old" }, reason: "takeover" });
+  });
+
+  test("a background hand-off of a member's session takes the member out", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    const origin = await broker.hook({ handle: "lead", process: harnessKey(), session: "env:perm", harness_session: "perm-session" });
+    await origin.request("event", { kind: "tool", session_id: "perm-session" });
+    await origin.close();
+    const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`;
+    const fork = { process: key(1), session: key(1), lineage: [key(1)], harness_session: "fork-a", harness_origin: "perm-session", harness_handoff: true };
+    const first = await broker.hook({ handle: "app", ...fork });
+    await Bun.sleep(5);
+    const moved = await broker.hook({ handle: "app", ...fork });
+    expect(moved.hello.endpoint).toMatchObject({ id: first.hello.endpoint?.id, address: "local/lead" });
+    expect(await notified(operator, "member_end")).toMatchObject({ endpoint: { id: agent.id }, reason: "takeover" });
+  });
+
+  test("a start grant spends at its first presentation, a hook's included, and places nothing once its operator is gone", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const operator = await broker.wire();
+    await operator.hello({ operator: true });
+    const grant = await operator.request<{ token: string }>("grant", { name: "lead" });
+    const hook = await broker.hook({ handle: "lead", process: harnessKey(), session: "env:perm", grant: grant.token });
+    expect(await notified(operator, "started")).toEqual({ endpoint: { id: hook.hello.endpoint!.id, address: "local/lead" }, approvals: false });
+    await broker.agent(
+      "lead",
+      "claude-code",
+      { instance: "mcp-lead" },
+      { grant: grant.token, process: harnessKey(), session: "env:perm", harness_session: "perm-session" },
+    );
+    expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
+    const gone = await broker.wire();
+    await gone.hello({ operator: true });
+    const unused = await gone.request<{ token: string }>("grant", { name: "late" });
+    await gone.close();
+    const late = await broker.agent(
+      "late",
+      "claude-code",
+      { instance: "mcp-late" },
+      { grant: unused.token, process: "pid:999996:conformance", session: "env:late", harness_session: "late-session" },
+    );
+    expect(late.hello.endpoint).toMatchObject({ address: "local/late", parent: null });
+    expect(operator.frames.filter((f) => f.method === "started")).toHaveLength(1);
+  });
+
+  test("an operator reaches nothing but grant and prompt_answer, objectives included", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const operator = await broker.wire();
+    await operator.hello({ operator: true });
+    for (const [method, params] of [
+      ["obj_watch", { off: true }],
+      ["obj_spaces", {}],
+      ["inbox", {}],
+      ["list", {}],
+      ["peers", {}],
+    ] as const) {
+      expect(await refusal(operator.request(method, params, { unchecked: true })), method).toBe("unauthorized");
+    }
+  });
+
+  test("an unanswered prompt expires by the broker's clock and cannot be answered after", async () => {
+    const broker = await start({ env: { SCP_TEST_HOOKS: "1", SCP_TEST_PROMPT_WAIT_MS: "1500" } });
+    if (!native(broker)) return;
+    const { operator } = await started(broker);
+    const hook = await held(broker);
+    const open = (await notified(operator, "prompt")).prompt as Prompt;
+    expect(await hook.call).toBe("");
+    expect(await notified(operator, "prompt_end")).toEqual({ id: open.id, reason: "expired" });
+    expect(await refusal(operator.request("prompt_answer", { id: open.id, choice: "allow" }))).toBe("not_found");
+  });
+
+  test("an operator that cannot keep up is closed, ending its tree's approvals", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator } = await started(broker);
+    const stalled = operator.stall();
+    const big = "x".repeat(60_000);
+    for (let i = 0; i < 120 && !operator.closed; i++) {
+      const hook = await held(broker, "perm-session", process.pid, lstart(process.pid), { command: `${big}${i}` });
+      await Bun.sleep(30);
+      await hook.wire.close();
+    }
+    await stalled;
+    operator.resume();
+    await waitFor(() => operator.closed, "the operator closed", 15_000);
+    expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
   });
 });

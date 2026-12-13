@@ -22,6 +22,14 @@ pub const WAIT_MS: i64 = 570_000;
 /// the longest operator grant: it is read from a session file until a claim spends it
 pub const GRANT_TTL_S: i64 = 600;
 
+/// how long a prompt waits: `WAIT_MS`, or with `SCP_TEST_HOOKS=1` a shorter `SCP_TEST_PROMPT_WAIT_MS`
+pub fn wait_ms() -> i64 {
+    crate::objectives::test_hook("SCP_TEST_PROMPT_WAIT_MS")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|ms| (1..WAIT_MS).contains(ms))
+        .unwrap_or(WAIT_MS)
+}
+
 #[derive(Default)]
 pub struct Approvals {
     operators: HashMap<ConnectionId, Operator>,
@@ -144,6 +152,16 @@ impl State {
         approvals
             .retiring
             .extend(ids.iter().map(|id| ((*id).to_owned(), why)));
+    }
+
+    /// how many retirements wait, for `keep_retiring` after a partial rollback
+    pub fn retiring(&self) -> usize {
+        self.approvals().retiring.len()
+    }
+
+    /// forgets the retirements after the first `count`, which a rolled back step asked for
+    pub fn keep_retiring(&self, count: usize) {
+        self.approvals().retiring.truncate(count);
     }
 
     /// what `retire` held: taken out of their sets when the change `committed`, else kept
@@ -576,6 +594,18 @@ mod tests {
         );
         let started = heard.try_recv().unwrap();
         assert_eq!(started["params"]["approvals"], false);
+    }
+
+    #[test]
+    fn a_session_repair_takes_the_merged_rows_out() {
+        let mut f = fixture();
+        let (_, waiting) = f.state.open_prompt(ask("s1")).unwrap();
+        f.state.rebind("ep_lead", "ep_hook", "local/lead".into());
+        assert_eq!(f.state.approvals().member_of("ep_lead"), None);
+        assert_eq!(f.state.approvals().member_of("ep_hook"), None);
+        assert!(waiting.blocking_recv().is_err());
+        let notes: Vec<Value> = std::iter::from_fn(|| f.notes.try_recv().ok()).collect();
+        assert_eq!(notes.last().unwrap()["params"]["reason"], "repair");
     }
 
     #[test]

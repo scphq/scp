@@ -125,7 +125,7 @@ impl Host for Live {
         fields: Map<String, Value>,
     ) -> Option<bool> {
         // broker time caps the caller's origin, which a hook reports itself
-        let ends = (self.origin as i64).min(now_ms()) + crate::prompts::WAIT_MS;
+        let ends = (self.origin as i64).min(now_ms()) + crate::prompts::wait_ms();
         let context = self.context.clone();
         let ask = crate::prompts::Ask {
             process,

@@ -1745,6 +1745,7 @@ impl Core {
             return Ok(None);
         }
         self.store.all("SAVEPOINT handoff", &[]).await?;
+        let retiring = self.state.retiring();
         let result = async {
             self.store
                 .all(
@@ -1758,6 +1759,7 @@ impl Core {
         .await;
         if result.is_err() {
             self.store.all("ROLLBACK TO handoff", &[]).await?;
+            self.state.keep_retiring(retiring);
         }
         self.store.all("RELEASE handoff", &[]).await?;
         let retired = match result {
