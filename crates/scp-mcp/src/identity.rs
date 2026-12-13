@@ -30,6 +30,7 @@ pub fn cowork_live(env: &Env) -> bool {
 }
 
 /// the harness this process runs under, from the markers each harness puts in its children's environment
+/// (Kimi's last, since a harness started from a Kimi shell inherits it)
 pub fn detect_harness(env: &Env) -> Option<&'static str> {
     if truthy(env, "GROK_SESSION_ID").is_some() || truthy(env, "GROK_HOOK_EVENT").is_some() {
         return Some("grok");
@@ -42,9 +43,6 @@ pub fn detect_harness(env: &Env) -> Option<&'static str> {
     }
     if is(env, "ANTIGRAVITY_AGENT", "1") || truthy(env, "ANTIGRAVITY_CONVERSATION_ID").is_some() {
         return Some("agy");
-    }
-    if truthy(env, "KIMI_CODE_SESSION_ID").is_some() {
-        return Some("kimi");
     }
     if is(env, "CLAUDECODE", "1") {
         return Some("claude-code");
@@ -60,6 +58,9 @@ pub fn detect_harness(env: &Env) -> Option<&'static str> {
     }
     if cowork_live(env) {
         return Some("claude-code");
+    }
+    if truthy(env, "KIMI_CODE_SESSION_ID").is_some() {
+        return Some("kimi");
     }
     None
 }
@@ -1028,23 +1029,46 @@ mod tests {
             "codex"
         );
         assert_eq!(
-            detect_harness(&env(&[("KIMI_CODE_SESSION_ID", "session_k")])),
-            Some("kimi")
-        );
-        assert_eq!(
-            detect_harness(&env(&[
-                ("KIMI_CODE_SESSION_ID", "session_k"),
-                ("CLAUDECODE", "1")
-            ])),
-            Some("kimi")
-        );
-        assert_eq!(
             detect_harness(&env(&[
                 ("CODEX_SANDBOX", "seatbelt"),
                 ("SCP_HARNESS_DETECT", "0")
             ])),
             None
         );
+    }
+
+    #[test]
+    fn other_markers_take_precedence_over_an_inherited_kimi_session() {
+        let kimi = ("KIMI_CODE_SESSION_ID", "session_k");
+        assert_eq!(detect_harness(&env(&[kimi])), Some("kimi"));
+        for (key, value, harness) in [
+            ("GROK_SESSION_ID", "g", "grok"),
+            ("GROK_HOOK_EVENT", "post_tool_use", "grok"),
+            ("MUSE_SESSION_ID", "m", "muse"),
+            ("OPENCODE", "1", "opencode"),
+            ("ANTIGRAVITY_AGENT", "1", "agy"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "c1", "agy"),
+            ("CLAUDECODE", "1", "claude-code"),
+            ("CODEX_THREAD_ID", "t", "codex"),
+            ("CLAUDE_CODE_IS_COWORK", "1", "claude-code"),
+            ("CLAUDE_CODE_ENTRYPOINT", "remote_cowork", "claude-code"),
+        ] {
+            assert_eq!(
+                detect_harness(&env(&[kimi, (key, value)])),
+                Some(harness),
+                "{key}"
+            );
+        }
+        for sandbox in [
+            ("CODEX_SANDBOX", "seatbelt"),
+            ("CODEX_SANDBOX_NETWORK_DISABLED", "1"),
+        ] {
+            assert_eq!(detect_harness(&env(&[kimi, sandbox])), Some("codex"));
+            assert_eq!(
+                detect_harness(&env(&[kimi, sandbox, ("SCP_HARNESS_DETECT", "0")])),
+                Some("kimi")
+            );
+        }
     }
 
     #[test]

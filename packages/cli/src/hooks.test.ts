@@ -89,7 +89,7 @@ for (const mode of hookModes)
         expect(toHandle("x".repeat(80))).toHaveLength(63)
       })
 
-      test("harness: explicit wins, then grok, muse, opencode, claude-code, codex markers, then the fallback", () => {
+      test("an explicit harness wins over environment markers, which win over the fallback", () => {
         expect(detectHarness({ CLAUDECODE: "1", GROK_SESSION_ID: "g" })).toBe("grok")
         expect(detectHarness({ CLAUDECODE: "1", GROK_HOOK_EVENT: "post_tool_use" })).toBe("grok")
         expect(detectHarness({ MUSE_SESSION_ID: "m", OPENCODE: "1" })).toBe("muse")
@@ -98,12 +98,29 @@ for (const mode of hookModes)
         expect(detectHarness({ CODEX_THREAD_ID: "t" })).toBe("codex")
         expect(detectHarness({ CLAUDECODE: "1", ANTIGRAVITY_AGENT: "1" })).toBe("agy")
         expect(detectHarness({ ANTIGRAVITY_CONVERSATION_ID: "c1" })).toBe("agy")
-        expect(detectHarness({ KIMI_CODE_SESSION_ID: "session_k" })).toBe("kimi")
-        expect(detectHarness({ CLAUDECODE: "1", KIMI_CODE_SESSION_ID: "session_k" })).toBe("kimi")
         expect(resolveHarness(undefined, {}, "claude")).toBe("claude-code")
         expect(resolveHarness(undefined, { SCP_HARNESS: "Rev Agent" }, "mcp")).toBe("rev-agent")
         expect(resolveHarness("codex", { CLAUDECODE: "1" }, "mcp")).toBe("codex")
         expect(resolveHarness(undefined, {}, "mcp")).toBe("mcp")
+      })
+
+      test("other harness markers take precedence over an inherited Kimi session", () => {
+        const kimi = { KIMI_CODE_SESSION_ID: "session_k" }
+        expect(detectHarness(kimi)).toBe("kimi")
+        expect(detectHarness({ ...kimi, GROK_SESSION_ID: "g" })).toBe("grok")
+        expect(detectHarness({ ...kimi, GROK_HOOK_EVENT: "post_tool_use" })).toBe("grok")
+        expect(detectHarness({ ...kimi, MUSE_SESSION_ID: "m" })).toBe("muse")
+        expect(detectHarness({ ...kimi, OPENCODE: "1" })).toBe("opencode")
+        expect(detectHarness({ ...kimi, ANTIGRAVITY_AGENT: "1" })).toBe("agy")
+        expect(detectHarness({ ...kimi, ANTIGRAVITY_CONVERSATION_ID: "c1" })).toBe("agy")
+        expect(detectHarness({ ...kimi, CLAUDECODE: "1" })).toBe("claude-code")
+        expect(detectHarness({ ...kimi, CODEX_THREAD_ID: "t" })).toBe("codex")
+        expect(detectHarness({ ...kimi, CLAUDE_CODE_IS_COWORK: "1" })).toBe("claude-code")
+        expect(detectHarness({ ...kimi, CLAUDE_CODE_ENTRYPOINT: "remote_cowork" })).toBe("claude-code")
+        for (const sandbox of [{ CODEX_SANDBOX: "seatbelt" }, { CODEX_SANDBOX_NETWORK_DISABLED: "1" }]) {
+          expect(detectHarness({ ...kimi, ...sandbox })).toBe("codex")
+          expect(detectHarness({ ...kimi, ...sandbox, SCP_HARNESS_DETECT: "0" })).toBe("kimi")
+        }
       })
 
       test("a harness process's command line names its harness: its program, or the script an interpreter runs", () => {

@@ -19,17 +19,20 @@ const SHORT: Record<string, string> = { "claude-code": "claude" }
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish"])
 const LABEL_KEY = /^[a-z0-9][a-z0-9._-]{0,31}$/
 
-/** the harness this process runs under, from the markers each harness puts in its children's environment (agy before Claude Code) */
+/**
+ * the harness this process runs under, from the markers each harness puts in its children's environment
+ * (agy before Claude Code; Kimi's last, since a harness started from a Kimi shell inherits it)
+ */
 export function detectHarness(env: Env): string | undefined {
   if (env.GROK_SESSION_ID || env.GROK_HOOK_EVENT) return "grok"
   if (env.MUSE_SESSION_ID) return "muse"
   if (env.OPENCODE === "1") return "opencode"
   if (env.ANTIGRAVITY_AGENT === "1" || env.ANTIGRAVITY_CONVERSATION_ID) return "agy"
-  if (env.KIMI_CODE_SESSION_ID) return "kimi"
   if (env.CLAUDECODE === "1") return "claude-code"
   if (env.CODEX_THREAD_ID) return "codex"
   if (inferring(env) && (env.CODEX_SANDBOX || env.CODEX_SANDBOX_NETWORK_DISABLED)) return "codex"
   if (coworkLive(env)) return "claude-code"
+  if (env.KIMI_CODE_SESSION_ID) return "kimi"
   return undefined
 }
 
