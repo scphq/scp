@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
-use super::{Bridge, CHAT_BATCH, CHAT_PERIOD, ChatState};
+use super::{Bridge, CHAT_BATCH, CHAT_PERIOD, ChatState, SOURCE_CHANGED, SourcePin};
 use crate::core::{Core, SharedCore, now_ms};
 use crate::objectives::chat_sync::{self, HubChat};
 use crate::objectives::{ChatId, ChatOrigin, PendingChat, Report, locked};
@@ -92,13 +92,15 @@ impl Bridge {
                 guard.stop_hub_chat(key, now_ms()).await;
             } else if let Some(pending) = guard.obj.pending_chats.remove(key) {
                 if *state != ChatState::Starting
-                    || !Self::launch_chat(
-                        &mut guard,
-                        &pending.params,
-                        Some((key, generation)),
-                        pending.report,
-                    )
-                    .await
+                    || !self
+                        .launch_chat(
+                            &mut guard,
+                            &pending.params,
+                            Some((key, generation)),
+                            pending.pin.as_ref(),
+                            pending.report,
+                        )
+                        .await
                 {
                     guard.stop_hub_chat(key, now_ms()).await;
                 }
@@ -226,12 +228,16 @@ impl Bridge {
             return;
         };
         let key = HubChat::current(core, chat);
-        let generation = {
+        let (generation, sources, binding) = {
             let link = self.link();
             let Some(generation) = link.hello_generation() else {
                 return;
             };
-            link.chat_sync.then_some(generation)
+            (
+                link.chat_sync.then_some(generation),
+                link.chat_sources.is_some().then_some(generation),
+                link.grant_binding.clone(),
+            )
         };
         if core.state.closing
             || chat.is_empty()
@@ -246,7 +252,14 @@ impl Bridge {
         let (bridge, id, token) = (self.clone(), chat.to_owned(), token.to_owned());
         let owner = key.clone();
         let shared = core.obj.shared.get().cloned();
+        let handle = params
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .map(super::handle_in)
+            .unwrap_or_default()
+            .to_owned();
         let report: Report = Arc::new(move |reason: String, clean: bool| {
+            let changed = reason == SOURCE_CHANGED;
             let mut state = json!({
                 "chat": id, "state": "failed", "reason": reason, "token": token,
             });
@@ -256,9 +269,23 @@ impl Bridge {
             let bridge = bridge.clone();
             let owner = owner.clone();
             let shared = shared.clone();
+            let binding = binding.clone();
+            let handle = handle.clone();
             tokio::spawn(async move {
                 let request = json!({"from": "", "method": "obj_chat_state", "params": state});
-                if generation.is_none() {
+                if changed {
+                    if let (Some(owner), Some(shared)) = (owner, shared.and_then(|s| s.upgrade())) {
+                        bridge
+                            .report_source_failure(
+                                &shared,
+                                &owner,
+                                binding.as_deref(),
+                                &handle,
+                                request,
+                            )
+                            .await;
+                    }
+                } else if generation.is_none() {
                     let _ = bridge.obj_forward(request).await;
                 } else if let (Some(owner), Some(shared)) =
                     (owner, shared.and_then(|s| s.upgrade()))
@@ -273,6 +300,15 @@ impl Bridge {
                 }
             });
         });
+        let pin = if let Some(generation) = sources {
+            let Some(pin) = self.pin_source(core, &params, generation).await else {
+                report(SOURCE_CHANGED.into(), false);
+                return;
+            };
+            Some(pin)
+        } else {
+            None
+        };
         let Some(generation) = generation else {
             if core.obj.external.is_some()
                 && core
@@ -282,7 +318,8 @@ impl Bridge {
             {
                 tracing::warn!("objectives: a hub side chat's home was not kept");
             }
-            Self::launch_chat(core, &params, None, report).await;
+            self.launch_chat(core, &params, None, pin.as_ref(), report)
+                .await;
             return;
         };
         let (Some(key), Some(shared), Some(handle), Some(address)) = (
@@ -294,15 +331,24 @@ impl Bridge {
             report("the launcher could not be reserved".into(), false);
             return;
         };
-        let Ok(Some((source, _))) = core.obj_local_source(address).await else {
+        let source = if let Some(pin) = &pin {
+            pin.id.clone()
+        } else if let Ok(Some((source, _))) = core.obj_local_source(address).await {
+            source
+        } else {
             report("the agent is not on this machine".into(), false);
             return;
         };
         match core.reserve_chat(&key, handle, &source).await {
             Ok(true) => {
-                core.obj
-                    .pending_chats
-                    .insert(key.clone(), PendingChat { params, report });
+                core.obj.pending_chats.insert(
+                    key.clone(),
+                    PendingChat {
+                        params,
+                        pin,
+                        report,
+                    },
+                );
                 let bridge = self.clone();
                 tokio::spawn(async move {
                     let _ = bridge.check_chat(&shared, generation, &key).await;
@@ -314,9 +360,11 @@ impl Bridge {
     }
 
     async fn launch_chat(
+        &self,
         core: &mut Core,
         params: &Map<String, Value>,
         synced: Option<(&HubChat, u64)>,
+        pin: Option<&SourcePin>,
         report: Report,
     ) -> bool {
         let text = |key: &str, default: &str| {
@@ -326,25 +374,50 @@ impl Bridge {
                 .map_or_else(|| default.to_owned(), scp_objectives::engine::js_string)
         };
         let address = text("endpoint", "");
-        let Ok(Some((source, state))) = core.obj_local_source(&address).await else {
-            report("the agent is not on this machine".into(), false);
-            return false;
-        };
-        let origin = if let Some((key, generation)) = synced {
-            let expected = core.by_id(&source).await.ok().flatten().and_then(|row| {
-                let handle = crate::core::text(&row, "handle")?;
-                Some(format!("{}/{}/{handle}", key.account, key.machine))
-            });
-            if state.retired
-                || expected.as_deref() != Some(address.as_str())
-                || !core.live_chat(key).is_ok_and(|r| r.source == source)
+        let (source, harness, session, transcript, cwd) = if let Some(pin) = pin {
+            if synced.is_some_and(|(key, _)| !core.live_chat(key).is_ok_and(|r| r.source == pin.id))
+                || (synced.is_some() && core.obj.remote_peek && !pin.current(core, &address).await)
             {
-                report("the agent is not on this machine".into(), false);
+                report(SOURCE_CHANGED.into(), false);
                 return false;
             }
-            ChatOrigin::Synced(&address, key, generation)
+            let source = &pin.source;
+            (
+                pin.id.clone(),
+                Some(source.harness.clone()),
+                source.session.clone(),
+                source.transcript.clone(),
+                source.cwd.clone(),
+            )
         } else {
-            ChatOrigin::Hub(&address)
+            if self.link().chat_sources.is_some() {
+                report(SOURCE_CHANGED.into(), false);
+                return false;
+            }
+            let Ok(Some((source, state))) = core.obj_local_source(&address).await else {
+                report("the agent is not on this machine".into(), false);
+                return false;
+            };
+            if let Some((key, _)) = synced {
+                let expected = core.by_id(&source).await.ok().flatten().and_then(|row| {
+                    let handle = crate::core::text(&row, "handle")?;
+                    Some(format!("{}/{}/{handle}", key.account, key.machine))
+                });
+                if state.retired
+                    || expected.as_deref() != Some(address.as_str())
+                    || !core.live_chat(key).is_ok_and(|r| r.source == source)
+                {
+                    report("the agent is not on this machine".into(), false);
+                    return false;
+                }
+            }
+            (
+                source,
+                state.harness,
+                state.session,
+                state.transcript,
+                state.cwd,
+            )
         };
         core.obj_chat_start(
             scp_objectives::engine::ObjChatLaunch {
@@ -356,12 +429,16 @@ impl Bridge {
                 item: text("item", ""),
                 at_seq: params.get("at_seq").and_then(Value::as_i64).unwrap_or(0),
                 token: text("token", ""),
-                harness: state.harness,
-                session: state.session,
-                transcript: state.transcript,
-                cwd: state.cwd,
+                harness,
+                session,
+                transcript,
+                cwd,
             },
-            origin,
+            ChatOrigin::Hub {
+                address: &address,
+                sync: synced,
+                pin,
+            },
             Some(report),
         )
         .await

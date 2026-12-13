@@ -46,12 +46,15 @@ const human = {
 
 async function fixture(
   target: Target,
-  run: (f: { account: string; bridge: (machine: string, endpoints: object[], objectives?: boolean, chatSync?: boolean) => Promise<Wire> }) => Promise<void>,
+  run: (f: {
+    account: string;
+    bridge: (machine: string, endpoints: object[], objectives?: boolean, chatSync?: boolean, sources?: boolean) => Promise<Wire>;
+  }) => Promise<void>,
 ) {
   const account = `obj-${crypto.randomUUID().slice(0, 8)}`;
   const { token } = await target.mint(account, "member-a", { device: true });
   const sockets: Wire[] = [];
-  const bridge = async (machine: string, endpoints: object[], objectives = true, chatSync = false) => {
+  const bridge = async (machine: string, endpoints: object[], objectives = true, chatSync = false, sources = false) => {
     const wire = await Wire.connect(target.url, token);
     sockets.push(wire);
     const hello = await wire.hello({
@@ -60,9 +63,12 @@ async function fixture(
       topics: true,
       ...(objectives ? { objectives: true } : {}),
       ...(chatSync ? { chat_sync: true } : {}),
+      ...(sources ? { chat_sources: true } : {}),
     });
     if (chatSync && objectives) expect(hello.chat_sync).toBe(true);
     else expect(hello).not.toHaveProperty("chat_sync");
+    if (sources && objectives) expect(hello.chat_sources).toBe(true);
+    else expect(hello).not.toHaveProperty("chat_sources");
     expect(hello.capabilities).toContain("objectives");
     if (endpoints.length) await wire.result("mirror", { endpoints, full: true });
     if (!chatSync) await wire.result("subscribe", { after: 0 });
@@ -113,6 +119,36 @@ describe.each(targetNames)("%s hub objectives", (name) => {
         error?: { data?: { code?: string } };
       };
       expect(refused.error?.data?.code).toBe("scope_refused");
+    });
+  });
+
+  test.skipIf(name !== "ts" && name !== "hosted")("chat sources are private, independent of sync and required on the reporting link", async () => {
+    await fixture(target, async ({ account, bridge }) => {
+      const owner = await bridge("desk", [human], true, true);
+      await owner.result("watch");
+      const laptop = await bridge("laptop", [view("worker", { harness: "claude-code" })], true, false, true);
+      const agent = `${account}/laptop/worker`;
+      const space = `${account}/scp`;
+      await obj(owner, "", "obj_space_create", { slug: "scp", key: "SCP" });
+      await obj(owner, "", "obj_space_member", { space, principal: agent, role: "member" });
+      const { id: item } = await obj(owner, "", "obj_create", { space, agent, kind: "issue", title: "work" });
+      const attempt = async (mode?: string) =>
+        (await owner.call("obj_forward", { from: "", method: "obj_chat_start", params: { item, mode } })).error?.data.code;
+      const mirror = (chat_source?: unknown) => laptop.result("mirror", { endpoints: [view("worker", { harness: "claude-code", chat_source })] });
+      expect(await attempt()).toBe("unavailable");
+      await mirror(null);
+      expect(await attempt()).toBe("invalid_params");
+      const report = { rev: "af".repeat(16), harness: "codex", modes: ["seeded"] };
+      expect(await mirror(report)).toEqual({ changed: 0 });
+      expect(await attempt("fork")).toBe("invalid_params");
+      const chat = await obj(owner, "", "obj_chat_start", { item });
+      expect(chat).toMatchObject({ state: "starting", mode: "seeded", harness: report.harness });
+      await mirror();
+      expect(await attempt()).toBe("unavailable");
+      expect(laptop.notifications("obj_chat")).toMatchObject([{ chat: chat.id, mode: "seeded", source_rev: report.rev }]);
+      expect((await laptop.call("obj_chat_sync", { chats: [] })).error?.data.code).toBe("method_not_found");
+      expect(owner.notifications("endpoints").length).toBeGreaterThan(0);
+      expect(JSON.stringify([chat, owner.notifications("endpoints"), owner.notifications("fleet")])).not.toMatch(/chat_source|source_rev|afafafafafaf/);
     });
   });
 

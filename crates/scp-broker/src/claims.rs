@@ -1381,10 +1381,13 @@ impl Core {
                 .await?;
             self.store
                 .all(
-                    "UPDATE endpoints SET session = NULL,session_key = NULL,hook_seen = NULL,harness_session = NULL,harness_origin = NULL,process = NULL,process_key = NULL WHERE id = ?",
+                    "UPDATE endpoints SET session = NULL,session_key = NULL,hook_seen = NULL,harness_session = NULL,harness_transcript = NULL,harness_origin = NULL,process = NULL,process_key = NULL WHERE id = ?",
                     &[opt(text(&hooks, "id"))],
                 )
                 .await?;
+            if let Some(hook) = text(&hooks, "id") {
+                self.bridge_source_changed(hook);
+            }
             self.store
                 .all(
                     "UPDATE endpoints SET stop_blocks = ? WHERE id = ?",
@@ -1644,6 +1647,14 @@ impl Core {
         if retired.is_some() {
             result = self.must_endpoint(id).await?;
         }
+        if fresh.is_some()
+            || (!created
+                && ["harness", "cwd", "harness_session", "harness_transcript"]
+                    .iter()
+                    .any(|key| text(&row, key) != text(&result, key)))
+        {
+            self.bridge_source_changed(id);
+        }
         Ok(Claimed {
             row: result,
             proof,
@@ -1823,8 +1834,10 @@ impl Core {
         let result = async {
             self.store
                 .all(
-                    "UPDATE endpoints SET harness_session = ? WHERE id = ?",
-                    &[opt(Some(session)), opt(Some(id))],
+                    "UPDATE endpoints SET harness_session = ?,
+                     harness_transcript = CASE WHEN harness_session = ? THEN harness_transcript END
+                     WHERE id = ?",
+                    &[opt(Some(session)), opt(Some(session)), opt(Some(id))],
                 )
                 .await?;
             self.retake(&self.must_endpoint(id).await?, &held, false)

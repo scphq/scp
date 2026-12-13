@@ -1686,6 +1686,100 @@ test("review recovery publishes a chat turn that finishes judging after an empty
   expect(await code(send("another turn"))).toBe("rate_limited")
 })
 
+const sourcesHello = { ...syncHello, chat_sources: true }
+const source = { rev: "bc".repeat(16), harness: "claude-code", modes: ["seeded"] }
+const mirrored = { address: "local/impl", kind: "agent", presence: "online", incarnation: "holder.0", harness: "codex" }
+
+test("chat sources negotiate independently, remain private and follow each mirror transaction", async () => {
+  for (const offer of [{ ...sourcesHello, objectives: false }, { ...sourcesHello, bridge: false, observe: true }, sourcesHello]) {
+    const f = setup({}, undefined, true, { objectives: offer !== sourcesHello })
+    expect(await f.ok(f.connect("tok", "ana"), "hello", offer)).not.toHaveProperty("chat_sources")
+  }
+  const { connect, ok, rpc, start, code, bridge, frames, db } = await chatFixture()
+  const observer = await bridge("desk", true, "peer", "ana")
+  await ok(observer, "watch")
+  const link = connect("tok", "ana")
+  const hello = await ok(link, "hello", { ...sourcesHello, chat_sync: false })
+  expect(hello.chat_sources).toBe(true)
+  expect(hello).not.toHaveProperty("chat_sync")
+  expect(await code(start())).toBe("unavailable")
+  const mirror = (view: object) => ok(link, "mirror", { endpoints: [view] })
+  await mirror({ ...mirrored, chat_source: null })
+  expect(await code(start())).toBe("invalid_params")
+  expect(await mirror({ ...mirrored, chat_source: source })).toEqual({ changed: 0 })
+  const report = () => db.query("SELECT report FROM hub_chat_sources").all()
+  expect(report()).toEqual([{ report: JSON.stringify(source) }])
+  for (const bad of [
+    { ...mirrored, chat_source: { ...source, modes: ["seeded", "fork"] } },
+    { ...mirrored, chat_source: { ...source, modes: ["fork", "fork"] } },
+    { ...mirrored, chat_source: { ...source, modes: [] } },
+    { ...mirrored, chat_source: { ...source, harness: "bad!" } },
+    { ...mirrored, chat_source: { ...source, rev: source.rev.toUpperCase() } },
+    { ...mirrored, chat_source: { ...source, session: "private" } },
+    { ...mirrored, chat_source: source, incarnation: "none" },
+    { address: "local/", kind: "human", chat_source: null },
+  ]) {
+    expect((await rpc(link, "mirror", { endpoints: [mirrored, bad] })).error.data.code).toBe("invalid_params")
+    expect(report()).toEqual([{ report: JSON.stringify(source) }])
+  }
+  await mirror(mirrored)
+  expect(await code(start())).toBe("unavailable")
+  await mirror({ ...mirrored, address: "local/other", was: "impl", chat_source: source })
+  const entry = await start()
+  expect(link.pushes("obj_chat")).toMatchObject([{ chat: entry.chat, endpoint: "ada/laptop/other", source_rev: source.rev, mode: "seeded" }])
+  expect(db.query("SELECT harness, mode FROM obj_chats").all()).toEqual([{ harness: "claude-code", mode: "seeded" }])
+  const peer = connect("more", "ana")
+  await ok(peer, "hello", { ...syncHello, machine: "more" })
+  expect(observer.pushes("endpoints").length).toBeGreaterThan(0)
+  expect(JSON.stringify([observer.frames, peer.frames, frames, db.query("SELECT * FROM audit").all()])).not.toMatch(/chat_source|source_rev|bcbcbcbcbcbc/)
+  await mirror({ ...mirrored, address: "local/other", incarnation: "replacement.0" })
+  expect(await code(start())).toBe("unavailable")
+})
+
+test("chat sources expire at full mirror completion, disconnect, replacement and rebind", async () => {
+  const { hub, connect, ok, start, code, db } = await chatFixture()
+  const link = connect("tok", "ana")
+  await ok(link, "hello", sourcesHello)
+  const endpoints = [{ ...mirrored, chat_source: null }]
+  await ok(link, "mirror", { endpoints })
+  const part = (part: number) => ok(link, "mirror", { endpoints: [], full: part === 1, sync: { id: "s", part, parts: 2 } })
+  await ok(link, "mirror", { endpoints: [], sync: { id: "late", part: 2, parts: 2 } })
+  await part(1)
+  expect(await code(start())).toBe("invalid_params")
+  await part(2)
+  expect(await code(start())).toBe("unavailable")
+  await ok(link, "mirror", { endpoints: [{ ...mirrored, chat_source: source }] })
+  const back = connect("tok", "ana")
+  await ok(back, "hello", sourcesHello)
+  await hub.message(link, JSON.stringify({ id: 501, method: "mirror", params: { endpoints } }))
+  expect(await code(start())).toBe("unavailable")
+  await ok(back, "mirror", { endpoints })
+  back.close()
+  hub.closed(back)
+  expect(await code(start())).toBe("unavailable")
+  expect(db.query("SELECT * FROM hub_chat_sources").all()).toEqual([])
+  hub.revoke({ tokenId: "tok" })
+  const rebound = connect("new", "ana")
+  await ok(rebound, "hello", sourcesHello)
+  expect(await code(start())).toBe("unavailable")
+  const legacy = connect("new", "ana")
+  await ok(legacy, "hello", syncHello)
+  await start()
+  expect(legacy.pushes("obj_chat")[0]).not.toHaveProperty("source_rev")
+})
+
+test("chat sources recheck the selected report before pinning and dispatching a committed start", async () => {
+  const { connect, ok, start, db } = await chatFixture()
+  const link = connect("tok", "ana")
+  await ok(link, "hello", sourcesHello)
+  await ok(link, "mirror", { endpoints: [{ ...mirrored, chat_source: source }] })
+  db.run("CREATE TRIGGER lose_source AFTER INSERT ON obj_chats BEGIN UPDATE endpoints SET incarnation = 'other.0' WHERE id = NEW.source; END")
+  const entry = await start()
+  expect(link.pushes("obj_chat")).toEqual([])
+  expect(db.query("SELECT state FROM obj_chats WHERE id = ?").get(entry.chat)).toEqual({ state: "failed" })
+  expect(db.query("SELECT * FROM hub_chat_binding").all()).toEqual([])
+})
+
 test("chat sync reads starting and ready in input order without refreshing idle time, scoped to the endpoint and machine", async () => {
   const { link, start, ready, states, bridge, clock, db } = await chatFixture()
   const first = await start()

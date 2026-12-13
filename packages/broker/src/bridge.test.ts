@@ -712,7 +712,8 @@ describe("bridge", () => {
       send(data: string) {
         const { id, method, params } = JSON.parse(data)
         if (method === "mirror") this.mirrors.push(params)
-        const result = method === "hello" ? { account: "ada", endpoints: [] } : {}
+        const result =
+          method === "hello" ? { account: "ada", endpoints: [], capabilities: ["objectives", "objectives.chat"], chat_sources: this === sockets[1] } : {}
         this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, result }) }))
         if (method === "mirror" && !params.full) afterReply?.()
       }
@@ -733,12 +734,15 @@ describe("bridge", () => {
     const pushed = await a.bridge!.mirrorNow!([...Array<string>(32).fill(a.core.humanId()), id])
     await waitFor(() => a.bridge!.status().connected, "the replacement bridge")
     expect(sockets[1]!.mirrors.map((frame) => frame.full)).toEqual([true])
-    expect(sockets[1]!.mirrors[0]!.endpoints.find((v) => v.address === "local/tail")?.presence).toBe("offline")
+    expect(sockets[1]!.mirrors[0]!.endpoints.find((v) => v.address === "local/tail")).toMatchObject({ presence: "offline", chat_source: null })
     expect(pushed).toBe(false)
   })
 
+  // The fake hub issues one-hour grants on wall time, even when its clock advances by days.
+  const historyStart = Date.now() - 3 * WAKEABLE_MIRROR_MS
+
   test("a hub endpoint cap limits extended history across relinks until the cap rises", async () => {
-    const clock = { now: Date.now() }
+    const clock = { now: historyStart }
     const now = () => clock.now
     const fake = hubServer(now, { endpoints: 4 })
     const logs: string[] = []
@@ -783,7 +787,7 @@ describe("bridge", () => {
   })
 
   test("a multipart mirror reserves room for recent agents before old history fills the hub", async () => {
-    const clock = { now: Date.now() }
+    const clock = { now: historyStart }
     const now = () => clock.now
     const fake = hubServer(now, { endpoints: 260 })
     const a = await machine(fake, "a", { now, historicAfterS: Infinity })
@@ -821,7 +825,7 @@ describe("bridge", () => {
 
   for (const historicAfterS of [48 * 3600, Number.POSITIVE_INFINITY]) {
     test(`relink and expiry include offline agents active 36 hours ago with historicAfterS ${historicAfterS}`, async () => {
-      const clock = { now: Date.now() }
+      const clock = { now: historyStart }
       const now = () => clock.now
       const fake = hubServer(now, { historicAfterS })
       const a = await machine(fake, "a", { now, historicAfterS })
@@ -848,7 +852,7 @@ describe("bridge", () => {
   }
 
   test("a relink after a day withdraws a broker wake omitted from the new mirror", async () => {
-    const clock = { now: Date.now() }
+    const clock = { now: historyStart }
     const now = () => clock.now
     const fake = hubServer(now)
     const a = await machine(fake, "a", { now, presenceEveryMs: 60_000 })
@@ -871,7 +875,7 @@ describe("bridge", () => {
   })
 
   test("a new peer misses a retired broker wake while the local agent keeps it", async () => {
-    const clock = { now: Date.now() }
+    const clock = { now: historyStart }
     const now = () => clock.now
     const fake = hubServer(now)
     const a = await machine(fake, "a", { now })
@@ -892,7 +896,7 @@ describe("bridge", () => {
 
   for (const method of ["expire", "resync"] as const) {
     test(`a longer broker window keeps a wake discoverable until ${method} retires it`, async () => {
-      const clock = { now: Date.now() }
+      const clock = { now: historyStart }
       const now = () => clock.now
       const fake = hubServer(now)
       const a = await machine(fake, "a", { now, historicAfterS: 48 * 3600 })

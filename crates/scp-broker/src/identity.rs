@@ -430,6 +430,7 @@ impl Core {
         self.store.all("UPDATE endpoints SET handle = ?,session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,peek = NULL WHERE id = ?",&[opt(Some(&format!("{}{retired}", crate::world::GONE))),opt(Some(retired))]).await?;
         Box::pin(self.obj_release(retired)).await?;
         self.wake_done(retired, "retired").await?;
+        self.bridge_source_changed(retired);
         self.audit("take_over",Some(id),None,json!({"from":text(row,"handle"),"to":text(held,"handle"),"retired":retired,"children":children,"by":by})).await?;
         Ok(retired.into())
     }

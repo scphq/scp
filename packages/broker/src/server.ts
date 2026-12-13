@@ -702,7 +702,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
   if (options.bridge || options.link) loadPolicy()
   if (options.bridge)
-    bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now, grantRetryMs: options.objectivesRetryMs })
+    bridge = startBridge({
+      ...options.bridge,
+      core,
+      chatCommand,
+      onRemote: remoteHooks,
+      outbox: new Outbox(db),
+      now: options.now,
+      grantRetryMs: options.objectivesRetryMs,
+    })
   else if (options.link)
     bridge = options.link({
       core,
@@ -1071,7 +1079,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       membership(result.endpoint, session, true, result.merge.survivorWas)
       subagentsMoved(survivor)
       bridge?.resync()
-    }
+    } else if (binding.releasedHook) bridge?.sourceChanged?.(core.whoami(binding.releasedHook))
     return { ...result, admitted: result.merge ? core.processOf(result.merge.survivor) : binding.admitted?.process }
   }
 
@@ -1621,6 +1629,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const tookOver = join !== undefined && [...before.values()].some((view) => view.id !== endpoint.id && view.address === endpoint.address)
         if (rehomed || handedOff || tookOver || (under !== undefined && before.get(endpoint.id)?.parent !== endpoint.parent)) bridge?.resync()
         else if ((before.get(endpoint.id)?.presence ?? known.get(endpoint.id) ?? "offline") !== endpoint.presence) presenceChanged(endpoint)
+        else bridge?.sourceChanged?.(endpoint)
         return {
           endpoint,
           ...(subagent ? { subagent, ...(created ? { created } : {}) } : {}),
@@ -1741,6 +1750,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         notifyFleet({ type: "presence", endpoint: endpoint.address, presence: endpoint.presence, harness: endpoint.harness, labels: endpoint.labels })
       }
       if (!s.data.brief || moved) bridge?.changed(endpoint.id)
+      else bridge?.sourceChanged?.(endpoint)
       return {
         endpoint,
         ...(token ? { token } : {}),
@@ -2066,6 +2076,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const after = core.whoami(me)
         if ((known.get(me) ?? "offline") !== after.presence) presenceChanged(after)
         else if (after.wake !== wake) bridge?.changed(me)
+        else bridge?.sourceChanged?.(after)
         return row
       }
       case "inject": {
@@ -3205,7 +3216,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
   }
 
-  function hubChat(params: Record<string, unknown>) {
+  function hubChat(params: Record<string, unknown>, check?: () => ReturnType<FederatedCore["objLocalSource"]>) {
     const { chat, token, endpoint: address } = params
     if (closing || typeof chat !== "string" || !chat || typeof token !== "string" || objChats.has(chat)) return
     const link = bridge?.chatSync?.()
@@ -3217,8 +3228,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const state = { chat, state: "failed", reason, token, ...(clean ? { clean } : {}) }
       void bridge?.objForward?.(core.humanId(), "obj_chat_state", state, link && current ? { launcher: { link: current } } : {}).catch(() => {})
     }
+    const source = check ? check() : typeof address === "string" ? core.objLocalSource(address) : null
+    if (check && !source) return
     if (link && (typeof params.chat_endpoint !== "string" || typeof address !== "string")) return report("the launcher could not be reserved")
-    const source = typeof address === "string" ? core.objLocalSource(address) : null
     if (!link && options.objectivesProvider) core.objState(`hubchat:${chat}`, "1")
     if (!source) return report("the agent is not on this machine")
     const start = (local: NonNullable<typeof source>, row?: Reservation) => {
@@ -3240,6 +3252,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         { hub: address },
         report,
         row,
+        check,
       )
     }
     if (!link) return start(source)
@@ -3252,6 +3265,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (!row) return
     onExpiry.set(row, () => report("chat confirmation timed out"))
     awaitingStart.set(row, () => {
+      if (check) {
+        if (launches.active(row)) start(source, row)
+        return
+      }
       const local = typeof address === "string" ? core.objLocalSource(address) : null
       if (!local || local.id !== row.source || local.retired || address !== `${row.account}/${row.machine}/${core.objPrincipal(local.id)?.name}`) {
         launches.stop(row)
@@ -3327,6 +3344,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     origin: ChatOrigin,
     report: (reason: string, clean: boolean) => void = (reason, clean) => core.objectives.chatFailed(chat.chat, reason, clean),
     row?: Reservation,
+    check?: () => ReturnType<FederatedCore["objLocalSource"]>,
   ): void {
     const key = row ?? chat.chat
     if (objChats.has(key) || (!row && launches.find(chat.chat))) return
@@ -3343,6 +3361,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     try {
       const peek_digest = chatDigest(chat, origin)
       const { SCP_OBJ_CHAT_REMOTE_PEEK: _consent, ...env } = process.env
+      if (check && !check()) {
+        if (row) launches.stop(row)
+        return
+      }
       const child = spawnChild(command[0]!, command.slice(1), { detached: true, stdio: ["pipe", "ignore", "ignore"], env: { ...env, SCP_DIR: dir } })
       objChats.set(key, child)
       if (row) launches.spawned(row)
@@ -3355,7 +3377,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       child.once("exit", (code) => done(code ? `the launcher exited ${code}` : "the launcher exited", row ? code === 0 : !code))
       child.unref()
       child.stdin?.on("error", () => {})
-      child.stdin?.end(`${JSON.stringify({ scp: 1, event: "chat", ...chat, peek_digest, ...(row ? { chat_sync: true } : {}) })}\n`)
+      const { source_rev: _rev, source_link: _link, ...input } = chat
+      child.stdin?.end(`${JSON.stringify({ scp: 1, event: "chat", ...input, peek_digest, ...(row ? { chat_sync: true } : {}) })}\n`)
     } catch {
       exit("the launcher could not start")
     }
