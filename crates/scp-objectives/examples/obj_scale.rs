@@ -9,6 +9,7 @@
 //! cache, a 256 MiB mmap) on the SqliteObjStore before the run.
 //!
 //! `--count` reports engine SQL statements per issue for the load loop alone.
+//! `--reads gated|concurrent` selects serialized or concurrent snapshot reads (default `concurrent`).
 //!
 //! `--analyze now` refreshes planner statistics after the load. The default `--analyze none` skips that step.
 //! On PostgreSQL the store still refreshes statistics in the background during the load.
@@ -336,6 +337,7 @@ async fn concurrent(
 #[tokio::main]
 async fn main() {
     let mut store = "sqlite".to_owned();
+    let mut reads = "concurrent".to_owned();
     let mut issues = 50_000usize;
     let mut rounds = 40usize;
     let mut clients: Vec<usize> = Vec::new();
@@ -353,6 +355,10 @@ async fn main() {
         let v = args.next().unwrap_or_default();
         match a.as_str() {
             "--store" => store = v,
+            "--reads" => match v.as_str() {
+                "gated" | "concurrent" => reads = v,
+                _ => panic!("--reads expects gated or concurrent"),
+            },
             "--issues" => issues = v.parse().expect("--issues"),
             "--rounds" => rounds = v.parse().expect("--rounds"),
             "--clients" => {
@@ -400,6 +406,11 @@ async fn main() {
         None => sql,
     };
     let obj = Objectives::new(sql, Arc::new(Host), None);
+    let obj = if reads == "concurrent" {
+        obj.with_concurrent_reads()
+    } else {
+        obj
+    };
     obj.migrate().await.unwrap();
     let b = Bench {
         obj,
@@ -495,6 +506,7 @@ async fn main() {
 
     let mut results = Map::new();
     results.insert("target".into(), json!(format!("rust-{store}")));
+    results.insert("reads".into(), json!(reads));
     if !pragmas.is_empty() {
         results.insert("pragmas".into(), json!(pragmas));
     }

@@ -1369,15 +1369,12 @@ impl Objectives {
     /// The answer to an ask, once it came, for a caller who may still see its item.
     pub async fn ask_answer(&self, caller: &ObjCaller, ask_comment: &str) -> Res<Option<Value>> {
         let out = self
-            .exclusive(
-                false,
-                Box::pin(async move {
-                    Ok(self
-                        .ask_answer_now(caller, ask_comment)
-                        .await?
-                        .unwrap_or(Value::Null))
-                }),
-            )
+            .lookup(Box::pin(async move {
+                Ok(self
+                    .ask_answer_now(caller, ask_comment)
+                    .await?
+                    .unwrap_or(Value::Null))
+            }))
             .await?;
         Ok((!out.is_null()).then_some(out))
     }
@@ -2520,10 +2517,9 @@ impl Objectives {
     /// Whether a caller may read a chat's messages: its owner or an admin of its space.
     pub async fn chat_reader(&self, caller: &ObjCaller, chat: &str) -> Res<bool> {
         let out = self
-            .exclusive(
-                false,
-                Box::pin(async move { self.chat_reader_now(caller, chat).await.map(Value::Bool) }),
-            )
+            .lookup(Box::pin(async move {
+                self.chat_reader_now(caller, chat).await.map(Value::Bool)
+            }))
             .await?;
         Ok(out == Value::Bool(true))
     }

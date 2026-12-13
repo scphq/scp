@@ -1,5 +1,5 @@
 //! Per-account hub boundary. The transport owns socket I/O; account logic receives
-//! grants and bounded socket handles. AccountHub serializes RPC and socket calls.
+//! grants and bounded socket handles. AccountHub serializes dispatch and releases snapshot reads to their request tasks.
 use futures_util::{SinkExt, StreamExt};
 use scp_relay_store::{CredentialLookup, RelayStore, Role};
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -315,22 +315,32 @@ impl AccountHub {
         if conn.role.is_empty() {
             return Err(Error::new("unauthorized", "call hello first"));
         }
-        if !conn.endpoint.is_empty()
-            && let Some(mut endpoint) = self
-                .endpoints()
-                .await?
-                .into_iter()
-                .find(|e| e.id == conn.endpoint)
-            && endpoint
-                .last_seen
-                .is_none_or(|at| at <= crate::now_ms() - 10_000)
-        {
-            endpoint.last_seen = Some(crate::now_ms());
-            self.write_rows(HubWrite {
-                endpoints: vec![endpoint],
-                ..HubWrite::default()
-            })
-            .await?;
+        let request = obj::Request {
+            key: request,
+            connection: Some(id),
+        };
+        let obj = self.obj_served() && method.starts_with("obj_");
+        let client = obj && conn.role != "bridge" && method != "obj_forward";
+        if !conn.endpoint.is_empty() || client {
+            let mut rows = self.all_endpoints().await?;
+            if !conn.endpoint.is_empty()
+                && let Some(endpoint) = rows
+                    .iter_mut()
+                    .find(|e| e.id == conn.endpoint && !retired(e))
+                && endpoint
+                    .last_seen
+                    .is_none_or(|at| at <= crate::now_ms() - 10_000)
+            {
+                endpoint.last_seen = Some(crate::now_ms());
+                self.write_rows(HubWrite {
+                    endpoints: vec![endpoint.clone()],
+                    ..HubWrite::default()
+                })
+                .await?;
+            }
+            if client {
+                return self.obj_client(request, conn, method, p, rows).await;
+            }
         }
         if method == "list" && p["contacts"] == true {
             return Ok(xacct::Dispatch::List(
@@ -346,16 +356,11 @@ impl AccountHub {
         if conn.role == "bridge" && method == "forward" && self.has_foreign(&p["params"]["to"]) {
             return self.xforward(conn, p).await;
         }
-        if self.obj_served() && method.starts_with("obj_") {
-            if conn.role == "bridge" && method == "obj_forward" {
-                return self.obj_forward(request, conn, p).await;
-            }
-            if conn.role != "bridge" && method != "obj_forward" {
-                return self.obj_client(request, conn, method, p).await;
-            }
+        if obj && conn.role == "bridge" && method == "obj_forward" {
+            return self.obj_forward(request, conn, p).await;
         }
         if self.topics
-            && let Some(step) = self.topic_step(id, conn, method, p).await?
+            && let Some(step) = self.topic_step(request, conn, method, p).await?
         {
             return Ok(step);
         }
@@ -466,10 +471,98 @@ fn long_poll(body: &Value) -> bool {
         |p: &Value| obj::wait_ms(p.get("wait_s"), scp_core::protocol::LIMITS.wait_max_s) > 0;
     match string(body, "method") {
         "inbox" | "ask" | "ask_wait" => body["params"]["wait_s"].as_f64().is_some_and(|s| s > 0.0),
-        "obj_forward" => waits(&body["params"]["params"]),
-        method => method.starts_with("obj_") && waits(&body["params"]),
+        "obj_forward" => {
+            matches!(
+                string(&body["params"], "method"),
+                "obj_ask" | "obj_chat_messages"
+            ) && waits(&body["params"]["params"])
+        }
+        "obj_ask" | "obj_chat_messages" => waits(&body["params"]),
+        _ => false,
     }
 }
+
+const MAX_PENDING: usize = 32;
+
+struct SocketRequest {
+    poll: bool,
+    read: bool,
+    id: Option<Value>,
+    replied: Arc<AtomicBool>,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+impl SocketRequest {
+    async fn reply(output: &SocketHandle, read: bool, replied: &AtomicBool, text: String) -> bool {
+        let sent = if read {
+            output.send_wait(text).await
+        } else {
+            output.send(text)
+        };
+        if sent {
+            replied.store(true, Ordering::Release);
+        }
+        sent
+    }
+}
+
+#[derive(Default)]
+struct SocketRequests {
+    tasks: tokio::task::JoinSet<()>,
+    pending: HashMap<tokio::task::Id, SocketRequest>,
+}
+
+impl SocketRequests {
+    fn joined(
+        &mut self,
+        joined: std::result::Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+        output: &SocketHandle,
+    ) {
+        match joined {
+            Ok((task, ())) => {
+                self.pending.remove(&task);
+            }
+            Err(error) => {
+                let request = self.pending.remove(&error.id());
+                if error.is_panic()
+                    && let Some(id) = request
+                        .filter(|r| r.read && !r.replied.load(Ordering::Acquire))
+                        .and_then(|r| r.id)
+                {
+                    let error = json!({"code":-32603,"message":"internal error","data":{"code":"unavailable"}});
+                    output.send(json!({"jsonrpc":"2.0","id":id,"error":error}).to_string());
+                }
+            }
+        }
+    }
+
+    fn reap(&mut self, output: &SocketHandle) {
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            self.joined(joined, output);
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.tasks.len() >= MAX_PENDING
+    }
+
+    fn polls_full(&self) -> bool {
+        self.full() && self.pending.values().all(|r| r.poll)
+    }
+
+    async fn finish(&mut self, output: &SocketHandle) {
+        // Give objectives waits time to finish publication and stop between passes.
+        for request in self.pending.values() {
+            if let Some(task) = &request.abort {
+                task.abort();
+            }
+        }
+        while let Some(joined) = self.tasks.join_next_with_id().await {
+            self.joined(joined, output);
+        }
+    }
+}
+
 fn retired(e: &Endpoint) -> bool {
     e.machine.is_empty() && e.handle.starts_with(GONE)
 }
@@ -1274,8 +1367,12 @@ impl Hub {
         let mut writer_result = None;
         let mut read_failed = false;
         let mut peer_closed = false;
-        let mut polls = tokio::task::JoinSet::new();
+        let mut requests = SocketRequests::default();
+        let mut ready = false;
         loop {
+            requests.reap(&handle);
+            // A socket full of polls must still be able to receive their answers.
+            let receive = !requests.full() || requests.polls_full();
             tokio::select! {
                 result=&mut writer=>{writer_result=Some(result);break;},
                 _=&mut expiry=>{account.lock().await.kick(&socket_id, "the token grant expired, reconnect", 4001).await;break;},
@@ -1293,31 +1390,56 @@ impl Hub {
                     let now = tokio::time::Instant::now();
                     revalidate.as_mut().reset(now.checked_add(delay).unwrap_or(now + Duration::from_secs(1 << 30)));
                 },
-                _=polls.join_next(), if !polls.is_empty()=>{},
-                incoming=stream.next()=>match incoming {
+                Some(joined) = requests.tasks.join_next_with_id(), if !requests.tasks.is_empty() => {
+                    requests.joined(joined, &handle);
+                },
+                incoming = stream.next(), if receive => match incoming {
                     Some(Ok(Message::Text(text)))=>{
                         if text.len()>frame_bytes {handle.frame_too_large(frame_bytes);break;}
                         let body = match serde_json::from_str::<Value>(&text) {
                             Ok(body) => body,
                             Err(_) => {handle.send(unparsable(&text).to_string());continue;}
                         };
-                        if long_poll(&body) {
-                            if polls.len() >= 32 {handle.close(1013,"too many pending requests");break;}
-                            let hub = self.clone();let account = account.clone();let id = socket_id.clone();let output = handle.clone();
-                            polls.spawn(async move {let response=hub.call(&account,&id,body,false).await;if !response.is_null() && output.send(response.to_string()) {hub.ack_response(&account,&id,&response).await;}});
+                        let poll = long_poll(&body);
+                        let read = self.objectives.socket_read(&body);
+                        requests.reap(&handle);
+                        if poll && requests.full() {
+                            handle.close(1013, "too many pending requests");
+                            break;
+                        }
+                        if (poll || read) && (!read || ready) && !requests.full() {
+                            let request_id = body.get("id").cloned();
+                            let abortable = poll && !string(&body, "method").starts_with("obj_");
+                            let replied = Arc::new(AtomicBool::new(false));
+                            let sent_reply = replied.clone();
+                            let hub = self.clone();
+                            let account = account.clone();
+                            let id = socket_id.clone();
+                            let output = handle.clone();
+                            let task = requests.tasks.spawn(async move {
+                                let response = hub.call(&account, &id, body, false).await;
+                                if !response.is_null() && SocketRequest::reply(&output, read, &sent_reply, response.to_string()).await {
+                                    hub.ack_response(&account, &id, &response).await;
+                                }
+                            });
+                            requests.pending.insert(task.id(), SocketRequest {
+                                poll, read, id: request_id, replied, abort: abortable.then_some(task),
+                            });
                             continue;
                         }
                         let replay = string(&body, "method") == "subscribe";
                         let hello = string(&body, "method") == "hello";
                         let response=self.call(&account,&socket_id,body,false).await;
-                        if !response.is_null() {
-                            let sent = if replay { handle.send_wait(response.to_string()).await } else if hello {
-                                let hub = account.lock().await;
-                                let follow = hub.take_follow_ups(&socket_id);
-                                let sent = handle.send(response.to_string()) && handle.send_many(follow);
-                                drop(hub);
-                                sent
-                            } else { handle.send(response.to_string()) };
+                        if hello {
+                            let hub = account.lock().await;
+                            let mut follow = hub.take_follow_ups(&socket_id);
+                            if !response.is_null() {
+                                follow.insert(0, response.to_string());
+                            }
+                            if !handle.send_many(follow) { break; }
+                            ready = hub.connections.get(&socket_id).is_some_and(|c| !c.role.is_empty());
+                        } else if !response.is_null() {
+                            let sent = if replay || read { handle.send_wait(response.to_string()).await } else { handle.send(response.to_string()) };
                             if !sent { break; }
                             self.ack_response(&account, &socket_id, &response).await;
                         }
@@ -1337,7 +1459,13 @@ impl Hub {
                 }
             }
         }
-        polls.abort_all();
+        handle.close(1000, "closed");
+        if tokio::time::timeout(self.close_left(), requests.finish(&handle))
+            .await
+            .is_err()
+        {
+            requests.tasks.abort_all();
+        }
         let result = match writer_result {
             Some(result) => result,
             None => writer.await,

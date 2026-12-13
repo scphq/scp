@@ -180,6 +180,8 @@ pub(super) enum Dispatch {
     XTopic(Box<(Contact, Value)>),
     /// a publish whose contact subscribers are reached with the account released
     Fanout(Box<Fanout>),
+    /// a snapshot read on the account's objectives engine
+    ObjRead(Box<super::obj::ObjRead>),
     /// an objectives call that waits for its answer or chat messages with the account released
     ObjWait(Box<super::obj::ObjWait>),
 }
@@ -1276,6 +1278,7 @@ impl Hub {
     ) -> Result<Value> {
         match step {
             Dispatch::Done(v) => Ok(v),
+            Dispatch::ObjRead(read) => read.run(account).await,
             Dispatch::ObjWait(wait) => wait.run().await,
             Dispatch::XTopic(call) => {
                 let (contact, call) = *call;

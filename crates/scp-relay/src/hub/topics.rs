@@ -1292,7 +1292,7 @@ impl AccountHub {
     /// A call on a contact account's topic: the sender this connection acts as, checked here, then the step that reaches that account.
     pub(super) async fn topic_step(
         &mut self,
-        id: &str,
+        request: obj::Request<'_>,
         conn: &Connection,
         method: &str,
         p: &Value,
@@ -1341,9 +1341,9 @@ impl AccountHub {
             }
             return if conn.role == "bridge" {
                 let forward = json!({"from":sender.handle,"method":"obj_subscribe","params":call,"narrow":p["narrow"]});
-                self.obj_forward(id, conn, &forward).await.map(Some)
+                self.obj_forward(request, conn, &forward).await.map(Some)
             } else {
-                self.obj_client(id, conn, "obj_subscribe", &call)
+                self.obj_client(request, conn, "obj_subscribe", &call, rows)
                     .await
                     .map(Some)
             };

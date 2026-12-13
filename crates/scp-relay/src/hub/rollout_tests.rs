@@ -96,26 +96,8 @@ type Client = WebSocketStream<tokio::io::DuplexStream>;
 
 /// A socket the hub serves over a transport that holds 64 bytes.
 async fn served_socket() -> (Arc<Hub>, Grant, Client, tokio::task::JoinHandle<()>) {
-    use tokio_tungstenite::tungstenite::protocol::Role;
     let (hub, g) = fixture().await;
-    let (near, far) = tokio::io::duplex(64);
-    let served = WebSocketStream::from_raw_socket(near, Role::Server, None).await;
-    let client = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
-    let request = crate::AuthRequest {
-        method: axum::http::Method::GET,
-        path: "/".into(),
-        headers: axum::http::HeaderMap::new(),
-        peer: "127.0.0.1:1".parse().unwrap(),
-        tls_client_cert_der: None,
-    };
-    let serving = tokio::spawn(hub.clone().websocket(
-        g.clone(),
-        served,
-        262_144,
-        300_000,
-        crate::AuthChain(Vec::new()),
-        request,
-    ));
+    let (client, serving) = serve_socket(&hub, &g, 64).await;
     (hub, g, client, serving)
 }
 

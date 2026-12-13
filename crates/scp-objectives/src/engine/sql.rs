@@ -174,11 +174,18 @@ pub fn is_storage(e: &RelayError) -> bool {
 
 pub type TxWork<'a> = BoxFuture<'a, Result<Value, RelayError>>;
 
+/// One committed snapshot for the whole future, isolated from other readers and the writer. Route statements and
+/// nested reads by task and store, refuse transactions and writes, and release the lease even if the future is dropped.
+#[async_trait]
+pub trait SnapshotReader: Send + Sync {
+    async fn read_only<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError>;
+}
+
 /// What the engine needs from a store: one statement at a time, and a transaction around a unit of work. Inside
 /// [`ObjSql::transaction`], every [`ObjSql::all`] made by the work runs in that transaction; an `Err` from the work rolls it back.
 /// A `transaction` inside another is a savepoint: an `Err` from its work rolls back that work alone, and the outer
-/// transaction goes on. The engine never runs two calls at once on one store, so a store needs no further isolation from
-/// the engine.
+/// transaction goes on. The engine runs one unit at a time on a store unless the store offers a
+/// [concurrent reader](ObjSql::concurrent_reader) and the host opts in.
 #[async_trait]
 pub trait ObjSql: Send + Sync {
     fn dialect(&self) -> Dialect;
@@ -196,6 +203,12 @@ pub trait ObjSql: Send + Sync {
     /// Whether [`ObjSql::read`] reads in a snapshot, so a read that wrote in a transaction of its own reads again.
     fn snapshots(&self) -> bool {
         false
+    }
+
+    /// Available only on snapshot stores. Wrappers may forward the reader if their own lookups can overlap.
+    /// The work still issues statements through the wrapper's [`ObjSql::all`].
+    fn concurrent_reader(&self) -> Option<&dyn SnapshotReader> {
+        None
     }
 
     /// Whether the current task runs inside a transaction of this store, or None when the store cannot tell. The engine's
@@ -235,6 +248,10 @@ impl ObjSql for Classified {
 
     fn snapshots(&self) -> bool {
         self.0.snapshots()
+    }
+
+    fn concurrent_reader(&self) -> Option<&dyn SnapshotReader> {
+        self.0.concurrent_reader()
     }
 
     fn in_transaction(&self) -> Option<bool> {

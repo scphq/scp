@@ -58,6 +58,36 @@ pub(in crate::hub) async fn fixture_at(
         crate::http::grant(&identity),
     )
 }
+pub(in crate::hub) async fn serve_socket(
+    hub: &Arc<Hub>,
+    g: &Grant,
+    capacity: usize,
+) -> (
+    WebSocketStream<tokio::io::DuplexStream>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (near, far) = tokio::io::duplex(capacity);
+    let served = WebSocketStream::from_raw_socket(near, Role::Server, None).await;
+    let client = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
+    let request = crate::AuthRequest {
+        method: axum::http::Method::GET,
+        path: "/".into(),
+        headers: axum::http::HeaderMap::new(),
+        peer: "127.0.0.1:1".parse().unwrap(),
+        tls_client_cert_der: None,
+    };
+    let serving = tokio::spawn(hub.clone().websocket(
+        g.clone(),
+        served,
+        262_144,
+        300_000,
+        crate::AuthChain(Vec::new()),
+        request,
+    ));
+    (client, serving)
+}
+
 pub(in crate::hub) fn request(id: i64, method: &str, params: Value) -> Value {
     json!({"id":id,"method":method,"params":params})
 }

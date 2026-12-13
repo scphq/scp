@@ -1,10 +1,12 @@
 //! Objectives (SPEC 21) on the relay: each account's org spaces in an engine of its own, with the account's members and endpoints as
 //! principals. Owners and admins are stewards; a scoped session only reads. Asks and chat turns go out through the hub's own send
 //! path, objectives messages reach only bridges that serve objectives, and dashboards of members who may see them hear the events.
-use super::obj_host::{LiveKey, Outbox, Queued, RelayHost};
+use super::obj_host::{Directory, LiveKey, Outbox, Queued, READ_VIEW, ReadView, RelayHost};
 use super::*;
 use scp_core::protocol::{ErrorCode, LIMITS, RelayError};
-use scp_objectives::engine::{AskSent, ObjChatLaunch, ObjSql, Objectives, SqlValue, sql};
+use scp_objectives::engine::{
+    AskSent, OBJ_CONCURRENT_READS, ObjChatLaunch, ObjSql, Objectives, SnapshotReader, SqlValue, sql,
+};
 use scp_objectives::sql_args;
 use scp_objectives::store::{PostgresObjStore, SqliteObjStore};
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
@@ -86,6 +88,18 @@ impl ObjStores {
         !matches!(self.backend, ObjBackend::Off)
     }
 
+    /// Let the socket receive the next frame while this request runs. The home checks the store at dispatch.
+    pub fn socket_read(&self, body: &Value) -> bool {
+        if matches!(self.backend, ObjBackend::Off | ObjBackend::Memory) {
+            return false;
+        }
+        let method = match string(body, "method") {
+            "obj_forward" => string(&body["params"], "method"),
+            method => method,
+        };
+        OBJ_CONCURRENT_READS.contains(&method)
+    }
+
     async fn admin(&self, url: &str) -> std::result::Result<&sqlx::PgPool, RelayError> {
         self.admin
             .get_or_try_init(|| async {
@@ -99,7 +113,7 @@ impl ObjStores {
             .await
     }
 
-    fn schema(account_id: &str) -> String {
+    pub(super) fn schema(account_id: &str) -> String {
         format!("obj_{}", store_name(account_id))
     }
 
@@ -164,15 +178,16 @@ impl ObjStores {
 /// the test hook `SCP_TEST_HOST_WRITE_FAILS=<marker>`, read only while `SCP_TEST_HOOKS=1`, the hub's own write also fails after
 /// the engine's work for any change whose result holds the marker.
 struct HostSql {
-    inner: Arc<dyn ObjSql>,
     marker: Option<String>,
-    failed: Arc<std::sync::atomic::AtomicBool>,
+    host: Arc<RelayHost>,
+    #[cfg(test)]
+    pause: Arc<super::obj_tests::StatementPause>,
 }
 
 #[async_trait::async_trait]
 impl ObjSql for HostSql {
     fn dialect(&self) -> scp_objectives::engine::Dialect {
-        self.inner.dialect()
+        self.host.sql.dialect()
     }
 
     async fn all(
@@ -180,7 +195,16 @@ impl ObjSql for HostSql {
         query: &str,
         params: &[scp_objectives::engine::SqlValue],
     ) -> std::result::Result<Vec<scp_objectives::engine::Row>, RelayError> {
-        self.inner.all(query, params).await
+        #[cfg(test)]
+        if self.in_transaction() == Some(true) {
+            self.pause.hit(query, params, true).await;
+        }
+        let rows = self.host.sql.all(query, params).await;
+        #[cfg(test)]
+        if rows.is_ok() && self.in_transaction() == Some(true) {
+            self.pause.hit(query, params, false).await;
+        }
+        rows
     }
 
     async fn transaction<'a>(
@@ -188,8 +212,10 @@ impl ObjSql for HostSql {
         work: scp_objectives::engine::sql::TxWork<'a>,
     ) -> std::result::Result<Value, RelayError> {
         let marker = self.marker.as_deref();
-        let failed = &self.failed;
-        self.inner
+        let failed = &self.host.failed;
+        let _pending = self.host.pending_on_drop();
+        self.host
+            .sql
             .transaction(Box::pin(async move {
                 let out = work.await;
                 let unstaged = failed.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -209,11 +235,19 @@ impl ObjSql for HostSql {
         &'a self,
         work: scp_objectives::engine::sql::TxWork<'a>,
     ) -> std::result::Result<Value, RelayError> {
-        self.inner.read(work).await
+        self.host.sql.read(work).await
     }
 
     fn snapshots(&self) -> bool {
-        self.inner.snapshots()
+        self.host.sql.snapshots()
+    }
+
+    fn concurrent_reader(&self) -> Option<&dyn SnapshotReader> {
+        self.host.sql.concurrent_reader()
+    }
+
+    fn in_transaction(&self) -> Option<bool> {
+        self.host.sql.in_transaction()
     }
 }
 
@@ -221,6 +255,284 @@ impl ObjSql for HostSql {
 pub(super) struct ObjHome {
     pub engine: Arc<Objectives>,
     pub host: Arc<RelayHost>,
+    #[cfg(test)]
+    pub pause: Arc<super::obj_tests::StatementPause>,
+}
+
+/// Judge rounds share a request key. Reads and waits follow the originating connection, if any.
+pub(super) struct Request<'a> {
+    pub key: &'a str,
+    pub connection: Option<&'a str>,
+}
+
+/// An authenticated read owned by its request task after the account lock is released.
+pub(super) struct ObjRead {
+    home: Arc<ObjHome>,
+    view: ReadView,
+    caller: ObjCaller,
+    connection: Option<String>,
+    socket: Option<SocketHandle>,
+    from: String,
+    method: String,
+    params: Value,
+    wait: u64,
+}
+
+impl ObjRead {
+    /// None means the snapshot still has the same authority.
+    async fn recheck(&self, hub: &AccountHub) -> Result<Option<ObjCaller>> {
+        let mut caller = self.caller.clone();
+        let released = || Error::new("unauthorized", "endpoint released");
+        let member = caller.kind == ObjCallerKind::Member;
+        let actor = caller.principal.strip_prefix("mb_").unwrap_or_default();
+        let conn = self
+            .connection
+            .as_ref()
+            .map(|id| {
+                hub.connections
+                    .get(id)
+                    .ok_or_else(|| Error::new("unauthorized", "connection closed"))
+            })
+            .transpose()?;
+        let bridge = conn.is_some_and(|c| c.role == "bridge");
+        let sender = if bridge || conn.is_some_and(|c| c.role == "client") {
+            Some(
+                self.view
+                    .rows
+                    .iter()
+                    .find(|e| e.id == self.from && !retired(e))
+                    .ok_or_else(released)?,
+            )
+        } else {
+            None
+        };
+        let access = self.view.take_access();
+        let (live, mut unchanged) = self.view.check_rows(&access, sender).await?;
+        let directory = &self.view.directory;
+        let bound_agents = access.agents == Some(ObjCallerKind::Member);
+        let machines = if bridge || !member || access.machine_member || bound_agents {
+            let machines = hub.store.machines(&hub.account_id).await?;
+            if access.machine_member || bound_agents {
+                let owner = if actor == "0" { "" } else { actor };
+                let relevant = |m: &&Machine| access.machine_member || m.actor_id == owner;
+                fn binding(m: &Machine) -> (&str, &str) {
+                    (&m.name, &m.actor_id)
+                }
+                unchanged &= directory
+                    .machines
+                    .iter()
+                    .filter(relevant)
+                    .map(binding)
+                    .eq(machines.iter().filter(relevant).map(binding));
+            }
+            machines
+        } else {
+            Vec::new()
+        };
+        if let Some(conn) = conn {
+            let grant = conn
+                .grant
+                .as_ref()
+                .ok_or_else(|| Error::new("unauthorized", "missing grant"))?;
+            let actor_id = if bridge || !member {
+                let old = sender.ok_or_else(released)?;
+                if bridge && (!live || old.machine != conn.machine || old.token_hash.is_some()) {
+                    return Err(Error::new(
+                        "not_found",
+                        &format!("no endpoint {}/{}", conn.machine, old.handle),
+                    ));
+                }
+                if !bridge && (conn.endpoint != self.from || old.machine != conn.machine || !live) {
+                    return Err(released());
+                }
+                let binding = machines
+                    .iter()
+                    .find(|m| m.name == conn.machine)
+                    .filter(|m| m.token_id == grant.token_id)
+                    .ok_or_else(released)?;
+                if !directory.machines.iter().any(|m| {
+                    m.name == binding.name
+                        && m.kind == binding.kind
+                        && m.token_id == binding.token_id
+                        && m.actor_id == binding.actor_id
+                }) {
+                    return Err(released());
+                }
+                if member && binding.actor_id.is_empty() {
+                    let known = self.home.host.member(&caller.principal).await;
+                    caller.steward &= known.is_some_and(|m| steward_role(m.role.as_deref()));
+                }
+                &binding.actor_id
+            } else {
+                if conn.role == "client" && (conn.endpoint != self.from || !live) {
+                    return Err(released());
+                }
+                if grant.actor_id.is_empty() {
+                    caller.steward &= matches!(grant.role, Role::Owner | Role::Admin);
+                }
+                &grant.actor_id
+            };
+            if sender.is_some_and(|e| (e.kind == "human") != member) {
+                return Err(released());
+            }
+            if member {
+                let expected = if actor_id.is_empty() {
+                    "0"
+                } else {
+                    actor_id.as_str()
+                };
+                if actor != expected {
+                    return Err(released());
+                }
+                caller.read_only |= grant.scoped || conn.role == "observer";
+            }
+        }
+        if member || access.stewards || access.member_names || access.machine_member {
+            let members = hub.store.members(&hub.account_id).await?;
+            if access.stewards || access.member_names || access.machine_member {
+                unchanged &= directory.members.len() == members.len()
+                    && directory.members.iter().zip(&members).all(|(old, now)| {
+                        old.id == now.id
+                            && (!access.stewards || old.role == now.role)
+                            && (!access.member_names || old.name == now.name)
+                    });
+            }
+            if member {
+                if let Some(member) = members.iter().find(|m| m.id == actor) {
+                    caller.steward &= matches!(member.role, Role::Owner | Role::Admin);
+                } else if actor != "0" || directory.members.iter().any(|m| m.id == actor) {
+                    return Err(Error::new(
+                        "unauthorized",
+                        "the member is no longer in the account",
+                    ));
+                }
+            }
+        }
+        Ok((!unchanged || caller != self.caller).then_some(caller))
+    }
+
+    async fn snapshot(&self) -> Result<Value> {
+        #[cfg(test)]
+        self.home.pause.reads.fetch_add(1, Ordering::SeqCst);
+        let call = self
+            .home
+            .engine
+            .call(&self.caller, &self.method, self.params.clone());
+        READ_VIEW
+            .scope(self.view.clone(), Box::pin(call))
+            .await
+            .map_err(relay_error)
+    }
+
+    async fn poll(&mut self, account: &Mutex<AccountHub>) -> Result<Value> {
+        let mut result = self.snapshot().await?;
+        if self.method == "obj_chat_messages" && self.wait > 0 {
+            let until = tokio::time::Instant::now() + Duration::from_millis(self.wait);
+            while !chat_ready(&result) {
+                // A snapshot can drain another call's frames. Publish before sleeping if free.
+                if self.home.host.tick_due()
+                    && let Ok(mut hub) = account.try_lock()
+                {
+                    hub.obj_flush().await;
+                }
+                let last = wait_tick(until, self.socket.as_ref()).await?;
+                self.authorize_tick().await?;
+                result = self.snapshot().await?;
+                if last {
+                    break;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn run(mut self, account: &Mutex<AccountHub>) -> Result<Value> {
+        let result = self.poll(account).await;
+        // The last snapshot and its lease have ended. Only the result we return needs the lock.
+        let mut hub = account.lock().await;
+        let checked = async {
+            if let Some(caller) = self.recheck(&hub).await? {
+                self.view = hub.obj_view(&self.home, hub.all_endpoints().await?).await?;
+                self.caller = caller;
+                return self.snapshot().await;
+            }
+            result
+        }
+        .await;
+        // A refused read can commit upkeep, and any reader can drain another call's callbacks.
+        if self.home.host.needs_flush() {
+            hub.obj_flush().await;
+        }
+        checked
+    }
+
+    async fn authorize_tick(&mut self) -> Result<()> {
+        let host = &self.home.host;
+        if self.caller.kind == ObjCallerKind::Member {
+            let role = member_role(
+                host.store.as_ref(),
+                &host.account_id,
+                &self.caller.principal,
+            )
+            .await?;
+            if let Some(role) = role {
+                self.caller.steward &= matches!(role, Role::Owner | Role::Admin);
+            }
+        } else {
+            let sender = self
+                .view
+                .rows
+                .iter()
+                .find(|e| e.id == self.from)
+                .ok_or_else(|| Error::new("unauthorized", "endpoint released"))?;
+            if self.view.sender(sender).await?.is_none() {
+                return Err(Error::new("unauthorized", "endpoint released"));
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn wait_tick(until: tokio::time::Instant, socket: Option<&SocketHandle>) -> Result<bool> {
+    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    let interval = Duration::from_millis(250);
+    let sleep = tokio::time::sleep(left.min(interval));
+    if let Some(socket) = socket {
+        let mut close = socket.close.subscribe();
+        tokio::select! {
+            _ = close.wait_for(Option::is_some) => return Err(Error::new("unauthorized", "connection closed")),
+            _ = sleep => {}
+        }
+    } else {
+        sleep.await;
+    }
+    Ok(left <= interval)
+}
+
+async fn member_role(
+    store: &dyn RelayStore,
+    account_id: &str,
+    principal: &str,
+) -> Result<Option<Role>> {
+    let id = principal.strip_prefix("mb_").unwrap_or_default();
+    let role = store
+        .members(account_id)
+        .await?
+        .into_iter()
+        .find(|m| m.id == id)
+        .map(|m| m.role);
+    if role.is_none() && id != "0" {
+        return Err(Error::new(
+            "unauthorized",
+            "the member is no longer in the account",
+        ));
+    }
+    Ok(role)
+}
+
+fn chat_ready(result: &Value) -> bool {
+    result["messages"].as_array().is_some_and(|m| !m.is_empty())
+        || matches!(result["state"].as_str(), Some("ended" | "failed"))
 }
 
 const CHAT_STOP_MS: i64 = 86_400_000;
@@ -401,6 +713,7 @@ impl Kept {
 
 /// A wait an `obj_ask` or `obj_chat_messages` asked for, run with the account released.
 pub(super) struct ObjWait {
+    socket: Option<SocketHandle>,
     engine: Arc<Objectives>,
     store: Arc<dyn RelayStore>,
     account_id: String,
@@ -412,15 +725,36 @@ pub(super) struct ObjWait {
 }
 
 impl ObjWait {
-    pub(super) async fn run(self) -> Result<Value> {
-        let mut result = self.result.clone();
+    fn after(
+        home: &ObjHome,
+        caller: ObjCaller,
+        method: &str,
+        params: Value,
+        result: &Value,
+        wait: u64,
+    ) -> Option<Self> {
+        let waits = wait > 0
+            && ((method == "obj_ask" && result["pending"] == true)
+                || (method == "obj_chat_messages"
+                    && result["messages"].as_array().is_some_and(Vec::is_empty)));
+        waits.then(|| Self {
+            socket: None,
+            engine: home.engine.clone(),
+            store: home.host.store.clone(),
+            account_id: home.host.account_id.clone(),
+            caller,
+            method: method.to_owned(),
+            params,
+            result: result.clone(),
+            until: tokio::time::Instant::now() + Duration::from_millis(wait),
+        })
+    }
+
+    pub(super) async fn run(mut self) -> Result<Value> {
+        let mut result = self.result.take();
         let mut caller = self.caller.clone();
         loop {
-            let left = self
-                .until
-                .saturating_duration_since(tokio::time::Instant::now());
-            let last = left <= Duration::from_millis(250);
-            tokio::time::sleep(left.min(Duration::from_millis(250))).await;
+            let last = wait_tick(self.until, self.socket.as_ref()).await?;
             caller = self.reauthorized(caller).await?;
             if self.method == "obj_ask" {
                 let ask = result["ask"]["id"].as_str().unwrap_or_default().to_owned();
@@ -440,9 +774,7 @@ impl ObjWait {
                     .call(&caller, &self.method, self.params.clone())
                     .await
                     .map_err(relay_error)?;
-                if again["messages"].as_array().is_some_and(|m| !m.is_empty())
-                    || matches!(again["state"].as_str(), Some("ended" | "failed"))
-                {
+                if chat_ready(&again) {
                     return Ok(again);
                 }
             }
@@ -468,6 +800,7 @@ impl ObjWait {
         principal: &str,
     ) -> Self {
         Self {
+            socket: None,
             engine,
             store,
             account_id: account_id.into(),
@@ -499,22 +832,10 @@ impl ObjWait {
     pub(super) async fn reauthorized(&self, mut caller: ObjCaller) -> Result<ObjCaller> {
         match caller.kind {
             ObjCallerKind::Member => {
-                let id = caller.principal.strip_prefix("mb_").unwrap_or_default();
-                let member = self
-                    .store
-                    .members(&self.account_id)
-                    .await?
-                    .into_iter()
-                    .find(|m| m.id == id);
-                match member {
-                    Some(m) => caller.steward = matches!(m.role, Role::Owner | Role::Admin),
-                    None if id == "0" => {}
-                    None => {
-                        return Err(Error::new(
-                            "unauthorized",
-                            "the member is no longer in the account",
-                        ));
-                    }
+                if let Some(role) =
+                    member_role(self.store.as_ref(), &self.account_id, &caller.principal).await?
+                {
+                    caller.steward = matches!(role, Role::Owner | Role::Admin);
                 }
             }
             _ => {
@@ -632,7 +953,6 @@ impl AccountHub {
             .await
             .map_err(relay_error)?
             .ok_or_else(|| Error::new("method_not_found", "this relay serves no objectives"))?;
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let host = Arc::new(RelayHost {
             account_id: self.account_id.clone(),
             handle: self.handle.clone(),
@@ -641,24 +961,28 @@ impl AccountHub {
             sql: sql.clone(),
             rows: std::sync::Mutex::default(),
             out: std::sync::Mutex::default(),
-            failed: failed.clone(),
+            staged_pending: AtomicUsize::new(1),
+            tick_retry: std::sync::Mutex::default(),
+            failed: AtomicBool::new(false),
             skew: std::sync::atomic::AtomicI64::new(0),
             directory: std::sync::Mutex::default(),
         });
+        #[cfg(test)]
+        let pause = Arc::new(super::obj_tests::StatementPause::default());
         let engine_sql: Arc<dyn ObjSql> = Arc::new(HostSql {
-            inner: sql.clone(),
             marker: std::env::var("SCP_TEST_HOOKS")
                 .is_ok_and(|v| v == "1")
                 .then(|| std::env::var("SCP_TEST_HOST_WRITE_FAILS").ok())
                 .flatten()
                 .filter(|m| !m.is_empty()),
-            failed,
+            host: host.clone(),
+            #[cfg(test)]
+            pause: pause.clone(),
         });
-        let engine = Arc::new(Objectives::new(
-            engine_sql,
-            host.clone(),
-            Some(self.limits.objectives()),
-        ));
+        let engine = Arc::new(
+            Objectives::new(engine_sql, host.clone(), Some(self.limits.objectives()))
+                .with_concurrent_reads(),
+        );
         engine.migrate().await.map_err(relay_error)?;
         let (big, serial) = match sql.dialect() {
             scp_objectives::engine::Dialect::Sqlite => {
@@ -683,7 +1007,12 @@ impl AccountHub {
         ] {
             sql.all(&statement, &[]).await.map_err(relay_error)?;
         }
-        let home = Arc::new(ObjHome { engine, host });
+        let home = Arc::new(ObjHome {
+            engine,
+            host,
+            #[cfg(test)]
+            pause,
+        });
         self.obj = Some(home.clone());
         Ok(home)
     }
@@ -808,7 +1137,31 @@ impl AccountHub {
         })
     }
 
-    /// One engine call with the account's endpoints as it sees them; what a call that fails queued is taken back.
+    async fn obj_view(&self, home: &ObjHome, rows: Vec<Endpoint>) -> Result<ReadView> {
+        let directory = Directory {
+            members: self.store.members(&self.account_id).await?,
+            machines: self.store.machines(&self.account_id).await?,
+        };
+        Ok(home.host.refresh_view(rows, directory))
+    }
+
+    /// Admission and the snapshot use the same endpoint, member and binding rows.
+    async fn obj_read_view(
+        &mut self,
+        method: &str,
+        rows: Vec<Endpoint>,
+    ) -> Result<Option<ReadView>> {
+        if OBJ_CONCURRENT_READS.contains(&method) {
+            let home = self.obj_home().await?;
+            let sql = home.engine.sql();
+            if sql.concurrent_reader().is_some() && sql.in_transaction() == Some(false) {
+                return self.obj_view(&home, rows).await.map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// One engine call under the account lock.
     pub(super) async fn obj_engine(
         &mut self,
         caller: &ObjCaller,
@@ -823,11 +1176,7 @@ impl AccountHub {
             return Err(Error::new("method_not_found", "a bridge method only"));
         }
         let home = self.obj_home().await?;
-        home.host.refresh(self.all_endpoints().await?);
-        home.host.refresh_directory(super::obj_host::Directory {
-            members: self.store.members(&self.account_id).await?,
-            machines: self.store.machines(&self.account_id).await?,
-        });
+        self.obj_view(&home, self.all_endpoints().await?).await?;
         match Box::pin(home.engine.call(caller, method, params)).await {
             Ok(value) => Ok(value),
             Err(e) => {
@@ -840,10 +1189,11 @@ impl AccountHub {
     /// An `obj_*` call from a hub client: its human acts as the member of its grant, its agent as itself.
     pub(super) async fn obj_client(
         &mut self,
-        request: &str,
+        request: Request<'_>,
         conn: &Connection,
         method: &str,
         p: &Value,
+        rows: Vec<Endpoint>,
     ) -> Result<xacct::Dispatch> {
         if method == "obj_chat_sync" {
             return Err(Error::new("method_not_found", "a bridge method only"));
@@ -858,17 +1208,24 @@ impl AccountHub {
             .grant
             .clone()
             .ok_or_else(|| Error::new("unauthorized", "missing grant"))?;
-        let rows = self.endpoints().await?;
+        if conn.role == "client" && conn.endpoint.is_empty() {
+            return Err(Error::new("unauthorized", "endpoint released"));
+        }
         let me = if conn.endpoint.is_empty() {
             None
         } else {
             Some(
                 rows.iter()
-                    .find(|e| e.id == conn.endpoint)
+                    .find(|e| e.id == conn.endpoint && !retired(e))
                     .cloned()
                     .ok_or_else(|| Error::new("unauthorized", "endpoint released"))?,
             )
         };
+        let from = match &me {
+            Some(e) => e.id.clone(),
+            None => Self::obj_human(&rows)?,
+        };
+        let view = self.obj_read_view(method, rows).await?;
         let caller = match &me {
             Some(e) if e.kind != "human" => ObjCaller {
                 principal: e.id.clone(),
@@ -877,7 +1234,7 @@ impl AccountHub {
                 read_only: false,
             },
             _ => {
-                let actor = self.obj_member(&g.actor_id).await?;
+                let actor = self.obj_member(&g.actor_id, view.as_ref()).await?;
                 self.obj_member_caller(
                     actor.as_ref().map(|m| m.id.as_str()),
                     Some(actor.as_ref().map_or(g.role, |m| m.role)),
@@ -887,16 +1244,12 @@ impl AccountHub {
                 .await?
             }
         };
-        let from = match &me {
-            Some(e) => e.id.clone(),
-            None => self.obj_human().await?,
-        };
         let max_s = if conn.socket.is_some() {
             LIMITS.wait_max_s
         } else {
             self.limits.duration("httpWaitS", 25)
         };
-        self.obj_call(request, conn.clone(), caller, method, p, &from, max_s)
+        self.obj_call(request, conn.clone(), caller, method, p, &from, max_s, view)
             .await
     }
 
@@ -904,7 +1257,7 @@ impl AccountHub {
     /// only reads.
     pub(super) async fn obj_forward(
         &mut self,
-        request: &str,
+        request: Request<'_>,
         c: &Connection,
         p: &Value,
     ) -> Result<xacct::Dispatch> {
@@ -915,10 +1268,12 @@ impl AccountHub {
             .as_str()
             .filter(|s| !s.contains('/'))
             .ok_or_else(|| invalid("from is a handle on the bridge's own machine"))?;
-        let rows = self.endpoints().await?;
+        let rows = self.all_endpoints().await?;
         let sender = rows
             .iter()
-            .find(|e| e.machine == c.machine && e.handle == from && e.token_hash.is_none())
+            .find(|e| {
+                !retired(e) && e.machine == c.machine && e.handle == from && e.token_hash.is_none()
+            })
             .cloned()
             .ok_or_else(|| Error::new("not_found", &format!("no endpoint {}/{from}", c.machine)))?;
         let method = p["method"]
@@ -927,16 +1282,21 @@ impl AccountHub {
             .ok_or_else(|| invalid("method is an objectives method"))?
             .to_owned();
         let narrow = p["narrow"] == true;
+        let view = self.obj_read_view(&method, rows).await?;
         let caller = if sender.kind == "human" {
-            let bound = self
-                .store
-                .machines(&self.account_id)
-                .await?
-                .into_iter()
+            let fetched;
+            let machines = if let Some(view) = &view {
+                &view.directory.machines
+            } else {
+                fetched = self.store.machines(&self.account_id).await?;
+                &fetched
+            };
+            let bound = machines
+                .iter()
                 .find(|m| m.name == c.machine)
-                .map(|m| m.actor_id)
+                .map(|m| m.actor_id.as_str())
                 .unwrap_or_default();
-            let actor = self.obj_member(&bound).await?;
+            let actor = self.obj_member(bound, view.as_ref()).await?;
             let full = c.grant.as_ref().is_some_and(|g| !g.scoped);
             self.obj_member_caller(
                 actor.as_ref().map(|m| m.id.as_str()),
@@ -970,20 +1330,31 @@ impl AccountHub {
             &params,
             &sender.id,
             LIMITS.wait_max_s,
+            view,
         )
         .await
     }
 
     /// The account member with this id as the account holds it now, with its current role; a member who left is `unauthorized`.
-    async fn obj_member(&self, member: &str) -> Result<Option<scp_relay_store::Member>> {
+    async fn obj_member(
+        &self,
+        member: &str,
+        view: Option<&ReadView>,
+    ) -> Result<Option<scp_relay_store::Member>> {
         if member.is_empty() {
             return Ok(None);
         }
-        self.store
-            .members(&self.account_id)
-            .await?
-            .into_iter()
+        let fetched;
+        let members = if let Some(view) = view {
+            &view.directory.members
+        } else {
+            fetched = self.store.members(&self.account_id).await?;
+            &fetched
+        };
+        members
+            .iter()
             .find(|m| m.id == member)
+            .cloned()
             .map(Some)
             .ok_or_else(|| Error::new("unauthorized", "the member is no longer in the account"))
     }
@@ -1179,12 +1550,10 @@ impl AccountHub {
     }
 
     /// The account's own human endpoint, which a member's asks come from.
-    async fn obj_human(&self) -> Result<String> {
-        self.endpoints()
-            .await?
-            .into_iter()
-            .find(|e| e.kind == "human" && e.machine.is_empty())
-            .map(|e| e.id)
+    fn obj_human(rows: &[Endpoint]) -> Result<String> {
+        rows.iter()
+            .find(|e| e.kind == "human" && e.machine.is_empty() && !retired(e))
+            .map(|e| e.id.clone())
             .ok_or_else(|| Error::new("unavailable", "the account has no human endpoint"))
     }
 
@@ -1193,18 +1562,37 @@ impl AccountHub {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn obj_call(
         &mut self,
-        request: &str,
+        request: Request<'_>,
         origin: Connection,
         caller: ObjCaller,
         method: &str,
         params: &Value,
         from: &str,
         wait_max_s: u64,
+        view: Option<ReadView>,
     ) -> Result<xacct::Dispatch> {
         let mut local = params.as_object().cloned().unwrap_or_default();
         local.remove("home");
         let wait = local.remove("wait_s");
         let local = Value::Object(local);
+        let socket = request
+            .connection
+            .and_then(|id| self.connections.get(id))
+            .and_then(|c| c.socket.clone());
+        if let Some(view) = view {
+            return Ok(xacct::Dispatch::ObjRead(Box::new(ObjRead {
+                home: self.obj_home().await?,
+                view,
+                caller,
+                connection: request.connection.map(str::to_owned),
+                socket,
+                from: from.to_owned(),
+                method: method.to_owned(),
+                params: local,
+                wait: wait_ms(wait.as_ref(), wait_max_s),
+            })));
+        }
+        let request = request.key;
         let sends = matches!(method, "obj_ask" | "obj_chat_send");
         let client_id = params["client_id"].as_str().map(str::to_owned);
         let sending = client_id
@@ -1348,21 +1736,9 @@ impl AccountHub {
             let _ = self.dashboard.send(frame);
         }
         let wait = wait_ms(wait.as_ref(), wait_max_s);
-        let waits = wait > 0
-            && ((method == "obj_ask" && result["pending"] == true)
-                || (method == "obj_chat_messages"
-                    && result["messages"].as_array().is_some_and(Vec::is_empty)));
-        if waits {
-            return Ok(xacct::Dispatch::ObjWait(Box::new(ObjWait {
-                engine: home.engine.clone(),
-                store: self.store.clone(),
-                account_id: self.account_id.clone(),
-                caller,
-                method: method.to_owned(),
-                params: local,
-                result,
-                until: tokio::time::Instant::now() + Duration::from_millis(wait),
-            })));
+        if let Some(mut wait) = ObjWait::after(&home, caller, method, local, &result, wait) {
+            wait.socket = socket;
+            return Ok(xacct::Dispatch::ObjWait(Box::new(wait)));
         }
         Ok(xacct::Dispatch::Done(result))
     }
@@ -1641,21 +2017,40 @@ impl AccountHub {
         let Some(home) = self.obj.clone() else {
             return;
         };
+        #[cfg(test)]
+        home.pause.flushes.fetch_add(1, Ordering::SeqCst);
+        let pending = &home.host.staged_pending;
+        // An interrupted drain must stay visible even if it discovered work in a clean home.
+        let before = pending.fetch_max(1, Ordering::AcqRel).max(1);
+        let mut failed = false;
         for _ in 0..4 {
             let out = home.host.take();
             let live = !out.is_empty();
             if live && let Err(e) = self.obj_live(&home, out).await {
+                failed = true;
                 tracing::warn!(code = %e.code, "objectives: live frames were not all published");
             }
             match self.obj_drain(&home).await {
-                Ok(drained) if !drained && !live => return,
+                Ok(false) if !live => {
+                    // Never clear a stage or commit that raced the last empty SELECT.
+                    let _ =
+                        pending.compare_exchange(before, 0, Ordering::AcqRel, Ordering::Acquire);
+                    break;
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(code = %e.code, "objectives: staged work waits for the next flush");
-                    return;
+                    failed = true;
                 }
             }
+            if failed {
+                break;
+            }
         }
+        *obj_host::locked(&home.host.tick_retry) = failed.then(|| {
+            let next = tokio::time::Instant::now() + Duration::from_secs(5);
+            (pending.load(Ordering::Acquire), next)
+        });
     }
 
     /// Carries out staged work, oldest first, stopping at the first failure; whether there was any.
@@ -2020,12 +2415,17 @@ impl AccountHub {
     /// Live frames of committed changes: events rendered for each member who may see them, chat turns to their readers, the
     /// notices of paused trees, and lifecycle work a store failure kept in memory.
     async fn obj_live(&mut self, home: &ObjHome, out: Outbox) -> Result<()> {
-        let mut rest = out;
-        let done = self.obj_live_each(home, &mut rest).await;
-        if done.is_err() {
-            home.host.requeue(rest);
+        // Keep the unpublished remainder on failure or cancellation.
+        struct Live<'a>(&'a RelayHost, Outbox);
+        impl Drop for Live<'_> {
+            fn drop(&mut self) {
+                if !self.1.is_empty() {
+                    self.0.requeue(std::mem::take(&mut self.1));
+                }
+            }
         }
-        done
+        let mut rest = Live(&home.host, out);
+        self.obj_live_each(home, &mut rest.1).await
     }
 
     /// Publishes live work from the front of `rest`, removing each piece only once it went out; on a failure the rest stays.
@@ -2274,13 +2674,19 @@ impl AccountHub {
                 Some(&member.name),
             )
             .await?;
-        let from = self.obj_human().await?;
+        let rows = self.all_endpoints().await?;
+        let from = Self::obj_human(&rows)?;
+        let view = self.obj_read_view(method, rows).await?;
         let origin = Connection {
             tty: true,
             ..Connection::default()
         };
         let max_s = self.limits.duration("httpWaitS", 25);
-        self.obj_call(request, origin, caller, method, &params, &from, max_s)
+        let request = Request {
+            key: request,
+            connection: None,
+        };
+        self.obj_call(request, origin, caller, method, &params, &from, max_s, view)
             .await
     }
 
