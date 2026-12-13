@@ -214,6 +214,13 @@
             "type"
           ],
           "additionalProperties": false
+        },
+        "decision": {
+          "$ref": "#/$defs/Decision"
+        },
+        "choice": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
         }
       },
       "required": [
@@ -1213,6 +1220,13 @@
         },
         "live": {
           "type": "boolean"
+        },
+        "decision": {
+          "$ref": "#/$defs/Decision"
+        },
+        "choice": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
         }
       },
       "required": [
@@ -4418,6 +4432,70 @@
       },
       "required": [
         "field"
+      ],
+      "additionalProperties": false
+    },
+    "Decision": {
+      "type": "object",
+      "description": "SPEC 7.14. A sender may omit type (choice); the broker stores and returns it set.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "context": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "effect": {
+                "type": "string",
+                "maxLength": 280
+              },
+              "recommended": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "label"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "title",
+        "options"
       ],
       "additionalProperties": false
     }

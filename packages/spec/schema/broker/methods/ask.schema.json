@@ -76,13 +76,36 @@
         "wait_s": {
           "type": "number",
           "minimum": 0
+        },
+        "decision": {
+          "$ref": "../types.schema.json#/$defs/Decision"
+        },
+        "choice": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
         }
       },
       "required": [
-        "to",
-        "body"
+        "to"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "required": [
+            "choice"
+          ]
+        }
+      ]
     },
     "Result": {
       "type": "object",

@@ -2,11 +2,15 @@
 
 ## Status of this document
 
-This document is the stable specification of the Swarm Communication Protocol, version 1.2. Versions 1.1 and 1.2 are compatible revisions of version 1: peers of all three interoperate, and all are identified on the wire by the protocol string `scp/1`. Version 1.1 adds topics (section 20) and version 1.2 adds objectives (section 21, Appendices I and J); a server advertises each in its `hello` capabilities, and a peer that does not know one never sees it. The specification is normative: a conforming broker, hub or harness integration implements every MUST and MUST NOT stated here.
+This document is the stable specification of the Swarm Communication Protocol, version 1.3. Versions 1.1, 1.2 and 1.3 are compatible revisions of version 1: peers of all four interoperate, and all are identified on the wire by the protocol string `scp/1`. Version 1.1 adds topics (section 20), version 1.2 adds objectives (section 21, Appendices I and J) and version 1.3 adds decisions (section 7.14); a server advertises each in its `hello` capabilities, and a peer that does not know one never sees it, except that a client that does not know decisions reads a decision as a plain request and its answer as a plain reply. The specification is normative: a conforming broker, hub or harness integration implements every MUST and MUST NOT stated here.
 
 ## Abstract
 
 The Swarm Communication Protocol lets autonomous agents running in heterogeneous harnesses exchange short text messages with each other and with their human, at the harness's natural turn boundaries, without a human relaying them. A per-user local broker routes messages between endpoints on one machine, a per-account hub federates the brokers of one account's machines, and hubs of two consenting accounts exchange messages through contacts. Every delivered message is framed as untrusted data. Reach between endpoints is governed by scopes that follow the spawn parentage of the agents, widened only by an authority over the endpoint and clipped to that authority's own reach. Replies are optional by default; a sender can explicitly require one. Loop guards, rate limits and an optional content judge bound what a swarm can do to itself and to others.
+
+### Changes in version 1.3
+
+- **Decisions** (section 7.14): an agent asks its machine's human to choose among options with a `decision` on a request, and the human answers with a `choice` on the reply. The broker writes both bodies, so a reader that does not know decisions sees a plain question and answer, and the first answer settles the decision. A broker that serves them lists `decisions` in `hello` (section 5.3) and serves the `decisions` method (Appendix A); message blocks show `decision` and `choice` (section 7.9). Decisions stay on one broker: a hub serves none and a bridge never carries one.
 
 ### Changes in version 1.2
 
@@ -217,7 +221,7 @@ Validation of a received line, in order:
 Every connection MUST begin with `hello`. Any other method on a connection that has not completed `hello` is refused `unauthorized` ("call hello first"), including unknown methods. A second `hello` is `invalid_params`.
 
 - `params.protocol` MUST equal `scp/1`. A broker MUST refuse any other value with `invalid_params`. There is no version negotiation: a peer that speaks another version is refused.
-- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A broker or hub that serves topics lists `topics` (section 20). A broker or hub that serves objectives lists `objectives` (section 21). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
+- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A broker or hub that serves topics lists `topics` (section 20). A broker or hub that serves objectives lists `objectives` (section 21). A local broker that serves decisions lists `decisions` (section 7.14); a hub does not. A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
 
 Result of every `hello`:
 
@@ -334,7 +338,7 @@ A 1.1 peer renders `local/` where a 1 peer rendered `me/`. Version 1 brokers alr
 
 - The reference implementation's runner request and runner lifecycle input (`IMPLEMENTATION.md`, Runners; section 19.4) carry `parent` as `me/<machine>/<handle>`. A runner passes it to `spawn --under` on another machine, whose CLI may be of version 1 and link a spawn only under `me/<machine>/<handle>`. A runner reply's `address` MAY use `me/`, `local/` or `<org>/` as its user part.
 - A bridge mirrors a view's `address` as `local/<handle>` (section 14.2). A hub takes the handle from the segment after the last `/`, so a hub of either version reads either form.
-- Versions also mix on one machine: after an upgrade, the hooks and MCP servers of sessions opened before it keep running and talk to the new broker. A version 1 client finds itself by the `me/` prefix of its own address. A client that reads `local/` therefore lists the capability `local_addresses` in its `hello` `capabilities` (section 5.3). On a connection whose `hello` does not list it, a broker MUST render every local address as `me/` (`me/<handle>`, `me/`, `me/relay`), in results and notifications alike. Free text (message bodies, notes, titles, summaries, hook context) is sent as written. Addresses of other machines and accounts are not affected.
+- Versions also mix on one machine: after an upgrade, the hooks and MCP servers of sessions opened before it keep running and talk to the new broker. A version 1 client finds itself by the `me/` prefix of its own address. A client that reads `local/` therefore lists the capability `local_addresses` in its `hello` `capabilities` (section 5.3). On a connection whose `hello` does not list it, a broker MUST render every local address as `me/` (`me/<handle>`, `me/`, `me/relay`), in results and notifications alike. Free text (message bodies, notes, titles, summaries, hook context) and a message's `decision` (section 7.14) are sent as written. Addresses of other machines and accounts are not affected.
 
 ### 6.4 Claims
 
@@ -561,13 +565,15 @@ A session can work off the relay and join on demand.
 | `shown_at` | timestamp? | broker | Set only by `inbox` on a delivery a deferred hook showing already acknowledged (section 7.11): when that hook showed it. |
 | `for` | `{address, subagent}`? | broker | Set only on a delivery to an idle subagent that its root's waker is offered (section 6.9): the subagent's address and id. |
 | `via` | string? | broker | Set only on a delivery of a publish: the topic address (section 20.4). |
+| `decision` | Decision? | sender | On a request to the local human: the options it asks the human to choose from, as the broker stored them (section 7.14). |
+| `choice` | string? | sender | On a reply to a decision: the id of the option it picks (section 7.14). |
 
 - A client MUST NOT send any of `from`, `id`, `seq`, `hop`, `created_at`, `auth`, `expires_at`, `relation` at the top level of `send` parameters. A broker or hub MUST refuse them `invalid_params`.
 - The fields marked broker or relay MUST be computed by the relays, never copied from anything the sender supplies.
 
 ### 7.3 Send parameters and validation
 
-`send` parameters: `to` (string or string[]), `body` (string), `kind?`, `thread?`, `reply_to?`, `data_class?`, `attachments?`, `client_id?`, `ttl_s?`, `mime?`, `require_reply?`, `live?`.
+`send` parameters: `to` (string or string[]), `body` (string; absent with `decision`, optional with `choice`), `kind?`, `thread?`, `reply_to?`, `data_class?`, `attachments?`, `client_id?`, `ttl_s?`, `mime?`, `require_reply?`, `live?`, `decision?`, `choice?` (section 7.14).
 
 The broker MUST apply these checks in this order; the first failure refuses the whole send:
 
@@ -576,6 +582,7 @@ The broker MUST apply these checks in this order; the first failure refuses the 
 | 1 | A server-only field is present. | `invalid_params` |
 | 2 | The policy file failed to load. | `policy_refused` |
 | 3 | Each attachment is `{kind: "path"}` with an absolute path that exists and lies under the sender's working directory or a configured root. The broker replaces each path by its real path. | `invalid_params`, `not_found` |
+| 3a | `decision` and `choice` are well formed and placed as section 7.14 says. The broker then writes the body, which every later check reads. | `invalid_params`, `too_large`, `not_found`, `secret_refused` |
 | 4 | Judge gate, when a boundary applies (section 15). | see section 15 |
 | 5 | `client_id` is a string of at most 128 characters. | `invalid_params`, `too_large` |
 | 6 | `body` is a string of at most `LIMITS.bodyBytes` (64 KiB). | `invalid_params`, `too_large` |
@@ -595,6 +602,7 @@ The broker MUST apply these checks in this order; the first failure refuses the 
 | 19 | Daily cap. | `rate_limited` |
 | 20 | Per recipient: pair pause, pair burst, pair per minute and per hour, policy, inbox capacity. | `loop_guard`, `rate_limited`, `policy_refused`, `inbox_full` |
 | 21 | Tree rate, group rate. | `loop_guard`, `rate_limited` |
+| 22 | A reply from a decision's human settles the decision as it is stored: the decision has not expired and no earlier answer settled it (section 7.14). | `not_found`, `invalid_params` |
 
 A target that is a topic address (section 20.1) is refused `invalid_params`: a topic is published to, never sent to.
 
@@ -636,7 +644,7 @@ On success the broker stores the message once and one delivery per recipient, ac
 ### 7.7 Idempotency
 
 - A send with `client_id` is keyed by (sender endpoint, `client_id`) for `LIMITS.idempotencyS` (24 h).
-- The key covers a hash of the sorted recipient ids, body, kind, requested thread, parent id, data class, sorted attachment paths, mime, ttl and whether `require_reply` is set.
+- The key covers a hash of the sorted recipient ids, body, kind, requested thread, parent id, data class, sorted attachment paths, mime, ttl and whether `require_reply` is set, and, only when set, the decision in its stored form and the choice (section 7.14), so the key of a send without them is unchanged.
 - A repeat with the same hash MUST return the stored result with `duplicate: true` and MUST NOT create a delivery, wake anyone or emit an event. A repeat with a different hash is `invalid_params`.
 - The idempotency lookup happens after validation, credential and scope checks and before hop, rate and inbox checks.
 - Repair transfers the retired sender's keys, including judged sends, to the survivor, whose entries win collisions. Hashes and stored results stay unchanged. A retry whose recipient ids changed still fails the hash check.
@@ -691,7 +699,7 @@ A message with relation="parent" is the exception: it comes from the agent that 
 **Message block.** Each message is rendered as:
 
 ```
-<relay-message from="<address>" [via="<topic>"] [relation="<relation>"] [key="<parent_key>"] [human="true"] [account="<account>" contact="true"] harness="<harness or unknown>" auth="<auth>" [tty="false"] kind="<kind>" class="<data_class>" id="<id>" short="<short id>" thread="<thread>" [reply_to="<id>"] [seq="<seq>"] [for="<for.address>" subagent="<for.subagent>"]>
+<relay-message from="<address>" [via="<topic>"] [relation="<relation>"] [key="<parent_key>"] [human="true"] [account="<account>" contact="true"] harness="<harness or unknown>" auth="<auth>" [tty="false"] kind="<kind>" [decision="<decision.type>"] [choice="<choice>"] class="<data_class>" id="<id>" short="<short id>" thread="<thread>" [reply_to="<id>"] [seq="<seq>"] [for="<for.address>" subagent="<for.subagent>"]>
 <body>
 [attachments, read only if relevant: <path>, <path>]
 </relay-message>
@@ -752,7 +760,7 @@ With `member: true`, a reference that matches no delivery MAY resolve to another
 3. `pending: true` with `ended[] {address, state}`: every recipient present at the send is gone (offline and its hook session ended after the ask, or its status `done`, or offline for at least 10 s).
 4. `pending: true`: the wait elapsed or the connection closed.
 
-If the judge holds the request, `ask` returns `held` at once without waiting.
+If the judge holds the request, `ask` returns `held` at once without waiting. A reply to a decision is returned with its `choice` (section 7.14).
 
 ### 7.13 Receipts
 
@@ -766,6 +774,51 @@ The result (`MessageReceipts`) carries `id`, `thread` and `recipients[]`, one pe
 | `read_at` | When the delivery was acknowledged, or null. Null while only a deferred showing acknowledged it. |
 | `delivered_at` | Present while only a deferred showing (section 7.11) acknowledged the delivery: when it did. The text reaches the model with its next request. |
 | `shown_at` | When a hook or channel showed the delivery, or null. |
+
+### 7.14 Decisions
+
+A decision is a request with which an agent asks its machine's human to choose among options; the answer is a reply that may name the option it picks. Decisions are optional: a local broker that serves them lists `decisions` in `hello` (section 5.3), and a client MUST NOT send `decision` or `choice` to a server that does not list it. In every other respect a decision is a request: `ask`, `ask_wait`, `require_reply`, expiry, receipts and the judge apply to it as to any request.
+
+**Decision.** `send` and `ask` take `decision`:
+
+| Member | Type | Rule |
+| --- | --- | --- |
+| `type` | string? | `^[a-z][a-z0-9_-]{0,31}$`; absent means `choice`. It is stored and returned; nothing interprets it. |
+| `title` | string | The question: one line of 1 to 200 characters. |
+| `context` | string? | What the human needs to know to choose: at most 4096 characters, newlines kept. |
+| `options` | Option[] | 1 to 16 options. |
+| `refs` | string[]? | At most 8 references (paths, URLs, message ids), each one line of 1 to 512 characters. |
+
+An Option is `{id, label, effect?, recommended?}`: `id` matches `^[a-z0-9][a-z0-9_-]{0,31}$` and is unique in the decision, `label` is one line of 1 to 200 characters, `effect` (what choosing it does) is one line of at most 280, and `recommended` is true on at most one option.
+
+**Stored form.** The broker removes control characters (section 7.9) from every text and trims it; in a one-line member each run of whitespace, newlines included, becomes one space first. Lengths count UTF-16 code units of the cleaned text. `type` is set to `choice` when absent; an empty `context`, `effect` or `refs` and a `recommended` that is false are dropped; `null` counts as absent. Members keep the order of the tables above. The envelope returns `decision` in this stored form, and the idempotency key (section 7.7) and the judge's fingerprint cover it.
+
+**Placement.** A send with `decision` MUST be refused `invalid_params` unless all of these hold: it is a `request` (an `ask` is one) without `choice` and without `body`; its sender is an agent of this machine; and its `to` is one address that resolves to this broker's human (`local/`). A decision therefore never goes to a group, a topic, an agent or another machine, and never reaches a bridge or a hub. A send with `choice` MUST be refused `invalid_params` unless all of these hold: `choice` matches the option id pattern; it is a `reply` whose `reply_to` names a decision that has an option with that id (a message the sender cannot name is `not_found`, section 7.6); its sender is the human the decision asked; and its `to` is one address that resolves to the decision's sender. A `body` sent with a `choice` is the human's note.
+
+An unknown member at either level, a wrong type, a bad pattern, a duplicate id, a second recommended option, or an option or ref count out of range is `invalid_params`; a text over its length is `too_large`; a credential in any string of a decision, its `type` and ids included, is `secret_refused` (section 7.8). These checks come before the judge and before any routing (section 7.3, check 3a).
+
+**Bodies.** The broker writes the body of both, so a reader that knows nothing of decisions sees a plain question and answer. A decision's body is these blocks joined by a blank line (`\n\n`), the context block only with a `context` and the refs block only with `refs`:
+
+```
+<title>
+
+<context>
+
+Options:
+- <id>: <label>[ (recommended)][ - <effect>]
+
+Refs: <ref>, <ref>
+
+Answer with one option's id, or in your own words.
+```
+
+The options block has one line per option, in order, joined by `\n`; the refs are joined by `, `. A choice's body is `<id>: <label>` of the option it picks, followed by `\n\n` and the note when the sender's body is not empty. Every later check of section 7.3, the credential scan and the judge among them, reads the body the broker wrote.
+
+**Settlement.** A decision is open while it is stored, unexpired and unanswered. The first reply to it from the human it asked, with or without `choice` (a reply without one answers in the human's own words), settles it in the same transaction that stores the reply (section 7.3, check 22): of two answers racing, exactly one is stored. A later reply from that human is refused `invalid_params` ("this decision is already answered"), except an identical retry under the same `client_id`, which returns `duplicate` (section 7.7). A reply to a decision that has expired is refused `not_found`, as is one to a decision that was purged. A reply from any other endpoint neither settles a decision nor carries a `choice`.
+
+**Listing.** `decisions {after?, limit?}` returns the open decisions addressed to the caller's endpoint as `{decisions, next}`: envelopes without `seq`, oldest first by id (section 7.2), each with an id greater than `after`, at most `LIMITS.inboxPage` (100; a larger `limit` is clamped, one below 1 counts as 1). `next` is the id of the last one returned, else `after`, else null. Only the human is ever asked a decision, so any other endpoint gets an empty list. The list depends neither on deliveries (another connection of the human may acknowledge a decision without answering it) nor on reply rows. A client reads it at start, on reconnect, after `lagged` and when a `fleet` `message` event names its own address.
+
+**Elsewhere.** Scope applies as to any send (section 10.7); `human_always` (section 10.4) lets every local agent reach the human by default, so only a policy `send_to` rule keeps an agent from asking. A `publish` takes neither member (section 20.4). A hub serves no decisions and ignores both members. A decision's text, like any body, is never written to the audit log or a `fleet` event.
 
 ---
 
@@ -1556,6 +1609,8 @@ The local judge does not judge cross-account sends (in mode `enforce` it audits 
 
 Categories: `secret`, `pii`, `injection`, `code`, `private`, `spam`, `offtopic`.
 
+A send carrying a `decision` or a `choice` (section 7.14) is judged on the body the broker wrote for it. A `hold` or `redact` verdict on it, a failed judgement held under `fail: "closed"` included, refuses it `judge_refused` (audited `judge_refuse`): a decision or choice is never held or partly redacted.
+
 ### 15.3 Pre-filter
 
 A deterministic pre-filter runs first, without any model:
@@ -1708,6 +1763,7 @@ A conforming broker:
 - [ ] Never writes message bodies to the audit log.
 - [ ] Where it lists `topics`: implements local topics, their access, subscriptions, cursors, retention and caps, and publishes with per-subscriber refusals (section 20), and routes global topics to its hub (section 20.8).
 - [ ] Where it lists `objectives`: implements local spaces, items, records, roles, filters, rollups, cycles, events, notifications and grant objectives (section 21), and forwards org calls to its hub (section 21.9).
+- [ ] Where it lists `decisions`: places, validates, stores and returns `decision` and `choice`, writes their bodies, settles a decision at its first answer, serves `decisions` (section 7.14), and never holds or partly redacts one (section 15.2).
 
 ### 18.2 Hub
 
@@ -1743,6 +1799,7 @@ A conforming integration:
 - [ ] Never fails its host, surfaces errors to it, or blocks it beyond a bounded deadline (section 8.2).
 - [ ] Derives harness-instance keys, session keys and attestations as the host's binding fixes them (Appendix E on Unix), so that its keys are byte-identical to every other integration's on the host.
 - [ ] Keeps the steer note and the `relation` and `key` attributes intact.
+- [ ] Shows the `decision` and `choice` attributes as section 7.9 says, and sends `decision` or `choice` only to a broker that lists `decisions`.
 
 An integration with push capability additionally:
 
@@ -1849,7 +1906,7 @@ A topic is visible, in `topics` and to every topic method, only to endpoints it 
 
 ### 20.4 Publish
 
-`publish {topic, body, ...}` takes the send parameters of section 7.3 without `to`, `reply_to`, `require_reply` and `live`, and with `kind` one of `message`, `request` or `status`. The server:
+`publish {topic, body, ...}` takes the send parameters of section 7.3 without `to`, `reply_to`, `require_reply`, `live`, `decision` and `choice`, and with `kind` one of `message`, `request` or `status`; a `decision` or `choice` is refused `invalid_params` before the judge, for a local or a global topic alike. The server:
 
 1. Applies the send's own checks once, in the order of section 7.3: server-only fields, policy load, attachments (local topics only), judge, `client_id`, body, kind, data class, mime, ttl, credentials, thread, idempotency (keyed by publisher and `client_id`, hashing the topic in place of the recipients), hop, thread limit and daily cap. A publish counts as one message toward the daily cap and the tree rate, and toward the topic's own `topicPerMinute` (off by default; `rate_limited`). The topic must be visible (`not_found`) and the publisher allowed to publish (`scope_refused`).
 2. Selects every subscription that is not muted, is not the publisher's, and whose endpoint the topic still admits.
@@ -2503,6 +2560,7 @@ The results of `cloud_status` and `bridge_relink`, and the `file` members of the
 | `ask_wait` | `id`, `wait_s?` | AskResult | `invalid_params`, `not_found` | ep (asker) |
 | `inbox` | `after?`, `limit?` (at most 100), `wait_s?`, `offer?` | `{messages, next, hold?}` | `invalid_params` | ep |
 | `ack` | `seqs` (at most 100) | `{acked}` | `invalid_params` | ep |
+| `decisions` | `after?` (a decision's id), `limit?` (at most 100) | `{decisions, next}` (section 7.14) | `invalid_params` | ep, when advertised |
 | `message` | `id` (reference, section 7.10), `member?` | `{message}` (Envelope, thread message or null) | `invalid_params` | ep |
 | `receipts` | `id` (id, suffix of 4 or more, or `last`; section 7.13) | MessageReceipts | `invalid_params`, `not_found` | ep (sender) |
 | `title` | `text` | EndpointView | `invalid_params`, `too_large`, `secret_refused` | ep (agent) |
@@ -2595,7 +2653,7 @@ Hub methods: client `hello`, `whoami`, `send`, `ask`, `ask_wait`, `inbox`, `ack`
 }
 ```
 
-A server sends a `fleet` notification as `Notification`. A server that lists `objectives` also sends `ObjNotification` and `ObjChatNotification` (section 21.7) to connections that called `obj_watch`. The Envelope's optional `obj` field is `{space, item, seq, type, chat?}` (sections 21.7 and 21.10).
+A server sends a `fleet` notification as `Notification`. A server that lists `objectives` also sends `ObjNotification` and `ObjChatNotification` (section 21.7) to connections that called `obj_watch`. The Envelope's optional `obj` field is `{space, item, seq, type, chat?}` (sections 21.7 and 21.10). Its optional `decision` is `{type, title, context?, options: [{id, label, effect?, recommended?}], refs?}` and its optional `choice` an option's id (section 7.14).
 
 **Envelope.**
 
@@ -2631,7 +2689,9 @@ A server sends a `fleet` notification as `Notification`. A server that lists `ob
     "relation": { "enum": ["parent", "ancestor", "child"] },
     "parent_key": { "type": "string", "pattern": "^[0-9a-z]{6}$" },
     "shown_at": { "type": "string", "format": "date-time" },
-    "via": { "type": "string", "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$" }
+    "via": { "type": "string", "pattern": "#[a-z0-9][a-z0-9._-]{0,62}$" },
+    "decision": { "type": "object", "required": ["title", "options"] },
+    "choice": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" }
   }
 }
 ```
@@ -2701,7 +2761,7 @@ A server sends a `fleet` notification as `Notification`. A server that lists `ob
 | `wakeEtaMaxS` | 3600 | `endpointRetireS` | 86400 |
 | `endpointRetireMax` | 1000 | `historicAfterS` | 3600 |
 
-**Other local values.** Line 256 KiB; partial line 30 s; 32 concurrent requests per connection; 4 MiB output buffer (the last three are defaults an embedding MAY change at broker start); title 64 characters; labels 16; `client_id` 128 characters; mime 64 characters; selectors per list 64; message short id 6 characters, suffix references at least 4.
+**Other local values.** Line 256 KiB; partial line 30 s; 32 concurrent requests per connection; 4 MiB output buffer (the last three are defaults an embedding MAY change at broker start); title 64 characters; labels 16; `client_id` 128 characters; mime 64 characters; selectors per list 64; message short id 6 characters, suffix references at least 4; a decision (section 7.14): title and option labels 200 characters, context 4096, effects 280, 1 to 16 options, at most 8 refs of 512, ids and type 32.
 
 **Topics** (section 20). A broker or hub that lists `topics` reports these in `limits` too, each configurable: `topicPerMinute` null (off), `topicSubscribers` 1000 per topic, `topicsMax` 256 per broker or account, `topicRetainMax` 100.
 
@@ -2799,6 +2859,7 @@ The reference integration exposes the pull surface (section 8.1) as these MCP to
 | `relay_inbox` | `wait_s` (0 to 50), `ack` (default true) | `inbox`, `ack` |
 | `relay_ask` | `to`, `body`, `wait_s` (default 30), `require_reply?` | `ask` |
 | `relay_ask_wait` | `id`, `wait_s` (default 30) | `ask_wait` |
+| `relay_decide` | `title`, `options` (1 to 16 `{id, label, effect?, recommended?}`), `context?`, `refs?`, `private?`, `wait_s` (default 30) | `ask {to: "local/", decision}` with a `client_id` (section 7.14), only to a broker that lists `decisions`, else the tool refuses `unavailable` |
 | `relay_set_status` | `state`, `note?` | `status` |
 | `relay_set_now` | `now` | `status {note}` |
 | `relay_set_title` | `title` (at most 64) | `title` |
@@ -2829,7 +2890,7 @@ The reference integration exposes the pull surface (section 8.1) as these MCP to
 | `relay_join` | `name` | a session binding and its `hello {claim}` (section 14.9) |
 | `relay_leave` | | `leave`, then the binding is dropped |
 
-Not served: `relay_spawn`, `relay_rules`, `relay_group`, `relay_publish`, `relay_subscribe`, `relay_topics`, `relay_peek`, `relay_set_peek`, `relay_link_accept`.
+Not served: `relay_spawn`, `relay_decide`, `relay_rules`, `relay_group`, `relay_publish`, `relay_subscribe`, `relay_topics`, `relay_peek`, `relay_set_peek`, `relay_link_accept`.
 
 ---
 
