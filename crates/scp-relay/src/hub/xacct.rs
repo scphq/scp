@@ -1154,7 +1154,7 @@ impl Hub {
         } else {
             method
         };
-        let step = if matches!(inner, "obj_ask" | "obj_chat_send") {
+        let step = if matches!(inner, "obj_ask" | "obj_chat_send") || method == "bridge_grant_map" {
             // The sender is a drop guard. Let a locked store operation finish, but interrupt
             // an unlocked judge wait even if the socket task was aborted.
             let (guard, cancelled) = watch::channel(());

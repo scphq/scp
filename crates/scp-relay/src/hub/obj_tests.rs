@@ -4,6 +4,9 @@ use scp_objectives::engine::SqlValue;
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use tokio::sync::oneshot;
 
+#[path = "grant_tests.rs"]
+mod bridge_grants;
+
 const ITEM: &str = "SELECT * FROM obj_items WHERE id = ?";
 const SPACES: &str = "SELECT * FROM obj_spaces WHERE archived_at IS NULL ORDER BY slug LIMIT ?";
 const CHAT: &str = "SELECT * FROM obj_chats WHERE id = ?";
@@ -177,6 +180,17 @@ async fn chat_bridge(
         assert!(hello["result"].get("chat_sync").is_none(), "{hello}");
     }
     assert!(hello["result"].get("binding").is_none());
+    if objectives && serves {
+        let binding = account.lock().await.connections[&id].binding.clone().unwrap();
+        assert!(validation::pattern!(r"^b_[0-9a-f]{32}$", &binding));
+        assert_eq!(
+            hello["result"]["grant_maps"],
+            json!({"version":1,"binding":binding}),
+            "{hello}"
+        );
+    } else {
+        assert!(hello["result"].get("grant_maps").is_none(), "{hello}");
+    }
     for (n, (method, params)) in [
         (
             "mirror",

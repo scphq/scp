@@ -928,6 +928,13 @@ impl Transaction {
             .map(DataRow::payload)
             .transpose()
     }
+    async fn all<T: DeserializeOwned>(&mut self, sql: &str, args: Vec<Bind>) -> Result<Vec<T>> {
+        self.rows(sql, args)
+            .await?
+            .iter()
+            .map(DataRow::payload)
+            .collect()
+    }
     async fn commit(self) -> Result<()> {
         match self {
             Self::Sqlite(t) => t.commit().await,
@@ -1033,8 +1040,97 @@ impl Backend for PostgresStore {
         &self.db
     }
 }
+
+#[async_trait]
+impl GrantGuard for Transaction {
+    async fn release(self: Box<Self>) -> Result<()> {
+        (*self).commit().await
+    }
+}
+
+#[async_trait]
+impl GrantStore for Database {
+    async fn lock_grant(
+        &self,
+        a: &str,
+        token: &str,
+    ) -> Result<(GrantSnapshot, Box<dyn GrantGuard>)> {
+        let mut tx = self.begin(a).await?;
+        let lock = match self {
+            Self::Sqlite(_) => "",
+            Self::Postgres(_) => {
+                // New parents need a foreign key lock on the account even at an empty address.
+                tx.rows("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", args![a])
+                    .await?;
+                " FOR SHARE"
+            }
+        };
+        let machines = tx
+            .all(
+                &format!("SELECT payload FROM machines WHERE account_id=$1 ORDER BY name{lock}"),
+                args![a],
+            )
+            .await?;
+        let members = tx
+            .all(
+                &format!(
+                    "SELECT payload FROM members WHERE account_id=$1 ORDER BY created_at,id{lock}"
+                ),
+                args![a],
+            )
+            .await?;
+        let endpoints = tx
+            .all(
+                &format!(
+                    "SELECT payload FROM endpoints WHERE account_id=$1 ORDER BY machine,handle,id{lock}"
+                ),
+                args![a],
+            )
+            .await?;
+        let credential = tx
+            .one(
+                &format!("SELECT payload FROM credentials WHERE account_id=$1 AND id=$2{lock}"),
+                args![a, token],
+            )
+            .await?;
+        let mut objective_machines = std::collections::HashSet::new();
+        let mut denied_at = None;
+        let denied = format!("denied:{token}");
+        for row in tx
+            .rows(
+                &format!(
+                    "SELECT key,payload FROM hub_state WHERE account_id=$1
+                     AND (key LIKE 'obj_machine:%' OR key=$2){lock}"
+                ),
+                args![a, &denied],
+            )
+            .await?
+        {
+            let key = row.text("key")?;
+            if let Some(machine) = key.strip_prefix("obj_machine:") {
+                objective_machines.insert(machine.to_owned());
+            } else if key == denied {
+                denied_at = Some(row.payload()?);
+            }
+        }
+        let snapshot = GrantSnapshot {
+            machines,
+            members,
+            endpoints,
+            objective_machines,
+            credential,
+            denied_at,
+        };
+        Ok((snapshot, Box::new(tx)))
+    }
+}
+
 #[async_trait]
 impl<T: Backend> RelayStore for T {
+    fn grant_store(&self) -> Option<&dyn GrantStore> {
+        Some(self.db())
+    }
+
     async fn create_account(&self, a: Account) -> Result<Account> {
         let mut t = self.db().begin("host-accounts").await?;
         t.execute("INSERT INTO accounts(id,handle,created_at,payload) VALUES($1,$2,$3,$4) ON CONFLICT(handle) DO NOTHING",args![&a.id,&a.handle,a.created_at,&json(&a)?]).await?;
