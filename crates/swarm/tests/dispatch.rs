@@ -164,7 +164,10 @@ fn meta_help_routes_to_its_entry_and_meta_needs_a_terminal() {
     let out = output(temp.swarm(&["meta", "--help"]));
     assert!(out.status.success(), "{}", text(&out.stderr));
     let help = text(&out.stdout);
-    assert!(help.starts_with("  swarm meta [<address>]"), "{help}");
+    assert!(
+        help.starts_with("  swarm meta [<agent>] [--start claude]"),
+        "{help}"
+    );
     assert!(
         help.ends_with("swarm meta is a terminal screen and takes no --json. Full reference: swarm help --all.\n"),
         "{help}"
@@ -175,7 +178,7 @@ fn meta_help_routes_to_its_entry_and_meta_needs_a_terminal() {
     assert!(stderr.contains("swarm meta needs a terminal"), "{stderr}");
     assert!(!stderr.contains("for usage"), "{stderr}");
     let stray = output(temp.swarm(&["meta", "lead", "--", "--model", "x"]));
-    assert!(text(&stray.stderr).contains("add --start claude"));
+    assert!(text(&stray.stderr).contains("passes no words to the claude it starts"));
     for claudes in [
         &["meta", "--start", "claude", "--", "--help"][..],
         &["meta", "--start", "claude", "--", "-h"],
@@ -183,7 +186,7 @@ fn meta_help_routes_to_its_entry_and_meta_needs_a_terminal() {
         let passed = output(temp.swarm(claudes));
         assert!(!passed.status.success(), "{claudes:?} is not meta's help");
         assert!(text(&passed.stdout).is_empty(), "{claudes:?}");
-        assert!(text(&passed.stderr).contains("swarm meta needs a terminal"));
+        assert!(text(&passed.stderr).contains("passes no words to the claude it starts"));
     }
 }
 

@@ -14,6 +14,7 @@ scp-cli = { path = "../scp-cli" }
 scp-core = { package = "scp-dev-core", path = "../scp-core" }
 scp-mcp = { path = "../scp-mcp" }
 serde_json.workspace = true
+signal-hook.workspace = true
 tokio = { version = "=1.47.1", features = ["rt", "macros", "sync", "time", "signal"] }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true

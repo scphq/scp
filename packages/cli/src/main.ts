@@ -146,13 +146,12 @@ usage:
                                                  HH:MM:SS (a background hook handed it over; it reaches the model with its next
                                                  request), shown by a hook at HH:MM:SS (in its context, not yet marked read), or unread
   ${CLI_NAME} watch                              a live tail of the fleet: presence, messages, status, activity
-  ${CLI_NAME} meta [<address>] [--start claude]  a terminal for working with one orchestrator agent as the human: its
+  ${CLI_NAME} meta [<agent>] [--start claude]    a terminal for working with one orchestrator agent as the human: its
                                                  messages to you, a line per message it trades with other agents (who,
                                                  which way, the kind; never the body), the requests waiting for your
-                                                 answer and its tree; what you type goes to it. Without an address you
+                                                 answer and its tree; what you type goes to it. Without an agent you
                                                  pick one; --start claude starts it first with claude --bg, named
-                                                 <address> or lead, told that you are its user; words after -- go to
-                                                 that claude. Native swarm only
+                                                 <agent> or lead, told that you are its user. Native swarm only
   ${CLI_NAME} set-status <state> [note]          your status line: working, waiting, blocked or done
   ${CLI_NAME} set-title <text>                   what you work on, shown in list, peers and whoami ("" clears it)
   ${CLI_NAME} set-now <text>                     what you are doing right now, one line: your status note, keeping the state

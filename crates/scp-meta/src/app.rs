@@ -11,6 +11,7 @@ use scp_mcp::client::{CallError, Client};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -449,8 +450,35 @@ async fn next(fleet: &mut Option<mpsc::UnboundedReceiver<Vec<u8>>>) -> Option<Ve
     }
 }
 
+/// how the app ended: what was not delivered, each with why (refused, held, queued or of unknown outcome), and the error that ended
+/// it, if one did
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ended {
+    pub undone: Vec<String>,
+    pub error: Option<String>,
+}
+
+fn ended(link: &mut Link, model: &Model, error: Option<String>) -> Ended {
+    let mut undone = std::mem::take(&mut link.undone);
+    undone.extend(
+        link.outbox
+            .iter()
+            .map(|out| format!("outcome unknown: {}", out.what.text())),
+    );
+    undone.extend(model.dock.iter().filter_map(|ask| {
+        let why = match ask.state {
+            Pending::Held { .. } => "held by a judge",
+            Pending::Queued => "queued for the bridge",
+            _ => return None,
+        };
+        let answer = ask.answer.as_deref().unwrap_or_default();
+        Some(format!("your answer to {} is {why}: {answer}", ask.from))
+    }));
+    Ended { undone, error }
+}
+
 /// runs until the human quits or `events` ends, on `bound`, a connection bound as the human at a terminal, and on `connect` once
-/// that is lost. Returns what quitting found undelivered, each with why: refused, held, queued or of unknown outcome
+/// that is lost. Once `signalled` holds a signal it draws nothing more, as the terminal may be gone
 pub async fn run<B: Backend>(
     terminal: &mut Terminal<B>,
     events: &mut mpsc::UnboundedReceiver<Event>,
@@ -458,7 +486,8 @@ pub async fn run<B: Backend>(
     connect: Connect,
     model: &mut Model,
     pace: Pace,
-) -> Result<Vec<String>, String> {
+    signalled: &AtomicUsize,
+) -> Ended {
     let (tx, mut done) = mpsc::unbounded_channel();
     let mut link = Link {
         client: None,
@@ -494,30 +523,18 @@ pub async fn run<B: Backend>(
     let mut fleet = Some(link.up(bound.0, bound.1, model));
     let mut reconcile_at = Instant::now() + link.pace.reconcile;
     let mut quit_at: Option<Instant> = None;
+    // a quit draws once more, to say what it waits for, and then no more
+    let mut farewell = false;
     loop {
-        // a quit, a signal's among them, draws no more: the terminal may be gone
-        if quit_at.is_none() {
-            terminal
-                .draw(|frame| render::draw(frame, model))
-                .map_err(|error| error.to_string())?;
+        let draws = quit_at.is_none() || std::mem::take(&mut farewell);
+        if draws
+            && signalled.load(Ordering::SeqCst) == 0
+            && let Err(error) = terminal.draw(|frame| render::draw(frame, model))
+        {
+            return ended(&mut link, model, Some(error.to_string()));
         }
         if quit_at.is_some_and(|at| link.outbox.is_empty() || Instant::now() >= at) {
-            let mut undone = link.undone;
-            undone.extend(
-                link.outbox
-                    .iter()
-                    .map(|out| format!("outcome unknown: {}", out.what.text())),
-            );
-            undone.extend(model.dock.iter().filter_map(|ask| {
-                let why = match ask.state {
-                    Pending::Held { .. } => "held by a judge",
-                    Pending::Queued => "queued for the bridge",
-                    _ => return None,
-                };
-                let answer = ask.answer.as_deref().unwrap_or_default();
-                Some(format!("your answer to {} is {why}: {answer}", ask.from))
-            }));
-            return Ok(undone);
+            return ended(&mut link, model, None);
         }
         let wake = [link.retry_at, quit_at]
             .into_iter()
@@ -563,6 +580,10 @@ pub async fn run<B: Backend>(
                     Some(Action::Quit) => {
                         quit_at = Some(Instant::now() + link.pace.quit);
                         link.quitting = true;
+                        if !link.outbox.is_empty() {
+                            model.note(format!("quitting once {} sends are answered", link.outbox.len()));
+                            farewell = true;
+                        }
                     }
                     Some(Action::Picked) => link.mail(),
                     Some(Action::Send { to, to_id, text }) => {
@@ -588,7 +609,9 @@ pub async fn run<B: Backend>(
                         model.link = Some("reconnected: loading the fleet".into());
                         fleet = Some(link.up(client, human, model));
                     }
-                    Done::Connected(Err(refused)) if refused.fatal => return Err(refused.message),
+                    Done::Connected(Err(refused)) if refused.fatal => {
+                        return ended(&mut link, model, Some(refused.message));
+                    }
                     Done::Connected(Err(refused)) => {
                         link.connecting = false;
                         model.link = Some(format!("the relay broker is unreachable ({}): reconnecting", refused.message));

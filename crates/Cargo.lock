@@ -2816,6 +2816,7 @@ dependencies = [
  "scp-dev-core",
  "scp-mcp",
  "serde_json",
+ "signal-hook",
  "tokio",
  "unicode-segmentation",
  "unicode-width 0.2.2",

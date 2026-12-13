@@ -35,3 +35,4 @@ ratatui = { version = "=0.30.0", default-features = false, features = ["crosster
 crossterm = "=0.29.0"
 unicode-width = "=0.2.2"
 unicode-segmentation = "=1.14.0"
+signal-hook = "=0.3.18"

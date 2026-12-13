@@ -13,7 +13,7 @@ use scp_broker::store::Engine;
 use scp_cli::Fail;
 use scp_mcp::client::Client;
 use scp_mcp::ps::Env;
-use scp_meta::app::{Connect, Pace, Refused};
+use scp_meta::app::{Connect, Ended, Pace, Refused};
 use scp_meta::model::Model;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -244,9 +244,9 @@ impl Proxy {
     }
 }
 
-/// a test backend the test reads while the app draws into it
+/// a test backend the test reads while the app draws into it, counting the frames drawn
 #[derive(Clone)]
-struct Shared(Rc<RefCell<TestBackend>>);
+struct Shared(Rc<RefCell<TestBackend>>, Rc<std::cell::Cell<usize>>);
 
 impl Shared {
     fn screen(&self) -> String {
@@ -295,6 +295,7 @@ impl Backend for Shared {
         self.0.borrow_mut().window_size()
     }
     fn flush(&mut self) -> Result<(), Self::Error> {
+        self.1.set(self.1.get() + 1);
         self.0.borrow_mut().flush()
     }
 }
@@ -303,7 +304,8 @@ impl Backend for Shared {
 struct Meta {
     backend: Shared,
     keys: mpsc::UnboundedSender<Event>,
-    app: JoinHandle<Result<Vec<String>, String>>,
+    signalled: Rc<AtomicUsize>,
+    app: JoinHandle<Ended>,
 }
 
 /// a reconcile slow enough that only the path under test can explain what shows
@@ -340,15 +342,34 @@ impl Meta {
             })
         });
         let bound = connect().await.unwrap();
-        let backend = Shared(Rc::new(RefCell::new(TestBackend::new(100, 30))));
+        let backend = Shared(
+            Rc::new(RefCell::new(TestBackend::new(100, 30))),
+            Rc::default(),
+        );
         let mut terminal = Terminal::new(backend.clone()).unwrap();
         let (keys, mut events) = mpsc::unbounded_channel();
         let want = want.map(str::to_owned);
+        let signalled = Rc::new(AtomicUsize::new(0));
+        let caught = signalled.clone();
         let app = tokio::task::spawn_local(async move {
             let mut model = Model::new(bound.1.address.clone(), bound.1.id.clone(), want);
-            scp_meta::app::run(&mut terminal, &mut events, bound, connect, &mut model, pace).await
+            let run = scp_meta::app::run(
+                &mut terminal,
+                &mut events,
+                bound,
+                connect,
+                &mut model,
+                pace,
+                &caught,
+            );
+            run.await
         });
-        Meta { backend, keys, app }
+        Meta {
+            backend,
+            keys,
+            signalled,
+            app,
+        }
     }
 
     /// waits until the screen shows every one of `parts`
@@ -382,7 +403,9 @@ impl Meta {
     /// quits and returns what the app reported undelivered
     async fn quit(self) -> Vec<String> {
         drop(self.keys);
-        self.app.await.unwrap().unwrap()
+        let ended = self.app.await.unwrap();
+        assert_eq!(ended.error, None);
+        ended.undone
     }
 }
 
@@ -821,7 +844,16 @@ fn quitting_waits_for_a_send_and_reports_what_did_not_get_through() {
         meta.shows(&[LEAD]).await;
         meta.type_line("last words");
         meta.press(KeyCode::Enter);
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        meta.keys.send(Event::Key(quit)).unwrap();
+        let backend = meta.backend.clone();
         assert_eq!(meta.quit().await, Vec::<String>::new());
+        assert!(
+            backend
+                .screen()
+                .contains("quitting once 1 sends are answered"),
+            "a keyboard quit says what it waits for"
+        );
         assert!(unread(&lead).await.contains(&"last words".to_owned()));
 
         let meta = Meta::start(&proxy, Some("lead"), slow()).await;
@@ -847,6 +879,27 @@ fn quitting_waits_for_a_send_and_reports_what_did_not_get_through() {
         meta.type_line("cut off");
         meta.press(KeyCode::Enter);
         assert_eq!(meta.quit().await, ["outcome unknown: cut off"]);
+    });
+}
+
+#[test]
+fn a_signal_driven_quit_draws_nothing() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let _lead = relay.agent("lead", "claude-code", None).await;
+        let proxy = Proxy::start(&relay);
+        let meta = Meta::start(&proxy, Some("lead"), slow()).await;
+        meta.shows(&[LEAD]).await;
+        meta.type_line("in flight");
+        meta.press(KeyCode::Enter);
+        meta.signalled.store(15, Ordering::SeqCst);
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        meta.keys.send(Event::Key(quit)).unwrap();
+        let backend = meta.backend.clone();
+        let frames = backend.1.get();
+        assert_eq!(meta.quit().await, Vec::<String>::new());
+        assert_eq!(backend.1.get(), frames, "no frame after the signal");
+        assert!(!backend.screen().contains("quitting once"));
     });
 }
 
