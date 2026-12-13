@@ -1208,6 +1208,32 @@ test("local review guards accept an unused or matching approval only for its ite
   expect(other.get()).toMatchObject({ state_category: "completed", version: version + 1 })
 })
 
+for (const condition of ["canceled", "archived"] as const) {
+  test(`local review guards roll back legacy completion of an approved ${condition} item only in required mode`, () => {
+    const f = fixture()
+    f.decide(f.ask())
+    const { close } = legacyWrites(f)
+    const prepare = () => {
+      if (condition === "canceled") f.sql.all("UPDATE obj_items SET state = 'canceled', state_cat = 'canceled', version = version + 1 WHERE id = ?", f.id)
+      else f.sql.all("UPDATE obj_items SET archived_at = 1, version = version + 1 WHERE id = ?", f.id)
+    }
+    const attempt = f.db.transaction(() => {
+      prepare()
+      close()
+    })
+    const before = f.get()
+    expect(before.review.latest).toMatchObject({ state: "approved", used_version: null })
+    expect(attempt).toThrow(guardError)
+    expect(f.get()).toEqual(before)
+
+    prepare()
+    f.blocked()
+    f.change(none)
+    close()
+    expect(f.get().state_category).toBe("completed")
+  })
+}
+
 test("local review guards follow each space's stored mode through disablement and re-enablement", () => {
   const f = fixture()
   const space = f.call("obj_space_create", { slug: "plain", key: "PL" }).id

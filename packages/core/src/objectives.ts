@@ -307,8 +307,9 @@ function fenceWriters(sql: Sql, localSqlite = false): void {
     ${refuse}`)
   sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_done BEFORE UPDATE OF state_cat ON obj_items
     WHEN NEW.state_cat = 'completed' AND OLD.state_cat <> 'completed' AND ${required}
-      AND NOT EXISTS (SELECT 1 FROM obj_reviews WHERE item = NEW.id AND state = 'approved'
-        AND (used_version IS NULL OR used_version = NEW.version))
+      AND (OLD.state_cat = 'canceled' OR NEW.archived_at IS NOT NULL
+        OR NOT EXISTS (SELECT 1 FROM obj_reviews WHERE item = NEW.id AND state = 'approved'
+          AND (used_version IS NULL OR used_version = NEW.version)))
     ${refuse}`)
   sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_insert BEFORE INSERT ON obj_items
     WHEN NEW.state_cat = 'completed' AND ${required}

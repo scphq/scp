@@ -2501,13 +2501,13 @@ A space can require one independent approval before an editor marks work Done. T
 
 - Before updating `obj_spaces.settings`, refuse to replace a required policy with settings that lack a `review` object. Malformed replacement JSON also fails this check.
 - Before inserting into `obj_items`, refuse `state_cat = 'completed'`.
-- Before changing `obj_items.state_cat` from another category to `completed`, require an `obj_reviews` row for that item with `state = 'approved'` and either `used_version IS NULL` or `used_version = NEW.version`. A writer updates the item before marking the approval used, or sets `used_version` to that same resulting version first. Both writes commit together.
+- Before changing `obj_items.state_cat` from another category to `completed`, refuse the change if `OLD.state_cat = 'canceled'` or `NEW.archived_at IS NOT NULL`. Otherwise require an `obj_reviews` row for that item with `state = 'approved'` and either `used_version IS NULL` or `used_version = NEW.version`. A writer updates the item before marking the approval used, or sets `used_version` to that same resulting version first. Both writes commit together.
 
-This release installs no triggers on hub, PostgreSQL or Turso stores, and the hub must provide an equivalent guard or document why it needs none before offering review.
+The triggers live in the local SQLite file and apply to every engine that opens it, including the Turso-backed native broker. This release installs no triggers on hub or PostgreSQL stores, and the hub must provide an equivalent guard or document why it needs none before offering review.
 
-**Downgrades.** Earlier releases rely only on the triggers. In a required space they cannot insert completed work, move work to Done without an approval or drop the policy. They return a generic error for those writes and keep serving.
+**Downgrades.** Earlier releases rely only on the triggers. In a required space they cannot insert completed items or write settings without a `review` object. They cannot move an item from canceled to completed or move an archived item to completed, even with approval. Any other move into completed requires an approval for that item that is unused or marked used for the resulting version. On refusal the broker rolls back the entire write, including the whole batch, returns a generic error and keeps serving.
 
-An older engine omits creator, owner and agent changes from `review_contributors`, so a reviewer who should be excluded can qualify. Sub-items it adds or reopens do not advance the child epoch. An older engine can use an existing approval without checking the material or marking it used. An approval from before a downgrade can therefore close changed work. Request fresh review after a downgrade.
+The triggers do not check material, contributors or the child epoch. An older engine omits creator, owner and agent changes from `review_contributors`, so a reviewer who should be excluded can qualify. Sub-items it adds or reopens do not advance the child epoch. It can close changed work with an earlier approval and leave that approval unused. Request fresh review after a downgrade.
 
 **Policy.** `settings.review` on `obj_space_create` and `obj_space_update` takes one of two objects.
 
