@@ -236,8 +236,8 @@ function chatReport(value: unknown, kind: EndpointKind, incarnation?: string | n
   if (value === null) return null
   const { rev, harness, modes } = value as Record<string, unknown>
   if (
-    !incarnation ||
-    incarnation.indexOf(".") < 1 ||
+    incarnation === null ||
+    (incarnation !== undefined && incarnation.indexOf(".") < 1) ||
     typeof value !== "object" ||
     Object.keys(value).length !== 3 ||
     typeof rev !== "string" ||
@@ -1520,7 +1520,8 @@ export class FederatedCore extends RelayCore {
       )
     const most = options.views ?? (this.endpointCap === null ? PART_VIEWS : Infinity)
     if (views.length > most) throw new RelayError("too_large", `at most ${most} endpoints`)
-    const parsed = [...new Map(views.map((view) => this.parseView(view, !!options.chatSources)).map((view) => [view.handle, view])).values()]
+    const all = views.map((view) => this.parseView(view, !!options.chatSources))
+    const parsed = [...new Map(all.map((view) => [view.handle, view])).values()]
     if (options.syncEndpoints !== undefined) {
       const seen = options.seen ?? new Set<string>()
       const listed = seen.size + parsed.filter((view) => !seen.has(`${machine}/${view.handle}`)).length
@@ -1542,7 +1543,17 @@ export class FederatedCore extends RelayCore {
           (view) => !this.byRemote(`${machine}/${view.handle}`) && (view.was === null || this.byRemote(`${machine}/${view.was}`)?.token_hash !== null),
         ).length
         if (added) this.checkCap(added)
-        const moves = [...this.renames(machine, parsed)].map(([handle, row]) => ({ row, to: `${machine}/${handle}`, children: this.childrenOf(row.remote!) }))
+        const renames = this.renames(machine, parsed)
+        if (options.chatSources) {
+          const leaving = new Set([...renames.values()].map((row) => row.remote))
+          for (const view of all) {
+            if (!view.chatSource || view.scope.incarnation !== undefined) continue
+            const remote = `${machine}/${view.handle}`
+            const before = renames.get(view.handle) ?? (leaving.has(remote) ? undefined : this.byRemote(remote))
+            if (!before?.incarnation || before.incarnation.indexOf(".") < 1) throw new RelayError("invalid_params", "missing chat source holder")
+          }
+        }
+        const moves = [...renames].map(([handle, row]) => ({ row, to: `${machine}/${handle}`, children: this.childrenOf(row.remote!) }))
         for (const { row, children } of moves) {
           affected.add(row.id)
           for (const child of children) affected.add(child)

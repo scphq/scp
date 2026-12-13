@@ -376,7 +376,6 @@ impl Bridge {
         let address = text("endpoint", "");
         let (source, harness, session, transcript, cwd) = if let Some(pin) = pin {
             if synced.is_some_and(|(key, _)| !core.live_chat(key).is_ok_and(|r| r.source == pin.id))
-                || (synced.is_some() && core.obj.remote_peek && !pin.current(core, &address).await)
             {
                 report(SOURCE_CHANGED.into(), false);
                 return false;

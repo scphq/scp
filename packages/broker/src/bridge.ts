@@ -292,6 +292,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   let hubObjectives = false
   let chatLink: ChatLink | null = null
   let chatSources = false
+  const sourceInputs = new Map<string, string>()
   const reported = new Map<string, { key: string; report: ChatReport }>()
   const sourceRetries = new Set<() => void>()
   const grantKey = `grant_maps:${JSON.stringify([options.url, machine])}`
@@ -444,6 +445,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       ws = null
       chatLink = null
       chatSources = false
+      sourceInputs.clear()
       reported.clear()
       ready = false
       const close = event as CloseEvent
@@ -757,11 +759,19 @@ export function startBridge(options: BridgeOptions): Bridge {
     return selectors.some((selector) => matches(selector, subject))
   }
 
-  function resolveSource(view: EndpointView, incarnation: string | null | undefined) {
+  function sourceInput(view: EndpointView, incarnation: string | null | undefined) {
     if (!incarnation || incarnation.indexOf(".") < 1) return null
     const local = core.objLocalSource(view.id, true)
     if (!local?.harness) return null
     const { harness, session, cwd, transcript, revived } = local
+    const key = JSON.stringify([incarnation, handleIn(view.address), harness, session, revived, cwd, transcript])
+    return { key, local, harness }
+  }
+
+  function resolveSource(input: ReturnType<typeof sourceInput>) {
+    if (!input) return null
+    const { local, harness } = input
+    const { session, cwd, transcript } = local
     const claude = harness === "claude" || harness.startsWith("claude-")
     if (!claude && !HEADLESS.has(harness)) return null
     const file = history(transcript)
@@ -775,12 +785,15 @@ export function startBridge(options: BridgeOptions): Bridge {
         return null
       }
     }
-    const key = JSON.stringify([incarnation, handleIn(view.address), harness, session, revived, cwd, transcript, file, modes])
+    const key = JSON.stringify([input.key, file, modes])
     return { key, harness, modes, local }
   }
 
   function chatReport(view: EndpointView, incarnation: string | null | undefined): ChatReport | null {
-    const source = resolveSource(view, incarnation)
+    const input = sourceInput(view, incarnation)
+    if (input) sourceInputs.set(view.id, input.key)
+    else sourceInputs.delete(view.id)
+    const source = resolveSource(input)
     if (!source) {
       reported.delete(view.id)
       return null
@@ -792,20 +805,24 @@ export function startBridge(options: BridgeOptions): Bridge {
     return report
   }
 
-  function sourceChanged(view: EndpointView) {
+  function sourceChanged(view: EndpointView, refresh = false) {
     if (!ready || !chatSources || view.kind !== "agent") return
     if (!mirrored(view)) {
       if (reported.has(view.id)) resync()
       return
     }
     const at = now()
-    const before = reported.get(view.id)?.key
-    if (before !== (reachable(view, at, dayOnly) ? resolveSource(view, core.mirrorScope(view.id).incarnation)?.key : undefined)) send(view, at)
+    const input = reachable(view, at, dayOnly) ? sourceInput(view, core.mirrorScope(view.id).incarnation) : null
+    if (!refresh && sourceInputs.get(view.id) === input?.key) return
+    if (reported.get(view.id)?.key !== resolveSource(input)?.key) send(view, at)
+    else if (input) sourceInputs.set(view.id, input.key)
+    else sourceInputs.delete(view.id)
   }
 
   /** A failed launch can outlive its socket. Keep the token only for a bounded retry to the same owner. */
   function sourceFailed(owner: string | null, binding: string | null, params: Record<string, unknown>) {
     const state = { chat: params.chat, state: "failed", reason: "chat source changed", token: params.token }
+    const handle = typeof params.endpoint === "string" ? handleIn(params.endpoint) : ""
     const until = performance.now() + 60_000
     let delay = 1000
     let timer: ReturnType<typeof setTimeout>
@@ -816,7 +833,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       if (ready && hubObjectives) {
         if (owner !== account || (binding && binding !== grantBinding)) return
         try {
-          const from = handleOf(core.humanId()) ?? handleIn(String(params.endpoint))
+          const from = handleOf(core.humanId()) ?? handle
           await request("obj_forward", { from, method: "obj_chat_state", params: state })
           return
         } catch (e) {
@@ -852,7 +869,7 @@ export function startBridge(options: BridgeOptions): Bridge {
               typeof mode === "string" &&
               cached.report.modes.includes(mode)
             ) {
-              const current = resolveSource(view, core.mirrorScope(id).incarnation)
+              const current = resolveSource(sourceInput(view, core.mirrorScope(id).incarnation))
               if (current?.key === cached.key) return current.local
             }
             send(view, now())
@@ -910,6 +927,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       }
     }
     known = new Set([...kept].map((view) => handleIn(view.address)))
+    sourceInputs.clear()
     if (reported.size) {
       const ids = new Set([...kept].map((view) => view.id))
       for (const id of reported.keys()) if (!ids.has(id)) reported.delete(id)
@@ -1405,7 +1423,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     for (const view of core.mirrorCandidates(known, dayOnly).filter(mirrored)) {
       missing.delete(view.id)
       if (reachable(view, at, dayOnly) !== known.has(handleIn(view.address))) send(view, at)
-      else sourceChanged(view)
+      else sourceChanged(view, true)
     }
     if (missing.size) resync()
   }
@@ -1645,6 +1663,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     ws = null
     chatLink = null
     chatSources = false
+    sourceInputs.clear()
     reported.clear()
     for (const retry of [...sourceRetries]) retry()
     connected = false

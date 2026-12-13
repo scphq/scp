@@ -567,6 +567,7 @@ export class RelayHub {
   private directoryApplied = 0
   private directoryPending: Promise<void> | null = null
   private directoryUnavailable = false
+  private readonly chatLinks = new Map<string, HubConn>()
   /** the credentials of objectives calls over HTTP still running, each with whether it has since been revoked */
   private readonly objCredentials = new Set<{ credential: string; ended: boolean }>()
   /** the credentials ended lately, with when, so that a call the Worker vouched for just before is still refused once it arrives */
@@ -622,6 +623,8 @@ export class RelayHub {
     if (this.core && this.account === account.user) return
     if (this.deps.reviews === false) this.deps.log?.("relay_obj_review_guards_unavailable", { account: account.user })
     const core = this.buildCore(account.user, this.deps.reviews !== false)
+    this.chatLinks.clear()
+    for (const { conn } of this.deps.sockets()) if (conn.chatSources) this.chatLinks.set(conn.id, conn)
     this.core = core
     this.beforeReviews = null
     this.objRetryAt = null
@@ -668,19 +671,17 @@ export class RelayHub {
       objectivesHub: this.deps.objectives !== false,
       authoritativeDirectory: !!this.deps.objDirectory,
       reviews,
-      objChatLinked: (machine, binding, link) =>
-        this.deps
-          .sockets()
-          .some(
-            ({ conn }) =>
-              conn.id === link &&
-              conn.role === "bridge" &&
-              conn.machine === machine &&
-              conn.grantBinding === binding &&
-              conn.chatSources === true &&
-              !this.gone.has(link) &&
-              conn.grant.expiresAt > this.now(),
-          ),
+      objChatLinked: (machine, binding, link) => {
+        const conn = this.chatLinks.get(link)
+        return (
+          conn?.role === "bridge" &&
+          conn.machine === machine &&
+          conn.grantBinding === binding &&
+          conn.chatSources === true &&
+          !this.gone.has(link) &&
+          conn.grant.expiresAt > this.now()
+        )
+      },
       objLimits: Object.fromEntries(Object.keys(OBJ_LIMITS).map((key) => [key, this.limits[key as keyof ObjLimits]])) as Partial<ObjLimits>,
       objBinder: (machine) => {
         const bound = this.boundBy(machine)
@@ -733,6 +734,7 @@ export class RelayHub {
     this.gate = null
     this.buckets.clear()
     this.gone.clear()
+    this.chatLinks.clear()
   }
 
   /**
@@ -1529,6 +1531,7 @@ export class RelayHub {
       if (params.objectives === true && this.deps.objectives !== false)
         conn.grantBinding = one<{ grant_binding: string }>(this.deps.sql, `SELECT grant_binding FROM machines WHERE name = ?`, machine)!.grant_binding
       this.save(socket)
+      if (conn.chatSources) this.chatLinks.set(conn.id, conn)
       const views = core.remoteViews({ except: machine, reachable: true })
       const { endpoints, follow } = conn.parts ? this.helloParts(views) : { endpoints: views, follow: new Map<string, RemoteView[]>() }
       if (follow.size)
@@ -4142,6 +4145,7 @@ export class RelayHub {
     const conn = socket.conn
     if (this.gone.has(conn.id)) return
     this.gone.add(conn.id)
+    this.chatLinks.delete(conn.id)
     this.handshakes.delete(conn.id)
     if (conn.role === "new" || !this.core) return
     const core = this.core

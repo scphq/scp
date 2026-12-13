@@ -95,11 +95,11 @@ impl Bridge {
                     {
                         return;
                     }
-                    if let Ok(Some(row)) = guard.by_handle(crate::world::HUMAN_HANDLE).await
-                        && !guard.mirrored(&self.config.mirror, &row)
-                    {
-                        request["from"] = json!(handle);
-                    }
+                    let human = guard.by_handle(crate::world::HUMAN_HANDLE).await;
+                    request["from"] = match human {
+                        Ok(Some(row)) if guard.mirrored(&self.config.mirror, &row) => json!(""),
+                        _ => json!(handle),
+                    };
                     let link = self.link();
                     if link.ready && binding.is_some() && binding != link.grant_binding.as_deref() {
                         return;

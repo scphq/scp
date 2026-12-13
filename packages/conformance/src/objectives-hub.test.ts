@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { enabled, ProcessTarget, type Target, targetNames } from "./targets";
+import { enabled, ProcessTarget, targetNames } from "./targets";
 import { externalCases } from "./objectives/external-cases";
 import { removedCases } from "./objectives/removed-cases";
 import { Wire } from "./wire";
@@ -45,7 +45,7 @@ const human = {
 };
 
 async function fixture(
-  target: Target,
+  target: ProcessTarget,
   run: (f: {
     account: string;
     bridge: (machine: string, endpoints: object[], objectives?: boolean, chatSync?: boolean, sources?: boolean) => Promise<Wire>;
@@ -67,7 +67,7 @@ async function fixture(
     });
     if (chatSync && objectives) expect(hello.chat_sync).toBe(true);
     else expect(hello).not.toHaveProperty("chat_sync");
-    if (sources && objectives) expect(hello.chat_sources).toBe(true);
+    if (sources && objectives && !target.name.startsWith("rust-")) expect(hello.chat_sources).toBe(true);
     else expect(hello).not.toHaveProperty("chat_sources");
     expect(hello.capabilities).toContain("objectives");
     if (endpoints.length) await wire.result("mirror", { endpoints, full: true });
@@ -121,6 +121,14 @@ describe.each(targetNames)("%s hub objectives", (name) => {
       expect(refused.error?.data?.code).toBe("scope_refused");
     });
   });
+
+  if (name.startsWith("rust-")) {
+    test("chat sources are not echoed by a hub without source reports", async () => {
+      await fixture(target, async ({ bridge }) => {
+        await bridge("desk", [human], true, true, true);
+      });
+    });
+  }
 
   test.skipIf(name !== "ts" && name !== "hosted")("chat sources are private, independent of sync and required on the reporting link", async () => {
     await fixture(target, async ({ account, bridge }) => {

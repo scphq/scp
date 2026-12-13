@@ -51,7 +51,15 @@ type Mirror = { address: string; kind: string; chat_source?: { rev: string; harn
 type Call = {
   id: number
   method: string
-  params: { endpoints?: Mirror[]; chats: (typeof end)[]; chat_sync?: boolean; chat_sources?: boolean; method?: string; params?: Record<string, unknown> }
+  params: {
+    from?: string
+    endpoints?: Mirror[]
+    chats: (typeof end)[]
+    chat_sync?: boolean
+    chat_sources?: boolean
+    method?: string
+    params?: Record<string, unknown>
+  }
 }
 
 async function fixture(provider = false, legacy = false, sources = false, env?: BrokerOptions["env"]) {
@@ -65,16 +73,31 @@ async function fixture(provider = false, legacy = false, sources = false, env?: 
   const forwarded: Record<string, unknown>[] = []
   const local: string[] = []
   const pending: ((result: unknown) => void)[] = []
-  const control = { legacy, state: "starting", hold: false, delayReady: false, retryForward: false, dropFailure: false }
+  const mirror = ["*"]
+  const control = { legacy, state: "starting", hold: false, delayReady: false, retryForward: false, dropFailure: false, change: "" }
   hub.message = async (socket, text) => {
     const frame = JSON.parse(String(text)) as Call
     calls.push(frame)
     const respond = (result: unknown) => socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result }))
-    if (frame.method === "hello")
+    if (frame.method === "hello") {
+      if (control.change === "human") mirror[0] = "*"
+      const send = socket.send.bind(socket)
+      socket.send = (text) => {
+        const reply = JSON.parse(text)
+        if (reply.id === frame.id && reply.result) {
+          if (control.change === "account") reply.result.account = "other"
+          if (control.change === "binding") reply.result.grant_maps.binding = `b_${"0".repeat(32)}`
+          if (control.change === "capability") reply.result.capabilities = ["objectives"]
+          socket.send = send
+          return send(JSON.stringify(reply))
+        }
+        return send(text)
+      }
       return receive(
         socket,
         JSON.stringify({ ...frame, params: { ...frame.params, chat_sync: !control.legacy, chat_sources: sources && frame.params.chat_sources } }),
       )
+    }
     if (frame.method === "forward" && control.retryForward) {
       const error = { message: "retry", data: { code: "rate_limited", retry_after: 123 } }
       socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, error }))
@@ -107,7 +130,7 @@ async function fixture(provider = false, legacy = false, sources = false, env?: 
     idleMs: 0,
     log: (msg) => logs.push(msg),
     policyPath: join(dir, "policy"),
-    bridge: { url: fake.url, machine: "desk", token: "t", backoff: { minMs: 10, maxMs: 20 } },
+    bridge: { url: fake.url, mirror, machine: "desk", token: "t", backoff: { minMs: 10, maxMs: 20 } },
     chatClock: time,
     now: () => 1_800_000_000_000 + time.now(),
     objChatCommand: [
@@ -181,6 +204,7 @@ async function fixture(provider = false, legacy = false, sources = false, env?: 
   return {
     fake,
     bridge: broker.bridge!,
+    mirror,
     pid: () => Number(readFileSync(join(dir, "pid"), "utf8")),
     dir,
     db,
@@ -260,6 +284,43 @@ async function reporting(sync = true) {
   expect(latest()).toEqual({ harness: "codex", modes: ["seeded"], rev: expect.stringMatching(/^[0-9a-f]{32}$/) })
   return { ...f, mirrors, latest, path, event, rev, launch: () => f.notify("obj_chat", { ...start, mode: "seeded", source_rev: rev }) }
 }
+
+test("chat sources turn off on relink without objectives.chat even when echoed", async () => {
+  const f = await reporting()
+  const count = f.mirrors().length
+  f.control.change = "capability"
+  f.fake.drop("ada", "desk")
+  await until(() => f.mirrors().length > count && f.bridge.status().connected)
+  expect(f.mirrors().at(-1)).not.toHaveProperty("chat_source")
+})
+
+for (const change of ["binding", "account"]) {
+  test(`chat sources drop a failed-state retry after a change of ${change}`, async () => {
+    const f = await reporting()
+    f.control.change = change
+    f.control.dropFailure = true
+    f.notify("obj_chat", { ...start, mode: "fork", source_rev: f.rev })
+    await until(() => f.calls.filter((c) => c.method === "subscribe").length === 2)
+    expect(f.forwarded).toHaveLength(1)
+  })
+}
+
+test("chat sources skip launcher checks on unchanged hook events", async () => {
+  const f = await reporting()
+  const command = f.command[0]
+  let checks = 0
+  Object.defineProperty(f.command, 0, {
+    get() {
+      checks++
+      return command
+    },
+  })
+  await f.event()
+  expect(checks).toBe(0)
+  f.time.advance(61_000)
+  f.bridge.expire!()
+  expect(checks).toBeGreaterThan(0)
+})
 
 test("chat sources mirror only launchable modes and rotate on source changes, invalidation and relink", async () => {
   const f = await reporting()
@@ -411,6 +472,24 @@ test("chat sources retry a lost failed-state report on relink", async () => {
   expect(f.forwarded[1]).toEqual(f.forwarded[0])
   expect(f.logs.join(" ")).not.toContain(start.token)
   expect(existsSync(f.runs)).toBe(false)
+})
+
+test("chat sources use an empty fallback sender when the launch has no endpoint", async () => {
+  const f = await reporting()
+  f.mirror[0] = "kind:agent"
+  f.notify("obj_chat", { ...start, endpoint: undefined, mode: "fork", source_rev: f.rev })
+  await until(() => f.forwarded.length === 1)
+  expect(f.calls.find((c) => c.method === "obj_forward")?.params.from).toBe("")
+})
+
+test("chat sources retry from the human inbox when it is mirrored again", async () => {
+  const f = await reporting()
+  f.mirror[0] = "kind:agent"
+  f.control.change = "human"
+  f.control.dropFailure = true
+  f.notify("obj_chat", { ...start, mode: "fork", source_rev: f.rev })
+  await until(() => f.forwarded.length === 2)
+  expect(f.calls.filter((c) => c.method === "obj_forward").map((c) => c.params.from)).toEqual(["lead", ""])
 })
 
 test("chat sources recheck the file after sync and fail with the launch token without a child", async () => {

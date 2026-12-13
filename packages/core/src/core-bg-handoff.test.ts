@@ -74,6 +74,22 @@ describe("a background hand-off", () => {
     })
   }
 
+  test("a hand-off keeps only the new harness session's transcript", () => {
+    for (const session of [FORK, "earlier"]) {
+      const { core, clock, hook, old } = live()
+      clock.now += 5000
+      const fork = hook(30, HANDOFF).endpoint
+      const path = `/logs/${session}.jsonl`
+      core.event(fork.id, { kind: "tool", session_id: session, transcript_path: path }, { transient: true, process: key(30) })
+      expect(core.objLocalSource(fork.id)?.transcript).toBe(path)
+      quiet(clock)
+      const claimed = hook(30, HANDOFF)
+      expect(claimed.handedOff?.retired).toBe(old.id)
+      expect(claimed.endpoint.id).toBe(fork.id)
+      expect(core.objLocalSource(fork.id)).toMatchObject({ session: FORK, transcript: session === FORK ? path : null })
+    }
+  })
+
   test("a hook joining on demand reports the hand-off it made", () => {
     const { core, clock, old, worker } = live()
     quiet(clock)

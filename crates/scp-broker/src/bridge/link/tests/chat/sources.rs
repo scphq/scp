@@ -93,15 +93,11 @@ async fn each_hello_negotiates_sources_independently_and_relinks_rotate_the_revi
     {
         let mut core = shared.lock().await;
         setup(&mut core).await;
-        let revive = json!({
-            "harness": "claude-code", "session": "private-revive", "cwd": "/",
-            "argv": ["private-argv"],
-        });
         core.store
             .all(
                 "UPDATE endpoints SET hibernate = 'spawn', revive = 'spawn',
              wake_ref = ? WHERE id = 'lead'",
-                &[SqlValue::Text(revive.to_string())],
+                &[SqlValue::Text(revive())],
             )
             .await
             .unwrap();
@@ -195,6 +191,137 @@ async fn the_hibernate_barrier_carries_both_modes_only_on_the_original_link() {
     bridge.link().generation += 1;
     assert!(!bridge.push_mirror(batch).await);
     assert!(sent.try_recv().is_err());
+}
+
+fn revive() -> String {
+    json!({
+        "harness": "claude-code", "session": "private-revive", "cwd": "/",
+        "argv": ["private-argv"],
+    })
+    .to_string()
+}
+
+async fn changed_mirror(
+    bridge: &Arc<Bridge>,
+    shared: &SharedCore,
+    sent: &mut mpsc::UnboundedReceiver<Message>,
+) -> Value {
+    // Check the trigger before the command loop's periodic reconciliation can run.
+    let commands = bridge.receiver.lock().unwrap().take().unwrap();
+    assert_eq!(commands.len(), 1);
+    let task = tokio::spawn(bridge.clone().commands(shared.clone(), commands));
+    let frame = next(sent, "mirror").await;
+    answer(bridge, &frame, json!({}));
+    task.abort();
+    frame["params"].clone()
+}
+
+#[tokio::test]
+async fn broker_hibernation_reports_a_new_ref_without_a_presence_change() {
+    let (bridge, shared, mut sent) = fixture().await;
+    bridge.link().chat_sources = Some(HashMap::new());
+    {
+        let mut core = shared.lock().await;
+        setup(&mut core).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET hibernate = 'claude-bg' WHERE id = 'lead'",
+                &[],
+            )
+            .await
+            .unwrap();
+        core.state
+            .known
+            .insert("lead".into(), ("hibernated".into(), "local/lead".into()));
+        let frames = snapshot(&bridge, &mut core).await;
+        assert_eq!(agent(&frames[0]).get("chat_source"), Some(&Value::Null));
+        core.broker_hibernate("lead", "claude-bg", Some(&revive()))
+            .await
+            .unwrap();
+    }
+    let delta = changed_mirror(&bridge, &shared, &mut sent).await;
+    assert_eq!(delta["full"], false);
+    revision(agent(&delta), "claude-code", &["fork"]);
+}
+
+#[tokio::test]
+async fn hibernating_a_held_spawn_reports_its_revive_source() {
+    let (bridge, shared, mut sent) = fixture().await;
+    bridge.link().chat_sources = Some(HashMap::new());
+    {
+        let mut core = shared.lock().await;
+        setup(&mut core).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET hold_ref = ? WHERE id = 'lead'",
+                &[SqlValue::Text(revive())],
+            )
+            .await
+            .unwrap();
+        let frames = snapshot(&bridge, &mut core).await;
+        assert_eq!(agent(&frames[0]).get("chat_source"), Some(&Value::Null));
+        core.hibernate_held(Some("lead")).await.unwrap();
+    }
+    let delta = changed_mirror(&bridge, &shared, &mut sent).await;
+    assert_eq!(delta["full"], false);
+    revision(agent(&delta), "claude-code", &["fork"]);
+}
+
+#[tokio::test]
+async fn wake_done_withdraws_the_revive_source() {
+    let (bridge, shared, mut sent) = fixture().await;
+    bridge.link().chat_sources = Some(HashMap::new());
+    {
+        let mut core = shared.lock().await;
+        setup(&mut core).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET hibernate = 'spawn', revive = 'spawn',
+                  wake_ref = ? WHERE id = 'lead'",
+                &[SqlValue::Text(revive())],
+            )
+            .await
+            .unwrap();
+        let frames = snapshot(&bridge, &mut core).await;
+        revision(agent(&frames[0]), "claude-code", &["fork"]);
+        core.wake_done("lead", "session_start").await.unwrap();
+    }
+    let delta = changed_mirror(&bridge, &shared, &mut sent).await;
+    assert_eq!(delta["full"], false);
+    assert_eq!(agent(&delta).get("chat_source"), Some(&Value::Null));
+}
+
+#[tokio::test]
+async fn retiring_a_source_resyncs_without_the_old_holder() {
+    let (bridge, shared, mut sent, _) = reporting(false).await;
+    {
+        let mut core = shared.lock().await;
+        insert_agent(&core, "other", now_ms(), false, None).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET harness_session = 'other' WHERE id = 'other'",
+                &[],
+            )
+            .await
+            .unwrap();
+        snapshot(&bridge, &mut core).await;
+        let row = core.must_endpoint("other").await.unwrap();
+        let held = core.must_endpoint("lead").await.unwrap();
+        core.take_over(&row, &held, "session").await.unwrap();
+    }
+    let full = changed_mirror(&bridge, &shared, &mut sent).await;
+    assert_eq!(full["full"], true);
+    let rows = full["endpoints"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["address"] == "local/other"));
+    assert!(rows.iter().all(|row| row["address"] != "local/lead"));
+    assert!(
+        !bridge
+            .link()
+            .chat_sources
+            .as_ref()
+            .unwrap()
+            .contains_key("lead")
+    );
 }
 
 #[tokio::test]
@@ -495,6 +622,39 @@ async fn a_source_failure_retries_on_relink_only_for_the_same_machine_binding() 
         )
         .await;
     assert!(sent.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_source_retry_uses_the_human_when_it_is_mirrored_again() {
+    let (bridge, shared, mut sent, mut launch) = reporting(false).await;
+    launch.remove("source_rev");
+    {
+        let mut core = shared.lock().await;
+        core.store
+            .all(
+                "UPDATE endpoints SET remote = 'other/' WHERE kind = 'human'",
+                &[],
+            )
+            .await
+            .unwrap();
+        bridge.obj_chat(&mut core, launch).await;
+    }
+    let first = next(&mut sent, "obj_forward").await;
+    assert_eq!(first["params"]["from"], "lead");
+    {
+        let core = shared.lock().await;
+        core.store
+            .all(
+                "UPDATE endpoints SET remote = NULL WHERE kind = 'human'",
+                &[],
+            )
+            .await
+            .unwrap();
+        bridge.link().generation += 1;
+        bridge.reject_pending("link closed");
+        bridge.up.send_replace(true);
+    }
+    failed(&bridge, &shared, &mut sent).await;
 }
 
 #[tokio::test]

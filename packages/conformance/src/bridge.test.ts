@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RelayClient, socketPath } from "@scp-dev/broker";
-import { swarmBinary } from "./environment";
+import { machineBrokers, swarmBinary } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
 import { BrokerWire, WireError } from "./broker/wire";
@@ -292,46 +292,53 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
   test.skipIf(name !== "ts" && name !== "hosted")(
     "chat sources reject a transcript replaced between mirror and launch without a child",
     async () => {
-      const gate = bridgeGate(target.url, token);
-      const worker = new Machine("source", { url: gate.url } as Target, token);
-      const marker = join(worker.env.SCP_DIR!, "launched");
-      worker.env.SCP_TEST_HOOKS = "1";
-      worker.env.SCP_TEST_OBJ_CHAT_COMMAND = JSON.stringify(["sh", "-c", 'touch "$SCP_DIR/launched"; cat >/dev/null']);
-      const human = await RelayClient.connect(socketPath(desk.env.SCP_DIR!));
-      let agent: RelayClient | undefined;
-      try {
-        await human.hello({ human: true, tty: true });
-        await worker.start();
-        agent = await RelayClient.connect(socketPath(worker.env.SCP_DIR!));
-        await agent.hello({ claim: { handle: "worker", harness: "codex", cwd: worker.root, exact: true } });
-        const path = join(worker.root, "history.jsonl");
-        writeFileSync(path, "old history\n");
-        await agent.request("event", { kind: "tool", session_id: "history", transcript_path: path });
-        if (gate.sources) await waitFor(() => gate.reported, "the hub to accept the source report");
-        const address = "acme/source/worker";
-        await waitFor(async () => (await desk.list()).some((e) => e.address === address), "the worker mirror");
-        await human.request("obj_space_create", { slug: "sources", key: "SOURCES", org: true });
-        const space = "acme/sources";
-        await human.request("obj_space_member", { space, principal: address, role: "member" });
-        const item = await human.request<{ id: string }>("obj_create", { space, kind: "issue", title: "work", agent: address });
-        gate.pauseStart = true;
-        const chat = await human.request<{ id: string }>("obj_chat_start", { item: item.id });
-        const resume = await waitFor(() => gate.resume, "a held start");
-        writeFileSync(`${path}.new`, "new history\n");
-        renameSync(`${path}.new`, path);
-        resume();
-        const failed = await waitFor(async () => {
-          const { chats } = await human.request<{ chats: { id: string; state: string; reason: string }[] }>("obj_chats", { item: item.id });
-          return chats.find((c) => c.id === chat.id && c.state === "failed");
-        }, "the broker's failure report");
-        expect(failed.reason).toBe("chat source changed");
-        expect(existsSync(marker)).toBe(false);
-      } finally {
-        agent?.close();
-        human.close();
-        await worker.stop();
-        gate.stop();
+      const kinds = new Set<boolean>();
+      for (const suffix of machineBrokers === "mixed" ? ["a", "b"] : [""]) {
+        const gate = bridgeGate(target.url, token);
+        const worker = new Machine(`source${suffix}`, { url: gate.url } as Target, token);
+        kinds.add(worker.native);
+        const marker = join(worker.env.SCP_DIR!, "launched");
+        worker.env.SCP_TEST_HOOKS = "1";
+        worker.env.SCP_TEST_OBJ_CHAT_COMMAND = JSON.stringify(["sh", "-c", 'touch "$SCP_DIR/launched"; cat >/dev/null']);
+        const human = await RelayClient.connect(socketPath(desk.env.SCP_DIR!));
+        let agent: RelayClient | undefined;
+        try {
+          await human.hello({ human: true, tty: true });
+          await worker.start();
+          agent = await RelayClient.connect(socketPath(worker.env.SCP_DIR!));
+          await agent.hello({ claim: { handle: "worker", harness: "codex", cwd: worker.root, exact: true } });
+          const path = join(worker.root, "history.jsonl");
+          writeFileSync(path, "old history\n");
+          await agent.request("event", { kind: "tool", session_id: "history", transcript_path: path });
+          expect(gate.sources).toBe(true);
+          await waitFor(() => gate.reported, "the hub to accept the source report");
+          const address = `acme/${worker.name}/worker`;
+          await waitFor(async () => (await desk.list()).some((e) => e.address === address), "the worker mirror");
+          const slug = `sources${suffix}`;
+          await human.request("obj_space_create", { slug, key: slug.toUpperCase(), org: true });
+          const space = `acme/${slug}`;
+          await human.request("obj_space_member", { space, principal: address, role: "member" });
+          const item = await human.request<{ id: string }>("obj_create", { space, kind: "issue", title: "work", agent: address });
+          gate.pauseStart = true;
+          const chat = await human.request<{ id: string }>("obj_chat_start", { item: item.id });
+          const resume = await waitFor(() => gate.resume, "a held start");
+          writeFileSync(`${path}.new`, "new history\n");
+          renameSync(`${path}.new`, path);
+          resume();
+          const failed = await waitFor(async () => {
+            const { chats } = await human.request<{ chats: { id: string; state: string; reason: string }[] }>("obj_chats", { item: item.id });
+            return chats.find((c) => c.id === chat.id && c.state === "failed");
+          }, "the broker's failure report");
+          expect(failed.reason).toBe("chat source changed");
+          expect(existsSync(marker)).toBe(false);
+        } finally {
+          agent?.close();
+          human.close();
+          await worker.stop();
+          gate.stop();
+        }
       }
+      if (machineBrokers === "mixed") expect(kinds.size).toBe(2);
     },
     60000,
   );

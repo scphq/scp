@@ -36,6 +36,7 @@ function setup(
   const sql: Sql = { all: <T>(q: string, ...p: SqlValue[]) => db.query(q).all(...p) as T[] }
   const live = new Set<FakeSocket>()
   const logs: Record<string, unknown>[] = []
+  let scans = 0
   const frames: {
     frame: Record<string, unknown>
     sees: (m: { member: string; role: string | null }) => boolean
@@ -48,7 +49,10 @@ function setup(
     hash: (v) => new Bun.CryptoHasher("sha256").update(v).digest("hex"),
     ...(transactional ? { transaction: <T>(fn: () => T) => db.transaction(fn)() } : {}),
     now: () => clock.now,
-    sockets: () => [...live],
+    sockets: () => {
+      scans++
+      return [...live]
+    },
     save: () => {},
     log: (event, fields) => logs.push({ event, ...fields }),
     limits: { ...HUB_LIMITS, machines: 16, endpoints: 512, sockets: 64, ...limits },
@@ -106,7 +110,7 @@ function setup(
       return (e as { code?: string }).code
     }
   }
-  return { hub, deps, ok, rpc, connect, bridge, member, call, code, frames, clock, db, sql, logs }
+  return { hub, deps, ok, rpc, connect, bridge, member, call, code, frames, clock, db, sql, logs, scans: () => scans }
 }
 
 test("members are principals: an owner creates org spaces, a scoped session only reads, a non-member sees nothing of a private space", async () => {
@@ -1689,6 +1693,38 @@ test("review recovery publishes a chat turn that finishes judging after an empty
 const sourcesHello = { ...syncHello, chat_sources: true }
 const source = { rev: "bc".repeat(16), harness: "claude-code", modes: ["seeded"] }
 const mirrored = { address: "local/impl", kind: "agent", presence: "online", incarnation: "holder.0", harness: "codex" }
+
+test("chat sources check a reporting link without enumerating account sockets", async () => {
+  const { hub, connect, ok, start, code, scans } = await chatFixture()
+  const link = connect("tok", "ana")
+  await ok(link, "hello", sourcesHello)
+  await ok(link, "mirror", { endpoints: [{ ...mirrored, chat_source: null }] })
+  const before = scans()
+  expect(await code(start())).toBe("invalid_params")
+  expect(scans() - before).toBe(0)
+  hub.reset()
+  hub.init({ user: "ada" })
+  const restored = scans()
+  expect(await code(start())).toBe("invalid_params")
+  expect(scans() - restored).toBe(0)
+})
+
+test("chat sources accept a delta omitting an established incarnation only", async () => {
+  const { connect, ok, rpc, start } = await chatFixture()
+  const link = connect("tok", "ana")
+  await ok(link, "hello", sourcesHello)
+  const { incarnation: _incarnation, ...view } = mirrored
+  const delta = { ...view, chat_source: source }
+  expect((await rpc(link, "mirror", { endpoints: [delta] })).error.data.code).toBe("invalid_params")
+  await ok(link, "mirror", { full: true, endpoints: [mirrored] })
+  expect((await rpc(link, "mirror", { endpoints: [{ ...delta, incarnation: null }] })).error.data.code).toBe("invalid_params")
+  await ok(link, "mirror", { full: false, endpoints: [delta] })
+  const moved = { ...delta, address: "local/other", was: "impl" }
+  expect((await rpc(link, "mirror", { endpoints: [moved, delta] })).error.data.code).toBe("invalid_params")
+  await ok(link, "mirror", { endpoints: [moved] })
+  const entry = await start()
+  expect(link.pushes("obj_chat")).toMatchObject([{ chat: entry.chat, endpoint: "ada/laptop/other", source_rev: source.rev }])
+})
 
 test("chat sources negotiate independently, remain private and follow each mirror transaction", async () => {
   for (const offer of [{ ...sourcesHello, objectives: false }, { ...sourcesHello, bridge: false, observe: true }, sourcesHello]) {
