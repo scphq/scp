@@ -1204,7 +1204,10 @@ impl Core {
                 .store
                 .all(
                     "SELECT seq FROM deliveries WHERE endpoint = ? AND offered_hold = ?",
-                    &[sv(endpoint), receipt.hold.clone().map_or(SqlValue::Null, sv)],
+                    &[
+                        sv(endpoint),
+                        receipt.hold.clone().map_or(SqlValue::Null, sv),
+                    ],
                 )
                 .await?
                 .iter()

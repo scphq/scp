@@ -1574,7 +1574,9 @@ pub(crate) mod tests {
             let confirmed = core
                 .injected_rpc(
                     main,
-                    &map(json!({"seqs":next["offered"],"read":next["offered"],"hold":next["hold"]})),
+                    &map(
+                        json!({"seqs":next["offered"],"read":next["offered"],"hold":next["hold"]}),
+                    ),
                 )
                 .await
                 .unwrap();
