@@ -1141,6 +1141,33 @@ describe("bridge", () => {
     expect((await review.request<SendResult>("send", { to: "a/lead", body: "hi" })).deliveries[0]).toMatchObject({ wake: "channels" })
   })
 
+  test("a local hello resyncs the bridge only when policy changes", async () => {
+    const broker = await machine(hubServer(), "desk")
+    const resync = spyOn(broker.bridge!, "resync")
+    try {
+      await agent(broker, "lead")
+      expect(resync).not.toHaveBeenCalled()
+      writeFileSync(broker.policyFile, JSON.stringify({ rules: [{ match: "handle:lead", scope: ["tree:descendants"] }] }))
+      await agent(broker, "review")
+      expect(resync).toHaveBeenCalledTimes(1)
+    } finally {
+      resync.mockRestore()
+    }
+  })
+
+  test("the first mirror after restart carries policy caps before any local hello", async () => {
+    const fake = hubServer()
+    const root = mkdtempSync(join(tmpdir(), "relay-bridge-policy-"))
+    const first = await machine(fake, "a", { root })
+    await agent(first, "lead")
+    await first.stop()
+
+    await machine(fake, "a", { root, policy: { rules: [{ match: "handle:lead", scope: ["tree:descendants"] }] } })
+    const peer = await machine(fake, "b")
+    const lead = peer.core.remoteViews({ machine: "a" }).find((v) => v.address === "ada/a/lead")
+    expect(lead?.caps?.caps ?? []).toContainEqual(expect.objectContaining({ by: "policy", sels: [{ sel: "tree:descendants" }] }))
+  })
+
   test("a policy cap loosened on reload reaches the other machines, so a send the machine now admits passes there", async () => {
     const fake = hubServer()
     const a = await machine(fake, "a", { policy: { rules: [{ match: "handle:lead", scope: ["tree:descendants"] }] } })

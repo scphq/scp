@@ -670,6 +670,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     },
     objChat: hubChat,
   }
+  if (options.bridge || options.link) loadPolicy()
   if (options.bridge)
     bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now, grantRetryMs: options.objectivesRetryMs })
   else if (options.link) bridge = options.link({ core, hooks: remoteHooks, send: (from, params, origin) => judge.send(from, params, origin, deliver) })
