@@ -51,17 +51,23 @@ fn cut(text: &str, width: usize) -> String {
 /// `text` broken into lines of at most `width` characters; `indent` starts every line after the first.
 /// shortcut: breaks mid-word and counts characters, not display width; a word wrap would read better
 fn wrap(text: &str, width: usize, indent: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (n, line) in text.split('\n').enumerate() {
-        let lead = if n == 0 { "" } else { indent };
-        let room = width.saturating_sub(lead.chars().count()).max(1);
+    let room = width.saturating_sub(indent.chars().count()).max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split('\n') {
         let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            lines.push(lead.to_owned());
-        }
-        for (i, chunk) in chars.chunks(room).enumerate() {
-            let lead = if n == 0 && i == 0 { "" } else { indent };
-            lines.push(format!("{lead}{}", chunk.iter().collect::<String>()));
+        let mut rest = chars.as_slice();
+        loop {
+            let (lead, take) = if lines.is_empty() {
+                ("", width.max(1))
+            } else {
+                (indent, room)
+            };
+            let (head, tail) = rest.split_at(take.min(rest.len()));
+            lines.push(format!("{lead}{}", head.iter().collect::<String>()));
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
         }
     }
     lines
@@ -445,6 +451,10 @@ mod tests {
     #[test]
     fn long_lines_wrap_and_chips_cut() {
         assert_eq!(wrap("abcdef\ngh", 4, "  "), ["abcd", "  ef", "  gh"]);
+        assert_eq!(
+            wrap("abcdefgh\n\nij", 4, "  "),
+            ["abcd", "  ef", "  gh", "  ", "  ij"]
+        );
         assert_eq!(cut("abcdef", 4), "abc…");
         assert_eq!(cut("abc", 4), "abc");
     }
