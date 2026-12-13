@@ -2631,7 +2631,10 @@ async fn a_provider_send_from_a_shared_store_keeps_either_caller_split_until_exp
         core.store
             .all(
                 "INSERT INTO obj_host_sends VALUES (?, 'key', ?)",
-                &[SqlValue::Text(caller.into()), SqlValue::Text(send.to_string())],
+                &[
+                    SqlValue::Text(caller.into()),
+                    SqlValue::Text(send.to_string()),
+                ],
             )
             .await
             .expect("stored send");

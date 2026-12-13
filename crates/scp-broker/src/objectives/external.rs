@@ -1382,7 +1382,11 @@ mod tests {
         }
         let core = shared.lock().await;
         assert_eq!(core.obj_idem_local("a", "key", None).await.unwrap(), None);
-        let pending = core.obj_idem_local("b", "key", None).await.unwrap().unwrap();
+        let pending = core
+            .obj_idem_local("b", "key", None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(pending, json!({"result": null, "boot": boot()}));
         drop(core);
         gate.resume.notify_one();
@@ -1421,7 +1425,9 @@ mod tests {
             .expect("settle registration");
         assert!(!core.obj_host_bound("a", "b").await.unwrap());
 
-        core.obj_answered("msg_1", "a", "yes").await.expect("answer");
+        core.obj_answered("msg_1", "a", "yes")
+            .await
+            .expect("answer");
         assert!(core.obj_host_bound("a", "b").await.unwrap());
         gate.resume.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
