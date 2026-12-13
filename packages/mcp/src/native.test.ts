@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { type Claim, PREAMBLE } from "@scp-dev/core"
+import { type Claim, type Envelope, PREAMBLE } from "@scp-dev/core"
 import { RelayClient } from "@scp-dev/broker"
 import { BrokerTarget, brokerTargetEnabled, cli } from "../../conformance/src/broker/target"
 import { checkTools } from "../../../scripts/mcp-tools"
@@ -199,6 +199,36 @@ for (const broker of brokers) {
           expect(answered).toContain("yes")
         } finally {
           await Promise.all([a.close(), b.close()])
+        }
+      })
+
+      test("relay_decide: the human answers over the wire with a choice and the agent's wait returns it", async () => {
+        const a = open({ claim: agent("w-decide") })
+        const human = await RelayClient.connect(target.socket)
+        try {
+          await a.request("initialize", { protocolVersion: "2025-06-18" })
+          await human.hello({ human: true, tty: true })
+          const options = [
+            { id: "pg", label: "PostgreSQL", recommended: true },
+            { id: "sqlite", label: "SQLite" },
+          ]
+          const pending = textOf(await a.call("relay_decide", { title: "Pick the store", options, wait_s: 0 }))
+          const id = /relay_ask_wait with id (\S+)/.exec(pending)![1]!
+          const { messages } = await human.request<{ messages: Envelope[] }>("inbox")
+          const asked = messages.find((m) => m.id === id)!
+          expect(asked.body.text).toBe(
+            "Pick the store\n\nOptions:\n- pg: PostgreSQL (recommended)\n- sqlite: SQLite\n\nAnswer with one option's id, or in your own words.",
+          )
+          expect(asked.decision).toEqual({ type: "choice", title: "Pick the store", options })
+          await human.request("send", { to: asked.from.address, kind: "reply", reply_to: id, choice: "sqlite", body: "for now" })
+          const answered = textOf(await a.call("relay_ask_wait", { id, wait_s: 5 }))
+          expect(answered).toContain('kind="reply" choice="sqlite"')
+          expect(answered).toContain("sqlite: SQLite\n\nfor now")
+          const bad = await a.call("relay_decide", { title: "Pick", options: [options[0], { ...options[1], id: "pg" }], wait_s: 0 })
+          expect([bad.isError, textOf(bad)]).toEqual([true, expect.stringMatching(/^invalid_params: /)])
+        } finally {
+          human.close()
+          await a.close()
         }
       })
 
