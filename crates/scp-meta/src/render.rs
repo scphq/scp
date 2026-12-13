@@ -17,7 +17,7 @@ pub fn draw(frame: &mut Frame, model: &Model) {
     };
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(62), Constraint::Fill(1)]).areas(frame.area());
-    let dock_height = model.dock.len().clamp(1, DOCK_ROWS) as u16 + 3;
+    let dock_height = model.dock.len().min(DOCK_ROWS) as u16 + 3;
     let [main, dock_area, input] = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(dock_height),

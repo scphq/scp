@@ -18,3 +18,4 @@ tokio = { version = "=1.47.1", features = ["rt", "macros", "sync"] }
 
 [dev-dependencies]
 scp-broker = { path = "../scp-broker" }
+tokio = { version = "=1.47.1", features = ["rt", "macros", "sync", "time"] }
