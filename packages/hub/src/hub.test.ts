@@ -351,6 +351,19 @@ describe("machines", () => {
 })
 
 describe("bridges", () => {
+  test("a forward or a send carrying a decision or a choice stores and pushes neither", async () => {
+    const { bridge, ok } = setup()
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
+    const junk = { decision: { type: "PERMISSION <x>", title: "t", options: [{ id: "NOT AN ID", label: 7 }] }, choice: "not valid!" }
+    const sent = await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "plain body", ...junk }, hop_floor: 0 })
+    const [push] = desk.pushes("deliver")
+    expect(push.message.id).toBe(sent.id)
+    expect(push.message).not.toHaveProperty("decision")
+    expect(push.message).not.toHaveProperty("choice")
+    expect((await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "empty", decision: {} }, hop_floor: 0 })).id).toStartWith("msg_")
+  })
+
   test("a forward from one machine is pushed to the other's bridge, acked once, and not replayed", async () => {
     const { bridge, connect, ok, disconnect } = setup()
     const laptop = await bridge("laptop", [{ address: "local/impl" }])

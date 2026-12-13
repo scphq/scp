@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { existsSync } from "node:fs"
+import { createServer } from "node:net"
 import { type Claim, type Envelope, PREAMBLE } from "@scp-dev/core"
 import { RelayClient } from "@scp-dev/broker"
 import { BrokerTarget, brokerTargetEnabled, cli } from "../../conformance/src/broker/target"
@@ -116,6 +117,72 @@ describe.skipIf(!mcpBinary)("the native server introduces itself as runRelayMcp 
   })
 })
 
+/** a broker of an earlier version: it answers hello without `decisions` and records every other method it is called with */
+function earlierBroker(replaced = false) {
+  const path = `/tmp/scp-earlier-${process.pid}-${Math.random().toString(36).slice(2, 8)}.sock`
+  const methods: string[] = []
+  let hellos = 0
+  const view = { id: "ep_earlier", address: "local/w-earlier", handle: "w-earlier", kind: "agent", harness: "claude-code", presence: "online" }
+  const server = createServer((socket) => {
+    let pending = ""
+    socket.on("data", (chunk) => {
+      pending += chunk.toString()
+      for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+        const request = JSON.parse(pending.slice(0, end)) as { id?: number; method: string }
+        pending = pending.slice(end + 1)
+        if (request.method === "hello") hellos++
+        else methods.push(request.method)
+        if (replaced && request.method === "ask" && methods.filter((m) => m === "ask").length === 1) return void socket.destroy()
+        const result =
+          request.method === "hello"
+            ? {
+                endpoint: view,
+                capabilities: ["inbox.wait", "ask", "scopes", "groups", ...(replaced && hellos === 1 ? ["decisions"] : [])],
+                server_time: new Date().toISOString(),
+                limits: {},
+                preamble: PREAMBLE,
+                broker: {},
+              }
+            : view
+        if (request.id !== undefined) socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`)
+      }
+    })
+  })
+  return { path, methods, ready: new Promise<void>((resolve) => server.listen(path, resolve)), close: () => server.close() }
+}
+
+for (const mode of serverModes) {
+  test(`relay_decide refuses unavailable before it asks a broker that lists no decisions (${mode} server)`, async () => {
+    const earlier = earlierBroker()
+    await earlier.ready
+    const s = client(mode, earlier.path, { claim: agent("w-earlier") })
+    try {
+      await s.request("initialize", { protocolVersion: "2025-06-18" })
+      const refused = await s.call("relay_decide", { title: "Pick", options: [{ id: "x", label: "X" }] })
+      expect([refused.isError, textOf(refused)]).toEqual([true, "unavailable: the relay broker serves no decisions: update it"])
+      expect(earlier.methods).not.toContain("ask")
+    } finally {
+      await s.close()
+      earlier.close()
+    }
+  })
+
+  test(`relay_decide checks decisions again on the connection its retry opens (${mode} server)`, async () => {
+    const earlier = earlierBroker(true)
+    await earlier.ready
+    const s = client(mode, earlier.path, { claim: agent("w-replaced") })
+    try {
+      await s.request("initialize", { protocolVersion: "2025-06-18" })
+      const refused = await s.call("relay_decide", { title: "Pick", options: [{ id: "x", label: "X" }], wait_s: 0 })
+      expect([refused.isError, textOf(refused)]).toEqual([true, "unavailable: the relay broker serves no decisions: update it"])
+      expect(earlier.methods.filter((m) => m === "ask")).toHaveLength(1)
+    } finally {
+      await s.close()
+      earlier.close()
+    }
+  })
+}
+
 /** `ts` runs the built CLI's broker (packages/cli/dist), `rust` the one SCP_BROKER_BIN names */
 const brokers = ["ts", "rust"].filter((name) => (name === "ts" ? existsSync(cli) : brokerTargetEnabled(name)))
 
@@ -213,17 +280,20 @@ for (const broker of brokers) {
             { id: "sqlite", label: "SQLite" },
           ]
           const pending = textOf(await a.call("relay_decide", { title: "Pick the store", options, wait_s: 0 }))
-          const id = /relay_ask_wait with id (\S+)/.exec(pending)![1]!
+          const id =
+            /^decision (\S+) has no answer yet: end your turn, since your user's answer reaches you as a message; relay_ask_wait with id \1 waits for it here instead$/.exec(
+              pending,
+            )![1]!
           const { messages } = await human.request<{ messages: Envelope[] }>("inbox")
           const asked = messages.find((m) => m.id === id)!
           expect(asked.body.text).toBe(
-            "Pick the store\n\nOptions:\n- pg: PostgreSQL (recommended)\n- sqlite: SQLite\n\nAnswer with one option's id, or in your own words.",
+            "Pick the store\n\nOptions:\n- [pg] PostgreSQL (recommended)\n- [sqlite] SQLite\n\nAnswer with one option's id, or in your own words.",
           )
           expect(asked.decision).toEqual({ type: "choice", title: "Pick the store", options })
           await human.request("send", { to: asked.from.address, kind: "reply", reply_to: id, choice: "sqlite", body: "for now" })
           const answered = textOf(await a.call("relay_ask_wait", { id, wait_s: 5 }))
           expect(answered).toContain('kind="reply" choice="sqlite"')
-          expect(answered).toContain("sqlite: SQLite\n\nfor now")
+          expect(answered).toContain("[sqlite] SQLite\n\nfor now")
           const bad = await a.call("relay_decide", { title: "Pick", options: [options[0], { ...options[1], id: "pg" }], wait_s: 0 })
           expect([bad.isError, textOf(bad)]).toEqual([true, expect.stringMatching(/^invalid_params: /)])
         } finally {
