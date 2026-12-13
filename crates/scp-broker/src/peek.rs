@@ -6,7 +6,8 @@ use crate::core::{Core, integer, now_ms, text, timestamp};
 use crate::messages::unreachable;
 use crate::proto::RpcError;
 use crate::scrub::{
-    clip, drop_quoted, redact_secrets, strip_control, strip_relay_spans, strip_steer_note,
+    clip, clip_utf16, drop_quoted, redact_secrets, strip_control, strip_relay_spans,
+    strip_steer_note,
 };
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -44,10 +45,18 @@ pub fn digest_text(raw: &str, delivered: &[String]) -> String {
 
 /// a stored turn's text as read
 pub fn read_text(stored: &str, max: usize) -> (String, bool) {
-    clip(
-        &redact_secrets(&strip_relay_spans(&strip_control(stored))),
-        max,
-    )
+    clip(&scrub_read(stored), max)
+}
+
+fn scrub_read(stored: &str) -> String {
+    redact_secrets(&strip_relay_spans(&strip_control(stored)))
+}
+
+fn turn_bytes(turns: &[Value]) -> usize {
+    turns
+        .iter()
+        .map(|t| t.get("text").and_then(Value::as_str).map_or(0, str::len))
+        .sum()
 }
 
 fn peek_level(value: Option<&Value>) -> Option<Option<String>> {
@@ -307,6 +316,153 @@ impl Core {
         Ok(tools)
     }
 
+    async fn check_peek(
+        &self,
+        actor: &Actor,
+        me: &Row,
+        target: &Row,
+        endpoint_raw: &str,
+    ) -> Result<i64, RpcError> {
+        let tty = actor.at_terminal();
+        let me_id = text(me, "id").unwrap_or_default();
+        let target_id = text(target, "id").unwrap_or_default();
+        let world = self.world().await?;
+        if !may_peek_world(&world, me, target, tty) {
+            return Err(unreachable(endpoint_raw));
+        }
+        let now = now_ms();
+        if !tty {
+            for (name, window_s, pair) in [
+                ("peekPairPerMinute", 60i64, true),
+                ("peekTargetPerHour", 3600i64, false),
+            ] {
+                let Some(limit) = self.rate(name) else {
+                    continue;
+                };
+                let (n, first) = if pair {
+                    let rows = self
+                        .store
+                        .all(
+                            "SELECT COUNT(*) AS n, MIN(at) AS first FROM audit WHERE event = 'peek' AND endpoint = ? AND at > ? AND ref = ? AND json_extract(detail, '$.auth') != 'tty'",
+                            &[sv(target_id), SqlValue::Int(now - window_s * 1000), sv(me_id)],
+                        )
+                        .await?;
+                    (
+                        rows.first().and_then(|r| integer(r, "n")).unwrap_or(0),
+                        rows.first().and_then(|r| integer(r, "first")),
+                    )
+                } else {
+                    let rows = self
+                        .store
+                        .all(
+                            "SELECT COUNT(*) AS n, MIN(at) AS first FROM audit WHERE event = 'peek' AND endpoint = ? AND at > ? AND json_extract(detail, '$.auth') != 'tty'",
+                            &[sv(target_id), SqlValue::Int(now - window_s * 1000)],
+                        )
+                        .await?;
+                    (
+                        rows.first().and_then(|r| integer(r, "n")).unwrap_or(0),
+                        rows.first().and_then(|r| integer(r, "first")),
+                    )
+                };
+                if n >= limit {
+                    let after = ((first.unwrap_or(now) + window_s * 1000 - now) as f64 / 1000.0)
+                        .ceil()
+                        .max(1.0) as i64;
+                    let what = if pair {
+                        "of this endpoint"
+                    } else {
+                        "of it by anyone"
+                    };
+                    return Err(self
+                        .refuse(
+                            me_id,
+                            ErrorCode::RateLimited,
+                            format!("{limit} peeks {what} in {window_s} s: retry after {after} s"),
+                            Some(after),
+                            json!({"limit": limit, "window_s": window_s}),
+                        )
+                        .await?);
+                }
+            }
+        }
+        Ok(now)
+    }
+
+    async fn audit_peek(
+        &self,
+        actor: &Actor,
+        me: &Row,
+        target: &Row,
+        turns: &[Value],
+    ) -> Result<(), RpcError> {
+        let source = if turns.is_empty() { "status" } else { "digest" };
+        self.audit(
+            "peek",
+            text(target, "id"),
+            text(me, "id"),
+            json!({
+                "by": address(me), "auth": actor.auth(), "turns": turns.len(),
+                "bytes": turn_bytes(turns), "source": source, "level": text(target, "peek"),
+            }),
+        )
+        .await
+    }
+
+    /// The current incarnation's stored turns through the verified item event.
+    pub(crate) async fn peek_for_chat(
+        &self,
+        target: &Row,
+        seq: i64,
+        at: i64,
+    ) -> Result<Option<Value>, RpcError> {
+        let (Some(id), Some(created)) = (text(target, "id"), integer(target, "created_at")) else {
+            return Ok(None);
+        };
+        let since = created.max(integer(target, "reset_at").unwrap_or(0));
+        if text(target, "peek") != Some("local") || at < since || at > now_ms() {
+            return Ok(None);
+        }
+        let actor = Actor::Human { tty: false };
+        let me = self.actor_endpoint(&actor).await?;
+        self.check_peek(&actor, &me, target, id).await?;
+        let rows = self
+            .store
+            .all(
+                "SELECT at, role, text FROM peek_turns WHERE endpoint = ? AND at BETWEEN ? AND ? AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT ?",
+                &[
+                    sv(id),
+                    SqlValue::Int(since),
+                    SqlValue::Int(at),
+                    SqlValue::Int(TURNS_MAX),
+                ],
+            )
+            .await?;
+        let mut digest = json!({"at_seq": seq, "at": timestamp(at), "turns": []});
+        let mut bytes = digest.to_string().len();
+        let mut turns = Vec::new();
+        for row in &rows {
+            let body = clip_utf16(&scrub_read(text(row, "text").unwrap_or("")), TURN_CHARS);
+            if body.trim().is_empty() {
+                continue;
+            }
+            let turn = json!({
+                "role": text(row, "role"), "at": integer(row, "at").and_then(timestamp), "text": body,
+            });
+            bytes += turn.to_string().len() + usize::from(!turns.is_empty());
+            if bytes > TOTAL_BYTES {
+                break;
+            }
+            turns.push(turn);
+        }
+        self.audit_peek(&actor, &me, target, &turns).await?;
+        if turns.is_empty() {
+            return Ok(None);
+        }
+        turns.reverse();
+        digest["turns"] = Value::Array(turns);
+        Ok(Some(digest))
+    }
+
     /// another endpoint's last turns
     pub async fn peek(
         &self,
@@ -335,68 +491,8 @@ impl Core {
             .unwrap_or("")
             .to_owned();
         let target = self.peek_target(params.get("endpoint")).await?;
-        let tty = actor.at_terminal();
-        let me_id = text(&me, "id").unwrap_or_default().to_owned();
         let target_id = text(&target, "id").unwrap_or_default().to_owned();
-        let world = self.world().await?;
-        if !may_peek_world(&world, &me, &target, tty) {
-            return Err(unreachable(&endpoint_raw));
-        }
-        let now = now_ms();
-        if !tty {
-            for (name, window_s, pair) in [
-                ("peekPairPerMinute", 60i64, true),
-                ("peekTargetPerHour", 3600i64, false),
-            ] {
-                let Some(limit) = self.rate(name) else {
-                    continue;
-                };
-                let (n, first) = if pair {
-                    let rows = self
-                        .store
-                        .all(
-                            "SELECT COUNT(*) AS n, MIN(at) AS first FROM audit WHERE event = 'peek' AND endpoint = ? AND at > ? AND ref = ? AND json_extract(detail, '$.auth') != 'tty'",
-                            &[sv(&target_id), SqlValue::Int(now - window_s * 1000), sv(&me_id)],
-                        )
-                        .await?;
-                    (
-                        rows.first().and_then(|r| integer(r, "n")).unwrap_or(0),
-                        rows.first().and_then(|r| integer(r, "first")),
-                    )
-                } else {
-                    let rows = self
-                        .store
-                        .all(
-                            "SELECT COUNT(*) AS n, MIN(at) AS first FROM audit WHERE event = 'peek' AND endpoint = ? AND at > ? AND json_extract(detail, '$.auth') != 'tty'",
-                            &[sv(&target_id), SqlValue::Int(now - window_s * 1000)],
-                        )
-                        .await?;
-                    (
-                        rows.first().and_then(|r| integer(r, "n")).unwrap_or(0),
-                        rows.first().and_then(|r| integer(r, "first")),
-                    )
-                };
-                if n >= limit {
-                    let after = ((first.unwrap_or(now) + window_s * 1000 - now) as f64 / 1000.0)
-                        .ceil()
-                        .max(1.0) as i64;
-                    let what = if pair {
-                        "of this endpoint"
-                    } else {
-                        "of it by anyone"
-                    };
-                    return Err(self
-                        .refuse(
-                            &me_id,
-                            ErrorCode::RateLimited,
-                            format!("{limit} peeks {what} in {window_s} s: retry after {after} s"),
-                            Some(after),
-                            json!({"limit": limit, "window_s": window_s}),
-                        )
-                        .await?);
-                }
-            }
-        }
+        let now = self.check_peek(&actor, &me, &target, &endpoint_raw).await?;
         let mut rows = self
             .store
             .all(
@@ -441,13 +537,7 @@ impl Core {
                 "tools": tools,
             }));
         }
-        let size = |shown: &[Value]| -> usize {
-            shown
-                .iter()
-                .map(|t| t.get("text").and_then(Value::as_str).map_or(0, str::len))
-                .sum()
-        };
-        while shown.len() > 1 && size(&shown) > TOTAL_BYTES {
+        while shown.len() > 1 && turn_bytes(&shown) > TOTAL_BYTES {
             shown.remove(0);
             truncated = true;
         }
@@ -467,7 +557,7 @@ impl Core {
             .and_then(|r| integer(r, "n"))
             .unwrap_or(0);
         let source = if shown.is_empty() { "status" } else { "digest" };
-        let bytes = size(&shown);
+        self.audit_peek(&actor, &me, &target, &shown).await?;
         let result = json!({
             "endpoint": address(&target),
             "at": timestamp(now),
@@ -480,22 +570,6 @@ impl Core {
             "unread": unread,
             "truncated": truncated,
         });
-        let shown_len = result
-            .get("turns")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let mut detail = actor_detail(&actor, &me);
-        if let Some(obj) = detail.as_object_mut() {
-            obj.insert("turns".into(), json!(shown_len));
-            obj.insert("bytes".into(), json!(bytes));
-            obj.insert("source".into(), json!(source));
-            obj.insert(
-                "level".into(),
-                text(&target, "peek").map_or(Value::Null, |v| json!(v)),
-            );
-        }
-        self.audit("peek", Some(&target_id), Some(&me_id), detail)
-            .await?;
         Ok(result)
     }
 
@@ -558,6 +632,11 @@ mod tests {
         let (read, _) = read_text(&long, 600);
         assert!(read.chars().count() <= 600);
         assert!(!read.ends_with("wor..."));
+        let prefix = "🐝".repeat(295);
+        assert_eq!(
+            clip_utf16(&format!("{prefix}[redacted github token]"), TURN_CHARS),
+            format!("{prefix}...")
+        );
     }
 
     #[tokio::test]

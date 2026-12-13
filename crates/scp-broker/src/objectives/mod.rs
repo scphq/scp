@@ -68,6 +68,12 @@ pub(crate) enum ChatOut {
     Message(ObjChatMessageOut),
 }
 
+pub(crate) enum ChatOrigin<'a> {
+    Local,
+    Provider(&'a str),
+    Hub(&'a str),
+}
+
 /// what objectives made since the last flush: delivered once its change committed
 #[derive(Default)]
 pub(crate) struct Outbox {
@@ -129,6 +135,7 @@ pub struct Obj {
     pub(crate) chats: Shared<HashMap<String, u32>>,
     /// the side chat launcher (`swarm obj-chat`); without it a chat start fails `unsupported`
     pub(crate) chat_command: Option<Vec<String>>,
+    pub(crate) remote_peek: bool,
     pub(crate) dir: PathBuf,
     pub(crate) shared: OnceLock<Weak<Mutex<Core>>>,
     /// the `(caller, client_id)` of asks and chat turns whose send is in progress on the local engine
@@ -160,6 +167,7 @@ impl Obj {
             watch: HashMap::new(),
             chats: Arc::default(),
             chat_command: None,
+            remote_peek: false,
             dir,
             shared: OnceLock::new(),
             sending: Arc::default(),
@@ -172,6 +180,7 @@ impl Obj {
         obj.external = self.external.clone();
         obj.served = self.served.clone();
         obj.chat_command = self.chat_command.clone();
+        obj.remote_peek = self.remote_peek;
         if let Some(shared) = self.shared.get() {
             let _ = obj.shared.set(shared.clone());
         }
@@ -206,6 +215,20 @@ impl Obj {
     pub(crate) fn core(&self) -> Option<Arc<Mutex<Core>>> {
         self.shared.get()?.upgrade()
     }
+
+    fn chat_launcher(&self) -> Option<tokio::process::Command> {
+        let (program, args) = self.chat_command.as_ref()?.split_first()?;
+        let mut process = tokio::process::Command::new(program);
+        process
+            .args(args)
+            .env("SCP_DIR", &self.dir)
+            .env_remove("SCP_OBJ_CHAT_REMOTE_PEEK")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        Some(process)
+    }
 }
 
 /// Binds the broker's objectives: the external provider `SCP_OBJECTIVES_URL` names, started before the broker serves, and the side
@@ -215,6 +238,9 @@ pub async fn configure(
     env: &std::collections::BTreeMap<String, String>,
     cli: Option<&[String]>,
 ) -> Result<(), String> {
+    core.obj.remote_peek = env
+        .get("SCP_OBJ_CHAT_REMOTE_PEEK")
+        .is_some_and(|v| v == "1");
     core.obj.chat_command = cli.map(|cli| {
         cli.iter()
             .cloned()
@@ -441,7 +467,7 @@ impl Core {
                         .await
                         .is_ok_and(|rows| !rows.is_empty());
                     if started {
-                        self.obj_chat_start(chat, None);
+                        self.obj_chat_start(chat, ChatOrigin::Local, None).await;
                     }
                 }
                 ChatOut::End(chat) => self.obj_chat_stop(&chat.chat, Some(&chat.endpoint)),
@@ -737,9 +763,86 @@ impl Core {
         }
     }
 
+    async fn chat_digest(&mut self, chat: &ObjChatLaunch, origin: ChatOrigin<'_>) -> Option<Value> {
+        if chat.mode != "seeded"
+            || chat.item.is_empty()
+            || !(1..=9_007_199_254_740_991).contains(&chat.at_seq)
+            || (!matches!(origin, ChatOrigin::Local) && !self.obj.remote_peek)
+        {
+            return None;
+        }
+        let seed: Value = serde_json::from_str(&chat.seed).ok()?;
+        let context = &seed["context"];
+        if seed["at_seq"] != chat.at_seq || context["item"]["id"] != chat.item {
+            return None;
+        }
+        let mut events = context["activity"]
+            .as_array()?
+            .iter()
+            .filter(|e| e["seq"] == chat.at_seq && e["item"] == chat.item);
+        let stamp = events.next()?["at"].as_str()?;
+        if events.next().is_some() || !(stamp.ends_with(['Z', 'z']) || stamp.ends_with("+00:00")) {
+            return None;
+        }
+        let at = scp_core::protocol::parse_timestamp(stamp)?;
+        let principal = &context["agent"]["principal"];
+        let target = self.by_id(&chat.source).await.ok()??;
+        let handle = text(&target, "handle")?;
+        if principal["kind"] != "agent"
+            || text(&target, "kind") != Some("agent")
+            || !self.local_row(&target)
+            || crate::world::retired(handle)
+        {
+            return None;
+        }
+        match origin {
+            ChatOrigin::Hub(endpoint) => {
+                let account = self
+                    .federation
+                    .account
+                    .as_deref()
+                    .filter(|s| !s.is_empty())?;
+                let bridge = self.bridge()?;
+                let machine = &bridge.config.machine;
+                if !bridge.connected()
+                    || !self.mirrored(&bridge.config.mirror, &target)
+                    || endpoint != format!("{account}/{machine}/{handle}")
+                    || principal["address"] != endpoint
+                {
+                    return None;
+                }
+            }
+            ChatOrigin::Local | ChatOrigin::Provider(_) => {
+                if principal["id"] != chat.source {
+                    return None;
+                }
+                if let ChatOrigin::Provider(source) = origin
+                    && source != chat.source
+                    && source != handle
+                    && source != crate::views::address(&target)
+                {
+                    return None;
+                }
+            }
+        }
+        self.load_policy().await.ok()?;
+        if self.policy_error.is_some() {
+            return None;
+        }
+        self.peek_for_chat(&target, chat.at_seq, at).await.ok()?
+    }
+
     /// starts a side chat's launcher detached, its request on stdin; a broker without one marks the chat failed. `report` takes its
     /// failure or exit; by default the local engine's `chat_failed`
-    pub(crate) fn obj_chat_start(&self, chat: ObjChatLaunch, report: Option<external::Report>) {
+    pub(crate) async fn obj_chat_start(
+        &mut self,
+        chat: ObjChatLaunch,
+        origin: ChatOrigin<'_>,
+        report: Option<external::Report>,
+    ) {
+        if locked(&self.obj.chats).contains_key(&chat.chat) {
+            return;
+        }
         let shared = self.obj.core();
         let report = report.unwrap_or_else(|| {
             let shared = shared.clone();
@@ -761,7 +864,7 @@ impl Core {
                 });
             })
         });
-        let Some(command) = self.obj.chat_command.clone().filter(|c| !c.is_empty()) else {
+        let Some(mut process) = self.obj.chat_launcher() else {
             report("unsupported".into(), false);
             return;
         };
@@ -771,15 +874,10 @@ impl Core {
         };
         line.insert("scp".into(), json!(1));
         line.insert("event".into(), json!("chat"));
+        if let Some(digest) = self.chat_digest(&chat, origin).await {
+            line.insert("peek_digest".into(), digest);
+        }
         let input = format!("{}\n", Value::Object(line));
-        let mut process = tokio::process::Command::new(&command[0]);
-        process
-            .args(&command[1..])
-            .env("SCP_DIR", &self.obj.dir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0);
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(_) => {
@@ -798,6 +896,7 @@ impl Core {
                 let _ = stdin.write_all(input.as_bytes()).await;
                 let _ = stdin.shutdown().await;
             }
+            drop(input);
             let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(0);
             locked(&chats).remove(&id);
             if code == 0 {

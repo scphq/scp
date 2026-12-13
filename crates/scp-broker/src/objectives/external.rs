@@ -543,7 +543,11 @@ impl External {
         Ok(())
     }
 
-    async fn chat_start(self: &Arc<Self>, core: &Core, c: ObjProviderChat) -> Result<(), RpcError> {
+    async fn chat_start(
+        self: &Arc<Self>,
+        core: &mut Core,
+        c: ObjProviderChat,
+    ) -> Result<(), RpcError> {
         let source = match c.source.as_deref() {
             Some(source) => core.obj_local_source(source).await?,
             None => None,
@@ -594,8 +598,10 @@ impl External {
                 transcript: state.transcript,
                 cwd: state.cwd,
             },
+            super::ChatOrigin::Provider(c.source.as_deref().unwrap_or_default()),
             Some(report),
-        );
+        )
+        .await;
         Ok(())
     }
 

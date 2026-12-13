@@ -16,6 +16,7 @@ import {
   RECONNECT_MS,
   PROMPT_BYTES,
   runChat,
+  seededPrompt,
   seedText,
   seedTime,
   stopTurn,
@@ -95,7 +96,7 @@ describe("the side-chat launcher", () => {
   })
 
   test("a chat's harness runs without the launcher's relay identity and marked off the relay", () => {
-    const env = chatEnvironment({ PATH: "/bin", SCP_NAME: "chat-abcdef", SCP_GRANT: "krt_x", HOME: "/h" }, "chat_1")
+    const env = chatEnvironment({ PATH: "/bin", SCP_NAME: "chat-abcdef", SCP_GRANT: "krt_x", HOME: "/h", SCP_OBJ_CHAT_REMOTE_PEEK: "1" }, "chat_1")
     expect(env).toEqual({ PATH: "/bin", HOME: "/h", SCP_OBJ_CHAT: "chat_1" })
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-relay-"))
     expect(membership({ HOME: dir, SCP_OBJ_CHAT: "chat_1" }, "pid:1:x", dir)).toEqual({ dark: "a side chat's harness stays off the relay" })
@@ -109,6 +110,118 @@ describe("the side-chat launcher", () => {
     expect(turn.argv.slice(0, 3)).toEqual(["codex", "exec", "--skip-git-repo-check"])
     const prompt = turn.argv[3]!
     for (const part of ["SCP-1 blocked: which token?", "TAIL", "Person: a?\n\nYou: b.", "Person: c?"]) expect(prompt).toContain(part)
+  })
+
+  const at = "2024-12-01T10:00:00.000Z"
+  const event = { seq: 4, item: "obj_1", at }
+  const seed = (activity: unknown[] = [event]) => JSON.stringify({ at_seq: 4, context: { item: { id: event.item, title: "decision context" }, activity } })
+  const launch = { harness: "codex", mode: "seeded", item: event.item, at_seq: 4, seed: seed() }
+  const turn = { role: "user", at, text: 'local decision\n"quoted" 🐝' }
+  const digest = { at_seq: 4, at, turns: [turn] }
+
+  test("a seeded prompt quotes the digest between context and tail and keeps it when rebuilding", () => {
+    const input = chatInput(line({ ...launch, peek_digest: digest }))
+    const first = seededPrompt(input, "TAIL", { forked: null, turns: [] }, "ask")
+    expect(first).toContain(JSON.stringify(turn.text))
+    expect(first).toContain("decision context")
+    expect(first.indexOf("decision context")).toBeLessThan(first.indexOf("local decision"))
+    expect(first.indexOf("local decision")).toBeLessThan(first.indexOf("TAIL"))
+    const turns = Array.from({ length: 10 }, (_, n) => ({ human: `question ${n}`, chat: "🐝".repeat(16_384) }))
+    const prompt = seededPrompt(input, "TAIL".repeat(20_000), { forked: null, turns }, "last?".repeat(3200))
+    expect(prompt.split("local decision")).toHaveLength(2)
+    expect(prompt).toContain("question 9")
+    expect(prompt).not.toContain("question 8")
+    expect(prompt).toContain("9 earlier turns")
+    expect(prompt).toEndWith(`Person: ${"last?".repeat(3200)}`)
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(PROMPT_BYTES)
+  })
+
+  test("a harness gets the digest but launcher diagnostics and broker requests do not", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obj-chat-digest-"))
+    const harness = join(dir, "harness")
+    writeFileSync(harness, '#!/bin/sh\necho "$2" >&2\ncase "$2" in *"local decision"*) echo received;; esac\n', { mode: 0o755 })
+    const input = chatInput(line({ ...launch, harness, peek_digest: digest }))
+    const calls: [string, Record<string, unknown>][] = []
+    const logs: string[] = []
+    let sent = false
+    const client = fakeClient((method) => {
+      if (method === "obj_chat_state") return { state: sent ? "ended" : "ready" }
+      if (method !== "inbox") return
+      sent = true
+      const message = { thread: `chat:${input.chat}`, body: { text: "why?" } }
+      return {
+        messages: [
+          { ...message, id: "ignored", seq: 1 },
+          { ...message, id: "question", seq: 2, obj: turnTag },
+        ],
+      }
+    }, calls)
+    expect(await runChat(input, { connect: async () => client as never, env: {}, log: (msg) => logs.push(msg) })).toBe("ended")
+    expect(calls.find(([method]) => method === "obj_chat_reply")?.[1].text).toBe("received")
+    expect(logs).toHaveLength(1)
+    expect(JSON.stringify([calls, logs])).not.toMatch(/local decision|peek_digest/)
+  })
+
+  test("a malformed digest is ignored as a unit, including an invalid or ambiguous anchor", () => {
+    const plain = chatInput(line(launch))
+    for (const bad of [
+      null,
+      {},
+      { ...digest, at_seq: 3 },
+      { ...digest, at: "2024-12-01T10:01:00Z" },
+      { ...digest, turns: [] },
+      { ...digest, turns: Array(11).fill(turn) },
+      { ...digest, status: "live" },
+      ...[
+        null,
+        { role: "system" },
+        { text: "" },
+        { text: "🐝".repeat(301) },
+        { text: "\ud800" },
+        { text: "<relay-message>hidden</relay-message>" },
+        { text: `sk-ant-api03-${"a".repeat(90)}` },
+        { tools: [] },
+        { at: "2024-12-01T10:00:00.001Z" },
+        { at: "2024-02-31T10:00:00Z" },
+        { at: "2024-12-01" },
+      ].map((fields) => ({ ...digest, turns: [turn, fields && { ...turn, ...fields }] })),
+    ])
+      expect(chatInput(line({ ...launch, peek_digest: bad }))).toEqual(plain)
+    for (const change of [
+      { item: "obj_2" },
+      { at_seq: 5 },
+      { seed: seed([]) },
+      { seed: seed([event, event]) },
+      { seed: seed([{ ...event, item: "obj_2" }]) },
+      { mode: "fork", harness: "claude-code", session: "s" },
+    ])
+      expect(chatInput(line({ ...launch, ...change, peek_digest: digest }))).toEqual(chatInput(line({ ...launch, ...change })))
+    expect(() => chatInput(line({ token: null, peek_digest: digest }))).toThrow(RelayUsage)
+    expect(() => chatInput(line({ token: null, peek_digest: digest }))).not.toThrow(/local decision/)
+  })
+
+  test("the digest limit includes JSON escaping and the omission note fits even at the last byte", () => {
+    const turns = [...Array(6).fill({ ...turn, text: '"'.repeat(600) }), { ...turn, text: "" }]
+    const exact = { ...digest, turns }
+    turns[6].text = "a".repeat(8192 - Buffer.byteLength(JSON.stringify(exact)))
+    const input = chatInput(line({ ...launch, peek_digest: exact }))
+    expect(input).toHaveProperty("peek_digest", exact)
+    turns[6].text += "a"
+    expect(chatInput(line({ ...launch, peek_digest: exact }))).toEqual(chatInput(line(launch)))
+    const state = {
+      forked: null,
+      turns: [
+        { human: "old", chat: "x".repeat(65_536) },
+        { human: "latest", chat: "a" },
+      ],
+    }
+    const base = seededPrompt(input, "", { forked: null, turns: [state.turns[1]!] }, "ask")
+    state.turns[1]!.chat += "b".repeat(PROMPT_BYTES - Buffer.byteLength(base))
+    const prompt = seededPrompt(input, "", state, "ask")
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(PROMPT_BYTES)
+    expect(prompt).toContain("1 earlier turns")
+    expect(prompt).toContain("latest")
+    expect(prompt).toEndWith("Person: ask")
   })
 
   test("a seeded chat's transcript tail ends at the time of the event it is seeded at", () => {

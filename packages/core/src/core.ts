@@ -64,7 +64,7 @@ import {
   LOCAL_USERS,
   stripLocal,
 } from "./protocol"
-import { digestText, PEEK, peekLevel, readText } from "./peek"
+import { digestText, PEEK, type PeekDigest, peekLevel, readText } from "./peek"
 import { clock, shortId, stripControl, wrapMessage } from "./render"
 import {
   admits,
@@ -5367,18 +5367,9 @@ export class RelayCore {
     return { endpoint: address, peek: level }
   }
 
-  /**
-   * another endpoint's last turns, scrubbed and cut: itself; the human at a terminal any local agent; otherwise one with peek on that the actor
-   * may message or has authority over. Any refusal is not_found, as for an unknown endpoint. Audited without bodies; nothing reaches the target
-   */
-  peek(actor: ScopeActor, params: { endpoint: unknown; turns?: unknown; full?: unknown }): PeekResult {
-    const me = this.actorRow(actor)
-    const turns = params?.turns ?? PEEK.turnsDefault
-    if (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1 || turns > PEEK.turnsMax)
-      throw new RelayError("invalid_params", `turns is 1 to ${PEEK.turnsMax}`)
-    const target = this.peekTarget(params.endpoint)
+  private checkPeek(actor: ScopeActor, me: EndpointRow, target: EndpointRow, endpoint: unknown): number {
     const tty = this.atTerminal(actor)
-    if (!this.mayPeek(me, target, tty)) throw unreachable(params.endpoint)
+    if (!this.mayPeek(me, target, tty)) throw unreachable(endpoint)
     const now = this.now()
     if (!tty) {
       for (const [limit, windowS, pair] of [
@@ -5403,6 +5394,56 @@ export class RelayCore {
         }
       }
     }
+    return now
+  }
+
+  private auditPeek(actor: ScopeActor, me: EndpointRow, target: EndpointRow, turns: number, bytes: number) {
+    this.audit("peek", target.id, me.id, { ...this.actorDetail(actor, me), turns, bytes, source: turns ? "digest" : "status", level: target.peek })
+  }
+
+  /** A local side chat's read of the current incarnation through its verified anchor. */
+  peekForChat(source: string, seq: number, at: number): PeekDigest | undefined {
+    const target = this.byId(source)
+    if (target?.peek !== "local" || target.handle.startsWith(GONE_PREFIX)) return
+    const since = Math.max(target.created_at, target.reset_at ?? 0)
+    if (at < since || at > this.now()) return
+    const actor = { kind: "human", tty: false } as const
+    const me = this.actorRow(actor)
+    this.checkPeek(actor, me, target, source)
+    const rows = this.sql.all<{ at: number; role: PeekTurn["role"]; text: string }>(
+      `SELECT at, role, text FROM peek_turns WHERE endpoint = ? AND at BETWEEN ? AND ? AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT ?`,
+      source,
+      since,
+      at,
+      PEEK.turnsMax,
+    )
+    const digest: PeekDigest = { at_seq: seq, at: iso(at)!, turns: [] }
+    for (const row of rows.reverse()) {
+      const { text } = readText(row.text, PEEK.turnChars)
+      if (text.trim()) digest.turns.push({ role: row.role, at: iso(row.at)!, text })
+    }
+    while (digest.turns.length && utf8Bytes(JSON.stringify(digest)) > PEEK.totalBytes) digest.turns.shift()
+    this.auditPeek(
+      actor,
+      me,
+      target,
+      digest.turns.length,
+      digest.turns.reduce((n, turn) => n + utf8Bytes(turn.text), 0),
+    )
+    return digest.turns.length ? digest : undefined
+  }
+
+  /**
+   * another endpoint's last turns, scrubbed and cut: itself; the human at a terminal any local agent; otherwise one with peek on that the actor
+   * may message or has authority over. Any refusal is not_found, as for an unknown endpoint. Audited without bodies; nothing reaches the target
+   */
+  peek(actor: ScopeActor, params: { endpoint: unknown; turns?: unknown; full?: unknown }): PeekResult {
+    const me = this.actorRow(actor)
+    const turns = params?.turns ?? PEEK.turnsDefault
+    if (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1 || turns > PEEK.turnsMax)
+      throw new RelayError("invalid_params", `turns is 1 to ${PEEK.turnsMax}`)
+    const target = this.peekTarget(params.endpoint)
+    const now = this.checkPeek(actor, me, target, params.endpoint)
     const rows = this.sql
       .all<{ at: number; role: PeekTurn["role"]; text: string }>(
         `SELECT at, role, text FROM peek_turns WHERE endpoint = ? ORDER BY id DESC LIMIT ?`,
@@ -5448,7 +5489,7 @@ export class RelayCore {
         .n,
       truncated,
     }
-    this.audit("peek", target.id, me.id, { ...this.actorDetail(actor, me), turns: shown.length, bytes: size(), source: result.source, level: target.peek })
+    this.auditPeek(actor, me, target, shown.length, size())
     return result
   }
 

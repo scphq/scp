@@ -186,23 +186,57 @@ pub fn clip(text: &str, max: usize) -> (String, bool) {
     if chars.len() <= max {
         return (text.to_owned(), false);
     }
+    let end = clip_end(
+        text,
+        max,
+        |s| s.chars().count(),
+        |end| chars[..end].iter().rposition(|&c| c == ' ' || c == '\n'),
+    );
+    let kept: String = chars[..end].iter().collect();
+    (format!("{}...", kept.trim_end()), true)
+}
+
+/// The launcher's character budget counts UTF-16 units.
+pub fn clip_utf16(text: &str, max: usize) -> String {
+    let units: Vec<_> = text.encode_utf16().collect();
+    if units.len() <= max {
+        return text.to_owned();
+    }
+    let boundary = |&u: &u16| u == u16::from(b' ') || u == u16::from(b'\n');
+    let mut end = clip_end(
+        text,
+        max,
+        |s| s.encode_utf16().count(),
+        |end| units[..=end].iter().rposition(boundary),
+    );
+    if end > 0 && (0xd800..=0xdbff).contains(&units[end - 1]) {
+        end -= 1;
+    }
+    let kept = String::from_utf16(&units[..end]).expect("whole code points");
+    let kept = kept.trim_end_matches(crate::session::js_whitespace);
+    format!("{kept}...")
+}
+
+fn clip_end(
+    text: &str,
+    max: usize,
+    length: impl Fn(&str) -> usize,
+    last_boundary: impl Fn(usize) -> Option<usize>,
+) -> usize {
+    let mut end = max.saturating_sub(3);
     let markers: Vec<(usize, usize)> = marker_spans()
         .find_iter(text)
         .map(|m| {
-            let start = text[..m.start()].chars().count();
-            (start, start + m.as_str().chars().count())
+            let start = length(&text[..m.start()]);
+            (start, start + length(m.as_str()))
         })
         .collect();
-    let mut end = max.saturating_sub(3);
     for (start, stop) in &markers {
         if *start < end && *stop > end {
             end = *start;
         }
     }
-    let boundary = chars[..end.min(chars.len())]
-        .iter()
-        .rposition(|c| *c == ' ' || *c == '\n');
-    if let Some(boundary) = boundary
+    if let Some(boundary) = last_boundary(end)
         && boundary > end / 2
     {
         end = boundary;
@@ -212,8 +246,7 @@ pub fn clip(text: &str, max: usize) -> (String, bool) {
             }
         }
     }
-    let kept: String = chars[..end.min(chars.len())].iter().collect();
-    (format!("{}...", kept.trim_end()), true)
+    end
 }
 
 pub fn after_cut_key(text: &str) -> Option<&str> {
@@ -410,6 +443,29 @@ pub fn wrap_message(message: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_clip_uses_utf16_word_marker_and_surrogate_boundaries() {
+        let bees = "🐝".repeat(150);
+        let x = "x".repeat(400);
+        let z = "z".repeat(100);
+        let words = format!("{x} {}", "y".repeat(196));
+        let prefix = "🐝".repeat(285);
+        let marker = "[redacted github token]";
+        let full = format!("{prefix}{marker}");
+        let near = format!("{prefix}abcdefgh");
+        let edge = "x".repeat(596);
+        for (input, expected) in [
+            (format!("{bees} {x}"), format!("{bees}...")),
+            (format!("{words} {z}"), format!("{words}...")),
+            (format!("{full}abcdefgh"), format!("{full}...")),
+            (format!("{near}{marker}"), format!("{near}...")),
+            (format!("{edge}🐝more"), format!("{edge}...")),
+            (format!("{edge}🐝🐝"), format!("{edge}🐝🐝")),
+        ] {
+            assert_eq!(clip_utf16(&input, 600), expected);
+        }
+    }
 
     #[test]
     fn secrets_are_detected_and_redacted() {

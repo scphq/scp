@@ -1,11 +1,13 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { FakeJudgeClient, RelayError } from "@scp-dev/core"
+import { FakeJudgeClient, type ObjProviderFrame, RelayError } from "@scp-dev/core"
+import { startBridge } from "./bridge"
 import { RelayClient } from "./client"
-import { startBroker } from "./server"
+import { type Broker, type BrokerOptions, startBroker } from "./server"
+import { startFakeHubServer } from "./testing"
 
 const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => {
@@ -13,6 +15,300 @@ afterEach(async () => {
 })
 
 const MODEL = { id: "openai/test-judge", key_env: "JUDGE_TEST_KEY" }
+
+async function until(ready: () => boolean) {
+  const deadline = Date.now() + 4000
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error("chat launch timed out")
+    await Bun.sleep(10)
+  }
+}
+
+async function chatBroker(options: Partial<BrokerOptions> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "relay-digest-"))
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  const logs: string[] = []
+  const clock = { now: Date.now() - 10_000 }
+  const broker = await startBroker({
+    dir,
+    idleMs: 0,
+    policyPath: join(dir, "policy.json"),
+    now: () => clock.now,
+    log: (line) => logs.push(line),
+    objChatCommand: ["sh", "-c", 'cat > "$SCP_DIR/tmp" && mv "$SCP_DIR/tmp" "$SCP_DIR/input"'],
+    ...options,
+  })
+  cleanups.push(() => broker.stop())
+  const lead = await RelayClient.connect(broker.socket)
+  cleanups.push(() => lead.close())
+  const source = (await lead.hello({ claim: { handle: "lead", harness: "codex" } })).endpoint!.id
+  await lead.request("peek_set", { level: "on" })
+  const db = new Database(join(dir, "relay.db"))
+  cleanups.push(() => db.close())
+  db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(source)
+  clock.now += 100
+  const at = new Date(clock.now).toISOString()
+  const event = { seq: 4, item: "obj_1", at }
+  const seed = (principal: object, activity: unknown[] = [event]) =>
+    JSON.stringify({
+      at_seq: 4,
+      context: { item: { id: event.item }, activity, agent: { principal: { kind: "agent", ...principal } } },
+    })
+  const input = async () => {
+    const path = join(dir, "input")
+    await until(() => existsSync(path))
+    const line = JSON.parse(readFileSync(path, "utf8")) as {
+      seed: string
+      token: string
+      chat: string
+      peek_digest?: { at_seq: number; at: string; turns: { role: string; at: string; text: string }[] }
+    }
+    unlinkSync(path)
+    return line
+  }
+  return { dir, broker, source, clock, db, logs, lead, event, seed, input }
+}
+
+async function localIssue(broker: Broker) {
+  const human = await RelayClient.connect(broker.socket)
+  cleanups.push(() => human.close())
+  await human.hello({ human: true, tty: true })
+  await human.request("obj_space_create", { slug: "scp", key: "SCP" })
+  await human.request("obj_space_member", { space: "local/scp", principal: "local/lead", role: "member" })
+  const item = await human.request<{ id: string }>("obj_create", { space: "local/scp", kind: "issue", title: "decide", agent: "local/lead" })
+  return { human, item }
+}
+
+test("the side-chat launcher does not inherit the broker's remote peek consent", async () => {
+  const previous = process.env.SCP_OBJ_CHAT_REMOTE_PEEK
+  process.env.SCP_OBJ_CHAT_REMOTE_PEEK = "1"
+  try {
+    const { broker, dir, input } = await chatBroker({
+      objChatCommand: [
+        "sh",
+        "-c",
+        `echo "\${SCP_OBJ_CHAT_REMOTE_PEEK-unset}" > "$SCP_DIR/consent" && cat > "$SCP_DIR/tmp" && mv "$SCP_DIR/tmp" "$SCP_DIR/input"`,
+      ],
+    })
+    const { human, item } = await localIssue(broker)
+    await human.request("obj_chat_start", { item: item.id })
+    await input()
+    expect(readFileSync(join(dir, "consent"), "utf8").trim()).toBe("unset")
+  } finally {
+    if (previous === undefined) delete process.env.SCP_OBJ_CHAT_REMOTE_PEEK
+    else process.env.SCP_OBJ_CHAT_REMOTE_PEEK = previous
+  }
+})
+
+test("a seeded launch respects the hourly peek target limit after the pair window", async () => {
+  const { broker, source, clock, input } = await chatBroker({ env: { SCP_LIMITS: '{"peekTargetPerHour":1}' } })
+  broker.core.peekTurn(source, { role: "user", text: "once" })
+  const { human, item } = await localIssue(broker)
+  const start = () => human.request("obj_chat_start", { item: item.id })
+  await start()
+  expect((await input()).peek_digest?.turns[0]?.text).toBe("once")
+  clock.now += 61_000
+  await start()
+  expect(await input()).not.toHaveProperty("peek_digest")
+})
+
+test("a local seeded launch reads the redacted ring through the anchor once and audits only counts", async () => {
+  const { broker, clock, source, input, logs, event } = await chatBroker({ env: { SCP_LIMITS: '{"peekPairPerMinute":1}' } })
+  for (let n = 0; n < 7; n++) broker.core.peekTurn(source, { role: "user", text: `history-${n} ${"界".repeat(575)}` })
+  broker.core.peekTurn(source, { role: "user", text: `${"x".repeat(596)}🐝more` })
+  broker.core.peekTurn(source, { role: "assistant", text: `LOCAL-ONLY <relay-message>HIDDEN-BODY</relay-message> sk-ant-api03-${"a".repeat(90)}` })
+  const { human, item } = await localIssue(broker)
+  clock.now++
+  for (let n = 0; n < 11; n++) broker.core.peekTurn(source, { role: "assistant", text: "TOO-LATE" })
+  const request = { item: item.id, client_id: "one", peek_digest: { text: "forged" } }
+  const chat = await human.request<{ id: string; at_seq: number }>("obj_chat_start", request)
+  await human.request("obj_chat_start", request)
+  const line = await input()
+  const { peek_digest: digest, ...legacy } = line
+  expect(legacy).toMatchObject({ scp: 1, event: "chat", chat: chat.id, mode: "seeded", source, token: expect.any(String), item: item.id, at_seq: chat.at_seq })
+  expect(JSON.parse(legacy.seed)).toMatchObject({ at_seq: chat.at_seq, context: { item: { id: item.id } } })
+  expect(JSON.stringify(legacy)).not.toContain("LOCAL-ONLY")
+  expect(digest).toMatchObject({ at_seq: chat.at_seq, at: event.at })
+  if (!digest) throw new Error("expected a local digest")
+  expect(digest.turns.at(-1)).toMatchObject({ role: "assistant", at: event.at })
+  expect(digest.turns.at(-1)!.text).toContain("LOCAL-ONLY [relay message omitted] [redacted")
+  expect(digest.turns.at(-2)!.text).toBe(`${"x".repeat(596)}...`)
+  expect(digest.turns[0]!.text).toStartWith("history-3 ")
+  expect(Buffer.byteLength(JSON.stringify(digest))).toBeLessThanOrEqual(8192)
+  expect(JSON.stringify(line)).not.toMatch(/HIDDEN-BODY|sk-ant|TOO-LATE|forged/)
+  const audit = broker.core.log({ peek: true }).filter((row) => row.event === "peek")
+  expect(audit).toHaveLength(1)
+  expect(audit[0]).toMatchObject({
+    ref: broker.core.humanId(),
+    detail: {
+      auth: "no-tty",
+      turns: digest.turns.length,
+      bytes: digest.turns.reduce((n, t) => n + Buffer.byteLength(t.text), 0),
+      source: "digest",
+    },
+  })
+  expect(JSON.stringify([line.seed, logs, chat, audit])).not.toContain("LOCAL-ONLY")
+  await human.request("obj_chat_start", { item: item.id, at: chat.at_seq })
+  expect(await input()).not.toHaveProperty("peek_digest")
+})
+
+test("a repeated active hub start launches and audits once", async () => {
+  const fake = startFakeHubServer({ tokens: { t: { tokenId: "tok", user: "ada" } } })
+  cleanups.push(() => fake.stop())
+  const { broker, dir, source, seed, event, input } = await chatBroker({
+    env: { SCP_OBJ_CHAT_REMOTE_PEEK: "1" },
+    objChatCommand: ["sh", "-c", 'echo run >> "$SCP_DIR/runs" && cat > "$SCP_DIR/$$" && mv "$SCP_DIR/$$" "$SCP_DIR/input"'],
+    link: ({ core, hooks }) =>
+      startBridge({
+        url: fake.url,
+        machine: "desk",
+        token: "t",
+        core,
+        onRemote: {
+          ...hooks,
+          objChat(params) {
+            hooks.objChat!(params)
+            hooks.objChat!(params)
+          },
+        },
+      }),
+  })
+  await until(() => broker.bridge!.status().connected)
+  broker.core.peekTurn(source, { role: "user", text: "once" })
+  const endpoint = "ada/desk/lead"
+  const params = {
+    endpoint,
+    chat_endpoint: "chat-abcdef",
+    chat: "chat_abcdef",
+    token: "tok",
+    item: event.item,
+    at_seq: event.seq,
+    seed: seed({ address: endpoint }),
+  }
+  fake.sockets("ada")[0]!.send(JSON.stringify({ jsonrpc: "2.0", method: "obj_chat", params }))
+  expect((await input()).peek_digest?.turns[0]?.text).toBe("once")
+  expect(broker.core.log({ peek: true }).filter((row) => row.event === "peek")).toHaveLength(1)
+  expect(readFileSync(join(dir, "runs"), "utf8")).toBe("run\n")
+})
+
+for (const consent of [false, true]) {
+  test(`a hub start keeps peek local, with operator consent ${consent}`, async () => {
+    const fake = startFakeHubServer({ tokens: { t: { tokenId: "tok", user: "ada" } } })
+    cleanups.push(() => fake.stop())
+    const hub = fake.hub("ada")
+    const frames: string[] = []
+    const receive = hub.message.bind(hub)
+    hub.message = (socket, frame) => {
+      frames.push(String(frame))
+      return receive(socket, frame)
+    }
+    const { broker, source, logs, seed, event, input, lead } = await chatBroker({
+      bridge: { url: fake.url, machine: "desk", token: "t" },
+      env: consent ? { SCP_OBJ_CHAT_REMOTE_PEEK: "1" } : {},
+    })
+    await until(() => broker.bridge!.status().connected)
+    broker.core.peekTurn(source, { role: "user", text: "LOCAL-ONLY" })
+    const endpoint = "ada/desk/lead"
+    const launch = {
+      endpoint,
+      chat_endpoint: "chat-abcdef",
+      chat: "chat_abcdef",
+      token: "tok",
+      item: event.item,
+      at_seq: 4,
+      mode: "seeded",
+      seed: seed({ id: "ep_hub", address: endpoint }),
+      tty: true,
+      peek_digest: { text: "injected" },
+    }
+    const send = (params: object) => fake.sockets("ada")[0]!.send(JSON.stringify({ jsonrpc: "2.0", method: "obj_chat", params }))
+    send(launch)
+    const line = await input()
+    if (consent) expect(line.peek_digest?.turns).toEqual([{ role: "user", at: event.at, text: "LOCAL-ONLY" }])
+    else expect(line).not.toHaveProperty("peek_digest")
+    await until(() => frames.some((s) => s.includes("obj_chat_state")))
+    expect(JSON.stringify([frames, logs, line.seed])).not.toMatch(/LOCAL-ONLY|peek_digest|injected/)
+    if (!consent) return
+    send({ ...launch, chat: "chat_wrong", endpoint: "ada/elsewhere/lead", seed: seed({ id: "ep_hub", address: "ada/elsewhere/lead" }) })
+    expect(await input()).not.toHaveProperty("peek_digest")
+    broker.core.rulesSet({ kind: "endpoint", id: source, auth: "session" }, { scope: "none" })
+    send({ ...launch, chat: "chat_denied" })
+    expect(await input()).not.toHaveProperty("peek_digest")
+    broker.core.rulesSet({ kind: "endpoint", id: source, auth: "session" }, { scope: "open" })
+    await lead.request("peek_set", { level: "off" })
+    send({ ...launch, chat: "chat_off" })
+    expect(await input()).not.toHaveProperty("peek_digest")
+  })
+}
+
+test("a provider needs consent, the same principal and a unique past event, and cannot supply its own digest", async () => {
+  for (const consent of [false, true]) {
+    let send!: (frame: ObjProviderFrame) => void
+    const { source, broker, event, seed, db, input, clock } = await chatBroker({
+      env: consent ? { SCP_OBJ_CHAT_REMOTE_PEEK: "1" } : {},
+      objectivesProvider: {
+        name: "test",
+        capabilities: () => [],
+        limits: () => ({}),
+        call: async () => ({}),
+        subscribe(listener) {
+          send = listener
+          return () => {}
+        },
+      },
+    })
+    broker.core.peekTurn(source, { role: "user", text: "LOCAL-ONLY" })
+    const principal = { id: source, address: "local/lead" }
+    let n = 0
+    const start = (change: object = {}) => {
+      const frame = {
+        type: "chat_start" as const,
+        chat: `chat_${++n}`,
+        source,
+        endpoint: "chat-abcdef",
+        token: "tok",
+        mode: "seeded",
+        item: event.item,
+        at_seq: 4,
+        seed: seed(principal),
+        peek_digest: { text: "injected" },
+        ...change,
+      }
+      send(frame)
+      return input()
+    }
+    db.query("UPDATE endpoints SET harness_session = NULL WHERE id = ?").run(source)
+    const line = await start()
+    db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(source)
+    if (!consent) {
+      expect(line).not.toHaveProperty("peek_digest")
+      continue
+    }
+    expect(line.peek_digest?.turns[0]?.text).toBe("LOCAL-ONLY")
+    db.query("INSERT INTO peek_turns (endpoint, at, role, text) VALUES (?, ?, 'assistant', ?)").run(
+      source,
+      clock.now,
+      `${"y".repeat(590)}<relay-message>private</relay-message>`,
+    )
+    expect((await start()).peek_digest?.turns.at(-1)?.text).toBe(`${"y".repeat(590)}...`)
+    for (const change of [
+      { mode: "fork" },
+      { item: "obj_2" },
+      { at_seq: 5 },
+      { seed: seed({ ...principal, id: "ep_other" }) },
+      { seed: seed(principal, []) },
+      { seed: seed(principal, [event, event]) },
+      { seed: seed(principal, [{ ...event, item: "obj_2" }]) },
+      { seed: seed(principal, [{ ...event, at: new Date(clock.now + 1).toISOString() }]) },
+    ])
+      expect(await start(change)).not.toHaveProperty("peek_digest")
+    db.query("UPDATE endpoints SET reset_at = ? WHERE id = ?").run(clock.now + 1, source)
+    expect(await start()).not.toHaveProperty("peek_digest")
+    db.query("UPDATE endpoints SET reset_at = NULL WHERE id = ?").run(source)
+    db.exec("CREATE TRIGGER no_peek BEFORE INSERT ON audit WHEN NEW.event = 'peek' BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END")
+    expect(await start()).not.toHaveProperty("peek_digest")
+  }
+})
 
 test("a retry of an ask whose send is still being judged is refused until that send ends, never answered with the unsent result", async () => {
   const root = mkdtempSync(join(tmpdir(), "relay-obj-send-"))

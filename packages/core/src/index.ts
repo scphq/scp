@@ -46,7 +46,7 @@ export {
   wrapMessage,
   wrapPeek,
 } from "./render"
-export { clip, digestText, dropQuoted, OMITTED, PEEK, peekLevel, readText, stripRelaySpans } from "./peek"
+export { clip, digestText, dropQuoted, OMITTED, PEEK, peekAnchor, type PeekDigest, peekLevel, readText, stripRelaySpans } from "./peek"
 export {
   createSecretScanner,
   DEFAULT_IMPLEMENTATION_PREFIXES,

@@ -106,6 +106,23 @@ describe("peek helpers", () => {
     expect(dropQuoted("nothing", [])).toBe("nothing")
   })
 
+  test("digest clip uses UTF-16 offsets for word, marker and surrogate boundaries", () => {
+    const bees = "🐝".repeat(150)
+    const words = `${"x".repeat(400)} ${"y".repeat(196)}`
+    const prefix = "🐝".repeat(285)
+    const marker = "[redacted github token]"
+    const edge = "x".repeat(596)
+    for (const [input, expected] of [
+      [`${bees} ${"x".repeat(400)}`, `${bees}...`],
+      [`${words} ${"z".repeat(100)}`, `${words}...`],
+      [`${prefix}${marker}abcdefgh`, `${prefix}${marker}...`],
+      [`${prefix}abcdefgh${marker}`, `${prefix}abcdefgh...`],
+      [`${edge}🐝more`, `${edge}...`],
+      [`${edge}🐝🐝`, `${edge}🐝🐝`],
+    ] as const)
+      expect(clip(input, 600).text).toBe(expected)
+  })
+
   test("a clip never cuts a marker and ends at a word boundary", () => {
     const text = `${"word ".repeat(10)}[redacted github token] tail`
     for (let max = 20; max < text.length; max++) {

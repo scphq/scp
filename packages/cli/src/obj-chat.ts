@@ -2,7 +2,19 @@ import { type ChildProcess, spawn } from "node:child_process"
 import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import { text as readAll } from "node:stream/consumers"
 import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
-import { brokerStopping, CLI_NAME, type Envelope, handbackOutput, objContextText, RelayError } from "@scp-dev/core"
+import {
+  brokerStopping,
+  CLI_NAME,
+  type Envelope,
+  handbackOutput,
+  objContextText,
+  parseTimestamp,
+  PEEK,
+  peekAnchor,
+  type PeekDigest,
+  readText,
+  RelayError,
+} from "@scp-dev/core"
 import { RelayUsage, spawnEnvironment } from "./common"
 import { cutBytes, OBJ_TEXT_BYTES } from "./obj-fleet"
 
@@ -22,6 +34,7 @@ export type ChatInput = {
   cwd: string | null
   mode: "fork" | "seeded"
   seed: string
+  peek_digest?: PeekDigest
 }
 
 /** what the launcher keeps between turns: the fork's own session, and the turns so far for a seeded chat */
@@ -59,6 +72,32 @@ export function forks(harness: string): boolean {
 
 const USAGE = `${CLI_NAME} obj-chat reads one JSON line on stdin: {scp: 1, event: "chat", chat, endpoint, token, harness, mode, seed, ...}`
 
+function validDigest(value: unknown, input: ChatInput): value is PeekDigest {
+  if (!input.item || !input.at_seq || !value || typeof value !== "object" || Object.keys(value).length !== 3) return false
+  const digest = value as PeekDigest
+  if (digest.at_seq !== input.at_seq || !Array.isArray(digest.turns) || !digest.turns.length || digest.turns.length > PEEK.turnsMax) return false
+  const anchor = peekAnchor(input.seed, input.item, input.at_seq)
+  const utc = (stamp: unknown) => (typeof stamp === "string" && /(?:[Zz]|\+00:00)$/.test(stamp) ? parseTimestamp(stamp) : null)
+  if (!anchor || anchor.at > Date.now() || utc(digest.at) !== anchor.at) return false
+  let previous = -Infinity
+  for (const turn of digest.turns) {
+    if (!turn || Object.keys(turn).length !== 3 || (turn.role !== "user" && turn.role !== "assistant")) return false
+    const at = utc(turn.at)
+    if (at === null || at > anchor.at || at < previous) return false
+    previous = at
+    const text = turn.text
+    if (
+      typeof text !== "string" ||
+      !text.trim() ||
+      text.length > PEEK.turnChars ||
+      /[\ud800-\udfff]/u.test(text) ||
+      readText(text, PEEK.turnChars).text !== text
+    )
+      return false
+  }
+  return size(JSON.stringify(digest)) <= PEEK.totalBytes
+}
+
 /** the stdin line checked: a chat event with its id, endpoint and launch credential; a fork falls back to seeded where the launcher has none */
 export function chatInput(line: string): ChatInput {
   let parsed: Record<string, unknown>
@@ -68,12 +107,12 @@ export function chatInput(line: string): ChatInput {
     throw new RelayUsage(USAGE)
   }
   const text = (key: string) => (typeof parsed[key] === "string" && parsed[key] ? (parsed[key] as string) : null)
-  if (parsed.scp !== 1 || parsed.event !== "chat" || !text("chat") || !text("endpoint") || !text("token")) throw new RelayUsage(USAGE)
+  if (parsed?.scp !== 1 || parsed.event !== "chat" || !text("chat") || !text("endpoint") || !text("token")) throw new RelayUsage(USAGE)
   const harness = text("harness")
   const session = text("session")
   const native = harness !== null && forks(harness) && session !== null
   const mode = parsed.mode === "seeded" || !native ? "seeded" : "fork"
-  return {
+  const input: ChatInput = {
     chat: text("chat")!,
     endpoint: text("endpoint")!,
     token: text("token")!,
@@ -87,6 +126,8 @@ export function chatInput(line: string): ChatInput {
     mode,
     seed: typeof parsed.seed === "string" ? parsed.seed : "",
   }
+  if (parsed.mode === "seeded" && validDigest(parsed.peek_digest, input)) input.peek_digest = parsed.peek_digest
+  return input
 }
 
 /** the item's context the seed carries, as text: the server's `{context, at_seq}`, or the seed itself when it is plain text */
@@ -104,7 +145,8 @@ export const CHAT_RULES =
 
 /** the environment a chat's harness runs in: none of the launcher's relay identity, and marked so its hooks and tools stay off the relay */
 export function chatEnvironment(env: NodeJS.ProcessEnv, chat: string): Record<string, string> {
-  return { ...spawnEnvironment(env, {}, undefined), SCP_OBJ_CHAT: chat }
+  const { SCP_OBJ_CHAT_REMOTE_PEEK: _consent, ...parent } = env
+  return { ...spawnEnvironment(parent, {}, undefined), SCP_OBJ_CHAT: chat }
 }
 
 /** the most a seeded chat's prompt holds: one process argument, under the smallest per-argument limit of the systems it runs on */
@@ -114,27 +156,31 @@ const CONTEXT_BYTES = 24 * 1024
 const size = (text: string) => Buffer.byteLength(text, "utf8")
 
 /**
- * a seeded chat's prompt: the rules, the item's context as of the decision, the transcript's tail, the turns so far and the new question,
- * within {@link PROMPT_BYTES}: the newest turns come first, older ones are left out, and the tail takes the room that is left
+ * Keep the rules, decision context, digest and question within {@link PROMPT_BYTES}.
+ * Newer chat turns take priority over older ones and the transcript fills the remaining space.
  */
 export function seededPrompt(input: ChatInput, tail: string, state: ChatState, text: string): string {
   const context = cutBytes(seedText(input.seed), CONTEXT_BYTES)
-  const ask = `Person: ${text}`
   const head = [CHAT_RULES, context ? `Context:\n${context}` : ""].filter(Boolean)
-  let room = PROMPT_BYTES - size(head.join("\n\n")) - size(ask) - 4
+  if (input.peek_digest) head.push(`The working agent's earlier turns (quoted, read-only, redacted):\n${JSON.stringify(input.peek_digest.turns)}`)
+  const available = PROMPT_BYTES - size(head.join("\n\n")) - 2
+  const ask = cutBytes(`Person: ${text}`, available)
+  let room = available - size(ask)
+  const omission = (n: number) => (n ? `(${n} earlier turns of this chat are left out.)` : "")
   const turns: string[] = []
   for (let at = state.turns.length - 1; at >= 0; at--) {
     const turn = `Person: ${state.turns[at]!.human}\n\nYou: ${state.turns[at]!.chat}`
-    const fits = turns.length ? turn : cutBytes(turn, Math.max(0, room - 2))
-    if (size(fits) + 2 > room) break
+    const budget = room - 2 - (at ? size(omission(at)) + 2 : 0)
+    if (budget <= 0 || (turns.length && size(turn) > budget)) break
+    const fits = cutBytes(turn, budget)
     turns.unshift(fits)
     room -= size(fits) + 2
   }
   const left = state.turns.length - turns.length
-  const note = left ? `(${left} earlier turns of this chat are left out.)` : ""
+  const note = left && size(omission(left)) + 2 <= room ? omission(left) : ""
   room -= note ? size(note) + 2 : 0
   const label = "The working agent's transcript, its last part (read-only, redacted):\n"
-  const kept = tail && room > size(label) + 2 ? cutBytes(tail, room - size(label) - 2, true) : ""
+  const kept = tail && room > size(label) + 2 ? cutBytes(tail, Math.min(TRANSCRIPT_BYTES, room - size(label) - 2), true) : ""
   return [...head, kept ? `${label}${kept}` : "", note, ...turns, ask].filter(Boolean).join("\n\n")
 }
 
