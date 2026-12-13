@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { daemonEnv } from "./common"
 import { nativeDaemonEnv } from "./native"
@@ -86,26 +86,34 @@ describe.skipIf(!swarmBinary)("notify-telegram on the native swarm", () => {
     }
   })
 
-  test("the documented swarm notify-telegram runs from the environment a CLI-started broker has", async () => {
+  test("the built-in telegram notifier runs from the environment a CLI-started broker has", async () => {
     const telegram = fakeTelegram()
     // short enough that the broker's socket stays inside its relay directory
     const base = mkdtempSync("/tmp/scp-notify-")
     const dir = join(base, "relay")
     const home = join(base, "home")
-    const bin = join(base, "bin")
     const policy = join(base, "config", "policy.json")
-    for (const path of [dir, bin, join(home, ".config", "scp"), join(base, "config")]) mkdirSync(path, { recursive: true, mode: 0o700 })
-    // `swarm` on the broker's PATH is this CLI's router; the stand-in API URL is all the shim adds
-    writeFileSync(
-      join(bin, "swarm"),
-      `#!/bin/sh\nSCP_TELEGRAM_API_URL=${telegram.url} exec ${JSON.stringify(process.execPath)} --no-env-file ${JSON.stringify(entry)} "$@"\n`,
-    )
-    chmodSync(join(bin, "swarm"), 0o755)
-    writeFileSync(join(home, ".config", "scp", "telegram.json"), JSON.stringify({ bot_token: TOKEN, chat_id: "42" }), { mode: 0o600 })
-    writeFileSync(join(base, "config", "notifiers.json"), JSON.stringify({ telegram: { command: ["swarm", "notify-telegram"] } }))
-    const env = nativeDaemonEnv(
-      daemonEnv(dir, { PATH: `${bin}:/usr/bin:/bin`, HOME: home, SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary!, SCP_TELEGRAM_API_URL: "http://127.0.0.1:9" }),
-    )
+    for (const path of [dir, join(home, ".config", "scp"), join(base, "config")]) mkdirSync(path, { recursive: true, mode: 0o700 })
+    // the stand-in credentials come with the stand-in API URL, in the only place the built-in reads either
+    writeFileSync(join(home, ".config", "scp", "telegram.json"), JSON.stringify({ bot_token: TOKEN, chat_id: "42", api_url: telegram.url }), {
+      mode: 0o600,
+    })
+    writeFileSync(join(base, "config", "notifiers.json"), JSON.stringify({ telegram: {} }))
+    const env = nativeDaemonEnv(daemonEnv(dir, { PATH: "/usr/bin:/bin", HOME: home, SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary! }))
+    const db = join(dir, "relay.db")
+    const notified = () => {
+      if (!existsSync(db)) return [] as { detail: string; done: number }[]
+      const read = new Database(db, { readonly: true })
+      try {
+        return read
+          .query(
+            "SELECT a.detail AS detail, (SELECT COUNT(*) FROM decision_notices WHERE notified_at IS NOT NULL) AS done FROM audit a WHERE a.event = 'notify'",
+          )
+          .all() as { detail: string; done: number }[]
+      } finally {
+        read.close()
+      }
+    }
     const broker = async (work: () => Promise<void>) => {
       const child = Bun.spawn([swarmBinary!, "daemon", "--policy", policy], { env, cwd: dir, stdout: "ignore", stderr: "ignore" })
       try {
@@ -119,25 +127,22 @@ describe.skipIf(!swarmBinary)("notify-telegram on the native swarm", () => {
     try {
       await broker(async () => {})
       const now = Date.now()
-      const db = new Database(join(dir, "relay.db"))
-      db.run("INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('ep_asker', 'asker', 'agent', ?)", [now])
-      db.run(
+      const write = new Database(db)
+      write.run("INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('ep_asker', 'asker', 'agent', ?)", [now])
+      write.run(
         "INSERT INTO messages (id, thread, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, decision) VALUES ('msg_asked', 'thr_asked', 'request', 'ep_asker', 'local/', 'Ship it?', 'text/plain', 'public', '[]', 0, ?, ?, ?)",
         [now - 600_000, now + 86_400_000, JSON.stringify({ type: "choice", title: "Ship it?", options: [{ id: "yes", label: "Ship" }] })],
       )
-      db.close()
-      // a broker runs its notifiers as it starts, then every minute
+      write.close()
+      // a broker runs its notifiers as it starts, then every minute; it stops once the notice and its audit are committed
       await broker(async () => {
-        expect(await until(() => telegram.got.length > 0, 20_000)).toBe(true)
+        expect(await until(() => notified().some((row) => row.done === 1), 20_000)).toBe(true)
       })
       expect(telegram.got).toHaveLength(1)
       expect(telegram.got[0]!.path).toBe(`/bot${TOKEN}/sendMessage`)
       expect(telegram.got[0]!.body.chat_id).toBe("42")
       expect(telegram.got[0]!.body.text).toContain("From: local/asker\n\nShip it?\n\nOptions:\n- [yes] Ship")
-      const audit = new Database(join(dir, "relay.db"))
-      const rows = audit.query("SELECT detail FROM audit WHERE event = 'notify'").all() as { detail: string }[]
-      audit.close()
-      expect(rows.map((row) => JSON.parse(row.detail))).toMatchObject([{ notifier: "telegram", decision: "msg_asked", ok: true, code: 0 }])
+      expect(notified().map((row) => JSON.parse(row.detail))).toMatchObject([{ notifier: "telegram", decision: "msg_asked", ok: true, code: 0 }])
     } finally {
       telegram.stop()
       rmSync(base, { recursive: true, force: true })
