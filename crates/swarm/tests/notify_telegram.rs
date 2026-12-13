@@ -322,3 +322,29 @@ fn telegram_json_is_read_only_as_a_regular_private_file_of_its_owner() {
         (&json!("-100123"), &json!(TEXT))
     );
 }
+
+#[test]
+fn the_frozen_telegram_fixtures_read_as_their_names_say() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/spec/schema/cli/fixtures/telegram");
+    let mut read = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let temp = Temp::new();
+        let file = temp.path();
+        fs::copy(&path, &file).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let (url, got) = fake(200, r#"{"ok":true}"#.into());
+        let output = temp.run(&[("SCP_TELEGRAM_API_URL", &url)]);
+        if name.starts_with("invalid-") {
+            assert_ne!(output.status.code(), Some(0), "{name}");
+            none_sent(&got);
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{name}: {}", text(&output));
+            got.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        read += 1;
+    }
+    assert!(read > 3);
+}

@@ -155,6 +155,22 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
   no waker, logged; the built-in wakers (`spawn`, `codex-queue`, `claude-bg`) stay unless the file names their provider.
 - Invariants: providers `^[a-z0-9][a-z0-9-]{0,31}$`; `command` nonempty words; `timeout_s` whole seconds 1 to 3600, null or absent 60.
 
+## notifiers
+
+- Path: policy directory `notifiers.json`. User written; no variable moves it.
+- Reader: the native broker (`parse_notifiers`), again whenever its mtime or size changes. A malformed file configures no notifier,
+  logged. No TypeScript reader.
+- Invariants: names `^[a-z0-9][a-z0-9-]{0,31}$`; `command` nonempty words; `after_s` whole seconds 60 to 86400, null or absent 300;
+  `timeout_s` whole seconds 1 to 300, null or absent 60.
+
+## telegram
+
+- Path: config directory `telegram.json`. User written, mode 0600.
+- Reader: `swarm notify-telegram`, natively only, opening it once with `O_NOFOLLOW | O_NONBLOCK` and refusing it, with a message, unless it
+  is a regular file owned by the effective uid with no access for group or others; it then reads that same descriptor.
+- Invariants: `bot_token` `<digits>:<secret>`; `chat_id` an integer or a string without whitespace; `details` true, false or null (true).
+  `SCP_TELEGRAM_BOT_TOKEN` and `SCP_TELEGRAM_CHAT_ID` win over the first two; the file is read whenever it exists, for `details`.
+
 ## hold-ref
 
 - Not a file: the wake `ref` that `swarm spawn --durable` gives the broker with wake `spawn-resume`, which the broker keeps and hands

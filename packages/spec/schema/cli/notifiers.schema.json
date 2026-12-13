@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "notifiers",
+  "title": "The decision notifiers the native broker runs",
+  "description": "notifiers.json beside the broker's policy file. Keys are notifier names, ^[a-z0-9][a-z0-9-]{0,31}$",
+  "type": "object",
+  "additionalProperties": { "$ref": "#/$defs/Notifier" },
+  "$defs": {
+    "Notifier": {
+      "description": "other fields are ignored",
+      "type": "object",
+      "required": ["command"],
+      "properties": {
+        "command": { "$ref": "common.schema.json#/$defs/Argv" },
+        "after_s": { "description": "how long a decision stays open before the notifier runs; default 300", "type": ["integer", "null"], "minimum": 60, "maximum": 86400 },
+        "timeout_s": { "description": "default 60", "type": ["integer", "null"], "minimum": 1, "maximum": 300 }
+      }
+    }
+  }
+}
