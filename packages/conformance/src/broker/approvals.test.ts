@@ -341,6 +341,21 @@ brokerSuite("broker approvals", (start) => {
     expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
   });
 
+  test("a newer tool surface of the member's session takes it out", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    const newer = await broker.agent(
+      "lead",
+      "claude-code",
+      { instance: "mcp-newer" },
+      { process: harnessKey(), session: "env:perm", harness_session: "perm-session" },
+    );
+    expect(newer.id).toBe(agent.id);
+    expect(await notified(operator, "member_end")).toEqual({ endpoint: { id: agent.id, address: "local/lead" }, reason: "reclaim" });
+    expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
+  });
+
   test("a refused takeover leaves its prompt answerable; a committed one takes the member out", async () => {
     const broker = await start();
     if (!native(broker)) return;

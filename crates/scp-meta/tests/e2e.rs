@@ -1254,3 +1254,45 @@ fn the_operator_connection_never_reaches_a_process_meta_starts() {
         drop(operator);
     });
 }
+
+#[test]
+fn a_broker_that_does_not_take_the_operator_hello_gets_no_grant_asked() {
+    let home = PathBuf::from(format!("/tmp/meta-op-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(home.join("r"))
+        .unwrap();
+    local(async {
+        let listener = UnixListener::bind(home.join("r/relay.sock")).unwrap();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::task::spawn_local(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                seen.borrow_mut()
+                    .push(request["method"].as_str().unwrap_or("").to_owned());
+                let result = json!({"capabilities": ["hook"], "endpoint": {"id": "ep_x", "address": "local/lead"}});
+                let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let env = Env::from([
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            (
+                "SCP_DIR".to_owned(),
+                home.join("r").to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert!(scp_meta::operate(&env, "lead").await.is_err());
+        assert_eq!(*asked.borrow(), ["hello"], "no grant on an unknown hello");
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}
