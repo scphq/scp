@@ -7,6 +7,7 @@ import ts from "typescript";
 import { type Manifest, publishPackages, type Target, workspaceManifests } from "./publish-manifests";
 
 const BUN_ONLY = new Set(["@scp-dev/broker/testing"]);
+const RELEASE_RELAY_PACKAGES = new Set(["@scp-dev/dashboard"]);
 const root = mkdtempSync(join(tmpdir(), "scp-packed-"));
 
 function directory(name: string) {
@@ -72,7 +73,7 @@ function resolvesInside(pkg: string, file: string, specifier: string) {
 }
 
 function checkContents(name: string, pkg: string, privateNames: Set<string>) {
-  const files = new Bun.Glob("**/*.{js,mjs,ts}").scanSync({ cwd: pkg, dot: true });
+  const files = new Bun.Glob("**/*.{js,mjs,cjs,ts,mts,cts}").scanSync({ cwd: pkg, dot: true });
   let ok = true;
   for (const path of files) {
     const file = join(pkg, path);
@@ -94,12 +95,15 @@ function hasJS(target: Target): boolean {
   return target !== null && Object.values(target).some(hasJS);
 }
 
-function entries({ name, exports }: Manifest) {
-  if (!exports) return [];
+function entries({ name, exports, main }: Manifest & { main?: string }) {
+  if (!exports) return main ? [name] : [];
   const paths = typeof exports === "object" && Object.keys(exports).some((key) => key.startsWith(".")) ? exports : { ".": exports };
-  return Object.entries(paths)
-    .filter(([path, target]) => path !== "./package.json" && hasJS(target))
-    .map(([path]) => name + path.slice(1));
+  const names: string[] = [];
+  for (const [path, target] of Object.entries(paths)) {
+    if (path.includes("*")) throw new Error(`${name}: cannot enumerate exports pattern ${path}`);
+    if (path !== "./package.json" && hasJS(target)) names.push(name + path.slice(1));
+  }
+  return names;
 }
 
 function pack() {
@@ -110,13 +114,26 @@ function pack() {
   const packages = publishPackages(workspaces);
   const archives: string[] = [];
   if (!packages.length) throw new Error("No packages to publish");
+  for (const name of RELEASE_RELAY_PACKAGES) {
+    const workspace = workspaces.find(({ json }) => json.name === name);
+    if (!workspace?.json.private) throw new Error(`${name}: expected a private workspace for release-relay.yml`);
+    privateNames.delete(name);
+    packages.push(workspace);
+  }
   for (const { path, json } of packages) {
     const src = dirname(path);
     if (!statSync(join(src, "dist"), { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${json.name}: missing dist, run bun run build:packages`);
     const copy = join(staging, basename(src));
-    cpSync(src, copy, { recursive: true, filter: (file) => basename(file) !== "node_modules" });
-    writeFileSync(join(copy, "package.json"), JSON.stringify(json, null, 2));
-    const archive = join(tarballs, run(copy, "npm", "pack", "--pack-destination", tarballs));
+    if (RELEASE_RELAY_PACKAGES.has(json.name)) {
+      mkdirSync(copy);
+      for (const file of ["package.json", "README.md", "dist"]) cpSync(join(src, file), join(copy, file), { recursive: true });
+      run(copy, "npm", "pkg", "delete", "private", "devDependencies", "scripts");
+    } else {
+      cpSync(src, copy, { recursive: true, filter: (file) => basename(file) !== "node_modules" });
+      writeFileSync(join(copy, "package.json"), JSON.stringify(json, null, 2));
+    }
+    const packed = JSON.parse(run(copy, "npm", "pack", "--json", "--pack-destination", tarballs));
+    const archive = join(tarballs, packed[0].filename);
     archives.push(archive);
     const unpacked = directory(`${basename(src)}-unpacked`);
     run(unpacked, "tar", "-xzf", archive);
