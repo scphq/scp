@@ -540,12 +540,21 @@ async fn a_timed_out_notifier_loses_its_whole_process_group() {
     decide(&rig.core, "choice", json!({})).await;
     let pidfile = rig.dir.join("pid");
     rig.configure(json!({"slow": {"command": ["/bin/sh", "-c", "sleep 30 & echo $! > \"$0\"; wait", pidfile], "timeout_s": 1}}));
+    let before = now_ms();
     assert_eq!(tick(&rig.core, 6 * MINUTE).await, 1);
     let detail = &audited(&rig.store).await[0];
     assert_eq!(
         (detail["ok"].as_bool(), detail["error"].as_str()),
         (Some(false), Some("timed out after 1 s"))
     );
+    let tried = rows(&rig.store, "SELECT tried_at FROM decision_notices", &[]).await[0]["tried_at"]
+        .as_i64()
+        .expect("tried_at");
+    assert!(
+        tried >= before + 6 * MINUTE + 1000,
+        "the wait runs from the end of the failed run"
+    );
+    assert_eq!(tick(&rig.core, 6 * MINUTE + 59_000).await, 0);
     let pid: i32 = std::fs::read_to_string(&pidfile)
         .expect("pid")
         .trim()
