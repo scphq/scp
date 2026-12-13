@@ -443,6 +443,8 @@ export interface LocalAgent {
   handed_back: boolean
 }
 
+const OBJ_FLUSH_ATTEMPTS = 20
+
 export interface ObjOutbox {
   deliveries: { id: string; from: string; endpoints: string[]; addresses: string[]; seqs: number[]; via: string | null }[]
   events: { space: string; seq: number; event: ObjEvent; item: string | null }[]
@@ -4842,7 +4844,11 @@ export class RelayCore {
     return { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments }
   }
 
-  send(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean } = {}): SendResult {
+  send(
+    from: string,
+    params: SendParams,
+    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: { via: string | null; obj: unknown } } = {},
+  ): SendResult {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
 
@@ -4967,8 +4973,8 @@ export class RelayCore {
       const expires = now + ttl * 1000
       const to = targets.length === 1 ? String(targets[0]) : targets.join(",")
       this.sql.all(
-        `INSERT INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, link_parent)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, link_parent, via, obj)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         thread,
         parent?.id ?? null,
@@ -4985,6 +4991,8 @@ export class RelayCore {
         senderTty,
         params.require_reply === true ? 1 : null,
         origin.link ? this.address(sender) : null,
+        origin.obj?.via ?? null,
+        origin.obj?.obj ? JSON.stringify(origin.obj.obj) : null,
       )
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
@@ -9643,6 +9651,8 @@ export class RelayCore {
   private objIdentityRevision = 0
   private objEngine: Objectives | null = null
   private objOut: ObjOutbox = { deliveries: [], events: [], chats: [] }
+  static readonly OBJ_RETRY_MS = 1000
+  private readonly objFailures = new WeakMap<object, { attempts: number; countedAt: number }>()
 
   private objIdentityChanged(endpoints: string[]): void {
     if (!endpoints.length || this.objHome() !== "local") return
@@ -9889,6 +9899,86 @@ export class RelayCore {
     return out
   }
 
+  /** Returns true while a retry is pending. Independent routes and dashboard streams can progress past failures in other streams. */
+  flushObjOutbox(
+    publish: { [K in keyof ObjOutbox]: (entry: ObjOutbox[K][number]) => void },
+    order: "chats" | "events" | "independent",
+    failed: (queue: keyof ObjOutbox, attempts: number, dropped: boolean, error: unknown, entry: ObjOutbox[keyof ObjOutbox][number]) => void,
+  ): boolean {
+    if (!this.objOut.deliveries.length && !this.objOut.chats.length && !this.objOut.events.length) return false
+    const out = this.takeObjOutbox()
+    const attempt = <K extends keyof ObjOutbox>(queue: K, entry: ObjOutbox[K][number]) => {
+      let failure = this.objFailures.get(entry)
+      if (order === "independent" && failure && this.now() - failure.countedAt < RelayCore.OBJ_RETRY_MS) return false
+      try {
+        publish[queue](entry)
+      } catch (error) {
+        const now = this.now()
+        if (!failure || now - failure.countedAt >= RelayCore.OBJ_RETRY_MS) {
+          failure = { attempts: (failure?.attempts ?? 0) + 1, countedAt: now }
+        }
+        const dropped = failure.attempts >= OBJ_FLUSH_ATTEMPTS
+        try {
+          failed(queue, failure.attempts, dropped, error, entry)
+        } catch {}
+        if (!dropped) {
+          this.objFailures.set(entry, failure)
+          return false
+        }
+      }
+      this.objFailures.delete(entry)
+      return true
+    }
+
+    const pending: ObjOutbox = { deliveries: [], events: [], chats: [] }
+    const blocked = new Set<string>()
+    const offered = new Set<string>()
+    const offer = <K extends keyof ObjOutbox>(queue: K, entry: ObjOutbox[K][number], stream: string | null, seq?: unknown) => {
+      // Reoffers of a pending frame must not start another retry budget.
+      if (Number.isSafeInteger(seq)) {
+        const key = `${stream}:${seq}`
+        if (offered.has(key)) return
+        offered.add(key)
+      }
+      if ((stream === null || !blocked.has(stream)) && attempt(queue, entry)) return
+      if (stream !== null) blocked.add(stream)
+      const kept: ObjOutbox[K][number][] = pending[queue]
+      kept.push(entry)
+    }
+    if (order === "independent") {
+      // A failed route must not take other recipients with it on drop.
+      for (const d of out.deliveries) {
+        for (const [i, endpoint] of d.endpoints.entries()) {
+          const route = d.endpoints.length === 1 ? d : { ...d, endpoints: [endpoint], seqs: [d.seqs[i]!], addresses: [d.addresses[i]!] }
+          offer("deliveries", route, `endpoint:${endpoint}`)
+        }
+      }
+      const event = (e: ObjOutbox["events"][number]) => offer("events", e, `space:${e.space}`, e.seq)
+      const chat = (c: ObjOutbox["chats"][number]) => {
+        if ("message" in c) offer("chats", c, `chat:${c.message.chat}`, c.message.message.seq)
+        else offer("chats", c, null)
+      }
+      // Retry both queues before new callbacks, preserving the order within each stream.
+      const retries = <T extends object>(entries: T[]) => entries.splice(0, entries.findLastIndex((e) => this.objFailures.has(e)) + 1)
+      retries(out.events).forEach(event)
+      retries(out.chats).forEach(chat)
+      out.events.forEach(event)
+      out.chats.forEach(chat)
+    } else {
+      const drain = <K extends keyof ObjOutbox>(queue: K) => {
+        for (const entry of out[queue]) offer(queue, entry, "all")
+      }
+      drain("deliveries")
+      drain(order)
+      drain(order === "chats" ? "events" : "chats")
+    }
+    if (!pending.deliveries.length && !pending.chats.length && !pending.events.length) return false
+    this.objOut.deliveries = pending.deliveries.concat(this.objOut.deliveries)
+    this.objOut.chats = pending.chats.concat(this.objOut.chats)
+    this.objOut.events = pending.events.concat(this.objOut.events)
+    return true
+  }
+
   /**
    * a loud objectives event as one inbox message to each agent: kind `status`, `to` and `via` the item topic, from the actor's endpoint or the
    * human; each recipient passes the per-recipient checks, never the scope decision, and a refused one is skipped
@@ -10036,11 +10126,6 @@ export class RelayCore {
     if (sender.kind === "agent") this.sql.all(`INSERT INTO tree_events (tree, at) VALUES (?, ?)`, tree, now)
     this.objOut.deliveries.push({ id, seqs: [seq], from: this.address(sender), endpoints: [row.id], addresses: [this.address(row)], via: d.via })
     return { id }
-  }
-
-  /** marks a message the server sent for objectives (an ask) with its item topic and event */
-  objTag(message: string, via: string | null, obj: unknown): void {
-    this.sql.all(`UPDATE messages SET via = ?, obj = ? WHERE id = ?`, via, obj ? JSON.stringify(obj) : null, message)
   }
 
   /**

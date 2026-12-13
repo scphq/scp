@@ -416,6 +416,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const log = options.log ?? ((line: string) => console.error(line))
   const idleMs = options.idleMs ?? 30 * 60_000
   let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let objRetry: ReturnType<typeof setTimeout> | undefined
   let pending = 0
   let closing = false
   let stopping: Promise<void> | undefined
@@ -571,6 +572,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       unlinkSync(bind)
     } catch {}
   } catch (error) {
+    if (objRetry) clearTimeout(objRetry)
     closeListener()
     launches?.close()
     db?.close()
@@ -1102,6 +1104,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const at = new Date((options.now ?? Date.now)()).toISOString()
     let line: Uint8Array | undefined
     const views = new Map<string, Set<string>>()
+    const frames = []
     for (const s of prefiltered ?? connections) {
       if (!s.data.watching || s.data.closed) continue
       const viewer = prefiltered ? undefined : viewerOf(s)
@@ -1124,6 +1127,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const frame = { jsonrpc: "2.0", method: "fleet", params: { at, ...shown } }
         bytes = encodeLine(s.data.legacy ? legacyAddresses(frame) : frame)
       }
+      frames.push({ s, bytes })
+    }
+    for (const { s, bytes } of frames) {
       const queued = unread(s)
       if (queued + bytes.length > outboundCap) {
         s.data.watching = false
@@ -1852,7 +1858,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const id = required(reviewer(s, params), "id")
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
-        const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, deliver)
+        const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, origin) => {
+          if (!origin.objectives) return deliver(from, send, origin)
+          const kept = core.objState(`hold:${id}`)
+          if (!kept) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
+          if (origin.obj) return deliver(from, send, origin)
+          // A held ask without a tag in the judge's origin stores it with the comment id.
+          const { via, obj } = JSON.parse(kept) as { via: string | null; obj: unknown }
+          return deliver(from, send, { ...origin, obj: { via, obj } })
+        })
         await objHoldReleased(id, released)
         return released
       }
@@ -2119,8 +2133,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         throw new RelayError("not_found", `no endpoint ${[send.to].flat().join(", ")}: this broker is not linked to a hub (${CLI_NAME} cloud enable)`)
       result = await bridge.forward(from, send, origin)
     } else {
-      result = core.send(from, send, origin)
-      if (obj && !result.duplicate) core.objTag(result.id, obj.via, obj.obj)
+      result = core.send(from, send, obj ? { ...origin, obj } : origin)
     }
     if (!result.duplicate && !remote)
       bridge?.local?.({
@@ -2274,16 +2287,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     const from = s.data.lineage ?? s.data.endpoint ?? core.humanId()
     const origin = { ...(s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }), objectives: true }
-    const send = async (body: SendParams, obj?: unknown) => {
+    const send = async (body: SendParams) => {
       loadPolicy()
       if (policyError) throw new RelayError("policy_refused", policyError)
-      return judge.send(from, body, obj ? { ...origin, obj: { via: null, obj } } : origin, deliver)
+      return judge.send(from, body, { ...origin, obj: { via: spec.via ?? null, obj: spec.obj } }, deliver)
     }
     let final: Record<string, unknown>
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
-        const sent = await send({ to: spec.address, body: spec.text, thread: spec.thread }, spec.obj)
+        const sent = await send({ to: spec.address, body: spec.text, thread: spec.thread })
         const seq = (out as { seq: number }).seq
         if (sent.held) core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ chat: String(params.chat), seq }))
         else await sink.chatSent(String(params.chat), seq)
@@ -2309,7 +2322,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           await sink.askSent(spec.comment!, { error: "held" })
           final = { ...out, message: null, pending: false, held: true }
         } else {
-          core.objTag(sent.id, spec.via ?? null, spec.obj)
           await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
           final = { ...out, message: sent.id }
         }
@@ -2387,8 +2399,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       objFlush()
       return
     }
-    const ask = JSON.parse(kept) as { comment: string; to?: string; via: string | null; obj: unknown }
-    core.objTag(released.id, ask.via, ask.obj)
+    const ask = JSON.parse(kept) as { comment: string; to?: string }
     await registerAsk(released.id, () => objSink().askSent(ask.comment, { message: released.id!, ...(ask.to ? { to: ask.to } : {}) }))
     core.objState(`hold:${hold}`, "")
     objFlush()
@@ -3023,6 +3034,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...objectives]
   }
 
+  /** a watcher whose endpoint disappeared no longer receives frames */
+  function objWatchCaller(c: Conn<Connection>) {
+    try {
+      return core.objCaller(objActor(c))
+    } catch (error) {
+      if (error instanceof RelayError && error.code === "unauthorized") return null
+      throw error
+    }
+  }
+
   /** an external provider's events go to the watchers it names, and its messages through the broker's own checks */
   function onProviderFrame(frame: ObjProviderFrame): void {
     if (frame.type === "message") {
@@ -3036,7 +3057,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (frame.type === "chat_message") {
       for (const c of connections) {
         if (!c.data.objWatch || c.data.closed) continue
-        if (!frame.readers.includes(core.objCaller(objActor(c)).principal)) continue
+        const caller = objWatchCaller(c)
+        if (!caller || !frame.readers.includes(caller.principal)) continue
         write(c, { jsonrpc: "2.0", method: "obj_chat", params: { chat: frame.chat, message: frame.message } })
       }
       return
@@ -3109,8 +3131,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     for (const c of connections) {
       if (!c.data.objWatch || c.data.closed) continue
       if (c.data.objWatch !== "all" && !c.data.objWatch.has(frame.space)) continue
-      const caller = core.objCaller(objActor(c))
-      if (!frame.readers.includes(caller.principal) && !(caller.steward && !objEventHides(frame.event))) continue
+      const caller = objWatchCaller(c)
+      if (!caller || (!frame.readers.includes(caller.principal) && !(caller.steward && !objEventHides(frame.event)))) continue
       write(c, {
         jsonrpc: "2.0",
         method: "obj",
@@ -3277,35 +3299,51 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** wakes the agents objectives messaged and sends each watcher the events of the spaces it can see */
   function objFlush(): void {
-    const out = core.takeObjOutbox()
-    for (const d of out.deliveries) {
-      for (const endpoint of d.endpoints) wake(endpoint)
-      notifyFleet({ type: "message", id: d.id, thread: `obj:${d.via}`, kind: "status", from: d.from, to: d.addresses, hop: 0, via: d.via })
-    }
-    for (const entry of out.chats) {
-      if ("start" in entry) objChatStart(entry.start, "local")
-      else if ("end" in entry) objChatStop(entry.end.chat, entry.end.endpoint)
-      else
-        for (const c of connections) {
-          if (!c.data.objWatch || c.data.closed) continue
-          if (!core.objectives.chatReader(core.objCaller(objActor(c)), entry.message.chat)) continue
-          write(c, { jsonrpc: "2.0", method: "obj_chat", params: { chat: entry.message.chat, message: entry.message.message } })
-        }
-    }
-    if (!out.events.length) return
-    for (const c of connections) {
-      if (!c.data.objWatch || c.data.closed) continue
-      const caller = core.objCaller(objActor(c))
-      for (const e of out.events) {
-        if (c.data.objWatch !== "all" && !c.data.objWatch.has(e.space)) continue
-        if (!core.objectives.sees(caller, e.space)) continue
-        const item = e.item ? core.objectives.itemFor(caller, e.item) : null
-        write(c, {
-          jsonrpc: "2.0",
-          method: "obj",
-          params: { space: e.event.space, seq: e.seq, event: core.objectives.eventFor(caller, e.event), ...(item ? { item } : {}) },
-        })
-      }
+    const retry = core.flushObjOutbox(
+      {
+        deliveries: (d) => {
+          while (d.endpoints.length) {
+            wake(d.endpoints[0]!)
+            d.endpoints.shift()
+          }
+          notifyFleet({ type: "message", id: d.id, thread: `obj:${d.via}`, kind: "status", from: d.from, to: d.addresses, hop: 0, via: d.via })
+        },
+        chats: (entry) => {
+          if ("start" in entry) return objChatStart(entry.start, "local")
+          if ("end" in entry) return objChatStop(entry.end.chat, entry.end.endpoint)
+          const readers = [...connections].filter((c) => {
+            if (!c.data.objWatch || c.data.closed) return false
+            const caller = objWatchCaller(c)
+            return caller && core.objectives.chatReader(caller, entry.message.chat)
+          })
+          const { chat, message } = entry.message
+          for (const c of readers) write(c, { jsonrpc: "2.0", method: "obj_chat", params: { chat, message } })
+        },
+        events: (e) => {
+          // Finish every lookup before the first watcher sees this event.
+          const frames = []
+          for (const c of connections) {
+            if (!c.data.objWatch || c.data.closed || (c.data.objWatch !== "all" && !c.data.objWatch.has(e.space))) continue
+            const caller = objWatchCaller(c)
+            if (!caller || !core.objectives.sees(caller, e.space)) continue
+            const item = e.item ? core.objectives.itemFor(caller, e.item) : null
+            frames.push({ c, params: { space: e.event.space, seq: e.seq, event: core.objectives.eventFor(caller, e.event), ...(item ? { item } : {}) } })
+          }
+          for (const { c, params } of frames) write(c, { jsonrpc: "2.0", method: "obj", params })
+        },
+      },
+      "chats",
+      (queue, attempts, dropped, error) =>
+        log(`relay broker: objectives ${queue} entry ${dropped ? "dropped" : "kept"} after attempt ${attempts}: ${thrownText(error)}`),
+    )
+    if (retry && !closing) {
+      objRetry ??= setTimeout(() => {
+        objRetry = undefined
+        objFlush()
+      }, FederatedCore.OBJ_RETRY_MS)
+    } else if (objRetry) {
+      clearTimeout(objRetry)
+      objRetry = undefined
     }
   }
 
@@ -3592,6 +3630,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (principalTimer) clearInterval(principalTimer)
         if (providerRetry) clearInterval(providerRetry)
         clearInterval(sweeper)
+        if (objRetry) clearTimeout(objRetry)
         clearInterval(presenceTimer)
         clearInterval(ownership)
         tasks.stop()

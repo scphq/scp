@@ -370,8 +370,6 @@ export const HUB_DURATIONS = [
 ] as const satisfies readonly (keyof HubLimits)[]
 
 const SWEEP_MS = 10 * 60_000
-const OBJ_DASHBOARD_ATTEMPTS = 3
-const OBJ_RETRY_MS = 5000
 const DAY_MS = 86_400_000
 const MIN_ALARM_MS = 60_000
 const REVALIDATE_RETRY_MS = 30_000
@@ -534,10 +532,9 @@ export class RelayHub {
   private readonly endedCredentials = new Map<string, number>()
   /** the asks and chat turns being sent, by caller and client_id: a retry meanwhile is told to wait */
   private readonly objSending = new Set<string>()
+  private objRetryAt: number | null = null
   /** recent events and chat turns published to a dashboard */
   private readonly objPublished = new Set<string>()
-  /** failed dashboard frames, oldest first */
-  private readonly objRetry: (() => void)[] = []
   /** per machine, the full mirror its bridge is sending in several frames; lost on eviction, which only skips that sync's offline sweep */
   private readonly syncs = new SyncTracker()
   /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
@@ -627,6 +624,7 @@ export class RelayHub {
       migrateStats(this.deps.sql, this.now())
     })
     this.core = core
+    this.objRetryAt = null
     this.gate = null
     this.account = account.user
     if (this.deps.crossAccount) {
@@ -650,8 +648,8 @@ export class RelayHub {
   /** forgets the core and in-memory state after the object's storage was deleted; the next init migrates afresh */
   reset(): void {
     this.core = null
+    this.objRetryAt = null
     this.objPublished.clear()
-    this.objRetry.length = 0
     this.account = ""
     this.stored = null
     this.denied = null
@@ -1082,6 +1080,8 @@ export class RelayHub {
       if (!erroring.has(tokenId) || !lingering) this.deps.sql.all(`DELETE FROM hub_state WHERE key = ?`, key)
     }
     this.setState("last_validated", now)
+    const retry = this.objRetryAt !== null && this.objRetryAt <= now
+    if (retry) this.objRetryAt = null
     if (now - (this.state("last_sweep") ?? 0) >= SWEEP_MS) {
       this.relay.sweep()
       if (this.deps.objectives !== false) {
@@ -1109,7 +1109,9 @@ export class RelayHub {
       this.deps.sql.all(`DELETE FROM machine_wakes WHERE machine NOT IN (SELECT name FROM machines)`)
       this.judgeGate()?.sweep()
       this.setState("last_sweep", now)
-    } else if (this.objRetry.length) this.objFlush()
+    } else if (retry) {
+      this.objFlush()
+    }
     if (this.idle(now)) {
       if (this.state("idle_since") === null) this.setState("idle_since", now)
     } else {
@@ -1131,7 +1133,7 @@ export class RelayHub {
     return this.nextAlarm()
   }
 
-  /** when the next alarm should fire (grant expiry, revalidation, sweep, retention, dashboard retry or a machine wake deadline), or null when the hub holds nothing */
+  /** the next grant check, sweep, retention, objectives retry or wake deadline, or null when the hub holds nothing */
   nextAlarm(): number | null {
     const now = this.now()
     const trueUp = this.xcounters?.dueAt() ?? null
@@ -1147,8 +1149,7 @@ export class RelayHub {
         this.declineRetryMs(),
         this.declineRetryMs(),
       )?.at ?? null
-    const retry = this.objRetry.length ? now + OBJ_RETRY_MS : null
-    const deadlines = [held, trueUp, retry, waking === null ? null : Math.max(waking, now), unheld === null ? null : Math.max(unheld, now)]
+    const deadlines = [held, trueUp, this.objRetryAt, waking === null ? null : Math.max(waking, now), unheld === null ? null : Math.max(unheld, now)]
     const retention = deadlines.reduce<number | null>((at, next) => (next === null ? at : at === null ? next : Math.min(at, next)), null)
     const sockets = this.deps.sockets()
     if (!sockets.length) return retention
@@ -2415,12 +2416,11 @@ export class RelayHub {
   }
 
   /** a send of this account as it runs unjudged: room for the body, the core send on the sender's machine, then push */
-  private deliverOn(machine: string | null, from: string, send: SendParams, { obj, ...origin }: Origin): SendResult {
+  private deliverOn(machine: string | null, from: string, send: SendParams, origin: Origin): SendResult {
     const core = this.relay
     const bytes = this.room(from, send.body)
-    const result = core.within(machine, () => core.send(from, send, obj ? { ...origin, objectives: true } : origin))
+    const result = core.within(machine, () => core.send(from, send, origin.obj ? { ...origin, objectives: true } : origin))
     if (!result.duplicate) this.stash(bytes)
-    if (!result.duplicate && obj) core.objTag(result.id, obj.via, obj.obj)
     if (!result.duplicate) this.delivered(from, result, send.kind ?? "message")
     return result
   }
@@ -2496,11 +2496,16 @@ export class RelayHub {
       }
     }
     this.objFlush()
-    if (caller.kind === "member" && (method === "obj_inbox_mark" || method === "obj_batch"))
-      this.deps.objDashboard?.(
-        { type: "obj_inbox", at: new Date(this.now()).toISOString(), unread: this.objUnread(caller.principal) },
-        (m) => m.member === caller.principal,
-      )
+    if (caller.kind === "member" && (method === "obj_inbox_mark" || method === "obj_batch")) {
+      try {
+        this.deps.objDashboard?.(
+          { type: "obj_inbox", at: new Date(this.now()).toISOString(), unread: this.objUnread(caller.principal) },
+          (m) => m.member === caller.principal,
+        )
+      } catch (error) {
+        this.deps.log?.("relay_obj_dashboard_failed", { account: this.account, type: "obj_inbox", error: error instanceof Error ? error.name : "error" })
+      }
+    }
     const waitMs = Math.min(Number(wait ?? 0) || 0, waitCapS) * 1000
     if (waitMs > 0 && method === "obj_ask" && result.pending) {
       const until = Date.now() + waitMs
@@ -2579,72 +2584,72 @@ export class RelayHub {
     }
   }
 
-  private objAttempt(kind: "delivery" | "event" | "chat" | "start" | "end", run: () => void, attempt = 1): void {
-    try {
-      run()
-    } catch {
-      if ((kind === "event" || kind === "chat") && attempt < OBJ_DASHBOARD_ATTEMPTS) {
-        this.objRetry.push(() => this.objAttempt(kind, run, attempt + 1))
-      } else {
-        this.deps.log?.("relay_obj_dropped", { account: this.account, kind, attempt })
-      }
-    }
-  }
-
   /** Remember only completed publications, so the host can retry a failed callback. */
   private objPublish(kind: "event" | "chat", stream: string, seq: unknown, publish: (emit: NonNullable<HubDeps["objDashboard"]>) => unknown): void {
-    this.objAttempt(kind, () => {
-      const emit = this.deps.objDashboard
-      if (!emit) return
-      const key = Number.isSafeInteger(seq) ? JSON.stringify([this.account, kind, stream, seq]) : null
-      if (key && this.objPublished.has(key)) return
-      if (publish(emit) === false || !key) return
-      this.objPublished.add(key)
-      if (this.objPublished.size > 4096) this.objPublished.delete(this.objPublished.values().next().value!)
-    })
+    const emit = this.deps.objDashboard
+    if (!emit) return
+    const key = Number.isSafeInteger(seq) ? JSON.stringify([this.account, kind, stream, seq]) : null
+    if (key && this.objPublished.has(key)) return
+    if (publish(emit) === false || !key) return
+    this.objPublished.add(key)
+    if (this.objPublished.size > 4096) this.objPublished.delete(this.objPublished.values().next().value!)
   }
 
   /** routes objectives messages to machines that serve objectives, tells dashboards of events and chats, and starts chats on their machines */
   objFlush(): void {
+    let retry = true
     try {
-      this.objDrain()
-    } catch {
-      this.deps.log?.("relay_obj_flush_failed", { account: this.account })
+      retry = this.objDrain()
+    } catch (error) {
+      this.deps.log?.("relay_obj_flush_failed", { account: this.account, error: error instanceof Error ? error.name : "error" })
     }
+    if (retry) this.objRetryAt ??= this.now() + FederatedCore.OBJ_RETRY_MS
+    else this.objRetryAt = null
   }
 
-  private objDrain(): void {
+  private objDrain(): boolean {
     const core = this.relay
-    const out = core.takeObjOutbox()
-    for (const d of out.deliveries)
-      d.endpoints.forEach((endpoint, i) => {
-        this.objAttempt("delivery", () => {
+    return core.flushObjOutbox(
+      {
+        deliveries: (d) => {
+          const endpoint = d.endpoints[0]!
           const machine = core.machineOf(endpoint)
-          if (machine !== null && !this.objMachine(machine)) return
-          this.route(d.seqs[i]!, endpoint)
+          if (machine === null || this.objMachine(machine)) this.route(d.seqs[0]!, endpoint)
+        },
+        events: (e) => {
+          const frame = (event: typeof e.event) => ({ type: "obj", at: new Date(this.now()).toISOString(), space: e.event.space, seq: e.seq, event })
+          this.objPublish("event", e.space, e.seq, (emit) =>
+            emit(
+              frame(e.event),
+              ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
+              ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
+            ),
+          )
+        },
+        chats: (entry) => {
+          if ("message" in entry)
+            this.objPublish("chat", entry.message.chat, entry.message.message.seq, (emit) =>
+              emit({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
+                core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
+              ),
+            )
+          else if ("start" in entry) this.objChatStart(entry.start)
+          else this.objChatEnd(entry.end)
+        },
+      },
+      "independent",
+      (queue, attempts, dropped, error, entry) => {
+        const kind = "start" in entry ? "start" : "end" in entry ? "end" : "message" in entry ? "chat" : "event" in entry ? "event" : "delivery"
+        this.deps.log?.("relay_obj_flush_failed", {
+          account: this.account,
+          queue,
+          kind,
+          attempts,
+          dropped,
+          error: error instanceof Error ? error.name : "error",
         })
-      })
-    if (this.objRetry.length) for (const retry of this.objRetry.splice(0)) retry()
-    for (const e of out.events) {
-      const frame = (event: typeof e.event) => ({ type: "obj", at: new Date(this.now()).toISOString(), space: e.event.space, seq: e.seq, event })
-      this.objPublish("event", e.space, e.seq, (emit) =>
-        emit(
-          frame(e.event),
-          ({ member, role }) => core.objectives.sees(this.dashCaller(member, role), e.space),
-          ({ member, role }) => frame(core.objectives.eventFor(this.dashCaller(member, role), e.event)),
-        ),
-      )
-    }
-    for (const entry of out.chats) {
-      if ("message" in entry)
-        this.objPublish("chat", entry.message.chat, entry.message.message.seq, (emit) =>
-          emit({ type: "obj_chat", chat: entry.message.chat, message: entry.message.message }, ({ member, role }) =>
-            core.objectives.chatReader(this.dashCaller(member, role), entry.message.chat),
-          ),
-        )
-      else if ("start" in entry) this.objAttempt("start", () => this.objChatStart(entry.start))
-      else this.objAttempt("end", () => this.objChatEnd(entry.end))
-    }
+      },
+    )
   }
 
   /** Read the machine, pins and committed states together, including when none of the ids match. */
@@ -2706,6 +2711,7 @@ export class RelayHub {
     if (!bridge || bridge.conn.grant.expiresAt <= this.now()) return
     const { grant, grantBinding } = bridge.conn
     const chatSync = bridge.conn.chatSync === true
+    let pinning = false
     try {
       return this.tx(() => {
         const row = one<{ grant_binding: string | null; binding: string | null }>(
@@ -2721,6 +2727,7 @@ export class RelayHub {
         if (!row) return
         if (launch && chatSync && row.binding === null) {
           if (!grantBinding || grantBinding !== row.grant_binding) return
+          pinning = true
           const pinned = one(
             this.deps.sql,
             `INSERT INTO hub_chat_binding (chat, binding)
@@ -2731,6 +2738,7 @@ export class RelayHub {
             launch.source,
             launch.endpoint,
           )
+          pinning = false
           if (pinned) return bridge
         }
         if (launch) {
@@ -2749,8 +2757,9 @@ export class RelayHub {
         if (row.binding !== null && (row.binding !== grantBinding || row.binding !== row.grant_binding)) return
         return bridge
       })
-    } catch {
+    } catch (error) {
       this.deps.log?.("relay_chat_binding_failed", { account: this.account, machine, action: launch ? "start" : "end" })
+      if (!pinning) throw error
       return undefined
     }
   }

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite"
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
+import { ChildProcess } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -360,18 +361,20 @@ test("a retry of an ask whose send is still being judged is refused until that s
   expect(again.message).toBe(sent.message)
 })
 
-test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
+async function chatSetup(held: boolean) {
   const root = mkdtempSync(join(tmpdir(), "relay-obj-send-"))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   const policyPath = join(root, "policy.json")
-  writeFileSync(policyPath, JSON.stringify({ rules: [], judge: { mode: "enforce", model: MODEL, boundaries: [{}] } }))
+  if (held) writeFileSync(policyPath, JSON.stringify({ rules: [], judge: { mode: "enforce", model: MODEL, boundaries: [{}] } }))
   const hold = JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })
   const clock = { now: Date.now() }
+  const logs: string[] = []
   const broker = await startBroker({
     dir: join(root, "state"),
     policyPath,
     idleMs: 0,
     now: () => clock.now,
+    log: (line) => logs.push(line),
     env: { JUDGE_TEST_KEY: "k-test" },
     judgeClient: () => new FakeJudgeClient([hold]),
   })
@@ -392,6 +395,249 @@ test("a held chat turn whose hold expires unreviewed is taken back, as a refused
   db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(item.agent)
   const chat = await human.request<{ id: string }>("obj_chat_start", { item: item.id })
   db.query("UPDATE obj_chats SET state = 'ready', endpoint_id = ? WHERE id = ?").run(item.agent, chat.id)
+  return { broker, human, connect, db, clock, chat, item, logs }
+}
+
+for (const held of [false, true]) {
+  test(`a ${held ? "released" : "direct"} ask writes its topic and event with the request`, async () => {
+    const { human, db, item } = await chatSetup(held)
+    const send = () => human.request<{ message: string | null }>("obj_ask", { item: item.id, text: "A or B?" })
+    db.exec(`
+      CREATE TRIGGER require_tag BEFORE INSERT ON messages WHEN NEW.kind = 'request' AND (NEW.obj IS NULL OR NEW.via IS NULL)
+      BEGIN SELECT RAISE(ABORT, 'missing tag'); END;
+    `)
+    const ask = await send()
+    let id = ask.message
+    if (held) {
+      const { holds } = await human.request<{ holds: { id: string }[] }>("holds")
+      const hold = holds[0]!.id
+      db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.obj') WHERE id = ?").run(hold)
+      id = (await human.request<{ id: string }>("hold_release", { id: hold })).id
+    }
+    expect(id).toBeString()
+    const row = db.query("SELECT via, obj FROM messages WHERE id = ?").get(id) as { via: string; obj: string }
+    expect(row.via).toBe("local/#obj.scp.1")
+    expect(JSON.parse(row.obj)).toMatchObject({ type: "asked", item: item.id })
+  })
+
+  test(`a ${held ? "released" : "direct"} chat turn cannot commit without its tag`, async () => {
+    const { human, db, chat, item } = await chatSetup(held)
+    const send = () => human.request("obj_chat_send", { chat: chat.id, text: "a turn" })
+    let deliver = send
+    if (held) {
+      await send()
+      const { holds } = await human.request<{ holds: { id: string }[] }>("holds")
+      const id = holds[0]!.id
+      deliver = () => human.request("hold_release", { id })
+    }
+    db.exec(`
+      CREATE TRIGGER fail_insert BEFORE INSERT ON messages WHEN NEW.obj IS NOT NULL AND NEW.thread LIKE 'chat:%'
+      BEGIN SELECT RAISE(ABORT, 'tag failed'); END;
+      CREATE TRIGGER fail_update BEFORE UPDATE OF obj ON messages WHEN NEW.thread LIKE 'chat:%'
+      BEGIN SELECT RAISE(ABORT, 'tag failed'); END;
+    `)
+    const turns = () => db.query("SELECT obj FROM messages WHERE thread = ?").all(`chat:${chat.id}`) as { obj: string }[]
+    expect(await deliver().catch((error: unknown) => error)).toBeInstanceOf(RelayError)
+    expect(turns()).toEqual([])
+    db.exec("DROP TRIGGER fail_insert; DROP TRIGGER fail_update")
+    await deliver()
+    expect(turns().map((row) => JSON.parse(row.obj))).toEqual([expect.objectContaining({ type: "chat", chat: chat.id, item: item.id })])
+  })
+}
+
+for (const legacy of [false, true]) {
+  test(`a held ${legacy ? "legacy" : "tagged"} ask with a missing record can only be refused and still expires`, async () => {
+    const { human, item, db, broker, clock } = await chatSetup(true)
+    await human.request("obj_ask", { item: item.id, text: "A or B?" })
+    const id = broker.judge.holds()[0]!.id
+    if (legacy) db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.obj') WHERE id = ?").run(id)
+    db.query("DELETE FROM obj_host_state WHERE key = ?").run(`hold:${id}`)
+    await expect(human.request("hold_release", { id })).rejects.toThrow("this hold can only be refused because its Objectives record is missing")
+    expect(db.query("SELECT id FROM messages WHERE kind = 'request'").all()).toEqual([])
+    expect(broker.judge.show(id).state).toBe("held")
+    clock.now += 8 * 86_400_000
+    broker.judge.sweep()
+    expect(broker.judge.show(id)).toMatchObject({ state: "expired" })
+    expect(broker.judge.show(id).body).toBeUndefined()
+  })
+}
+
+test("a failed watcher lookup retries the middle event and the rest once for each watcher", async () => {
+  const { broker, human, connect, db } = await chatSetup(false)
+  const other = await connect({ human: true, tty: true })
+  const watch = async (client: RelayClient) => {
+    const seqs: number[] = []
+    client.onNotification((method, params) => {
+      if (method === "obj") seqs.push((params as { seq: number }).seq)
+    })
+    await client.request("obj_watch", {})
+    return seqs
+  }
+  const a = await watch(human)
+  const b = await watch(other)
+  const { objectives } = broker.core
+  const eventFor = objectives.eventFor.bind(objectives)
+  const { seq } = db.query("SELECT seq FROM obj_spaces WHERE slug = 'scp'").get() as { seq: number }
+  let middle = 0
+  objectives.eventFor = (caller, event) => {
+    if (event.seq === seq + 2 && ++middle === 2) throw new RelayError("unavailable", "lookup failed")
+    return eventFor(caller, event)
+  }
+  const ops = ["one", "two", "three"].map((title) => ({ method: "obj_create", params: { space: "scp", kind: "issue", title } }))
+  await human.request("obj_batch", { ops })
+  await human.request("whoami")
+  await other.request("whoami")
+  expect(a).toEqual([seq + 1, seq + 2, seq + 3])
+  expect(b).toEqual(a)
+})
+
+test("a failed fleet visibility lookup leaves whoami alone and retries for both watchers without another request", async () => {
+  const { broker, human, connect, item } = await chatSetup(false)
+  const scoped = await connect({ human: true, tty: false })
+  const watch = async (client: RelayClient) => {
+    const ids: string[] = []
+    client.onNotification((method, params) => {
+      const event = params as { type: string; id: string }
+      if (method === "fleet" && event.type === "message") ids.push(event.id)
+    })
+    await client.request("watch")
+    return ids
+  }
+  const a = await watch(human)
+  const b = await watch(scoped)
+  const { core } = broker
+  const visible = core.visibleTo.bind(core)
+  core.visibleTo = () => {
+    core.visibleTo = visible
+    throw new RelayError("unavailable", "lookup failed")
+  }
+  const obj = { space: "local/scp", item: item.id, seq: 1, type: "assigned" }
+  core.objProviderMessage({ from: null, to: item.agent, kind: "status", text: "assigned", thread: `obj:${item.id}`, via: "local/#obj.scp.1", obj })
+  const delivered = [human, scoped].map(
+    (client) =>
+      new Promise<void>((resolve) =>
+        client.onNotification((method, params) => {
+          if (method === "fleet" && (params as { type: string }).type === "message") resolve()
+        }),
+      ),
+  )
+  expect(await human.request("whoami")).toMatchObject({ address: "local/" })
+  expect(a).toEqual([])
+  await Promise.all(delivered)
+  expect(a).toHaveLength(1)
+  expect(b).toEqual(a)
+})
+
+test("a broken event leaves later requests and committed sends alone", async () => {
+  const { human, connect, broker, db, logs } = await chatSetup(false)
+  const other = await connect({ claim: { handle: "other", harness: "codex" } })
+  await human.request("obj_watch", {})
+  broker.core.objectives.eventFor = () => {
+    throw new Error("broken event")
+  }
+  broker.core.objCall({ kind: "human", tty: true }, "obj_create", { space: "scp", kind: "issue", title: "work" })
+  expect(await other.request("whoami")).toMatchObject({ address: "local/other" })
+  const sent = await other.request<{ id: string }>("send", { to: "local/lead", body: "hello" })
+  expect(db.query("SELECT body FROM messages WHERE id = ?").get(sent.id)).toEqual({ body: "hello" })
+  expect(broker.core.takeObjOutbox().events).toHaveLength(1)
+  expect(logs.some((line) => line.includes("broken event"))).toBe(true)
+})
+
+test("a chat stop kills the launcher before the first failed endpoint lookup and retries the lookup", async () => {
+  const { broker } = await chatBroker({ objChatCommand: ["sleep", "5"] })
+  const { human, item } = await localIssue(broker)
+  const chat = await human.request<{ id: string }>("obj_chat_start", { item: item.id })
+  const kill = spyOn(ChildProcess.prototype, "kill")
+  cleanups.push(() => kill.mockRestore())
+  const killedAtLookup: boolean[] = []
+  broker.core.objChatEndpoint = () => {
+    killedAtLookup.push(kill.mock.calls.length > 0)
+    throw new Error("lookup failed")
+  }
+  await human.request("obj_chat_end", { chat: chat.id })
+  expect(killedAtLookup[0]).toBe(true)
+  await human.request("whoami")
+  expect(killedAtLookup.length).toBeGreaterThan(1)
+})
+
+test("polling during a brief lookup failure keeps the chat stop for recovery", async () => {
+  const { human, broker, chat, clock } = await chatSetup(false)
+  const endpoint = broker.core.objChatEndpoint.bind(broker.core)
+  let broken = true
+  const recovered: string[] = []
+  broker.core.objChatEndpoint = (handle) => {
+    if (broken) throw new Error("lookup failed")
+    recovered.push(handle)
+    return endpoint(handle)
+  }
+  await human.request("obj_chat_end", { chat: chat.id })
+  for (let i = 0; i < 20; i++) {
+    clock.now += 25
+    await human.request("whoami")
+  }
+  broken = false
+  await human.request("whoami")
+  await human.request("whoami")
+  expect(recovered).toHaveLength(1)
+})
+
+test("the broker sweeper counts one failure per second before letting the next event through", async () => {
+  const intervals = spyOn(globalThis, "setInterval")
+  cleanups.push(() => intervals.mockRestore())
+  const { human, broker, logs, clock } = await chatSetup(false)
+  const sweep = intervals.mock.calls.find(([, ms]) => ms === 600_000)?.[0]
+  intervals.mockRestore()
+  if (typeof sweep !== "function") throw new Error("missing sweep")
+  await human.request("obj_watch", {})
+  const { core } = broker
+  const seqs: number[] = []
+  human.onNotification((method, params) => {
+    if (method === "obj") seqs.push((params as { seq: number }).seq)
+  })
+  for (const title of ["one", "two"]) core.objCall({ kind: "human", tty: true }, "obj_create", { space: "scp", kind: "issue", title })
+  const eventFor = core.objectives.eventFor.bind(core.objectives)
+  let first: number | undefined
+  core.objectives.eventFor = (caller, event) => {
+    first ??= event.seq
+    if (event.seq === first) throw new Error("broken event")
+    return eventFor(caller, event)
+  }
+  sweep()
+  clock.now += 999
+  for (let i = 0; i < 20; i++) sweep()
+  expect(logs.at(-1)).toContain("kept after attempt 1:")
+  clock.now++
+  for (let attempt = 2; attempt < 20; attempt++) {
+    sweep()
+    clock.now += 1000
+  }
+  expect(logs.at(-1)).toContain("kept after attempt 19:")
+  sweep()
+  expect(logs.at(-1)).toContain("dropped after attempt 20:")
+  await human.request("whoami")
+  expect(seqs).toEqual([first! + 1])
+})
+
+for (const method of ["obj", "obj_chat"]) {
+  test(`an unauthorized watcher does not block another watcher's ${method} frames`, async () => {
+    const { human, connect, db, chat, broker } = await chatSetup(false)
+    const gone = await connect({ claim: { handle: "gone", harness: "codex" } })
+    await gone.request("obj_watch", {})
+    await human.request("obj_watch", {})
+    const frames: unknown[] = []
+    human.onNotification((name, params) => {
+      if (name === method) frames.push(params)
+    })
+    db.exec("DELETE FROM endpoints WHERE handle = 'gone'")
+    if (method === "obj_chat") await human.request("obj_chat_send", { chat: chat.id, text: "a turn" })
+    else await human.request("obj_create", { space: "scp", kind: "issue", title: "work" })
+    expect(frames).toHaveLength(1)
+    expect(broker.core.takeObjOutbox()).toEqual({ events: [], chats: [], deliveries: [] })
+  })
+}
+
+test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
+  const { human, db, clock, chat } = await chatSetup(true)
   const sent = await human.request<{ seq: number }>("obj_chat_send", { chat: chat.id, text: "internal numbers" })
   const kind = () => (db.query("SELECT from_kind FROM obj_chat_messages WHERE chat = ? AND seq = ?").get(chat.id, sent.seq) as { from_kind: string }).from_kind
   const kept = () => (db.query("SELECT value FROM obj_host_state WHERE key LIKE 'hold:%'").all() as { value: string }[]).map((r) => r.value).filter(Boolean)

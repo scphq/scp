@@ -119,6 +119,8 @@ pub struct Origin<'a> {
     pub link: Option<&'a str>,
     /// an objectives ask or chat turn, which may continue its item's or chat's thread whoever wrote there first
     pub objectives: bool,
+    /// the item topic and event supplied by the host
+    pub obj_tag: Option<(Option<&'a str>, &'a Value)>,
 }
 
 /// a send's or publish's own fields, checked
@@ -213,12 +215,19 @@ impl Core {
 
     /// a watcher event, with its time, to every connection that called watch
     pub async fn notify_watchers(&self, event: Value) {
+        let _ = self.notify_fleet(event, false).await;
+    }
+
+    /// a retryable event passes every viewer lookup before any watcher receives it
+    pub(crate) async fn notify_fleet(&self, event: Value, retry: bool) -> Result<(), RpcError> {
         let at = timestamp(now_ms());
         let mut views = HashMap::new();
+        let mut frames = Vec::new();
         for connection in self.state.connections.values().filter(|c| c.watching) {
             let shown = if let Some(viewer) = self.viewer_of(connection.id) {
                 if !views.contains_key(&viewer) {
-                    views.insert(viewer.clone(), self.visible_to(&viewer).await.ok());
+                    let seen = self.visible_to(&viewer).await;
+                    views.insert(viewer.clone(), if retry { Some(seen?) } else { seen.ok() });
                 }
                 let Some(Some(seen)) = views.get(&viewer) else {
                     continue;
@@ -226,18 +235,27 @@ impl Core {
                 let Some(mut shown) = filter_event(&event, seen) else {
                     continue;
                 };
-                if let Some(via) = event["via"].as_str()
-                    && !self.topic_visible(&viewer, via).await.unwrap_or(false)
-                    && let Some(shown) = shown.as_object_mut()
-                {
-                    shown.remove("via");
+                if let Some(via) = event["via"].as_str() {
+                    let visible = self.topic_visible(&viewer, via).await;
+                    let visible = if retry {
+                        visible?
+                    } else {
+                        visible.unwrap_or(false)
+                    };
+                    if !visible && let Some(shown) = shown.as_object_mut() {
+                        shown.remove("via");
+                    }
                 }
                 shown
             } else {
                 event.clone()
             };
-            self.state.notify_watcher(connection.id, shown, at.clone());
+            frames.push((connection.id, shown));
         }
+        for (conn, shown) in frames {
+            self.state.notify_watcher(conn, shown, at.clone());
+        }
+        Ok(())
     }
 
     pub(crate) async fn thread_member(
@@ -972,12 +990,16 @@ impl Core {
                 .collect(),
         )
         .to_string();
+        let (via, obj) = origin.obj_tag.unzip();
+        let obj = obj.filter(|o| !o.is_null()).map(Value::to_string);
         let result = crate::store::transaction(self.store.clone(), async {
-            self.store.all("INSERT INTO messages (id,thread,reply_to,kind,from_ep,to_addr,body,mime,data_class,attachments,hop,created_at,expires_at,sender_tty,require_reply,link_parent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", &[
+            self.store.all("INSERT INTO messages (id,thread,reply_to,kind,from_ep,to_addr,body,mime,data_class,attachments,hop,created_at,expires_at,sender_tty,require_reply,link_parent,via,obj) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", &[
                 string(&id), string(&thread), parent.as_ref().and_then(|p| text(p,"id")).map_or(SqlValue::Null, string), string(kind), string(from), string(&to), string(body), string(&mime), string(data_class), string(&attachments_json), SqlValue::Int(hop), SqlValue::Int(now), SqlValue::Int(expires),
                 sender_tty.map_or(SqlValue::Null, SqlValue::Int),
                 if require_reply { SqlValue::Int(1) } else { SqlValue::Null },
                 if origin.link.is_some() { string(address(&sender)) } else { SqlValue::Null },
+                via.flatten().map_or(SqlValue::Null, string),
+                obj.map_or(SqlValue::Null, string),
             ]).await?;
             if let Some(parent_id) = parent.as_ref().and_then(|p| text(p, "id")) {
                 self.store.all("UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL", &[SqlValue::Int(now), string(parent_id), string(from)]).await?;
