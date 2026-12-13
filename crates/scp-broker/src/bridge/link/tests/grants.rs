@@ -117,7 +117,10 @@ impl Rig {
         let frame = self.frame("mirror").await;
         assert_eq!(frame["params"]["full"], false);
         let rows = frame["params"]["endpoints"].as_array().unwrap();
-        let names: Vec<_> = rows.iter().map(|row| row["address"].as_str().unwrap()).collect();
+        let names: Vec<_> = rows
+            .iter()
+            .map(|row| row["address"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["local/root", "local/lead", "local/w1"]);
         assert_eq!(rows[2]["parent_ep"], "lead");
         self.reply(&frame, json!({"result": {"changed": 1}}));
@@ -176,7 +179,10 @@ impl Rig {
         let read = self.read().await;
         let jobs = self.jobs().await;
         assert_eq!(jobs[0]["spend"], SqlValue::Null);
-        assert_eq!(crate::grants::json_column(&jobs[0], "answer", Value::Null), answer());
+        assert_eq!(
+            crate::grants::json_column(&jobs[0], "answer", Value::Null),
+            answer()
+        );
         assert_eq!(self.view().await, None);
         self.reply(&read, json!({"result": item()}));
         drain.await.unwrap();
@@ -261,7 +267,10 @@ async fn every_ancestor_batch_is_acknowledged_before_spending_or_reading() {
             parent = Some(handle);
         }
         core.store
-            .all("UPDATE endpoints SET parent_ep = 'p29' WHERE id = 'root'", &[])
+            .all(
+                "UPDATE endpoints SET parent_ep = 'p29' WHERE id = 'root'",
+                &[],
+            )
             .await
             .unwrap();
     }
@@ -303,7 +312,10 @@ async fn an_incomplete_or_outdated_mirror_retries_before_confirming() {
     drain.await.unwrap();
     assert!(rig.sent.is_empty());
     assert!(rig.view().await.is_none());
-    assert_eq!(integer(&rig.jobs().await[0], "next_at"), Some(AT as i64 + 1000));
+    assert_eq!(
+        integer(&rig.jobs().await[0], "next_at"),
+        Some(AT as i64 + 1000)
+    );
 
     rig.core
         .lock()
@@ -320,14 +332,20 @@ async fn an_incomplete_or_outdated_mirror_retries_before_confirming() {
         .lock()
         .await
         .store
-        .all("UPDATE endpoints SET parent_ep = NULL WHERE id = 'lead'", &[])
+        .all(
+            "UPDATE endpoints SET parent_ep = NULL WHERE id = 'lead'",
+            &[],
+        )
         .await
         .unwrap();
     rig.reply(&mirror, json!({"result": {"changed": 1}}));
     drain.await.unwrap();
     assert!(rig.sent.is_empty());
     assert!(rig.view().await.is_none());
-    assert_eq!(integer(&rig.jobs().await[0], "next_at"), Some(AT as i64 + 3000));
+    assert_eq!(
+        integer(&rig.jobs().await[0], "next_at"),
+        Some(AT as i64 + 3000)
+    );
 
     rig.clock(3000);
     let drain = rig.drain();
@@ -435,7 +453,10 @@ async fn transient_refusals_replay_the_same_redacted_spend_until_its_deadline() 
             json!({"error": {"message": "later", "data": {"code": code, "retry_after": after}}}),
         );
         drain.await.unwrap();
-        assert_eq!(integer(&rig.jobs().await[0], "next_at"), Some(AT as i64 + next));
+        assert_eq!(
+            integer(&rig.jobs().await[0], "next_at"),
+            Some(AT as i64 + next)
+        );
     }
     rig.clock(86_400_000);
     rig.drain().await.unwrap();
@@ -460,7 +481,10 @@ async fn unsupported_hellos_pause_work_and_only_the_same_destination_resumes_it(
         (hello(BINDING), false),
         (hello("b_abc"), true),
         (hello(&BINDING.to_uppercase()), true),
-        (json!({"account": "acme", "grant_maps": {"version": 2, "binding": BINDING}}), true),
+        (
+            json!({"account": "acme", "grant_maps": {"version": 2, "binding": BINDING}}),
+            true,
+        ),
     ] {
         rig.advertise(hello, objectives).await;
         assert!(rig.view().await.is_none());
@@ -473,7 +497,10 @@ async fn unsupported_hellos_pause_work_and_only_the_same_destination_resumes_it(
         let core = rig.core.lock().await;
         assert_eq!(rig.bridge.grant_target(&core).await.unwrap(), None);
         let key = serde_json::from_str::<Value>(&target).unwrap();
-        let kept = core.obj_state(key[0].as_str().unwrap(), None).await.unwrap();
+        let kept = core
+            .obj_state(key[0].as_str().unwrap(), None)
+            .await
+            .unwrap();
         assert_eq!(kept.as_deref(), Some(target.as_str()));
     }
     rig.advertise(hello(BINDING), true).await;
@@ -589,9 +616,15 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
     rig.reply(&request, json!({"result": hello(BINDING)}));
     let full = rig.frame("mirror").await;
     let rows = full["params"]["endpoints"].as_array().unwrap();
-    let renamed = rows.iter().find(|row| row["address"] == "local/w3").unwrap();
+    let renamed = rows
+        .iter()
+        .find(|row| row["address"] == "local/w3")
+        .unwrap();
     assert_eq!(renamed["was"], "w1");
-    let key = format!("renames:grant_maps:{}", json!(["https://hub.example", "desk"]));
+    let key = format!(
+        "renames:grant_maps:{}",
+        json!(["https://hub.example", "desk"])
+    );
     let saved = rig.core.lock().await.obj_state(&key, None).await.unwrap();
     assert!(saved.unwrap().contains("w1"));
     rig.reply(&full, json!({"result": {}}));
@@ -600,7 +633,15 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
         rig.reply(&request, json!({"result": {}}));
     }
     handshake.await.unwrap();
-    assert!(rig.core.lock().await.obj_state(&key, None).await.unwrap().is_none());
+    assert!(
+        rig.core
+            .lock()
+            .await
+            .obj_state(&key, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(rig.view().await.is_none());
     let drain = rig.drain();
     let placement = rig.frame("mirror").await;

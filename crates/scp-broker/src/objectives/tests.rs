@@ -3772,7 +3772,11 @@ async fn grant_fixture(core: &mut Core) -> (u64, String, String) {
         "protocol": "scp/1", "claim": {"handle": "lead", "harness": "codex"},
     }));
     let lead = core.dispatch(conn, "hello", &hello).await.unwrap();
-    (conn, lead["endpoint"]["id"].as_str().unwrap().into(), target)
+    (
+        conn,
+        lead["endpoint"]["id"].as_str().unwrap().into(),
+        target,
+    )
 }
 
 async fn issue(core: &Core, lead: u64, objective: Value) -> Value {
@@ -3847,7 +3851,12 @@ async fn check_grant_spends(mut core: Core) {
     core.obj_grant_retry(&first, first.expires_at - 1, 1000, 60.0)
         .await
         .unwrap();
-    assert!(core.obj_grant_due(first.expires_at - 1).await.unwrap().is_empty());
+    assert!(
+        core.obj_grant_due(first.expires_at - 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(core.obj_grant_due(first.expires_at).await.unwrap().len(), 1);
     let stale = serde_json::from_value(json!({
         "endpoint": "ep_hub",
@@ -3863,7 +3872,10 @@ async fn check_grant_spends(mut core: Core) {
     assert_eq!(jobs[0]["op_id"], rows[1]["op_id"]);
     core.obj_expire_grants(i64::MAX).await.unwrap();
     assert!(bridge_jobs(&core).await.is_empty());
-    assert_eq!(text(&core.must_endpoint(&worker).await.unwrap(), "obj_spend"), None);
+    assert_eq!(
+        text(&core.must_endpoint(&worker).await.unwrap(), "obj_spend"),
+        None
+    );
 }
 
 #[tokio::test]
@@ -3912,7 +3924,10 @@ async fn a_changed_issue_holder_or_destination_never_maps() {
     let (lead, _, target) = grant_fixture(&mut core).await;
     let grant = issue(&core, lead, json!({"item": "acme/work/W-1"})).await;
     core.store
-        .all("UPDATE endpoints SET spawned_at = 1 WHERE handle = 'lead'", &[])
+        .all(
+            "UPDATE endpoints SET spawned_at = 1 WHERE handle = 'lead'",
+            &[],
+        )
         .await
         .unwrap();
     claim_grant(&mut core, "first", &grant).await;
@@ -3957,7 +3972,10 @@ async fn an_embedded_mapping_stays_local_with_a_known_hub() {
         .unwrap();
     let (_, worker) = claim_grant(&mut core, "worker", &grant["token"]).await;
     let row = core.must_endpoint(&worker).await.unwrap();
-    assert_eq!(core.obj_objective_view(&row).await.unwrap().unwrap()["item"], item["id"]);
+    assert_eq!(
+        core.obj_objective_view(&row).await.unwrap().unwrap()["item"],
+        item["id"]
+    );
     assert_eq!(text(&row, "obj_spend"), None);
     assert!(bridge_jobs(&core).await.is_empty());
 }
@@ -3996,7 +4014,10 @@ async fn a_provider_read_in_flight_cannot_overwrite_a_new_org_spend() {
     let core = shared.lock().await;
     assert_eq!(core.obj_state("rev:obj_1", None).await.unwrap(), None);
     let row = core.must_endpoint("ep_w").await.unwrap();
-    assert_eq!(crate::grants::json_column(&row, "objective", Value::Null), org);
+    assert_eq!(
+        crate::grants::json_column(&row, "objective", Value::Null),
+        org
+    );
     assert!(core.obj_objective_view(&row).await.unwrap().is_none());
 }
 

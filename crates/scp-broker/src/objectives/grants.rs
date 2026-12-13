@@ -195,7 +195,10 @@ impl Core {
                     )
                     .await?;
                 self.store
-                    .all("DELETE FROM obj_bridge_grants WHERE target <> ?", &[s(target)])
+                    .all(
+                        "DELETE FROM obj_bridge_grants WHERE target <> ?",
+                        &[s(target)],
+                    )
                     .await?;
             }
             self.store
@@ -270,7 +273,11 @@ impl Core {
             self.store
                 .all(
                     "UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend = ?",
-                    &[s(json!(answer.mapping).to_string()), s(&job.worker), s(&job.op_id)],
+                    &[
+                        s(json!(answer.mapping).to_string()),
+                        s(&job.worker),
+                        s(&job.op_id),
+                    ],
                 )
                 .await?;
             self.store

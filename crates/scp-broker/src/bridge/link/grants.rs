@@ -66,7 +66,10 @@ fn assigned(item: &Value, answer: &Answer) -> bool {
 
 impl Bridge {
     fn grant_key(&self) -> String {
-        format!("grant_maps:{}", json!([self.config.url, self.config.machine]))
+        format!(
+            "grant_maps:{}",
+            json!([self.config.url, self.config.machine])
+        )
     }
 
     pub(crate) fn grant_now(&self) -> i64 {
@@ -93,7 +96,9 @@ impl Bridge {
             && maps["version"].as_f64() == Some(1.0)
             && binding.strip_prefix("b_").is_some_and(|hex| {
                 hex.len() == 32
-                    && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             });
         GrantLink {
             received_hello: true,
@@ -125,9 +130,13 @@ impl Bridge {
             && link.grants.destination.is_some()
             && !crate::world::is_gone(row)
             && Core::is_local_row(row)
-            && link.grants.confirmed.get(op_id).is_some_and(|(holder, until)| {
-                *until > self.grant_now() && Core::mirror_holder(row).as_ref() == Some(holder)
-            })
+            && link
+                .grants
+                .confirmed
+                .get(op_id)
+                .is_some_and(|(holder, until)| {
+                    *until > self.grant_now() && Core::mirror_holder(row).as_ref() == Some(holder)
+                })
     }
 
     /// Save the first handle in the rename transaction so an immediate restart cannot lose it.
@@ -422,7 +431,10 @@ impl Bridge {
                     return self.retry_grant(&core, job, None).await;
                 };
                 if answer.endpoint.is_empty()
-                    || !answer.mapping.address.starts_with(&format!("{}/", destination.account))
+                    || !answer
+                        .mapping
+                        .address
+                        .starts_with(&format!("{}/", destination.account))
                 {
                     return self.retry_grant(&core, job, None).await;
                 }
@@ -439,10 +451,9 @@ impl Bridge {
                 core.obj_grant_confirmed(job, answer, now).await?;
                 let mut link = self.link();
                 if link.current(generation) && link.connected {
-                    link.grants.confirmed.insert(
-                        job.op_id.clone(),
-                        (job.holder.clone(), now + VISIBLE_MS),
-                    );
+                    link.grants
+                        .confirmed
+                        .insert(job.op_id.clone(), (job.holder.clone(), now + VISIBLE_MS));
                 }
                 Ok(())
             }
