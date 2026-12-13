@@ -318,7 +318,10 @@ impl Core {
             Some(parent)
                 if self
                     .thread_member(text(&parent, "thread").unwrap_or(""), from)
-                    .await? =>
+                    .await?
+                    // the human may answer a decision after the sweep dropped the delivery it acknowledged
+                    || (text(&parent, "decision").is_some()
+                        && self.human_id().await?.as_deref() == Some(from)) =>
             {
                 Ok(parent)
             }
@@ -508,7 +511,7 @@ impl Core {
     /// a send's `decision` or `choice` (SPEC 7.14), checked where the send enters, before the judge or any routing: a decision goes from an
     /// agent of this machine to its human alone and gets the body the broker writes for it; a choice answers such a decision, from that human
     /// to the decision's sender, its body `<id>: <label>` and then the human's note. Null members are dropped
-    pub(crate) async fn decided(
+    pub async fn decided(
         &self,
         from: &str,
         send: &mut Map<String, Value>,

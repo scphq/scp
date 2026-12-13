@@ -5662,7 +5662,9 @@ export class RelayCore {
    */
   private replyParent(from: string, id: unknown): MessageRow {
     const parent = one<MessageRow>(this.sql, `SELECT * FROM messages WHERE id = ?`, String(id))
-    if (!parent || !this.member(parent.thread, from)) throw new RelayError("not_found", `no message ${id} to reply to`)
+    // the human may answer a decision after the sweep dropped the delivery it acknowledged
+    if (!parent || !(this.member(parent.thread, from) || (parent.decision && from === this.humanId())))
+      throw new RelayError("not_found", `no message ${id} to reply to`)
     return parent
   }
 
