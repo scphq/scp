@@ -91,6 +91,9 @@ jobs:
       - name: Test
         run: bun run test
 
+      - name: Pack every published package and load it under Node and Bun
+        run: bun scripts/packed-smoke.ts
+
       - name: OpenCode end-to-end
         run: bun run test:opencode
 
@@ -181,11 +184,9 @@ jobs:
           darwin-x64 x86_64-apple-darwin
           PLATFORMS
 
-      # changesets does not rewrite the workspace: protocol, so pin it to concrete
-      # versions before publish (ephemeral checkout; the source keeps workspace:*).
-      - name: Pin workspace deps for npm publish
+      - name: Prepare manifests for npm publish
         if: needs.gate.outputs.publishing == 'true'
-        run: bun scripts/pin-workspace-deps.ts
+        run: bun scripts/publish-manifests.ts
 
       - name: Release PR or publish
         id: changesets

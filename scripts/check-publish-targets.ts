@@ -1,27 +1,21 @@
 // Trusted publishing cannot create a package, so without NPM_TOKEN every public package must already exist on npm.
 // Run before the first upload: `changeset publish` uploads each package on its own, and a half-published release
 // leaves dependents live on npm that point at a name that 404s.
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { nativeNames, nativeVersion } from "./native-version";
+import { type Manifest, workspaceManifests } from "./publish-manifests";
 import { relayAnchor } from "./relay-version";
-
-type Manifest = { name: string; version: string; private?: boolean };
-const manifest = (path: string) => JSON.parse(readFileSync(path, "utf8")) as Manifest;
 
 // Native packages publish before the non-private workspace members.
 function publishManifests(root: string): Manifest[] {
-  const anchor = manifest(join(root, relayAnchor));
+  const anchor = JSON.parse(readFileSync(join(root, relayAnchor), "utf8")) as Manifest;
   if (anchor.private !== true) throw new Error(`${relayAnchor} must stay private: the relay publishes from release-relay.yml`);
-  const workspaces: string[] = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).workspaces;
   const version = nativeVersion(root);
   return [
     ...nativeNames.map((name) => ({ name, version })),
-    ...workspaces
-      .flatMap((pattern) => [...new Bun.Glob(pattern).scanSync({ cwd: root, onlyFiles: false })])
-      .map((dir) => join(root, dir, "package.json"))
-      .filter((path) => existsSync(path))
-      .map(manifest)
+    ...workspaceManifests(root)
+      .map(({ json }) => json)
       .filter((entry) => entry.private !== true),
   ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
