@@ -18,9 +18,9 @@ type Sent = { id: string; deliveries: { address: string; endpoint: string; seq: 
 type Page = { messages: { id: string; seq: number; body: { text: string } }[]; hold: string | null };
 
 function database<T>(broker: BrokerFixture, query: (db: Database) => T): T {
-  const db = new Database(join(broker.target.dir, "relay.db"), broker.target.running ? { readonly: true } : { readwrite: true });
+  if (broker.target.running) throw new Error("stop the broker before opening relay.db");
+  const db = new Database(join(broker.target.dir, "relay.db"), { readwrite: true });
   try {
-    if (broker.target.running) db.exec("PRAGMA busy_timeout = 3000");
     return query(db);
   } finally {
     db.close();
@@ -53,9 +53,14 @@ async function resume(broker: BrokerFixture, token: string, fields: Record<strin
   return { wire, endpoint: hello.endpoint! };
 }
 
-async function disconnect(broker: BrokerFixture, wire: BrokerWire, id: string) {
+async function connections(human: BrokerWire, id: string) {
+  const { agents } = await human.request<{ agents: { id: string; connections: number }[] }>("agents");
+  return agents.find((agent) => agent.id === id)?.connections;
+}
+
+async function disconnect(human: BrokerWire, wire: BrokerWire, id: string) {
   await wire.close();
-  await waitFor(() => stored(broker, id).connections === 0, "last session disconnect");
+  await waitFor(async () => (await connections(human, id)) === 0, "last session disconnect");
 }
 
 async function warmIdle(start: Start, child = false) {
@@ -63,8 +68,6 @@ async function warmIdle(start: Start, child = false) {
   const a = await broker.agent("tool", "claude-code", { instance }, session);
   const token = a.hello.token!;
   expect(token).toBeString();
-  const hash = stored(broker, a.id).token_hash!;
-  expect(hash).toBeString();
   if (child) {
     const worker = await broker.agent("worker", "codex", {}, { process: childKey, session: childKey, lineage: [childKey, key] });
     expect(worker.hello.endpoint?.parent).toBe(tool);
@@ -74,24 +77,50 @@ async function warmIdle(start: Start, child = false) {
   expect(hook.hello.endpoint).toMatchObject({ id: a.id, address: tool, wake });
   await hook.request("event", { kind: "stop", session_id: session.harness_session });
   await hook.close();
-  await disconnect(broker, a, a.id);
+  await disconnect(await broker.human(), a, a.id);
   await broker.target.stop();
-  expect(stored(broker, a.id).session).toBe(key);
+  const initial = stored(broker, a.id);
+  expect(initial.session).toBe(key);
+  const hash = initial.token_hash!;
+  expect(hash).toBeString();
   const seen = Date.now() - 1_801_000;
   database(broker, (db) => db.query("UPDATE endpoints SET hook_seen = ? WHERE id = ?").run(seen, a.id));
   await broker.closeWires();
   await broker.target.start();
   const { wire, endpoint } = await resume(broker, token, { instance, harness_session: session.harness_session });
   expect(endpoint).toMatchObject({ id: a.id, address: tool });
-  expect(stored(broker, a.id)).toMatchObject({ hook_seen: seen, connections: 1, wakers: 1 });
-  return { broker, id: a.id, token, hash, wire };
+  const human = await broker.human();
+  expect(await connections(human, a.id)).toBe(1);
+  expect(await wire.request("whoami")).toMatchObject({ presence: "online", wake });
+  return { broker, id: a.id, token, hash, seen, wire, human };
+}
+
+async function restartAttached(start: Start) {
+  const { broker, id, token, seen } = await warmIdle(start);
+  await broker.target.stop();
+  expect(stored(broker, id)).toMatchObject({ session: key, hook_seen: seen, connections: 1, wakers: 1 });
+  await broker.closeWires();
+  await broker.target.start();
+  return { broker, id, token };
 }
 
 async function idleDisconnect(start: Start, child = false) {
-  const { broker, id, token, hash, wire } = await warmIdle(start, child);
-  await disconnect(broker, wire, id);
-  expect(stored(broker, id)).toMatchObject({ session: null, token_hash: hash });
-  return { broker, id, token, hash };
+  const { human, wire, ...idle } = await warmIdle(start, child);
+  await disconnect(human, wire, idle.id);
+  return idle;
+}
+
+async function stopIdle({ broker, id, hash, seen }: Awaited<ReturnType<typeof idleDisconnect>>) {
+  await broker.target.stop();
+  expect(stored(broker, id)).toMatchObject({ session: null, token_hash: hash, hook_seen: seen, connections: 0, wakers: 0 });
+  await broker.closeWires();
+}
+
+async function restartIdle(start: Start) {
+  const idle = await idleDisconnect(start);
+  await stopIdle(idle);
+  await idle.broker.target.start();
+  return idle;
 }
 
 const offer = (wire: BrokerWire) => wire.request<Page>("inbox", { offer: true, wait_s: 3 });
@@ -111,17 +140,17 @@ async function delivery(wire: BrokerWire, human: BrokerWire, address: string, wa
 }
 
 async function checkRestart(broker: BrokerFixture, id: string, token: string, legacy: boolean) {
+  const human = await broker.human();
+  expect(await connections(human, id)).toBe(0);
   const { wire, endpoint } = await resume(broker, token, legacy ? {} : { ...session, instance });
   expect(endpoint).toMatchObject({ id, address: tool });
-  const resumed = stored(broker, id);
   const expected = { id, address: tool, wake };
   expect(await owningHook(broker, "tool")).toMatchObject(expected);
-  expect(resumed.session).toBe(key);
   expect(await wire.request("whoami")).toMatchObject(expected);
-  const human = await broker.human();
   expect(await agents(human)).toEqual([expect.objectContaining({ ...expected, presence: "online" })]);
-  expect(stored(broker, id)).toMatchObject({ session: key, connections: 1, wakers: 1 });
   await delivery(wire, human, tool);
+  await broker.target.stop();
+  expect(stored(broker, id)).toMatchObject({ session: key, connections: 1, wakers: 1 });
 }
 
 async function seedSplit(start: Start, variant: "resume" | "held" | "child" | "conflict" | "third") {
@@ -138,7 +167,7 @@ async function seedSplit(start: Start, variant: "resume" | "held" | "child" | "c
     expect(third.hello.endpoint?.address).toBe("local/third");
     await third.close();
   }
-  await broker.target.stop();
+  await stopIdle(idle);
   database(broker, (db) => {
     db.query("UPDATE endpoints SET process = ? WHERE id = ?").run(key, survivor);
     // Keep the pair ineligible until the tool socket has resumed.
@@ -146,7 +175,6 @@ async function seedSplit(start: Start, variant: "resume" | "held" | "child" | "c
     if (variant === "conflict") db.query("UPDATE endpoints SET harness_session = 'two' WHERE id = ?").run(survivor);
     if (variant === "third") db.query("UPDATE endpoints SET process = ? WHERE handle = 'third'").run(key);
   });
-  await broker.closeWires();
   await broker.target.start();
   return { ...idle, survivor };
 }
@@ -181,21 +209,28 @@ async function discovery(reader: BrokerWire) {
 }
 
 brokerSuite("broker session restart", (start) => {
+  test("startup preserves the session and clears connection and waker counts before resume", async () => {
+    const { broker, id } = await restartAttached(start);
+    await broker.target.stop();
+    expect(stored(broker, id)).toMatchObject({ session: key, connections: 0, wakers: 0 });
+  });
+
   for (const legacy of [false, true]) {
     test(`a session keeps its endpoint and its waker across a broker restart${legacy ? " (legacy resume)" : ""}`, async () => {
-      const { broker, id, token } = await warmIdle(start);
-      await broker.target.stop();
-      expect(stored(broker, id)).toMatchObject({ session: key, connections: 1, wakers: 1 });
-      await broker.closeWires();
-      await broker.target.start();
-      expect(stored(broker, id)).toMatchObject({ session: key, connections: 0, wakers: 0 });
+      const { broker, id, token } = await restartAttached(start);
       await checkRestart(broker, id, token, legacy);
     });
   }
 
-  test("an idle last disconnect restores the remembered key on legacy resume", async () => {
-    const { broker, id, token } = await idleDisconnect(start);
-    await broker.target.restart();
+  test("legacy resume restores the idle session key before any hook can claim it", async () => {
+    const { broker, id, token } = await restartIdle(start);
+    await resume(broker, token);
+    await broker.target.stop();
+    expect(stored(broker, id).session).toBe(key);
+  });
+
+  test("legacy resume preserves the endpoint, owning hook, waker and delivery after an idle last disconnect", async () => {
+    const { broker, id, token } = await restartIdle(start);
     await checkRestart(broker, id, token, true);
   });
 
@@ -245,6 +280,7 @@ brokerSuite("broker session restart", (start) => {
       const { wire, endpoint } = await resume(broker, token, legacy ? {} : { ...session, instance });
       expect(endpoint).toMatchObject({ id: survivor, address: coordinator });
       expect(await wire.request("whoami")).toMatchObject({ id: survivor, address: coordinator, wake });
+      await broker.target.stop();
       expect(stored(broker, survivor)).toMatchObject({ connections: 1, wakers: 1 });
     });
   }
@@ -259,9 +295,10 @@ brokerSuite("broker session restart", (start) => {
     expect(shell.hello.endpoint).toMatchObject({ id: survivor, address: "local/lead" });
     expect(shell.hello.token).toBeUndefined();
     expect(await shell.request("whoami")).toMatchObject({ id: survivor, address: "local/lead" });
-    expect(stored(broker, survivor)).toMatchObject({ token_hash: hash, connections: 1 });
     await broker.agent("worker", "codex", {}, { process: childKey, session: childKey, lineage: [childKey, key] });
     expect(await refusal(claim([childKey, key]))).toBe("unauthorized");
+    await broker.target.stop();
+    expect(stored(broker, survivor)).toMatchObject({ token_hash: hash, connections: 1 });
   });
 
   test("an outstanding offer follows the merge", async () => {
