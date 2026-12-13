@@ -40,7 +40,7 @@ pub struct Federation {
 pub enum HubJob {
     Mirror {
         bridge: Arc<Bridge>,
-        views: Vec<Value>,
+        batch: link::MirrorBatch,
         kick: Vec<String>,
     },
     MachineWake {
@@ -71,10 +71,10 @@ impl HubJob {
         match self {
             HubJob::Mirror {
                 bridge,
-                views,
+                batch,
                 kick,
             } => {
-                result["mirrored"] = json!(bridge.push_mirror(views).await);
+                result["mirrored"] = json!(bridge.push_mirror(batch).await);
                 let core = core.lock().await;
                 for id in &kick {
                     core.wakers.kick(id);
@@ -352,21 +352,19 @@ impl Core {
 
     /// mirrors these endpoints once the core is released, then kicks their wakers; false and kicked now when nothing is to mirror
     pub(crate) async fn bridge_mirror(&mut self, ids: Vec<String>) -> bool {
-        let views = match self.federation.bridge.clone() {
-            Some(bridge) => Some((bridge.mirror_views(self, ids.clone()).await, bridge)),
-            None => None,
-        };
-        let Some((views, bridge)) = views.filter(|(views, _)| !views.is_empty()) else {
+        if let Some(bridge) = self.federation.bridge.clone()
+            && let Some(batch) = bridge.mirror_views(self, &ids).await
+        {
+            self.hub_job = Some(HubJob::Mirror {
+                bridge,
+                batch,
+                kick: ids,
+            });
+        } else {
             for id in &ids {
                 self.wakers.kick(id);
             }
-            return false;
-        };
-        self.hub_job = Some(HubJob::Mirror {
-            bridge,
-            views,
-            kick: ids,
-        });
+        }
         false
     }
 }
