@@ -208,7 +208,12 @@ impl Model {
                 None => due.snapshot = true,
             },
             Some("message") => due.mail = self.message(event),
-            Some("lagged") => due.snapshot = true,
+            Some("lagged") => {
+                due = Due {
+                    mail: true,
+                    snapshot: true,
+                }
+            }
             _ => {}
         }
         due
@@ -308,6 +313,9 @@ impl Model {
     pub fn answered(&mut self, ask: &Ask, answer: String) {
         self.dock.retain(|a| a.id != ask.id);
         self.dock_at = self.dock_at.min(self.dock.len().saturating_sub(1));
+        if self.dock.is_empty() && self.focus == Focus::Dock {
+            self.focus = Focus::Input;
+        }
         self.timeline.push(Entry::Answered {
             to: ask.from.clone(),
             question: ask.text.clone(),
@@ -404,9 +412,19 @@ impl Model {
         None
     }
 
+    /// moves the focus `by` panes on, past an empty dock; the timeline starts at its newest entry
     fn turn(&mut self, by: usize) {
-        let at = FOCUS.iter().position(|f| *f == self.focus).unwrap_or(0);
-        self.focus = FOCUS[(at + by) % FOCUS.len()];
+        let mut at = FOCUS.iter().position(|f| *f == self.focus).unwrap_or(0);
+        loop {
+            at = (at + by) % FOCUS.len();
+            if FOCUS[at] != Focus::Dock || !self.dock.is_empty() {
+                break;
+            }
+        }
+        self.focus = FOCUS[at];
+        if self.focus == Focus::Timeline {
+            self.timeline_at = self.timeline.len().saturating_sub(1);
+        }
     }
 
     fn step(&mut self, by: isize) {
@@ -673,6 +691,20 @@ mod tests {
         assert_eq!(picker.orch.as_deref(), Some("local/impl"));
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(picker.key(ctrl_c), Some(Action::Quit));
+    }
+
+    #[test]
+    fn tab_skips_an_empty_dock_and_lands_on_the_newest_entry() {
+        let mut model = fleet();
+        model.sent("a".into());
+        model.sent("b".into());
+        model.key(key(KeyCode::Tab));
+        assert_eq!((model.focus, model.timeline_at), (Focus::Timeline, 1));
+        model.key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Fleet);
+        model.key(key(KeyCode::BackTab));
+        model.key(key(KeyCode::BackTab));
+        assert_eq!(model.focus, Focus::Input);
     }
 
     #[test]
