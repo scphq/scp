@@ -96,6 +96,7 @@ describe("broker", () => {
       "objectives.wake",
       "objectives.cycles",
       "objectives.views",
+      "objectives.reviews",
     ])
   })
 
