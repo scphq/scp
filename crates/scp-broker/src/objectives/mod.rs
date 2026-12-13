@@ -147,9 +147,18 @@ impl Watch {
     }
 }
 
+/// Another broker can add the table or its home marker between calls.
+#[derive(PartialEq, Eq)]
+enum ReviewPolicy {
+    Unknown,
+    TablePresent,
+    Required,
+}
+
 /// The broker's objectives: its engine over its own store, the external provider when one is bound, and per-connection watches.
 pub struct Obj {
     pub(crate) engine: Arc<Objectives>,
+    review: ReviewPolicy,
     pub(crate) outbox: Shared<Outbox>,
     pub(crate) external: Option<Arc<external::External>>,
     /// whether objectives is served now: the engine always, an external provider once it answered its capabilities
@@ -187,6 +196,7 @@ impl Obj {
         });
         Self {
             engine: Arc::new(Objectives::new(sql, host, None)),
+            review: ReviewPolicy::Unknown,
             outbox,
             external: None,
             served: Arc::new(AtomicBool::new(true)),

@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use scp_core::protocol::{BROKER_STOPPING, CLI_NAME, ErrorCode, LIMITS};
 use scp_objectives::engine::{AskSent, OBJ_MUTATING};
+use scp_objectives::types::ObjCaller;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use super::chat_sync::{self, HubChat};
 use super::engine::ForHostExt;
 use super::external::{External, boot, system};
-use super::{Watch, code_of, rpc};
+use super::{ReviewPolicy, Watch, code_of, rpc};
 use crate::authority::Actor;
 use crate::bridge::link::ChatState;
 use crate::core::{Core, SharedCore, text};
@@ -154,7 +155,7 @@ pub(crate) async fn execute(
 
 async fn objectives(
     shared: SharedCore,
-    guard: OwnedMutexGuard<Core>,
+    mut guard: OwnedMutexGuard<Core>,
     conn: ConnectionId,
     method: &str,
     params: Map<String, Value>,
@@ -183,6 +184,7 @@ async fn objectives(
         return provider_call(&shared, conn, external, actor, method, &params, local, wait).await;
     }
     let caller = guard.obj_caller(actor.as_ref()).await?;
+    guard.check_obj_write(&caller, method).await?;
     let sending = match params.get("client_id").and_then(Value::as_str) {
         Some(key) if method == "obj_ask" || method == "obj_chat_send" => {
             Some(Sending::begin(&guard.obj.sending, &caller.principal, key)?)
@@ -1524,6 +1526,42 @@ pub(crate) async fn provider_subscription(
 }
 
 impl Core {
+    async fn check_obj_write(&mut self, caller: &ObjCaller, method: &str) -> Result<(), RpcError> {
+        if !OBJ_MUTATING.contains(&method) {
+            return Ok(());
+        }
+        if caller.read_only {
+            return Err(unauthorized("this session only reads objectives"));
+        }
+        if self.obj.review == ReviewPolicy::Unknown {
+            let table = self
+                .store
+                .all(
+                    "SELECT 1 AS y FROM sqlite_master WHERE type = 'table' AND name = 'obj_review_policy'",
+                    &[],
+                )
+                .await?;
+            if table.is_empty() {
+                return Ok(());
+            }
+            self.obj.review = ReviewPolicy::TablePresent;
+        }
+        if self.obj.review == ReviewPolicy::TablePresent {
+            let marker = self
+                .store
+                .all("SELECT 1 AS y FROM obj_review_policy WHERE space = ''", &[])
+                .await?;
+            if marker.is_empty() {
+                return Ok(());
+            }
+            self.obj.review = ReviewPolicy::Required;
+        }
+        Err(RpcError::new(
+            ErrorCode::Unavailable,
+            "this home requires review support",
+        ))
+    }
+
     /// a SPEC 20 subscribe, unsubscribe or mute on an objectives topic of the local engine, as `obj_subscribe`; None for any other
     /// topic and while an external provider serves objectives
     pub(crate) async fn obj_subscription(
@@ -1539,6 +1577,7 @@ impl Core {
             return Ok(None);
         }
         let caller = self.obj_conn_caller(conn).await?;
+        self.check_obj_write(&caller, "obj_subscribe").await?;
         let target = self
             .lend(self.obj.engine.for_host().topic_target(&caller, &name))
             .await

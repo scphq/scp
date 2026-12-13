@@ -727,7 +727,7 @@ impl Objectives {
                 }
                 "settings" => {
                     let s = settings_of(Some(v), &space.set, &space.st)?;
-                    cols.insert("settings", to_json(&s)?.to_string().into());
+                    cols.insert("settings", space.row.updated_settings(&s)?.into());
                     Value::from(space.row.settings.as_str())
                 }
                 "archived" => {

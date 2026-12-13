@@ -1340,6 +1340,134 @@ async fn a_kind_only_grant_maps_under_the_granter_item_only_while_the_granter_ho
     );
 }
 
+async fn set_stored_settings(w: &World, stored: &str) {
+    w.obj
+        .sql()
+        .all(
+            "UPDATE obj_spaces SET settings = ? WHERE slug = 'scp'",
+            &[stored.into()],
+        )
+        .await
+        .unwrap();
+}
+
+async fn stored_settings(w: &World) -> String {
+    w.obj
+        .sql()
+        .all("SELECT settings FROM obj_spaces WHERE slug = 'scp'", &[])
+        .await
+        .unwrap()[0]
+        .str("settings")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn space_settings_preserve_unknown_stored_values_on_update() {
+    let (w, space) = World::seeded().await;
+    let h = human();
+    let stored = r#"{
+        "review": {"reviewer":"human", "mode":"required"},
+        "fleet": false,
+        "future_flag": 3,
+        "notify_ancestors": true,
+        "future_list": [null,true,9007199254740993,1.20e+2],
+        "future_null": null
+    }"#;
+    set_stored_settings(&w, stored).await;
+
+    let patch = json!({"notify_ancestors": false});
+    let updated = w
+        .ok(
+            &h,
+            "obj_space_update",
+            json!({"space": "scp", "set": {"settings": patch}}),
+        )
+        .await;
+    let text = stored_settings(&w).await;
+    assert_eq!(
+        text,
+        concat!(
+            r#"{"agents_edit":"own","notify_ancestors":false,"update_stale_days":14,"#,
+            r#""default_state":"backlog","triage_state":"triage","repo":null,"fleet":false,"#,
+            r#""chat_retention_days":30,"pr_source":null,"mirrors":{},"#,
+            r#""review":{"reviewer":"human", "mode":"required"},"future_flag":3,"#,
+            r#""future_list":[null,true,9007199254740993,1.20e+2],"future_null":null}"#,
+        )
+    );
+    let mut saved: Value = serde_json::from_str(&text).unwrap();
+    let original: Value = serde_json::from_str(stored).unwrap();
+    for key in ["review", "future_flag", "future_list", "future_null"] {
+        assert_eq!(
+            saved.as_object_mut().unwrap().remove(key).as_ref(),
+            original.get(key),
+            "{key}"
+        );
+    }
+    let mut known = space["settings"].clone();
+    known["notify_ancestors"] = json!(false);
+    known["fleet"] = json!(false);
+    assert_eq!(saved, known);
+    assert_eq!(updated["settings"], known);
+    assert_eq!(
+        message(
+            &w,
+            &h,
+            "obj_space_update",
+            json!({"space": "scp", "set": {"settings": {"review": null}}}),
+        )
+        .await,
+        "invalid_params unknown setting review"
+    );
+    let listed = w.ok(&h, "obj_spaces", json!({"space": "scp"})).await;
+    assert_eq!(listed["spaces"][0]["settings"], known);
+    let events = w.ok(&h, "obj_events", json!({"space": "scp"})).await;
+    let last = events["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last["changes"]["settings"],
+        json!({"from": stored, "to": patch})
+    );
+}
+
+#[tokio::test]
+async fn space_settings_default_on_null_or_empty_storage() {
+    let (w, space) = World::seeded().await;
+    let h = human();
+    let mut expected = space["settings"].clone();
+    expected["notify_ancestors"] = json!(false);
+
+    for stored in ["null", "", " \tnull\n"] {
+        set_stored_settings(&w, stored).await;
+        let listed = w.ok(&h, "obj_spaces", json!({"space": "scp"})).await;
+        assert_eq!(
+            listed["spaces"][0]["settings"], space["settings"],
+            "{stored:?}"
+        );
+
+        w.ok(
+            &h,
+            "obj_space_update",
+            json!({"space": "scp", "set": {"settings": {"notify_ancestors": false}}}),
+        )
+        .await;
+        let saved: Value = serde_json::from_str(&stored_settings(&w).await).unwrap();
+        assert_eq!(saved, expected, "{stored:?}");
+    }
+}
+
+#[tokio::test]
+async fn space_settings_reject_stored_non_objects() {
+    let (w, _) = World::seeded().await;
+    for stored in ["[]", "false", "1", r#""null""#, " "] {
+        set_stored_settings(&w, stored).await;
+        assert_eq!(
+            w.code(&human(), "obj_spaces", json!({"space": "scp"}))
+                .await,
+            "unavailable",
+            "{stored:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn space_updates_validate_every_field_and_record_what_changed() {
     let (w, _) = World::seeded().await;
