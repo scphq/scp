@@ -1941,7 +1941,9 @@ fn chat_frames(rx: &mut mpsc::Receiver<String>, method: &str) -> Vec<Value> {
 
 #[test]
 fn chat_sync_is_only_on_the_bridge_that_negotiated_it() {
-    use scp_objectives::{LocalObjectivesProvider, ObjEngine, ObjProviderCaller, ObjectivesProvider};
+    use scp_objectives::{
+        LocalObjectivesProvider, ObjEngine, ObjProviderCaller, ObjectivesProvider,
+    };
     use serde_json::Map;
 
     struct ProviderEngine(Arc<scp_objectives::engine::Objectives>);
@@ -2062,7 +2064,9 @@ fn chat_sync_validates_the_entire_list_before_reading() {
         let states = sync_chats(&hub, &local, &id, Value::Array(chats)).await;
         assert_eq!(states, json!(vec!["unknown"; 64]));
         let too_many = json!({"chats":vec![entry; 65]});
-        let r = hub.call(&local, &id, request(5, SYNC, too_many), false).await;
+        let r = hub
+            .call(&local, &id, request(5, SYNC, too_many), false)
+            .await;
         assert_eq!(r["error"]["data"]["code"], "too_large", "{r}");
     });
 }
@@ -2326,15 +2330,7 @@ fn immediate_chat_ends_follow_a_reconnect_but_never_a_rebound_machine() {
                 json!({"item":item["id"]}),
             )
         };
-        let end = |chat: &Value| {
-            call(
-                &hub,
-                &a,
-                &owner,
-                "obj_chat_end",
-                json!({"chat":chat["id"]}),
-            )
-        };
+        let end = |chat: &Value| call(&hub, &a, &owner, "obj_chat_end", json!({"chat":chat["id"]}));
         let legacy = start().await.unwrap();
         let (_, id, _rx) = chat_bridge(&hub, &g, "laptop", true, true).await;
         let first = start().await.unwrap();
@@ -2471,10 +2467,7 @@ fn a_replayed_start_cannot_move_a_pin_to_another_member() {
             ..g.clone()
         };
         let (_, back, mut new_rx) = chat_bridge(&hub, &other, "laptop", true, true).await;
-        assert_ne!(
-            local.lock().await.connections[&back].binding,
-            Some(binding)
-        );
+        assert_ne!(local.lock().await.connections[&back].binding, Some(binding));
         home.host.stage("start", &start.payload).await.unwrap();
         local.lock().await.obj_flush().await;
         assert_eq!(home.engine.sql().all(pins, &[]).await.unwrap(), original);

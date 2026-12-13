@@ -315,14 +315,20 @@ impl ObjHome {
         )
         .await?;
         let Some(row) = row else {
-            return Err(RelayError::new(ErrorCode::Unavailable, "chat source changed"));
+            return Err(RelayError::new(
+                ErrorCode::Unavailable,
+                "chat source changed",
+            ));
         };
         if row.str("state")? != "starting" {
             return Ok(false);
         }
         let pin = row.opt_str("binding")?;
         if pin.as_deref().map_or(sync, |p| p != binding) {
-            return Err(RelayError::new(ErrorCode::Unavailable, "chat binding changed"));
+            return Err(RelayError::new(
+                ErrorCode::Unavailable,
+                "chat binding changed",
+            ));
         }
         Ok(true)
     }
