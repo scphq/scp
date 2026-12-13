@@ -1,6 +1,6 @@
 //! What spawn fills in and notes before a worker starts: its title from the prompt, its name from the program, the headless agy note.
 
-use super::argv::{has_flag, home, program_at, spawn_prompt};
+use super::argv::{MESSAGING, has_flag, home, program_at, spawn_prompt};
 use super::output::well_formed;
 use crate::args::{Parsed, Val};
 use scp_broker::render::text::{DIRECTIVE_CLOSE, PARENT_EXCEPTION};
@@ -165,11 +165,11 @@ pub fn agy_settings_file(env: &Env) -> String {
     join(&[&home(env), ".gemini", "antigravity-cli", "settings.json"])
 }
 
-/// the rules that let agy call each relay tool
+/// the rules that let agy call the relay messaging tools, the ones a spawned worker gets
 pub fn agy_rules() -> Vec<String> {
-    scp_mcp::tools::tool_names(true)
+    MESSAGING
         .iter()
-        .map(|tool| format!("mcp(scp/{tool})"))
+        .map(|tool| format!("mcp(scp/{})", tool.trim_start_matches("mcp__scp__")))
         .collect()
 }
 

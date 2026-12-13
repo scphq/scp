@@ -612,15 +612,28 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, remove: bool) {
         .map(|rules| rules.items().to_vec())
         .unwrap_or_default();
     let all: Vec<Json> = agy_rules().into_iter().map(Json::Str).collect();
-    let wanted = if remove { ours.clone() } else { all.clone() };
+    let wanted = if remove { Vec::new() } else { all.clone() };
+    // what setup added and no longer writes: all of it on --undo, else what left the list, such as an older setup's relay_spawn
+    let drop: Vec<Json> = ours
+        .iter()
+        .filter(|rule| !wanted.contains(rule))
+        .cloned()
+        .collect();
     if let Some(blocked) = link_problem(&file, false) {
         plan.problem("agy", format!("permissions: skipped, {blocked}"));
         return;
     }
-    let changed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let removed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let added: Rc<RefCell<Vec<String>>> = Rc::default();
     let kept = Rc::new(RefCell::new(0_usize));
     let edit: Edit = {
-        let (changed, kept, wanted) = (changed.clone(), kept.clone(), wanted.clone());
+        let (removed, added, kept, wanted, drop) = (
+            removed.clone(),
+            added.clone(),
+            kept.clone(),
+            wanted.clone(),
+            drop.clone(),
+        );
         Rc::new(move |config: &Json| {
             if remove && config.get("permissions").is_none() {
                 return Ok(None);
@@ -641,34 +654,31 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, remove: bool) {
             *kept.borrow_mut() = if remove {
                 allow
                     .iter()
-                    .filter(|rule| is_string(rule) && all.contains(rule) && !wanted.contains(rule))
+                    .filter(|rule| is_string(rule) && all.contains(rule) && !drop.contains(rule))
                     .count()
             } else {
                 0
             };
-            let next: Vec<Json> = if remove {
-                allow
-                    .iter()
-                    .filter(|rule| !(is_string(rule) && wanted.contains(rule)))
-                    .cloned()
-                    .collect()
-            } else {
-                let mut next = allow.clone();
-                next.extend(wanted.iter().filter(|rule| !allow.contains(rule)).cloned());
-                next
-            };
+            let mut next: Vec<Json> = allow
+                .iter()
+                .filter(|rule| !(is_string(rule) && drop.contains(rule)))
+                .cloned()
+                .collect();
+            next.extend(wanted.iter().filter(|rule| !allow.contains(rule)).cloned());
             let text = |rule: &Json| rule.as_str().unwrap_or_default().to_owned();
-            let moved: Vec<String> = if remove {
-                allow
-                    .iter()
-                    .filter(|rule| !next.contains(rule))
-                    .map(text)
-                    .collect()
-            } else {
-                next[allow.len()..].iter().map(text).collect()
-            };
-            let any = !moved.is_empty();
-            *changed.borrow_mut() = moved;
+            let gone: Vec<String> = allow
+                .iter()
+                .filter(|rule| !next.contains(rule))
+                .map(text)
+                .collect();
+            let new: Vec<String> = next
+                .iter()
+                .filter(|rule| !allow.contains(rule))
+                .map(text)
+                .collect();
+            let any = !gone.is_empty() || !new.is_empty();
+            *removed.borrow_mut() = gone;
+            *added.borrow_mut() = new;
             if !any {
                 return Ok(None);
             }
@@ -685,6 +695,25 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, remove: bool) {
             plan.problem("agy", format!("permissions: skipped, {file}: {error}"));
             return;
         }
+    };
+    let (removed, added) = (removed.borrow().clone(), added.borrow().clone());
+    let mut owned: Vec<Json> = Vec::new();
+    for rule in ours
+        .iter()
+        .filter(|rule| wanted.contains(rule))
+        .cloned()
+        .chain(added.iter().map(|rule| Json::str(rule.as_str())))
+    {
+        if !owned.contains(&rule) {
+            owned.push(rule);
+        }
+    }
+    let manifest = if owned.is_empty() {
+        forget(item)
+    } else {
+        let mut with_rules = item;
+        with_rules.set("rules", Json::Arr(owned));
+        remember(with_rules)
     };
     let kept = *kept.borrow();
     if kept > 0 {
@@ -705,7 +734,8 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, remove: bool) {
                     wanted.len()
                 ),
             );
-        } else if !ours.is_empty() {
+        }
+        if !drop.is_empty() {
             plan.add(Step {
                 harness: "agy",
                 label: "permissions",
@@ -714,44 +744,42 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, remove: bool) {
                     "forget the rules setup added to {file}, which are gone"
                 )],
                 apply: no_action(),
-                manifest: Some(forget(item)),
+                manifest: Some(manifest),
                 landed: None,
             });
         }
         return;
     };
-    let changed = changed.borrow().clone();
-    let head = format!(
-        "{} {} permissions.allow rules {} {file}{}",
-        if remove { "remove" } else { "add" },
-        changed.len(),
-        if remove { "from" } else { "to" },
-        if remove {
-            ""
-        } else {
-            " (headless agy denies MCP tools without them)"
-        }
-    );
-    let manifest = if remove {
-        forget(item)
-    } else {
-        let mut with_rules = item;
-        with_rules.set(
-            "rules",
-            Json::Arr(
-                changed
-                    .iter()
-                    .map(|rule| Json::str(rule.as_str()))
-                    .collect(),
-            ),
-        );
-        remember(with_rules)
-    };
+    let mut lines = Vec::new();
+    if !added.is_empty() {
+        lines.push(format!(
+            "add {} permissions.allow rules to {file} (headless agy denies MCP tools without them)",
+            added.len()
+        ));
+        lines.push(added.join(" "));
+    }
+    if !removed.is_empty() {
+        lines.push(format!(
+            "remove {} permissions.allow rules{}{}",
+            removed.len(),
+            if added.is_empty() {
+                format!(" from {file}")
+            } else {
+                String::new()
+            },
+            if remove {
+                ""
+            } else {
+                " that setup added and no longer writes"
+            }
+        ));
+        lines.push(removed.join(" "));
+    }
     plan.add(Step {
         harness: "agy",
         label: "permissions",
         file,
-        plan: vec![head, changed.join(" ")],
+        plan: lines,
         apply,
         manifest: Some(manifest),
         landed: None,

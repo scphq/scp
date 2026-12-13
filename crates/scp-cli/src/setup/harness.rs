@@ -230,12 +230,7 @@ pub fn tools() -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn agy_rules() -> Vec<String> {
-    tools()
-        .iter()
-        .map(|(name, _)| format!("mcp({SERVER}/{name})"))
-        .collect()
-}
+pub use crate::spawn::text::agy_rules;
 
 /// a word as the plan prints it: `/^[A-Za-z0-9._/=@:<>-]+$/` plain, else quoted
 pub fn shell_word(word: &str) -> String {
@@ -542,7 +537,7 @@ pub fn write_manifest(env: &Env, now_s: i64, change: &Change) -> Result<(), Stri
     Ok(())
 }
 
-/// records `item`, adding its rules to those of an item already there
+/// records `item`, its rules replacing those of an item already there
 pub fn remember(item: Json) -> Change {
     Rc::new(move |mut added| {
         let Some(existing) = added.iter_mut().find(|other| same_item(other, &item)) else {
@@ -550,14 +545,7 @@ pub fn remember(item: Json) -> Change {
             return added;
         };
         if let Some(rules) = item.get("rules") {
-            let mut union: Vec<Json> = Vec::new();
-            let had = existing.get("rules").map_or(&[][..], Json::items);
-            for rule in had.iter().chain(rules.items()) {
-                if !union.contains(rule) {
-                    union.push(rule.clone());
-                }
-            }
-            existing.set("rules", Json::Arr(union));
+            existing.set("rules", rules.clone());
         }
         added
     })

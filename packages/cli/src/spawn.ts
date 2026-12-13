@@ -73,7 +73,7 @@ import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
-import { agyRules, agySettingsFile, entryArgv, mcpFile, mountedEntry, whichOnPath } from "./setup"
+import { agyRules, agySettingsFile, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, whichOnPath } from "./setup"
 import { SELF, note } from "./term"
 
 export { SPAWN_HELP } from "./help-spawn"
@@ -192,22 +192,8 @@ export function programAt(command: string[]): number {
   return i
 }
 
-/** the relay tools a spawned worker messages with, as allow rules: never peek settings, groups or rules */
-export const MESSAGING = [
-  "relay_send",
-  "relay_ask",
-  "relay_ask_wait",
-  "relay_reply",
-  "relay_inbox",
-  "relay_list",
-  "relay_peers",
-  "relay_publish",
-  "relay_subscribe",
-  "relay_whoami",
-  "relay_set_status",
-  "relay_set_now",
-  "relay_set_title",
-].map((tool) => `mcp__${SERVER}__${tool}`)
+/** the relay tools a spawned worker messages with, as allow rules */
+export const MESSAGING = MESSAGING_TOOLS.map((tool) => `mcp__${SERVER}__${tool}`)
 
 /** a headless run of a harness that refuses the relay tools without an allow rule, and the flags with which the user decides that instead */
 const PRESETS: Record<string, { headless: string[]; own: string[]; allow: string[] }> = {

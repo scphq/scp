@@ -502,6 +502,23 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
         ["setup", "--harness", "agy", "--undo", "--write"],
       ],
     )
+    for (const allow of [
+      ["mcp(scp/relay_send)", "mcp(scp/relay_spawn)", "mcp(scp/relay_group)"],
+      ["mcp(scp/relay_send)", "mcp(scp/relay_group)"],
+    ])
+      same(
+        (dir) => {
+          const file = join(dir, ".gemini", "antigravity-cli", "settings.json")
+          put(file, JSON.stringify({ permissions: { allow } }))
+          const rules = ["mcp(scp/relay_send)", "mcp(scp/relay_spawn)", "mcp(scp/relay_peek)"]
+          put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
+        },
+        [
+          ["setup", "--harness", "agy"],
+          ["setup", "--harness", "agy", "--write"],
+          ["setup", "--harness", "agy", "--undo", "--write"],
+        ],
+      )
   })
 
   test("TOML: dates, inline tables, comments and what neither parser takes", () => {

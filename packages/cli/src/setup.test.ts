@@ -714,6 +714,59 @@ describe("relay setup on a lived-in HOME", () => {
     expect(setup(f, { undo: true, write: true }).code).toBe(0)
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)"])
   })
+
+  test("agy is allowed the messaging tools a spawned worker gets, never relay_spawn or the tools that change who may message whom", () => {
+    for (const tool of ["relay_spawn", "relay_rules", "relay_group", "relay_join", "relay_link_accept", "relay_topics", "relay_objectives", "relay_peek"])
+      expect(agyRules()).not.toContain(`mcp(${SERVER}/${tool})`)
+    const f = fixture()
+    expect(setup(f, { write: true }).code).toBe(0)
+    expect(readJson(f.files.agySettings).permissions.allow).not.toContain(`mcp(${SERVER}/relay_spawn)`)
+  })
+
+  test("a rerun removes the rules an older setup added that the list no longer has, and keeps the user's", () => {
+    const f = fixture()
+    const spawn = `mcp(${SERVER}/relay_spawn)`
+    const rules = `mcp(${SERVER}/relay_rules)`
+    const group = `mcp(${SERVER}/relay_group)`
+    expect(setup(f, { write: true }).code).toBe(0)
+    const settings = readJson(f.files.agySettings)
+    settings.permissions.allow = ["command(swarm)", ...agyRules().slice(0, 3), spawn, ...agyRules().slice(3), rules, group]
+    writeFileSync(f.files.agySettings, JSON.stringify(settings, null, 2))
+    const manifest = readJson(manifestFile(f.env))
+    manifest.added.find((item: Added) => item.kind === "rules")!.rules = [...agyRules(), spawn, rules]
+    writeFileSync(manifestFile(f.env), JSON.stringify(manifest, null, 2))
+    expect(setup(f).text).toContain(
+      "permissions: remove 2 permissions.allow rules from ~/.gemini/antigravity-cli/settings.json that setup added and no longer writes\n",
+    )
+    settings.permissions.allow = settings.permissions.allow.filter((rule: string) => rule !== agyRules().at(-1))
+    writeFileSync(f.files.agySettings, JSON.stringify(settings, null, 2))
+    const { code, text } = setup(f, { write: true })
+    expect(code).toBe(0)
+    expect(text).toContain("permissions: add 1 permissions.allow rules to ~/.gemini/antigravity-cli/settings.json")
+    expect(text).toContain(`\n      remove 2 permissions.allow rules that setup added and no longer writes\n      ${spawn} ${rules}\n`)
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules().slice(0, -1), group, ...agyRules().slice(-1)])
+    expect(readJson(manifestFile(f.env)).added.find((item: Added) => item.kind === "rules")!.rules).toEqual(agyRules())
+    expect(setup(f).text).toContain("everything is in place; nothing to do")
+    expect(setup(f, { undo: true, write: true }).code).toBe(0)
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", group])
+  })
+
+  test("a rule setup added that is gone is forgotten, so one the user adds back later is theirs", () => {
+    const f = fixture()
+    const spawn = `mcp(${SERVER}/relay_spawn)`
+    expect(setup(f, { write: true }).code).toBe(0)
+    const manifest = readJson(manifestFile(f.env))
+    manifest.added.find((item: Added) => item.kind === "rules")!.rules = [...agyRules(), spawn]
+    writeFileSync(manifestFile(f.env), JSON.stringify(manifest, null, 2))
+    expect(setup(f).text).toContain("permissions: forget the rules setup added to ~/.gemini/antigravity-cli/settings.json, which are gone")
+    expect(setup(f, { write: true }).code).toBe(0)
+    expect(readJson(manifestFile(f.env)).added.find((item: Added) => item.kind === "rules")!.rules).toEqual(agyRules())
+    const settings = readJson(f.files.agySettings)
+    settings.permissions.allow.push(spawn)
+    writeFileSync(f.files.agySettings, JSON.stringify(settings, null, 2))
+    expect(setup(f, { write: true }).code).toBe(0)
+    expect(readJson(f.files.agySettings).permissions.allow).toContain(spawn)
+  })
 })
 
 const OLD_RULES = ["relay_whoami", "relay_list", "relay_send", "relay_reply", "relay_inbox", "relay_ask", "relay_ask_wait", "relay_set_status"].map(
