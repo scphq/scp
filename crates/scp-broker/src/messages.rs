@@ -407,7 +407,7 @@ impl Core {
         };
         if user.is_some_and(|u| !scp_core::address::LOCAL_USERS.contains(&u))
             || !crate::claims::valid_handle(handle)
-            || self.by_handle(handle).await?.is_some()
+            || self.mail_handle(handle).await?.is_some()
         {
             return Ok(None);
         }
@@ -749,7 +749,7 @@ impl Core {
                 }
                 continue;
             }
-            let row = self.lookup(value).await?;
+            let row = self.mail_target(value).await?;
             self.check_scope(&sender, &row, value, reply_scope, unverified)
                 .await?;
             resolved.push(row);
@@ -1545,7 +1545,10 @@ impl Core {
         }
         let deadline = Instant::now() + wait;
         let request = result["id"].as_str().unwrap_or("").to_owned();
-        let present = (method == "ask").then(|| present(&result)).flatten();
+        let recipients = (method == "ask")
+            .then(|| present(&result))
+            .flatten()
+            .map(|ids| guard.state.track_ask(ids));
         let sent = (method == "ask").then(|| {
             let mut sent = result.clone();
             if let Some(object) = sent.as_object_mut() {
@@ -1593,14 +1596,20 @@ impl Core {
             if gone || !guard.state.connections.contains_key(&conn) {
                 return Ok(result);
             }
+            let present = recipients.as_ref().map(|ids| ids.borrow().clone());
             if method == "inbox" {
                 result = guard.dispatch(conn, method, params).await?;
                 if finished(method, &result) {
                     return Ok(result);
                 }
-            } else if let Some(done) = guard
-                .ask_check(&endpoint, &request, present.as_deref(), sent.as_ref())
-                .await?
+            } else if let Some(current) = guard
+                .state
+                .connections
+                .get(&conn)
+                .and_then(|c| c.endpoint.clone())
+                && let Some(done) = guard
+                    .ask_check(&current, &request, present.as_deref(), sent.as_ref())
+                    .await?
             {
                 return Ok(done);
             }
@@ -1697,6 +1706,113 @@ pub(crate) fn body_cap(limits: &crate::proto::Limits) -> Option<u64> {
         .get("bodyBytes")
         .copied()
         .unwrap_or(Some(LIMITS.body_bytes))
+}
+
+impl Core {
+    pub(crate) async fn merge_mail(&self, old: &str, id: &str) -> Result<(), RpcError> {
+        let now = now_ms();
+        let duplicates = self.store.all(
+            "SELECT message_id,seq,acked_at,injected_at,deferred_at,deferred_ack FROM deliveries
+             WHERE endpoint IN (?,?) AND message_id IN
+             (SELECT message_id FROM deliveries WHERE endpoint IN (?,?) GROUP BY message_id
+              HAVING COUNT(*) > 1 AND SUM(endpoint = ?) > 0)
+             ORDER BY message_id,(offered_hold IS NOT NULL AND COALESCE(offered_until,0) > ?) DESC,endpoint = ? DESC,seq",
+            &[string(old),string(id),string(old),string(id),string(old),SqlValue::Int(now),string(id)],
+        ).await?;
+        for copies in duplicates.chunk_by(|x, y| text(x, "message_id") == text(y, "message_id")) {
+            let seq = integer(&copies[0], "seq").ok_or_else(RpcError::internal)?;
+            let ack = copies
+                .iter()
+                .filter(|row| integer(row, "acked_at").is_some())
+                .min_by_key(|row| integer(row, "deferred_ack").unwrap_or(0) != 0);
+            let injected = copies.iter().find_map(|r| integer(r, "injected_at"));
+            if ack.is_some() || injected.is_some() {
+                let field = |key| {
+                    ack.and_then(|r| integer(r, key))
+                        .map_or(SqlValue::Null, SqlValue::Int)
+                };
+                self.store.all(
+                    "UPDATE deliveries SET acked_at = ?,injected_at = ?,deferred_at = ?,deferred_ack = ?,
+                     offered_until = NULL,offered_hold = NULL WHERE seq = ?",
+                    &[field("acked_at"),injected.map_or(SqlValue::Null,SqlValue::Int),field("deferred_at"),field("deferred_ack"),SqlValue::Int(seq)],
+                ).await?;
+            }
+            self.store.all(
+                "DELETE FROM deliveries WHERE endpoint IN (?,?) AND message_id = ? AND seq != ?",
+                &[string(old),string(id),crate::views::opt(text(&copies[0],"message_id")),SqlValue::Int(seq)],
+            ).await?;
+        }
+        let redirect = [string(id), string(old)];
+        self.store
+            .all(
+                "UPDATE deliveries SET endpoint = ? WHERE endpoint = ?",
+                &redirect,
+            )
+            .await?;
+        self.store
+            .all(
+                "UPDATE messages SET from_ep = ? WHERE from_ep = ?",
+                &redirect,
+            )
+            .await?;
+        for table in ["idempotency", "judge_sent"] {
+            self.store
+                .all(
+                    &format!("UPDATE OR IGNORE {table} SET from_ep = ? WHERE from_ep = ?"),
+                    &redirect,
+                )
+                .await?;
+            self.store
+                .all(
+                    &format!("DELETE FROM {table} WHERE from_ep = ?"),
+                    &[string(old)],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn merge_blocks(
+        &self,
+        old: &str,
+        id: &str,
+        move_pause: bool,
+    ) -> Result<(), RpcError> {
+        let tree = format!("tree:{old}");
+        for row in self
+            .store
+            .all(
+                "SELECT pair FROM blocks WHERE instr(pair, ?) > 0",
+                &[string(old)],
+            )
+            .await?
+        {
+            let pair = text(&row, "pair").ok_or_else(RpcError::internal)?;
+            let next = if move_pause && pair == tree {
+                Some(format!("tree:{id}"))
+            } else if let Some((a, b)) = pair.split_once('|')
+                && (a == old || b == old)
+            {
+                let other = if a == old { b } else { a };
+                (other != id && other != old).then(|| crate::limits::pair_key(id, other))
+            } else {
+                continue;
+            };
+            if let Some(next) = next {
+                self.store
+                    .all(
+                        "INSERT INTO blocks (pair, until) SELECT ?, until FROM blocks WHERE pair = ?
+                         ON CONFLICT (pair) DO UPDATE SET until = MAX(blocks.until, excluded.until)",
+                        &[string(next), string(pair)],
+                    )
+                    .await?;
+            }
+            self.store
+                .all("DELETE FROM blocks WHERE pair = ?", &[string(pair)])
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

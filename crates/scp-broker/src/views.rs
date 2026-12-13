@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use crate::claims::valid_handle;
 use crate::core::{Core, integer, now_ms, text, timestamp};
 use crate::proto::RpcError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::authority::Actor;
@@ -123,7 +123,45 @@ impl Core {
             RpcError::new(ErrorCode::Unauthorized, "this connection has no endpoint")
         })
     }
+    pub(crate) async fn alias_target(&self, handle: &str) -> Result<Option<String>, RpcError> {
+        Ok(self
+            .store
+            .all(
+                "SELECT endpoint FROM aliases WHERE handle = ?",
+                &[opt(Some(handle))],
+            )
+            .await?
+            .first()
+            .and_then(|row| text(row, "endpoint"))
+            .map(str::to_owned))
+    }
+
+    pub(crate) async fn mail_handle(&self, handle: &str) -> Result<Option<Row>, RpcError> {
+        if let Some(row) = self.by_handle(handle).await?
+            && !crate::world::is_gone(&row)
+        {
+            return Ok(Some(row));
+        }
+        Ok(self
+            .store
+            .all(
+                "SELECT e.* FROM aliases a JOIN endpoints e ON e.id = a.endpoint
+             WHERE a.handle = ? AND e.kind = 'agent' AND e.remote IS NULL
+             AND substr(e.handle,1,6) != '_gone_' AND substr(e.handle,1,5) != 'gone:'",
+                &[opt(Some(handle))],
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
     pub async fn lookup(&self, value: &str) -> Result<Row, RpcError> {
+        self.resolve_address(value, false).await
+    }
+    pub(crate) async fn mail_target(&self, value: &str) -> Result<Row, RpcError> {
+        self.resolve_address(value, true).await
+    }
+    async fn resolve_address(&self, value: &str, mail: bool) -> Result<Row, RpcError> {
         let value = value.trim();
         if value.is_empty() {
             return Err(RpcError::invalid_params(
@@ -145,9 +183,12 @@ impl Core {
         if handle != "_human" && !valid_handle(handle) {
             return Err(not_found(value));
         }
-        self.by_handle(handle)
-            .await?
-            .ok_or_else(|| not_found(value))
+        let row = if mail {
+            self.mail_handle(handle).await?
+        } else {
+            self.by_handle(handle).await?
+        };
+        row.ok_or_else(|| not_found(value))
     }
     pub async fn address_of(&self, id: &str) -> Result<String, RpcError> {
         Ok(self
@@ -212,6 +253,15 @@ impl Core {
         params: &Map<String, Value>,
         viewer: Option<&str>,
     ) -> Result<Value, RpcError> {
+        self.list_views(params, viewer, false).await
+    }
+
+    pub(crate) async fn list_views(
+        &mut self,
+        params: &Map<String, Value>,
+        viewer: Option<&str>,
+        diagnostics: bool,
+    ) -> Result<Value, RpcError> {
         let mut world = None;
         if let Some(viewer) = viewer {
             let w = self.world().await?;
@@ -219,6 +269,16 @@ impl Core {
             world = Some((w, shown));
         }
         let peek_world = self.world().await?;
+        let notes = if diagnostics {
+            self.wake_notes(
+                &peek_world,
+                viewer,
+                viewer.is_some_and(|id| peek_world.is_human(id)),
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
         let peeker = match viewer {
             Some(id) => self.by_id(id).await?,
             None => self.by_handle(HUMAN_HANDLE).await?,
@@ -303,6 +363,11 @@ impl Core {
                 )
             {
                 view["peekable"] = json!(level);
+            }
+            if view["wake"].is_null()
+                && let Some(note) = notes.get(text(&row, "id").unwrap_or_default())
+            {
+                note.show(&mut view);
             }
             endpoints.push(view);
         }
@@ -499,7 +564,7 @@ impl Core {
     ) -> Result<Value, RpcError> {
         self.settle_listed().await?;
         let viewer = self.viewer_of(conn);
-        self.list_endpoints(params, viewer.as_deref()).await
+        self.list_views(params, viewer.as_deref(), true).await
     }
 
     /// the writes a listing settles first: agents whose process exited end, and offline ones drop a stale status
@@ -722,6 +787,7 @@ impl Core {
         let historic = params.get("all") == Some(&Value::Bool(true))
             || params.get("historic") == Some(&Value::Bool(true));
         let mut world = self.world().await?;
+        let notes = self.wake_notes(&world, Some(&viewer), unverified).await?;
         world.view_as(Some(&viewer), true);
         let mut peers = Vec::new();
         for row in world.listed() {
@@ -762,6 +828,11 @@ impl Core {
             }
             if view.get("historic") == Some(&Value::Bool(true)) {
                 peer["historic"] = json!(true);
+            }
+            if view["wake"].is_null()
+                && let Some(note) = notes.get(id)
+            {
+                note.show(&mut peer);
             }
             peers.push(peer);
         }
@@ -833,9 +904,294 @@ impl Core {
     }
 }
 
+enum WakeNote {
+    Split(Option<String>),
+    NoTool,
+}
+
+impl WakeNote {
+    fn show(&self, view: &mut Value) {
+        match self {
+            Self::Split(address) => {
+                view["wake_note"] = json!("split");
+                if let Some(address) = address {
+                    view["wake_on"] = json!(address);
+                }
+            }
+            Self::NoTool => view["wake_note"] = json!("no_tool_surface"),
+        }
+    }
+}
+
+impl Core {
+    async fn wake_notes(
+        &self,
+        world: &World,
+        viewer: Option<&str>,
+        unverified: bool,
+    ) -> Result<HashMap<String, WakeNote>, RpcError> {
+        use crate::identity::{session_candidate, session_key, session_pair, tool_holder};
+
+        let mut notes = HashMap::new();
+        let mut processes = HashMap::<&str, Vec<&Row>>::new();
+        let mut holders = HashMap::<&str, Vec<&str>>::new();
+        let mut tools = HashSet::<&str>::new();
+        let mut hooks = Vec::new();
+        let sessions = self
+            .state
+            .frozen_sessions
+            .as_ref()
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(self.state.surface_sessions()));
+        for row in world.listed() {
+            if let Some(key) = text(row, "session") {
+                holders
+                    .entry(key)
+                    .or_default()
+                    .push(text(row, "id").unwrap_or_default());
+            }
+            if !session_candidate(row) {
+                continue;
+            }
+            if let Some(p) = text(row, "process").filter(|p| crate::claims::process_key(p, true)) {
+                processes.entry(p).or_default().push(row);
+            }
+            if tool_holder(row) {
+                tools.extend(
+                    [text(row, "session"), text(row, "session_key")]
+                        .into_iter()
+                        .flatten(),
+                );
+            } else if integer(row, "hook_seen").is_some()
+                && integer(row, "wakers").unwrap_or(0) == 0
+                && crate::wake::wake_of(row).is_none()
+            {
+                hooks.push(row);
+            }
+        }
+        let mut tree = None;
+        for hook in hooks {
+            let Some(key) = session_key(hook) else {
+                continue;
+            };
+            let id = text(hook, "id").unwrap_or_default();
+            let cohort = processes
+                .get(text(hook, "process").unwrap_or_default())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut held = holders
+                .get(key)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|other| *other != id);
+            if cohort.len() <= 1 {
+                if !tools.contains(key) && held.next().is_none() {
+                    notes.insert(id.to_owned(), WakeNote::NoTool);
+                }
+                continue;
+            }
+            let Some(pair) = session_pair(cohort, &sessions, None, None, &[]) else {
+                continue;
+            };
+            let Some(tool) = world.row(&pair.tool) else {
+                continue;
+            };
+            if pair.hook != id
+                || held.any(|other| other != pair.tool)
+                || integer(tool, "connections").unwrap_or(0) == 0
+                || integer(tool, "wakers").unwrap_or(0) == 0
+                || crate::wake::wake_of(tool).is_none()
+            {
+                continue;
+            }
+            if tree.is_none() {
+                tree = Some(self.session_tree(world).await?);
+            }
+            if tree
+                .as_ref()
+                .is_none_or(|t| t.project(world, &pair).is_none())
+            {
+                continue;
+            }
+            let visible = viewer.is_none_or(|v| {
+                v == pair.tool || world.may_message(v, &pair.tool, unverified, false)
+            });
+            notes.insert(
+                id.to_owned(),
+                WakeNote::Split(visible.then(|| address(tool))),
+            );
+        }
+        Ok(notes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wake_notes_respect_the_viewer() {
+        use crate::state::Mode;
+        use crate::store::{Storage, sqlite::SqliteStore};
+        let dir = std::env::temp_dir().join(format!("scp-wake-{:016x}", rand::random::<u64>()));
+        tokio::fs::create_dir(&dir).await.expect("dir");
+        let paths = crate::paths::Paths::new(dir.clone());
+        let store = Arc::new(SqliteStore::open(&paths.database).expect("store"));
+        let mut core = Core::new(
+            store.clone(),
+            Default::default(),
+            paths,
+            dir.join("policy.json"),
+        )
+        .await
+        .expect("core");
+        let now = now_ms();
+        let process = format!("pid:{}:session", std::process::id());
+        store.all("INSERT INTO endpoints (id,handle,kind,harness,process,session,hook_seen,token_hash,connections,wakers,wake,created_at)
+            VALUES ('a','tool','agent','claude-code',?,NULL,NULL,'opaque',1,1,'claude-inbox',?),
+            ('b','coordinator','agent','claude-code',?,'key',?,NULL,0,0,NULL,?),
+            ('c','lone','agent','claude-code',NULL,'standalone',?,NULL,0,0,NULL,?)",
+            &[opt(Some(&process)),SqlValue::Int(now),opt(Some(&process)),SqlValue::Int(now),SqlValue::Int(now),SqlValue::Int(now),SqlValue::Int(now)]).await.expect("rows");
+        let terminal = core.state.connect();
+        let unverified = core.state.connect();
+        let human = core.human_id().await.expect("human");
+        core.state
+            .bind(terminal, human.clone(), Mode::Human { tty: true });
+        core.state
+            .bind(unverified, human, Mode::Human { tty: false });
+        let tool = core.state.connect();
+        core.state.bind(tool, Some("a".into()), Mode::Agent);
+        let empty = Map::new();
+        let find = |listing: &Value, field: &str, address: &str| {
+            listing[field]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .find(|r| r["address"] == address)
+                .expect("shown")
+                .clone()
+        };
+        for (method, field) in [("list", "endpoints"), ("peers", "peers")] {
+            let listing = core
+                .read_listing(terminal, method, &empty)
+                .await
+                .expect("listing");
+            let mut hook = find(&listing, field, "local/coordinator");
+            assert_eq!(hook["wake_note"], "split");
+            assert_eq!(hook["wake_on"], "local/tool");
+            if method == "peers" {
+                assert!(hook["reason"].is_string());
+            } else {
+                assert!(hook["wake"].is_null());
+            }
+            assert_eq!(
+                find(&listing, field, "local/lone")["wake_note"],
+                "no_tool_surface"
+            );
+            scp_core::address::legacy_addresses(&mut hook);
+            assert_eq!(hook["wake_on"], "me/tool");
+            let mut replica = core.replica(terminal).await.expect("pin").expect("reader");
+            let pinned = replica
+                .read_listing(terminal, method, &empty)
+                .await
+                .expect("pinned");
+            assert_eq!(
+                find(&pinned, field, "local/coordinator")["wake_on"],
+                "local/tool"
+            );
+        }
+        core.state.connections.get_mut(&tool).expect("tool").ended = true;
+        let mut replica = core.replica(terminal).await.expect("pin").expect("reader");
+        core.state.connections.get_mut(&tool).expect("tool").ended = false;
+        for (method, field) in [("list", "endpoints"), ("peers", "peers")] {
+            let listing = replica
+                .read_listing(terminal, method, &empty)
+                .await
+                .expect("pinned drain");
+            let hook = find(&listing, field, "local/coordinator");
+            assert!(hook.get("wake_note").is_none());
+            assert!(hook.get("wake_on").is_none());
+        }
+        drop(replica);
+        let snapshot = core.snapshot(&empty, None).await.expect("snapshot");
+        assert!(!snapshot.to_string().contains("wake_note"));
+        core.rules_set(
+            tool,
+            json!({"in":["tree:children"]}).as_object().expect("params"),
+        )
+        .await
+        .expect("hide");
+        for (method, field) in [("list", "endpoints"), ("peers", "peers")] {
+            let listing = core
+                .read_listing(unverified, method, &empty)
+                .await
+                .expect("restricted");
+            let hook = find(&listing, field, "local/coordinator");
+            assert_eq!(hook["wake_note"], "split");
+            assert!(hook.get("wake_on").is_none());
+        }
+        store
+            .all(
+                "UPDATE endpoints SET surface = 'different' WHERE id = 'a'",
+                &[],
+            )
+            .await
+            .expect("stored id");
+        core.state
+            .connections
+            .get_mut(&tool)
+            .expect("tool")
+            .harness_session = Some("current".into());
+        let mut replica = core.replica(terminal).await.expect("pin").expect("reader");
+        let pinned = replica
+            .read_listing(terminal, "list", &empty)
+            .await
+            .expect("pinned");
+        assert!(
+            find(&pinned, "endpoints", "local/coordinator")
+                .get("wake_note")
+                .is_none()
+        );
+        drop(replica);
+        for sql in [
+            "UPDATE endpoints SET surface = NULL,wakers = 0,waker_left = created_at WHERE id = 'a'",
+            "UPDATE endpoints SET wakers = 1,connections = 0 WHERE id = 'a'",
+            "UPDATE endpoints SET connections = 1,wake = NULL WHERE id = 'a'",
+            "UPDATE endpoints SET wake = 'claude-inbox' WHERE id = 'a'",
+        ] {
+            store.all(sql, &[]).await.expect("update");
+            if sql.contains("claude-inbox") {
+                store
+                    .all(
+                        "UPDATE endpoints SET process = ? WHERE id = 'c'",
+                        &[opt(Some(&process))],
+                    )
+                    .await
+                    .expect("ambiguous");
+            }
+            let listing = core
+                .read_listing(terminal, "list", &empty)
+                .await
+                .expect("listing");
+            assert!(
+                find(&listing, "endpoints", "local/coordinator")
+                    .get("wake_note")
+                    .is_none()
+            );
+        }
+        store.all("UPDATE endpoints SET hibernate = 'provider',wake_note = 'wake_failed: offline' WHERE id = 'c'",&[]).await.expect("failure");
+        let listing = core
+            .read_listing(terminal, "list", &empty)
+            .await
+            .expect("listing");
+        let lone = find(&listing, "endpoints", "local/lone");
+        assert_eq!(lone["wake_failed"], "offline");
+        assert!(lone.get("wake_note").is_none());
+        drop(core);
+        drop(store);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
 
     #[test]
     fn judge_rows_for_agents_drop_the_reason_and_redaction_kinds() {

@@ -327,3 +327,49 @@ async fn a_publish_is_judged_with_the_core_free_and_refuses_a_late_subscriber_ac
     assert_eq!(unread(store.as_ref()).await, 1);
     done(shared, store, dir).await;
 }
+
+#[tokio::test]
+async fn judge_checks_alias_target() {
+    let (mut test, gated) = setup(enforce()).await;
+    let sender = bind(&mut test.core, "sender");
+    let recipient = bind(&mut test.core, "recipient");
+    test.store
+        .all(
+            "INSERT INTO aliases (handle,endpoint,created_at) VALUES ('tool','recipient',1)",
+            &[],
+        )
+        .await
+        .expect("alias");
+    let TestCore { core, store, dir } = test;
+    let shared = Arc::new(Mutex::new(core));
+    gated.release.add_permits(2);
+    for to in ["tool", "recipient"] {
+        let reply = call(
+            &shared,
+            sender,
+            "send",
+            json!({"to":to,"body":format!("message for {to}")}),
+        )
+        .await
+        .expect("task")
+        .expect("allowed");
+        assert_eq!(reply["deliveries"][0]["address"], "local/recipient");
+    }
+    assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
+    shared
+        .lock()
+        .await
+        .rules_set(recipient, &params(json!({"in":["tree:children"]})))
+        .await
+        .expect("hide");
+    for to in ["local/tool", "recipient"] {
+        let error = call(&shared, sender, "send", json!({"to":to,"body":"hidden"}))
+            .await
+            .expect("task")
+            .expect_err("hidden");
+        assert_eq!(error.data.expect("code").code, ErrorCode::NotFound);
+    }
+    assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(unread(store.as_ref()).await, 2);
+    done(shared, store, dir).await;
+}

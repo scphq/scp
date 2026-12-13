@@ -22,6 +22,7 @@ import {
   depthText,
   type MessageReceipts,
   PREAMBLE,
+  peerPresenceText,
   presenceText,
   reachLines,
   receiptLines,
@@ -1182,7 +1183,7 @@ async function runVerb(
             ...shown.map((p) => [
               p.address,
               p.kind,
-              p.presence,
+              peerPresenceText(p),
               p.title ?? "",
               p.status ? statusText(p.status) : p.kind === "human" ? "" : "-",
               p.reason,

@@ -441,6 +441,14 @@ pub fn tree(list: &[&Json], me: &Value, home: &str) -> Vec<String> {
     table(&rows)
 }
 
+fn peer_presence(peer: &Json) -> String {
+    scp_mcp::server::peer_presence_text(
+        text(peer.get("presence")),
+        peer.get("wake_note").and_then(Json::as_str),
+        peer.get("wake_on").and_then(Json::as_str),
+    )
+}
+
 /// the peers table: who the caller may message, and what admitted each
 pub fn peers(shown: &[&Json]) -> Vec<String> {
     let peek = shown.iter().any(|p| truthy(p.get("peekable")));
@@ -462,7 +470,7 @@ pub fn peers(shown: &[&Json]) -> Vec<String> {
         let mut row = vec![
             text(p.get("address")),
             text(p.get("kind")),
-            text(p.get("presence")),
+            peer_presence(p),
             or(p.get("title"), ""),
             status_cell(p),
             text(p.get("reason")),
@@ -846,6 +854,47 @@ pub fn broker_line(broker: &Value, engine: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_wake_suffixes_and_json() {
+        use super::super::rows_json;
+        use serde_json::json;
+
+        for (note, expected) in [
+            (
+                json!({"wake_note":"split","wake_on":"local/tool"}),
+                "online (turn, wake on local/tool)",
+            ),
+            (json!({"wake_note":"split"}), "online (turn, split)"),
+            (
+                json!({"wake_note":"no_tool_surface"}),
+                "online (turn, no MCP)",
+            ),
+            (json!({}), "online"),
+        ] {
+            let mut peer = json!({
+                "address": "local/agent", "kind": "agent", "presence": "online", "reason": "open"
+            });
+            peer.as_object_mut()
+                .unwrap()
+                .extend(note.as_object().unwrap().clone());
+            let row = Json::parse(peer.to_string().as_bytes()).unwrap();
+            let lines = peers(&[&row]);
+            assert_eq!(peer_presence(&row), expected);
+            assert!(lines[1].contains(&format!("agent  {expected}")));
+            assert!(lines[1].ends_with("open"));
+            let printed: Value = serde_json::from_str(&rows_json("peers", &[&row], 0)).unwrap();
+            assert_eq!(printed, json!({"peers": [peer]}));
+
+            let mut endpoint = peer;
+            endpoint.as_object_mut().unwrap().remove("reason");
+            endpoint["wake"] = Value::Null;
+            let row = Json::parse(endpoint.to_string().as_bytes()).unwrap();
+            assert_eq!(wake_text(&row), "turn");
+            let printed: Value = serde_json::from_str(&rows_json("endpoints", &[&row], 0)).unwrap();
+            assert_eq!(printed, json!({"endpoints": [endpoint]}));
+        }
+    }
 
     #[test]
     fn columns_are_as_wide_as_javascript_counts() {

@@ -597,6 +597,17 @@ impl Core {
         Ok(open.then_some(objective))
     }
 
+    pub(crate) async fn holds_objective(&self, row: &Row) -> Result<bool, RpcError> {
+        if self.obj.external.is_some() {
+            return Ok(text(row, "objective").is_some());
+        }
+        let agent = text(row, "id").ok_or_else(RpcError::internal)?;
+        Ok(!self.store.all(
+            "SELECT 1 AS y FROM obj_items WHERE agent = ? AND state_cat NOT IN ('completed', 'canceled') AND archived_at IS NULL LIMIT 1",
+            &[s(agent)],
+        ).await?.is_empty())
+    }
+
     /// hands a retired agent's items to its spawn parent, in the local engine or through the external provider; the provider's
     /// call is a host job written with the caller's change, so a change that rolls back releases nothing
     pub(crate) async fn obj_release(&self, agent: &str) -> Result<(), RpcError> {
@@ -753,12 +764,9 @@ impl Core {
         method: &'static str,
         payload: Value,
     ) {
-        let shared = self.obj.core();
-        tokio::spawn(async move {
-            if let Some(shared) = shared {
-                external.job(&shared, method, payload).await;
-            }
-        });
+        if let Some(shared) = self.obj.core() {
+            tokio::spawn(external.job(&shared, method, payload));
+        }
     }
 
     /// the side chats objectives ends during the sweep, and its retention purge

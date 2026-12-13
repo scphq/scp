@@ -121,6 +121,7 @@ const MIGRATION: &[&str] = &[
     created_at INTEGER NOT NULL, ended_at INTEGER, PRIMARY KEY (spawner, name)
   )"#,
     r#"CREATE INDEX IF NOT EXISTS spawn_via_address ON spawn_via(address)"#,
+    r#"CREATE TABLE IF NOT EXISTS aliases (handle TEXT PRIMARY KEY, endpoint TEXT NOT NULL, created_at INTEGER NOT NULL)"#,
     r#"CREATE TABLE IF NOT EXISTS relay_migrations (name TEXT PRIMARY KEY, at INTEGER NOT NULL)"#,
     r#"CREATE TABLE IF NOT EXISTS broker_chat_launches (
     hub TEXT NOT NULL, account TEXT NOT NULL, machine TEXT NOT NULL, chat TEXT NOT NULL,
@@ -205,6 +206,7 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("mail_at", "INTEGER"),
     ("revive", "TEXT"),
     ("objective", "TEXT"),
+    ("session_key", "TEXT"),
     ("remote", "TEXT"),
     ("auth", "TEXT"),
     ("incarnation", "TEXT"),
@@ -380,6 +382,28 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
     )
     .await?;
     add_columns(store, "endpoints", ENDPOINT_COLUMNS, &endpoints).await?;
+    if !endpoints.contains("session_key") {
+        for row in store.all(
+            "SELECT id,process FROM endpoints WHERE kind = 'agent' AND remote IS NULL
+             AND substr(handle,1,6) != '_gone_' AND substr(handle,1,5) != 'gone:'
+             AND process IS NOT NULL AND (session IS NULL OR substr(session,1,4) != 'sub:')
+             AND (session IS NOT NULL OR token_hash IS NOT NULL OR (parent_ep IS NULL AND hook_ended IS NULL))",
+            &[],
+        ).await? {
+            if crate::claims::process_key(text(&row, "process")?, true) {
+                store.all(
+                    "UPDATE endpoints SET session_key = COALESCE(session,process) WHERE id = ?",
+                    &[value(text(&row, "id")?)],
+                ).await?;
+            }
+        }
+    }
+    store.all(
+        "DELETE FROM aliases WHERE NOT EXISTS (SELECT 1 FROM endpoints e WHERE e.id = aliases.endpoint
+         AND e.remote IS NULL AND e.kind = 'agent' AND substr(e.handle,1,6) != '_gone_' AND substr(e.handle,1,5) != 'gone:')
+         OR EXISTS (SELECT 1 FROM endpoints e WHERE e.handle = aliases.handle)",
+        &[],
+    ).await?;
     add_columns(
         store,
         "admins",
@@ -437,6 +461,7 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
         "CREATE INDEX IF NOT EXISTS endpoints_process ON endpoints (process)",
         "CREATE INDEX IF NOT EXISTS endpoints_parent ON endpoints (parent_ep)",
         "CREATE INDEX IF NOT EXISTS endpoints_session ON endpoints (session)",
+        "CREATE INDEX IF NOT EXISTS endpoints_session_key ON endpoints (session_key)",
         "CREATE INDEX IF NOT EXISTS endpoints_seen ON endpoints (COALESCE(last_seen, created_at))",
         "CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL",
     ] {
