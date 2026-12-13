@@ -5,6 +5,11 @@ fn pair_key(a: &str, b: &str) -> String {
     ids.sort();
     format!("pause:pair:{}", crate::hash(&json!(ids).to_string()))
 }
+fn pair_rates(limits: &crate::http::Limits) -> bool {
+    ["pairBurst", "pairPerMinute", "pairPerHour"]
+        .iter()
+        .any(|key| limits.cap(key).is_some())
+}
 /// where a tree's recent publishes are kept, beside its pause
 fn published_key(tree: &str) -> String {
     tree.replacen("pause:tree:", "published:tree:", 1)
@@ -18,6 +23,13 @@ fn tree_key(e: &Endpoint) -> String {
             fields(e)["tree"].as_str().unwrap_or(&e.id)
         ))
     )
+}
+/// Each publish counts once, including a publish with no agent subscribers.
+fn with_publishes(count: usize, published: &[(i64, usize)], since: i64) -> usize {
+    let recent = published.iter().filter(|(at, _)| *at > since);
+    let publishes = recent.clone().count();
+    let fanned: usize = recent.map(|(_, n)| n).sum();
+    count.saturating_sub(fanned) + publishes
 }
 impl AccountHub {
     async fn paused(&self, key: &str, now: i64) -> Result<Option<i64>> {
@@ -78,14 +90,7 @@ impl AccountHub {
         } else {
             false
         };
-        let rate_keys = [
-            "pairBurst",
-            "pairPerMinute",
-            "pairPerHour",
-            "treePerMinute",
-            "treePerHour",
-        ];
-        let all = if rate_keys.iter().any(|key| self.limits.cap(key).is_some()) {
+        let all = if pair_rates(&self.limits) {
             self.store
                 .pairs(&self.account_id, None, None, now - 3600000, false)
                 .await?
@@ -150,8 +155,7 @@ impl AccountHub {
         let sends = recipients.iter().filter(|e| e.kind != "human").count();
         self.tree_guard(sender, sends, &all, now).await
     }
-    /// The tree checks of a send from `sender` counting `sends` messages: a paused tree, and the tree rates over `all`, the last hour's
-    /// pair events, where a publish counts once whatever its subscribers.
+    /// Check the tree pause and rates. `all` is the account's last hour of pairs when already read, else empty.
     pub(super) async fn tree_guard(
         &mut self,
         sender: &Endpoint,
@@ -169,49 +173,35 @@ impl AccountHub {
                     retry: Some(retry),
                 });
             }
-            if self.limits.cap("treePerMinute").is_none()
-                && self.limits.cap("treePerHour").is_none()
-            {
+            let minute_limit = self.limits.cap("treePerMinute");
+            let hour_limit = self.limits.cap("treePerHour");
+            let Some(limit) = minute_limit.into_iter().chain(hour_limit).min() else {
                 return Ok(());
-            }
-            let rows = self.endpoints().await?;
+            };
             let root = fields(sender)["tree"]
                 .as_str()
                 .unwrap_or(&sender.handle)
                 .to_owned();
-            let members: Vec<_> = rows
-                .iter()
-                .filter(|e| {
-                    e.machine == sender.machine
-                        && fields(e)["tree"].as_str().unwrap_or(&e.handle) == root
-                })
-                .map(|e| e.id.as_str())
-                .collect();
-            for (rate_key, seconds) in [("treePerMinute", 60), ("treePerHour", 3600)] {
-                let Some(limit) = self.limits.cap(rate_key) else {
-                    continue;
-                };
-                let published: Vec<(i64, usize)> = self
-                    .store
-                    .state(&self.account_id, &published_key(&key))
-                    .await?
-                    .and_then(|v| serde_json::from_str(&v).ok())
-                    .unwrap_or_default();
-                let since = now - seconds * 1000;
-                let recent = published.iter().filter(|(at, _)| *at > since);
-                let publishes = recent.clone().count();
-                let fanned: usize = recent.map(|(_, n)| n).sum();
-                let count = all
-                    .iter()
-                    .filter(|p| {
-                        p.at > since
-                            && members.contains(&p.from_ep.as_str())
-                            && rows.iter().any(|e| e.id == p.to_ep && e.kind != "human")
-                    })
-                    .count()
-                    .saturating_sub(fanned)
-                    + publishes;
-                if (count + sends) as u64 > limit {
+            let published: Vec<(i64, usize)> = self
+                .store
+                .state(&self.account_id, &published_key(&key))
+                .await?
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or_default();
+            // Skip the tree query when even the entire account fits.
+            if !all.is_empty() && (all.len() + published.len() + sends) as u64 <= limit {
+                return Ok(());
+            }
+            let (minute, hour) = self
+                .store
+                .tree_counts(&self.account_id, &sender.machine, &root, now, Some(GONE))
+                .await?;
+            for (cap, pairs, since) in [
+                (minute_limit, minute, now - 60_000),
+                (hour_limit, hour, now - 3_600_000),
+            ] {
+                let count = with_publishes(pairs, &published, since);
+                if cap.is_some_and(|limit| (count + sends) as u64 > limit) {
                     let pause = self.limits.duration("treePauseS", 600);
                     let change = HubWrite {
                         states: vec![(
@@ -225,10 +215,11 @@ impl AccountHub {
                         )],
                         ..HubWrite::default()
                     };
-                    let root = rows
-                        .iter()
-                        .find(|e| e.machine == sender.machine && e.handle == root)
-                        .cloned();
+                    let root = self
+                        .endpoints()
+                        .await?
+                        .into_iter()
+                        .find(|e| e.machine == sender.machine && e.handle == root);
                     self.post_notice(root.as_ref(), true, &format!("relay paused this tree for {} minutes because it sent too many messages. Messages to the human still pass.", pause as f64 / 60.0), change).await?;
                     return Err(Error {
                         details: None,
@@ -576,8 +567,11 @@ pub(super) async fn obj_refusal(
         );
     }
     let since = now - 3_600_000;
-    let mut all = store.pairs(account_id, None, None, since, false).await?;
-    all.extend(reserved.iter().filter(|p| p.at > since).cloned());
+    let mut all = Vec::new();
+    if pair_rates(limits) {
+        all = store.pairs(account_id, None, None, since, false).await?;
+        all.extend(reserved.iter().filter(|p| p.at > since).cloned());
+    }
     let after = |first: Option<i64>, window: i64| {
         (first.unwrap_or(now) + window * 1000 - now + 999)
             .div_euclid(1000)
@@ -658,35 +652,40 @@ pub(super) async fn obj_refusal(
     if per_minute.is_none() && per_hour.is_none() {
         return Ok(None);
     }
-    let members: Vec<&str> = rows
-        .iter()
-        .filter(|r| {
-            r.machine == sender.machine && fields(r)["tree"].as_str().unwrap_or(&r.handle) == tree
-        })
-        .map(|r| r.id.as_str())
-        .collect();
+    let (minute, hour) = store
+        .tree_counts(account_id, &sender.machine, &tree, now, None)
+        .await?;
     let published: Vec<(i64, usize)> = store
         .state(account_id, &published_key(&key))
         .await?
         .and_then(|v| serde_json::from_str(&v).ok())
         .unwrap_or_default();
-    let count = |window: i64| {
-        let since = now - window * 1000;
-        let recent = published.iter().filter(|(at, _)| *at > since);
-        let publishes = recent.clone().count();
-        let fanned: usize = recent.map(|(_, n)| n).sum();
-        all.iter()
+    // Staged requests have no routed event yet.
+    let count = |pairs: usize, since: i64| {
+        let pending = reserved
+            .iter()
             .filter(|p| {
                 p.at > since
-                    && members.contains(&p.from_ep.as_str())
+                    && rows.iter().any(|r| {
+                        r.id == p.from_ep
+                            && r.machine == sender.machine
+                            && fields(r)["tree"].as_str().unwrap_or(&r.handle) == tree
+                    })
                     && rows.iter().any(|r| r.id == p.to_ep && r.kind != "human")
             })
-            .count()
-            .saturating_sub(fanned)
-            + publishes
+            .count();
+        with_publishes(pairs + pending, &published, since)
     };
-    let minute = if per_minute.is_some() { count(60) } else { 0 };
-    let hour = if per_hour.is_some() { count(3600) } else { 0 };
+    let minute = if per_minute.is_some() {
+        count(minute, now - 60_000)
+    } else {
+        0
+    };
+    let hour = if per_hour.is_some() {
+        count(hour, since)
+    } else {
+        0
+    };
     let over = |n: usize, cap: Option<u64>| cap.is_some_and(|cap| (n + 1) as u64 > cap);
     if !over(minute, per_minute) && !over(hour, per_hour) {
         return Ok(None);

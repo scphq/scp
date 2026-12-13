@@ -143,6 +143,36 @@ fn delivery(r: &DataRow) -> Result<Delivery> {
         state: r.text("state")?,
     })
 }
+fn sender_tree(sqlite: bool) -> &'static str {
+    if sqlite {
+        "s.machine || '/' || COALESCE(json_extract(s.fields,'$.tree'),s.handle)"
+    } else {
+        "s.machine || '/' || COALESCE(s.fields::json->>'tree',s.handle)"
+    }
+}
+/// Snapshot both ends in the same statement for single sends and fan-out.
+fn insert_pairs(sqlite: bool, local: bool, batch: bool) -> String {
+    let input = match (sqlite, batch) {
+        (_, false) => "VALUES($1,$2,$3,$4)",
+        (true, true) => {
+            "SELECT $1,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each($2)"
+        }
+        (false, true) => {
+            "SELECT $1,x->>0,x->>1,(x->>2)::bigint FROM jsonb_array_elements(CAST($2 AS jsonb)) AS t(x)"
+        }
+    };
+    if local {
+        return format!("INSERT INTO local_events(account_id,from_ep,to_ep,at) {input}");
+    }
+    let tree = sender_tree(sqlite);
+    format!(
+        "WITH p(account_id,from_ep,to_ep,at) AS ({input})
+         INSERT INTO pair_events(account_id,from_ep,to_ep,at,from_tree,to_kind)
+         SELECT p.account_id,p.from_ep,p.to_ep,p.at,{tree},t.kind FROM p
+         LEFT JOIN endpoints s ON s.account_id=p.account_id AND s.id=p.from_ep
+         LEFT JOIN endpoints t ON t.account_id=p.account_id AND t.id=p.to_ep"
+    )
+}
 fn topic_row(r: &DataRow) -> Result<TopicRecord> {
     Ok(TopicRecord {
         id: r.text("id")?,
@@ -302,6 +332,10 @@ impl Database {
                     "0008_topics",
                     include_str!("../migrations/sqlite/0008_topics.sql"),
                 ),
+                (
+                    "0009_pair_tree",
+                    include_str!("../migrations/sqlite/0009_pair_tree.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -335,6 +369,10 @@ impl Database {
                 (
                     "0008_topics",
                     include_str!("../migrations/postgres/0008_topics.sql"),
+                ),
+                (
+                    "0009_pair_tree",
+                    include_str!("../migrations/postgres/0009_pair_tree.sql"),
                 ),
             ],
         };
@@ -712,35 +750,22 @@ impl Transaction {
                 .filter(|(_, l)| *l == local)
                 .map(|(e, _)| e)
                 .collect();
-            let table = if local { "local_events" } else { "pair_events" };
-            if events.len() < 2 {
-                for e in events {
-                    self.execute(
-                        &format!(
-                            "INSERT INTO {table}(account_id,from_ep,to_ep,at) VALUES($1,$2,$3,$4)"
-                        ),
-                        args![a, &e.from_ep, &e.to_ep, e.at],
-                    )
-                    .await?;
-                }
+            if events.is_empty() {
                 continue;
             }
-            let list = serde_json::to_string(
-                &events
-                    .iter()
-                    .map(|e| serde_json::json!([e.from_ep, e.to_ep, e.at]))
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|e| StoreError::Backend(e.to_string()))?;
-            let sql = match self {
-                Self::Sqlite(_) => format!(
-                    "INSERT INTO {table}(account_id,from_ep,to_ep,at) SELECT $1,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each($2)"
-                ),
-                Self::Postgres(_) => format!(
-                    "INSERT INTO {table}(account_id,from_ep,to_ep,at) SELECT $1,x->>0,x->>1,(x->>2)::bigint FROM jsonb_array_elements(CAST($2 AS jsonb)) AS t(x)"
-                ),
+            let sql = insert_pairs(matches!(self, Self::Sqlite(_)), local, events.len() > 1);
+            let args = if let [e] = events.as_slice() {
+                args![a, &e.from_ep, &e.to_ep, e.at]
+            } else {
+                let list = json(
+                    &events
+                        .iter()
+                        .map(|e| (&e.from_ep, &e.to_ep, e.at))
+                        .collect::<Vec<_>>(),
+                )?;
+                args![a, &list]
             };
-            self.execute(&sql, args![a, &list]).await?;
+            self.execute(&sql, args).await?;
         }
         self.topic_write(a, changes.topics, changes.remove_topics)
             .await?;
@@ -1941,12 +1966,9 @@ impl<T: Backend> RelayStore for T {
         Ok(())
     }
     async fn append_pair(&self, a: &str, e: PairEvent, local: bool) -> Result<()> {
-        let table = if local { "local_events" } else { "pair_events" };
+        let sql = insert_pairs(matches!(self.db(), Database::Sqlite(_)), local, false);
         self.db()
-            .execute(
-                &format!("INSERT INTO {table}(account_id,from_ep,to_ep,at) VALUES($1,$2,$3,$4)"),
-                args![a, &e.from_ep, &e.to_ep, e.at],
-            )
+            .execute(&sql, args![a, &e.from_ep, &e.to_ep, e.at])
             .await?;
         Ok(())
     }
@@ -1960,6 +1982,38 @@ impl<T: Backend> RelayStore for T {
     ) -> Result<Vec<PairEvent>> {
         let table = if local { "local_events" } else { "pair_events" };
         self.db().rows(&format!("SELECT from_ep,to_ep,at FROM {table} WHERE account_id=$1 AND at>=$2 AND ($3 IS NULL OR from_ep=$3) AND ($4 IS NULL OR to_ep=$4) ORDER BY at,from_ep,to_ep"),args![a,since,&f.map(str::to_owned),&to.map(str::to_owned)]).await?.iter().map(|r|Ok(PairEvent{from_ep:r.text("from_ep")?,to_ep:r.text("to_ep")?,at:r.int("at")?})).collect()
+    }
+    async fn tree_counts(
+        &self,
+        a: &str,
+        machine: &str,
+        root: &str,
+        now: i64,
+        retired_prefix: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        let tree = sender_tree(matches!(self.db(), Database::Sqlite(_)));
+        let sql = format!(
+            "SELECT COUNT(*) FILTER (WHERE p.at>$1) AS minute_count,COUNT(*) AS hour_count
+             FROM pair_events p
+             LEFT JOIN endpoints s ON p.from_tree IS NULL AND s.account_id=p.account_id AND s.id=p.from_ep
+             LEFT JOIN endpoints t ON p.to_kind IS NULL AND t.account_id=p.account_id AND t.id=p.to_ep
+             WHERE p.account_id=$2 AND p.at>$3 AND COALESCE(p.from_tree,{tree})=$4
+             AND COALESCE(p.to_kind,t.kind)<>'human'
+             AND (p.to_kind IS NOT NULL OR $5 IS NULL OR t.machine<>'' OR substr(t.handle,1,length($5))<>$5)"
+        );
+        let args = args![
+            now - 60_000,
+            a,
+            now - 3_600_000,
+            &format!("{machine}/{root}"),
+            &retired_prefix.map(str::to_owned),
+        ];
+        let rows = self.db().rows(&sql, args).await?;
+        let row = rows.first().ok_or(StoreError::NotFound)?;
+        Ok((
+            row.int("minute_count")? as usize,
+            row.int("hour_count")? as usize,
+        ))
     }
     async fn append_event(&self, a: &str, log: EventLog, e: Event) -> Result<i64> {
         valid(&e.detail)?;

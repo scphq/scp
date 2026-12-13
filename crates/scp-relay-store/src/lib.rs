@@ -763,6 +763,17 @@ pub trait RelayStore: Send + Sync + 'static {
         since: i64,
         local: bool,
     ) -> Result<Vec<PairEvent>>;
+    /// Routed deliveries to non-humans in the last minute and hour, by the sender's
+    /// machine and tree at send time. Older events use current membership, excluding
+    /// retired recipients when the caller's endpoint list omits that handle prefix.
+    async fn tree_counts(
+        &self,
+        account_id: &str,
+        machine: &str,
+        root: &str,
+        now: i64,
+        retired_prefix: Option<&str>,
+    ) -> Result<(usize, usize)>;
     /// Append activity/audit, ignoring input id and returning a monotonic id.
     async fn append_event(&self, account_id: &str, log: EventLog, event: Event) -> Result<i64>;
     /// Whether the account turned its relay judge on; off when never set.

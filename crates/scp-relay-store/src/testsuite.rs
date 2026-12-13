@@ -758,6 +758,7 @@ pub async fn run_suite(s: Arc<dyn RelayStore>) {
     drop_unread_suite(s.clone()).await;
     require_suite(s.clone()).await;
     hub_suite(s.clone()).await;
+    tree_suite(s.clone()).await;
     limits_suite(s.clone()).await;
     judge_suite(s.clone()).await;
 }
@@ -998,6 +999,73 @@ async fn reply_suite(s: Arc<dyn RelayStore>) {
         Some(d)
     );
 }
+async fn tree_suite(s: Arc<dyn RelayStore>) {
+    let a = "trees";
+    s.create_account(Account {
+        id: a.into(),
+        handle: a.into(),
+        created_at: 0,
+    })
+    .await
+    .unwrap();
+    let endpoint = |id: &str, kind: &str| Endpoint {
+        id: id.into(),
+        machine: "desk".into(),
+        handle: id.into(),
+        kind: kind.into(),
+        token_hash: None,
+        last_seen: None,
+        created_at: 0,
+        fields: "{}".into(),
+    };
+    let mut sender = endpoint("sender", "agent");
+    sender.fields = r#"{"tree":"root"}"#.into();
+    let pair = |to: &str| PairEvent {
+        from_ep: "sender".into(),
+        to_ep: to.into(),
+        at: 100,
+    };
+    s.hub_write(
+        a,
+        HubWrite {
+            endpoints: vec![
+                sender.clone(),
+                endpoint("target", "agent"),
+                endpoint("me", "human"),
+            ],
+            pairs: vec![
+                (pair("target"), false),
+                (pair("me"), false),
+                (pair("target"), true),
+            ],
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    sender.fields = "{}".into();
+    s.put_endpoint(a, sender).await.unwrap();
+    for (id, machine, root, expected) in [
+        (a, "desk", "root", (1, 1)),
+        (a, "desk", "sender", (0, 0)),
+        (a, "other", "root", (0, 0)),
+        ("b", "desk", "root", (0, 0)),
+    ] {
+        let counts = s.tree_counts(id, machine, root, 100, None).await.unwrap();
+        assert_eq!(counts, expected, "{id}/{machine}/{root}");
+    }
+
+    s.append_pair(a, pair("target"), false).await.unwrap();
+    s.remove_endpoint(a, "sender").await.unwrap();
+    s.remove_endpoint(a, "target").await.unwrap();
+    for root in ["root", "sender"] {
+        for (now, counts) in [(60_099, (1, 1)), (60_100, (0, 1)), (3_600_100, (0, 0))] {
+            let actual = s.tree_counts(a, "desk", root, now, None).await.unwrap();
+            assert_eq!(actual, counts, "{root} at {now}");
+        }
+    }
+}
+
 async fn hub_suite(s: Arc<dyn RelayStore>) {
     s.create_account(Account {
         id: "hub".into(),
@@ -2458,13 +2526,14 @@ mod tests {
             let credential = credential("legacy","legacy","legacy");
             let mut code = device("legacy"); code.state=DeviceState::Redeemed; code.account_id=Some("legacy".into()); code.member_id=Some("legacy".into()); code.credential_id=Some("legacy".into()); code.last_poll_at=Some(42);
             sqlx::query("INSERT INTO accounts(id,handle,created_at,payload) VALUES('legacy','legacy',7,$1)").bind(serde_json::to_string(&account).unwrap()).execute($pool).await.unwrap();
+            sqlx::query("INSERT INTO pair_events(account_id,from_ep,to_ep,at) VALUES('legacy','old','peer',10)").execute($pool).await.unwrap();
             sqlx::query("INSERT INTO members(id,account_id,name,created_at,payload) VALUES('legacy','legacy','legacy',8,$1)").bind(serde_json::to_string(&member).unwrap()).execute($pool).await.unwrap();
             sqlx::query("INSERT INTO credentials(id,account_id,member_id,kind,name,secret_hash,created_at,payload) VALUES('legacy','legacy','legacy','token','legacy','legacy',10,$1)").bind(serde_json::to_string(&credential).unwrap()).execute($pool).await.unwrap();
             sqlx::query("INSERT INTO device_codes(device_code_hash,user_code,expires_at,payload) VALUES('legacy','legacy',900000,$1)").bind(serde_json::to_string(&code).unwrap()).execute($pool).await.unwrap();
         }};
     }
     macro_rules! check_upgrade {
-        ($pool:expr) => {{
+        ($pool:expr, $s:expr) => {{
             assert_eq!(
                 sqlx::query_scalar::<_, String>("SELECT role FROM members WHERE id='legacy'")
                     .fetch_one($pool)
@@ -2502,9 +2571,62 @@ mod tests {
                     .fetch_one($pool)
                     .await
                     .unwrap(),
-                8
+                9
             );
-            for table in ["device_codes", "credentials", "members", "accounts"] {
+            sqlx::query(
+                "INSERT INTO pair_events(account_id,from_ep,to_ep,at) VALUES('legacy','old','peer',20)",
+            )
+            .execute($pool)
+            .await
+            .unwrap();
+            let mut old = Endpoint {
+                id: "old".into(),
+                machine: "desk".into(),
+                handle: "old".into(),
+                kind: "agent".into(),
+                token_hash: None,
+                last_seen: None,
+                created_at: 0,
+                fields: "{}".into(),
+            };
+            let mut peer = Endpoint {
+                id: "peer".into(),
+                handle: "peer".into(),
+                ..old.clone()
+            };
+            $s.put_endpoint("legacy", peer.clone()).await.unwrap();
+            $s.put_endpoint("legacy", old.clone()).await.unwrap();
+            assert_eq!(
+                $s.tree_counts("legacy", "desk", "old", 20, None)
+                    .await
+                    .unwrap(),
+                (2, 2)
+            );
+            old.fields = r#"{"tree":"new"}"#.into();
+            $s.put_endpoint("legacy", old).await.unwrap();
+            peer.machine.clear();
+            peer.handle = "_gone_peer".into();
+            $s.put_endpoint("legacy", peer).await.unwrap();
+            assert_eq!(
+                $s.tree_counts("legacy", "desk", "new", 20, Some("_gone_"))
+                    .await
+                    .unwrap(),
+                (0, 0)
+            );
+            assert_eq!(
+                $s.tree_counts("legacy", "desk", "new", 3_600_010, None)
+                    .await
+                    .unwrap(),
+                (0, 1)
+            );
+            for table in [
+                "pair_events",
+                "endpoints",
+                "device_codes",
+                "credentials",
+                "members",
+                "accounts",
+            ] {
                 sqlx::query(&format!("DELETE FROM {table}"))
                     .execute($pool)
                     .await
@@ -2792,7 +2914,7 @@ mod tests {
                 .unwrap();
             seed_legacy!(&pool, include_str!("../migrations/sqlite/0001_init.sql"));
             let s = Arc::new(SqliteStore::connect(&url).await.unwrap());
-            check_upgrade!(&pool);
+            check_upgrade!(&pool, s);
             run_suite(s).await;
             pool.close().await;
         }
@@ -2836,7 +2958,7 @@ mod tests {
                 .unwrap();
             seed_legacy!(&pool, include_str!("../migrations/postgres/0001_init.sql"));
             let s = Arc::new(PostgresStore::connect(&test_url).await.unwrap());
-            check_upgrade!(&pool);
+            check_upgrade!(&pool, s);
             run_suite(s).await;
             pool.close().await;
             let reconnected = PostgresStore::connect(&test_url).await.unwrap();
