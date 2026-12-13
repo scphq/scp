@@ -11,6 +11,9 @@ use std::time::Duration;
 
 const TOKEN: &str = "123456:SECRETsecret_-9";
 const SECRET: &str = "SECRETsecret_-9";
+/// where every run posts unless a test names its own server: the discard port of this machine, never Telegram
+const NOWHERE: &str = "http://127.0.0.1:9";
+const TEXT: &str = "A decision has waited 7 min on mini\nFrom: local/worker\n\nShip it?\n\nOptions:\n- [yes] Ship\n- [no] Hold\n\nAnswer it at the computer; a reply here does not reach it.";
 
 struct Temp(PathBuf);
 
@@ -26,10 +29,11 @@ impl Temp {
         Self(path)
     }
 
-    /// `swarm notify-telegram` with only these variables, the event on stdin
+    /// `swarm notify-telegram` with only these variables over a loopback API URL, the event on stdin
     fn run(&self, vars: &[(&str, &str)]) -> Output {
         let event = json!({
-            "scp": 1, "event": "decision", "id": "msg_1", "from": "local/worker", "title": "Ship it?", "body": "Ship it?\n\nOptions: ...",
+            "scp": 1, "event": "decision", "id": "msg_1", "from": "local/worker", "title": "Ship it?",
+            "body": "Ship it?\n\nthe release notes are ready\n\nOptions:\n- [yes] Ship\n- [no] Hold",
             "options": [{"id": "yes", "label": "Ship"}, {"id": "no", "label": "Hold"}], "created_at": "2026-12-13T10:00:00.000Z",
             "age_s": 420, "machine": "mini",
         });
@@ -39,6 +43,7 @@ impl Temp {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.0)
             .env("SCP_DIR", self.0.join("r"))
+            .env("SCP_TELEGRAM_API_URL", NOWHERE)
             .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -49,10 +54,15 @@ impl Temp {
         child.wait_with_output().unwrap()
     }
 
-    fn config(&self, mode: u32, value: Value) -> String {
+    fn path(&self) -> PathBuf {
         let dir = self.0.join(".config/scp");
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("telegram.json");
+        dir.join("telegram.json")
+    }
+
+    fn config(&self, mode: u32, value: Value) -> String {
+        let path = self.path();
+        let _ = fs::remove_file(&path);
         fs::write(&path, value.to_string()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         path.to_string_lossy().into_owned()
@@ -65,35 +75,49 @@ impl Drop for Temp {
     }
 }
 
-/// a server that answers one request with `status` and `reply`, and hands back the request line and body it got
+/// a server on loopback that answers every request with `status` and `reply`, and hands back the request line and body of each
 fn fake(status: u16, reply: String) -> (String, mpsc::Receiver<(String, String)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let (tx, got) = mpsc::channel();
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let mut length = 0;
-        loop {
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            if header == "\r\n" {
-                break;
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
             }
-            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            if tx
+                .send((line.trim_end().to_owned(), String::from_utf8(body).unwrap()))
+                .is_err()
+            {
+                return;
             }
         }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
-        let mut stream = stream;
-        write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
-        tx.send((line.trim_end().to_owned(), String::from_utf8(body).unwrap()))
-            .unwrap();
     });
     (url, got)
+}
+
+fn none_sent(got: &mpsc::Receiver<(String, String)>) {
+    assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
 }
 
 fn text(output: &Output) -> String {
@@ -104,13 +128,17 @@ fn text(output: &Output) -> String {
     )
 }
 
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn hides_the_token(output: &Output) {
     let all = text(output);
-    assert!(!all.contains(SECRET), "{all}");
+    assert!(!all.contains(SECRET) && !all.contains("123456"), "{all}");
 }
 
 #[test]
-fn posts_one_plain_message_to_send_message() {
+fn posts_one_plain_message_without_the_context_or_a_link_preview() {
     let temp = Temp::new();
     let (url, got) = fake(200, r#"{"ok":true,"result":{}}"#.into());
     let output = temp.run(&[
@@ -123,36 +151,80 @@ fn posts_one_plain_message_to_send_message() {
     let (line, body) = got.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(line, format!("POST /bot{TOKEN}/sendMessage HTTP/1.1"));
     let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["chat_id"], "-100123");
+    assert_eq!(
+        body,
+        json!({"chat_id": "-100123", "text": TEXT, "link_preview_options": {"is_disabled": true}})
+    );
+    none_sent(&got);
+}
+
+#[test]
+fn details_false_sends_no_agent_text() {
+    let temp = Temp::new();
+    temp.config(
+        0o600,
+        json!({"bot_token": TOKEN, "chat_id": 42, "details": false}),
+    );
+    let (url, got) = fake(200, r#"{"ok":true}"#.into());
+    let output = temp.run(&[("SCP_TELEGRAM_API_URL", &url)]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let (_, body) = got.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["chat_id"], "42");
     assert_eq!(
         body["text"],
-        "A decision has waited 7 min on mini\nFrom: local/worker\n\nShip it?\n\nOptions:\n- [yes] Ship\n- [no] Hold\n\nAnswer it at the computer; a reply here does not reach it."
+        "A decision has waited 7 min on mini\nFrom: local/worker\n\nAnswer it at the computer; a reply here does not reach it."
     );
-    assert_eq!(body.as_object().unwrap().len(), 2);
-}
-
-#[test]
-fn a_refusal_fails_with_the_status_and_description_and_no_token() {
-    let temp = Temp::new();
-    let (url, _got) = fake(
-        401,
-        json!({"ok": false, "error_code": 401, "description": format!("Unauthorized: {TOKEN} or {SECRET}")}).to_string(),
+    temp.config(
+        0o600,
+        json!({"bot_token": TOKEN, "chat_id": 42, "details": "no"}),
     );
-    let output = temp.run(&[
-        ("SCP_TELEGRAM_API_URL", &url),
-        ("SCP_TELEGRAM_BOT_TOKEN", TOKEN),
-        ("SCP_TELEGRAM_CHAT_ID", "42"),
-    ]);
+    let output = temp.run(&[("SCP_TELEGRAM_API_URL", &url)]);
     assert_ne!(output.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "swarm: Telegram refused the message (HTTP 401): Unauthorized: <token> or <token>\n"
-    );
-    hides_the_token(&output);
+    assert!(stderr(&output).contains("details in "), "{}", text(&output));
+    none_sent(&got);
 }
 
 #[test]
-fn an_unreachable_api_fails_without_the_token() {
+fn a_refusal_or_an_answer_without_ok_fails_with_its_status_and_no_token() {
+    for (status, reply, said) in [
+        (
+            401,
+            json!({"ok": false, "error_code": 401, "description": format!("Unauthorized: {TOKEN} or {SECRET}")}).to_string(),
+            "swarm: Telegram refused the message (HTTP 401): Unauthorized: <token> or <token>\n".to_owned(),
+        ),
+        (
+            200,
+            json!({"ok": false, "description": "nope"}).to_string(),
+            "swarm: Telegram refused the message (HTTP 200): nope\n".to_owned(),
+        ),
+        (
+            200,
+            "<html>captive portal</html>".to_owned(),
+            "swarm: Telegram refused the message (HTTP 200)\n".to_owned(),
+        ),
+        (
+            400,
+            json!({"ok": false, "description": format!("{}{TOKEN} trailing", "x".repeat(195))}).to_string(),
+            format!("swarm: Telegram refused the message (HTTP 400): {}<toke\n", "x".repeat(195)),
+        ),
+    ] {
+        let temp = Temp::new();
+        let (url, got) = fake(status, reply);
+        let output = temp.run(&[
+            ("SCP_TELEGRAM_API_URL", &url),
+            ("SCP_TELEGRAM_BOT_TOKEN", TOKEN),
+            ("SCP_TELEGRAM_CHAT_ID", "42"),
+        ]);
+        assert_ne!(output.status.code(), Some(0));
+        assert_eq!(stderr(&output), said);
+        hides_the_token(&output);
+        got.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[test]
+fn an_unreachable_or_refused_api_url_sends_nothing_and_shows_no_token() {
     let temp = Temp::new();
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
@@ -164,12 +236,12 @@ fn an_unreachable_api_fails_without_the_token() {
     ]);
     assert_ne!(output.status.code(), Some(0));
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .starts_with(&format!("swarm: could not reach Telegram at {url}: ")),
+        stderr(&output).starts_with(&format!("swarm: could not reach Telegram at {url}: ")),
         "{}",
         text(&output)
     );
     hides_the_token(&output);
+    let (url, got) = fake(200, r#"{"ok":true}"#.into());
     let malformed = temp.run(&[
         ("SCP_TELEGRAM_API_URL", &url),
         ("SCP_TELEGRAM_BOT_TOKEN", "123456:SECRET/secret"),
@@ -184,32 +256,69 @@ fn an_unreachable_api_fails_without_the_token() {
         ("SCP_TELEGRAM_CHAT_ID", "42"),
     ]);
     assert!(text(&plain).contains("SCP_TELEGRAM_API_URL must be an absolute https URL"));
+    none_sent(&got);
 }
 
 #[test]
-fn the_config_file_is_read_only_when_its_owner_alone_may() {
+fn telegram_json_is_read_only_as_a_regular_private_file_of_its_owner() {
     let temp = Temp::new();
-    let none = temp.run(&[]);
+    let (url, got) = fake(200, r#"{"ok":true}"#.into());
+    let api = [("SCP_TELEGRAM_API_URL", url.as_str())];
+    let none = temp.run(&api);
     assert_ne!(none.status.code(), Some(0));
     assert!(text(&none).contains("no Telegram credentials"));
-    let path = temp.config(0o644, json!({"bot_token": TOKEN, "chat_id": -100123}));
-    let open = temp.run(&[]);
-    assert_ne!(open.status.code(), Some(0));
+    let settings = json!({"bot_token": TOKEN, "chat_id": -100123});
+
+    let path = temp.config(0o644, settings.clone());
+    let open = temp.run(&api);
     assert_eq!(
-        String::from_utf8_lossy(&open.stderr),
+        stderr(&open),
         format!(
             "swarm: {path} is open to group or others (mode 644), so it is not read: run chmod 600 {path}\n"
         )
     );
     hides_the_token(&open);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let (url, got) = fake(200, r#"{"ok":true}"#.into());
-    let output = temp.run(&[("SCP_TELEGRAM_API_URL", &url)]);
+    temp.config(0o620, settings.clone());
+    assert!(stderr(&temp.run(&api)).contains("(mode 620)"));
+
+    let elsewhere = temp.0.join("elsewhere.json");
+    fs::write(&elsewhere, settings.to_string()).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(temp.path()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, temp.path()).unwrap();
+    let linked = temp.run(&api);
+    assert_eq!(
+        stderr(&linked),
+        format!(
+            "swarm: {path} is a symbolic link, so it is not read: make it a regular file of your own with chmod 600\n"
+        )
+    );
+
+    fs::remove_file(temp.path()).unwrap();
+    let fifo = std::ffi::CString::new(path.clone()).unwrap();
+    // SAFETY: a valid NUL-terminated path
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let pipe = temp.run(&api);
+    assert!(
+        stderr(&pipe).contains("is not a regular file, so it is not read"),
+        "{}",
+        text(&pipe)
+    );
+    fs::remove_file(temp.path()).unwrap();
+    fs::create_dir(temp.path()).unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stderr(&temp.run(&api)).contains("is not a regular file"));
+    fs::remove_dir(temp.path()).unwrap();
+    none_sent(&got);
+
+    temp.config(0o600, settings);
+    let output = temp.run(&api);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let (line, body) = got.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(line, format!("POST /bot{TOKEN}/sendMessage HTTP/1.1"));
+    let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["chat_id"],
-        "-100123"
+        (&body["chat_id"], &body["text"]),
+        (&json!("-100123"), &json!(TEXT))
     );
 }
