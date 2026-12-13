@@ -95,6 +95,7 @@ import { one, type Sql, type SqlValue } from "./sql"
 import { utf8Bytes } from "./utf8"
 import { isTopicAddress, narrowsAccess, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
 import type { ObjCaller, ObjEvent, ObjLimits, ObjPrincipalView } from "./obj-types"
+import { objParts } from "./obj-provider"
 import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
 
 const GENERIC_SQL = `harness IN (${[...GENERIC_HARNESSES].map((h) => `'${h}'`).join(", ")})`
@@ -491,7 +492,10 @@ function linkPending(text: string | null): LinkPending | undefined {
   }
 }
 
+type AdminScope = { scope_kind: string; scope: string; scope_id: string | null }
+
 interface PassMemo {
+  admins?: Map<string, AdminScope[]>
   listed?: EndpointRow[]
   via?: Map<string, ViaRecord[]>
   members?: Map<string, string[]>
@@ -890,6 +894,7 @@ export class RelayCore {
     const failing = options.hostWriteFails
     this.tx = (fn) => {
       const marks = this.objOutMarks()
+      const revision = this.objIdentityRevision
       try {
         if (!failing) return tx(fn)
         return tx(() => {
@@ -899,6 +904,7 @@ export class RelayCore {
         })
       } catch (error) {
         if (this.passMemo) this.passMemo = newPassMemo()
+        this.objIdentityRevision = revision
         this.objOutRollback(marks)
         throw error
       }
@@ -929,14 +935,18 @@ export class RelayCore {
   relabelMachine(): number {
     const machine = this.namedMachine
     if (machine === null) return 0
-    let changed = 0
-    for (const row of this.sql.all<EndpointRow>(`SELECT * FROM endpoints WHERE kind = 'agent' AND labels LIKE '%"machine"%'`)) {
-      const labels = json<Record<string, string>>(row.labels, {})
-      if (labels.machine === undefined || labels.machine === machine || !this.localRow(row)) continue
-      this.sql.all(`UPDATE endpoints SET labels = ? WHERE id = ?`, JSON.stringify({ ...labels, machine }), row.id)
-      changed++
-    }
-    return changed
+    return this.tx(() => {
+      let changed = 0
+      for (const row of this.sql.all<EndpointRow>(`SELECT * FROM endpoints WHERE kind = 'agent' AND labels LIKE '%"machine"%'`)) {
+        const labels = json<Record<string, string>>(row.labels, {})
+        if (labels.machine === undefined || labels.machine === machine || !this.localRow(row)) continue
+        const reconcile = this.policy?.groups?.length && this.groupAuthorityChange(row.id)
+        this.sql.all(`UPDATE endpoints SET labels = ? WHERE id = ?`, JSON.stringify({ ...labels, machine }), row.id)
+        if (reconcile) reconcile()
+        changed++
+      }
+      return changed
+    })
   }
 
   /** creates or upgrades the schema in one transaction, so a cold start commits once */
@@ -955,7 +965,7 @@ export class RelayCore {
     if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
     if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
     if (!messageColumns.includes("obj")) this.sql.all(`ALTER TABLE messages ADD COLUMN obj TEXT`)
-    migrateObjectives(this.sql)
+    migrateObjectives(this.sql, this.objHome() === "local")
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -1150,8 +1160,24 @@ export class RelayCore {
    * same policy loaded again keeps them while it is among the last ${LIMITS.policyLoadsKept} loaded
    */
   setPolicy(policy: Policy | null): void {
-    this.policy = policy
-    this.policyBinds = new Map()
+    const previous = this.policy
+    const binds = this.policyBinds
+    try {
+      this.tx(() => {
+        const reconcile = (previous?.groups?.length || policy?.groups?.length) && this.groupAuthorityChange()
+        this.loadPolicy(policy)
+        if (this.passMemo) this.passMemo = newPassMemo()
+        if (reconcile) reconcile()
+      })
+    } catch (error) {
+      this.policy = previous
+      this.policyBinds = binds
+      this.setPolicySelectors(previous)
+      throw error
+    }
+  }
+
+  private setPolicySelectors(policy: Policy | null): void {
     const boundaries = policy?.judge?.boundaries ?? []
     this.judgeSelectors = boundaries.flatMap(({ from, to }) => [from, to])
     const sels = [
@@ -1162,26 +1188,28 @@ export class RelayCore {
     const hasSelector = (test: (sel: string) => boolean) => sels.some(test) || this.judgeSelectors.some(test)
     this.policyHasTreeRelations = boundaries.some((boundary) => boundary.across === "tree") || hasSelector(treeRelation)
     this.policyHasNamedFleet = hasSelector(namedFleet)
+  }
+
+  private loadPolicy(policy: Policy | null): void {
+    this.policy = policy
+    this.policyBinds = new Map()
+    this.setPolicySelectors(policy)
     if (!policy) return
     const key = this.hash(canonicalPolicy(policy))
     const fixed = new Set((policy.groups ?? []).map((group) => group.name))
-    this.tx(() => {
-      this.sql.all(`DELETE FROM policy_loads WHERE policy = ?`, key)
-      this.sql.all(`INSERT INTO policy_loads (policy, at) VALUES (?, ?)`, key, this.now())
-      this.sql.all(
-        `DELETE FROM policy_loads WHERE policy NOT IN (SELECT policy FROM policy_loads ORDER BY at DESC, rowid DESC LIMIT ${LIMITS.policyLoadsKept})`,
-      )
-      this.sql.all(`DELETE FROM policy_binds WHERE policy NOT IN (SELECT policy FROM policy_loads)`)
-      for (const row of this.sql.all<{ name: string; grp: string }>(`SELECT name, grp FROM policy_binds WHERE policy = ?`, key))
-        this.policyBinds.set(row.name, row.grp)
-      for (const sel of sels) {
-        const name = sel.startsWith("group:") ? sel.slice("group:".length) : undefined
-        if (name === undefined || name === "self" || fixed.has(name) || this.policyBinds.has(name)) continue
-        const group = GROUP_NAME.test(name) ? this.groupByName(name) : undefined
-        this.policyBinds.set(name, group ? this.groupId(group) : "none")
-        this.sql.all(`INSERT INTO policy_binds (policy, name, grp) VALUES (?, ?, ?)`, key, name, this.policyBinds.get(name)!)
-      }
-    })
+    this.sql.all(`DELETE FROM policy_loads WHERE policy = ?`, key)
+    this.sql.all(`INSERT INTO policy_loads (policy, at) VALUES (?, ?)`, key, this.now())
+    this.sql.all(`DELETE FROM policy_loads WHERE policy NOT IN (SELECT policy FROM policy_loads ORDER BY at DESC, rowid DESC LIMIT ${LIMITS.policyLoadsKept})`)
+    this.sql.all(`DELETE FROM policy_binds WHERE policy NOT IN (SELECT policy FROM policy_loads)`)
+    for (const row of this.sql.all<{ name: string; grp: string }>(`SELECT name, grp FROM policy_binds WHERE policy = ?`, key))
+      this.policyBinds.set(row.name, row.grp)
+    for (const sel of this.policySelectors) {
+      const name = sel.startsWith("group:") ? sel.slice("group:".length) : undefined
+      if (name === undefined || name === "self" || fixed.has(name) || this.policyBinds.has(name)) continue
+      const group = GROUP_NAME.test(name) ? this.groupByName(name) : undefined
+      this.policyBinds.set(name, group ? this.groupId(group) : "none")
+      this.sql.all(`INSERT INTO policy_binds (policy, name, grp) VALUES (?, ?, ?)`, key, name, this.policyBinds.get(name)!)
+    }
   }
 
   /** why the policy refuses a message between two addresses, or null */
@@ -1673,7 +1701,9 @@ export class RelayCore {
         const held = this.byHandle(handle)
         if (!held && this.aliasTarget(handle)) continue
         if (!held) {
+          const reconcile = this.policy?.groups?.length && this.groupAuthorityChange(hooks.id, true)
           this.sql.all(`UPDATE endpoints SET handle = ? WHERE id = ?`, handle, hooks.id)
+          if (reconcile) reconcile()
           settled = true
         } else if (
           held.kind === "agent" &&
@@ -1816,6 +1846,9 @@ export class RelayCore {
     const keep = (transient && (joined || own)) || live
     const acceptedHarness = keptHarness(row.harness, harness)
     const hook = hookForTransfer(scope.probe?.attempt, row.id, session)
+    const labels = ticketed || (transient && fields.labels === "{}") ? null : fields.labels
+    const reconcile =
+      this.policy?.groups?.length && (acceptedHarness !== row.harness || (labels !== null && labels !== row.labels)) && this.groupAuthorityChange(row.id)
     this.sql.all(
       `UPDATE endpoints SET harness = ?, model = ${field("model")}, cwd = ${field("cwd")}, parent = ${field("parent")}, labels = ${field("labels")}, session = ?,
        harness_origin = ${field("harness_origin")},
@@ -1829,7 +1862,7 @@ export class RelayCore {
       fields.model,
       fields.cwd,
       fields.parent,
-      ticketed || (transient && fields.labels === "{}") ? null : fields.labels,
+      labels,
       hook?.session && this.sessionOf(hook.id) === session ? null : session,
       fields.harness_origin ?? null,
       fields.process,
@@ -1853,6 +1886,7 @@ export class RelayCore {
       scope.instance === undefined ? null : (fields.harness_session ?? null),
       row.id,
     )
+    if (reconcile) reconcile()
     if (!transient && fields.cwd !== null) this.sql.all(`UPDATE grants SET spent_cwd = ? WHERE used_by = ?`, fields.cwd, row.id)
     if (!(transient && joined)) {
       const sub = scope.subagent ? { subagent: scope.subagent.type ?? "agent", parent: this.addressOf(scope.subagent.root) } : {}
@@ -2115,6 +2149,7 @@ export class RelayCore {
     for (const name of groups) this.leave(name, row.id)
     const admins = this.sql.all<{ n: number }>(`SELECT COUNT(*) AS n FROM admins WHERE subject = ? AND revoked_at IS NULL`, row.id)[0]?.n ?? 0
     this.sql.all(`UPDATE admins SET revoked_at = ? WHERE subject = ? AND revoked_at IS NULL`, now, row.id)
+    if (admins) this.objIdentityChanged([row.id])
     const caps = this.capsOf(this.byId(row.id)!)
       .caps.filter((cap) => kind === "process" || cap.by === "human")
       .map((cap) => ({ ...cap, sels: cap.sels.filter((entry) => entry.via === undefined || entry.via === cap.by) }))
@@ -2398,6 +2433,12 @@ export class RelayCore {
     return error
   }
 
+  private placementChanged(...endpoints: string[]): void {
+    this.scopeMemo?.ancestors.clear()
+    this.scopeMemo?.limited.clear()
+    this.objIdentityChanged(endpoints)
+  }
+
   /** a new row's tree, caps (besides the human's a reset kept), own rules and groups */
   private place(row: EndpointRow, scope: ClaimScope, now: number): void {
     const placement = this.placement(scope, now, row)
@@ -2438,6 +2479,8 @@ export class RelayCore {
       row.id,
     )
     const placed = this.byId(row.id)!
+    if (row.depth !== placed.depth || row.parent_ep !== placed.parent_ep || row.parent_addr !== placed.parent_addr || row.tree !== placed.tree)
+      this.placementChanged(row.id)
     for (const dir of ["in", "out"] as const) this.needGroups(placed, scope.rules[dir])
     if (grant) this.joinGrant(grant, row.id, now)
     if (grant?.peek === "local" && one(this.sql, `UPDATE endpoints SET peek = 'local' WHERE id = ? AND peek IS NULL RETURNING id`, row.id)) {
@@ -2702,7 +2745,7 @@ export class RelayCore {
     this.mergeBlocks(tool.id, hook.id, graph.movePause)
     this.sql.all(`UPDATE aliases SET endpoint = ? WHERE endpoint = ?`, hook.id, tool.id)
     this.sql.all(`INSERT INTO aliases (handle, endpoint, created_at) VALUES (?, ?, ?)`, tool.handle, hook.id, this.now())
-    this.transferIdentity(hook, tool)
+    this.objectives.transferSession(() => this.transferIdentity(hook, tool))
     this.sql.all(
       `UPDATE endpoints SET parent_ep = NULL, parent_addr = NULL, link_under = NULL, linked = NULL, tree = NULL, depth = 0,
        process = NULL, surface = NULL, hook_seen = NULL, wake = NULL, waker_left = NULL, peek = NULL, connections = 0, wakers = 0 WHERE id = ?`,
@@ -2728,6 +2771,10 @@ export class RelayCore {
       tool.status_state,
       hook.id,
     )
+    if (this.objHome() === "local") {
+      for (const event of this.objectives.principalContinued(tool.id, hook.id)) this.objOut.events.push(event)
+      this.objIdentityChanged([...new Set([tool.id, hook.id, ...graph.depths.keys()])])
+    }
     this.audit("merge", hook.id, null, { from, to, reason: "session" })
     const was = attempt.before.find((row) => row.id === hook.id)?.handle
     return { retired: tool.id, from, survivor: hook.id, session: key, ...(was && was !== hook.handle ? { survivorWas: was } : {}) }
@@ -3575,8 +3622,7 @@ export class RelayCore {
       if (target.parent_ep === null) {
         const from = this.linkedParent(target) ?? target.parent_addr!
         this.sql.all(`UPDATE endpoints SET parent_addr = NULL, linked = NULL, link_under = NULL WHERE id = ?`, target.id)
-        this.scopeMemo?.ancestors.clear()
-        this.scopeMemo?.limited.clear()
+        this.placementChanged(target.id)
         this.audit("unlink", target.id, null, { ...this.actorDetail(actor, me), target: this.address(target), parent: from })
         this.pruneTopics()
         return { endpoint: this.whoami(target.id), parent: from }
@@ -3598,8 +3644,7 @@ export class RelayCore {
         kept.length || Object.keys(caps.allow).length ? JSON.stringify({ ...caps, caps: kept }) : null,
         target.id,
       )
-      this.scopeMemo?.ancestors.clear()
-      this.scopeMemo?.limited.clear()
+      this.placementChanged(target.id)
       this.audit("unlink", target.id, null, { ...this.actorDetail(actor, me), target: this.address(target), parent: from })
       this.pruneTopics()
       return { endpoint: this.whoami(target.id), parent: from }
@@ -3616,8 +3661,7 @@ export class RelayCore {
       if (row.parent_addr === key) return
       if (row.parent_ep !== null || row.parent_addr !== null) throw this.alreadyLinked(row)
       this.sql.all(`UPDATE endpoints SET parent_addr = ?, linked = ?, link_under = NULL WHERE id = ?`, key, this.now(), row.id)
-      this.scopeMemo?.ancestors.clear()
-      this.scopeMemo?.limited.clear()
+      this.placementChanged(row.id)
       this.audit("adopt", row.id, by.request ?? null, { ...by, target: this.address(row), parent: this.address(parent) })
       this.pruneTopics()
       return
@@ -3646,8 +3690,7 @@ export class RelayCore {
       caps.caps.length || Object.keys(caps.allow).length ? JSON.stringify(caps) : null,
       row.id,
     )
-    this.scopeMemo?.ancestors.clear()
-    this.scopeMemo?.limited.clear()
+    this.placementChanged(row.id)
     this.audit("adopt", row.id, by.request ?? null, { ...by, target: this.address(row), parent: this.address(parent) })
     this.pruneTopics()
   }
@@ -3813,7 +3856,9 @@ export class RelayCore {
   /** `row`'s handle set to the free `handle`, with the grants and stored `ep:` and `fleet:` selectors that named it, named now */
   private moveHandle(row: EndpointRow, handle: string): void {
     const from = row.handle
+    const reconcile = this.policy?.groups?.length && this.groupAuthorityChange(row.id, true)
     this.sql.all(`UPDATE endpoints SET handle = ?, named = ? WHERE id = ?`, handle, this.now(), row.id)
+    if (reconcile) reconcile()
     this.sql.all(`UPDATE grants SET name = ? WHERE used_by = ? AND name = ?`, handle, row.id, from)
     for (const prefix of this.byId(row.id)!.parent_ep === null ? ["ep:", "fleet:"] : ["ep:"]) {
       const [a, b] = [JSON.stringify(`${prefix}${from}`), JSON.stringify(`${prefix}${handle}`)]
@@ -3842,8 +3887,7 @@ export class RelayCore {
     this.sql.all(`UPDATE endpoints SET tree = ?, parent_ep = ?, depth = ? WHERE id = ?`, tree, held.parent_ep, depth, row.id)
     const [own, its] = [this.capsOf(row), this.capsOf(held)]
     this.saveCaps(row.id, { ...own, caps: [...own.caps, ...its.caps], allow: { ...its.allow, ...own.allow } })
-    this.scopeMemo?.ancestors.clear()
-    this.scopeMemo?.limited.clear()
+    this.placementChanged(row.id)
   }
 
   /**
@@ -3899,11 +3943,10 @@ export class RelayCore {
     )
     this.sql.all(`DELETE FROM aliases WHERE endpoint = ?`, held.id)
     this.sql.all(`UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL, token_hash = NULL WHERE id = ?`, `${GONE_PREFIX}${held.id}`, held.id)
+    this.placementChanged(held.id, row.id)
     this.objRelease(held.id)
     this.wakeDone(held.id, "retired")
     this.dropPeek(held.id)
-    this.scopeMemo?.ancestors.clear()
-    this.scopeMemo?.limited.clear()
   }
 
   /** a local agent's handle moved from `from` to `to`: a subclass updates what names it on another machine's rows */
@@ -5721,6 +5764,7 @@ export class RelayCore {
         for (const id of chunk) this.objRelease(id)
         this.sql.all(`DELETE FROM aliases WHERE endpoint IN (${chunk.map(() => "?").join(", ")})`, ...chunk)
         this.sql.all(`DELETE FROM endpoints WHERE id IN (${chunk.map(() => "?").join(", ")})`, ...chunk)
+        this.objIdentityChanged(chunk)
       })
     }
     this.sql.all(`DELETE FROM audit WHERE at <= ${SQL_NOW_MS} - ${LIMITS.auditKeepS * 1000}`)
@@ -5847,6 +5891,7 @@ export class RelayCore {
           ] as const)
             this.sql.all(`DELETE FROM ${table} WHERE ${column} IN (${marks})`, ...chunk)
         }
+        this.objIdentityChanged(ids)
       })
       retired += ids.length
     }
@@ -7357,11 +7402,18 @@ export class RelayCore {
         if (!active) {
           this.sql.all(`UPDATE admins SET revoked_at = ? WHERE ${held}`, now, subject.id, kind, scope)
           this.sql.all(`INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at) VALUES (?, ?, ?, ?, ?)`, subject.id, kind, scope, scopeId, now)
+          this.objIdentityChanged([subject.id])
         }
       } else {
-        if (!one(this.sql, `SELECT 1 FROM admins WHERE ${held}`, subject.id, kind, scope))
-          throw new RelayError("not_found", `${this.address(subject)} is no admin of that ${kind}`)
-        this.sql.all(`UPDATE admins SET revoked_at = ? WHERE ${held}`, now, subject.id, kind, scope)
+        const revoked = this.sql.all<{ scope_id: string | null }>(
+          `UPDATE admins SET revoked_at = ? WHERE ${held} RETURNING scope_id`,
+          now,
+          subject.id,
+          kind,
+          scope,
+        )
+        if (!revoked.length) throw new RelayError("not_found", `${this.address(subject)} is no admin of that ${kind}`)
+        if (kind === "tree" || (scopeId && revoked.some((r) => r.scope_id === scopeId))) this.objIdentityChanged([subject.id])
       }
       this.audit("scope_admin", subject.id, null, {
         ...this.actorDetail(actor, me),
@@ -7770,8 +7822,8 @@ export class RelayCore {
     return this.adminRows(w).some((row) => (row.scope_kind === "tree" ? row.scope === (group.tree ?? "") : row.scope === group.name && this.grantedOn(row)))
   }
 
-  private adminRows(w: string): { scope_kind: string; scope: string; scope_id: string | null }[] {
-    return this.sql.all(`SELECT scope_kind, scope, scope_id FROM admins WHERE subject = ? AND revoked_at IS NULL`, w)
+  private adminRows(w: string): AdminScope[] {
+    return this.passMemo?.admins?.get(w) ?? this.sql.all(`SELECT scope_kind, scope, scope_id FROM admins WHERE subject = ? AND revoked_at IS NULL`, w)
   }
 
   /** whether a group admin row's group is the one of that name now; a row without an identity holds for none */
@@ -8100,12 +8152,16 @@ export class RelayCore {
   }
 
   private join(name: string, endpoint: string, addedBy: string, now: number): void {
+    const reconcile = this.groupAuthorityChange(endpoint)
     this.sql.all(`INSERT OR IGNORE INTO group_members (name, endpoint, added_by, at) VALUES (?, ?, ?, ?)`, name, endpoint, addedBy, now)
+    reconcile?.()
   }
 
   /** a member leaves, and its allowances into the group's caps, and those its membership gave, go with it */
   private leave(name: string, endpoint: string): void {
+    const reconcile = this.groupAuthorityChange(endpoint)
     this.sql.all(`DELETE FROM group_members WHERE name = ? AND endpoint = ?`, name, endpoint)
+    reconcile?.()
     this.pruneTopics()
     const row = this.byId(endpoint)
     if (!row?.caps) return
@@ -9091,6 +9147,7 @@ export class RelayCore {
   private retireStale(id: string): void {
     this.sql.all(`DELETE FROM aliases WHERE endpoint = ?`, id)
     this.sql.all(`UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL WHERE id = ?`, `${GONE_PREFIX}${id}`, id)
+    this.objIdentityChanged([id])
     this.objRelease(id)
     this.dropPeek(id)
   }
@@ -9239,8 +9296,84 @@ export class RelayCore {
 
   // objectives
 
+  private objIdentityRevision = 0
   private objEngine: Objectives | null = null
   private objOut: ObjOutbox = { deliveries: [], events: [], chats: [] }
+
+  private objIdentityChanged(endpoints: string[]): void {
+    if (!endpoints.length || this.objHome() !== "local") return
+    this.objIdentityRevision++
+    const events = this.objectives.identityChanged(endpoints)
+    for (const event of events) this.objOut.events.push(event)
+  }
+
+  private objDescendants(endpoints: string[]): string[] {
+    return this.sql
+      .all<{ id: string }>(
+        `WITH RECURSIVE below(id) AS (
+        SELECT id FROM endpoints WHERE parent_ep IN (SELECT value FROM json_each(?))
+        UNION SELECT e.id FROM endpoints e JOIN below b ON e.parent_ep = b.id
+      ) SELECT id FROM below`,
+        JSON.stringify(endpoints),
+      )
+      .map((r) => r.id)
+  }
+
+  private objReviewPass(ids: string[], check: () => void): void {
+    this.pass(() => {
+      const principals = JSON.stringify(ids)
+      this.known(
+        this.sql.all<EndpointRow>(
+          `SELECT * FROM endpoints WHERE id IN (
+          WITH RECURSIVE path(id) AS (
+            SELECT value FROM json_each(?)
+            UNION SELECT e.parent_ep FROM endpoints e JOIN path p ON e.id = p.id WHERE e.parent_ep IS NOT NULL
+          ) SELECT id FROM path
+        )`,
+          principals,
+        ),
+      )
+      const admins = new Map<string, AdminScope[]>(ids.map((id) => [id, []]))
+      for (const grant of this.sql.all<AdminScope & { subject: string }>(
+        `SELECT subject, scope_kind, scope, scope_id FROM admins WHERE revoked_at IS NULL AND subject IN (SELECT value FROM json_each(?))`,
+        principals,
+      ))
+        admins.get(grant.subject)!.push(grant)
+      this.passMemo!.admins = admins
+      check()
+    })
+  }
+
+  /** policy groups can select runtime groups and whole fleets. Only grants bound to the current group count. */
+  private groupAuthorityChange(endpoint?: string, rename = false): (() => void) | undefined {
+    if (this.objHome() !== "local") return
+    const grants = this.sql.all<{ subject: string; scope: string; scope_id: string }>(
+      "SELECT subject, scope, scope_id FROM admins WHERE scope_kind = 'group' AND revoked_at IS NULL AND scope_id IS NOT NULL ORDER BY subject",
+    )
+    if (!grants.length) return
+    const rows = endpoint ? undefined : this.agentRows()
+    const ids = endpoint ? [endpoint, ...(rename ? this.objDescendants([endpoint]) : [])] : rows!.map((row) => row.id)
+    const snapshot = () =>
+      this.pass(() => {
+        const active = grants.filter((g) => this.grantedOn(g))
+        const out = new Map<string, string>()
+        if (!active.length) return out
+        if (rows) this.known(rows)
+        for (const id of ids) {
+          const row = this.byId(id)
+          if (!row) continue
+          const groups = this.scopeSubject(row).groups
+          const admins = new Set(active.filter((g) => g.subject !== id && groups.includes(g.scope)).map((g) => g.subject))
+          if (admins.size) out.set(id, JSON.stringify([...admins]))
+        }
+        return out
+      })
+    const before = snapshot()
+    return () => {
+      const after = snapshot()
+      this.objIdentityChanged(ids.filter((id) => before.get(id) !== after.get(id)))
+    }
+  }
 
   /** this core's objectives engine: local spaces on a broker, the org's on a hub */
   get objectives(): Objectives {
@@ -9300,13 +9433,38 @@ export class RelayCore {
     return "all"
   }
 
+  objParts(): readonly string[] {
+    return objParts(this.objHome() === "local")
+  }
+
   protected objHost(): ObjHost {
     return {
       home: () => this.objHome(),
+      localSqlite: this.objHome() === "local",
       isHome: (segment) => this.objIsHome(segment),
       now: () => this.now(),
       hash: (value) => this.hash(value),
       principal: (id) => this.objPrincipal(id),
+      reviews: this.objHome() === "local",
+      identityRevision: () => this.objIdentityRevision,
+      descendants: (ids) => this.objDescendants(ids),
+      reviewPass: (ids, check) => this.objReviewPass(ids, check),
+      controller: (id) => {
+        if (this.objHome() !== "local") return null
+        const row = this.byId(id)
+        return row?.kind === "human" ? id : row?.kind === "agent" ? this.humanId() : null
+      },
+      verifiedRoot: (id) => {
+        const row = this.byId(id)
+        return (
+          this.objHome() === "local" &&
+          row?.kind === "agent" &&
+          !row.handle.startsWith(GONE_PREFIX) &&
+          row.depth === 0 &&
+          row.parent_ep === null &&
+          row.parent_addr === null
+        )
+      },
       resolve: (input) => this.objResolve(input),
       ancestors: (ep) => {
         const row = this.byId(ep)
@@ -9391,7 +9549,7 @@ export class RelayCore {
    * a loud objectives event as one inbox message to each agent: kind `status`, `to` and `via` the item topic, from the actor's endpoint or the
    * human; each recipient passes the per-recipient checks, never the scope decision, and a refused one is skipped
    */
-  private objDeliver(d: Parameters<ObjHost["deliver"]>[0]): void {
+  private objDeliver(d: Parameters<ObjHost["deliver"]>[0]): boolean {
     const sender = this.byId(d.actor) ?? this.byId(this.humanId())!
     const now = this.now()
     const accepted: EndpointRow[] = []
@@ -9401,7 +9559,7 @@ export class RelayCore {
       if (this.recipientRefusal(sender, row, "status", undefined, now)) continue
       accepted.push(row)
     }
-    if (!accepted.length) return
+    if (!accepted.length) return false
     const id = newId("msg", now)
     const expires = now + LIMITS.ttlDefaultS * 1000
     this.sql.all(
@@ -9426,6 +9584,7 @@ export class RelayCore {
       addresses: accepted.map((r) => this.address(r)),
       via: d.via,
     })
+    return true
   }
 
   /** the open item a grant mapped this agent to, while it is still its agent */

@@ -12,6 +12,7 @@ import type {
   ObjPrincipals,
   ObjRecordType,
   ObjRole,
+  ObjReview,
   ObjSort,
   ObjSpaceSettings,
   ObjSpaceView,
@@ -74,6 +75,7 @@ export interface ObjItemsQuery {
   include_archived?: boolean
   fields?: "body"[]
   count?: boolean
+  reviews?: boolean
   home?: ObjHome
 }
 
@@ -149,7 +151,7 @@ export class ObjectivesClient {
     return this.transport(method, params) as Promise<T>
   }
 
-  spaces(params: { space?: string; include_archived?: boolean; home?: ObjHome } = {}) {
+  spaces(params: { space?: string; reviews?: boolean; include_archived?: boolean; home?: ObjHome } = {}) {
     return this.call<{ spaces: ObjSpaceView[]; principals: ObjPrincipals }>("obj_spaces", params)
   }
   spaceCreate(params: {
@@ -169,8 +171,9 @@ export class ObjectivesClient {
   spaceUpdate(
     space: string,
     set: Partial<Pick<ObjSpaceView, "name" | "description" | "access" | "timezone" | "cycles">> & { settings?: Partial<ObjSpaceSettings>; archived?: boolean },
+    options: { reason?: string; client_id?: string } = {},
   ) {
-    return this.call<ObjSpaceView>("obj_space_update", { space, set })
+    return this.call<ObjSpaceView>("obj_space_update", { space, set, ...options })
   }
   spaceMember(params: { space: string; principal: string; role?: ObjRole; tree?: boolean; remove?: boolean }) {
     return this.call<ObjSpaceView>("obj_space_member", params)
@@ -181,9 +184,10 @@ export class ObjectivesClient {
   update(item: string, set: ObjItemFields, options: { if_version?: number; client_id?: string } = {}) {
     return this.call<ObjItemView & { body: string }>("obj_update", { item, set, ...options })
   }
-  get(item: string, include: ("children" | "comments" | "relations" | "links" | "updates" | "events")[] = []) {
+  get(item: string, include: ("children" | "comments" | "relations" | "links" | "updates" | "events")[] = [], options: { reviews?: boolean } = {}) {
     return this.call<ObjItemView & { body: string; principals: ObjPrincipals; [k: string]: unknown }>("obj_get", {
       item,
+      ...options,
       ...(include.length ? { include } : {}),
     })
   }
@@ -191,6 +195,27 @@ export class ObjectivesClient {
     return this.call<{ items: ObjItemView[]; cursor: string | null; total: number | null; principals: ObjPrincipals }>(
       "obj_items",
       query as Record<string, unknown>,
+    )
+  }
+  reviewRequest(
+    item: string,
+    reviewer: string,
+    options: { if_version: number; if_material: string; if_review: string | null; request_note?: string; client_id?: string },
+  ) {
+    return this.call<{ review: ObjReview; principals: ObjPrincipals }>("obj_review_request", { item, reviewer, ...options })
+  }
+  reviewDecide(item: string, review: string, decision: NonNullable<ObjReview["decision"]>, options: { comment?: string; client_id?: string } = {}) {
+    return this.call<{ review: ObjReview; principals: ObjPrincipals; wake?: { target: string | null; outcome: string } }>("obj_review_decide", {
+      item,
+      review,
+      decision,
+      ...options,
+    })
+  }
+  reviews(item: string, options: { cursor?: string | null; limit?: number } = {}) {
+    return this.call<{ reviews: ObjReview[]; cursor: string | null; principals: ObjPrincipals; version: number; material: string; latest_id: string | null }>(
+      "obj_reviews",
+      { item, ...options },
     )
   }
   claim(item: string, options: { release?: boolean; steal?: boolean } = {}) {
@@ -266,7 +291,7 @@ export class ObjectivesClient {
   batch(ops: { method: string; params: Record<string, unknown> }[], client_id?: string) {
     return this.call<{ results: unknown[] }>("obj_batch", { ops, ...(client_id ? { client_id } : {}) })
   }
-  context(item: string, options: { events?: number; related?: number } = {}) {
+  context(item: string, options: { events?: number; related?: number; reviews?: boolean } = {}) {
     return this.call<ObjContext>("obj_context", { item, ...options })
   }
   ask(item: string, text: string, wait_s?: number) {
