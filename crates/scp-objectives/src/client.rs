@@ -1075,7 +1075,8 @@ impl<T: ObjTransport> ObjectivesClient<T> {
         item: &str,
         include: &[ObjInclude],
     ) -> Result<ObjItemDetail, RelayError> {
-        self.get_with_options(item, include, &GetOptions::default()).await
+        self.get_with_options(item, include, &GetOptions::default())
+            .await
     }
 
     pub async fn get_with_options(

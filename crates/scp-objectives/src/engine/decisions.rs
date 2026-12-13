@@ -1499,7 +1499,8 @@ impl Objectives {
         item: &ItemRow,
         round: &str,
     ) -> Res<Value> {
-        self.wake_now(ctx, space, item, "sent_back", "", false, false, Some(round)).await
+        self.wake_now(ctx, space, item, "sent_back", "", false, false, Some(round))
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1536,7 +1537,9 @@ impl Objectives {
         .flatten()
         .unwrap_or(0.0);
         let target = self.wake_target_row(item).await?;
-        if review.is_some() && let Some(id) = &target {
+        if review.is_some()
+            && let Some(id) = &target
+        {
             Self::withhold(ctx, id, &item.id, false);
         }
         let limited = minute > 0.0 || hour >= WAKES_PER_HOUR || by_caller >= WAKES_PER_CALLER_HOUR;

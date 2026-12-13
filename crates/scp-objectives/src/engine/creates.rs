@@ -245,8 +245,13 @@ impl Created {
         let added_to = item.parent.clone().filter(|_| !space.review.required());
         let (op, rollup, quiet, seq) = if let Some(batch) = batch {
             if let Some(parent) = &added_to {
-                let row = batch.parents.get_mut(parent).ok_or_else(|| sql::storage("missing parent"))?;
-                row.child_epoch = row.child_epoch.checked_add(1)
+                let row = batch
+                    .parents
+                    .get_mut(parent)
+                    .ok_or_else(|| sql::storage("missing parent"))?;
+                row.child_epoch = row
+                    .child_epoch
+                    .checked_add(1)
                     .ok_or_else(|| sql::storage("child epoch overflow"))?;
             }
             (
@@ -378,7 +383,8 @@ pub(super) async fn write(obj: &Objectives, rows: &[Created]) -> Res<()> {
         sql.all(
             "UPDATE obj_items SET child_epoch = child_epoch + ? WHERE id = ?",
             &sql_args![delta, id],
-        ).await?;
+        )
+        .await?;
     }
     insert_subs(sql, &subs).await?;
     insert_events(sql, &events).await
