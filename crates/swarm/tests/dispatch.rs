@@ -812,12 +812,13 @@ fn a_permission_request_tries_a_silent_broker_once_and_briefly() {
     let temp = Temp::new();
     fs::create_dir(temp.0.join("r")).unwrap();
     let listener = UnixListener::bind(temp.0.join("r/relay.sock")).unwrap();
+    let (accepted, at) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
+        accepted.send(std::time::Instant::now()).unwrap();
         std::thread::sleep(Duration::from_secs(3));
         drop(stream);
     });
-    let started = std::time::Instant::now();
     let mut child = temp
         .swarm(&["hook", "claude", "PermissionRequest"])
         .spawn()
@@ -831,10 +832,8 @@ fn a_permission_request_tries_a_silent_broker_once_and_briefly() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert_eq!(text(&out.stdout), "");
-    assert!(
-        started.elapsed() < Duration::from_millis(2000),
-        "{:?}",
-        started.elapsed()
-    );
+    // measured from the broker's accept, so a slow start of the binary does not count
+    let waited = at.recv().unwrap().elapsed();
+    assert!(waited < Duration::from_millis(2000), "{waited:?}");
     server.join().unwrap();
 }
