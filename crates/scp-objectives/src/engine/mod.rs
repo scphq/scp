@@ -1,4 +1,5 @@
 //! The default objectives engine (SPEC 21): one home's spaces, items and records over an async SQL store.
+mod creates;
 mod decisions;
 mod events;
 mod external;

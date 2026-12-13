@@ -8,11 +8,19 @@
 //! `--pragmas broker` sets the SQLite pragmas the TypeScript broker sets on its database (synchronous NORMAL, a 64 MiB
 //! cache, a 256 MiB mmap) on the SqliteObjStore before the run.
 //!
+//! `--count` reports engine SQL statements per issue for the load loop alone.
+//!
+//! `--analyze now` refreshes planner statistics after the load (default `none`). `--settle <seconds>` waits after any
+//! analysis and before the timed queries (default 0).
+//!
 //! OBJ_SCALE_PG_JIT=off sets the session's `jit` on the PostgreSQL connections.
 //!
 //! `--clients 8,16` then drives the same engine from that many tokio tasks at once, each running `--ops` calls of a mixed
 //! workload (70% reads: list, state filter, search, get; 30% writes: update, create, comment), and reports p50/p95/max per
 //! operation and the total calls per second for each client count.
+#[path = "../tests/support/count.rs"]
+mod count;
+
 use async_trait::async_trait;
 use scp_core::protocol::{ErrorCode, RelayError};
 use scp_objectives::{
@@ -150,6 +158,29 @@ async fn pg_store(url: &str) -> Arc<dyn ObjSql> {
         .unwrap();
     eprintln!("schema {schema}");
     Arc::new(PostgresObjStore::from_pool(pool))
+}
+
+async fn analyze(sql: &dyn ObjSql) -> Res<()> {
+    match sql.dialect() {
+        Dialect::Sqlite => {
+            sql.all("ANALYZE", &[]).await?;
+        }
+        Dialect::Postgres => {
+            // Bare ANALYZE reaches beyond the benchmark schema.
+            let statements = sql
+                .all(
+                    "SELECT format('ANALYZE %I.%I', schemaname, tablename) AS stmt FROM pg_catalog.pg_tables \
+                     WHERE schemaname = current_schema() AND left(tablename, 4) = 'obj_'",
+                    &[],
+                )
+                .await?;
+            assert!(!statements.is_empty(), "no objectives tables to analyze");
+            for row in statements {
+                sql.all(&row.str("stmt")?, &[]).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Bench {
@@ -309,8 +340,15 @@ async fn main() {
     let mut clients: Vec<usize> = Vec::new();
     let mut ops = 200usize;
     let mut pragmas = String::new();
+    let mut count = false;
+    let mut analyze_now = false;
+    let mut settle_s = 0u64;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a == "--count" {
+            count = true;
+            continue;
+        }
         let v = args.next().unwrap_or_default();
         match a.as_str() {
             "--store" => store = v,
@@ -324,6 +362,14 @@ async fn main() {
             }
             "--ops" => ops = v.parse().expect("--ops"),
             "--pragmas" => pragmas = v,
+            "--analyze" => {
+                analyze_now = match v.as_str() {
+                    "none" => false,
+                    "now" => true,
+                    _ => panic!("--analyze expects none or now"),
+                }
+            }
+            "--settle" => settle_s = v.parse().expect("--settle"),
             _ => panic!("unknown argument {a}"),
         }
     }
@@ -346,6 +392,11 @@ async fn main() {
         }
         "pg" => pg_store(&std::env::var("SCP_TEST_PG_URL").expect("SCP_TEST_PG_URL")).await,
         other => panic!("unknown store {other}"),
+    };
+    let counter = count.then(|| Arc::new(count::Counting::new(sql.clone())));
+    let sql: Arc<dyn ObjSql> = match &counter {
+        Some(counter) => counter.clone(),
+        None => sql,
     };
     let obj = Objectives::new(sql, Arc::new(Host), None);
     obj.migrate().await.unwrap();
@@ -399,6 +450,9 @@ async fn main() {
         "rate", "limit", "publish", "bridge", "hub", "cursor", "index", "search", "rollup",
         "cycle", "agent", "owner",
     ];
+    if let Some(counter) = &counter {
+        counter.take();
+    }
     let load_start = Instant::now();
     let mut n = 0;
     while n < issues {
@@ -432,6 +486,11 @@ async fn main() {
     }
     let load_s = (load_start.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     eprintln!("loaded {issues} in {load_s}s");
+    if let Some(counter) = &counter {
+        let statements = counter.take();
+        let per_issue = statements as f64 / issues.max(1) as f64;
+        eprintln!("{statements} statements, {per_issue:.3} statements per loaded issue");
+    }
 
     let mut results = Map::new();
     results.insert("target".into(), json!(format!("rust-{store}")));
@@ -441,6 +500,18 @@ async fn main() {
     results.insert("issues".into(), json!(issues));
     results.insert("rounds".into(), json!(rounds));
     results.insert("load_s".into(), json!(load_s));
+    if analyze_now {
+        let start = Instant::now();
+        analyze(b.obj.sql()).await.unwrap();
+        let analyze_s = start.elapsed().as_secs_f64();
+        eprintln!("analyzed in {analyze_s:.3}s");
+        results.insert("analyze".into(), json!("now"));
+        results.insert("analyze_s".into(), json!(analyze_s));
+    }
+    if settle_s > 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(settle_s)).await;
+    }
+    results.insert("settle_s".into(), json!(settle_s));
     let cases = [
         ("list_default", json!({})),
         ("state_in", json!({"filter": "state:todo,in_progress"})),

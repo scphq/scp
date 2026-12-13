@@ -280,6 +280,87 @@ impl Objectives {
         Ok(self.views(&[row], caller, false).await?.into_iter().next())
     }
 
+    /// The view before adding side rows and rollups. A new childless issue has only labels and subscriptions.
+    pub(super) fn base_view(
+        &self,
+        space: &Space,
+        r: &ItemRow,
+        body: bool,
+        now: i64,
+    ) -> Res<ObjItemView> {
+        let today = today_in(&space.row.timezone, now)?;
+        let deadline = if r.kind == ObjKind::Issue {
+            &r.due
+        } else {
+            &r.target_on
+        };
+        let mut view = ObjItemView {
+            id: r.id.clone(),
+            kind: r.kind,
+            space: self.space_address(space),
+            number: r.number as u64,
+            short_id: self.short_id(space, r),
+            address: self.item_address(space, r, &space.row.key),
+            slug: r.slug.clone(),
+            title: r.title.clone(),
+            body: None,
+            excerpt: None,
+            state: r.state.clone(),
+            status: r.status,
+            state_category: r.state_cat,
+            priority: r.priority as u8,
+            estimate: r.estimate,
+            due: r.due.clone(),
+            start_on: r.start_on.clone(),
+            target_on: r.target_on.clone(),
+            labels: Vec::new(),
+            owner: r.owner.clone(),
+            agent: r.agent.clone(),
+            parent: r.parent.clone(),
+            project: r.project.clone(),
+            cycle: r.cycle.clone(),
+            milestone: r.milestone.clone(),
+            members: None,
+            initiatives: None,
+            projects: None,
+            hidden_projects: None,
+            projects_truncated: false,
+            rank: r.rank.clone(),
+            ext_key: r.ext_key.clone(),
+            external: super::external::external_map(&[], r.ext_key.as_deref()),
+            last_agent: r.last_agent.clone(),
+            health: None,
+            health_at: None,
+            health_stale: false,
+            overdue: !done(r.state_cat)
+                && r.archived_at.is_none()
+                && deadline.as_ref().is_some_and(|d| *d < today),
+            rollup: None,
+            subscribers: 0,
+            subscribed: false,
+            blocked: false,
+            relations_count: 0,
+            comments_count: 0,
+            links_count: 0,
+            creator: r.creator.clone(),
+            created_at: iso_ms(r.created_at),
+            updated_at: iso_ms(r.updated_at),
+            started_at: iso(r.started_at),
+            completed_at: iso(r.completed_at),
+            canceled_at: iso(r.canceled_at),
+            archived_at: iso(r.archived_at),
+            version: r.version as u64,
+            decision_reason: None,
+            extra: Map::new(),
+        };
+        if body {
+            view.body = Some(r.body.clone());
+        } else {
+            view.excerpt = Some(js_slice(&r.body, 200));
+        }
+        Ok(view)
+    }
+
     /// Item views for rows the caller can see, with their counts read once per page.
     pub(crate) fn views<'b>(
         &'b self,
@@ -302,22 +383,21 @@ impl Objectives {
         let id_list: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         let mut external = self.external_rows(&id_list, "item", None).await?;
         let ids = SqlValue::json_list(&id_list);
-        let subs = self
-            .count_by(
-                "SELECT target AS k, COUNT(*) AS n FROM obj_subs WHERE target IN (SELECT value FROM json_each(?)) GROUP BY target",
-                &ids,
-            )
-            .await?;
-        let mine: HashSet<String> = self
+        let mut subs = HashMap::new();
+        for row in self
             .sql
             .all(
-                "SELECT target FROM obj_subs WHERE principal = ? AND target IN (SELECT value FROM json_each(?))",
-                &[SqlValue::from(&caller.principal), ids.clone()],
+                "SELECT target, COUNT(*) AS n, SUM(CASE WHEN principal = ? THEN 1 ELSE 0 END) AS mine
+                 FROM obj_subs WHERE target IN (SELECT value FROM json_each(?)) GROUP BY target",
+                &sql_args![&caller.principal, ids.clone()],
             )
             .await?
-            .iter()
-            .map(|r| r.str("target"))
-            .collect::<Res<_>>()?;
+        {
+            subs.insert(
+                row.str("target")?,
+                (row.int("n")? as u64, row.int("mine")? > 0),
+            );
+        }
         let comments = self
             .count_by(
                 "SELECT item AS k, COUNT(*) AS n FROM obj_comments WHERE item IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL GROUP BY item",
@@ -367,83 +447,23 @@ impl Objectives {
                 spaces.insert(r.space.clone(), s);
             }
             let space = &spaces[&r.space];
-            let today = today_in(&space.row.timezone, now)?;
-            let deadline = if r.kind == ObjKind::Issue {
-                &r.due
-            } else {
-                &r.target_on
-            };
             let mut rollup = (!(r.kind == ObjKind::Issue && r.r_issues == 0.0))
                 .then(|| rollup_of(counters_of(r)));
             let mut health = r.health;
             let mut health_at = r.health_at;
-            let mut view = ObjItemView {
-                id: r.id.clone(),
-                kind: r.kind,
-                space: self.space_address(space),
-                number: r.number as u64,
-                short_id: self.short_id(space, r),
-                address: self.item_address(space, r, &space.row.key),
-                slug: r.slug.clone(),
-                title: r.title.clone(),
-                body: None,
-                excerpt: None,
-                state: r.state.clone(),
-                status: r.status,
-                state_category: r.state_cat,
-                priority: r.priority as u8,
-                estimate: r.estimate,
-                due: r.due.clone(),
-                start_on: r.start_on.clone(),
-                target_on: r.target_on.clone(),
-                labels: labels.get(&r.id).cloned().unwrap_or_default(),
-                owner: r.owner.clone(),
-                agent: r.agent.clone(),
-                parent: r.parent.clone(),
-                project: r.project.clone(),
-                cycle: r.cycle.clone(),
-                milestone: r.milestone.clone(),
-                members: None,
-                initiatives: None,
-                projects: None,
-                hidden_projects: None,
-                projects_truncated: false,
-                rank: r.rank.clone(),
-                ext_key: r.ext_key.clone(),
-                external: super::external::external_map(
-                    &external.remove(&r.id).unwrap_or_default(),
-                    r.ext_key.as_deref(),
-                ),
-                last_agent: r.last_agent.clone(),
-                health: None,
-                health_at: None,
-                health_stale: false,
-                overdue: !done(r.state_cat)
-                    && r.archived_at.is_none()
-                    && deadline.as_ref().is_some_and(|d| *d < today),
-                rollup: None,
-                subscribers: n(&subs, &r.id) as u64,
-                subscribed: mine.contains(&r.id),
-                blocked: blocked.contains(&r.id),
-                relations_count: (n(&rel_src, &r.id) + n(&rel_dst, &r.id)) as u64,
-                comments_count: n(&comments, &r.id) as u64,
-                links_count: n(&links, &r.id) as u64,
-                creator: r.creator.clone(),
-                created_at: iso_ms(r.created_at),
-                updated_at: iso_ms(r.updated_at),
-                started_at: iso(r.started_at),
-                completed_at: iso(r.completed_at),
-                canceled_at: iso(r.canceled_at),
-                archived_at: iso(r.archived_at),
-                version: r.version as u64,
-                decision_reason: None,
-                extra: Map::new(),
-            };
-            if body {
-                view.body = Some(r.body.clone());
-            } else {
-                view.excerpt = Some(js_slice(&r.body, 200));
+            let mut view = self.base_view(space, r, body, now)?;
+            view.labels = labels.get(&r.id).cloned().unwrap_or_default();
+            if let Some(entries) = external.remove(&r.id) {
+                view.external = super::external::external_map(&entries, r.ext_key.as_deref());
             }
+            if let Some(&(count, mine)) = subs.get(&r.id) {
+                view.subscribers = count;
+                view.subscribed = mine;
+            }
+            view.blocked = blocked.contains(&r.id);
+            view.relations_count = (n(&rel_src, &r.id) + n(&rel_dst, &r.id)) as u64;
+            view.comments_count = n(&comments, &r.id) as u64;
+            view.links_count = n(&links, &r.id) as u64;
             if r.kind == ObjKind::Project {
                 view.members = Some(
                     serde_json::from_value(json_stored(r.members.as_deref(), json!([]))?)

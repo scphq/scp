@@ -2761,14 +2761,34 @@ impl Objectives {
             ));
         }
         let mut results: Vec<Value> = Vec::new();
+        let mut creates = creates::Creates::default();
         for (i, op) in ops.iter().enumerate() {
-            let out = self.batch_op(ctx, op, &results).await;
-            results.push(out.map_err(|e| op_error(e, i))?);
+            creates.op = i;
+            match self.batch_op(ctx, op, &results, &mut creates).await {
+                Ok(out) => results.push(out),
+                // A failed statement may already have aborted the transaction.
+                Err(e) if sql::is_storage(&e) => return Err(op_error(e, creates.op)),
+                Err(e) => {
+                    // A pending write can fail before this op's validation does.
+                    let error = creates.flush(self).await.err().unwrap_or(e);
+                    return Err(op_error(error, creates.op));
+                }
+            }
         }
+        creates
+            .flush(self)
+            .await
+            .map_err(|e| op_error(e, creates.op))?;
         Ok(json!({ "results": results }))
     }
 
-    async fn batch_op(&self, ctx: &mut Ctx, op: &Value, results: &[Value]) -> Res<Value> {
+    async fn batch_op(
+        &self,
+        ctx: &mut Ctx,
+        op: &Value,
+        results: &[Value],
+        creates: &mut creates::Creates,
+    ) -> Res<Value> {
         let method = match is_obj(Some(op)).and_then(|o| o.get("method")) {
             Some(Value::String(m))
                 if OBJ_MUTATING.contains(&m.as_str()) && !NOT_BATCHED.contains(&m.as_str()) =>
@@ -2789,6 +2809,11 @@ impl Objectives {
             return Err(invalid("params is an object"));
         };
         ctx.delivery_mark = ctx.deliveries.len();
+        if creates::Creates::accepts(method, &params) {
+            let view = self.create_inner(ctx, &params, Some(creates)).await?;
+            return super::views::to_json(&view);
+        }
+        creates.flush(self).await?;
         Box::pin(self.idempotent(ctx, method, params)).await
     }
 

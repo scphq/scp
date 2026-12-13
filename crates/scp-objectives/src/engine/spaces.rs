@@ -237,10 +237,15 @@ impl Objectives {
         ctx: &'b mut Ctx,
         reference: &'b Value,
     ) -> BoxFuture<'b, Res<(Space, ObjRole)>> {
-        Box::pin(self.space_now(ctx, reference))
+        Box::pin(self.space_now(ctx, reference, None))
     }
 
-    async fn space_now(&self, ctx: &mut Ctx, reference: &Value) -> Res<(Space, ObjRole)> {
+    pub(super) async fn space_now(
+        &self,
+        ctx: &mut Ctx,
+        reference: &Value,
+        creates: Option<&mut creates::Creates>,
+    ) -> Res<(Space, ObjRole)> {
         let text = match reference {
             Value::String(s) if !js_trim(s).is_empty() => js_trim(s).to_owned(),
             _ => {
@@ -250,13 +255,23 @@ impl Objectives {
             }
         };
         let space = if text.starts_with("spc_") {
-            self.space_by_id(&text).await?
+            match creates.as_ref().and_then(|b| b.spaces.get(&text)) {
+                Some(space) => Some(space.clone()),
+                None => self.space_by_id(&text).await?,
+            }
         } else {
             let parts: Vec<&str> = text.split('/').collect();
             if parts.len() > 2 || (parts.len() == 2 && !self.host.is_home(parts[0])) {
                 return Err(err(ErrorCode::NotFound, format!("no space {text}")));
             }
-            self.space_by_slug(parts[parts.len() - 1]).await?
+            let slug = parts[parts.len() - 1];
+            match creates
+                .as_ref()
+                .and_then(|b| b.spaces.values().find(|s| s.row.slug == slug))
+            {
+                Some(space) => Some(space.clone()),
+                None => self.space_by_slug(slug).await?,
+            }
         };
         let role = match &space {
             Some(s) => self.role_of(&ctx.caller, s).await?,
@@ -270,6 +285,9 @@ impl Objectives {
             && space.row.checked_on.as_deref()
                 != Some(today_in(&space.row.timezone, self.host.now())?.as_str())
         {
+            if let Some(batch) = creates {
+                batch.flush(self).await?;
+            }
             self.maintain(ctx, &space).await?;
             return Ok((self.space_fresh(&space.row.id).await?, role));
         }
