@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -52,14 +52,13 @@ pub struct Broker {
     idle: Duration,
     hook: Option<Arc<dyn HookHandler>>,
     task: Option<crate::tasks::Task>,
+    approvals: Arc<AtomicBool>,
 }
 
 impl Broker {
     /// Serves the `hook` RPC through `handler`, and operators and permission prompts, advertising "hook" and "approvals".
     pub fn with_hook(mut self, handler: Arc<dyn HookHandler>) -> Self {
-        if let Ok(mut core) = self.core.try_lock() {
-            core.approvals = true;
-        }
+        self.approvals.store(true, Ordering::SeqCst);
         self.hook = Some(handler);
         self
     }
@@ -69,7 +68,7 @@ impl Broker {
         let lock = BrokerLock::acquire(&options.paths.lock).await?;
         let result = Self::initialize(options).await;
         match result {
-            Ok((listener, core, paths, idle, socket_inode, task)) => Ok(Self {
+            Ok((listener, core, paths, idle, socket_inode, task, approvals)) => Ok(Self {
                 listener,
                 core,
                 paths,
@@ -78,6 +77,7 @@ impl Broker {
                 socket_inode,
                 hook: None,
                 task,
+                approvals,
             }),
             Err(error) => {
                 lock.release().await;
@@ -95,6 +95,7 @@ impl Broker {
         Duration,
         u64,
         Option<crate::tasks::Task>,
+        Arc<AtomicBool>,
     )> {
         let store = options
             .engine
@@ -154,6 +155,7 @@ impl Broker {
         let inode = tokio::fs::symlink_metadata(&options.paths.socket)
             .await?
             .ino();
+        let approvals = core.approvals.clone();
         let core = Arc::new(Mutex::new(core));
         {
             let shared = core.clone();
@@ -162,7 +164,15 @@ impl Broker {
         if let Some(bridge) = bridge {
             bridge.spawn(core.clone());
         }
-        Ok((listener, core, options.paths, options.idle, inode, task))
+        Ok((
+            listener,
+            core,
+            options.paths,
+            options.idle,
+            inode,
+            task,
+            approvals,
+        ))
     }
 
     async fn owns_socket(&self) -> bool {

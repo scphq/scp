@@ -321,7 +321,7 @@ impl Core {
         conn: ConnectionId,
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
-        if !self.approvals {
+        if !self.approvals.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(RpcError::invalid_params("this broker serves no operators"));
         }
         if params.get("operator") != Some(&Value::Bool(true)) {

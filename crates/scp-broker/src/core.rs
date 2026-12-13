@@ -38,8 +38,8 @@ pub struct Core {
     /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
     pub(crate) audience: Option<std::collections::HashSet<String>>,
     pub obj: crate::objectives::Obj,
-    /// the broker renders hooks, so it serves operators and permission prompts (SPEC 6.13)
-    pub approvals: bool,
+    /// the broker renders hooks, so it serves operators and permission prompts (SPEC 6.13); set before it serves, without the lock
+    pub approvals: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Core {
@@ -112,7 +112,7 @@ impl Core {
             hub_job: None,
             audience: None,
             obj,
-            approvals: false,
+            approvals: Arc::default(),
         };
         core.load_policy().await?;
         core.hibernate_held(None).await?;
@@ -945,7 +945,7 @@ impl Core {
             hub_job: None,
             audience: None,
             obj: self.obj.replica(store_for_obj),
-            approvals: self.approvals,
+            approvals: self.approvals.clone(),
         }))
     }
 }
