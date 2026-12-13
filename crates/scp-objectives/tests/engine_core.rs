@@ -1439,8 +1439,7 @@ async fn space_settings_default_on_null_or_empty_storage() {
         set_stored_settings(&w, stored).await;
         let listed = w.ok(&h, "obj_spaces", json!({"space": "scp"})).await;
         assert_eq!(
-            listed["spaces"][0]["settings"],
-            space["settings"],
+            listed["spaces"][0]["settings"], space["settings"],
             "{stored:?}"
         );
 

@@ -1327,7 +1327,8 @@ async fn review_fence(engine: Engine) {
     core.state
         .bind(conn, Some(human), crate::state::Mode::Human { tty: true });
     let observer = core.state.connect();
-    core.state.bind(observer, None, crate::state::Mode::Observer);
+    core.state
+        .bind(observer, None, crate::state::Mode::Observer);
     let lineage = core.state.connect();
     core.state.bind(lineage, None, crate::state::Mode::Observer);
     core.state.connections.get_mut(&lineage).unwrap().lineage = Some("ep_alice".into());
