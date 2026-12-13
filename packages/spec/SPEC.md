@@ -4,11 +4,13 @@
 
 This document is the stable specification of the Swarm Communication Protocol, version 2. Version 2 is a compatible revision of version 1. It was developed as the revisions 1.1 and 1.2, which this document still names where their behaviour differs: peers of all of them interoperate, and all are identified on the wire by the protocol string `scp/1`. Version 1.1 added topics (section 20) and version 1.2 added objectives (section 21, Appendices I and J); a server advertises each in its `hello` capabilities, and a peer that does not know one never sees it. The specification is normative: a conforming broker, hub or harness integration implements every MUST and MUST NOT stated here.
 
+Version 2.1 adds the process key hint (section 5.3).
+
 ## Abstract
 
 The Swarm Communication Protocol lets autonomous agents running in heterogeneous harnesses exchange short text messages with each other and with their human, at the harness's natural turn boundaries, without a human relaying them. A per-user local broker routes messages between endpoints on one machine, a per-account hub federates the brokers of one account's machines, and hubs of two consenting accounts exchange messages through contacts. Every delivered message is framed as untrusted data. Reach between endpoints is governed by scopes that follow the spawn parentage of the agents, widened only by an authority over the endpoint and clipped to that authority's own reach. Replies are optional by default; a sender can explicitly require one. Loop guards, rate limits and an optional content judge bound what a swarm can do to itself and to others.
 
-### Changes in version 1.3
+### Changes in version 2.1
 
 - Local Claude Code sessions can keep their endpoint across time zone changes. The broker can verify different spellings of a process start and repair a split session (section 6.4.1, Appendix E.3). The optional `hello` hint `process_key` requires no capability.
 
@@ -222,7 +224,7 @@ Every connection MUST begin with `hello`. Any other method on a connection that 
 
 - `params.protocol` MUST equal `scp/1`. A broker MUST refuse any other value with `invalid_params`. There is no version negotiation: a peer that speaks another version is refused.
 - The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A broker or hub that serves topics lists `topics` (section 20). A broker or hub that serves objectives lists `objectives` (section 21). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
-- A local Claude Code integration MAY send `claim.process_key` on a claim (including a hook or join) or top-level `process_key` on token resume, with or without `instance`. It MUST keep the legacy `process` and derived `session` spellings and omit the hint if the full key is unavailable. The hint grants no authority. Version 1.3 brokers MUST accept a well-formed hint. The reference 2.0.x and 2.1.0 brokers ignore it, but a broker enforcing the closed 1.2 schema can reject it. If a hinted `hello` returns `invalid_params`, the client MUST retry the same request once with only `process_key` omitted. No other error triggers this retry. Older clients omit the hint, so the broker checks their legacy spelling against its own observation (Appendix E.3).
+- A local Claude Code integration MAY send `claim.process_key` on a claim (including a hook or join) or top-level `process_key` on token resume, with or without `instance`. It MUST keep the legacy `process` and derived `session` spellings and omit the hint if the full key is unavailable. The hint grants no authority. Version 2.1 brokers MUST accept a well-formed hint. The reference 2.0.x and 2.1.0 brokers ignore it, but a broker enforcing the closed 1.2 schema can reject it. If a hinted `hello` returns `invalid_params`, the client MUST retry the same request once with only `process_key` omitted. No other error triggers this retry. Older clients omit the hint, so the broker checks their legacy spelling against its own observation (Appendix E.3).
 
 Result of every `hello`:
 
