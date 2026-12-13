@@ -290,10 +290,15 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
 
   // Consecutive machines put one launcher on each broker in mixed runs.
   for (const partition of ["relink", "timeout"] as const) {
-    test(`chat_sync stops a long side turn on ${partition} without a late reply or unrelated close`, async () => {
+    const run = async () => {
       const gate = chatGate(target.url, token);
       const worker = new Machine(`ch${partition}`, { url: gate.url } as Target, token);
       if (worker.native) worker.env.SCP_CLI_ARGV = JSON.stringify(worker.program);
+      const grace = 1000;
+      if (partition === "timeout") {
+        worker.env.SCP_TEST_HOOKS = "1";
+        worker.env.SCP_TEST_CHAT_GRACE_MS = String(grace);
+      }
       const human = await RelayClient.connect(socketPath(desk.env.SCP_DIR!));
       const pids = join(worker.root, "pids");
       const alive = (pid: number) => {
@@ -358,10 +363,10 @@ echo late
           expect(gate.syncs).toBeGreaterThan(before);
         } else {
           gate.hang = true;
-          await waitFor(() => gate.hungStateAt && gate.lostSync, "hung state and lost sync response", 50_000);
+          await waitFor(() => gate.hungStateAt && gate.lostSync, "hung state and lost sync response");
         }
         // The last ready preceded the first lost report. Allow 10 s for launcher cleanup and 5 s for polling under load.
-        const deadline = (gate.hungStateAt ? gate.hungStateAt + 60_000 : performance.now()) + 10_000 + 5000;
+        const deadline = (gate.hungStateAt ? gate.hungStateAt + grace : performance.now()) + 10_000 + 5000;
         await waitFor(() => !alive(leader!) && !alive(descendant!) && !alive(launcher!), "launcher and child group exit", deadline - performance.now());
         expect(gate.replies).toBe(0);
         const said = await human.request<{ messages: { from: string }[] }>("obj_chat_messages", { chat });
@@ -374,7 +379,8 @@ echo late
         await worker.stop();
         gate.stop();
       }
-    }, 180_000);
+    };
+    test(`chat_sync stops a long side turn on ${partition} without a late reply or unrelated close`, run, partition === "timeout" ? 60_000 : 180_000);
   }
 
   test("a forwarded objectives call keeps the hub's failing op and current version in its error", async () => {

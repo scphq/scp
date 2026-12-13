@@ -162,7 +162,9 @@ impl Bridge {
         mut ok: bool,
     ) {
         let signal = self.link().chat_retry.clone();
-        let mut tick = tokio::time::interval_at(started + CHAT_PERIOD, CHAT_PERIOD);
+        let grace = core.lock().await.obj.chat_grace;
+        let period = (grace / 2).clamp(Duration::from_millis(1), CHAT_PERIOD);
+        let mut tick = tokio::time::interval_at(started + period, period);
         let mut backoff = Duration::from_secs(1);
         while self.sync_link(generation) {
             if ok {

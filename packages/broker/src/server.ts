@@ -499,6 +499,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
       options.now,
       chatClock,
+      testChatGrace(options.env ?? process.env),
     )
     core.objRefHome = objRefHome
     core.relabelMachine()
@@ -3489,6 +3490,13 @@ type Compact<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] }
 /** a test hook's value, read only while `SCP_TEST_HOOKS=1`, so a production variable never sets one */
 function testHook(env: Record<string, string | undefined>, name: string): string | undefined {
   return env.SCP_TEST_HOOKS === "1" ? env[name] : undefined
+}
+
+function testChatGrace(env: Record<string, string | undefined>): number | undefined {
+  const raw = testHook(env, "SCP_TEST_CHAT_GRACE_MS")
+  if (!raw || !/^\d+$/.test(raw)) return
+  const ms = Number(raw)
+  return ms > 0 && ms <= 2 ** 31 - 1 ? ms : undefined
 }
 
 function testChatCommand(env: Record<string, string | undefined>): string[] | undefined {
