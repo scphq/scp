@@ -1,1 +1,1 @@
-{ "telegram": { "command": ["swarm", "notify-telegram"] } }
+{ "telegram": {} }

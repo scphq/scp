@@ -116,6 +116,7 @@ impl Broker {
         if let Some(cli) = &cli {
             core.wakers
                 .set_builtin(crate::wake::Wakers::builtin_for(cli));
+            core.notifiers.set_cli(cli);
         }
         let task = cli
             .or_else(|| crate::launch::path_cli(&options.env))

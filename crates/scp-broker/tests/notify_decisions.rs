@@ -482,38 +482,89 @@ async fn a_run_leaves_the_core_free_and_the_caps_hold_per_notifier_and_in_all() 
 }
 
 #[tokio::test]
-async fn a_result_that_cannot_be_recorded_is_not_resent_until_the_broker_restarts() {
+async fn a_result_the_store_refuses_is_written_by_a_later_pass_without_running_again() {
     let rig = rig(0, "").await;
     decide(&rig.core, "choice", json!({})).await;
     rows(&rig.store, "CREATE TRIGGER refuse_notices BEFORE INSERT ON decision_notices BEGIN SELECT RAISE(ABORT, 'refused'); END", &[]).await;
     assert_eq!(tick(&rig.core, 6 * MINUTE).await, 1);
     assert_eq!(runs(&rig.log).len(), 1);
     assert!(audited(&rig.store).await.is_empty());
-    for minutes in [7, 8, 30, 120] {
+    for minutes in [7, 8, 30] {
         assert_eq!(tick(&rig.core, minutes * MINUTE).await, 0);
     }
-    assert_eq!(rig.core.lock().await.notifiers.in_flight(), 0);
+    assert_eq!(rig.core.lock().await.notifiers.unwritten(), 1);
     rows(&rig.store, "DROP TRIGGER refuse_notices", &[]).await;
-    let restarted = rig.restarted().await;
-    assert_eq!(tick(&restarted, 6 * MINUTE).await, 1);
-    assert_eq!(tick(&restarted, 60 * MINUTE).await, 0);
-    assert_eq!(runs(&rig.log).len(), 2);
+    assert_eq!(tick(&rig.core, 31 * MINUTE).await, 0);
+    assert_eq!(runs(&rig.log).len(), 1);
+    assert_eq!(rig.core.lock().await.notifiers.unwritten(), 0);
     assert_eq!(audited(&rig.store).await.len(), 1);
+    assert_eq!(
+        rows(
+            &rig.store,
+            "SELECT notified_at IS NOT NULL AS done FROM decision_notices",
+            &[]
+        )
+        .await,
+        [json!({"done": 1})]
+    );
+    let restarted = rig.restarted().await;
+    assert_eq!(tick(&restarted, 60 * MINUTE).await, 0);
     drop(restarted);
     rig.finish().await;
 }
 
 #[tokio::test]
-async fn a_pass_whose_selection_fails_keeps_no_run_in_flight() {
+async fn a_failed_run_the_store_refuses_is_due_again_by_its_own_time_and_an_unwritten_result_goes_with_its_decision()
+ {
+    let rig = rig(3, "boom").await;
+    let open = decide(&rig.core, "choice", json!({})).await;
+    rows(&rig.store, "CREATE TRIGGER refuse_notices BEFORE INSERT ON decision_notices BEGIN SELECT RAISE(ABORT, 'refused'); END", &[]).await;
+    assert_eq!(tick(&rig.core, 6 * MINUTE).await, 1);
+    assert_eq!(tick(&rig.core, 6 * MINUTE + 30_000).await, 0);
+    assert_eq!(tick(&rig.core, 6 * MINUTE + 65_000).await, 1);
+    assert_eq!(runs(&rig.log).len(), 2);
+    assert_eq!(rig.core.lock().await.notifiers.unwritten(), 1);
+    answer(&rig.core, &open).await;
+    assert_eq!(tick(&rig.core, 20 * MINUTE).await, 0);
+    assert_eq!(rig.core.lock().await.notifiers.unwritten(), 0);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn an_audit_the_store_refuses_rolls_the_notice_back() {
     let rig = rig(0, "").await;
     decide(&rig.core, "choice", json!({})).await;
+    rows(&rig.store, "CREATE TRIGGER refuse_notify BEFORE INSERT ON audit WHEN NEW.event = 'notify' BEGIN SELECT RAISE(ABORT, 'refused'); END", &[]).await;
+    assert_eq!(tick(&rig.core, 6 * MINUTE).await, 1);
+    assert!(
+        rows(&rig.store, "SELECT * FROM decision_notices", &[])
+            .await
+            .is_empty()
+    );
+    assert_eq!(rig.core.lock().await.notifiers.unwritten(), 1);
+    rows(&rig.store, "DROP TRIGGER refuse_notify", &[]).await;
+    assert_eq!(tick(&rig.core, 7 * MINUTE).await, 0);
+    assert_eq!(audited(&rig.store).await.len(), 1);
+    assert_eq!(
+        rows(
+            &rig.store,
+            "SELECT COUNT(*) AS n FROM decision_notices",
+            &[]
+        )
+        .await,
+        [json!({"n": 1})]
+    );
+    assert_eq!(runs(&rig.log).len(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_pass_whose_second_notifier_cannot_be_read_takes_no_slot() {
+    let rig = rig(0, "").await;
+    let open = decide(&rig.core, "choice", json!({})).await;
     rig.configure(json!({"a": {"command": rig.appending(&rig.log, None)}, "b": {"command": rig.appending(&rig.log, None)}}));
-    rows(
-        &rig.store,
-        "ALTER TABLE decision_notices RENAME TO hidden_notices",
-        &[],
-    )
-    .await;
+    // a value the store cannot read, in a row only the second notifier's query joins
+    rows(&rig.store, "INSERT INTO decision_notices (message_id, notifier, notified_at, tried_at, fails) VALUES (?, 'b', NULL, 0, X'00')", &[SqlValue::Text(open.clone())]).await;
     assert!(
         rig.core
             .lock()
@@ -522,15 +573,70 @@ async fn a_pass_whose_selection_fails_keeps_no_run_in_flight() {
             .await
             .is_err()
     );
-    assert_eq!(tick(&rig.core, 6 * MINUTE).await, 0);
     assert_eq!(rig.core.lock().await.notifiers.in_flight(), 0);
     rows(
         &rig.store,
-        "ALTER TABLE hidden_notices RENAME TO decision_notices",
+        "DELETE FROM decision_notices WHERE notifier = 'b'",
         &[],
     )
     .await;
     assert_eq!(tick(&rig.core, 6 * MINUTE).await, 2);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn the_first_notifier_of_a_pass_moves_on_so_none_is_left_out() {
+    let rig = rig(0, "").await;
+    for _ in 0..4 {
+        decide(&rig.core, "choice", json!({})).await;
+    }
+    let names = ["a", "b", "c", "d", "e"];
+    let logs: Vec<PathBuf> = names
+        .iter()
+        .map(|n| rig.dir.join(format!("{n}.log")))
+        .collect();
+    let config: serde_json::Map<String, Value> = names
+        .iter()
+        .zip(&logs)
+        .map(|(n, log)| {
+            (
+                (*n).to_owned(),
+                json!({"command": rig.appending(log, None)}),
+            )
+        })
+        .collect();
+    rig.configure(Value::Object(config));
+    for _ in 0..5 {
+        assert_eq!(tick(&rig.core, 6 * MINUTE).await, RUNNING_MAX);
+    }
+    let counts: Vec<usize> = logs.iter().map(|log| runs(log).len()).collect();
+    assert_eq!(counts, [4, 4, 4, 4, 4]);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn the_built_in_telegram_runs_the_cli_s_notify_telegram() {
+    let rig = rig(0, "").await;
+    decide(&rig.core, "choice", json!({})).await;
+    let cli = rig.dir.join("cli.sh");
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\n[ \"$1\" = notify-telegram ] || exit 9\ncat >> \"$0.log\"\n",
+    )
+    .expect("cli");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    rig.core
+        .lock()
+        .await
+        .notifiers
+        .set_cli(&[cli.to_string_lossy().into_owned()]);
+    rig.configure(json!({"telegram": {"after_s": 600}}));
+    assert_eq!(tick(&rig.core, 6 * MINUTE).await, 0);
+    assert_eq!(tick(&rig.core, 11 * MINUTE).await, 1);
+    let events = runs(&rig.dir.join("cli.sh.log"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "decision");
+    assert_eq!(audited(&rig.store).await[0]["notifier"], json!("telegram"));
     rig.finish().await;
 }
 
@@ -554,7 +660,6 @@ async fn a_timed_out_notifier_loses_its_whole_process_group() {
         tried >= before + 6 * MINUTE + 1000,
         "the wait runs from the end of the failed run"
     );
-    assert_eq!(tick(&rig.core, 6 * MINUTE + 59_000).await, 0);
     let pid: i32 = std::fs::read_to_string(&pidfile)
         .expect("pid")
         .trim()

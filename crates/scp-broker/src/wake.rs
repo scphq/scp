@@ -24,7 +24,7 @@ use crate::state::ConnectionId;
 use crate::store::{Row, SqlValue};
 use crate::views::address;
 
-const TIMEOUT_DEFAULT_S: u64 = 60;
+pub(crate) const TIMEOUT_DEFAULT_S: u64 = 60;
 const TIMEOUT_MAX_S: u64 = 3600;
 const STDERR_KEEP: usize = 1024;
 const STDOUT_KEEP: usize = 4096;
