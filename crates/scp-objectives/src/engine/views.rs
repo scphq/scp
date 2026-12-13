@@ -779,6 +779,9 @@ impl Objectives {
         let max = self.limits.obj_page_max;
         let limit = page_limit(p.get("limit"), (max as f64).min(50.0), max)
             .ok_or_else(|| invalid(format!("limit is 1 to {max}")))?;
+        if spaces.is_empty() {
+            return Ok(json!({"items": [], "cursor": null, "total": 0, "principals": {}}));
+        }
         for (s, _) in &spaces {
             self.maintain(ctx, s).await?;
         }
@@ -811,6 +814,11 @@ impl Objectives {
                     let v = self.record_row(ctx, ObjRecordType::View, view).await?;
                     if let Some(own) = &v.space {
                         spaces.retain(|(s, _)| &s.row.id == own);
+                        if spaces.is_empty() {
+                            return Ok(
+                                json!({"items": [], "cursor": null, "total": 0, "principals": {}}),
+                            );
+                        }
                     }
                     let data = json_stored(Some(&v.data), json!({"filter": null, "sort": []}))?;
                     if let Some(f) = data.get("filter").filter(|f| truthy(f)) {
@@ -840,9 +848,6 @@ impl Objectives {
         }
         for filter in &filters {
             review::check_review_filter(filter, self.reviews_enabled())?;
-        }
-        if spaces.is_empty() {
-            return Ok(json!({"items": [], "cursor": null, "total": 0, "principals": {}}));
         }
         let d = self.sql().dialect();
         let list: Vec<Space> = spaces.iter().map(|(s, _)| s.clone()).collect();

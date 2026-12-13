@@ -27,6 +27,7 @@ pub struct State {
     pub facts: bool,
     pub serve: bool,
     pub guards: bool,
+    pub test_only_unguarded_postgres_reviews: bool,
     pub barrier: Arc<tokio::sync::RwLock<()>>,
     pub journal: Option<Arc<dyn ObjSql>>,
     pub controllers: BTreeMap<String, Option<String>>,
@@ -104,6 +105,9 @@ impl ObjHost for Host {
     }
     fn sqlite_review_guards(&self) -> bool {
         self.s().guards
+    }
+    fn test_only_unguarded_postgres_reviews(&self) -> bool {
+        self.s().test_only_unguarded_postgres_reviews
     }
     fn home(&self) -> String {
         "local".into()
@@ -339,6 +343,7 @@ impl World {
             facts: reviews,
             serve: reviews,
             guards: reviews && sql.dialect() == Dialect::Sqlite,
+            test_only_unguarded_postgres_reviews: reviews && sql.dialect() == Dialect::Postgres,
             journal: reviews.then(|| sql.clone()),
             ..Default::default()
         }));

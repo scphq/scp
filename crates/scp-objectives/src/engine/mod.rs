@@ -202,7 +202,6 @@ pub struct Ctx {
     /// where the current mutation's messages start in `deliveries`: a wake it triggers withholds only those
     pub delivery_mark: usize,
     batch_op: Option<usize>,
-    batch_client_id: Option<String>,
     replayed: bool,
     review_wakes: Vec<decisions::ReviewWake>,
     delivery_ends: Vec<usize>,
@@ -310,7 +309,6 @@ impl Ctx {
             upkeep: IndexSet::new(),
             delivery_mark: 0,
             batch_op: None,
-            batch_client_id: None,
             replayed: false,
             review_wakes: Vec::new(),
             delivery_ends: Vec::new(),
@@ -809,7 +807,10 @@ impl Objectives {
                 && self.sql.snapshots()
                 && self.sql.in_write_transaction().is_some()
                 && self.sql.in_transaction().is_some()
-                && (self.sql.dialect() == Dialect::Postgres || guards);
+                && match self.sql.dialect() {
+                    Dialect::Sqlite => guards,
+                    Dialect::Postgres => self.host.test_only_unguarded_postgres_reviews(),
+                };
             self.review_ready.store(ready, Ordering::Release);
         });
         Ok(())
@@ -924,12 +925,12 @@ impl Objectives {
     }
 
     async fn identity_delta(&self, ids: &[String], binding: Option<&str>) -> Res<ObjOutbox> {
+        if ids.is_empty() || (!self.reviews_enabled() && self.host.review_host().is_none()) {
+            return Ok(ObjOutbox::default());
+        }
         let mut ctx = Ctx::system();
         ctx.in_tx = true;
         let write = self.review_write(&ctx)?;
-        if ids.is_empty() || (!self.reviews_enabled() && self.host.review_host().is_none()) {
-            return Ok(ctx.outbox());
-        }
         let host = self.review_facts()?;
         let revision = host.identity_revision().map_err(lookup_error)?;
         if let Some(id) = binding {
@@ -1356,9 +1357,6 @@ impl Objectives {
             Value::String(s) if !s.is_empty() && js_len(&s) <= 128 => s,
             _ => return Err(invalid("client_id is 1 to 128 characters")),
         };
-        if ctx.batch_client_id.as_ref() == Some(&client_id) {
-            return Err(invalid("a batch op cannot reuse the batch's client_id"));
-        }
         params.shift_remove("client_id");
         let hash = self.host.hash(&query::js_stringify(&json!([
             method,
@@ -1424,13 +1422,7 @@ impl Objectives {
         let events_mark = ctx.events.len();
         let wake_mark = ctx.review_wakes.len();
         let outer = ctx.touched.replace(IndexSet::new());
-        if method == "obj_batch" {
-            ctx.batch_client_id = Some(client_id.clone());
-        }
         let result = self.dispatch(ctx, method, params.clone()).await;
-        if method == "obj_batch" {
-            ctx.batch_client_id = None;
-        }
         let inner = std::mem::replace(&mut ctx.touched, outer).unwrap_or_default();
         if let Some(outer) = &mut ctx.touched {
             outer.extend(inner.iter().cloned());
@@ -1470,7 +1462,7 @@ impl Objectives {
             )
             .await?;
         for wake in &mut ctx.review_wakes[wake_mark..] {
-            wake.keys.push((client_id.clone(), method == "obj_batch"));
+            wake.keys.insert(client_id.clone(), method == "obj_batch");
         }
         Ok(result)
     }

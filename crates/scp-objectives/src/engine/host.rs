@@ -173,6 +173,10 @@ pub trait ObjHost: Send + Sync {
     fn sqlite_review_guards(&self) -> bool {
         false
     }
+    #[doc(hidden)]
+    fn test_only_unguarded_postgres_reviews(&self) -> bool {
+        false
+    }
     /// `local` on a broker, the org handle on a hub
     fn home(&self) -> String;
     /// whether an address's first segment names this home

@@ -698,6 +698,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_reviews_stay_disabled() {
+        use crate::{LocalObjectivesProvider, ObjectivesProvider, store::PostgresObjStore};
+
+        let Some(pool) = support::pg_pool().await else {
+            return;
+        };
+        let sql = Arc::new(PostgresObjStore::from_pool(pool));
+        for serve in [false, true] {
+            let host = support::Host(Arc::new(Mutex::new(support::State {
+                serve,
+                facts: serve,
+                ..Default::default()
+            })));
+            let obj = Objectives::new(sql.clone(), Arc::new(host), None);
+            obj.migrate().await.unwrap();
+            let provider = LocalObjectivesProvider::new(obj);
+            assert!(!provider.engine().reviews_enabled());
+            assert!(
+                !provider
+                    .capabilities()
+                    .iter()
+                    .any(|p| p == "objectives.reviews")
+            );
+            for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
+                let error = provider
+                    .engine()
+                    .call(&human(), method, json!({}))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, ErrorCode::MethodNotFound);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_identity_hooks_need_no_writer() {
+        let w = World::new().await;
+        assert_eq!(w.obj.sql().in_write_transaction(), Some(false));
+        let ids = [human().principal];
+        let identity = w.obj.identity_changed_in_tx(&ids).await.unwrap();
+        let controller = w.obj.controller_changed_in_tx(&ids[0]).await.unwrap();
+        assert!(identity.is_empty() && controller.is_empty());
+    }
+
+    #[tokio::test]
     async fn review_default_off() {
         let (w, _) = World::seeded().await;
         assert!(!w.obj.reviews_enabled());
@@ -975,6 +1020,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_review_status_preserves_ordinary_update() {
+        let (w, _) = capable(false).await;
+        let agent = w.agent("ep_worker");
+        let item = issue(&w).await;
+        let obj = &w.obj;
+        w.state.lock().unwrap().refuse_dispatch = true;
+        let (_pin, _) = obj.pin_reviews().await.unwrap();
+        obj.sql()
+            .transaction(Box::pin(async {
+                let mut ctx = Ctx::new(human());
+                ctx.in_tx = true;
+                let space = obj.space_fresh(&item.space).await?;
+                obj.review_change(
+                    &mut ctx,
+                    &space,
+                    &item,
+                    None,
+                    events::RoundEvent {
+                        id: "round",
+                        reviewer: &agent.principal,
+                        requested_by: "ep_human",
+                        state: ObjReviewState::Requested,
+                        used_version: None,
+                        dismissal: None,
+                    },
+                )
+                .await?;
+                obj.event(
+                    &mut ctx,
+                    &space,
+                    Some(&item),
+                    crate::types::ObjEventType::Updated,
+                    None,
+                    None,
+                    "changed title",
+                    None,
+                    std::slice::from_ref(&agent.principal),
+                )
+                .await?;
+                assert_eq!(ctx.deliveries.len(), 2);
+                obj.deliver(&mut ctx).await?;
+                Ok(Value::Null)
+            }))
+            .await
+            .unwrap();
+        let journal = w.journal().await;
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].1["obj"]["type"], "updated");
+        assert!(
+            journal[0].1["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("changed title")
+        );
+    }
+
+    #[tokio::test]
     async fn review_writer_evidence_and_effects() {
         let w = World::with_reviews(store().await, true).await;
         w.ok(
@@ -1061,6 +1163,8 @@ mod tests {
             w.code(&h, "obj_spaces", json!({"reviews": false})).await,
             "invalid_params"
         );
+        let create = json!({"slug":"scp", "key":"SCP", "client_id":"first"});
+        let space = w.ok(&h, "obj_space_create", create.clone()).await;
         for filter in [
             json!("review:requested"),
             json!({"field":"reviewer","value":"me"}),
@@ -1070,8 +1174,6 @@ mod tests {
                 "invalid_params"
             );
         }
-        let create = json!({"slug":"scp", "key":"SCP", "client_id":"first"});
-        let space = w.ok(&h, "obj_space_create", create.clone()).await;
         let item = issue(&w).await;
         let result = sql
             .transaction(Box::pin(async {

@@ -1041,6 +1041,57 @@ async fn late_change(presence: &str, reassign: bool) {
     assert_eq!(effects(&w).await, mark);
 }
 
+#[tokio::test]
+async fn skipped_wake_replays_shared_batch_key() {
+    let (w, _) = setup(false, true).await;
+    endpoint(&w, "online");
+    let peer = w.member(PEER);
+    let id = create(&w, json!({"state":"in_review","agent":WORKER})).await;
+    let round = request(&w, &id, PEER, &human()).await;
+    let params = send_back(&round);
+    let op = json!({"method":"obj_review_decide","params":params});
+    let batch = json!({"client_id":params["client_id"],"ops":[op,op]});
+    w.state.lock().unwrap().refuse_dispatch = true;
+    let out = w.ok(&peer, "obj_batch", batch.clone()).await;
+    w.state.lock().unwrap().refuse_dispatch = false;
+    let result = &out["results"][0];
+    assert_eq!(out["results"][1], *result);
+    check_wake(&w, &round, result, Some(WORKER), "skipped").await;
+    let after = effects(&w).await;
+    assert_eq!(w.ok(&peer, "obj_batch", batch).await, out);
+    assert_eq!(effects(&w).await, after);
+}
+
+#[tokio::test]
+async fn postgres_wake_survives_row_update() {
+    if std::env::var("SCP_TEST_PG_URL")
+        .or_else(|_| std::env::var("SCP_RELAY_TEST_PG"))
+        .is_err()
+    {
+        return;
+    }
+    let (w, _) = setup(false, false).await;
+    let sql = w.obj.sql();
+    sql.all(
+        "CREATE FUNCTION touch_wake() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           UPDATE obj_wakes SET outcome = NEW.outcome WHERE item = NEW.item AND at = NEW.at;
+           RETURN NEW;
+         END; $$",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.all(
+        "CREATE TRIGGER touch_wake AFTER INSERT ON obj_wakes
+         FOR EACH ROW EXECUTE FUNCTION touch_wake()",
+        &[],
+    )
+    .await
+    .unwrap();
+    dispatch_failure(&w, "online").await;
+}
+
 async fn dispatch_failure(w: &World, presence: &str) {
     endpoint(w, presence);
     let root = w.agent(ROOT);

@@ -816,26 +816,31 @@ impl Objectives {
         }
         let item = self.item_fresh(&d.obj.item).await?;
         let space = self.space_fresh(&item.space).await?;
+        let event = || {
+            ctx.events
+                .iter()
+                .find(|e| e.space == item.space && e.seq == d.obj.seq)
+                .map(|e| &e.event)
+        };
         let related = if d.obj.kind == ObjEventType::Related {
-            Some(
-                &ctx.events
-                    .iter()
-                    .find(|e| e.space == item.space && e.seq == d.obj.seq)
-                    .ok_or_else(|| sql::storage("missing relation event"))?
-                    .event,
-            )
+            Some(event().ok_or_else(|| sql::storage("missing relation event"))?)
         } else {
             None
         };
+        let review_status = d.obj.kind == ObjEventType::Updated
+            && event()
+                .and_then(|e| e.changes.as_ref())
+                .is_some_and(|changes| changes.contains_key("review"));
         let mut groups = IndexMap::<String, Vec<String>>::new();
         for id in std::mem::take(&mut d.to) {
             if !self.status_recipient(&id, &space).await? {
                 continue;
             }
-            if d.obj.kind == ObjEventType::Updated {
+            if review_status {
                 let mut status = d.clone();
                 status.to.push(id);
-                self.review_facts()?
+                let _ = self
+                    .review_facts()?
                     .deliver_status(status)
                     .await
                     .map_err(enlist_error)?;

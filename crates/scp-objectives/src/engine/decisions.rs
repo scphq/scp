@@ -7,15 +7,16 @@ use crate::sql_args;
 use crate::types::{
     ObjCategory, ObjEventType, ObjPrincipalKind, ObjPrincipalView, ObjPrincipals, ObjStatus,
 };
+use indexmap::IndexMap;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 pub(super) struct ReviewWake {
     pub delivery: usize,
     pub op: Option<usize>,
-    pub keys: Vec<(String, bool)>,
+    pub keys: IndexMap<String, bool>,
     event: usize,
-    row: SqlValue,
+    key: i64,
     target: String,
     round: String,
     live: bool,
@@ -1683,7 +1684,7 @@ impl Objectives {
         {
             let returning = match self.sql.dialect() {
                 Dialect::Sqlite => "rowid AS wake_key",
-                Dialect::Postgres => "ctid::text AS wake_key",
+                Dialect::Postgres => "at AS wake_key",
             };
             let row = sql::one(
                 self.sql(),
@@ -1692,11 +1693,7 @@ impl Objectives {
             )
             .await?
             .ok_or_else(|| sql::storage("missing wake"))?;
-            let key = match self.sql.dialect() {
-                Dialect::Sqlite => SqlValue::Int(row.int("wake_key")?),
-                Dialect::Postgres => SqlValue::Text(row.str("wake_key")?),
-            };
-            Some((round, target, key))
+            Some((round, target, row.int("wake_key")?))
         } else {
             self.sql.all(insert, &args).await?;
             None
@@ -1738,9 +1735,9 @@ impl Objectives {
             ctx.review_wakes.push(ReviewWake {
                 delivery: ctx.deliveries.len(),
                 op: ctx.batch_op,
-                keys: Vec::new(),
+                keys: IndexMap::new(),
                 event: ctx.events.len() - 1,
-                row: key,
+                key,
                 target: target.clone(),
                 round: round.to_owned(),
                 live: outcome == "live",
@@ -1817,17 +1814,28 @@ impl Objectives {
         if sent {
             return Ok(());
         }
-        let statement = match self.sql.dialect() {
+        let rows = match self.sql.dialect() {
             Dialect::Sqlite => {
-                "UPDATE obj_wakes SET outcome = 'skipped' WHERE rowid = ? RETURNING item"
+                self.sql
+                    .all(
+                        "UPDATE obj_wakes SET outcome = 'skipped' WHERE rowid = ? RETURNING item",
+                        &sql_args![wake.key],
+                    )
+                    .await?
             }
             Dialect::Postgres => {
-                "UPDATE obj_wakes SET outcome = 'skipped' WHERE ctid = ?::text::tid RETURNING item"
+                self.sql
+                    .all(
+                        "UPDATE obj_wakes SET outcome = 'skipped' WHERE item = ? AND at = ? AND by = ?
+                         AND reason = 'sent_back' AND outcome != 'throttled' RETURNING item",
+                        &sql_args![&item.id, wake.key, &ctx.caller.principal],
+                    )
+                    .await?
             }
         };
-        let row = sql::one(self.sql(), statement, std::slice::from_ref(&wake.row))
-            .await?
-            .ok_or_else(|| sql::storage("missing wake row"))?;
+        let [row] = rows.as_slice() else {
+            return Err(sql::storage("expected one wake row"));
+        };
         if row.str("item")? != item.id {
             return Err(sql::storage("wake item changed"));
         }

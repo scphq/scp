@@ -58,6 +58,32 @@ async fn counted() -> (World, Arc<Counting>) {
 }
 
 #[tokio::test]
+async fn batch_and_op_share_client_id() {
+    for reviews in [false, true] {
+        let w = if reviews {
+            World::with_reviews(store().await, false).await
+        } else {
+            World::new().await
+        };
+        assert_eq!(w.obj.reviews_enabled(), reviews);
+        w.ok(
+            &human(),
+            "obj_space_create",
+            json!({"slug":"scp","key":"SCP"}),
+        )
+        .await;
+        let params = json!({"space":"scp","kind":"issue","title":"Check","client_id":"shared"});
+        let batch = json!({
+            "client_id":"shared","ops":[{"method":"obj_create","params":params}]
+        });
+        let first = w.ok(&human(), "obj_batch", batch.clone()).await;
+        assert_eq!(first["results"][0]["number"], 1);
+        assert_eq!(w.ok(&human(), "obj_batch", batch).await, first);
+        assert_eq!(w.code(&human(), "obj_create", params).await, "invalid_params");
+    }
+}
+
+#[tokio::test]
 async fn a_hundred_labelled_creates_share_reads_and_writes() {
     let (w, sql) = counted().await;
     let ids = projects(&w).await;
