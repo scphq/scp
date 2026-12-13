@@ -145,6 +145,11 @@ brokerSuite("broker spawn", (start) => {
     expect((await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 3 })).handback).toBeNull();
     const plain = await lead.request<Grant>("grant", { name: "plain" });
     expect(await refusal(lead.request("spawn_exit", { grant: plain.token, code: 0 }))).toBe("not_found");
+    const spent = await lead.request<Grant>("grant", { name: "spent" });
+    await (await broker.agent("spent", "codex", {}, { grant: spent.token })).request("status", { state: "working", note: "busy" });
+    expect(await refusal(lead.request("spawn_exit", { grant: spent.token, code: 0 }))).toBe("not_found");
+    const listed = (await lead.request<{ endpoints: View[] }>("list", { all: true })).endpoints;
+    expect(listed.find((e) => e.address === "local/spent")?.status).toEqual({ state: "working", note: "busy" });
     expect(await inbox(lead)).toHaveLength(1);
     expect(await refusal(lead.request("spawn_exit", { grant: `krt_${"0".repeat(64)}`, code: 0 }))).toBe("not_found");
     expect(await refusal(lead.request("spawn_exit", { grant: grant.token, code: -1 }, { unchecked: true }))).toBe("invalid_params");
@@ -171,6 +176,8 @@ brokerSuite("broker spawn", (start) => {
     const send = await worker.request<{ id: string }>("send", { to: "lead", body: "progress" });
     const first = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "shipped" });
     const second = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "again", run: 2 });
+    const repeat = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0 });
+    expect(repeat.handback).toBeNull();
     const never = await lead.request<Grant>("grant", { name: "never", spawn: true });
     const relay = await lead.request<Exit>("spawn_exit", { grant: never.token, code: 5, output: "boom" });
     const mine = await human.request<Grant>("grant", { name: "hw", spawn: true, under: "lead" });
@@ -194,24 +201,27 @@ brokerSuite("broker spawn", (start) => {
         e.type === "message"
           ? [names.get(e.id as string) ?? `other ${e.id}`]
           : e.type === "status"
-            ? [`${e.endpoint} ${(e.status as { state: string }).state}`]
+            ? [`${e.endpoint} ${(e.status as { state: string; note: string }).state}: ${(e.status as { note: string }).note}`]
             : [],
       );
     };
     const all = [
       "send w>lead",
       "handback w>lead",
-      "local/w done",
+      "local/w done: exited 0",
       "run 2 w>lead",
-      "local/w done",
+      "local/w done: exited 0; exited 0",
+      "local/w done: exited 0; exited 0; exited 0",
       "handback relay>lead",
       "send hw>human",
       "handback hw>human",
-      "local/hw done",
+      "local/hw done: exited 0",
     ];
+    const done = (exit: Exit) => `${exit.endpoint?.address} ${exit.endpoint?.status?.state}: ${exit.endpoint?.status?.note}`;
+    expect([first, second, repeat, own].map(done)).toEqual(all.filter((name) => name.includes(" done: ")));
     expect(await seen(human)).toEqual(all);
     expect(await seen(lead)).toEqual(all.filter((name) => name !== "handback relay>lead"));
-    expect(await seen(scoped)).toEqual(["send hw>human", "handback hw>human", "local/hw done"]);
+    expect(await seen(scoped)).toEqual(["send hw>human", "handback hw>human", "local/hw done: exited 0"]);
     const handbacks = [first, second, relay, own].map((exit) => exit.handback);
     const stored = [...(await inbox(lead)), ...(await inbox(human))].filter((m) => handbacks.includes(m.id));
     expect(stored).toHaveLength(4);

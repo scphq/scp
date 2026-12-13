@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RelayClient, socketPath } from "@scp-dev/broker";
@@ -491,10 +492,29 @@ echo late
         return rows.includes("acme/desk/lead") && rows.includes("acme/desk/worker");
       }, "spawner and worker mirrored");
       const exited = await lead.spawnExit({ grant, code: 0, output: "PRIVATE-HANDBACK-OUTPUT" });
-      expect(exited.handback).toMatch(/^msg_/);
-      const event = await waitFor(() => hub.notifications("fleet").find((e) => e.local === true && e.kind === "handback"), "local handback event");
-      expect(event).toMatchObject({ type: "message", local: true, machine: "desk", kind: "handback", from: "acme/desk/worker", to: ["acme/desk/lead"] });
-      expect(JSON.stringify(hub.notifications("fleet"))).not.toContain("PRIVATE-HANDBACK-OUTPUT");
+      const stored = (await lead.request<{ messages: { id: string; thread: string }[] }>("inbox")).messages.find((m) => m.id === exited.handback)!;
+      const marker = await lead.request<{ id: string }>("send", { to: "worker", body: "PRIVATE-MARKER-BODY" });
+      const hashed = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 32);
+      const local = () => hub.notifications("fleet").filter((e) => e.local === true);
+      await waitFor(() => local().some((e) => e.id === hashed(marker.id)), "the marker's local event");
+      const before = local().slice(
+        0,
+        local().findIndex((e) => e.id === hashed(marker.id)),
+      );
+      expect(before.filter((e) => e.kind === "handback")).toEqual([
+        {
+          type: "message",
+          local: true,
+          machine: "desk",
+          kind: "handback",
+          from: "acme/desk/worker",
+          to: ["acme/desk/lead"],
+          id: hashed(stored.id),
+          thread: hashed(stored.thread),
+          at: expect.anything(),
+        },
+      ]);
+      expect(JSON.stringify(hub.notifications("fleet"))).not.toMatch(/PRIVATE-(HANDBACK-OUTPUT|MARKER-BODY)/);
     } finally {
       worker.close();
     }
