@@ -227,7 +227,7 @@ fn start_claude(name: &str) -> Result<(), Fail> {
         Ok(())
     } else {
         Err(failed(format!(
-            "{CLI_NAME} claude --bg did not start local/{name}"
+            "{CLI_NAME} claude --bg did not start local/{name}; if it left a background session, claude agents lists it and claude stop <id> stops it"
         )))
     }
 }
