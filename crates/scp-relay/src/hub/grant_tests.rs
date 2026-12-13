@@ -184,7 +184,10 @@ fn a_rebound_machine_rejects_mirrors_from_the_old_bridge_with_the_same_token() {
             let (hub, g) = relay_fixture(&url, None).await;
             let old = Link::open(&hub, &g).await;
             let store = scp_relay_store::connect(&url).await.unwrap();
-            store.remove_machine(&g.user_id, "desk", None).await.unwrap();
+            store
+                .remove_machine(&g.user_id, "desk", None)
+                .await
+                .unwrap();
             let peer = Arc::new(
                 Hub::new(store.clone(), crate::http::Limits::default())
                     .with_objectives(ObjBackend::beside(&url)),
