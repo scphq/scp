@@ -718,7 +718,8 @@ describe("relay setup on a lived-in HOME", () => {
   })
 
   test("agy is allowed the messaging tools a spawned worker gets, each a relay tool, never relay_spawn or the tools that change who may message whom", () => {
-    for (const tool of MESSAGING_TOOLS) expect(TOOLS.map((each) => each.name)).toContain(tool)
+    const names: string[] = TOOLS.map((each) => each.name)
+    for (const tool of MESSAGING_TOOLS) expect(names).toContain(tool)
     for (const tool of ["relay_spawn", "relay_rules", "relay_group", "relay_join", "relay_link_accept", "relay_topics", "relay_objectives", "relay_peek"])
       expect(agyRules()).not.toContain(`mcp(${SERVER}/${tool})`)
     const f = fixture()
