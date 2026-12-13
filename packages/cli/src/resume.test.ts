@@ -65,6 +65,31 @@ test("swarm kimi: a new session takes its agent on the turn that opens it, and a
   expect(() => resumeLaunch("kimi", ["--prompt"], {})).toThrow("--prompt takes a value")
 })
 
+for (const worktree of [["-w", "wt1"], ["-w=wt1"], ["--worktree", "wt1"], ["--worktree=wt1"]]) {
+  test(`swarm kimi: only the opening turn takes ${worktree.join(" ")}`, async () => {
+    const { resumeLaunch, turnArgv } = await import("./resume")
+    const args = [...worktree, "-p", "hi"]
+    const launch = resumeLaunch("kimi", args, {})
+    expect(launch.first).toEqual(args)
+    expect(turnArgv(launch, "msg", "session_1")).toEqual(["-S", "session_1", "-p", "msg"])
+  })
+}
+
+test("swarm kimi: the first message opens the worktree when there is no prompt", async () => {
+  const { resumeLaunch, turnArgv } = await import("./resume")
+  const launch = resumeLaunch("kimi", ["-w", "wt1"], {})
+  expect(launch.first).toBeUndefined()
+  expect(turnArgv(launch, "msg")).toEqual(["-w", "wt1", "-p", "msg"])
+  expect(turnArgv(launch, "next", "session_1")).toEqual(["-S", "session_1", "-p", "next"])
+})
+
+test("swarm kimi refuses a worktree with a session id", async () => {
+  const { resumeLaunch } = await import("./resume")
+  expect(() => resumeLaunch("kimi", ["-w", "wt1", "-S", "s9"], {})).toThrow(
+    "swarm kimi: -w does not go with a session to resume: it keeps the agent, environment and worktree it started with",
+  )
+})
+
 test("swarm kimi refuses to start without a scp hook in Kimi's config", async () => {
   const { kimiHooksProblem } = await import("./resume")
   const root = mkdtempSync(join(tmpdir(), "scp-kimi-hooks-"))

@@ -2,6 +2,7 @@
 
 use scp_cli::fleet::json::Json;
 use scp_cli::spawn::codex_queue::codex_lock_path;
+use scp_cli::spawn::hold::resume_base;
 use scp_cli::spawn::wake::parse_hold_ref;
 use scp_mcp::identity::codex_thread;
 use scp_mcp::ps::Env;
@@ -39,6 +40,17 @@ fn hold_refs_parse_as_spawn_wrote_them_and_rewrite_as_json_stringify_does() {
             }
         }
     }
+}
+
+#[test]
+fn kimi_resumes_a_worktree_session_by_id_alone() {
+    let command = ["kimi", "-w", "wt1", "-p", "hi"].map(String::from);
+    assert_eq!(
+        resume_base(&command, "session_1").unwrap(),
+        ["kimi", "-S", "session_1", "-p"]
+    );
+    let conflict = ["kimi", "-w", "wt1", "-S", "s9", "-p", "hi"].map(String::from);
+    assert_eq!(resume_base(&conflict, "session_1"), None);
 }
 
 #[test]

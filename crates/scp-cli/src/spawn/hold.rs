@@ -91,6 +91,8 @@ const KIMI: ResumeSpec = ResumeSpec {
         "--agent-file",
         "--environment",
         "--environment-cwd",
+        "-w",
+        "--worktree",
     ],
 };
 

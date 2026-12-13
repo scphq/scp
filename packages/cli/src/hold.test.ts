@@ -57,6 +57,14 @@ describe("a held worker's resume", () => {
     expect(resumeBase(["kimi", "-S", "old", "--agent", "rev", "-p", "hi"], "session_1")).toBeUndefined()
   })
 
+  test("kimi resumes a worktree session by id alone", () => {
+    expect(resumeBase(["kimi", "-w", "wt1", "-p", "hi"], "session_1")).toEqual(["kimi", "-S", "session_1", "-p"])
+  })
+
+  test("kimi with both a worktree and a session id cannot be held", () => {
+    expect(resumeBase(["kimi", "-w", "wt1", "-S", "s9", "-p", "hi"], "session_1")).toBeUndefined()
+  })
+
   test("muse exec resumes as exec --session-id <id>, without the first prompt's file, images and worktree; not without a session log", () => {
     expect(resumeBase(["muse", "--model", "m", "exec", "--yolo", "--image", "a.png", "-w", "create", "--prompt-file", "p.md"], "s-1")).toEqual([
       "muse",

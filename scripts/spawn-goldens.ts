@@ -949,6 +949,8 @@ for (const [command, session] of [
   [["kimi", "--session=", "-p", "hi"], "session_1"],
   [["kimi", "-p", "hi", "-r", "--auto"], "session_1"],
   [["kimi", "--environment", "e", "--environment-cwd=/w", "-m", "m", "-p", "hi"], "session_1"],
+  [["kimi", "-w", "wt1", "-p", "hi"], "session_1"],
+  [["kimi", "--worktree=wt1", "-p", "hi"], "session_1"],
   [["kimi", "-C", "-p", "hi"], "session_1"],
   [["kimi", "-S", "old", "--agent-file=a.md", "-p", "hi"], "session_1"],
   [["kimi", "--auto"], "session_1"],

@@ -47,7 +47,7 @@ const SPECS: Record<ResumeHarness, { bin: string; refused: string[]; prompt: str
     refused: ["-c", "--continue", "-C"],
     prompt: ["-p", "--prompt"],
     ids: ["-S", "--session", "-r", "--resume"],
-    opens: ["--agent", "--agent-file", "--environment", "--environment-cwd"],
+    opens: ["--agent", "--agent-file", "--environment", "--environment-cwd", "-w", "--worktree"],
     resume: "-S",
   },
 }
@@ -76,9 +76,9 @@ export const KIMI_HELP = `${CLI_NAME} kimi [--name N | --as N] [--root] [--under
   runs kimi headless with wake on. A -p prompt starts the first turn. Without one, the first message starts it.
   New messages start a resumed turn (kimi -S <id> -p <message>), including for a kimi -p worker held or revived
   by ${CLI_NAME} spawn. They never arrive through a held stop because print mode does not continue after a denied stop.
-  Kimi assigns each new session an id. Only the opening turn takes --agent, --agent-file, --environment and
-  --environment-cwd. ${CLI_NAME} kimi refuses them with a session id. It also refuses -c, --continue and -C because
-  they continue the directory's latest session. Use -S <id> to choose the session to resume.
+  Kimi assigns each new session an id. Only the opening turn takes --agent, --agent-file, --environment,
+  --environment-cwd and -w/--worktree. ${CLI_NAME} kimi refuses them with a session id. It also refuses -c, --continue
+  and -C because they continue the directory's latest session. Use -S <id> to choose the session to resume.
   Each of -S, --session, -r and --resume requires an id. Bare -S opens Kimi's picker only in an interactive
   session. Print mode refuses it. Run plain kimi for an interactive session. Its hooks deliver messages at each
   prompt, but nothing local can start a turn.
@@ -182,7 +182,9 @@ export function resumeLaunch(harness: ResumeHarness, args: string[], env: Env, u
     const last = (pair: number) => [...ids].filter(([flag]) => spec.ids.slice(pair, pair + 2).includes(flag)).at(-1)?.[1]
     const id = last(0) ?? last(2)
     if (id !== undefined && opens.length)
-      throw new RelayUsage(`${CLI_NAME} ${harness}: ${opens[0]} does not go with a session to resume: it keeps the agent and environment it started with`)
+      throw new RelayUsage(
+        `${CLI_NAME} ${harness}: ${opens[0]} does not go with a session to resume: it keeps the agent, environment and worktree it started with`,
+      )
     return {
       harness,
       ...named,

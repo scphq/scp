@@ -769,6 +769,8 @@ describe.skipIf(!swarmBinary || !node)("swarm agy, swarm grok and swarm kimi: th
         [["-S", "-p", "hi"]],
         [["--resume="]],
         [["-S", "s1", "--agent", "rev", "-p", "hi"]],
+        [["-w", "wt1", "-S", "s9", "-p", "hi"]],
+        [["--worktree=wt1", "-p", "hi"]],
         [["--agent"]],
         [[], { SCP_KIMI_BIN: "", PATH: "/nonexistent" }],
         [["-p", "hi"]],
@@ -782,9 +784,9 @@ describe.skipIf(!swarmBinary || !node)("swarm agy, swarm grok and swarm kimi: th
       })
   })
 
-  test("kimi: its agent goes to the turn that opens the session, each message resumes the session its hooks reported, and an unreported one stops it", async () => {
+  test("kimi: only the opening turn takes the agent and worktree, then messages resume the reported session or stop if none was reported", async () => {
     const out = await same(async (m) => {
-      const waited = supervise(m, "kimi", ["--name", "k", "--", "-m", "m", "--agent", "rev", "-p", "hi"], /$^/)
+      const waited = supervise(m, "kimi", ["--name", "k", "--", "-m", "m", "--agent", "rev", "--worktree=wt1", "-p", "hi"], /$^/)
       await until(() => turns(m) === 1)
       await send(m, "local/k", "ping")
       await until(() => turns(m) === 2)
@@ -795,7 +797,7 @@ describe.skipIf(!swarmBinary || !node)("swarm agy, swarm grok and swarm kimi: th
       return [await waited, await silent]
     }, kimiMachine)
     const log = (out[0] as { records: Record<string, string> }).records["turns.log"]
-    expect(log).toContain('["-m","m","--agent","rev","-p","hi"]')
+    expect(log).toContain('["-m","m","--agent","rev","--worktree=wt1","-p","hi"]')
     expect(log).toContain('["-m","m","-S","session_1","-p"')
     expect(out[1]).toMatchObject({ code: 1, stderr: expect.stringContaining("kimi's swarm hooks did not report the session") })
   })

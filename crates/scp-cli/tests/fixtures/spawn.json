@@ -862,6 +862,8 @@
 {"fn":"resumeBase","input":{"command":["kimi","--session=","-p","hi"],"session":"session_1"},"output":null},
 {"fn":"resumeBase","input":{"command":["kimi","-p","hi","-r","--auto"],"session":"session_1"},"output":null},
 {"fn":"resumeBase","input":{"command":["kimi","--environment","e","--environment-cwd=/w","-m","m","-p","hi"],"session":"session_1"},"output":["kimi","-m","m","-S","session_1","-p"]},
+{"fn":"resumeBase","input":{"command":["kimi","-w","wt1","-p","hi"],"session":"session_1"},"output":["kimi","-S","session_1","-p"]},
+{"fn":"resumeBase","input":{"command":["kimi","--worktree=wt1","-p","hi"],"session":"session_1"},"output":["kimi","-S","session_1","-p"]},
 {"fn":"resumeBase","input":{"command":["kimi","-C","-p","hi"],"session":"session_1"},"output":null},
 {"fn":"resumeBase","input":{"command":["kimi","-S","old","--agent-file=a.md","-p","hi"],"session":"session_1"},"output":null},
 {"fn":"resumeBase","input":{"command":["kimi","--auto"],"session":"session_1"},"output":null},

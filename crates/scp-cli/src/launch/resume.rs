@@ -84,6 +84,8 @@ const KIMI: Spec = Spec {
         "--agent-file",
         "--environment",
         "--environment-cwd",
+        "-w",
+        "--worktree",
     ],
     resume: "-S",
 };
@@ -283,7 +285,7 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
         });
         if let (Some(_), Some(flag)) = (&id, opens.first()) {
             return Err(usage(format!(
-                "{CLI_NAME} {word}: {flag} does not go with a session to resume: it keeps the agent and environment it started with"
+                "{CLI_NAME} {word}: {flag} does not go with a session to resume: it keeps the agent, environment and worktree it started with"
             )));
         }
         parsed.first = prompt.then(|| rest.to_vec());
@@ -820,6 +822,40 @@ mod tests {
             resume_launch(Harness::Kimi, &w(&["-S", "a", "--agent", "rev"]), &env),
             Err(Fail::Usage(message)) if message.contains("does not go with a session to resume")
         ));
+    }
+
+    #[test]
+    fn kimi_takes_a_worktree_only_on_the_opening_turn() {
+        let env = Env::new();
+        for args in [
+            w(&["-w", "wt1", "-p", "hi"]),
+            w(&["-w=wt1", "-p", "hi"]),
+            w(&["--worktree", "wt1", "-p", "hi"]),
+            w(&["--worktree=wt1", "-p", "hi"]),
+        ] {
+            let parsed = resume_launch(Harness::Kimi, &args, &env).unwrap();
+            assert_eq!(parsed.first, Some(args));
+            assert_eq!(
+                turn_argv(&parsed, "msg", Some("session_1")),
+                w(&["-S", "session_1", "-p", "msg"])
+            );
+        }
+        let parsed = resume_launch(Harness::Kimi, &w(&["-w", "wt1"]), &env).unwrap();
+        assert_eq!(parsed.first, None);
+        assert_eq!(
+            turn_argv(&parsed, "msg", None),
+            w(&["-w", "wt1", "-p", "msg"])
+        );
+        assert_eq!(
+            turn_argv(&parsed, "next", Some("session_1")),
+            w(&["-S", "session_1", "-p", "next"])
+        );
+        assert_eq!(
+            resume_launch(Harness::Kimi, &w(&["-w", "wt1", "-S", "s9"]), &env),
+            Err(usage(format!(
+                "{CLI_NAME} kimi: -w does not go with a session to resume: it keeps the agent, environment and worktree it started with"
+            )))
+        );
     }
 
     #[test]
