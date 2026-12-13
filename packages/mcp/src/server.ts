@@ -595,6 +595,25 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         if (result.reply) remember(result.reply)
         return text(askText(result))
       }
+      case "relay_decide": {
+        const decision = {
+          title: str(args, "title", true),
+          options: args.options,
+          ...(args.context !== undefined ? { context: args.context } : {}),
+          ...(args.refs !== undefined ? { refs: args.refs } : {}),
+        }
+        await ensure()
+        if (!served.includes("decisions")) throw new RelayError("unavailable", "the relay broker serves no decisions: update it")
+        const result = await call<AskResult>("ask", {
+          to: "local/",
+          decision,
+          wait_s: seconds(args, ASK_WAIT_DEFAULT_S),
+          ...(bool(args, "private") ? { data_class: "private" } : {}),
+          client_id: clientId(),
+        })
+        if (result.reply) remember(result.reply)
+        return text(askText(result))
+      }
       case "relay_set_status": {
         const state = str(args, "state", true)
         if (!(STATUS_STATES as readonly string[]).includes(state)) throw new ToolInputError(`state must be one of ${STATUS_STATES.join(", ")}`)

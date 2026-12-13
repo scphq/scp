@@ -1035,6 +1035,34 @@ impl Shim {
                 }
                 Ok(text(&ask_text(&result), false))
             }
+            "relay_decide" => {
+                let mut decision = Map::new();
+                decision.insert("title".into(), Value::String(required(args, "title")?));
+                for key in ["options", "context", "refs"] {
+                    put(&mut decision, key, args.get(key).cloned());
+                }
+                self.ensure().await?;
+                if !self.served.borrow().iter().any(|c| c == "decisions") {
+                    return Err(CallError::relay(
+                        "unavailable",
+                        "the relay broker serves no decisions: update it",
+                    )
+                    .into());
+                }
+                let mut params = Map::new();
+                params.insert("to".into(), "local/".into());
+                params.insert("decision".into(), Value::Object(decision));
+                params.insert("wait_s".into(), seconds(args, ASK_WAIT_DEFAULT_S)?);
+                if bool_arg(args, "private")? == Some(true) {
+                    params.insert("data_class".into(), "private".into());
+                }
+                params.insert("client_id".into(), Value::String(client_id()));
+                let result = self.call("ask", Value::Object(params)).await?;
+                if let Some(reply) = get(&result, "reply").filter(|r| truthy(Some(r))) {
+                    self.remember(reply);
+                }
+                Ok(text(&ask_text(&result), false))
+            }
             "relay_set_status" => {
                 let state = required(args, "state")?;
                 if !STATUS_STATES.iter().any(|s| s.as_str() == state) {

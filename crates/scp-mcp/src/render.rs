@@ -216,6 +216,12 @@ pub fn wrap_message(message: &Value) -> String {
         attrs.push(("tty", "false".into()));
     }
     attrs.push(("kind", js(field("kind"))));
+    if let Some(decision) = present(field("decision")) {
+        attrs.push(("decision", nullish_or(get(decision, "type"), "choice")));
+    }
+    if let Some(choice) = present(field("choice")) {
+        attrs.push(("choice", js(Some(choice))));
+    }
     attrs.push(("class", js(field("data_class"))));
     attrs.push(("id", id.clone()));
     attrs.push(("short", short_id(&id)));

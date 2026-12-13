@@ -10,6 +10,7 @@
       "mcp(scp/relay_inbox)",
       "mcp(scp/relay_ask)",
       "mcp(scp/relay_ask_wait)",
+      "mcp(scp/relay_decide)",
       "mcp(scp/relay_set_status)",
       "mcp(scp/relay_set_now)",
       "mcp(scp/relay_join)",
