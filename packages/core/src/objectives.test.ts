@@ -9,7 +9,7 @@ import { cut, encodeCursor, parseObjQuery, rankAfter, rankBetween, todayIn } fro
 import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
 import { doSql } from "./do-sql"
 import { RelayError } from "./protocol"
-import type { Sql } from "./sql"
+import type { Sql, SqlValue } from "./sql"
 
 interface World {
   sql: Sql
@@ -3088,3 +3088,29 @@ test("provider grant denial, rollback and replay retain one receipt per home and
   expect(map(op(w.clock.now + 1))).toMatchObject({ mapping: { short_id: "SCP-2" } })
   expect(sql.all("SELECT * FROM obj_grant_receipts")).toHaveLength(2)
 })
+
+for (const action of ["store", "forget"])
+  for (const change of ["op_id", "send_state"])
+    test(`provider ${action} checks ${change} on the write after reading the plan`, () => {
+      const { w, item } = lane()
+      const { send, finish } = binding(w)
+      const chat = w.call(w.human, "obj_chat_start", { item: item.id })
+      const launcher = w.agent(`ep_${chat.endpoint}`)
+      w.endpoints.set(launcher.principal, ep())
+      w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted[0]!.token })
+      const plan = send("obj_chat_send", { chat: chat.id, text: "turn", client_id: "k" })
+      const result = action === "store" ? { seq: 1, id: "msg_1" } : null
+      const all = w.sql.all.bind(w.sql)
+      let matched: number | undefined
+      w.sql.all = <T>(query: string, ...params: SqlValue[]) => {
+        if (!/^(UPDATE|DELETE FROM) obj_idem /.test(query)) return all<T>(query, ...params)
+        if (change === "op_id") all("UPDATE obj_idem SET op_id = ?", `s_${"2".repeat(32)}`)
+        else all("UPDATE obj_idem SET send_state = 'stored', result = ?", JSON.stringify({ seq: 1, id: "msg_other" }))
+        const written = all<T>(query, ...params)
+        matched = written.length
+        return written
+      }
+      if (change === "op_id") expect(finish(plan.op_id, { result })).toEqual({ status: "stale" })
+      else expect(err(() => finish(plan.op_id, { result }))).toBe("invalid_params")
+      expect(matched).toBe(0)
+    })

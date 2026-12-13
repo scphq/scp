@@ -2192,9 +2192,26 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return id(kept) !== undefined && id(kept) === id(cached)
   }
 
+  function bindingChanged(target: string, home: string): boolean {
+    return target !== providerTarget || (objServed && home !== objProvider?.providerOps?.()?.home)
+  }
+
   function requireBinding(target: string, home: string): void {
-    if (target !== providerTarget || home !== objProvider?.providerOps?.()?.home)
-      throw new RelayError("unavailable", "the original provider binding is not available")
+    if (!objServed || bindingChanged(target, home)) throw new RelayError("unavailable", "the original provider binding is not available")
+  }
+
+  function priorProviderSend(caller: string, key: string): ProviderSend | null {
+    const prior = core.objProviderSend(caller, key)
+    if (!prior) return null
+    if (prior.state === "forget") {
+      if (!prior.job && prior.expires <= (options.now ?? Date.now)()) return core.objProviderSend(caller, key, null)
+      requireBinding(prior.target, prior.home)
+    } else if (bindingChanged(prior.target, prior.home)) {
+      if (prior.job && prior.op_id) core.objFinishDone(prior.job, caller, key, prior.op_id, "stale")
+      else core.objProviderSend(caller, key, null)
+      return null
+    }
+    return prior
   }
 
   async function finishProvider(provider: ObjectivesProvider, id: number, job: Finish): Promise<void> {
@@ -2226,7 +2243,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (!home) {
         db.transaction(() => {
           core.objProviderGrantDone(id, job)
-          core.objJobAdd("obj_grant_map", { ...spend, endpoint, client_id: `grant:${endpoint}` }, 0)
+          core.objJobAdd("obj_grant_map", { ...spend, ...job.legacy, endpoint, client_id: `grant:${endpoint}` }, 0)
         })
         return
       }
@@ -2273,10 +2290,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     for (const job of core.objJobsDue()) {
       if (closing) return
       try {
+        const finish = job.kind === "provider_idem_store" ? (job.payload as Finish) : null
+        if (finish && finish.result !== null && bindingChanged(finish.target, finish.home)) {
+          core.objFinishDone(job.id, finish.caller, finish.key, finish.expected_op, "stale")
+          continue
+        }
         await principalsFresh()
         if (closing || !core.objJobLive(job.id)) continue
-        if (job.kind === "provider_idem_store") {
-          await finishProvider(provider, job.id, job.payload as Finish)
+        if (finish) {
+          await finishProvider(provider, job.id, finish)
           continue
         }
         if (job.kind === "provider_grant_map") {
@@ -2353,8 +2375,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (objSending.has(busy)) throw new RelayError("unavailable", `the first call with client_id ${key} is still running`, 1)
     objSending.add(busy)
     try {
-      const prior = core.objProviderSend(caller, key)
-      if (prior) requireBinding(prior.target, prior.home)
+      const prior = priorProviderSend(caller, key)
       if (prior?.state === "forget") {
         if (!prior.job || !prior.op_id) throw new RelayError("unavailable", "the provider refused to forget this turn")
         await finishProvider(provider, prior.job, { target: prior.target, home, caller, key, expected_op: prior.op_id, result: null })
@@ -2460,8 +2481,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       let out: Record<string, unknown>
       if (key !== null && home) out = await keyedProviderSend(s, provider, pcaller, method, local, key, home)
       else {
-        if (key !== null && core.objProviderSend(pcaller.principal, key)) throw new RelayError("unavailable", "waiting for the original provider binding")
         if (key !== null) {
+          priorProviderSend(pcaller.principal, key)
           const kept = core.objIdemLocal(pcaller.principal, key)
           if (kept && kept !== "forgotten" && kept.result === null && kept.boot === BOOT)
             throw new RelayError("unavailable", `the first call with client_id ${key} is still running`, 1)

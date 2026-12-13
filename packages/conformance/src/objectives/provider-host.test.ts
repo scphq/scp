@@ -22,6 +22,7 @@ type Message = { id: string; kind: string; obj?: { type: string }; body: { text:
 
 /** the broker engines this runs against, broker target names: SCP_OBJ_BROKERS (default `ts`) */
 const engines = (objBrokers ?? "ts").split(",").filter(Boolean);
+const providerOpsEngines = engines.filter((engine) => engine === "ts");
 
 /** a broker of `engine` in front of a fresh reference provider, with the human and an issue in `local/scp` assigned to the agent `holder` */
 async function held(engine: string) {
@@ -241,7 +242,7 @@ async function operations(engine: string) {
   return { broker, provider, clock, host, human, lead, one, two, grant, claim, db };
 }
 
-for (const engine of engines) {
+for (const engine of providerOpsEngines) {
   for (const changed of [false, true])
     test(`two grants on one worker with ${changed ? "different" : "identical"} parents survive a lost answer [${engine}]`, async () => {
       const s = await operations(engine);
@@ -294,7 +295,7 @@ for (const engine of engines) {
     });
 }
 
-if (engines.includes("ts")) {
+if (providerOpsEngines.includes("ts")) {
   test("a provider grant rolls back with the claim and survives a stop before dispatch [ts]", async () => {
     const s = await operations("ts");
     const calls: string[] = [];
@@ -341,7 +342,7 @@ if (engines.includes("ts")) {
   });
 }
 
-for (const engine of engines) {
+for (const engine of providerOpsEngines) {
   for (const mode of ["store", "forget", "lost plan"])
     test(`a later sequence-one turn is isolated from an earlier ${mode} [${engine}]`, async () => {
       const s = await operations(engine);
@@ -401,7 +402,7 @@ for (const engine of engines) {
     });
 }
 
-if (engines.includes("ts"))
+if (providerOpsEngines.includes("ts"))
   test("a provider mapping whose confirmation was lost retries only the read [ts]", async () => {
     const s = await operations("ts");
     let maps = 0;
@@ -421,7 +422,7 @@ if (engines.includes("ts"))
     expect(s.provider.db.query("SELECT * FROM obj_grant_receipts").all()).toHaveLength(1);
   });
 
-if (engines.includes("ts"))
+if (providerOpsEngines.includes("ts"))
   test("a grant whose answer was lost expires even if the provider collected its receipt [ts]", async () => {
     const s = await operations("ts");
     let calls = 0;

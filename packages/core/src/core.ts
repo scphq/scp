@@ -552,6 +552,7 @@ interface ProviderGrant extends ProviderBinding {
   from: string | null
   expires: number
   spend: Omit<BridgeSpend, "from_holder">
+  legacy?: Pick<BridgeSpend, "title" | "granter_item">
   mapping?: NonNullable<EndpointView["objective"]>
 }
 
@@ -8855,12 +8856,15 @@ export class RelayCore {
     else if (value) {
       // A fresh plan tells us the provider's time. A host clock cannot expire a pending forget.
       if (value.state === "planned")
-        this.sql.all(
-          `DELETE FROM obj_host_sends WHERE json_extract(value,'$.home') = ? AND json_extract(value,'$.expires') <= ?
-           AND json_extract(value,'$.state') != 'forget'`,
-          value.home,
-          value.expires - LIMITS.idempotencyS * 1000,
-        )
+        this.tx(() => {
+          const expired = this.sql.all<{ job: number | null }>(
+            `DELETE FROM obj_host_sends WHERE json_extract(value,'$.home') = ? AND json_extract(value,'$.expires') <= ?
+             RETURNING json_extract(value,'$.job') AS job`,
+            value.home,
+            value.expires - LIMITS.idempotencyS * 1000,
+          )
+          for (const { job } of expired) if (job !== null) this.objJobDone(job, false, 0)
+        })
       this.sql.all(`INSERT OR REPLACE INTO obj_host_sends VALUES (?,?,?)`, caller, key, JSON.stringify(value))
     }
     const row = one<{ value: string }>(this.sql, `SELECT value FROM obj_host_sends WHERE caller = ? AND key = ?`, caller, key)
@@ -9293,13 +9297,13 @@ export class RelayCore {
         return
       }
       if (this.objExternal) {
+        const legacy = { title: row.title ?? row.handle, ...(granterItem && !granter.obj_spend ? { granter_item: granterItem } : {}) }
         const issued = grant.obj_provider ? (JSON.parse(grant.obj_provider) as ProviderBinding & { holder: string | null }) : null
         const binding = this.objExternal.binding?.() ?? (issued?.home ? { target: issued.target, home: issued.home } : undefined)
-        if (binding) {
+        if (issued && binding) {
           const holder = this.mirrorHolder(row)
           if (
             !holder ||
-            !issued ||
             issued.holder !== this.mirrorHolder(granter) ||
             (issued.target && issued.target !== binding.target) ||
             (issued.home && binding.home && issued.home !== binding.home)
@@ -9324,6 +9328,7 @@ export class RelayCore {
             holder,
             from: issued.holder,
             expires: now + LIMITS.idempotencyS * 1000,
+            ...(!home ? { legacy } : {}),
             spend: {
               granter: grant.issuer,
               objective,
@@ -9346,13 +9351,7 @@ export class RelayCore {
         }
         if (row.obj_spend || row.obj_provider)
           this.sql.all(`UPDATE endpoints SET objective = NULL, obj_spend = NULL, obj_provider = NULL WHERE id = ?`, endpoint)
-        this.objExternal.mapGrant({
-          granter: grant.issuer,
-          endpoint,
-          objective,
-          title: row.title ?? row.handle,
-          ...(granterItem && !granter.obj_spend ? { granter_item: granterItem } : {}),
-        })
+        this.objExternal.mapGrant({ granter: grant.issuer, endpoint, objective, ...legacy })
         return
       }
       this.tx(() => {

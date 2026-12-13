@@ -1,6 +1,6 @@
 /** a broker in front of the reference objectives provider, in process (SPEC Appendix I): the host calls, frames and waits */
 import { Database } from "bun:sqlite";
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -694,4 +694,80 @@ test("a v1 replay merges only host fields into the provider's current view", asy
   for (const key of ["send", "duplicate", "op_id", "state", "expires_at"]) expect(again).not.toHaveProperty(key);
   expect(s.human.hello.capabilities).not.toContain("provider_ops");
   expect(s.provider.db.query("SELECT * FROM obj_comments WHERE kind='ask'").all()).toHaveLength(1);
+});
+
+async function negotiatingProvider() {
+  let ready = false;
+  const s = await setup({
+    wrap: (inner) => ({
+      name: inner.name,
+      capabilities: () => inner.capabilities(),
+      limits: () => inner.limits(),
+      async start() {
+        if (!ready) throw new RelayError("unavailable", "negotiating");
+        await inner.start?.();
+      },
+      syncPrincipals: (records) => inner.syncPrincipals!(records),
+      call: (caller, method, params) => {
+        if (method === "obj_grant_map" && !ready) throw new RelayError("unavailable", "negotiating");
+        return inner.call(caller, method, params);
+      },
+    }),
+  });
+  return {
+    s,
+    resume: () => {
+      ready = true;
+    },
+  };
+}
+
+for (const mode of ["v1", "starting legacy"])
+  test(`a pre-upgrade grant uses the legacy mapping with a ${mode} provider`, async () => {
+    const { s, resume } = mode === "v1" ? { s: await setup({ providerOps: true }), resume: () => {} } : await negotiatingProvider();
+    const { lead, item } = await lane(s);
+    const db = new Database(join(s.root, "state", "relay.db"));
+    cleanups.push(() => db.close());
+    const calls: string[] = [];
+    s.provider.barriers.before = ({ method }) => {
+      if (method.endsWith("grant_map")) calls.push(method);
+    };
+    const { token } = await s.call<{ token: string }>(lead, "grant", { name: "worker", objective: { item: item.id, kind: "issue" } });
+    db.exec("UPDATE grants SET obj_provider=NULL");
+    const legacy = spyOn(s.broker.core.objExternal!, "mapGrant");
+    const worker = await s.connect({ claim: { handle: "worker", harness: "codex", grant: token } });
+    expect(legacy).toHaveBeenCalledTimes(1);
+    if (mode === "starting legacy") await waitFor(() => db.query("SELECT id FROM obj_host_jobs WHERE kind='obj_grant_map'").get(), "the legacy retry");
+    resume();
+    const mapped = () => db.query("SELECT objective FROM endpoints WHERE id=? AND objective IS NOT NULL").get(worker.id);
+    await waitFor(mapped, "the pre-upgrade grant mapping");
+    expect(calls).toEqual(["obj_grant_map"]);
+    expect(s.provider.db.query("SELECT * FROM obj_items WHERE kind='issue'").all()).toHaveLength(1);
+  });
+
+test("a grant converted after startup has the same payload as a direct legacy mapping", async () => {
+  const { s, resume } = await negotiatingProvider();
+  const { lead, item } = await lane(s);
+  const db = new Database(join(s.root, "state", "relay.db"));
+  cleanups.push(() => db.close());
+  const calls: Record<string, unknown>[] = [];
+  s.provider.barriers.before = ({ method, params }) => {
+    if (method === "obj_grant_map") calls.push(params);
+  };
+  const claim = { handle: "worker", harness: "codex", session: "worker-session", process: "pid:200:Thu-Oct-15-10:00:00-2026" };
+  const worker = await s.connect({ claim });
+  const objective = { item: item.id, kind: "issue" };
+  const redeem = async () => {
+    db.query("UPDATE endpoints SET title=NULL WHERE id=?").run(worker.id);
+    s.broker.core.objSetObjective(lead.id, { item: item.id, short_id: item.short_id, address: `local/scp/${item.short_id}` });
+    const { token } = await s.call<{ token: string }>(lead, "grant", { name: "worker", title: "grant title", objective });
+    expect((await s.connect({ claim: { ...claim, grant: token } })).id).toBe(worker.id);
+  };
+  await redeem();
+  resume();
+  await waitFor(() => calls.length === 1 && !db.query("SELECT id FROM obj_host_jobs").get(), "the converted grant");
+  await redeem();
+  await waitFor(() => calls.length === 2, "the direct grant");
+  expect(calls[1]).toMatchObject({ title: "worker", granter_item: item.id, objective, client_id: `grant:${worker.id}` });
+  expect(calls[0]).toEqual(calls[1]);
 });
