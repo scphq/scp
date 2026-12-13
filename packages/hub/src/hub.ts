@@ -2736,7 +2736,7 @@ export class RelayHub {
       if (revision >= this.directoryApplied) this.directoryUnavailable = true
       throw new RelayError("unavailable", "objectives directory unavailable")
     } finally {
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
     }
   }
 
