@@ -1,9 +1,12 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type BridgeConfig, type Hello, RelayClient, startBroker } from "@scp-dev/broker";
-import { type EndpointView, HttpObjectivesProvider } from "@scp-dev/core";
+import { type EndpointView, HttpObjectivesProvider, RelayCore, sha256Hex, type SqlValue } from "@scp-dev/core";
+import { BrokerTarget } from "./broker/target";
+import { brokerBinary, objBrokers, selectedBrokerTargets } from "./environment";
 import { startReferenceProvider } from "./objectives/reference-provider";
 import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 
@@ -15,8 +18,11 @@ afterEach(async () => {
 type Item = { id: string; short_id: string; address: string; agent: string | null };
 type Frame = { id: number; method: string; params: Record<string, unknown>; result?: Record<string, unknown> };
 
+const hubName = (name: string) => name.replace(/^rust@/, "");
+
 async function setup(name: string, options: { old?: boolean; provider?: boolean; redact?: boolean; mirror?: string[] } = {}) {
-  const target = new ProcessTarget(name);
+  const native = name.startsWith("rust@");
+  const target = new ProcessTarget(hubName(name));
   cleanup.push(() => target.stop());
   await target.start();
   const { token } = await target.mint("acme", "ada", { device: true });
@@ -24,7 +30,21 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const requests: Frame[] = [];
   const answers: Frame[] = [];
-  const clock = { now: Date.now() };
+  const clockPath = join(dir, "clock");
+  let time = Date.now();
+  const clock = {
+    get now() {
+      return time;
+    },
+    set now(at: number) {
+      time = at;
+      if (native) {
+        writeFileSync(`${clockPath}.tmp`, String(at));
+        renameSync(`${clockPath}.tmp`, clockPath);
+      }
+    },
+  };
+  clock.now = time;
   const faults = {
     old: options.old,
     noObjectives: false,
@@ -53,7 +73,7 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
         if (frame.result?.grant_maps) {
           if (faults.stale) {
             frame.result.account = "stale";
-            faults.offline = true;
+            if (!native) faults.offline = true;
             deliver();
             this.dispatchEvent(new Event("close"));
             return this.link.close();
@@ -96,7 +116,106 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
   }
   const provider = options.provider ? startReferenceProvider({ secret: token }) : undefined;
   if (provider) cleanup.push(() => provider.stop());
+  // The process broker connects through the same fault-injecting Link as the in-process broker.
+  function nativeTarget() {
+    const upstream = new URL("/v1/relay/ws", target.url).href.replace(/^http/, "ws");
+    let refresh: () => Promise<boolean>;
+    let closingStale = false;
+    const proxy = Bun.serve<{ link: Link; queued: string[] }>({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request, server) {
+        if (faults.offline || closingStale || request.headers.get("authorization") !== `Bearer ${token}`) return new Response(null, { status: 503 });
+        const link = new Link(upstream, { headers: { Authorization: `Bearer ${token}` } });
+        if (server.upgrade(request, { data: { link, queued: [] } })) return;
+        link.close();
+        return new Response(null, { status: 426 });
+      },
+      websocket: {
+        open(peer) {
+          const { link, queued } = peer.data;
+          link.addEventListener("open", () => {
+            for (const data of queued.splice(0)) link.send(data);
+          });
+          link.addEventListener("message", (e) => {
+            const data = String((e as MessageEvent).data);
+            if (!faults.stale || !JSON.parse(data).result?.grant_maps) return peer.send(data);
+            closingStale = true;
+            peer.cork(() => {
+              peer.send(data);
+              peer.close(1000);
+            });
+          });
+          link.addEventListener("close", () => {
+            if (!closingStale) peer.close(1000);
+          });
+          link.addEventListener("error", () => peer.close(1011));
+        },
+        message(peer, data) {
+          const { link, queued } = peer.data;
+          if (link.readyState === WebSocket.OPEN) link.send(String(data));
+          else queued.push(String(data));
+        },
+        async close(peer) {
+          peer.data.link.close();
+          if (closingStale) {
+            await refresh();
+            faults.offline = true;
+          }
+        },
+      },
+    });
+    cleanup.push(() => proxy.stop(true));
+    const url = `http://127.0.0.1:${proxy.port}`;
+    const cloud = { bridge: true, machine: "desk", url, mirror: options.mirror, redact: options.redact };
+    const process = new BrokerTarget("rust", {
+      files: { "config/scp/cloud.json": JSON.stringify(cloud) },
+      env: {
+        SCP_TOKEN: token,
+        SCP_TEST_HOOKS: "1",
+        SCP_TEST_OBJ_GRANT_CLOCK: clockPath,
+        ...(provider ? { SCP_OBJECTIVES_URL: provider.url, SCP_OBJECTIVES_SECRET_ENV: "SCP_TOKEN" } : {}),
+      },
+    });
+    cleanup.push(() => process.dispose());
+    return async () => {
+      await process.start();
+      const observer = await RelayClient.connect(process.socket);
+      cleanup.push(() => observer.close());
+      await observer.hello({ observe: true });
+      const status = () => observer.request<{ connected: boolean; account: string | null }>("cloud_status", {});
+      let last = await status();
+      const connected = async () => {
+        last = await status();
+        return last.connected;
+      };
+      refresh = connected;
+      await waitFor(connected, "native bridge ready");
+      // The fixture's synchronous queue probes use the shared SQLite schema.
+      const db = new Database(join(process.dir, "relay.db"));
+      cleanup.push(() => db.close());
+      db.run("PRAGMA busy_timeout = 2000");
+      const probe = new RelayCore(
+        { all: <T>(query: string, ...args: SqlValue[]) => db.query(query).all(...args) as T[] },
+        { now: () => clock.now, hash: sha256Hex },
+      );
+      const key = `grant_maps:${JSON.stringify([url, "desk"])}`;
+      const core = {
+        objBridge: {
+          get target() {
+            return probe.objState(key);
+          },
+        },
+        objState: probe.objState.bind(probe),
+        objGrantDue: probe.objGrantDue.bind(probe),
+        objGrantReconnect: probe.objGrantReconnect.bind(probe),
+      };
+      return { socket: process.socket, stop: () => process.stop(), bridge: { status: () => last }, connected, core };
+    };
+  }
+  const startNative = native ? nativeTarget() : undefined;
   const start = async () => {
+    if (startNative) return startNative();
     const broker = await startBroker({
       dir,
       policyPath: join(dir, "policy.json"),
@@ -117,7 +236,7 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
     });
     cleanup.push(() => broker.stop());
     await waitFor(() => broker.bridge?.status().connected, "bridge ready");
-    return broker;
+    return { ...broker, connected: () => broker.bridge?.status().connected };
   };
   let broker = await start();
   const connect = async (hello: Hello) => {
@@ -148,12 +267,12 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
   const disconnect = async () => {
     faults.offline = true;
     socket.close();
-    await waitFor(() => !broker.bridge?.status().connected, "bridge down");
+    await waitFor(async () => !(await broker.connected()), "bridge down");
   };
   const reconnect = async () => {
     if (!faults.offline) await disconnect();
     faults.offline = false;
-    await waitFor(() => broker.bridge?.status().connected, "bridge reconnected");
+    await waitFor(broker.connected, "bridge reconnected");
   };
   const maps = () => requests.filter((r) => r.method === "bridge_grant_map").map((r) => r.params);
   return {
@@ -181,8 +300,12 @@ const view = (client: RelayClient) => client.request<EndpointView>("whoami", {})
 const mapped = (client: RelayClient) => waitFor(async () => (await view(client)).objective, "confirmed org objective", 3000);
 
 const grantHubs = new Set(["ts", "hosted", "rust-sqlite", "rust-pg"]);
-describe.each(targetNames.filter((name) => grantHubs.has(name)))("%s hub spawn grants", (name) => {
-  if (!enabled(name)) {
+const hubs = targetNames.filter((name) => grantHubs.has(name));
+const brokers = objBrokers?.split(",").map((name) => name.trim()) ?? selectedBrokerTargets ?? ["ts", "rust"];
+const targets = hubs.flatMap((hub) => [...(brokers.includes("ts") ? [hub] : []), ...(brokerBinary && brokers.includes("rust") ? [`rust@${hub}`] : [])]);
+
+describe.each(targets)("%s hub spawn grants", (name) => {
+  if (!enabled(hubName(name))) {
     test.skip("requires SCP_RELAY_BIN");
     return;
   }

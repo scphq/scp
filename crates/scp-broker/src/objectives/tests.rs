@@ -498,6 +498,7 @@ async fn the_broker_store_has_the_objectives_tables_and_columns() {
         "obj_events",
         "obj_chats",
         "obj_asks",
+        "obj_bridge_grants",
     ] {
         let rows = core
             .store
@@ -513,6 +514,8 @@ async fn the_broker_store_has_the_objectives_tables_and_columns() {
         ("messages", "obj"),
         ("endpoints", "objective"),
         ("grants", "objective"),
+        ("grants", "obj_bridge"),
+        ("endpoints", "obj_spend"),
     ] {
         let columns = core
             .store
@@ -2249,6 +2252,15 @@ async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
         )
         .await
         .expect("objective");
+    let org = json!({"item": "obj_1", "short_id": "W-1", "address": "acme/work/W-1"});
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, created_at, objective, obj_spend)
+             VALUES ('ep_org', 'org', 'agent', 1, ?, 'g_current')",
+            &[SqlValue::Text(org.to_string())],
+        )
+        .await
+        .unwrap();
     let archived_at = "2026-12-10T00:00:00.000Z";
     let frame = serde_json::from_value::<scp_objectives::ObjProviderFrame>(json!({
         "type": "event",
@@ -2264,6 +2276,10 @@ async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
             .process(&mut core, super::external::Event::Frame(0, Box::new(frame)))
             .await
     );
+    let jobs = core.obj_jobs_due(50).await.expect("due");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].1, "grant_recheck");
+    assert_eq!(jobs[0].2, json!({"item": "obj_1", "endpoint": human}));
     let shared = Arc::new(tokio::sync::Mutex::new(core));
     *super::locked(&provider.next) = Some(Ok(json!({
         "agent": human, "state_category": "started", "archived_at": archived_at
@@ -2281,6 +2297,9 @@ async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
         .await
         .expect("row");
     assert_eq!(text(&rows[0], "objective"), None);
+    let row = core.must_endpoint("ep_org").await.unwrap();
+    assert_eq!(text(&row, "objective"), Some(org.to_string().as_str()));
+    assert!(core.obj_objective_view(&row).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -3228,6 +3247,55 @@ async fn a_superseded_recheck_cannot_clear_the_grant() {
     assert_eq!(core.obj_jobs_due(50).await.expect("due").len(), 1);
 }
 
+#[tokio::test]
+async fn a_queued_or_in_flight_recheck_cannot_clear_a_new_org_spend() {
+    for in_flight in [false, true] {
+        let (shared, provider, external) = grant_jobs().await;
+        provider.go.notify_one();
+        external.jobs(&shared).await;
+        provider.reading.notified().await;
+        external
+            .event(&mut *shared.lock().await, closed_frame())
+            .await
+            .expect("close");
+
+        let org = json!({"item": "obj_1", "short_id": "W-1", "address": "acme/work/W-1"});
+        let spend = async {
+            let core = shared.lock().await;
+            core.store
+                .all(
+                    "UPDATE endpoints SET obj_spend = 'g_current', objective = ? WHERE id = 'ep_w'",
+                    &[SqlValue::Text(org.to_string())],
+                )
+                .await
+                .expect("org grant");
+            assert!(core.obj_host_bound("ep_w", "ep_x").await.expect("bound"));
+            provider.go.notify_one();
+        };
+        *super::locked(&provider.next) = Some(Ok(json!({"agent": null})));
+        if in_flight {
+            tokio::join!(external.jobs(&shared), async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    provider.reading.notified(),
+                )
+                .await
+                .expect("recheck");
+                spend.await;
+            });
+        } else {
+            spend.await;
+            external.jobs(&shared).await;
+        }
+        assert_eq!(super::locked(&provider.next).is_none(), in_flight);
+        let core = shared.lock().await;
+        let row = core.must_endpoint("ep_w").await.expect("worker");
+        assert_eq!(text(&row, "obj_spend"), Some("g_current"));
+        assert_eq!(text(&row, "objective"), Some(org.to_string().as_str()));
+        assert!(!core.obj_host_bound("ep_w", "ep_x").await.expect("bound"));
+    }
+}
+
 async fn recheck_with_malformed_rows(engine: Engine) {
     let (shared, provider, external) = grant_jobs_with(engine).await;
     provider.go.notify_one();
@@ -3689,4 +3757,260 @@ async fn periodic_ready_cannot_claim_a_survivor_or_revive_a_stopped_chat() {
     core.expire_chats(after_grace + Duration::from_secs(59), 500)
         .await;
     assert_eq!(core.obj.reservations[&survivor].stopped_at, Some(500));
+}
+
+async fn grant_fixture(core: &mut Core) -> (u64, String, String) {
+    use crate::bridge::{Bridge, BridgeConfig};
+
+    let config = BridgeConfig::new("https://hub.example", "desk", None);
+    let key = format!("grant_maps:{}", json!([config.url, config.machine]));
+    let target = json!([key, "acme", format!("b_{}", "a".repeat(32))]).to_string();
+    core.obj_state(&key, Some(&target)).await.unwrap();
+    Bridge::attach(config, core);
+    let conn = core.state.connect();
+    let hello = params(json!({
+        "protocol": "scp/1", "claim": {"handle": "lead", "harness": "codex"},
+    }));
+    let lead = core.dispatch(conn, "hello", &hello).await.unwrap();
+    (conn, lead["endpoint"]["id"].as_str().unwrap().into(), target)
+}
+
+async fn issue(core: &Core, lead: u64, objective: Value) -> Value {
+    let grant = core
+        .grant(lead, &params(json!({"objective": objective})))
+        .await
+        .unwrap();
+    grant["token"].clone()
+}
+
+async fn claim_grant(core: &mut Core, handle: &str, grant: &Value) -> (u64, String) {
+    let conn = core.state.connect();
+    let process = format!("pid:999999:{handle}");
+    let hello = params(json!({
+        "protocol": "scp/1",
+        "claim": {
+            "handle": handle, "harness": "codex", "grant": grant, "cwd": "/work",
+            "process": process, "lineage": [process],
+        },
+    }));
+    let view = core.dispatch(conn, "hello", &hello).await.unwrap();
+    (conn, view["endpoint"]["id"].as_str().unwrap().to_owned())
+}
+
+async fn bridge_jobs(core: &Core) -> Vec<crate::store::Row> {
+    core.store
+        .all("SELECT * FROM obj_bridge_grants ORDER BY id", &[])
+        .await
+        .unwrap()
+}
+
+async fn check_grant_spends(mut core: Core) {
+    let (lead, issuer, target) = grant_fixture(&mut core).await;
+    let kind = issue(&core, lead, json!({"kind": "issue"})).await;
+    let row = core.must_endpoint(&issuer).await.unwrap();
+    let saved = core.store.all("SELECT * FROM grants", &[]).await.unwrap();
+    assert_eq!(text(&saved[0], "issuer"), Some(issuer.as_str()));
+    assert_eq!(
+        crate::grants::json_column(&saved[0], "obj_bridge", Value::Null),
+        json!([target, Core::mirror_holder(&row)])
+    );
+    claim_grant(&mut core, "orphan", &kind).await;
+    assert!(bridge_jobs(&core).await.is_empty());
+
+    let objective = json!({"item": "acme/work/W-1", "kind": "issue"});
+    let grant = issue(&core, lead, objective.clone()).await;
+    let (conn, worker) = claim_grant(&mut core, "worker", &grant).await;
+    core.disconnect(conn).await;
+    let (conn, again) = claim_grant(&mut core, "worker", &grant).await;
+    assert_eq!(worker, again);
+    assert_eq!(bridge_jobs(&core).await.len(), 1);
+    core.disconnect(conn).await;
+    let second = issue(&core, lead, objective).await;
+    let (_, again) = claim_grant(&mut core, "worker", &second).await;
+    assert_eq!(worker, again);
+    let rows = bridge_jobs(&core).await;
+    assert_eq!(rows.len(), 2);
+    let pattern = regex::Regex::new(r"^g_(0|[1-9][0-9]*)_[0-9a-f]{32}$").unwrap();
+    for row in &rows {
+        let id = text(row, "op_id").unwrap();
+        let at: i64 = pattern.captures(id).unwrap()[1].parse().unwrap();
+        assert_eq!(integer(row, "expires_at"), Some(at + 86_400_000));
+        assert_eq!(text(row, "target"), Some(target.as_str()));
+        assert_eq!(text(row, "worker"), Some(worker.as_str()));
+        assert!(!text(row, "spend").unwrap().contains("krt_"));
+    }
+    assert_ne!(rows[0]["op_id"], rows[1]["op_id"]);
+    let mut due = core.obj_grant_due(i64::MAX).await.unwrap();
+    assert_eq!(due.len(), 1);
+    let first = due.pop().unwrap();
+    assert_eq!(Some(first.op_id.as_str()), text(&rows[0], "op_id"));
+    core.obj_grant_retry(&first, first.expires_at - 1, 1000, 60.0)
+        .await
+        .unwrap();
+    assert!(core.obj_grant_due(first.expires_at - 1).await.unwrap().is_empty());
+    assert_eq!(core.obj_grant_due(first.expires_at).await.unwrap().len(), 1);
+    let stale = serde_json::from_value(json!({
+        "endpoint": "ep_hub",
+        "mapping": {"item": "obj_1", "short_id": "W-1", "address": "acme/work/W-1"},
+    }))
+    .unwrap();
+    core.obj_grant_answered(&first, &stale).await.unwrap();
+    let row = core.must_endpoint(&worker).await.unwrap();
+    assert_eq!(text(&row, "obj_spend"), text(&rows[1], "op_id"));
+    assert_eq!(text(&row, "objective"), None);
+    let jobs = bridge_jobs(&core).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["op_id"], rows[1]["op_id"]);
+    core.obj_expire_grants(i64::MAX).await.unwrap();
+    assert!(bridge_jobs(&core).await.is_empty());
+    assert_eq!(text(&core.must_endpoint(&worker).await.unwrap(), "obj_spend"), None);
+}
+
+#[tokio::test]
+async fn place_and_redeem_queue_in_commit_order_and_reclaim_does_nothing() {
+    check_grant_spends(core().await.1).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn turso_grant_spends_have_the_same_order_and_expiry() {
+    let dir = temp_dir();
+    let paths = Paths::new(dir.clone());
+    let store = crate::store::Engine::Turso.open(&paths.database).unwrap();
+    let core = Core::new(store, Limits::default(), paths, dir.join("policy.json"))
+        .await
+        .unwrap();
+    check_grant_spends(core).await;
+}
+
+#[tokio::test]
+async fn a_failed_queue_write_rolls_back_only_the_mapping_and_a_failed_claim_sends_nothing() {
+    let (_, failing, mut core) = failing_core().await;
+    let (lead, _, _) = grant_fixture(&mut core).await;
+    let grant = issue(&core, lead, json!({"item": "acme/work/W-1"})).await;
+    failing.arm(Some("UPDATE endpoints SET objective = NULL, obj_spend"));
+    let (_, worker) = claim_grant(&mut core, "worker", &grant).await;
+    failing.arm(None);
+    assert!(bridge_jobs(&core).await.is_empty());
+    let row = core.must_endpoint(&worker).await.unwrap();
+    assert_eq!(text(&row, "obj_spend"), None);
+    assert!(text(&row, "parent_ep").is_some());
+    let grant = core.store.all("SELECT * FROM grants", &[]).await.unwrap();
+    let rolled_back = crate::store::transaction(core.store.clone(), async {
+        core.obj_map_grant(&grant[0], &worker).await?;
+        assert_eq!(bridge_jobs(&core).await.len(), 1);
+        Err::<(), _>(RpcError::internal())
+    })
+    .await;
+    assert!(rolled_back.is_err());
+    assert!(bridge_jobs(&core).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_changed_issue_holder_or_destination_never_maps() {
+    let (_, mut core) = core().await;
+    let (lead, _, target) = grant_fixture(&mut core).await;
+    let grant = issue(&core, lead, json!({"item": "acme/work/W-1"})).await;
+    core.store
+        .all("UPDATE endpoints SET spawned_at = 1 WHERE handle = 'lead'", &[])
+        .await
+        .unwrap();
+    claim_grant(&mut core, "first", &grant).await;
+    let grant = issue(&core, lead, json!({"item": "acme/work/W-1"})).await;
+    let key = serde_json::from_str::<Value>(&target).unwrap();
+    core.obj_state(key[0].as_str().unwrap(), Some("different"))
+        .await
+        .unwrap();
+    claim_grant(&mut core, "second", &grant).await;
+    assert!(bridge_jobs(&core).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_embedded_mapping_stays_local_with_a_known_hub() {
+    let (_, mut core) = core().await;
+    grant_fixture(&mut core).await;
+    let human = core.state.connect();
+    let hello = params(json!({"protocol": "scp/1", "human": true, "tty": true}));
+    core.dispatch(human, "hello", &hello).await.unwrap();
+    let caller = core.obj_conn_caller(human).await.unwrap();
+    core.obj_call(
+        &caller,
+        "obj_space_create",
+        params(json!({"slug": "work", "key": "W"})),
+    )
+    .await
+    .unwrap();
+    let item = core
+        .obj_call(
+            &caller,
+            "obj_create",
+            params(json!({"space": "work", "kind": "issue", "title": "local"})),
+        )
+        .await
+        .unwrap();
+    let grant = core
+        .grant(
+            human,
+            &params(json!({"under": "lead", "objective": {"item": item["id"]}})),
+        )
+        .await
+        .unwrap();
+    let (_, worker) = claim_grant(&mut core, "worker", &grant["token"]).await;
+    let row = core.must_endpoint(&worker).await.unwrap();
+    assert_eq!(core.obj_objective_view(&row).await.unwrap().unwrap()["item"], item["id"]);
+    assert_eq!(text(&row, "obj_spend"), None);
+    assert!(bridge_jobs(&core).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_provider_read_in_flight_cannot_overwrite_a_new_org_spend() {
+    let (_, mut core) = core().await;
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at)
+             VALUES ('ep_w', 'worker', 'agent', 'codex', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let provider = Arc::new(GateProvider::default());
+    let external = Arc::new(super::external::External::new(provider.clone(), None));
+    core.obj.external = Some(external.clone());
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    let local = json!({"item": "obj_1", "short_id": "W-1", "address": "local/work/W-1"});
+    let org = json!({"item": "obj_1", "short_id": "W-1", "address": "acme/work/W-1"});
+    let spend = async {
+        provider.reading.notified().await;
+        let core = shared.lock().await;
+        core.store
+            .all(
+                "UPDATE endpoints SET obj_spend = 'g_current', objective = ? WHERE id = 'ep_w'",
+                &[SqlValue::Text(org.to_string())],
+            )
+            .await
+            .unwrap();
+        provider.go.notify_one();
+    };
+    let (result, ()) = tokio::join!(external.granted(&shared, "ep_w", &local), spend);
+    result.unwrap();
+    let core = shared.lock().await;
+    assert_eq!(core.obj_state("rev:obj_1", None).await.unwrap(), None);
+    let row = core.must_endpoint("ep_w").await.unwrap();
+    assert_eq!(crate::grants::json_column(&row, "objective", Value::Null), org);
+    assert!(core.obj_objective_view(&row).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn lineage_never_attests_a_mapping() {
+    let (_, mut core) = core().await;
+    let (conn, issuer, _) = grant_fixture(&mut core).await;
+    let connection = core.state.connections.get_mut(&conn).unwrap();
+    connection.lineage = Some(issuer);
+    connection.own = false;
+    let grant = issue(&core, conn, json!({"item": "acme/work/W-1"})).await;
+    let saved = core.store.all("SELECT * FROM grants", &[]).await.unwrap();
+    assert_eq!(text(&saved[0], "objective"), None);
+    assert_eq!(text(&saved[0], "obj_bridge"), None);
+    claim_grant(&mut core, "worker", &grant).await;
+    assert!(bridge_jobs(&core).await.is_empty());
 }

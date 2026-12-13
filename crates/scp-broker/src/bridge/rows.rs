@@ -1389,6 +1389,19 @@ impl Core {
             .collect())
     }
 
+    /// The holder part of a mirrored incarnation, stable across renames and scope changes.
+    pub(crate) fn mirror_holder(row: &Row) -> Option<String> {
+        if text(row, "kind") != Some("agent") {
+            return None;
+        }
+        let id = text(row, "id")?;
+        let seed = match integer(row, "spawned_at") {
+            Some(at) => format!("{id}@{at}"),
+            None => id.to_owned(),
+        };
+        Some(hash(&seed)[..24].to_owned())
+    }
+
     /// a local agent's place, rules and caps as the bridge mirrors them, with its title; nothing for another row
     pub async fn mirror_scope(
         &self,
@@ -1471,10 +1484,7 @@ impl Core {
             Some(tree) => handle_of(Some(tree)),
             None => text(row, "handle").map(str::to_owned),
         };
-        let seed = match integer(row, "spawned_at") {
-            Some(at) => format!("{id}@{at}"),
-            None => id.to_owned(),
-        };
+        let holder = Self::mirror_holder(row).ok_or_else(RpcError::internal)?;
         let mut out = Map::new();
         out.insert("tree".into(), json!(tree));
         out.insert("parent_ep".into(), json!(handle_of(text(row, "parent_ep"))));
@@ -1490,10 +1500,7 @@ impl Core {
         );
         out.insert("caps".into(), wire.unwrap_or(Value::Null));
         out.insert("title".into(), json!(text(row, "title")));
-        out.insert(
-            "incarnation".into(),
-            json!(format!("{}.{epoch}", &hash(&seed)[..24])),
-        );
+        out.insert("incarnation".into(), json!(format!("{holder}.{epoch}")));
         Ok(out)
     }
 

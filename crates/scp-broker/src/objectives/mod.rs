@@ -5,6 +5,7 @@ mod calls;
 pub(crate) mod chat_sync;
 mod engine;
 mod external;
+pub(crate) mod grants;
 mod host;
 mod sql;
 #[cfg(test)]
@@ -743,6 +744,12 @@ impl Core {
         else {
             return Ok(None);
         };
+        if let Some(spend) = text(row, "obj_spend") {
+            let shown = self
+                .bridge()
+                .is_some_and(|bridge| bridge.grant_visible(spend, row));
+            return Ok(shown.then_some(objective));
+        }
         if self.obj.external.is_some() {
             return Ok(Some(objective));
         }
@@ -847,29 +854,44 @@ impl Core {
         let issuer = text(grant, "issuer").unwrap_or_default();
         let marks = locked(&self.obj.outbox).marks();
         let mapping = async {
-            let row = self.by_id(endpoint).await?;
-            let granter = self.by_id(issuer).await?;
-            let granter_item = granter
-                .as_ref()
-                .and_then(|g| text(g, "objective"))
+            let (Some(row), Some(granter)) =
+                (self.by_id(endpoint).await?, self.by_id(issuer).await?)
+            else {
+                return Ok(());
+            };
+            let granter_item = text(&granter, "objective")
                 .and_then(|o| serde_json::from_str::<Value>(o).ok())
                 .and_then(|o| o["item"].as_str().map(str::to_owned));
-            let title = row
-                .as_ref()
-                .and_then(|r| text(r, "title").or_else(|| text(r, "handle")))
-                .unwrap_or("worker")
-                .to_owned();
+            let org_parent = text(&granter, "obj_spend").is_some();
+            let org = match spec.get("item") {
+                Some(item) => calls::ref_home(self, Some(item)).await? == Some(calls::Home::Org),
+                None => org_parent,
+            };
+            if org {
+                return self
+                    .obj_queue_grant(grant, &granter, &row, &spec, granter_item.as_deref())
+                    .await;
+            }
+            let title = text(&row, "title")
+                .or_else(|| text(&row, "handle"))
+                .unwrap_or("worker");
             if let Some(external) = self.obj.external.clone() {
-                let mut job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec, "title": title, "client_id": format!("grant:{endpoint}")});
-                if let Some(item) = &granter_item {
+                if text(&row, "obj_spend").is_some() {
+                    self.store
+                        .all(
+                            "UPDATE endpoints SET objective = NULL, obj_spend = NULL WHERE id = ?",
+                            &[s(endpoint)],
+                        )
+                        .await?;
+                }
+                let mut job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec,
+                    "title": title, "client_id": format!("grant:{endpoint}")});
+                if !org_parent && let Some(item) = &granter_item {
                     job["granter_item"] = json!(item);
                 }
                 external.map_grant(self.obj.core(), job);
                 return Ok(());
             }
-            let (Some(granter), Some(_)) = (granter, row) else {
-                return Ok(());
-            };
             let caller = if text(&granter, "kind") == Some("agent") {
                 ObjCaller {
                     principal: text(&granter, "id").unwrap_or_default().to_owned(),
@@ -891,7 +913,7 @@ impl Core {
                         &caller,
                         endpoint,
                         &spec,
-                        &title,
+                        title,
                         granter_item.as_deref(),
                     ))
                     .await
@@ -899,7 +921,7 @@ impl Core {
                 if mapped.is_object() {
                     self.store
                         .all(
-                            "UPDATE endpoints SET objective = ? WHERE id = ?",
+                            "UPDATE endpoints SET objective = ?, obj_spend = NULL WHERE id = ?",
                             &[s(mapped.to_string()), s(endpoint)],
                         )
                         .await?;
@@ -930,6 +952,12 @@ impl Core {
     /// the side chats objectives ends during the sweep, and its retention purge
     pub(crate) async fn obj_sweep(&mut self) {
         self.sweep_chat_markers(crate::core::now_ms()).await;
+        let now = self
+            .bridge()
+            .map_or_else(crate::core::now_ms, |bridge| bridge.grant_now());
+        if let Err(error) = self.obj_expire_grants(now).await {
+            tracing::warn!(%error, "objectives: grant expiry failed");
+        }
         let due = self
             .store
             .all(

@@ -10,7 +10,8 @@ use support::{TempStore, json_rows};
 
 const NOW: i64 = 1_700_000_000_000;
 const MASTER: &str = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name";
-const FEDERATED: [(&str, &str); 8] = [
+const FEDERATED: [(&str, &str); 9] = [
+    ("obj_spend", "TEXT"),
     ("remote", "TEXT"),
     ("auth", "TEXT"),
     ("incarnation", "TEXT"),
@@ -86,11 +87,32 @@ fn expected_schema(mut rows: Vec<Value>) -> Value {
             "judge_sent",
             "CREATE TABLE judge_sent (from_ep TEXT NOT NULL, client_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (from_ep, client_id))",
         ),
+        (
+            "obj_bridge_grants",
+            "CREATE TABLE obj_bridge_grants ( id INTEGER PRIMARY KEY, op_id TEXT NOT NULL UNIQUE,
+             worker TEXT NOT NULL, holder TEXT NOT NULL, target TEXT NOT NULL, spend TEXT,
+             answer TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL)",
+        ),
     ] {
         rows.push(json!({"type":"table","name":name,"tbl_name":name,"sql":sql}));
         rows.push(json!({"type":"index","name":format!("sqlite_autoindex_{name}_1"),"tbl_name":name,"sql":null}));
     }
+    for (name, columns) in [
+        ("obj_bridge_worker", "(worker, id)"),
+        ("obj_bridge_due", "(next_at)"),
+        ("obj_bridge_expiry", "(expires_at) WHERE spend IS NOT NULL"),
+    ] {
+        rows.push(json!({
+            "type": "index", "name": name, "tbl_name": "obj_bridge_grants",
+            "sql": format!("CREATE INDEX {name} ON obj_bridge_grants {columns}"),
+        }));
+    }
     for row in &mut rows {
+        if row["type"] == "table" && row["name"] == "grants" {
+            let sql = row["sql"].as_str().expect("grants sql");
+            row["sql"] = json!(format!("{}, obj_bridge TEXT)", &sql[..sql.len() - 1]));
+        }
         if row["type"] == "table" && row["name"] == "endpoints" {
             let sql = row["sql"].as_str().expect("endpoints sql");
             let added: String = FEDERATED
@@ -396,6 +418,55 @@ async fn tree_preset_rewrite_and_audits_match_reference() {
             )),
             expected,
             "{table}"
+        );
+    }
+    temp.close().await;
+}
+
+#[tokio::test]
+async fn bridge_grants_upgrade_without_binding_existing_grants_or_hiding_local_views() {
+    let temp = TempStore::new().await;
+    let schema: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("schema");
+    for table in ["endpoints", "grants"] {
+        let entry = schema.iter().find(|row| row["name"] == table).unwrap();
+        temp.store
+            .all(entry["sql"].as_str().unwrap(), &[])
+            .await
+            .expect("previous table");
+    }
+    temp.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, created_at, objective)
+             VALUES ('w', 'worker', 'agent', 1, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    temp.store
+        .all(
+            "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, objective)
+             VALUES ('old', 'w', 'w', 1, 2, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    for now in [NOW, NOW + 1] {
+        migrate(temp.store.as_ref(), now).await.expect("upgrade");
+        for (table, column) in [("grants", "obj_bridge"), ("endpoints", "obj_spend")] {
+            let sql =
+                format!("SELECT objective, {column} FROM {table} WHERE objective IS NOT NULL");
+            let rows = temp.store.all(&sql, &[]).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["objective"], SqlValue::Text("{}".into()));
+            assert_eq!(rows[0][column], SqlValue::Null);
+        }
+        assert!(
+            temp.store
+                .all("SELECT * FROM obj_bridge_grants", &[])
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
     temp.close().await;
