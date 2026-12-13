@@ -608,29 +608,39 @@ describe("org overview", () => {
     await owner.post("/orgs", { handle: "signoutco" });
     await owner.get("/orgs/signoutco");
     const cookie = [...owner.jar].map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("; ");
+    let signingOut = false;
     const open = async (path: string) => {
       const res = (await relay.fetch(path, { headers: { upgrade: "websocket", origin: relay.origin, cookie } })) as Response & { webSocket: WebSocket | null };
       expect(res.status).toBe(101);
       const ws = res.webSocket!;
-      const seen = { hello: false, closed: 0 };
+      const seen = { hello: false, closed: false, failure: "" };
       ws.addEventListener("message", (e) => {
-        if (String(e.data).includes('"hello"')) seen.hello = true;
+        if (JSON.parse(String(e.data)).type === "hello") seen.hello = true;
+      });
+      ws.addEventListener("error", () => {
+        seen.failure = `socket error on ${path}`;
       });
       ws.addEventListener("close", (e) => {
-        seen.closed = (e as CloseEvent).code;
+        if (!signingOut || e.code !== 4001) seen.failure = `${path} closed ${signingOut ? "during" : "before"} sign-out with ${e.code} ${e.reason}`;
+        seen.closed = true;
       });
+      const read = () => {
+        if (seen.failure) throw new Error(seen.failure);
+        return seen;
+      };
       (ws as unknown as { accept(): void }).accept();
-      await waitFor(() => seen.hello, `the hello on ${path}`);
-      return seen;
+      await waitFor(() => read().hello, `the hello on ${path}`);
+      return { path, read };
     };
     expect(
       (await relay.fetch("/v1/dashboard/events?org=signoutco&obj=1", { headers: { upgrade: "websocket", origin: "https://evil.test", cookie } })).status,
     ).toBe(403);
     expect((await relay.fetch("/v1/dashboard/events?org=signoutco&obj=1", { headers: { upgrade: "websocket", origin: relay.origin } })).status).toBe(401);
-    const tab = await open("/orgs/signoutco/events?obj=1");
-    const standard = await open("/v1/dashboard/events?org=signoutco&obj=1");
+    const streams = [await open("/orgs/signoutco/events?obj=1"), await open("/v1/dashboard/events?org=signoutco&obj=1")];
+    signingOut = true;
     expect((await owner.post("/sign-out", {})).status).toBe(303);
-    await waitFor(() => tab.closed === 4001 && standard.closed === 4001, "both streams closing on sign-out");
+    // The hub closes both streams before sign-out replies. The whole test took at most ~6 s with four copies sharing half a CPU.
+    await Promise.all(streams.map(({ path, read }) => waitFor(() => read().closed, `${path} to close on sign-out`, 15_000)));
   });
 
   test("a page of another site cannot open the dashboard stream or call objectives with a device credential", async () => {

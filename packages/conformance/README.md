@@ -4,6 +4,7 @@ Run from the repository root:
 
 ```sh
 bun install
+bun run build:packages
 bun test packages/conformance
 SCP_RELAY_BIN=./scp-relay bun test packages/conformance
 SCP_RELAY_BIN=./scp-relay SCP_CONFORMANCE_PG=postgres://postgres:postgres@127.0.0.1:55432/postgres bun test packages/conformance
@@ -16,7 +17,9 @@ The PostgreSQL login must be able to create and drop databases. For slow databas
 creation or migrations, add `--timeout 60000` to the Bun test command. The root test
 preload captures these two settings before the CLI test isolation clears `SCP_*`.
 
-The CLI fixture builds the real CLI with `ensureBuilt`, gives each machine its own
+The root `bun run test` builds packages before running the suite. For direct
+`bun test` runs, rerun `bun run build:packages` after editing package sources.
+The CLI fixture checks for missing or stale builds with `ensureBuilt`, gives each machine its own
 temporary home, configuration and broker directories, and starts foreground broker
 processes. Persistent local wire clients keep the CLI-claimed agents online.
 The runner invokes the built CLI on the destination machine and uses a bounded
@@ -156,8 +159,8 @@ protocol types on field names and optionality.
 
 Hook goldens run the CLI hook command against the target broker, and hand the same runs to the
 broker's renderer over the `hook` method as the native hook client does, and compare the exact
-stdout per harness and event with the files in `src/broker/golden`. Every target builds
-the CLI first. Only empty output from a run lasting at least 3500 ms is retried, since
+stdout per harness and event with the files in `src/broker/golden`. Every target requires
+the built CLI. Only empty output from a run lasting at least 3500 ms is retried, since
 a deadline fallback confirms nothing.
 
 The separate `broker reference waker binding` suite tests the reference waker binding

@@ -19,7 +19,7 @@ Package manager is **bun**.
 ```sh
 bun install
 bun run typecheck        # every workspace
-bun run test             # bun test --parallel: every test file, across worker processes
+bun run test             # build packages, then run tests in parallel except OpenCode end-to-end
 
 cd apps/web
 bun run dev              # http://localhost:3000

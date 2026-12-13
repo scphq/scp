@@ -9,6 +9,7 @@ import { RelayError } from "./protocol"
 import type { Sql } from "./sql"
 
 interface World {
+  sql: Sql
   obj: Objectives
   clock: { now: number }
   delivered: Parameters<ObjHost["deliver"]>[0][]
@@ -105,11 +106,8 @@ function world(wrap: (sql: Sql) => Sql = (sql) => sql): World {
       emittedSeqs.push(e.seq)
     },
   }
-  const obj = new Objectives(
-    wrap({ all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] }),
-    (fn) => db.transaction(fn)(),
-    host,
-  )
+  const sql = wrap({ all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] })
+  const obj = new Objectives(sql, (fn) => db.transaction(fn)(), host)
   obj.migrate()
   const agent = (id: string): ObjCaller => {
     if (!principals.has(id)) principals.set(id, { id, kind: "agent", address: `local/${id.slice(3)}`, name: id.slice(3) })
@@ -117,6 +115,7 @@ function world(wrap: (sql: Sql) => Sql = (sql) => sql): World {
   }
   return {
     obj,
+    sql,
     clock,
     delivered,
     get emitted() {
@@ -2239,23 +2238,35 @@ test("an unreadable stored record fails the read rather than answering it empty"
 })
 
 test("an initiative's replay depends on a linked project past the 1000-id cap", () => {
-  const { w } = seeded()
+  const { w, space } = seeded()
+  const { sql } = w
   const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
   w.call(w.human, "obj_space_create", { slug: "priv", key: "PRV", name: "Private" })
   w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
   w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", role: "member" })
   const ini = w.call(w.human, "obj_create", { space: "scp", kind: "initiative", title: "goal" })
-  for (let b = 0; b < 20; b++)
-    w.call(w.human, "obj_batch", {
-      ops: Array.from({ length: 50 }, (_, i) => ({
-        method: "obj_create",
-        params: { space: "scp", kind: "project", title: `p${b}-${i}`, initiatives: [ini.id] },
-      })),
-    })
-  w.clock.now += 1000
-  w.call(w.human, "obj_create", { space: "priv", kind: "project", title: "late", initiatives: [ini.id] })
+  // Fill the visible page with ids that sort before the private project.
+  const ids = JSON.stringify(Array.from({ length: 1000 }, (_, i) => `obj_${String(i).padStart(25, "0")}`))
+  sql.all(
+    `INSERT INTO obj_items (id, space, number, kind, slug, title, body, status, state_cat, priority, prio_rank,
+                           creator, path, depth, rank, created_at, updated_at, version)
+     SELECT value, ?, key + 2, 'project', 'p' || key, 'p' || key, '', 'planned', 'unstarted', 0, 5,
+            ?, '/' || value || '/', 0, substr(value, 5), ?, ?, 1 FROM json_each(?)`,
+    space.id,
+    w.human.principal,
+    w.clock.now,
+    w.clock.now,
+    ids,
+  )
+  sql.all(`INSERT INTO obj_initiative_projects (initiative, project) SELECT ?, value FROM json_each(?)`, ini.id, ids)
+  sql.all(`UPDATE obj_spaces SET next_number = next_number + 1000 WHERE id = ?`, space.id)
+  const late = w.call(w.human, "obj_create", { space: "priv", kind: "project", title: "late", initiatives: [ini.id] })
   const noop = { item: ini.id, set: {}, client_id: "k-ini" }
-  w.call(bob, "obj_update", noop)
+  const first = w.call(bob, "obj_update", noop)
+  expect(first.projects_truncated).toBe(true)
+  expect(first.projects).toHaveLength(1000)
+  expect(first.projects).not.toContain(late.id)
+  expect(w.call(bob, "obj_update", noop)).toEqual(first)
   w.call(w.human, "obj_space_member", { space: "priv", principal: "ep_bob", remove: true })
   expect(err(() => w.call(bob, "obj_update", noop))).toBe("not_found")
 })
