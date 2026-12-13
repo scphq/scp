@@ -3240,9 +3240,10 @@ fn a_waiting_ask_dropped_at_any_point_leaves_both_stores_free() {
 }
 
 async fn a_waiting_ask_dropped_at_any_point(url: &str) {
+    const MAX_POLLS: usize = 1999;
     let (hub, g) = fixture_at(url, crate::http::Limits::default(), None).await;
     let a = account(&hub, &g).await;
-    let (laptop, _, _lrx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let (laptop, lid, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
     let (_, did, _drx) = objectives_bridge(&hub, &g, "desk", true).await;
     let owner = member("member", Role::Owner, false);
     call(
@@ -3272,8 +3273,18 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
     )
     .await
     .unwrap();
-    let mut finished = false;
-    for polls in 1..2000 {
+    let recipient = item["agent"].as_str().unwrap();
+    let ack = async |seqs: &[i64]| {
+        let req = request(51, "ack", json!({"seqs":seqs}));
+        hub.call(&laptop, &lid, req, false).await
+    };
+    let setup = delivers_of(&mut rx);
+    assert_eq!(setup.len(), 1, "{url}: {setup:?}");
+    assert_eq!(setup[0]["message"]["obj"]["type"], "assigned");
+    let reply = ack(&[setup[0]["seq"].as_i64().unwrap()]).await;
+    assert_eq!(reply["result"]["acked"], 1, "{url}: {reply}");
+
+    for polls in 1..=MAX_POLLS {
         let mut ask = Box::pin(call(
             &hub,
             &a,
@@ -3282,12 +3293,12 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
             json!({"item":item["id"],"text":format!("ask {polls}"),"wait_s":1}),
         ));
         let mut left = polls;
-        let done = std::future::poll_fn(|cx| {
+        let answer = std::future::poll_fn(|cx| {
             if left == 0 {
-                return std::task::Poll::Ready(false);
+                return std::task::Poll::Ready(None);
             }
             left -= 1;
-            ask.as_mut().poll(cx).map(|_| true)
+            ask.as_mut().poll(cx).map(Some)
         })
         .await;
         drop(ask);
@@ -3304,7 +3315,10 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
         )
         .await;
         let objectives = started.elapsed();
-        assert!(matches!(updated, Ok(Ok(_))), "{url}: {updated:?}");
+        assert!(
+            matches!(updated, Ok(Ok(_))),
+            "{url}: poll {polls} {updated:?}"
+        );
         let started = tokio::time::Instant::now();
         let probe = hub
             .store
@@ -3323,6 +3337,7 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
             started.elapsed()
         );
         let started = tokio::time::Instant::now();
+        let body = format!("plain {polls}");
         let plain = tokio::time::timeout(
             Duration::from_secs(30),
             hub.call(
@@ -3331,28 +3346,87 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
                 request(
                     50,
                     "forward",
-                    json!({"from":"","params":{"to":"acme/laptop/impl","body":format!("plain {polls}")}}),
+                    json!({"from":"","params":{"to":"acme/laptop/impl","body":body}}),
                 ),
                 false,
             ),
         )
         .await;
         let relay = started.elapsed();
+        let open = hub
+            .store
+            .open_deliveries(&a.id, recipient, 0, crate::now_ms(), 3)
+            .await
+            .unwrap_or_else(|e| panic!("{url}: poll {polls} open deliveries: {e}"));
+        let frames = delivers_of(&mut rx);
+        let done = answer.is_some();
+        let context = || format!("{url}: poll {polls} open={open:?} frames={frames:?}");
         assert!(
             plain.as_ref().is_ok_and(|p| p.get("error").is_none()),
-            "{url}: a forward after an ask dropped at poll {polls}: {plain:?} in {:?}",
-            started.elapsed()
+            "{}: forward {plain:?} in {relay:?}",
+            context()
         );
+        assert!(open.len() <= 2, "{}", context());
+        let mut forwarded = false;
+        let mut ask_id = None;
+        for d in &open {
+            let stored = hub
+                .store
+                .message(&a.id, &d.message_id)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", context()))
+                .unwrap_or_else(|| panic!("{}: missing {}", context(), d.message_id));
+            let m: Value = serde_json::from_str(&stored.envelope)
+                .unwrap_or_else(|e| panic!("{}: {e}", context()));
+            assert_eq!(m["id"], d.message_id, "{}", context());
+            if m["kind"] == "message" && m["body"]["text"] == body {
+                forwarded = true;
+            } else if m["kind"] == "request"
+                && m["obj"]["type"] == "asked"
+                && m["obj"]["item"] == item["id"]
+                && m["body"]["text"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with(&format!(": ask {polls}")))
+            {
+                ask_id = Some(d.message_id.as_str());
+            } else {
+                panic!("{}: unexpected message {m}", context());
+            }
+        }
+        let asked = ask_id.is_some();
+        assert!(
+            forwarded && open.len() == 1 + usize::from(asked) && (!done || asked),
+            "{}: done={done} forwarded={forwarded} asked={asked}",
+            context()
+        );
+        let mut seen = std::collections::HashSet::new();
+        for frame in &frames {
+            let seq = frame["seq"].as_i64();
+            let known = open
+                .iter()
+                .any(|d| Some(d.seq) == seq && frame["message"]["id"] == d.message_id);
+            assert!(known && seen.insert(seq), "{}", context());
+        }
         assert!(
             objectives < Duration::from_secs(2) && relay < Duration::from_secs(2),
-            "{url}: after an ask dropped at poll {polls} the objectives store answered in {objectives:?} and the relay store in {relay:?}"
+            "{}: objectives store {objectives:?}, relay store {relay:?}",
+            context()
         );
-        if done {
-            finished = true;
-            break;
+        let seqs: Vec<_> = open.iter().map(|d| d.seq).collect();
+        let reply = ack(&seqs).await;
+        assert_eq!(
+            reply["result"]["acked"],
+            open.len(),
+            "{}: {reply}",
+            context()
+        );
+        if let Some(answer) = answer {
+            let result = answer.unwrap_or_else(|e| panic!("{}: {e}", context()));
+            assert_eq!(result["message"].as_str(), ask_id, "{}", context());
+            return;
         }
     }
-    assert!(finished, "{url}");
+    panic!("{url}: ask did not finish in {MAX_POLLS} polls");
 }
 
 fn relay_stores(sqlite: &str) -> impl Iterator<Item = String> {
