@@ -477,6 +477,190 @@ async fn every_method_decodes_the_reference_engine_answers() {
 }
 
 #[tokio::test]
+async fn review_wire_options() {
+    use scp_objectives::{
+        ObjReviewDecision, ObjReviewMode, ObjReviewPolicy, ObjReviewState, ObjReviewerClass,
+        ObjSpaceSettingsPatch,
+    };
+
+    let material = "a".repeat(64);
+    let mut f = Fixture::new();
+    let mut round = json!({
+        "id":"rvw_1", "item":"itm_1", "requested_by":"ep_editor", "reviewer":"ep_peer",
+        "version":4, "material":material, "generation":1, "request_seq":9,
+        "requested_at":"2026-12-09T12:00:00.000Z", "request_note":null, "state":"requested",
+        "decided_at":null, "decision":null, "comment":null, "dismissed_at":null,
+        "dismissal":null, "used_version":null
+    });
+    f.views["obj_review_request"] = json!({"review":round, "principals":{}});
+    round["state"] = json!("changes_requested");
+    round["decision"] = json!("changes_requested");
+    round["decided_at"] = json!("2026-12-09T12:01:00.000Z");
+    round["comment"] = json!("Revise");
+    f.views["obj_review_decide"] = json!({
+        "review":round, "principals":{}, "wake":{"target":null, "outcome":"skipped"}
+    });
+    f.views["obj_reviews"] = json!({
+        "reviews":[round], "cursor":null, "principals":{}, "version":5,
+        "material":material, "latest_id":"rvw_1"
+    });
+    f.views["obj_get"]["review"] = json!({"mode":"required","material":material,"latest":null});
+    f.views["obj_context"]["reason"] = json!("peer_review");
+    f.views["obj_space_update"] = f.views["obj_space_create"].clone();
+    let c = ObjectivesClient::new(f);
+    let f = c.transport();
+
+    c.get("itm_1", &[]).await.unwrap();
+    assert_eq!(f.last().1, json!({"item":"itm_1"}));
+    c.context("itm_1", None, None).await.unwrap();
+    assert_eq!(f.last().1, json!({"item":"itm_1"}));
+    c.space_update("local/scp", &SpaceSet::default()).await.unwrap();
+    assert_eq!(f.last().1, json!({"space":"local/scp","set":{}}));
+    assert_eq!(json!(SpacesQuery::default()), json!({}));
+    assert_eq!(json!(ObjItemsQuery::default()), json!({}));
+
+    c.spaces(&SpacesQuery {
+        reviews: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.last().1, json!({"reviews":true}));
+    c.items(&ObjItemsQuery {
+        view: Some("decisions".into()),
+        reviews: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.last().1, json!({"view":"decisions","reviews":false}));
+    let got = c
+        .get_with_options("itm_1", &[ObjInclude::Children], &GetOptions { reviews: Some(true) })
+        .await
+        .unwrap();
+    assert_eq!(got.item.review.unwrap().mode, ObjReviewMode::Required);
+    assert_eq!(f.last().1, json!({"item":"itm_1","include":["children"],"reviews":true}));
+    let ctx = c
+        .context_with_options(
+            "itm_1",
+            &ContextOptions {
+                events: Some(5),
+                related: Some(2),
+                reviews: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx.reason, Some(ObjDecisionReason::PeerReview));
+    assert_eq!(f.last().1, json!({"item":"itm_1","events":5,"related":2,"reviews":true}));
+    let set = SpaceSet {
+        settings: Some(ObjSpaceSettingsPatch {
+            review: Some(ObjReviewPolicy::Required {
+                reviewer: ObjReviewerClass::Human,
+                default_reviewer: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    c.space_update_with_options(
+        "local/scp",
+        &set,
+        &SpaceUpdateOptions {
+            reason: Some("Require review".into()),
+            client_id: Some("policy".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f.last().1,
+        json!({"space":"local/scp", "set":{"settings":{"review":{"mode":"required","reviewer":"human"}}},
+               "reason":"Require review", "client_id":"policy"})
+    );
+
+    let request = ReviewRequestOptions {
+        if_version: 4,
+        if_material: material.clone(),
+        if_review: None,
+        request_note: None,
+        client_id: Some("request".into()),
+    };
+    let requested = c.review_request("itm_1", "ep_peer", &request).await.unwrap();
+    assert_eq!(requested.review.state, ObjReviewState::Requested);
+    assert_eq!(
+        f.last().1,
+        json!({"item":"itm_1","reviewer":"ep_peer","if_version":4,"if_material":material,
+               "if_review":null,"client_id":"request"})
+    );
+    let decided = c
+        .review_decide(
+            "itm_1",
+            &requested.review.id,
+            ObjReviewDecision::ChangesRequested,
+            &ReviewDecideOptions {
+                comment: Some("Revise".into()),
+                client_id: Some("verdict".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.last().1,
+        json!({"item":"itm_1","review":"rvw_1","decision":"changes_requested",
+               "comment":"Revise","client_id":"verdict"})
+    );
+    let wake = decided.wake.unwrap();
+    assert_eq!(wake.outcome, ObjReviewWakeOutcome::Skipped);
+    assert_eq!(wake.target, None);
+    let page = c
+        .reviews(
+            "itm_1",
+            &ReviewsQuery {
+                cursor: Some(Some("next".into())),
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.last().1, json!({"item":"itm_1","cursor":"next","limit":1}));
+    assert_eq!(page.reviews, [decided.review]);
+    assert_eq!(page.version, 5);
+    assert_eq!(page.material, material);
+    assert_eq!(page.latest_id.as_deref(), Some("rvw_1"));
+    let replacement = ReviewRequestOptions {
+        if_version: page.version,
+        if_material: page.material,
+        if_review: page.latest_id,
+        request_note: Some("Ready".into()),
+        client_id: None,
+    };
+    c.review_request("itm_1", "ep_peer", &replacement).await.unwrap();
+    assert_eq!(
+        f.last().1,
+        json!({"item":"itm_1","reviewer":"ep_peer","if_version":5,"if_material":material,
+               "if_review":"rvw_1","request_note":"Ready"})
+    );
+}
+
+#[test]
+fn review_refusal_reasons() {
+    for (reason, expected) in [
+        ("review_required", ObjReviewRefusal::Required),
+        ("review_ineligible", ObjReviewRefusal::Ineligible),
+        ("review_stale", ObjReviewRefusal::Stale),
+        ("close_first", ObjReviewRefusal::CloseFirst),
+        ("reopen_first", ObjReviewRefusal::ReopenFirst),
+    ] {
+        let detail = json!({"reason":reason, "op":1});
+        let error = RelayError::new(ErrorCode::ScopeRefused, "refused")
+            .with_detail(detail.as_object().unwrap().clone());
+        assert_eq!(ObjReviewRefusal::from_error(&error), Some(expected));
+        assert_eq!(error.detail.as_ref(), detail.as_object());
+    }
+}
+
+#[tokio::test]
 async fn a_shape_the_types_cannot_read_is_unavailable_and_raw_calls_pass_it_through() {
     struct Odd;
     #[async_trait]
