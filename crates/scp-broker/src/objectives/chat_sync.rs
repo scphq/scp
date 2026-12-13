@@ -15,6 +15,13 @@ use crate::store::SqlValue;
 const GRACE: Duration = Duration::from_secs(60);
 const RETENTION_MS: i64 = 86_400_000;
 
+pub(super) fn grace(raw: Option<&str>) -> Duration {
+    raw.filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| (1..=2_147_483_647).contains(ms))
+        .map_or(GRACE, Duration::from_millis)
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct HubChat {
     pub hub: String,
@@ -103,7 +110,7 @@ impl Core {
             .store
             .all("SELECT * FROM broker_chat_launches", &[])
             .await?;
-        let deadline = Instant::now() + GRACE;
+        let deadline = Instant::now() + self.obj.chat_grace;
         for row in rows {
             let field = |name| {
                 text(&row, name)
@@ -171,7 +178,7 @@ impl Core {
         })
         .await?;
         if inserted {
-            let deadline = Instant::now() + GRACE;
+            let deadline = Instant::now() + self.obj.chat_grace;
             self.obj.reservations.insert(
                 key.clone(),
                 Reservation {
@@ -199,7 +206,7 @@ impl Core {
 
     pub(crate) fn chat_spawned(&mut self, key: &HubChat) {
         if let Some(launch) = self.obj.reservations.get_mut(key) {
-            launch.confirm_by = Instant::now() + GRACE;
+            launch.confirm_by = Instant::now() + self.obj.chat_grace;
             launch.rebind_by = None;
         }
     }
@@ -208,7 +215,7 @@ impl Core {
         if let Some(launch) = self.obj.reservations.get_mut(key)
             && launch.active(now)
         {
-            launch.confirm_by = now + GRACE;
+            launch.confirm_by = now + self.obj.chat_grace;
         }
     }
 
@@ -241,7 +248,7 @@ impl Core {
             return Err(missing());
         }
         launch.rebind_by = None;
-        launch.confirm_by = now + GRACE;
+        launch.confirm_by = now + self.obj.chat_grace;
         Ok(())
     }
 
@@ -417,5 +424,26 @@ pub(super) async fn watchdog(shared: Weak<Mutex<Core>>, changed: Arc<Notify>) {
             }
             None => changed.notified().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, GRACE, grace};
+    use crate::objectives::test_hook_value;
+
+    #[test]
+    fn chat_grace_defaults_to_a_minute_unless_test_hooks_are_enabled() {
+        let effective = |hooks: Option<&str>, raw: &str| {
+            let value = test_hook_value(hooks, || Some(raw.to_owned()));
+            grace(value.as_deref())
+        };
+        assert_eq!(GRACE, Duration::from_secs(60));
+        assert_eq!(effective(None, "1000"), GRACE);
+        assert_eq!(effective(Some("0"), "1000"), GRACE);
+        for raw in ["", "0", "-1", "+1", "1.5", "1e3", "2147483648"] {
+            assert_eq!(effective(Some("1"), raw), GRACE);
+        }
+        assert_eq!(effective(Some("1"), "1000"), Duration::from_millis(1000));
     }
 }
