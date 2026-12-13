@@ -540,7 +540,9 @@ pub fn identity_main(args: &[String]) -> i32 {
     };
     let env = process_env();
     let input = identity_input(&values, &env, Parentage::of(&env));
-    println!("{}", Value::Object(relay_identity(&input)));
+    let mut claim = relay_identity(&input);
+    crate::identity::attach_process_key(&mut claim);
+    println!("{}", Value::Object(claim));
     0
 }
 
@@ -765,6 +767,7 @@ async fn serve(values: Values, env: Env) -> i32 {
     let parentage = Parentage::of(&env);
     let input = identity_input(&values, &env, parentage);
     let mut claim = relay_identity(&input);
+    crate::identity::attach_process_key(&mut claim);
     if let Some(ticket) = wake_ticket(&env) {
         claim.insert("ticket".into(), Value::String(ticket));
     }

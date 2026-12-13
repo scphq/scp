@@ -1,5 +1,6 @@
 use crate::core::{Core, integer, now_ms, text};
-use crate::identity::{SessionCall, SessionProof};
+use crate::identity::{SessionCall, SessionInput, SessionProof};
+use scp_mcp::ps::start_key::{self, HOST};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -60,6 +61,20 @@ pub fn process_key(value: &str, full: bool) -> bool {
             }
         }
 }
+fn validate_process_hint(fields: &Map<String, Value>) -> Result<(), RpcError> {
+    let Some(value) = fields.get("process_key") else {
+        return Ok(());
+    };
+    if let Some(key) = value.as_str()
+        && start_key::valid_key(HOST, key)
+        && fields.get("process").and_then(Value::as_str).and_then(start_key::full_pid)
+            == start_key::full_pid(key)
+    {
+        return Ok(());
+    }
+    Err(RpcError::invalid_params("process_key requires a full process with the same pid and a valid host start"))
+}
+
 pub fn same_harness(a: &str, b: &str) -> bool {
     a == b
         || (process_key(a, false) && !process_key(a, true) && b.starts_with(&format!("{a}:")))
@@ -154,6 +169,8 @@ pub fn busy_since(row: &Row, since: i64, created: bool, now: i64, grace_ms: i64)
 struct Claimed {
     row: Row,
     proof: Option<SessionProof>,
+    admitted: bool,
+    align_from: Option<String>,
     resume: Option<String>,
     retired: Option<String>,
     created: bool,
@@ -171,6 +188,8 @@ pub(crate) struct Fields {
     pub(crate) labels: Value,
     pub(crate) session: Option<String>,
     pub(crate) process: Option<String>,
+    original_process: Option<String>,
+    process_key: Option<String>,
     pub(crate) harness_session: Option<String>,
     pub(crate) harness_origin: Option<String>,
     pub(crate) harness_handoff: bool,
@@ -506,7 +525,8 @@ impl Core {
         {
             return Ok(true);
         }
-        if self.redeems(row, scope, fields, harness, hooks).await? {
+        let raw = Fields { process: fields.original_process.clone(), ..fields.clone() };
+        if self.redeems(row, scope, &raw, harness, hooks).await? {
             return Ok(true);
         }
         let foreign = reported.is_some() && fields.harness_session.is_some();
@@ -558,7 +578,8 @@ impl Core {
         if self.restarts(row, parent, fields.process.as_deref()) {
             return Ok(true);
         }
-        if self.redeems(row, scope, fields, harness, hooks).await? {
+        let raw = Fields { process: fields.original_process.clone(), ..fields.clone() };
+        if self.redeems(row, scope, &raw, harness, hooks).await? {
             return Ok(true);
         }
         Ok(parent.is_none()
@@ -718,7 +739,7 @@ impl Core {
         };
         self.store
             .all(
-                "UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL, peek = NULL WHERE id = ?",
+                "UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL, process_key = NULL, peek = NULL WHERE id = ?",
                 &[
                     opt(Some(&format!("{}{id}", crate::world::GONE))),
                     opt(Some(id)),
@@ -909,30 +930,11 @@ impl Core {
         transient: bool,
     ) -> Result<Claimed, RpcError> {
         self.end_exited().await?;
-        let mut proof = if harness == "claude-code"
-            && !scope.exact
-            && scope.subagent.is_none()
-            && scope.ticket.is_none()
-        {
-            self.session_proof(
-                if transient {
-                    SessionCall::Hook
-                } else {
-                    SessionCall::Claim
-                },
-                fields.process.as_deref(),
-                fields.session.as_deref(),
-                fields.harness_session.as_deref(),
-            )
-            .await?
-        } else {
-            None
-        };
         let ticketed = match &scope.ticket {
             Some(ticket) if !transient => Some(self.ticketed(ticket, harness).await?),
             _ => None,
         };
-        let surfaced = if transient || ticketed.is_some() {
+        let mut surfaced = if transient || ticketed.is_some() {
             None
         } else {
             self.surfaced_row(harness, fields, scope).await?
@@ -944,6 +946,43 @@ impl Core {
         } else {
             None
         };
+        let mut proof = if harness == "claude-code"
+            && !scope.exact && scope.subagent.is_none() && scope.ticket.is_none()
+        {
+            self.session_proof(SessionInput {
+                call: if transient { SessionCall::Hook } else { SessionCall::Claim },
+                process: fields.original_process.as_deref(),
+                hint: fields.process_key.as_deref(),
+                key: fields.session.as_deref(),
+                reported: fields.harness_session.as_deref(),
+                event: None,
+                target: row.as_ref(),
+            }).await?
+        } else {
+            None
+        };
+        let original = fields;
+        let effective = proof.as_ref().and_then(|p| p.resolved.as_ref()).map(|r| {
+            let process = text(r, "process").map(str::to_owned);
+            Fields {
+                session: fields.session.as_ref().and(process.clone()),
+                process,
+                ..fields.clone()
+            }
+        });
+        if row.is_none() && let Some(candidate) = proof.as_ref().and_then(|p| p.resolved.as_ref())
+            && let Some(accepted) = &effective
+        {
+            if !transient && let Some(held) = self.surfaced_row(harness, accepted, scope).await?
+                && text(&held, "id") == text(candidate, "id")
+            {
+                surfaced = Some(held.clone());
+                row = Some(held);
+            } else if accepted.session.is_some() && text(candidate, "session") == accepted.session.as_deref() {
+                row = Some(candidate.clone());
+            }
+        }
+        let fields = effective.as_ref().filter(|_| row.is_some()).unwrap_or(original);
         let open = row
             .as_ref()
             .is_none_or(|r| presence(r, now_ms()) == "offline");
@@ -963,11 +1002,12 @@ impl Core {
             && let Some(tool) = attempt.tool_for(text(hooks, "id").unwrap_or_default())
             && (integer(hooks, "named").is_some()
                 || self
-                    .resumed_for(harness, scope, fields, hooks)
+                    .resumed_for(harness, scope, original, hooks)
                     .await?
                     .is_none())
         {
-            superseded |= self.supersedes(tool, harness, fields, scope, false)?;
+            let tool_fields = Fields { process: text(tool, "process").map(str::to_owned), ..fields.clone() };
+            superseded |= self.supersedes(tool, harness, &tool_fields, scope, false)?;
             attempt.direct = true;
             true
         } else {
@@ -1009,6 +1049,10 @@ impl Core {
                 session = text(held, "session").map(str::to_owned);
             }
         }
+        if row.is_none() && session.is_some() && effective.is_some() {
+            session = original.session.clone();
+        }
+        let fields = if row.is_some() { fields } else { original };
         let mut moved_hooks = None;
         if let Some(found) = &ticketed
             && let (Some(session), Some(process)) = (fields.session.as_deref(), fields.process.as_deref())
@@ -1032,7 +1076,7 @@ impl Core {
                 scope.handle.chars().take(58).collect::<String>()
             ));
             if !scope.exact {
-                back = self.resumed_for(harness, scope, fields, &hooks).await?;
+                back = self.resumed_for(harness, scope, original, &hooks).await?;
             }
             if back.is_some() {
                 moved_hooks = Some(hooks.clone());
@@ -1051,7 +1095,7 @@ impl Core {
                     Some(held) => {
                         if self.claimable_back(&held, scope, harness, &hooks).await?
                             && self
-                                .proven(&held, n, scope, fields, harness, Some(&hooks))
+                                .proven(&held, n, scope, original, harness, Some(&hooks))
                                 .await?
                             && self
                                 .returns(
@@ -1061,7 +1105,7 @@ impl Core {
                                         .parent
                                         .as_ref(),
                                     scope,
-                                    fields,
+                                    original,
                                     harness,
                                     None,
                                 )
@@ -1086,6 +1130,10 @@ impl Core {
                     break;
                 }
             }
+        }
+        let fields = if back.is_some() || returned { original } else { fields };
+        if returned && effective.is_some() {
+            session = original.session.clone();
         }
         let exact = scope.exact;
         let mut resumed = false;
@@ -1135,6 +1183,7 @@ impl Core {
                     created = true;
                     break;
                 };
+                let fields = effective.as_ref().filter(|_| proof.as_ref().is_some_and(|p| p.admits(&held))).unwrap_or(original);
                 let other_session = text(&held, "harness_session").is_some()
                     && fields.harness_session.is_some()
                     && text(&held, "harness_session") != fields.harness_session.as_deref()
@@ -1272,6 +1321,11 @@ impl Core {
             }
         };
         let id = text(&row, "id").ok_or_else(RpcError::internal)?;
+        let admitted = proof.as_ref().is_some_and(|p| p.admits(&row));
+        let fields = effective.as_ref().filter(|_| admitted).unwrap_or(original);
+        if admitted && surfaced.is_none() && session.is_some() {
+            session = fields.session.clone();
+        }
         let mut moved = Vec::new();
         if let Some(hooks) = moved_hooks {
             moved = self
@@ -1292,7 +1346,7 @@ impl Core {
                 .await?;
             self.store
                 .all(
-                    "UPDATE endpoints SET session = NULL,session_key = NULL,hook_seen = NULL,harness_session = NULL,harness_origin = NULL,process = NULL WHERE id = ?",
+                    "UPDATE endpoints SET session = NULL,session_key = NULL,hook_seen = NULL,harness_session = NULL,harness_origin = NULL,process = NULL,process_key = NULL WHERE id = ?",
                     &[opt(text(&hooks, "id"))],
                 )
                 .await?;
@@ -1327,7 +1381,8 @@ impl Core {
                 && !attempt.direct
                 && let Some(tool) = attempt.tool_for(id)
             {
-                superseded |= self.supersedes(tool, harness, fields, scope, false)?;
+                let tool_fields = Fields { process: text(tool, "process").map(str::to_owned), ..fields.clone() };
+                superseded |= self.supersedes(tool, harness, &tool_fields, scope, false)?;
                 attempt.direct = true;
             }
         }
@@ -1337,6 +1392,13 @@ impl Core {
             Some(token("kre"))
         };
         let keep = (transient && (joined || own)) || live;
+        let align = admitted && !transient && !keep && surfaced.is_none() && !direct
+            && proof.as_ref().is_some_and(|p| !p.skew())
+            && session == fields.process && fields.process != original.process;
+        let written = if align { original } else { fields };
+        if align && session.is_some() {
+            session = original.session.clone();
+        }
         let kept_harness = if generic(Some(harness)) && !generic(text(&row, "harness")) {
             text(&row, "harness").unwrap_or(harness)
         } else {
@@ -1361,7 +1423,7 @@ impl Core {
             session.as_deref()
         };
         let query = format!(
-            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,surface = CASE WHEN ? = 1 THEN ? ELSE surface END WHERE id = ?",
+            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,surface = CASE WHEN ? = 1 THEN ? ELSE surface END WHERE id = ?",
             field("model"),
             field("cwd"),
             field("parent"),
@@ -1382,7 +1444,14 @@ impl Core {
             },
             opt(live_session),
             opt(fields.harness_origin.as_deref()),
-            opt(fields.process.as_deref()),
+            opt(written.process.as_deref()),
+            if text(&row, "process").is_some()
+                && (keep || admitted || text(&row, "process") == written.process.as_deref())
+            {
+                opt(text(&row, "process_key"))
+            } else {
+                SqlValue::Null
+            },
         ];
         if !keep {
             args.push(opt(resume.as_ref().map(|s| hash(s)).as_deref()));
@@ -1471,7 +1540,7 @@ impl Core {
             };
             self.place(&placed, &scope, fields).await?;
         } else if scope.grant.is_some() {
-            self.redeem(&self.must_endpoint(id).await?, scope, fields, by_session)
+            self.redeem(&self.must_endpoint(id).await?, scope, original, by_session)
                 .await?;
         }
         if let (Some((parent, false)), Some(held)) = (&rehome, &held) {
@@ -1535,6 +1604,8 @@ impl Core {
         Ok(Claimed {
             row: result,
             proof,
+            admitted,
+            align_from: text(&row, "process").filter(|_| align).map(str::to_owned),
             resume,
             membership: rehomed || retired.is_some(),
             retired,
@@ -1932,6 +2003,8 @@ impl Core {
             labels: clean_labels(claim.get("labels"))?,
             session: clean_text(claim.get("session"), "session", 128)?,
             process: clean_text(claim.get("process"), "process", 128)?,
+            original_process: claim.get("process").and_then(Value::as_str).map(str::to_owned),
+            process_key: claim.get("process_key").and_then(Value::as_str).map(str::to_owned),
             harness_session: clean_text(claim.get("harness_session"), "harness_session", 128)?,
             harness_origin: clean_text(claim.get("harness_origin"), "harness_origin", 128)?,
             harness_handoff: claim.get("harness_handoff") == Some(&Value::Bool(true)),
@@ -2243,6 +2316,10 @@ pub async fn hello_claim(
     conn: ConnectionId,
     params: &Map<String, Value>,
 ) -> Result<Value, RpcError> {
+    validate_process_hint(params)?;
+    if let Some(claim) = params.get("claim").and_then(Value::as_object) {
+        validate_process_hint(claim)?;
+    }
     let transient = params.get("transient") == Some(&Value::Bool(true));
     if transient
         && (params.get("human") == Some(&Value::Bool(true))
@@ -2375,24 +2452,35 @@ pub async fn hello_claim(
     }
     core.state.deferred = None;
     let addresses = core.state.addresses.clone();
-    let (claimed, merged) = match crate::store::transaction(core.store.clone(), async {
-        let mut claimed = Box::pin(hello_transaction(core, params, transient)).await?;
-        let merged = match claimed.proof.take() {
-            Some(proof) => Box::pin(core.reconcile(proof, &mut claimed.row)).await?,
-            None => None,
-        };
-        Ok::<_, RpcError>((claimed, merged))
-    })
-    .await
-    {
-        Ok(claimed) => claimed,
-        Err(error) => {
-            core.state.addresses = addresses;
-            if let Some((endpoint, detail)) = core.state.deferred.take() {
-                core.audit("scope_refused", endpoint.as_deref(), None, detail)
-                    .await?;
+    let mut retry = false;
+    let (claimed, merged) = loop {
+        let attempt = crate::procs::checked_transaction(core.store.clone(), retry, async {
+            let mut claimed = Box::pin(hello_transaction(core, params, transient)).await?;
+            let direct = claimed.proof.as_ref().is_some_and(|p| p.direct && p.skew());
+            let merged = match claimed.proof.take() {
+                Some(proof) => Box::pin(core.reconcile(proof, &mut claimed.row, claimed.created)).await?,
+                None => None,
+            };
+            if direct && merged.is_none() {
+                return Err(RpcError::new(ErrorCode::Unauthorized, "the tool and hook sessions cannot be combined"));
             }
-            return Err(error);
+            Ok::<_, RpcError>((claimed, merged))
+        }).await;
+        match attempt {
+            Ok(Some(claimed)) => break claimed,
+            Ok(None) => {
+                retry = true;
+                core.state.addresses = addresses.clone();
+                core.state.deferred = None;
+            }
+            Err(error) => {
+                core.state.addresses = addresses;
+                if let Some((endpoint, detail)) = core.state.deferred.take() {
+                    core.audit("scope_refused", endpoint.as_deref(), None, detail)
+                        .await?;
+                }
+                return Err(error);
+            }
         }
     };
     drop(addresses);
@@ -2416,6 +2504,12 @@ pub async fn hello_claim(
     } else {
         Mode::Agent
     };
+    let accepted = claimed.admitted || repaired;
+    let raw = params.get("claim").and_then(|v| v.get("process")).and_then(Value::as_str);
+    let effective = if accepted { text(&row, "process") } else { raw };
+    if let (Some(from), Some(process)) = (claimed.align_from.as_deref(), effective) {
+        core.state.align_process(&id, from, process);
+    }
     core.state.bind(conn, Some(id.clone()), mode);
     if let Some(instance) = instance.and_then(Value::as_str)
         && text(&row, "kind") == Some("agent")
@@ -2441,7 +2535,7 @@ pub async fn hello_claim(
         {
             Some(crate::state::Surface {
                 instance: instance.to_owned(),
-                process: field("process"),
+                process: effective.map(str::to_owned),
                 harness_session: field("harness_session"),
             })
         } else {
@@ -2452,11 +2546,7 @@ pub async fn hello_claim(
         }
     }
     if claimed.superseded {
-        let process = params
-            .get("claim")
-            .and_then(|c| c.get("process"))
-            .and_then(Value::as_str);
-        core.state.supersede(&id, &address(&row), process, conn);
+        core.state.supersede(&id, &address(&row), effective, conn);
     }
     if let Some(retired) = claimed.retired {
         core.state.close_endpoint(&retired, conn);
@@ -2479,15 +2569,20 @@ pub async fn hello_claim(
             c.process = text(&row, "process").map(str::to_owned);
             c.harness_session = session.map(str::to_owned);
         } else {
-            c.process = claim
-                .and_then(|v| v.get("process"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            c.process = effective.map(str::to_owned);
             c.harness_session = claim
                 .and_then(|v| v.get("harness_session"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
         }
+        let caller = if params.contains_key("resume") { Some(params) } else { claim.and_then(Value::as_object) };
+        let field = |key: &str| caller.and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_owned);
+        c.caller_process = field("process");
+        c.caller_key = field("process_key");
+        c.caller_session = field("session");
+        c.process_owner = c.process.as_deref().zip(text(&row, "process"))
+            .is_some_and(|(a, b)| a == b && process_key(a, true))
+            && (accepted || c.caller_process.is_none() || c.caller_process == c.process);
         c.holder = params.get("claim").is_some_and(|v| {
             v.get("grant").is_some_and(Value::is_string)
                 || v.get("ticket").is_some_and(Value::is_string)
@@ -2574,11 +2669,7 @@ impl Core {
             ));
         }
         let stored = text(row, "process");
-        if process
-            .as_deref()
-            .zip(stored)
-            .is_some_and(|(p, held)| p != held)
-            || [
+        if [
                 text(row, "session"),
                 text(row, "session_key"),
                 session.as_deref(),
@@ -2590,21 +2681,30 @@ impl Core {
             return Ok(None);
         }
         let proof = if text(row, "harness") == Some("claude-code") {
-            self.session_proof(
-                SessionCall::Resume,
-                stored,
-                session.as_deref(),
-                reported.as_deref(),
-            )
-            .await?
+            self.session_proof(SessionInput {
+                call: SessionCall::Resume,
+                process: params.get("process").and_then(Value::as_str).or(stored),
+                hint: params.get("process_key").and_then(Value::as_str),
+                key: session.as_deref(),
+                reported: reported.as_deref(),
+                event: None,
+                target: Some(row),
+            }).await?
         } else {
             None
         };
+        let mismatch = process.as_deref().zip(stored).is_some_and(|(p, held)| p != held);
+        if mismatch && !proof.as_ref().is_some_and(|p| p.admits(row)) {
+            return Ok(None);
+        }
+        let supplied = if mismatch && session.is_some() && session == process {
+            stored
+        } else {
+            session.as_deref()
+        };
         if text(row, "session").is_none()
-            && let Some(key) = session
-                .as_deref()
-                .or_else(|| text(row, "session_key"))
-                .filter(|s| !s.is_empty())
+            && let Some(key) = supplied.or_else(|| text(row, "session_key")).filter(|s| !s.is_empty())
+            && !(Some(key) == stored && proof.as_ref().is_some_and(|p| p.occupied))
         {
             let id = text(row, "id").ok_or_else(RpcError::internal)?;
             let restored = self.store
@@ -2637,6 +2737,7 @@ async fn hello_transaction(
             let row=core.store.all("SELECT * FROM endpoints WHERE token_hash = ? AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'",&[opt(Some(&hash(resume)))]).await?.into_iter().next().ok_or_else(||RpcError::new(ErrorCode::Unauthorized,"unknown resume token"))?;
             let id = text(&row, "id").ok_or_else(RpcError::internal)?;
             let proof = core.resume_session(&row, params).await?;
+            let admitted = proof.as_ref().is_some_and(|p| p.admits(&row));
             core.store
                 .all(
                     "UPDATE endpoints SET connections = connections + 1,last_seen = ? WHERE id = ?",
@@ -2650,6 +2751,8 @@ async fn hello_transaction(
                 resume: None,
                 retired: None,
                 created: false,
+                admitted,
+                align_from: None,
                 subagent: false,
                 superseded: false,
                 membership: false,
@@ -2664,6 +2767,8 @@ async fn hello_transaction(
                 resume: None,
                 retired: None,
                 created: false,
+                admitted: false,
+                align_from: None,
                 subagent: false,
                 superseded: false,
                 membership: false,

@@ -945,6 +945,18 @@ pub fn wake_ticket(env: &Env) -> Option<String> {
     .then(|| ticket.clone())
 }
 
+/// Only direct local clients add evidence to the final claim.
+pub fn attach_process_key(claim: &mut Claim) {
+    if field(claim, "harness") == "claude-code"
+        && !claim.contains_key("subagent")
+        && !field(claim, "session").starts_with("sub:")
+        && let Some(pid) = crate::ps::start_key::full_pid(field(claim, "process"))
+        && let Some(key) = crate::ps::start_hint(pid)
+    {
+        claim.insert("process_key".into(), Value::String(key));
+    }
+}
+
 /// a claim field as text
 pub fn field<'a>(claim: &'a Claim, key: &str) -> &'a str {
     claim.get(key).and_then(Value::as_str).unwrap_or("")
@@ -953,6 +965,27 @@ pub fn field<'a>(claim: &'a Claim, key: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hint_preserves_the_claimed_spelling() {
+        let pid = std::process::id();
+        let process = format!("pid:{pid}:Mon-Jan-1-00:00:00-2024");
+        let mut claim = serde_json::json!({"process":process, "session":process, "harness":"claude-code"})
+            .as_object().unwrap().clone();
+        attach_process_key(&mut claim);
+        assert_eq!(field(&claim, "process_key"), crate::ps::observe_start(pid).unwrap().key);
+        assert_eq!(field(&claim, "process"), process);
+        assert_eq!(field(&claim, "session"), process);
+        claim.remove("process_key");
+        claim.insert("process".into(), Value::String(format!("pid:{pid}")));
+        attach_process_key(&mut claim);
+        assert!(!claim.contains_key("process_key"));
+        claim.insert("process".into(), Value::String(process));
+        claim.insert("harness".into(), Value::String("cli".into()));
+        attach_process_key(&mut claim);
+        assert!(!claim.contains_key("process_key"));
+    }
 
     fn env(pairs: &[(&str, &str)]) -> Env {
         pairs

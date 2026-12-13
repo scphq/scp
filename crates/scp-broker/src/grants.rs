@@ -517,9 +517,9 @@ impl Core {
             .collect();
         let stored = (!caps.is_empty()).then(|| json!({"caps": caps, "allow": {}}).to_string());
         if kind == "process" {
-            self.store.all("UPDATE endpoints SET caps = ?,reset_at = ?,session_key = NULL,peek = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),opt(Some(id))]).await?;
+            self.store.all("UPDATE endpoints SET caps = ?,reset_at = ?,session_key = NULL,process_key = NULL,peek = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),opt(Some(id))]).await?;
         } else {
-            self.store.all("UPDATE endpoints SET rules = NULL,caps = ?,status_state = NULL,status_note = NULL,title = NULL,reset_at = ?,spawned_at = ?,session_key = NULL,peek = NULL,harness_session = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),SqlValue::Int(now),opt(Some(id))]).await?;
+            self.store.all("UPDATE endpoints SET rules = NULL,caps = ?,status_state = NULL,status_note = NULL,title = NULL,reset_at = ?,spawned_at = ?,session_key = NULL,process_key = NULL,peek = NULL,harness_session = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),SqlValue::Int(now),opt(Some(id))]).await?;
         }
         self.store
             .all(

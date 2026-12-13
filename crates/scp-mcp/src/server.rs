@@ -530,7 +530,7 @@ impl Shim {
             if let Some(token) = token {
                 let mut fields = Map::new();
                 fields.insert("resume".into(), Value::String(token));
-                for key in ["session", "process"] {
+                for key in ["session", "process", "process_key"] {
                     put(
                         &mut fields,
                         key,
@@ -2412,7 +2412,7 @@ mod tests {
         local
             .run_until(async {
                 let keys = json!({
-                    "session": "env:team", "process": "pid:7:start", "harness_session": "thread"
+                    "session": "env:team", "process": "pid:7:start", "process_key": "pid:7:u1", "harness_session": "thread"
                 });
                 for (deferred, claim) in [(false, keys.clone()), (true, keys), (true, json!({}))] {
                     let hellos = Rc::new(RefCell::new(Vec::new()));
@@ -2457,6 +2457,7 @@ mod tests {
                         assert_eq!(resume["resume"], token);
                         assert_eq!(resume.get("session"), claim.get("session"));
                         assert_eq!(resume.get("process"), claim.get("process"));
+                        assert_eq!(resume.get("process_key"), claim.get("process_key"));
                         assert_eq!(resume.get("instance"), hellos[0].get("instance"));
                         assert_eq!(resume.get("instance").is_some(), !deferred);
                         assert_eq!(

@@ -152,6 +152,7 @@ pub fn join(call: &Call) -> Done {
     if joins_only(call.env, hook_format(harness, harness), args) {
         claim.insert("join_only".into(), Value::Bool(true));
     }
+    scp_mcp::identity::attach_process_key(&mut claim);
     let mut joining = Map::new();
     if let Some(handle) = &handle {
         joining.insert("handle".into(), Value::from(handle.as_str()));
