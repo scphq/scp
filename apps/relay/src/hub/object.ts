@@ -124,6 +124,7 @@ function supportsReviewGuards(storage: DurableObjectStorage): boolean {
   const { sql } = storage;
   let inserting = false;
   try {
+    sql.exec("DROP TABLE IF EXISTS obj_review_probe");
     storage.transactionSync(() => {
       sql.exec("CREATE TABLE obj_review_probe (settings TEXT)");
       sql.exec(`CREATE TRIGGER obj_review_probe_write BEFORE INSERT ON obj_review_probe
@@ -268,10 +269,8 @@ export class OrgHub extends DurableObject<Env> {
 
   private init(user: string): void {
     if (this.deps.reviews !== true) {
-      const supported = supportsReviewGuards(this.ctx.storage);
-      // The core captures review support at init and repairs guards during migration.
-      if (supported && this.deps.reviews === false) this.hub.reset();
-      this.deps.reviews = supported;
+      if (supportsReviewGuards(this.ctx.storage)) this.hub.enableReviews();
+      else this.deps.reviews = false;
     }
     this.hub.init({ user });
   }

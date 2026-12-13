@@ -27,7 +27,7 @@ function setup(
   limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {},
   objDirectory?: HubDeps["objDirectory"],
   transactional = true,
-  objectives = true,
+  features: Pick<HubDeps, "objectives" | "reviews"> = {},
   beforeEmit?: (frame: Record<string, unknown>) => void,
 ) {
   const db = new Database(":memory:")
@@ -42,7 +42,7 @@ function setup(
   const clock = { now: START }
   const deps: HubDeps = {
     sql,
-    objectives,
+    ...features,
     hash: (v) => new Bun.CryptoHasher("sha256").update(v).digest("hex"),
     ...(transactional ? { transaction: <T>(fn: () => T) => db.transaction(fn)() } : {}),
     now: () => clock.now,
@@ -149,8 +149,8 @@ test("a broker forwards its agent's calls, its machine's human acts as the membe
   expect(created.at(-1)!.sees({ member: "mb_zed", role: "member" })).toBe(false)
 })
 
-function publications() {
-  const fixture = setup()
+function publications(features: Pick<HubDeps, "reviews"> = {}) {
+  const fixture = setup({}, undefined, true, features)
   const { hub, member, call, frames } = fixture
   const owner = member("ana", "owner")
   // biome-ignore-start lint/complexity/useLiteralKeys: replay private host callbacks and interrupt publication
@@ -204,6 +204,26 @@ test("chat messages without a sequence each reach the dashboard", () => {
   for (const text of ["first", "second"]) chat("left", { text })
   hub.objFlush()
   expect(frames.map(({ frame }) => frame.message)).toEqual([{ text: "first" }, { text: "second" }])
+})
+
+test("review recovery keeps dashboard retries and suppresses already published turns", () => {
+  const { hub, deps, frames, chat, clock } = publications({ reviews: false })
+  const dashboard = deps.objDashboard!
+  chat("published", { seq: 1 })
+  hub.objFlush()
+  deps.objDashboard = () => {
+    throw new Error("offline")
+  }
+  chat("retry", { seq: 1 })
+  hub.objFlush()
+  deps.objDashboard = dashboard
+  chat("published", { seq: 1 })
+  chat("queued", { seq: 1 })
+  hub.enableReviews()
+  clock.now += RelayCore.OBJ_RETRY_MS
+  hub.objFlush()
+  hub.objFlush()
+  expect(frames.map(({ frame }) => frame.chat)).toEqual(["published", "retry", "queued"])
 })
 
 test("a dashboard failure retries only failed frames ahead of new callbacks", async () => {
@@ -665,7 +685,7 @@ test("a failed route lookup retries only the unfinished recipients of one delive
 
 test("a failed dashboard callback retries the middle event and the rest in order", async () => {
   let middle: number | undefined
-  const { hub, member, call, frames, db, clock } = setup({}, undefined, true, true, (frame) => {
+  const { hub, member, call, frames, db, clock } = setup({}, undefined, true, {}, (frame) => {
     if (frame.type === "obj" && frame.seq === middle) {
       middle = undefined
       throw new Error("dashboard failed")
@@ -687,7 +707,7 @@ test("a failed dashboard callback retries the middle event and the rest in order
 })
 
 test("a broken dashboard event leaves socket responses and hub maintenance intact", async () => {
-  const { member, call, code, ok, rpc, connect, hub, clock, db, logs } = setup({}, undefined, true, true, () => {
+  const { member, call, code, ok, rpc, connect, hub, clock, db, logs } = setup({}, undefined, true, {}, () => {
     throw new Error("broken dashboard")
   })
   const client = connect("tok_c", "ana")
@@ -705,7 +725,7 @@ test("a broken dashboard event leaves socket responses and hub maintenance intac
 })
 
 test("a failed dashboard inbox refresh does not fail a committed batch", async () => {
-  const { member, call, logs } = setup({}, undefined, true, true, (frame) => {
+  const { member, call, logs } = setup({}, undefined, true, {}, (frame) => {
     if (frame.type === "obj_inbox") throw new Error("broken inbox")
   })
   const owner = member("ana", "owner")
@@ -717,7 +737,7 @@ test("a failed dashboard inbox refresh does not fail a committed batch", async (
 
 test("requests do not postpone a pending hub retry and recovery clears it", async () => {
   let broken = true
-  const { hub, member, call, clock, frames } = setup({}, undefined, true, true, () => {
+  const { hub, member, call, clock, frames } = setup({}, undefined, true, {}, () => {
     if (broken) throw new Error("broken dashboard")
   })
   const owner = member("ana", "owner")
@@ -736,7 +756,7 @@ test("requests do not postpone a pending hub retry and recovery clears it", asyn
 
 test("hub alarms count spaced failures without sockets and drop only the event that keeps failing", async () => {
   let first: unknown
-  const { hub, member, call, clock, frames, logs } = setup({}, undefined, true, true, (frame) => {
+  const { hub, member, call, clock, frames, logs } = setup({}, undefined, true, {}, (frame) => {
     if (frame.type !== "obj") return
     first ??= frame.seq
     if (frame.seq === first) throw new Error("broken event")
@@ -1260,7 +1280,7 @@ const syncHello = { protocol: PROTOCOL, machine: "laptop", bridge: true, objecti
 
 test("only an objectives bridge offering chat_sync to a chat hub negotiates it, once per link", async () => {
   for (const serves of [true, false]) {
-    const { connect, ok, rpc } = setup({}, undefined, true, serves)
+    const { connect, ok, rpc } = setup({}, undefined, true, { objectives: serves })
     for (const offer of [syncHello, { ...syncHello, chat_sync: false }, { ...syncHello, objectives: false }, { ...syncHello, observe: true, bridge: false }]) {
       const link = connect("tok", "ana")
       const hello = await ok(link, "hello", offer)
@@ -1330,8 +1350,8 @@ test("chat sync validates the bounded list and derives the account and machine f
   expect((await rpc(link, syncMethod, { chats: [...chats, probe] })).error.data.code).toBe("too_large")
 })
 
-async function chatFixture(sync = true) {
-  const f = setup()
+async function chatFixture({ sync = true, reviews = true, directory }: { sync?: boolean; reviews?: boolean; directory?: HubDeps["objDirectory"] } = {}) {
+  const f = setup({}, directory, true, { reviews })
   const link = await f.bridge("laptop", true, "tok", "ana", sync)
   const owner = f.member("ana", "owner")
   await f.call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
@@ -1350,7 +1370,7 @@ async function chatFixture(sync = true) {
   }
   const end = (entry: typeof probe) => f.call(owner, "obj_chat_end", { chat: entry.chat })
   const states = async (socket: FakeSocket, ...chats: (typeof probe)[]) => (await f.ok(socket, syncMethod, { chats })).states
-  return { ...f, link, start, ready, end, states }
+  return { ...f, link, owner, start, ready, end, states }
 }
 
 function failNextChatBindingLookup(sql: Sql) {
@@ -1390,6 +1410,80 @@ test("the alarm retries a chat start after a failed binding lookup without faili
   await hub.alarm(async () => true)
   expect(link.pushes("obj_chat").map((p) => p.chat)).toEqual([entry.chat])
   await ready(entry)
+})
+
+test("review recovery delivers each assignment and event once when the directory returns", async () => {
+  const members = [{ id: "ana", name: "ana", role: "owner" as const }]
+  const pending = Promise.withResolvers<typeof members>()
+  const { hub, deps, owner, frames, link } = await chatFixture({ reviews: false, directory: () => members })
+  expect((await hub.objBootstrap(owner)).capabilities).not.toContain("objectives.reviews")
+  frames.length = 0
+  link.frames.length = 0
+  deps.objDirectory = () => pending.promise
+  const bootstrap = hub.objBootstrap(owner)
+  const create = (title: string, listed: boolean) =>
+    hub.objCall(
+      { principal: owner.member, kind: "member", steward: true },
+      "obj_create",
+      { space: "scp", kind: "issue", title, agent: "ada/laptop/impl" },
+      owner.member,
+      listed,
+    ) as Promise<{ id: string }>
+  const first = await create("first", true)
+  const second = await create("second", true)
+  const waiting = create("waiting", false)
+  hub.enableReviews()
+  const live = await create("live", true)
+  expect(frames).toEqual([])
+  expect(link.pushes("deliver")).toEqual([])
+  pending.resolve(members)
+  expect((await bootstrap).capabilities).toContain("objectives.reviews")
+  const last = await waiting
+  hub.objFlush()
+  const ids = [first.id, second.id, live.id, last.id]
+  expect(link.pushes("deliver").map((d) => d.message.obj.item)).toEqual(ids)
+  const events = frames.map(({ frame }) => frame.event as { item: string; type: string })
+  expect(events.map((e) => [e.item, e.type])).toEqual(
+    ids.flatMap((id) => [
+      [id, "created"],
+      [id, "assigned"],
+    ]),
+  )
+})
+
+test("review recovery publishes a chat turn that finishes judging after an empty flush", async () => {
+  const { hub, call, code, owner, frames, start, ready } = await chatFixture({ reviews: false })
+  const entry = await start()
+  await ready(entry)
+  const judging = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<{ text: string }>()
+  const judge = () => {
+    judging.resolve()
+    return answer.promise
+  }
+  hub.configureJudge(
+    {
+      mode: "enforce",
+      fail: "closed",
+      timeout_s: 5,
+      model: { id: "test/judge", effort: "medium", key_env: "JUDGE_API_KEY" },
+      budget: { per_minute: 1, per_hour: Infinity },
+      boundaries: [{ from: "*", to: "*" }],
+    },
+    { env: { JUDGE_API_KEY: "k" }, client: () => ({ judge }) },
+  )
+  frames.length = 0
+  const send = (text: string) => call(owner, "obj_chat_send", { chat: entry.chat, text })
+  const sent = send("a turn")
+  await judging.promise
+  hub.enableReviews()
+  hub.objFlush()
+  expect(frames).toEqual([])
+  answer.resolve({ text: JSON.stringify({ verdict: "pass", categories: [], reason: "ok", redactions: [] }) })
+  expect(await sent).toHaveProperty("id")
+  hub.objFlush()
+  expect(frames.map(({ frame }) => frame)).toMatchObject([{ type: "obj_chat", chat: entry.chat, message: { text: "a turn" } }])
+  expect(await code(send("another turn"))).toBe("rate_limited")
 })
 
 test("chat sync reads starting and ready in input order without refreshing idle time, scoped to the endpoint and machine", async () => {
@@ -1469,7 +1563,7 @@ test("immediate stops follow the pin across reconnect, never across rebinding or
 })
 
 test("a legacy launch keeps immediate end on upgrade but has no sync pin", async () => {
-  const { bridge, start, end, states, db } = await chatFixture(false)
+  const { bridge, start, end, states, db } = await chatFixture({ sync: false })
   const entry = await start()
   const back = await bridge("laptop", true, "tok", "ana", true)
   expect(await states(back, entry)).toEqual(["unknown"])

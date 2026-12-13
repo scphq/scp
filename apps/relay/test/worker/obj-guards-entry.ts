@@ -5,7 +5,10 @@ export { default } from "../../src/index";
 
 export class OrgHub extends Hub {
   constructor(ctx: DurableObjectState, env: Env & { FAIL_FIRST_PROBE?: string }) {
-    if (env.FAIL_FIRST_PROBE) ctx.storage.sql.exec("CREATE TABLE obj_review_probe (blocked INTEGER)");
+    if (env.FAIL_FIRST_PROBE) {
+      ctx.storage.sql.exec("CREATE TABLE probe_blocker (blocked INTEGER)");
+      ctx.storage.sql.exec("CREATE TRIGGER obj_review_probe_write BEFORE INSERT ON probe_blocker BEGIN SELECT 1; END");
+    }
     super(ctx, env);
   }
 
@@ -14,7 +17,8 @@ export class OrgHub extends Hub {
     const { sql } = this.ctx.storage;
     if (url.searchParams.has("unblock")) {
       const response = await super.fetch(request);
-      sql.exec("DROP TABLE obj_review_probe");
+      sql.exec("DROP TABLE probe_blocker");
+      sql.exec("CREATE TABLE obj_review_probe (settings TEXT)");
       sql.exec("INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)");
       return response;
     }

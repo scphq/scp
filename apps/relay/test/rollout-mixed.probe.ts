@@ -111,9 +111,9 @@ async function bindBridge(ws: WebSocket, lead: string, worker: string) {
   return { rpc, binding: hello.result.grant_maps.binding };
 }
 
-async function grantStep(bundle: keyof typeof bundles, item: string) {
+async function grantStep(bundle: keyof typeof bundles, item: string, phase: "before required review" | "with required review" | "after downgrade") {
   const before = snapshot()!;
-  assert.equal(before.marked, bundle === "old");
+  assert.equal(before.marked, phase !== "before required review");
   const method = "bridge_grant_map";
   const db = new Database(":memory:");
   let now = Date.now();
@@ -166,9 +166,10 @@ async function grantStep(bundle: keyof typeof bundles, item: string) {
     });
     const after = snapshot()!;
     const error = answer.error?.data.code ?? null;
-    const call = before.marked ? "map grant after downgrade" : "map grant before required review";
+    const call = `map grant ${phase}`;
     const record = { bundle, head, base, mode, objectId, call, method, params, expires_at: job.expires_at, error, message: answer.error?.message };
     console.log(JSON.stringify({ ...record, result: answer.result, retried, expired, before, after }));
+    assert.equal(after.marked, before.marked);
     if (bundle === "old" && mode === "fenced") {
       assert.equal(error, "unavailable");
       assert.match(answer.error!.message, /this home requires review support/);
@@ -191,9 +192,11 @@ async function grantStep(bundle: keyof typeof bundles, item: string) {
 await step("new", "create G", "obj_space_create", { slug: "g", key: "G", access: "org_write", settings: { agents_edit: "all" } });
 await step("new", "create grant target", "obj_create", { space: "g", title: "before", kind: "issue" });
 await step("new", "create rollback target", "obj_create", { space: "g", title: "after", kind: "issue" });
-await grantStep("new", "reviewco/g/G-1");
+await step("new", "create marked store target", "obj_create", { space: "g", title: "marked", kind: "issue" });
+await grantStep("new", "reviewco/g/G-1", "before required review");
 await step("new", "create P", "obj_space_create", { slug: "p", key: "P", access: "org_write", settings: { review: reviewPolicy } });
-await grantStep("old", "reviewco/g/G-2");
+await grantStep("new", "reviewco/g/G-3", "with required review");
+await grantStep("old", "reviewco/g/G-2", "after downgrade");
 await step("new", "create Q", "obj_space_create", { slug: "q", key: "Q" });
 for (const [space, title] of [
   ["p", "X"],

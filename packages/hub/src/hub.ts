@@ -526,6 +526,8 @@ function listFilters(params: Params): {
 /** the hosted relay of one account: machines, bridges, direct clients, push and replay over a FederatedCore; pure, sockets are injected */
 export class RelayHub {
   private core: FederatedCore | null = null
+  /** Review support changes only once. A call awaiting the directory or judge can still emit through its original core. */
+  private beforeReviews: FederatedCore | null = null
   private account = ""
   private readonly now: () => number
   private readonly waiters = new Map<string, Set<() => void>>()
@@ -591,8 +593,30 @@ export class RelayHub {
   init(account: { user: string }): void {
     if (this.core && this.account === account.user) return
     if (this.deps.reviews === false) this.deps.log?.("relay_obj_review_guards_unavailable", { account: account.user })
+    const core = this.buildCore(account.user, this.deps.reviews !== false)
+    this.core = core
+    this.beforeReviews = null
+    this.objRetryAt = null
+    this.gate = null
+    this.account = account.user
+    if (this.deps.crossAccount) {
+      this.xkey = core.xstate("key", () => randomHex(32))
+      this.xcounters = new XCounters(this.deps.sql, this.now, this.contactCaps())
+    }
+  }
+
+  enableReviews(): void {
+    if (this.core && this.deps.reviews === false) {
+      const core = this.buildCore(this.account, true)
+      this.beforeReviews = this.core
+      this.core = core
+    }
+    this.deps.reviews = true
+  }
+
+  private buildCore(user: string, reviews: boolean): FederatedCore {
     const core = new FederatedCore(this.deps.sql, {
-      user: account.user,
+      user,
       limits: this.limits,
       ...(this.deps.hostWriteFails ? { hostWriteFails: this.deps.hostWriteFails } : {}),
       now: this.now,
@@ -615,7 +639,7 @@ export class RelayHub {
       historicAfterS: this.limits.historicAfterS,
       objectivesHub: this.deps.objectives !== false,
       authoritativeDirectory: !!this.deps.objDirectory,
-      reviews: this.deps.reviews !== false,
+      reviews,
       objLimits: Object.fromEntries(Object.keys(OBJ_LIMITS).map((key) => [key, this.limits[key as keyof ObjLimits]])) as Partial<ObjLimits>,
       objBinder: (machine) => {
         const bound = this.boundBy(machine)
@@ -637,14 +661,7 @@ export class RelayHub {
       core.migrate()
       migrateStats(this.deps.sql, this.now())
     })
-    this.core = core
-    this.objRetryAt = null
-    this.gate = null
-    this.account = account.user
-    if (this.deps.crossAccount) {
-      this.xkey = core.xstate("key", () => randomHex(32))
-      this.xcounters = new XCounters(this.deps.sql, this.now, this.contactCaps())
-    }
+    return core
   }
 
   private contactCaps() {
@@ -662,6 +679,7 @@ export class RelayHub {
   /** forgets the core and in-memory state after the object's storage was deleted; the next init migrates afresh */
   reset(): void {
     this.core = null
+    this.beforeReviews = null
     this.objRetryAt = null
     this.objPublished.clear()
     this.account = ""
@@ -2820,6 +2838,26 @@ export class RelayHub {
 
   private objDrain(): boolean {
     const core = this.relay
+    if (this.beforeReviews) {
+      const prior = this.beforeReviews.takeObjOutbox()
+      // biome-ignore-start lint/complexity/useLiteralKeys: the retry budget belongs to the exact outbox entry
+      const out = core["objOut"]
+      const failures = this.beforeReviews["objFailures"]
+      const live = core["objFailures"]
+      // biome-ignore-end lint/complexity/useLiteralKeys: the retry budget belongs to the exact outbox entry
+      for (const queue of [prior.deliveries, prior.events, prior.chats]) {
+        for (const entry of queue) {
+          const failure = failures.get(entry)
+          if (failure) {
+            live.set(entry, failure)
+            failures.delete(entry)
+          }
+        }
+      }
+      if (prior.deliveries.length) out.deliveries = prior.deliveries.concat(out.deliveries)
+      if (prior.events.length) out.events = prior.events.concat(out.events)
+      if (prior.chats.length) out.chats = prior.chats.concat(out.chats)
+    }
     return core.flushObjOutbox(
       {
         deliveries: (d) => {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { startRelay } from "./harness";
 import { reviewObject, reviewPolicy, seedReviewMembers } from "./review-fixture";
 
-test("the hosted guard probe disables review if even the rollback check fails", async () => {
+test("the hosted guard probe recovers after inspection fails or rollback leaves a stale table", async () => {
   mock.module("cloudflare:workers", () => ({
     DurableObject: class {
       constructor(
@@ -19,11 +19,12 @@ test("the hosted guard probe disables review if even the rollback check fails", 
   const member = { id: "m", name: "M", role: "owner", since: 1 };
   const DB = { prepare: () => ({ bind: () => ({ all: () => ({ success: true, results: [member] }) }) }) };
   let fail = false;
+  let rollback = true;
   let probes = 0;
   const instance = () => {
     const storage = {
       get: (key: string) => (key === "hub:org" ? "ada" : false),
-      transactionSync: (run: () => unknown) => db.transaction(run)(),
+      transactionSync: (run: () => unknown) => (rollback ? db.transaction(run)() : run()),
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (query.includes("sqlite_master") && query.includes("obj_review_probe")) {
@@ -52,7 +53,13 @@ test("the hosted guard probe disables review if even the rollback check fails", 
     expect(await bootstrap(hub)).not.toContain("objectives.reviews");
     expect(guards()).toHaveLength(0);
     fail = false;
+    rollback = false;
+    expect(await bootstrap(hub)).not.toContain("objectives.reviews");
+    const probe = () => db.query("SELECT name FROM sqlite_master WHERE name GLOB 'obj_review_probe*' ORDER BY name").all();
+    expect(probe()).toEqual([{ name: "obj_review_probe" }, { name: "obj_review_probe_write" }]);
+    rollback = true;
     expect(await bootstrap(hub)).toContain("objectives.reviews");
+    expect(probe()).toEqual([]);
     expect(guards()).toHaveLength(3);
     const checked = probes;
     expect(await bootstrap(hub)).toContain("objectives.reviews");
