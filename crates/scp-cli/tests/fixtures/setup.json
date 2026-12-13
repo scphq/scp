@@ -2778,8 +2778,9 @@
           "lines": [
             "# merge into <root>/.kimi-code/config.toml (or rerun with --write)",
             "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -2798,8 +2799,9 @@
           "lines": [
             "wrote <root>/.kimi-code/config.toml (backup <root>/.kimi-code/config.toml.bak-20300102030405)",
             "# restart sessions started before this install: harnesses read hooks only at session start",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -2819,8 +2821,9 @@
           },
           "lines": [
             "<root>/.kimi-code/config.toml already has the swarm hooks",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -2844,8 +2847,9 @@
           "lines": [
             "wrote <root>/.kimi-code/config.toml (backup <root>/.kimi-code/config.toml.bak-20300102030405-2)",
             "# restart sessions started before this install: harnesses read hooks only at session start",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); with --block-stop-on-unread it is also held while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); with --block-stop-on-unread it is also held while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -2868,8 +2872,9 @@
           "lines": [
             "# merge into <root>/.kimi-code/config.toml (or rerun with --write)",
             "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 15\"\ntimeout = 45\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 15 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 15 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -2896,8 +2901,9 @@
           "lines": [
             "wrote <root>/elsewhere/config.toml",
             "# restart sessions started before this install: harnesses read hooks only at session start",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# the stop never waits on workers started with swarm spawn (--push-wait 0); --push-wait <s> lets it wait for their next message; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# the stop never waits on workers started with swarm spawn (--push-wait 0); --push-wait <s> lets it wait for their next message. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -2951,8 +2957,9 @@
           "lines": [
             "wrote <root>/.kimi-code/config.toml (backup <root>/.kimi-code/config.toml.bak-20300102030405)",
             "# restart sessions started before this install: harnesses read hooks only at session start",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -2972,8 +2979,9 @@
           },
           "lines": [
             "<root>/.kimi-code/config.toml already has the swarm hooks",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
@@ -3058,8 +3066,9 @@
           "lines": [
             "# merge into <root>/.kimi-code/config.toml (or rerun with --write)",
             "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi --push-wait 570\"\ntimeout = 600\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2",
-            "# Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
-            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it; Kimi continues a held stop once a turn"
+            "# Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+            "# a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
+            "# while workers you started with swarm spawn still run, a stop waits up to 570 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it. Kimi continues a held stop once a turn"
           ],
           "error": null,
           "files": {
