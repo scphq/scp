@@ -1,0 +1,44 @@
+import { OrgHub as Hub } from "../../src/hub/object";
+
+export { default } from "../../src/index";
+
+export class OrgHub extends Hub {
+  override async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).pathname !== "/test/guards") return super.fetch(request);
+    const { sql } = this.ctx.storage;
+    const valid = '{"review":{"mode":"required"}}';
+    const json = [valid, "{bad"].map((settings) => {
+      const probe = (expression: string) => {
+        try {
+          return sql.exec(`SELECT ${expression} AS v`, settings).one().v;
+        } catch (error) {
+          return String(error);
+        }
+      };
+      return { valid: probe("json_valid(?)"), mode: probe("json_extract(?, '$.review.mode')"), type: probe("json_type(?, '$.review')") };
+    });
+    const guards = sql.exec("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'obj_review_guard_v1_*' ORDER BY name").toArray();
+    const snapshot = () => ["obj_spaces", "obj_items", "obj_reviews", "obj_events"].map((table) => sql.exec(`SELECT * FROM ${table} ORDER BY id`).toArray());
+    const attempts = [
+      "UPDATE obj_items SET state = 'done', state_cat = 'completed', version = version + 1",
+      `INSERT INTO obj_items (id, space, number, kind, title, body, state, state_cat, priority, prio_rank, creator, path, depth, rank, created_at, updated_at, version)
+       SELECT 'old', space, 2, kind, title, body, 'done', 'completed', priority, prio_rank, creator, path, depth, rank, created_at, updated_at, 1 FROM obj_items`,
+      "UPDATE obj_spaces SET settings = '{bad'",
+    ].map((write) => {
+      const before = snapshot();
+      let error = "";
+      try {
+        this.ctx.storage.transactionSync(() => {
+          sql.exec("UPDATE obj_spaces SET seq = seq + 1, next_number = next_number + 1");
+          sql.exec("UPDATE obj_items SET r_completed = r_completed + 1");
+          sql.exec("INSERT INTO obj_events (space, seq, id, at, actor, type, summary) SELECT id, seq, 'old', 1, created_by, 'updated', 'old' FROM obj_spaces");
+          sql.exec(write);
+        });
+      } catch (e) {
+        error = String(e);
+      }
+      return { error, before, after: snapshot() };
+    });
+    return Response.json({ json, guards, attempts });
+  }
+}

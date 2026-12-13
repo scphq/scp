@@ -1,6 +1,7 @@
 import { LIMITS, parseFrame, RelayError, sha256Hex, type Sql, type SqlValue, stripControl } from "@scp-dev/core";
 import {
   type AccountMember,
+  DIRECTORY_MAX,
   emptyHubStats,
   GRAPH_MINUTES,
   type HubConn,
@@ -103,17 +104,40 @@ function objCaller(
 }
 
 /** the most members an org's objectives directory lists */
-export const DIRECTORY_MAX = 10_000;
+export { DIRECTORY_MAX };
 
 /** an org's members as objectives names them (`mb_<user id>`, by email, with the org role), read from D1 for each objectives call */
 export async function orgMembers(db: D1Database, handle: string): Promise<AccountMember[]> {
-  const { results } = await db
+  const { results, success } = await db
     .prepare(
-      "SELECT m.user_id AS id, u.email AS name, m.role AS role FROM memberships m JOIN orgs o ON o.id = m.org_id JOIN users u ON u.id = m.user_id WHERE o.handle = ? ORDER BY m.created_at, m.user_id LIMIT ?",
+      "SELECT m.user_id AS id, u.email AS name, m.role AS role, m.created_at AS since FROM memberships m JOIN orgs o ON o.id = m.org_id JOIN users u ON u.id = m.user_id WHERE o.handle = ? ORDER BY m.created_at, m.user_id LIMIT ?",
     )
     .bind(handle, DIRECTORY_MAX)
     .all<AccountMember>();
+  if (!success || results.length >= DIRECTORY_MAX) throw new RelayError("unavailable", "Incomplete objectives directory");
   return results;
+}
+
+/** Prove JSON predicates, trigger abort and rollback before advertising review on this runtime. */
+function supportsReviewGuards(storage: DurableObjectStorage): boolean {
+  const { sql } = storage;
+  let inserting = false;
+  try {
+    storage.transactionSync(() => {
+      sql.exec("CREATE TABLE obj_review_probe (settings TEXT)");
+      sql.exec(`CREATE TRIGGER obj_review_probe_write BEFORE INSERT ON obj_review_probe
+        WHEN json_valid('{bad') = 0 AND json_valid(NEW.settings)
+          AND json_type(NEW.settings, '$.review') = 'object'
+          AND json_extract(NEW.settings, '$.review.mode') = 'required'
+        BEGIN SELECT RAISE(ABORT, 'review probe refused'); END`);
+      inserting = true;
+      sql.exec("INSERT INTO obj_review_probe VALUES (?)", '{"review":{"mode":"required"}}');
+      throw new Error("review probe passed an unsafe write");
+    });
+  } catch (e) {
+    return inserting && String(e).includes("review probe refused") && !sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'obj_review_probe'").toArray().length;
+  }
+  return false;
 }
 
 /** each socket's hub view, rebuilt from its attachment once per instance */
@@ -175,6 +199,7 @@ export class OrgHub extends DurableObject<Env> {
       sql,
       hash: sha256Hex,
       transaction: (fn) => ctx.storage.transactionSync(fn),
+      reviews: supportsReviewGuards(ctx.storage),
       sockets: () =>
         ctx.getWebSockets(HUB_TAG).flatMap((ws) => {
           const socket = hubSocketOf(ws);
@@ -335,7 +360,14 @@ export class OrgHub extends DurableObject<Env> {
         this.org = org;
       }
       if (!(await this.ready())) return error(404, "not_found", "This org has no hub yet.");
-      if (url.pathname === "/obj/bootstrap" && request.method === "GET") return Response.json(await this.hub.objBootstrap(caller));
+      if (url.pathname === "/obj/bootstrap" && request.method === "GET") {
+        try {
+          return Response.json(await this.hub.objBootstrap(caller));
+        } catch (e) {
+          if (e instanceof RelayError && e.code === "unavailable") return error(503, e.code, e.message);
+          return relayError(e);
+        }
+      }
       if (url.pathname === "/obj/rpc" && request.method === "POST") {
         const parsed = parseFrame(await request.text());
         if ("refusal" in parsed) return Response.json(parsed.refusal);
