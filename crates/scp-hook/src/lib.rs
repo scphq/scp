@@ -638,9 +638,13 @@ impl Rpc {
             if left == 0 {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            self.reader
-                .get_mut()
-                .set_read_timeout(Some(Duration::from_millis(left)))?;
+            let timeout = Some(Duration::from_millis(left));
+            // macOS rejects socket options after the peer closes even with a reply buffered.
+            if let Err(error) = self.reader.get_mut().set_read_timeout(timeout)
+                && error.raw_os_error() != Some(libc::EINVAL)
+            {
+                return Err(error);
+            }
             let mut bytes = Vec::new();
             let size = (&mut self.reader)
                 .take(64 * 1024 * 1024 + 1)
@@ -984,7 +988,21 @@ fn run_rpc(
 
 #[cfg(test)]
 mod tests {
-    use super::DAEMON_ENV;
+    use super::*;
+
+    #[test]
+    fn a_reply_written_before_the_broker_closed_is_still_read() {
+        let (stream, mut broker) = UnixStream::pair().unwrap();
+        let mut rpc = Rpc {
+            reader: BufReader::new(stream),
+            deadline: Deadline::new(now() + 5000, false),
+        };
+        let reply = r#"{"jsonrpc":"2.0","id":2,"result":{"stdout":"started"}}"#;
+        writeln!(broker, "{reply}").unwrap();
+        drop(broker);
+
+        assert_eq!(rpc.response(2).unwrap()["stdout"], "started");
+    }
 
     #[test]
     fn a_started_broker_keeps_the_native_mode_and_store() {
