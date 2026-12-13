@@ -8,11 +8,16 @@
 //! `--pragmas broker` sets the SQLite pragmas the TypeScript broker sets on its database (synchronous NORMAL, a 64 MiB
 //! cache, a 256 MiB mmap) on the SqliteObjStore before the run.
 //!
+//! `--count` reports engine SQL statements per issue for the load loop alone.
+//!
 //! OBJ_SCALE_PG_JIT=off sets the session's `jit` on the PostgreSQL connections.
 //!
 //! `--clients 8,16` then drives the same engine from that many tokio tasks at once, each running `--ops` calls of a mixed
 //! workload (70% reads: list, state filter, search, get; 30% writes: update, create, comment), and reports p50/p95/max per
 //! operation and the total calls per second for each client count.
+#[path = "../tests/support/count.rs"]
+mod count;
+
 use async_trait::async_trait;
 use scp_core::protocol::{ErrorCode, RelayError};
 use scp_objectives::{
@@ -309,8 +314,13 @@ async fn main() {
     let mut clients: Vec<usize> = Vec::new();
     let mut ops = 200usize;
     let mut pragmas = String::new();
+    let mut count = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a == "--count" {
+            count = true;
+            continue;
+        }
         let v = args.next().unwrap_or_default();
         match a.as_str() {
             "--store" => store = v,
@@ -346,6 +356,11 @@ async fn main() {
         }
         "pg" => pg_store(&std::env::var("SCP_TEST_PG_URL").expect("SCP_TEST_PG_URL")).await,
         other => panic!("unknown store {other}"),
+    };
+    let counter = count.then(|| Arc::new(count::Counting::new(sql.clone())));
+    let sql: Arc<dyn ObjSql> = match &counter {
+        Some(counter) => counter.clone(),
+        None => sql,
     };
     let obj = Objectives::new(sql, Arc::new(Host), None);
     obj.migrate().await.unwrap();
@@ -399,6 +414,9 @@ async fn main() {
         "rate", "limit", "publish", "bridge", "hub", "cursor", "index", "search", "rollup",
         "cycle", "agent", "owner",
     ];
+    if let Some(counter) = &counter {
+        counter.take();
+    }
     let load_start = Instant::now();
     let mut n = 0;
     while n < issues {
@@ -432,6 +450,11 @@ async fn main() {
     }
     let load_s = (load_start.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     eprintln!("loaded {issues} in {load_s}s");
+    if let Some(counter) = &counter {
+        let statements = counter.take();
+        let per_issue = statements as f64 / issues.max(1) as f64;
+        eprintln!("{statements} statements, {per_issue:.3} statements per loaded issue");
+    }
 
     let mut results = Map::new();
     results.insert("target".into(), json!(format!("rust-{store}")));

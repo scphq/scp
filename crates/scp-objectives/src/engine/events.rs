@@ -523,7 +523,7 @@ impl Objectives {
         mentioned: &'b [String],
     ) -> BoxFuture<'b, Res<()>> {
         Box::pin(self.event_now(
-            ctx, space, item, kind, changes, record, summary, actor, mentioned,
+            ctx, space, item, kind, changes, record, summary, actor, mentioned, None,
         ))
     }
 
@@ -550,7 +550,7 @@ impl Objectives {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn event_now(
+    pub(super) async fn event_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -561,40 +561,51 @@ impl Objectives {
         summary: &str,
         actor: Option<&str>,
         mentioned: &[String],
+        mut create: Option<&mut creates::Created>,
     ) -> Res<()> {
         let now = self.host.now();
         let actor = actor.map_or_else(|| ctx.caller.principal.clone(), str::to_owned);
-        let seq = sql::one(
-            self.sql(),
-            "UPDATE obj_spaces SET seq = seq + 1 WHERE id = ? RETURNING seq",
-            &sql_args![&space.row.id],
-        )
-        .await?
-        .ok_or_else(|| sql::storage(format!("no space {}", space.row.id)))?
-        .int("seq")?;
+        let seq = if let Some(row) = &mut create {
+            row.seq = row
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| sql::storage("event seq overflow"))?;
+            row.seq
+        } else {
+            sql::one(
+                self.sql(),
+                "UPDATE obj_spaces SET seq = seq + 1 WHERE id = ? RETURNING seq",
+                &sql_args![&space.row.id],
+            )
+            .await?
+            .ok_or_else(|| sql::storage(format!("no space {}", space.row.id)))?
+            .int("seq")?
+        };
         let id = new_id("evt", now);
         let short = js_slice(summary, 200);
         let record = record.filter(|r| !r.is_null());
         let changes_text = changes
             .as_ref()
             .map(|c| Value::Object(c.clone()).to_string());
-        self.sql
-            .all(
-                "INSERT INTO obj_events (space, seq, id, at, actor, item, type, changes, record, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                &sql_args![
-                    &space.row.id,
-                    seq,
-                    &id,
-                    now,
-                    &actor,
-                    item.map(|i| i.id.as_str()),
-                    kind.as_str(),
-                    changes_text.clone(),
-                    record.as_ref().map(Value::to_string),
-                    &short
-                ],
-            )
-            .await?;
+        let args = sql_args![
+            &space.row.id,
+            seq,
+            &id,
+            now,
+            &actor,
+            item.map(|i| i.id.as_str()),
+            kind.as_str(),
+            changes_text.clone(),
+            record.as_ref().map(Value::to_string),
+            &short
+        ];
+        let quiet = if let Some(row) = create {
+            row.events.extend(args);
+            row.quiet
+        } else {
+            creates::insert_events(self.sql(), &args).await?;
+            false
+        };
         let event = ObjEvent {
             id: id.clone(),
             space: self.space_address(space),
@@ -613,7 +624,7 @@ impl Objectives {
             event,
             item: item.map(|i| i.id.clone()),
         });
-        let Some(item) = item.filter(|_| kind != ObjEventType::External) else {
+        let Some(item) = item.filter(|_| !quiet && kind != ObjEventType::External) else {
             return Ok(());
         };
         let audience = self

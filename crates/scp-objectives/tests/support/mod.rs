@@ -50,6 +50,8 @@ pub struct State {
     pub emit_poison: Option<String>,
     /// the next principal resolution takes this long, in milliseconds
     pub resolve_stall_ms: u64,
+    /// advance the clock during the next principal lookup
+    pub resolve_advance_ms: i64,
 }
 
 pub struct Host(pub Arc<Mutex<State>>);
@@ -78,7 +80,12 @@ impl ObjHost for Host {
         self.s().principals.get(id).cloned()
     }
     async fn resolve(&self, input: &str) -> Option<String> {
-        let stall = std::mem::take(&mut self.s().resolve_stall_ms);
+        let stall = {
+            let mut s = self.s();
+            let elapsed = std::mem::take(&mut s.resolve_advance_ms);
+            s.now += elapsed;
+            std::mem::take(&mut s.resolve_stall_ms)
+        };
         if stall > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(stall)).await;
         }
@@ -275,6 +282,10 @@ pub async fn pg_pool_sized(size: u32) -> Option<sqlx::PgPool> {
 
 impl World {
     pub async fn new() -> Self {
+        Self::with_store(store().await).await
+    }
+
+    pub async fn with_store(sql: Arc<dyn ObjSql>) -> Self {
         let state = Arc::new(Mutex::new(State {
             now: START,
             ..Default::default()
@@ -290,7 +301,7 @@ impl World {
                 principal("ep_bob", ObjPrincipalKind::Human, "local/bob", "bob"),
             );
         }
-        let obj = Objectives::new(store().await, Arc::new(Host(state.clone())), None);
+        let obj = Objectives::new(sql, Arc::new(Host(state.clone())), None);
         obj.migrate().await.unwrap();
         Self { obj, state }
     }

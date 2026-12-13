@@ -55,6 +55,33 @@ const DERIVED: &[&str] = &[
     "last_agent",
 ];
 
+/// Active labels in record order. An exact id takes precedence over a name.
+#[derive(Default)]
+pub(super) struct Labels {
+    ids: IndexSet<String>,
+    names: IndexMap<String, String>,
+}
+
+impl Labels {
+    fn resolve(&self, obj: &Objectives, space: &Space, v: &Value) -> Res<String> {
+        let Value::String(v) = v else {
+            return Err(invalid("a label is an id or a name"));
+        };
+        self.ids
+            .get(v)
+            .or_else(|| self.names.get(&v.to_lowercase()))
+            .cloned()
+            .ok_or_else(|| invalid(format!("{v} is no label of {}", obj.space_address(space))))
+    }
+}
+
+/// Side-table ids resolved while validating the fields.
+#[derive(Default)]
+pub(super) struct Side {
+    pub labels: IndexSet<String>,
+    pub initiatives: IndexSet<String>,
+}
+
 /// Where a release hands an agent's items.
 enum ReleaseTo {
     Parent,
@@ -325,10 +352,16 @@ impl Objectives {
         reference: &'b Value,
         field: &'b str,
     ) -> BoxFuture<'b, Res<Found>> {
-        Box::pin(self.item_now(ctx, reference, field))
+        Box::pin(self.item_now(ctx, reference, field, None))
     }
 
-    async fn item_now(&self, ctx: &mut Ctx, reference: &Value, field: &str) -> Res<Found> {
+    async fn item_now(
+        &self,
+        ctx: &mut Ctx,
+        reference: &Value,
+        field: &str,
+        creates: Option<&mut creates::Creates>,
+    ) -> Res<Found> {
         let t = match reference {
             Value::String(s) if !js_trim(s).is_empty() => js_trim(s).to_owned(),
             _ => {
@@ -340,9 +373,15 @@ impl Objectives {
         let parts: Vec<&str> = t.split('/').collect();
         let mut row = None;
         if t.starts_with("obj_") {
-            row = self.item_row(&t).await?;
-        } else if parts.len() == 1 && short_id_parts(&t).is_some() {
-            row = self.by_short_id(&t).await?;
+            row = match creates.as_ref().and_then(|b| b.parents.get(&t)) {
+                Some(parent) => Some(parent.clone()),
+                None => self.item_row(&t).await?,
+            };
+        } else if let Some((key, number)) = short_id_parts(&t) {
+            row = match creates.as_ref().and_then(|b| b.by_number(key, number)) {
+                Some(parent) => Some(parent.clone()),
+                None => self.by_short_id(&t).await?,
+            };
         } else if parts.len() >= 3
             && self.host.is_home(parts[0])
             && let Some(space) = self.space_by_slug(parts[1]).await?
@@ -357,7 +396,10 @@ impl Objectives {
             }
         }
         let space = match &row {
-            Some(r) => self.space_by_id(&r.space).await?,
+            Some(r) => match creates.as_ref().and_then(|b| b.spaces.get(&r.space)) {
+                Some(space) => Some(space.clone()),
+                None => self.space_by_id(&r.space).await?,
+            },
             None => None,
         };
         let role = match &space {
@@ -372,6 +414,9 @@ impl Objectives {
             && space.row.checked_on.as_deref()
                 != Some(today_in(&space.row.timezone, self.host.now())?.as_str())
         {
+            if let Some(batch) = creates {
+                batch.flush(self).await?;
+            }
             self.maintain(ctx, &space).await?;
             return Ok(Found {
                 item: self.item_fresh(&row.id).await?,
@@ -541,33 +586,59 @@ impl Objectives {
         ctx: &'a mut Ctx,
         p: Params,
     ) -> BoxFuture<'a, Res<ObjItemView>> {
-        Box::pin(async move { self.create_inner(ctx, &p).await })
+        Box::pin(async move { self.create_inner(ctx, &p, None).await })
     }
 
-    fn create_inner<'b>(
+    pub(super) fn create_inner<'b>(
         &'b self,
         ctx: &'b mut Ctx,
         p: &'b Params,
+        creates: Option<&'b mut creates::Creates>,
     ) -> BoxFuture<'b, Res<ObjItemView>> {
-        Box::pin(self.create_inner_now(ctx, p))
+        Box::pin(self.create_inner_now(ctx, p, creates))
     }
 
-    async fn create_inner_now(&self, ctx: &mut Ctx, p: &Params) -> Res<ObjItemView> {
+    async fn create_inner_now(
+        &self,
+        ctx: &mut Ctx,
+        p: &Params,
+        mut creates: Option<&mut creates::Creates>,
+    ) -> Res<ObjItemView> {
         let mut parent: Option<ItemRow> = None;
         let (space, role) = match p.get("parent").filter(|v| !v.is_null()) {
             Some(pv) => {
-                let found = self.item(ctx, pv, "parent").await?;
-                if let Some(sv) = p.get("space")
-                    && self.space(ctx, sv).await?.0.row.id != found.space.row.id
-                {
-                    return Err(invalid("a parent is in the same space"));
+                let mut found =
+                    Box::pin(self.item_now(ctx, pv, "parent", creates.as_deref_mut())).await?;
+                if let Some(batch) = &mut creates {
+                    batch
+                        .parents
+                        .entry(found.item.id.clone())
+                        .or_insert_with(|| found.item.clone());
+                    if p.contains_key("space") {
+                        batch
+                            .spaces
+                            .entry(found.space.row.id.clone())
+                            .or_insert_with(|| found.space.clone());
+                    }
+                }
+                if let Some(sv) = p.get("space") {
+                    let (space, _) =
+                        Box::pin(self.space_now(ctx, sv, creates.as_deref_mut())).await?;
+                    if space.row.id != found.space.row.id {
+                        return Err(invalid("a parent is in the same space"));
+                    }
+                    found.space = space;
                 }
                 parent = Some(found.item);
                 (found.space, found.role)
             }
             None => {
-                self.space(ctx, p.get("space").unwrap_or(&Value::Null))
-                    .await?
+                Box::pin(self.space_now(
+                    ctx,
+                    p.get("space").unwrap_or(&Value::Null),
+                    creates.as_deref_mut(),
+                ))
+                .await?
             }
         };
         if space.row.archived_at.is_some() {
@@ -740,25 +811,16 @@ impl Objectives {
         if base.owner.is_none() && ctx.caller.kind != ObjCallerKind::Agent {
             base.owner = Some(ctx.caller.principal.clone());
         }
-        let last = match &base.parent {
-            Some(par) => {
-                sql::one(
-                    self.sql(),
-                    "SELECT rank FROM obj_items WHERE space = ? AND parent = ? ORDER BY rank DESC LIMIT 1",
-                    &sql_args![&space.row.id, par],
-                )
-                .await?
-            }
+        let last = match creates
+            .as_ref()
+            .and_then(|b| b.ranks.get(&(space.row.id.clone(), base.parent.clone())))
+        {
+            Some(rank) => Some(rank.clone()),
             None => {
-                sql::one(
-                    self.sql(),
-                    "SELECT rank FROM obj_items WHERE space = ? AND parent IS NULL ORDER BY rank DESC LIMIT 1",
-                    &sql_args![&space.row.id],
-                )
-                .await?
+                self.last_rank(&space.row.id, base.parent.as_deref())
+                    .await?
             }
         };
-        let last = last.map(|r| r.str("rank")).transpose()?;
         base.rank = rank_after(last.as_deref());
         if kind == ObjKind::Project {
             let from = match fields.get("slug") {
@@ -811,8 +873,16 @@ impl Objectives {
                 }
             }
         }
-        let after = self
-            .apply_fields(ctx, &space, role, &base, &settable, true)
+        let (after, side) = self
+            .apply_fields(
+                ctx,
+                &space,
+                role,
+                &base,
+                &settable,
+                true,
+                creates.as_deref_mut(),
+            )
             .await?;
         let ext = match &external {
             Some(input) => Some(
@@ -827,52 +897,6 @@ impl Objectives {
             ),
             None => None,
         };
-        self.sql
-            .all(
-                "UPDATE obj_spaces SET next_number = next_number + 1 WHERE id = ?",
-                &sql_args![&space.row.id],
-            )
-            .await?;
-        let values = item_values(&after);
-        let names: Vec<&str> = values.iter().map(|(c, _)| *c).collect();
-        let marks: Vec<&str> = values.iter().map(|_| "?").collect();
-        let args: Vec<SqlValue> = values.into_iter().map(|(_, v)| v).collect();
-        self.sql
-            .all(
-                &format!(
-                    "INSERT INTO obj_items ({}) VALUES ({})",
-                    names.join(", "),
-                    marks.join(", ")
-                ),
-                &args,
-            )
-            .await?;
-        self.write_side(ctx, &after, &settable).await?;
-        if let Some(plan) = &ext {
-            Box::pin(self.apply_external(plan)).await?;
-        }
-        self.index(&after).await?;
-        self.bump_ancestors(
-            &after.path,
-            &after.id,
-            contribution(
-                after.kind,
-                after.archived_at,
-                after.state_cat,
-                after.estimate,
-            ),
-        )
-        .await?;
-        if let Some(cycle) = &after.cycle
-            && after.kind == ObjKind::Issue
-        {
-            self.note_cycle_add(
-                cycle,
-                after.estimate.unwrap_or(1.0),
-                &today_in(&space.row.timezone, now)?,
-            )
-            .await?;
-        }
         let mut subs: IndexSet<String> = [after.owner.clone(), after.agent.clone()]
             .into_iter()
             .flatten()
@@ -880,13 +904,31 @@ impl Objectives {
         if p.get("subscribe") != Some(&Value::Bool(false)) {
             subs.insert(ctx.caller.principal.clone());
         }
-        for s in &subs {
-            self.sub(&after.id, s, &space.row.id).await?;
+        let fast_view = after.kind == ObjKind::Issue && children.is_empty() && ext.is_none();
+        if creates.is_some()
+            && (!fast_view || after.cycle.is_some() || !side.initiatives.is_empty())
+        {
+            debug_assert!(
+                !creates::Creates::accepts("obj_create", p),
+                "Creates::accepts admitted an unsupported deferred create"
+            );
+            return Err(sql::storage("unsupported deferred create"));
         }
-        let fresh = self.space_fresh(&space.row.id).await?;
-        self.event(
+        let labels: Vec<_> = side.labels.iter().cloned().collect();
+        let mut row = creates::Created::prepare(
+            self,
             ctx,
-            &fresh,
+            &space,
+            after.clone(),
+            side,
+            ext,
+            &subs,
+            creates.as_deref_mut(),
+        )
+        .await?;
+        Box::pin(self.event_now(
+            ctx,
+            &space,
             Some(&after),
             ObjEventType::Created,
             None,
@@ -894,7 +936,8 @@ impl Objectives {
             &format!("created {} {title}", kind.as_str()),
             None,
             &[],
-        )
+            Some(&mut row),
+        ))
         .await?;
         if let Some(agent) = after.agent.clone().filter(|a| *a != ctx.caller.principal) {
             let mut changes = Map::new();
@@ -903,9 +946,9 @@ impl Objectives {
                 change(Value::Null, Value::from(agent.as_str())),
             );
             let summary = format!("assigned to {}", self.name_of(&agent).await);
-            self.event(
+            Box::pin(self.event_now(
                 ctx,
-                &self.space_fresh(&space.row.id).await?,
+                &space,
                 Some(&after),
                 ObjEventType::Assigned,
                 Some(changes),
@@ -913,10 +956,26 @@ impl Objectives {
                 &summary,
                 None,
                 &[],
-            )
+                Some(&mut row),
+            ))
             .await?;
         }
-        if let Some(changes) = ext.and_then(|p| p.changes) {
+        let changes = if let Some(batch) = creates {
+            batch.push(&space, row);
+            None
+        } else {
+            creates::write(self, std::slice::from_ref(&row)).await?;
+            row.external.and_then(|plan| plan.changes)
+        };
+        if fast_view {
+            let mut view = self.base_view(&space, &after, true, self.host.now())?;
+            view.labels = labels;
+            view.labels.sort_unstable();
+            view.subscribers = subs.len() as u64;
+            view.subscribed = subs.contains(&ctx.caller.principal);
+            return Ok(view);
+        }
+        if let Some(changes) = changes {
             let fresh = self.space_fresh(&space.row.id).await?;
             Box::pin(self.external_event(ctx, &fresh, Some(&after), changes, None, None)).await?;
         }
@@ -934,6 +993,28 @@ impl Objectives {
             self.views(&[self.item_fresh(&id).await?], &caller, true)
                 .await?,
         )
+    }
+
+    async fn last_rank(&self, space: &str, parent: Option<&str>) -> Res<Option<String>> {
+        let last = match parent {
+            Some(par) => {
+                sql::one(
+                    self.sql(),
+                    "SELECT rank FROM obj_items WHERE space = ? AND parent = ? ORDER BY rank DESC LIMIT 1",
+                    &sql_args![space, par],
+                )
+                .await?
+            }
+            None => {
+                sql::one(
+                    self.sql(),
+                    "SELECT rank FROM obj_items WHERE space = ? AND parent IS NULL ORDER BY rank DESC LIMIT 1",
+                    &sql_args![space],
+                )
+                .await?
+            }
+        };
+        last.map(|r| r.str("rank")).transpose()
     }
 
     pub(crate) async fn free_slug(
@@ -1026,10 +1107,9 @@ impl Objectives {
             })
     }
 
-    /// Validates `set` against an item and answers the row after it; side tables (labels, initiatives) are written by
-    /// [`Objectives::write_side`]. `creating` lets an agent's owner be inherited and skips edit-right checks the caller
-    /// already passed.
-    pub(crate) fn apply_fields<'b>(
+    /// Validates `set` and returns the resulting item and side-table ids. A new item can inherit its owner.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fields<'b>(
         &'b self,
         ctx: &'b mut Ctx,
         space: &'b Space,
@@ -1037,10 +1117,12 @@ impl Objectives {
         row: &'b ItemRow,
         set: &'b Params,
         creating: bool,
-    ) -> BoxFuture<'b, Res<ItemRow>> {
-        Box::pin(self.apply_fields_now(ctx, space, role, row, set, creating))
+        creates: Option<&'b mut creates::Creates>,
+    ) -> BoxFuture<'b, Res<(ItemRow, Side)>> {
+        Box::pin(self.apply_fields_now(ctx, space, role, row, set, creating, creates))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_fields_now(
         &self,
         ctx: &mut Ctx,
@@ -1049,7 +1131,9 @@ impl Objectives {
         row: &ItemRow,
         set: &Params,
         creating: bool,
-    ) -> Res<ItemRow> {
+        mut creates: Option<&mut creates::Creates>,
+    ) -> Res<(ItemRow, Side)> {
+        let mut side = Side::default();
         let mut out = row.clone();
         let kind = row.kind;
         let only = |k: &str, kinds: &[ObjKind]| -> Res<()> {
@@ -1231,8 +1315,24 @@ impl Objectives {
                         Value::Array(a) if a.len() <= 32 => a,
                         _ => return Err(invalid("labels is a list of at most 32 labels")),
                     };
-                    for l in list {
-                        self.label_id(space, l).await?;
+                    if let Some(first) = list.first() {
+                        if !first.is_string() {
+                            return Err(invalid("a label is an id or a name"));
+                        }
+                        let local;
+                        let active = if let Some(batch) = &mut creates {
+                            if !batch.labels.contains_key(&space.row.id) {
+                                let rows = self.active_labels(space).await?;
+                                batch.labels.insert(space.row.id.clone(), rows);
+                            }
+                            &batch.labels[&space.row.id]
+                        } else {
+                            local = self.active_labels(space).await?;
+                            &local
+                        };
+                        for label in list {
+                            side.labels.insert(active.resolve(self, space, label)?);
+                        }
                     }
                 }
                 "initiatives" => {
@@ -1244,10 +1344,11 @@ impl Objectives {
                         }
                     };
                     for i in list {
-                        if self.item(ctx, i, "initiatives").await?.item.kind != ObjKind::Initiative
-                        {
+                        let initiative = self.item(ctx, i, "initiatives").await?.item;
+                        if initiative.kind != ObjKind::Initiative {
                             return Err(invalid(format!("{} is not an initiative", js_string(i))));
                         }
+                        side.initiatives.insert(initiative.id);
                     }
                 }
                 "rank" => {
@@ -1377,7 +1478,7 @@ impl Objectives {
             };
         }
         self.scan(&[&out.title, &out.body])?;
-        Ok(out)
+        Ok((out, side))
     }
 
     fn rank_for<'b>(
@@ -1430,10 +1531,7 @@ impl Objectives {
         }
     }
 
-    pub(crate) async fn label_id(&self, space: &Space, v: &Value) -> Res<String> {
-        let Value::String(v) = v else {
-            return Err(invalid("a label is an id or a name"));
-        };
+    async fn active_labels(&self, space: &Space) -> Res<Labels> {
         let rows = self
             .sql
             .all(
@@ -1441,74 +1539,70 @@ impl Objectives {
                 &sql_args![&space.row.id],
             )
             .await?;
-        let rows: Vec<RecordRow> = rows.iter().map(RecordRow::from_row).collect::<Res<_>>()?;
-        for r in &rows {
-            r.data()?;
+        let mut labels = Labels::default();
+        for row in &rows {
+            let r = RecordRow::from_row(row)?;
+            let name = r
+                .data()?
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            labels.ids.insert(r.id.clone());
+            labels.names.entry(name).or_insert(r.id);
         }
-        let lower = v.to_lowercase();
-        let hit = rows.iter().find(|r| r.id == *v).or_else(|| {
-            rows.iter().find(|r| {
-                r.data()
-                    .unwrap_or_default()
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase()
-                    == lower
-            })
-        });
-        match hit {
-            Some(r) => Ok(r.id.clone()),
-            None => Err(invalid(format!(
-                "{v} is no label of {}",
-                self.space_address(space)
-            ))),
-        }
+        Ok(labels)
     }
 
-    pub(crate) fn write_side<'b>(
-        &'b self,
-        ctx: &'b mut Ctx,
-        row: &'b ItemRow,
-        set: &'b Params,
-    ) -> BoxFuture<'b, Res<()>> {
-        Box::pin(self.write_side_now(ctx, row, set))
+    pub(crate) async fn label_id(&self, space: &Space, v: &Value) -> Res<String> {
+        if !v.is_string() {
+            return Err(invalid("a label is an id or a name"));
+        }
+        self.active_labels(space).await?.resolve(self, space, v)
     }
 
-    async fn write_side_now(&self, ctx: &mut Ctx, row: &ItemRow, set: &Params) -> Res<()> {
-        let space = self.space_fresh(&row.space).await?;
-        if let Some(Value::Array(labels)) = set.get("labels") {
-            let mut ids: IndexSet<String> = IndexSet::new();
-            for l in labels {
-                ids.insert(self.label_id(&space, l).await?);
-            }
+    pub(super) async fn insert_initiatives(
+        &self,
+        project: &str,
+        ids: &IndexSet<String>,
+    ) -> Res<()> {
+        if !ids.is_empty() {
+            let ids: Vec<_> = ids.iter().collect();
+            self.sql
+                .all(
+                    "INSERT OR IGNORE INTO obj_initiative_projects (initiative, project) SELECT value, ? FROM json_each(?)",
+                    &sql_args![project, SqlValue::json_list(&ids)],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn write_side(&self, ctx: &Ctx, row: &ItemRow, set: &Params, mut side: Side) -> Res<()> {
+        if set.contains_key("labels") {
             self.sql
                 .all(
                     "DELETE FROM obj_item_labels WHERE item = ?",
                     &sql_args![&row.id],
                 )
                 .await?;
-            if !ids.is_empty() {
-                let ids: Vec<&String> = ids.iter().collect();
+            if !side.labels.is_empty() {
+                let labels: Vec<_> = side.labels.iter().collect();
                 self.sql
                     .all(
                         "INSERT INTO obj_item_labels (item, label, space) SELECT ?, value, ? FROM json_each(?)",
-                        &sql_args![&row.id, &row.space, SqlValue::json_list(&ids)],
+                        &sql_args![&row.id, &row.space, SqlValue::json_list(&labels)],
                     )
                     .await?;
             }
         }
-        if let Some(Value::Array(initiatives)) = set.get("initiatives") {
-            let mut ids: IndexSet<String> = IndexSet::new();
-            for i in initiatives {
-                ids.insert(self.item(ctx, i, "initiatives").await?.item.id);
-            }
+        if set.contains_key("initiatives") {
             for i in self.initiatives_of(&row.id).await? {
                 if !self.readable(&ctx.caller, &i).await? {
-                    ids.insert(i);
+                    side.initiatives.insert(i);
                 }
             }
-            if ids.len() > 64 {
+            if side.initiatives.len() > 64 {
                 return Err(invalid("initiatives is a list of at most 64 initiatives"));
             }
             self.sql
@@ -1517,40 +1611,59 @@ impl Objectives {
                     &sql_args![&row.id],
                 )
                 .await?;
-            if !ids.is_empty() {
-                let ids: Vec<&String> = ids.iter().collect();
-                self.sql
-                    .all(
-                        "INSERT OR IGNORE INTO obj_initiative_projects (initiative, project) SELECT value, ? FROM json_each(?)",
-                        &sql_args![&row.id, SqlValue::json_list(&ids)],
-                    )
-                    .await?;
-            }
+            self.insert_initiatives(&row.id, &side.initiatives).await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn index(&self, row: &ItemRow) -> Res<()> {
-        self.sql
-            .all("DELETE FROM obj_terms WHERE item = ?", &sql_args![&row.id])
-            .await?;
-        let title: IndexSet<String> = terms_of(&row.title).into_iter().collect();
-        let mut all = title.clone();
-        all.extend(terms_of(&row.body));
-        let (in_title, in_body): (Vec<&String>, Vec<&String>) =
-            all.iter().partition(|t| title.contains(*t));
-        for (terms, flag) in [(in_title, 1i64), (in_body, 0)] {
-            if terms.is_empty() {
-                continue;
+    pub(super) async fn insert_items(&self, items: &[&ItemRow]) -> Res<()> {
+        let mut names = Vec::new();
+        let mut args = Vec::new();
+        for row in items {
+            let values = item_values(row);
+            if names.is_empty() {
+                names.extend(values.iter().map(|(c, _)| *c));
             }
-            self.sql
-                .all(
-                    "INSERT INTO obj_terms (space, term, item, title) SELECT ?, value, ?, ? FROM json_each(?)",
-                    &sql_args![&row.space, &row.id, flag, SqlValue::json_list(&terms)],
-                )
-                .await?;
+            args.extend(values.into_iter().map(|(_, v)| v));
         }
-        Ok(())
+        sql::insert_rows(self.sql(), "obj_items", &names, &args, false).await
+    }
+
+    /// Pack small indexes together and bind large term lists as a single parameter.
+    pub(super) async fn insert_terms(&self, items: &[&ItemRow]) -> Res<()> {
+        let mut args = Vec::new();
+        for row in items {
+            let title: IndexSet<String> = terms_of(&row.title).into_iter().collect();
+            let body: Vec<String> = terms_of(&row.body)
+                .into_iter()
+                .filter(|t| !title.contains(t))
+                .collect();
+            for (terms, flag) in [(title.into_iter().collect::<Vec<_>>(), 1i64), (body, 0)] {
+                if terms.is_empty() {
+                    continue;
+                }
+                if items.len() == 1 || terms.len() > 200 {
+                    self.sql
+                        .all(
+                            "INSERT INTO obj_terms (space, term, item, title) SELECT ?, value, ?, ? FROM json_each(?)",
+                            &sql_args![&row.space, &row.id, flag, SqlValue::json_list(&terms)],
+                        )
+                        .await?;
+                } else {
+                    for term in terms {
+                        args.extend(sql_args![&row.space, term, &row.id, flag]);
+                    }
+                }
+            }
+        }
+        sql::insert_rows(
+            self.sql(),
+            "obj_terms",
+            &["space", "term", "item", "title"],
+            &args,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn bump_ancestors(&self, path: &str, me: &str, delta: Counters) -> Res<()> {
@@ -1662,14 +1775,14 @@ impl Objectives {
     ) -> Res<ItemRow> {
         let (set, external) = super::external::item_external(set)?;
         let set = &set;
-        let mut after = self
-            .apply_fields(ctx, space, role, item, set, false)
+        let (mut after, side) = self
+            .apply_fields(ctx, space, role, item, set, false, None)
             .await?;
         if after.agent != item.agent && item.agent.is_some() {
             after.last_agent = item.agent.clone();
         }
         let mut changes: IndexMap<String, Value> = IndexMap::new();
-        for k in set.keys() {
+        for (k, v) in set {
             if k == "labels" || k == "initiatives" {
                 let before = if k == "labels" {
                     self.labels_of(&[item.id.as_str()])
@@ -1685,15 +1798,10 @@ impl Objectives {
                     }
                     seen
                 };
-                let after = match set.get(k) {
-                    Some(Value::Array(list)) if k == "initiatives" => {
-                        let mut ids: IndexSet<String> = IndexSet::new();
-                        for i in list {
-                            ids.insert(self.item(ctx, i, "initiatives").await?.item.id);
-                        }
-                        json!(ids.into_iter().collect::<Vec<_>>())
-                    }
-                    v => v.cloned().unwrap_or(Value::Null),
+                let after = if k == "initiatives" {
+                    json!(side.initiatives.iter().collect::<Vec<_>>())
+                } else {
+                    v.clone()
                 };
                 changes.insert(k.clone(), change(json!(before), after));
             }
@@ -1773,12 +1881,18 @@ impl Objectives {
                 &args,
             )
             .await?;
-        self.write_side(ctx, &after, set).await?;
+        Box::pin(self.write_side(ctx, &after, set, side)).await?;
         if let Some(plan) = &ext {
             Box::pin(self.apply_external(plan)).await?;
         }
         if changes.contains_key("title") || changes.contains_key("body") {
-            self.index(&after).await?;
+            self.sql
+                .all(
+                    "DELETE FROM obj_terms WHERE item = ?",
+                    &sql_args![&after.id],
+                )
+                .await?;
+            self.insert_terms(&[&after]).await?;
         }
         let fresh = self.item_fresh(&item.id).await?;
         self.bump_ancestors(

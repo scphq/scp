@@ -628,32 +628,48 @@ impl Objectives {
     }
 
     async fn apply_external_now(&self, plan: &ExternalPlan) -> Res<()> {
+        if plan.writes.is_empty() {
+            return Ok(());
+        }
+        let systems: Vec<_> = plan.writes.iter().map(|(s, _)| s).collect();
+        self.sql
+            .all(
+                "DELETE FROM obj_external WHERE space = ? AND target = ? AND system IN (SELECT value FROM json_each(?))",
+                &sql_args![&plan.space, &plan.target, SqlValue::json_list(&systems)],
+            )
+            .await?;
+        let mut args = Vec::new();
         for (system, e) in &plan.writes {
-            self.sql
-                .all(
-                    "DELETE FROM obj_external WHERE space = ? AND target = ? AND system = ?",
-                    &sql_args![&plan.space, &plan.target, system],
-                )
-                .await?;
             if let Some(e) = e {
-                self.sql
-                    .all(
-                        "INSERT INTO obj_external (space, target, kind, system, ext_id, url, synced_version, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        &[
-                            SqlValue::from(&plan.space),
-                            SqlValue::from(&plan.target),
-                            SqlValue::from(&plan.kind),
-                            SqlValue::from(system),
-                            SqlValue::from(&e.id),
-                            e.url.as_ref().map_or(SqlValue::Null, SqlValue::from),
-                            e.synced_version.as_ref().map_or(SqlValue::Null, SqlValue::from),
-                            e.synced_at.map_or(SqlValue::Null, SqlValue::Int),
-                        ],
-                    )
-                    .await?;
+                args.extend(sql_args![
+                    &plan.space,
+                    &plan.target,
+                    &plan.kind,
+                    system,
+                    &e.id,
+                    &e.url,
+                    &e.synced_version,
+                    e.synced_at
+                ]);
             }
         }
-        Ok(())
+        sql::insert_rows(
+            self.sql(),
+            "obj_external",
+            &[
+                "space",
+                "target",
+                "kind",
+                "system",
+                "ext_id",
+                "url",
+                "synced_version",
+                "synced_at",
+            ],
+            &args,
+            false,
+        )
+        .await
     }
 
     /// The `external` event of a change: no notification and no message.

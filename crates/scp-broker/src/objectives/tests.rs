@@ -11,7 +11,7 @@ use crate::core::{Core, integer, text};
 use crate::paths::Paths;
 use crate::proto::{Limits, RpcError};
 use crate::store::sqlite::SqliteStore;
-use crate::store::{SqlValue, Storage};
+use crate::store::{Engine, SqlValue, Storage};
 
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("scp-obj-{:032x}", rand::random::<u128>()));
@@ -20,9 +20,13 @@ fn temp_dir() -> PathBuf {
 }
 
 async fn core() -> (PathBuf, Core) {
+    core_with(Engine::Sqlite).await
+}
+
+async fn core_with(engine: Engine) -> (PathBuf, Core) {
     let dir = temp_dir();
     let paths = Paths::new(dir.clone());
-    let store = Arc::new(SqliteStore::open(&paths.database).expect("store"));
+    let store = engine.open(&paths.database).expect("store");
     let core = Core::new(store, Limits::default(), paths, dir.join("policy.json"))
         .await
         .expect("core");
@@ -107,6 +111,185 @@ async fn an_engine_call_inside_a_turso_transaction_rolls_back_to_its_savepoint()
     let store: Arc<dyn Storage> =
         Arc::new(crate::store::turso::TursoStore::open(&dir.join("relay.db")).expect("store"));
     nested_rollback(store).await;
+}
+
+async fn assert_stored<const N: usize>(
+    store: &dyn Storage,
+    source: &str,
+    columns: [&str; N],
+    expected: &[[SqlValue; N]],
+) {
+    let fields = columns
+        .iter()
+        .map(|c| format!("{c}, typeof({c}) AS type_{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = store
+        .all(&format!("SELECT {fields} FROM {source}"), &[])
+        .await
+        .expect("stored rows");
+    assert_eq!(rows.len(), expected.len(), "{source}");
+    for (row, values) in rows.iter().zip(expected) {
+        for (column, value) in columns.into_iter().zip(values) {
+            let kind = match value {
+                SqlValue::Int(_) => "integer",
+                SqlValue::Real(_) => "real",
+                SqlValue::Text(_) => "text",
+                SqlValue::Null => "null",
+            };
+            assert_eq!(
+                text(row, &format!("type_{column}")),
+                Some(kind),
+                "{source} {column}"
+            );
+            assert_eq!(&row[column], value, "{source} {column}");
+        }
+    }
+}
+
+async fn json_inserts(engine: Engine) {
+    use SqlValue::{Int, Null, Real, Text};
+    use scp_objectives::engine::query::timestamp_ms;
+
+    let (_dir, core) = core_with(engine).await;
+    let steward = core
+        .obj_caller(Some(&crate::authority::Actor::Human { tty: true }))
+        .await
+        .expect("caller");
+    let call = async |method: &str, p: Value| {
+        core.obj_call(&steward, method, params(p))
+            .await
+            .expect(method)
+    };
+    let space = call("obj_space_create", json!({"slug": "scp", "key": "SCP"})).await;
+    let label = call(
+        "obj_put",
+        json!({"type": "label", "space": "scp", "name": "bug"}),
+    )
+    .await;
+    let store = core.store.as_ref();
+    let rollbacks = store.rollbacks();
+    let batch = call(
+        "obj_batch",
+        json!({"ops": [
+            {"method": "obj_create", "params": {"space": "scp", "kind": "issue", "title": "123",
+                "body": "Body", "estimate": 2, "priority": 1, "labels": ["bug"]}},
+            {"method": "obj_create", "params": {"space": "scp", "kind": "issue", "title": "Two",
+                "estimate": 2.5, "priority": 3, "labels": ["bug"]}}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        store.rollbacks(),
+        rollbacks,
+        "group fell back to individual writes"
+    );
+    let single = call(
+        "obj_create",
+        json!({
+            "space": "scp", "kind": "issue", "title": "456", "estimate": 1.25, "labels": ["bug"]
+        }),
+    )
+    .await;
+    call(
+        "obj_update",
+        json!({"item": single["id"], "set": {"priority": 4}}),
+    )
+    .await;
+
+    let item = |number, estimate, priority, title: &str| {
+        [
+            Int(number),
+            Real(estimate),
+            Int(priority),
+            Int(0),
+            Real(0.0),
+            Text(title.into()),
+        ]
+    };
+    assert_stored(
+        store,
+        "obj_items ORDER BY number",
+        [
+            "number", "estimate", "priority", "r_issues", "p_total", "title",
+        ],
+        &[
+            item(1, 2.0, 1, "123"),
+            item(2, 2.5, 3, "Two"),
+            item(3, 1.25, 4, "456"),
+        ],
+    )
+    .await;
+    let id = |v: &Value| v["id"].as_str().expect("id").to_owned();
+    let space = Text(id(&space));
+    let label = Text(id(&label));
+    let first = id(&batch["results"][0]);
+    let second = id(&batch["results"][1]);
+    let third = id(&single);
+    let times: Vec<_> = super::locked(&core.obj.outbox)
+        .events
+        .iter()
+        .filter(|e| e.item.is_some())
+        .map(|e| timestamp_ms(&e.event.at).expect("event time"))
+        .collect();
+    assert_eq!(times.len(), 4);
+    assert_stored(
+        store,
+        "obj_events WHERE item IS NOT NULL ORDER BY seq",
+        ["seq", "at", "item", "changes"],
+        &[
+            [Int(3), Int(times[0]), Text(first.clone()), Null],
+            [Int(4), Int(times[1]), Text(second.clone()), Null],
+            [Int(5), Int(times[2]), Text(third.clone()), Null],
+            [
+                Int(6),
+                Int(times[3]),
+                Text(third.clone()),
+                Text(r#"{"priority":{"from":0,"to":4}}"#.into()),
+            ],
+        ],
+    )
+    .await;
+    let term = |word: &str, id: &str, title| {
+        [
+            space.clone(),
+            Text(word.into()),
+            Text(id.into()),
+            Int(title),
+        ]
+    };
+    assert_stored(
+        store,
+        "obj_terms ORDER BY term",
+        ["space", "term", "item", "title"],
+        &[
+            term("123", &first, 1),
+            term("456", &third, 1),
+            term("body", &first, 0),
+            term("two", &second, 1),
+        ],
+    )
+    .await;
+    let mut items = [first, second, third];
+    items.sort_unstable();
+    assert_stored(
+        store,
+        "obj_item_labels ORDER BY item",
+        ["space", "item", "label"],
+        &items.map(|item| [space.clone(), Text(item), label.clone()]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn json_inserts_preserve_types_and_values_on_sqlite() {
+    json_inserts(Engine::Sqlite).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn json_inserts_preserve_types_and_values_on_turso() {
+    json_inserts(Engine::Turso).await;
 }
 
 #[tokio::test]

@@ -250,3 +250,85 @@ pub async fn one(
 ) -> Result<Option<Row>, RelayError> {
     Ok(sql.all(query, params).await?.into_iter().next())
 }
+
+/// One text parameter per page keeps both the statement and its parameter types independent of the rows.
+pub(super) async fn insert_rows(
+    sql: &dyn ObjSql,
+    table: &'static str,
+    columns: &[&'static str],
+    values: &[SqlValue],
+    ignore: bool,
+) -> Result<(), RelayError> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let width = columns.len();
+    if width == 0 || !values.len().is_multiple_of(width) {
+        return Err(storage(format!("incomplete row for {table}")));
+    }
+    if values
+        .iter()
+        .any(|v| matches!(v, SqlValue::Real(f) if !f.is_finite()))
+    {
+        return Err(storage("non-finite real"));
+    }
+    let insert = if ignore { "INSERT OR IGNORE" } else { "INSERT" };
+    let names = columns.join(", ");
+    let select = match sql.dialect() {
+        Dialect::Sqlite => {
+            let fields: Vec<_> = columns
+                .iter()
+                .map(|c| format!("json_extract(value, '$.{c}')"))
+                .collect();
+            format!("SELECT {} FROM json_each(?)", fields.join(", "))
+        }
+        Dialect::Postgres => {
+            format!("SELECT {names} FROM json_populate_recordset(NULL::{table}, ?::json)")
+        }
+    };
+    let statement = format!("{insert} INTO {table} ({names}) {select}");
+    let page = (999 / width).max(1) * width;
+    for args in values.chunks(page) {
+        let rows = args.chunks_exact(width).map(|row| {
+            Value::Object(
+                columns
+                    .iter()
+                    .zip(row)
+                    .map(|(&c, v)| (c.to_owned(), v.to_json()))
+                    .collect(),
+            )
+        });
+        let data = Value::Array(rows.collect()).to_string();
+        sql.all(&statement, &[SqlValue::Text(data)]).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SqliteObjStore;
+
+    #[tokio::test]
+    async fn non_finite_reals_fail_before_any_page_is_inserted() {
+        let sql = SqliteObjStore::open(":memory:").await.unwrap();
+        sql.all("CREATE TABLE points (estimate REAL)", &[])
+            .await
+            .unwrap();
+        let mut values = vec![SqlValue::Real(2.5); 999];
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            values.push(SqlValue::Real(value));
+            let err = insert_rows(&sql, "points", &["estimate"], &values, false)
+                .await
+                .unwrap_err();
+            assert!(is_storage(&err));
+            values.pop();
+        }
+        assert!(
+            sql.all("SELECT * FROM points", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
