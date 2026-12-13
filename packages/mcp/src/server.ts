@@ -357,6 +357,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
             resume: token,
             ...(claim.session === undefined ? {} : { session: claim.session }),
             ...(claim.process === undefined ? {} : { process: claim.process }),
+            ...(claim.process_key === undefined ? {} : { process_key: claim.process_key }),
             ...(instance === undefined ? {} : { instance }),
             ...(instance === undefined || claim.harness_session === undefined ? {} : { harness_session: claim.harness_session }),
             ...(claim.cwd === undefined ? {} : { cwd: claim.cwd }),

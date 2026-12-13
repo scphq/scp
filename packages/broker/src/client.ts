@@ -30,6 +30,7 @@ export interface Hello {
   resume?: string
   session?: string
   process?: string
+  process_key?: string
   /** the human inbox local/; `tty` says whether a terminal is attached, and is recorded on what it sends */
   human?: boolean
   tty?: boolean

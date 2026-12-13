@@ -497,6 +497,7 @@ export interface Claim {
   session?: string
   /** the harness process the claim comes from, `pid:<pid>:<start time>`: a shim restarted in that process may rejoin its endpoint */
   process?: string
+  process_key?: string
   /** the harness's own stable session id (Claude Code's): a resumed session in a new harness process takes back the offline endpoint of that id */
   harness_session?: string
   /** the harness session this one continues, as a fork of it: a claim that resumes no endpoint by `harness_session` takes back this one's */

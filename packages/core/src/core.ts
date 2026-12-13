@@ -1,3 +1,4 @@
+import { canonical, canonicalPid, type ProcessObservation, processPid, sameInstance, validProcessHint } from "./process-key"
 import { RATE_DURATIONS, RATE_LIMITS, type RateLimits } from "./protocol"
 import { RUNNER_NAME, runnerReply, type ViaRecord } from "./runner"
 import { canonicalPolicy, GROUP_NAME, matches, type Policy, policyRefusal, type PolicySubject, type ScopeSubject, validSelector } from "./policy"
@@ -290,6 +291,7 @@ export interface EndpointRow {
   session: string | null
   /** Last accepted key, retained when the live session expires. Never a claim or placement proof. */
   session_key: string | null
+  process_key: string | null
   hook_seen: number | null
   hook_ended: number | null
   process: string | null
@@ -531,6 +533,9 @@ export interface CoreOptions {
   alive?: (pid: number) => boolean
   /** when a process started, as a full harness-instance key spells it (Appendix E.3), checked against `expected`; undefined when it cannot be read */
   startOf?: (pid: number, expected: string) => string | undefined
+  processPlatform?: string
+  /** Read only evidence prepared for this operation. Repair needs a fresh confirmation. */
+  observeProcess?: (pid: number, purpose: "match" | "merge" | "liveness") => ProcessObservation | undefined
   /** this host's machine name: what `machine:` selectors match for its endpoints */
   machine?: string
   /** the short hostname, matched by `machine:` selectors when `machine` is not set */
@@ -708,7 +713,19 @@ interface SessionPair {
   key: string
 }
 
+interface InstanceEvidence {
+  pid: number
+  caller: string
+  hint: string | null
+  observed: ProcessObservation | undefined
+  rows: EndpointRow[]
+  holders: string[]
+  skew: boolean
+  eventSession?: string | null
+}
+
 interface SessionAttempt {
+  evidence?: InstanceEvidence
   mode: "hook" | "claim" | "resume"
   process: string
   session: string | null
@@ -722,6 +739,8 @@ interface SessionAttempt {
 export interface SessionProbe {
   snapshot: () => Map<string, SessionPresence>
   attempt?: SessionAttempt
+  admitted?: { id: string; process: string }
+  aligned?: { id: string; from: string; to: string }
 }
 
 type BeforeMerge = (visibleTo: (viewer: string) => boolean) => void
@@ -735,6 +754,8 @@ export interface SessionMerge {
 }
 
 interface ClaimScope {
+  resolved?: EndpointRow
+  processKey?: string
   probe?: SessionProbe
   /** the handle the claim asked for */
   handle: string
@@ -852,6 +873,8 @@ export class RelayCore {
   readonly rates: Readonly<RateLimits>
   private readonly alive: (pid: number) => boolean
   private readonly startOf: ((pid: number, expected: string) => string | undefined) | undefined
+  private readonly processPlatform: string | undefined
+  private readonly observeProcess: CoreOptions["observeProcess"]
   private readonly hostMachine: string | null
   private readonly namedMachine: string | null
   private readonly hostname: string | null
@@ -918,6 +941,8 @@ export class RelayCore {
     this.rates = rates
     this.alive = options.alive ?? (() => true)
     this.startOf = options.startOf
+    this.observeProcess = options.observeProcess
+    this.processPlatform = options.processPlatform
     this.hostMachine = options.machine ?? options.hostname ?? null
     this.namedMachine = options.machine ?? null
     this.hostname = options.hostname ?? null
@@ -1023,6 +1048,7 @@ export class RelayCore {
       ["obj_spend", "TEXT"],
       ["obj_provider", "TEXT"],
       ["session_key", "TEXT"],
+      ["process_key", "TEXT"],
     ] as const) {
       if (!endpointColumns.includes(column)) this.sql.all(`ALTER TABLE endpoints ADD COLUMN ${column} ${type}`)
     }
@@ -1271,6 +1297,7 @@ export class RelayCore {
       harness_origin: cleanText(claim.harness_origin, "harness_origin", 128),
     }
     if (fields.process !== null && !ANY_PROCESS_KEY.test(fields.process)) throw new RelayError("invalid_params", "process is a key pid:<pid>[:<start time>]")
+    this.checkProcessHint(claim.process, claim.process_key)
     for (const name of ["harness_session", "harness_origin"] as const)
       if (fields[name] !== null && !HARNESS_SESSION.test(fields[name]))
         throw new RelayError("invalid_params", `${name} is a harness's session id: letters, digits, . _ : -`)
@@ -1289,6 +1316,7 @@ export class RelayCore {
       throw new RelayError("invalid_params", "ticket is a kwt_ wake ticket")
     const scope: ClaimScope = {
       handle: wanted,
+      ...(claim.process_key !== undefined ? { processKey: claim.process_key } : {}),
       lineage: lineageKeys(claim.lineage),
       grant: claim.grant === undefined ? null : this.hash(claim.grant),
       rules: this.claimRules(claim),
@@ -1424,7 +1452,9 @@ export class RelayCore {
   ): { from: string } | undefined {
     const row = this.byId(id)
     const session = fields.harness_session
-    if (!row || session === null || fields.process === null || row.process === null || !sameHarness(row.process, fields.process)) return undefined
+    const admitted = scope.probe?.admitted
+    const process = admitted?.id === id ? admitted.process : fields.process
+    if (!row || session === null || process === null || row.process === null || !sameHarness(row.process, process)) return undefined
     if (row.kind !== "agent" || row.named !== null || row.harness_session === session || row.session?.startsWith("sub:") || !this.localRow(row))
       return undefined
     const now = this.now()
@@ -1631,7 +1661,7 @@ export class RelayCore {
     this.endExited(now)
     const ticketed = !transient && scope.ticket !== undefined ? this.ticketed(scope.ticket, harness) : undefined
     const bare = transient && fields.session !== null && BARE_PID_KEY.test(fields.session)
-    const surfaced = transient || ticketed ? undefined : this.surfacedRow(harness, fields, scope)
+    let surfaced = transient || ticketed ? undefined : this.surfacedRow(harness, fields, scope)
     let row =
       surfaced ??
       (fields.session && !ticketed
@@ -1648,6 +1678,23 @@ export class RelayCore {
             now - LIMITS.hookOnlineS * 1000,
           )
         : undefined)
+    const original = fields
+    const attempt =
+      scope.probe && !scope.exact && !scope.subagent && !scope.ticket && harness === "claude-code"
+        ? this.beginSession(scope.probe, transient ? "hook" : "claim", fields.process, fields.session, fields.harness_session ?? null, scope.processKey)
+        : undefined
+    const alternative = !row && attempt ? this.resolveInstance(attempt) : undefined
+    if (alternative) scope.resolved = alternative
+    const effective = (held: EndpointRow) =>
+      held.id === alternative?.id ? { ...original, process: held.process, session: original.session ? held.process : null } : original
+    if (alternative) {
+      const proposed = effective(alternative)
+      if (!transient) surfaced = this.surfacedRow(harness, proposed, scope)
+      if (surfaced?.id === alternative.id || (proposed.session && proposed.session === alternative.session)) {
+        row = alternative
+        fields = proposed
+      }
+    }
     const reviving =
       row &&
       revivable(row) &&
@@ -1666,16 +1713,12 @@ export class RelayCore {
     let back: EndpointRow | undefined
     const hooksLeft = ticketed ? this.ticketHooks(ticketed, harness, fields) : undefined
     if (hooksLeft) ({ moved, stopBlocks } = this.leaveHooks(hooksLeft, ticketed!.id))
-    const attempt =
-      scope.probe && !scope.exact && !scope.subagent && !scope.ticket && harness === "claude-code"
-        ? this.beginSession(scope.probe, transient ? "hook" : "claim", fields.process, fields.session, fields.harness_session ?? null)
-        : undefined
-    const pair = attempt && !transient && attempt.session && attempt.before.length >= 2 ? this.sessionPairBefore(attempt) : undefined
+    const pair = attempt && !transient && attempt.before.length >= 2 ? this.sessionPairBefore(attempt, row?.id) : undefined
     const direct = pair && pair.hook.id === row?.id && pair.key === fields.session ? pair : undefined
     const open = !row || presenceOf(row, now) === "offline"
     let superseded = row && !transient && !open ? this.supersedes(row, harness, fields, scope, !!ticketed) : false
     if (row && direct && attempt && (row.named !== null || !this.resumedFor(wanted, harness, scope, fields, now, row))) {
-      superseded = this.supersedes(direct.tool, harness, fields, scope, false) || superseded
+      superseded = this.supersedes(direct.tool, harness, { ...fields, process: direct.tool.process }, scope, false) || superseded
       attempt.direct = direct
     } else if (row && presenceOf(row, now) === "offline") {
       this.sql.all(`UPDATE endpoints SET session = NULL WHERE id = ?`, row.id)
@@ -1690,7 +1733,7 @@ export class RelayCore {
       session = null
     } else if (row && !superseded && !reviving && !transient && row.token_hash === null && row.named === null && row.handle !== wanted) {
       const hooks = row
-      back = scope.exact ? undefined : this.resumedFor(wanted, harness, scope, fields, now, hooks)
+      back = scope.exact ? undefined : this.resumedFor(wanted, harness, scope, original, now, hooks)
       let settled = back !== undefined || row.handle.startsWith(`${wanted.slice(0, 58)}-`)
       if (back) {
         ;({ moved, stopBlocks } = this.leaveHooks(hooks, back.id))
@@ -1712,8 +1755,8 @@ export class RelayCore {
           harnessFits(held.harness, harness)
         ) {
           if (
-            this.proven(held, n, scope, { harness, ...fields }, hooks) &&
-            this.returns(held, this.placement(scope, now, undefined, hooks).parent, scope, { harness, ...fields }, hooks)
+            this.proven(held, n, scope, { harness, ...original }, hooks) &&
+            this.returns(held, this.placement(scope, now, undefined, hooks).parent, scope, { harness, ...original }, hooks)
           ) {
             ;({ moved, stopBlocks } = this.leaveHooks(hooks, held.id))
             returning = held.id
@@ -1738,6 +1781,10 @@ export class RelayCore {
         exactFrom = hooks
       }
     } else if (row && transient) session = row.session
+    if (!row && fields !== original) {
+      fields = original
+      if (session) session = original.session
+    }
     const resumed =
       ticketed ??
       reviving ??
@@ -1748,6 +1795,7 @@ export class RelayCore {
         : undefined)
     if (resumed) {
       row = resumed
+      fields = effective(row)
       session = fields.session
     }
     if (!row && scope.joinOnly) throw new RelayError("not_found", "this session has no endpoint yet: its tool surface makes it")
@@ -1760,6 +1808,7 @@ export class RelayCore {
     for (let n = 1; n < (scope.exact ? 2 : 1000) && !row; n++) {
       const handle = n === 1 ? wanted : `${wanted.slice(0, 58)}-${n}`
       const held = this.byHandle(handle)
+      const claimant = held ? effective(held) : original
       if (!held && this.aliasTarget(handle)) continue
       if (!held) {
         const id = newId("ep", now)
@@ -1771,17 +1820,17 @@ export class RelayCore {
         (!revivable(held) || (!transient && this.grantRevives(held, scope, harness, now))) &&
         ((held.connections === 0 && this.released(held, now)) || (!transient && this.outlived(held))) &&
         harnessFits(held.harness, harness) &&
-        (revivable(held) || !otherSession(held, fields.harness_session, fields.process)) &&
+        (revivable(held) || !otherSession(held, claimant.harness_session, claimant.process)) &&
         !storedElsewhere(
           held,
-          fields,
+          claimant,
           this.olderSurface(scope, transient),
           scope.derived === true && scope.grant === null && !scope.exact && !scope.subagent,
         ) &&
         held.id !== scope.subagent?.root &&
         !(scope.subagent && held.session?.startsWith("sub:") && held.session !== fields.session)
       ) {
-        const mine = transient && held.process !== null && fields.process !== null && sameHarness(held.process, fields.process)
+        const mine = transient && held.process !== null && claimant.process !== null && sameHarness(held.process, claimant.process)
         const ended =
           held.hook_ended !== null ||
           (held.last_seen ?? held.created_at) < now - LIMITS.restartGraceS * 1000 ||
@@ -1789,10 +1838,12 @@ export class RelayCore {
         if (
           held.id === returning ||
           ((!transient || mine || ended) &&
-            this.proven(held, n, scope, { harness, ...fields }) &&
-            this.returns(held, this.placement(scope, now).parent, scope, { harness, ...fields }))
+            this.proven(held, n, scope, { harness, ...claimant }) &&
+            this.returns(held, this.placement(scope, now).parent, scope, { harness, ...claimant }))
         ) {
           row = held
+          fields = claimant
+          if (session) session = fields.session
           own = mine
         }
       } else if (
@@ -1834,17 +1885,28 @@ export class RelayCore {
       // The selected endpoint may be joining the process cohort for the first time.
       if (fresh || foreignHook || !sessionAgent(row) || (!transient && row.process !== null && row.process !== fields.process)) delete scope.probe!.attempt
       else {
-        if (row.process !== attempt.process) attempt.before.push(row)
+        if (row.process !== attempt.process && !attempt.before.some((other) => other.id === row!.id)) attempt.before.push(row)
         if (!attempt.direct && pair?.hook.id === row.id && pair.key === fields.session) {
-          superseded = this.supersedes(pair.tool, harness, fields, scope, false) || superseded
+          superseded = this.supersedes(pair.tool, harness, { ...fields, process: pair.tool.process }, scope, false) || superseded
           attempt.direct = pair
         }
+      }
+    }
+    const admitted = scope.probe?.attempt
+    if (admitted && row.id === alternative?.id && fields !== original && row.process && row.process !== original.process) {
+      if (transient) scope.probe!.admitted = { id: row.id, process: row.process }
+      else if (!surfaced && !admitted.evidence?.skew && original.process && session === fields.process) {
+        scope.probe!.aligned = { id: row.id, from: row.process, to: original.process }
+        fields = original
+        session = original.session
       }
     }
     const token = transient || live ? undefined : `kre_${randomHex(32)}`
     const field = (column: string) => (transient || ticketed ? `COALESCE(?, ${column})` : "?")
     const keep = (transient && (joined || own)) || live
     const acceptedHarness = keptHarness(row.harness, harness)
+    const acceptedProcess = keep ? (row.process ?? fields.process) : fields.process
+    const processKey = this.acceptedKey(row, admitted, acceptedProcess, created)
     const hook = hookForTransfer(scope.probe?.attempt, row.id, session)
     const labels = ticketed || (transient && fields.labels === "{}") ? null : fields.labels
     const reconcile =
@@ -1852,7 +1914,7 @@ export class RelayCore {
     this.sql.all(
       `UPDATE endpoints SET harness = ?, model = ${field("model")}, cwd = ${field("cwd")}, parent = ${field("parent")}, labels = ${field("labels")}, session = ?,
        harness_origin = ${field("harness_origin")},
-       process = ${keep ? "COALESCE(process, ?)" : "?"}, token_hash = ${keep ? "token_hash" : "?"}, connections = connections + ?, last_seen = ?,
+       process_key = ?, process = ${keep ? "COALESCE(process, ?)" : "?"}, token_hash = ${keep ? "token_hash" : "?"}, connections = connections + ?, last_seen = ?,
        hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,
        stop_blocks = CASE WHEN ? IS NOT NULL THEN ? WHEN ? IS NOT NULL AND session IS NOT ? THEN 0 ELSE stop_blocks END,
        briefed = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE briefed END, introduced = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE introduced END,
@@ -1865,6 +1927,7 @@ export class RelayCore {
       labels,
       hook?.session && this.sessionOf(hook.id) === session ? null : session,
       fields.harness_origin ?? null,
+      processKey,
       fields.process,
       ...(keep ? [] : [token ? this.hash(token) : null]),
       transient ? 0 : 1,
@@ -2062,17 +2125,19 @@ export class RelayCore {
           : (this.byId(instead.parent_ep) ?? null)
         : this.placement(scope, now).parent
     const spender = scope.grant === null ? null : (this.spentGrant(scope)?.used_by ?? "")
-    return rows.find(
-      (row) =>
+    return rows.find((row) => {
+      const process = row.id === scope.resolved?.id ? row.process : fields.process
+      return (
         row.id !== instead?.id &&
         (instead === undefined || row.created_at <= instead.created_at) &&
         (spender === null || spender === row.id) &&
-        !storedElsewhere(row, { harness_session: harnessSession, process: fields.process }, this.olderSurface(scope, transient), false) &&
+        !storedElsewhere(row, { harness_session: harnessSession, process }, this.olderSurface(scope, transient), false) &&
         this.localRow(row) &&
         (harnessFits(row.harness, harness) || sameProvider(row.harness, harness)) &&
         ((transient && revivable(row)) ||
-          (this.released(row, now) && this.returns(row, parent, scope, { harness, ...fields, harness_session: harnessSession }))),
-    )
+          (this.released(row, now) && this.returns(row, parent, scope, { harness, ...fields, process, harness_session: harnessSession })))
+      )
+    })
   }
 
   /**
@@ -2106,7 +2171,7 @@ export class RelayCore {
       .all<{ seq: number }>(`UPDATE deliveries SET endpoint = ? WHERE endpoint = ? AND acked_at IS NULL RETURNING seq`, to, hooks.id)
       .map((d) => d.seq)
     this.sql.all(
-      `UPDATE endpoints SET session = NULL, session_key = NULL, hook_seen = NULL, harness_session = NULL, harness_origin = NULL, process = NULL WHERE id = ?`,
+      `UPDATE endpoints SET process_key = NULL, session = NULL, session_key = NULL, hook_seen = NULL, harness_session = NULL, harness_origin = NULL, process = NULL WHERE id = ?`,
       hooks.id,
     )
     return { moved, stopBlocks: hooks.stop_blocks ?? 0 }
@@ -2156,14 +2221,14 @@ export class RelayCore {
     const stored = caps.length ? JSON.stringify({ caps, allow: {} }) : null
     if (kind === "process")
       this.sql.all(
-        `UPDATE endpoints SET session_key = NULL, caps = ?, reset_at = ?, peek = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
+        `UPDATE endpoints SET process_key = NULL, session_key = NULL, caps = ?, reset_at = ?, peek = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
         stored,
         now,
         row.id,
       )
     else
       this.sql.all(
-        `UPDATE endpoints SET session_key = NULL, rules = NULL, caps = ?, status_state = NULL, status_note = NULL, title = NULL, reset_at = ?, spawned_at = ?, peek = NULL, harness_session = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
+        `UPDATE endpoints SET process_key = NULL, session_key = NULL, rules = NULL, caps = ?, status_state = NULL, status_note = NULL, title = NULL, reset_at = ?, spawned_at = ?, peek = NULL, harness_session = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
         stored,
         now,
         now,
@@ -2627,6 +2692,7 @@ export class RelayCore {
     const result: T & { merge?: SessionMerge } = this.scopeTx(() => {
       const value = run(probe)
       const merge = probe.attempt && this.reconcile(value.endpoint.id, probe.attempt, beforeMerge)
+      if (!merge && probe.attempt?.direct && probe.attempt.evidence?.skew) throw new RelayError("unauthorized", "the tool and hook sessions cannot be combined")
       return merge ? { ...value, endpoint: this.whoami(merge.survivor), merge } : value
     })
     if (result.merge) {
@@ -2657,6 +2723,84 @@ export class RelayCore {
       .map((row) => row.id)
   }
 
+  checkProcessHint(process: unknown, hint: unknown): void {
+    if (hint !== undefined && !validProcessHint(process, hint, this.processPlatform))
+      throw new RelayError("invalid_params", "process_key must be a canonical start for the full process on this host")
+  }
+
+  private processRows(pid: number, column: "process" | "session" = "process"): EndpointRow[] {
+    return this.sql
+      .all<EndpointRow>(
+        `SELECT * FROM endpoints WHERE ${column} >= ? AND ${column} < ? ${this.hasRemote ? "AND remote IS NULL" : ""}`,
+        `pid:${pid}:`,
+        `pid:${pid};`,
+      )
+      .filter(localAgent)
+  }
+
+  private processHolders(pid: number, process: string, observed?: ProcessObservation): string[] {
+    return this.processRows(pid, "session")
+      .filter((row) => row.session === process || plausible(row.session, observed))
+      .map((row) => row.id)
+  }
+
+  /** A read plan only. Reauthenticate and select again inside the transaction. */
+  processPlan(caller: unknown, token?: string, endpoint?: string): { pid: number; merge: boolean } | undefined {
+    const row =
+      token !== undefined
+        ? one<EndpointRow>(this.sql, "SELECT * FROM endpoints WHERE token_hash = ?", this.hash(token))
+        : endpoint
+          ? this.byId(endpoint)
+          : undefined
+    if ((token !== undefined || endpoint) && (!row || !sessionAgent(row))) return
+    const process = row?.process ?? (typeof caller === "string" ? caller : null)
+    const pid = processPid(process)
+    if (!pid) return
+    const rows = this.processRows(pid).filter((other) => candidate(other) && processPid(other.process) === pid)
+    const exact = rows.filter((other) => other.process === process)
+    if (exact.length >= 2) return
+    if (rows.length === 1 && exact[0]?.process_key && (caller === undefined || caller === process)) return
+    const tools = new Set(rows.filter(toolHolder).map((other) => other.harness_session))
+    return { pid, merge: rows.some((other) => !toolHolder(other) && !!other.harness_session && tools.has(other.harness_session)) }
+  }
+
+  /** A blocked literal hook can stay split for many calls. Only re-read its start if repair could proceed. */
+  hookMayRepair(observed: ProcessObservation, key: string, live: Map<string, SessionPresence>): boolean {
+    const rows = this.instanceRows(observed.pid, live).filter((row) => plausible(row.process, observed))
+    const hook = rows.find((row) => row.session === key)
+    if (!hook) return true
+    const pair = skewPair(rows, live, observed, this.processHolders(observed.pid, key, observed), hook.id)
+    return !!pair && !!this.sessionPlan(pair)?.compatible
+  }
+
+  /** Fingerprint potential discovery pairs before waiting for a host read. */
+  discoveryPlan(): Map<number, string> {
+    const groups = new Map<number, EndpointRow[]>()
+    for (const row of this.sql.all<EndpointRow>("SELECT * FROM endpoints WHERE process IS NOT NULL AND harness = 'claude-code' ORDER BY id")) {
+      if (!candidate(row)) continue
+      const pid = processPid(row.process)
+      if (!pid) continue
+      const rows = groups.get(pid) ?? []
+      rows.push(row)
+      groups.set(pid, rows)
+    }
+    const plan = new Map<number, string>()
+    for (const [pid, rows] of groups) {
+      if (rows.length >= 2 && rows.some((row) => row.process !== rows[0]!.process) && rows.some(toolHolder) && rows.some((row) => !toolHolder(row)))
+        plan.set(pid, JSON.stringify(rows))
+    }
+    return plan
+  }
+
+  private instanceRows(pid: number, live: Map<string, SessionPresence>): EndpointRow[] {
+    const rows = this.processRows(pid).filter((row) => processPid(row.process) === pid)
+    for (const row of rows) {
+      row.connections = live.get(row.id)?.connections ?? 0
+      row.wakers = live.get(row.id)?.wakers ?? 0
+    }
+    return rows.filter(candidate)
+  }
+
   private cohort(process: string, live: Map<string, SessionPresence>): EndpointRow[] {
     const rows = this.sql.all<EndpointRow>(`SELECT * FROM endpoints WHERE process = ? AND harness = 'claude-code' AND kind = 'agent'`, process)
     for (const row of rows) {
@@ -2673,23 +2817,84 @@ export class RelayCore {
     process: string | null,
     session: string | null,
     harnessSession: string | null,
+    hint: string | null = null,
+    caller: string = process ?? "",
   ): SessionAttempt | undefined {
     if (!process || !PROCESS_KEY.test(process) || session?.startsWith("sub:")) return
     const live = probe.snapshot()
     const before = this.cohort(process, live)
-    if (before.filter(candidate).length > 2) return
-    probe.attempt = { mode, process, session, harnessSession, before, holders: session ? this.sessionHolders(session) : [], live }
-    return probe.attempt
+    const exact = before.filter(candidate).length
+    if (exact > 2) return
+    const attempt: SessionAttempt = { mode, process, session, harnessSession, before, holders: session ? this.sessionHolders(session) : [], live }
+    const pid = processPid(process)
+    if (pid && exact < 2 && this.observeProcess) {
+      const sample = this.observeProcess(pid, "match")
+      const rows = this.instanceRows(pid, live).filter(
+        (row) =>
+          row.process === process ||
+          plausible(row.process, sample) ||
+          sameInstance(caller, hint, row.process!, row.process_key, undefined, false, this.processPlatform),
+      )
+      const skew = rows.length > 1 && rows.some((row) => row.process !== process)
+      const observed = skew ? this.observeProcess(pid, "merge") : sample
+      attempt.evidence = { pid, caller, hint, observed, rows, holders: this.processHolders(pid, process, sample), skew }
+      if (skew) attempt.before = rows
+    }
+    probe.attempt = attempt
+    return attempt
   }
 
-  private sessionPairBefore(attempt: SessionAttempt): SessionPair | undefined {
+  private resolveInstance(attempt: SessionAttempt, owner?: string): EndpointRow | undefined {
+    const evidence = attempt.evidence
+    if (!evidence || (attempt.session && attempt.session !== evidence.caller)) return
+    const { rows, holders, observed, caller, hint } = evidence
+    if (evidence.skew) {
+      const hook = attempt.mode === "hook" ? (owner ?? rows.find((row) => !toolHolder(row))?.id) : undefined
+      const pair = skewPair(rows, attempt.live, observed, holders, hook, attempt)
+      if (pair) return attempt.mode === "hook" ? pair.hook : pair.tool
+      return
+    }
+    const row = rows[0]
+    if (rows.length !== 1 || !row?.process || !derivedKeys(row) || holders.some((id) => id !== row.id)) return
+    const known = rowSessions(row, attempt.live)
+    const supplied = attempt.harnessSession || evidence.eventSession
+    if (new Set([...known, attempt.harnessSession, evidence.eventSession].filter(Boolean)).size > 1) return
+    if (!row.process_key && !canonicalPid(row.process) && (!observed || !oldEnough(row, observed))) return
+    if (sameInstance(caller, hint, row.process, row.process_key, observed, !!supplied && known.has(supplied), this.processPlatform)) return row
+  }
+
+  private acceptedKey(row: EndpointRow, attempt: SessionAttempt | undefined, process: string | null, created = false): string | null {
+    const current = row.process === process ? row.process_key : null
+    const evidence = attempt?.evidence
+    if (!attempt || !evidence || !process || evidence.skew || !localAgent(row)) return current
+    const { caller, observed, hint, eventSession } = evidence
+    if (row.process && row.process !== caller && this.resolveInstance(attempt)?.id !== row.id) return current
+    const known = rowSessions(row, attempt.live)
+    if (new Set([...known, attempt.harnessSession, eventSession].filter(Boolean)).size > 1) return current
+    const supplied = attempt.harnessSession || eventSession
+    const near = !!supplied && known.has(supplied)
+    if (
+      row.process_key &&
+      row.process &&
+      sameInstance(caller, hint, row.process, row.process_key, observed, near, this.processPlatform) &&
+      (process === row.process || process === caller)
+    )
+      return row.process_key
+    if (!observed || (!created && !oldEnough(row, observed)) || !canonical(caller, hint, observed, near)) return current
+    return canonical(process, row.process_key, observed, near) ?? current
+  }
+
+  private sessionPairBefore(attempt: SessionAttempt, selected?: string): SessionPair | undefined {
     const pair = sessionPair(attempt.before, attempt.live, undefined, attempt)
-    return pair && this.sessionPlan(pair)?.compatible ? pair : undefined
+    if (pair && attempt.session && this.sessionPlan(pair)?.compatible) return pair
+    if (pair && pair.hook.id === selected && attempt.evidence?.skew) throw new RelayError("unauthorized", "the tool and hook sessions cannot be combined")
+    return
   }
 
   private reconcile(id: string, attempt: SessionAttempt, beforeMerge?: BeforeMerge): SessionMerge | undefined {
     const { mode, live, direct } = attempt
-    const rows = this.cohort(attempt.process, live)
+    const skew = attempt.evidence?.skew ? attempt.evidence : undefined
+    const rows = skew ? this.instanceRows(skew.pid, live).filter((row) => plausible(row.process, skew.observed)) : this.cohort(attempt.process, live)
     const current = rows.find((row) => row.id === id)
     if (!current || !sessionAgent(current)) return
     const incoming = mode !== "hook"
@@ -2702,12 +2907,13 @@ export class RelayCore {
     const pair = sessionPair(rows, live, incoming ? undefined : id, attempt)
     if (!pair) return
     const { tool, hook, key } = pair
+    if (skew && this.processHolders(skew.pid, attempt.process, skew.observed).some((other) => other !== hook.id && other !== tool.id)) return
     if (incoming && (direct ? direct.tool.id !== tool.id || direct.key !== key : id !== tool.id)) return
     if (this.sessionHolders(key).some((other) => other !== hook.id && other !== tool.id)) return
     const graph = this.sessionPlan(pair)
     if (!graph?.compatible) {
       // Only a live binding routes the next hook to its own endpoint.
-      if (id === tool.id && tool.session === key && !hook.session && !attempt.before.some((row) => row.id === id && row.session === key)) {
+      if (!skew && id === tool.id && tool.session === key && !hook.session && !attempt.before.some((row) => row.id === id && row.session === key)) {
         this.sql.all(`UPDATE endpoints SET session = CASE WHEN id = ? THEN ? END WHERE id IN (?, ?)`, hook.id, key, tool.id, hook.id)
       }
       return
@@ -2748,17 +2954,18 @@ export class RelayCore {
     this.objectives.transferSession(() => this.transferIdentity(hook, tool))
     this.sql.all(
       `UPDATE endpoints SET parent_ep = NULL, parent_addr = NULL, link_under = NULL, linked = NULL, tree = NULL, depth = 0,
-       process = NULL, surface = NULL, hook_seen = NULL, wake = NULL, waker_left = NULL, peek = NULL, connections = 0, wakers = 0 WHERE id = ?`,
+       process_key = NULL, process = NULL, surface = NULL, hook_seen = NULL, wake = NULL, waker_left = NULL, peek = NULL, connections = 0, wakers = 0 WHERE id = ?`,
       tool.id,
     )
     this.sql.all(
-      `UPDATE endpoints SET token_hash = ?, surface = ?, session = ?, session_key = ?, wake = ?, waker_left = ?, connections = ?, wakers = ?,
+      `UPDATE endpoints SET token_hash = ?, surface = ?, session = ?, session_key = ?, process_key = ?, wake = ?, waker_left = ?, connections = ?, wakers = ?,
        rules = COALESCE(rules, ?), title = COALESCE(title, ?), title_auto = CASE WHEN title IS NULL THEN ? ELSE title_auto END, peek = COALESCE(peek, ?),
        status_note = CASE WHEN status_state IS NULL THEN ? ELSE status_note END, status_state = COALESCE(status_state, ?) WHERE id = ?`,
       mode === "claim" ? token : tool.token_hash,
       mode === "claim" ? surface : tool.surface,
       key,
       key,
+      skew?.observed?.key ?? hook.process_key ?? tool.process_key,
       tool.wake,
       tool.waker_left,
       tool.connections + (direct ? 1 : 0),
@@ -3081,10 +3288,15 @@ export class RelayCore {
     }
   }
 
-  resume(token: string, hints: { session?: unknown; process?: unknown; harness_session?: unknown; cwd?: unknown } = {}, probe?: SessionProbe): EndpointView {
+  resume(
+    token: string,
+    hints: { session?: unknown; process?: unknown; process_key?: unknown; harness_session?: unknown; cwd?: unknown } = {},
+    probe?: SessionProbe,
+  ): EndpointView {
     return this.tx(() => {
       const row = typeof token === "string" ? one<EndpointRow>(this.sql, `SELECT * FROM endpoints WHERE token_hash = ?`, this.hash(token)) : undefined
       if (!row || row.handle.startsWith(GONE_PREFIX) || row.handle.startsWith("gone:")) throw new RelayError("unauthorized", "unknown resume token")
+      this.checkProcessHint(hints.process, hints.process_key)
       if (localAgent(row)) {
         const session = cleanText(hints.session, "session", 128)
         const process = cleanText(hints.process, "process", 128)
@@ -3095,13 +3307,32 @@ export class RelayCore {
           throw new RelayError("invalid_params", "harness_session is a harness's session id: letters, digits, . _ : -")
         const leaked = [session, harnessSession, cwd].map((v) => (v ? findSecret(v) : null)).find(Boolean)
         if (leaked) throw new RelayError("secret_refused", `the claim looks like it carries a credential (${leaked})`)
-        if ((!process || !row.process || process === row.process) && !subSession(row) && !session?.startsWith("sub:")) {
-          if (probe && row.harness === "claude-code") this.beginSession(probe, "resume", row.process, session, harnessSession)
-          const key = session ?? row.session_key
-          if (row.session === null && key && !this.sessionHolders(key).some((id) => id !== row.id)) {
-            const hook = hookForTransfer(probe?.attempt, row.id, key)
-            this.clearOtherBindings("session_key", key, row.harness, row.id, hook?.id)
-            this.sql.all(`UPDATE endpoints SET session = ?, session_key = ? WHERE id = ?`, key, key, row.id)
+        if (!subSession(row) && !session?.startsWith("sub:")) {
+          const attempt =
+            probe && row.harness === "claude-code"
+              ? this.beginSession(
+                  probe,
+                  "resume",
+                  row.process,
+                  session,
+                  harnessSession,
+                  typeof hints.process_key === "string" ? hints.process_key : null,
+                  process ?? row.process ?? "",
+                )
+              : undefined
+          const different = !!process && !!row.process && process !== row.process
+          if (different && (!attempt || this.resolveInstance(attempt)?.id !== row.id)) {
+            if (probe) delete probe.attempt
+          } else {
+            const key = (different && session === process ? row.process : session) ?? row.session_key
+            const occupied = key === row.process && attempt?.evidence?.holders.some((id) => id !== row.id)
+            if (row.session === null && key && !occupied && !this.sessionHolders(key).some((id) => id !== row.id)) {
+              const hook = hookForTransfer(probe?.attempt, row.id, key)
+              this.clearOtherBindings("session_key", key, row.harness, row.id, hook?.id)
+              this.sql.all(`UPDATE endpoints SET session = ?, session_key = ? WHERE id = ?`, key, key, row.id)
+            }
+            const accepted = this.acceptedKey(row, attempt, row.process)
+            if (accepted && !row.process_key) this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, row.id)
           }
         }
       }
@@ -3206,6 +3437,8 @@ export class RelayCore {
     const notes = new Map<string, Pick<EndpointView, "wake_note" | "wake_on">>()
     const byProcess = new Map<string, EndpointRow[]>()
     const holders = new Map<string, string[]>()
+    const byPid = new Map<number, EndpointRow[]>()
+    const heldByPid = new Map<number, EndpointRow[]>()
     const tools = new Set<string>()
     const hooks: EndpointRow[] = []
     for (const row of this.listed()) {
@@ -3213,8 +3446,20 @@ export class RelayCore {
         const ids = holders.get(row.session) ?? []
         ids.push(row.id)
         holders.set(row.session, ids)
+        const pid = processPid(row.session)
+        if (pid && localAgent(row)) {
+          const group = heldByPid.get(pid) ?? []
+          group.push(row)
+          heldByPid.set(pid, group)
+        }
       }
       if (!candidate(row)) continue
+      const pid = processPid(row.process)
+      if (pid) {
+        const group = byPid.get(pid) ?? []
+        group.push(row)
+        byPid.set(pid, group)
+      }
       if (row.process && PROCESS_KEY.test(row.process)) {
         const rows = byProcess.get(row.process) ?? []
         rows.push(row)
@@ -3230,12 +3475,22 @@ export class RelayCore {
       const key = hook.session ?? hook.session_key
       if (!key) continue
       const rows = byProcess.get(hook.process ?? "") ?? []
+      let pair: SessionPair | undefined
       if (rows.length <= 1) {
-        if (!tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id)) notes.set(hook.id, { wake_note: "no_tool_surface" })
-        continue
-      }
-      if (rows.length !== 2) continue
-      const pair = sessionPair(rows, live)
+        const pid = processPid(hook.process)
+        const others = pid && byPid.get(pid)
+        const occupied = pid ? (heldByPid.get(pid) ?? []) : []
+        if (pid && others && others.length > 1) {
+          const observed = this.observeProcess?.(pid, "match")
+          const possible = others.filter((row) => plausible(row.process, observed))
+          const outside = occupied.filter((row) => plausible(row.session, observed)).map((row) => row.id)
+          pair = skewPair(possible, live, observed, outside)
+        } else {
+          if (!tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id) && !occupied.some((row) => row.id !== hook.id))
+            notes.set(hook.id, { wake_note: "no_tool_surface" })
+          continue
+        }
+      } else if (rows.length === 2) pair = sessionPair(rows, live)
       if (!pair || pair.hook.id !== hook.id || holders.get(key)?.some((id) => id !== hook.id && id !== pair.tool.id)) continue
       const tool = pair.tool
       if (!tool.connections || !tool.wakers || !wakeOf(tool)) continue
@@ -3942,7 +4197,11 @@ export class RelayCore {
       row.id,
     )
     this.sql.all(`DELETE FROM aliases WHERE endpoint = ?`, held.id)
-    this.sql.all(`UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL, token_hash = NULL WHERE id = ?`, `${GONE_PREFIX}${held.id}`, held.id)
+    this.sql.all(
+      `UPDATE endpoints SET handle = ?, process_key = NULL, session = NULL, session_key = NULL, token_hash = NULL WHERE id = ?`,
+      `${GONE_PREFIX}${held.id}`,
+      held.id,
+    )
     this.placementChanged(held.id, row.id)
     this.objRelease(held.id)
     this.wakeDone(held.id, "retired")
@@ -3969,7 +4228,7 @@ export class RelayCore {
         throw new RelayError("scope_refused", `spawned by ${parent ? this.address(parent) : "another agent"}; a spawned worker stays joined while it runs`)
       }
       this.sql.all(
-        `UPDATE endpoints SET session = NULL, session_key = NULL, token_hash = NULL, hook_seen = NULL, hook_ended = ?, wake = NULL, hold_ref = NULL WHERE id = ?`,
+        `UPDATE endpoints SET process_key = NULL, session = NULL, session_key = NULL, token_hash = NULL, hook_seen = NULL, hook_ended = ?, wake = NULL, hold_ref = NULL WHERE id = ?`,
         this.now(),
         target.id,
       )
@@ -5261,8 +5520,15 @@ export class RelayCore {
     const pid = Number(match?.[1])
     if (!pid) return true
     if (!this.alive(pid)) return false
-    const started = match![2] === undefined ? undefined : this.startOf?.(pid, match![2])
-    return started === undefined || started === match![2]
+    const suffix = match![2]
+    if (suffix === undefined) return true
+    if (!canonicalPid(key)) {
+      const started = this.startOf?.(pid, suffix)
+      if (started === undefined || started === suffix) return true
+      if (!this.observeProcess || !processPid(key)) return false
+    }
+    const observed = this.observeProcess?.(pid, "liveness")
+    return !observed || !!canonical(key, null, observed)
   }
 
   /**
@@ -5410,7 +5676,8 @@ export class RelayCore {
     if (sameHarness(row.process, options.process)) return true
     const pid = Number(/^pid:(\d+)/.exec(row.process)?.[1])
     if (!pid || this.alive(pid)) return false
-    this.sql.all(`UPDATE endpoints SET process = ? WHERE id = ? AND process = ?`, options.process, row.id, row.process)
+    this.sql.all(`UPDATE endpoints SET process_key = NULL, process = ? WHERE id = ? AND process = ?`, options.process, row.id, row.process)
+    row.process_key = null
     row.process = options.process
     return true
   }
@@ -5909,7 +6176,15 @@ export class RelayCore {
   event(
     endpoint: string,
     params: { kind?: unknown; tool?: unknown; summary?: unknown; agent?: unknown; session_id?: unknown; transcript_path?: unknown },
-    options: { transient?: boolean; process?: string; probe?: SessionProbe } = {},
+    options: {
+      transient?: boolean
+      process?: string
+      caller?: string
+      callerSession?: string
+      processKey?: string
+      harnessSession?: string
+      probe?: SessionProbe
+    } = {},
   ): ActivityRow {
     if (typeof params.kind !== "string" || !ACTIVITY_KINDS.includes(params.kind as ActivityKind)) {
       throw new RelayError("invalid_params", `kind must be one of ${ACTIVITY_KINDS.join(", ")}`)
@@ -5929,17 +6204,32 @@ export class RelayCore {
       agent ? redactSecrets(agent) : null,
     )!
     this.sql.all(`DELETE FROM activity WHERE id <= ?`, row.id - LIMITS.activityKeep)
-    const own = this.holds(this.mustEndpoint(endpoint), options)
-    if (own && !agent && options.transient && options.probe && params.kind !== "session_end") {
-      const current = this.mustEndpoint(endpoint)
-      if (current.harness === "claude-code" && current.process === options.process)
-        this.beginSession(
-          options.probe,
-          "hook",
-          current.process,
-          current.session,
-          typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id) ? params.session_id : null,
-        )
+    const current = this.mustEndpoint(endpoint)
+    const caller = options.caller ?? options.process
+    const holding = current.process === options.process
+    const admitted = caller !== options.process
+    let own = (!admitted || holding) && this.holds(current, options)
+    if (own && holding && !agent && options.transient && options.probe && current.harness === "claude-code") {
+      const eventSession = typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id) ? params.session_id : null
+      const attempt = this.beginSession(
+        options.probe,
+        "hook",
+        current.process,
+        current.session,
+        options.harnessSession ?? eventSession,
+        options.processKey,
+        caller,
+      )
+      if (attempt?.evidence) {
+        attempt.evidence.eventSession = eventSession
+        if (admitted || attempt.evidence.skew) attempt.session = options.callerSession ?? (current.session ? (caller ?? null) : null)
+      }
+      if (admitted && (!attempt || this.resolveInstance(attempt, endpoint)?.id !== endpoint)) own = false
+      if (!own || params.kind === "session_end") delete options.probe.attempt
+      else {
+        const accepted = this.acceptedKey(current, attempt, current.process)
+        if (accepted && !current.process_key) this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, current.id)
+      }
     }
     if (own && !agent && params.kind === "tool") {
       this.settle(endpoint)
@@ -6074,14 +6364,17 @@ export class RelayCore {
     const now = this.now()
     this.endExited(now)
     this.settleOffline(now)
-    return this.pass(
-      () =>
-        new Map(
-          this.sql
-            .all<EndpointRow>(`SELECT * FROM endpoints WHERE session = ? OR handle = ? OR process = ?`, key("session"), alias?.handle ?? handle, key("process"))
-            .map((row) => [row.id, this.view(row)]),
-        ),
-    )
+    const pid = fields.harness === "claude-code" && !fields.exact && !fields.subagent ? processPid(key("process")) : undefined
+    return this.pass(() => {
+      const rows = this.sql.all<EndpointRow>(
+        `SELECT * FROM endpoints WHERE session = ? OR handle = ? OR process = ?`,
+        key("session"),
+        alias?.handle ?? handle,
+        key("process"),
+      )
+      if (pid) rows.push(...this.processRows(pid))
+      return new Map(rows.map((row) => [row.id, this.view(row)]))
+    })
   }
 
   /** an endpoint's public address by id, for notifications */
@@ -9146,7 +9439,7 @@ export class RelayCore {
 
   private retireStale(id: string): void {
     this.sql.all(`DELETE FROM aliases WHERE endpoint = ?`, id)
-    this.sql.all(`UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL WHERE id = ?`, `${GONE_PREFIX}${id}`, id)
+    this.sql.all(`UPDATE endpoints SET handle = ?, process_key = NULL, session = NULL, session_key = NULL WHERE id = ?`, `${GONE_PREFIX}${id}`, id)
     this.objIdentityChanged([id])
     this.objRelease(id)
     this.dropPeek(id)
@@ -10715,7 +11008,62 @@ function hookForTransfer(attempt: SessionAttempt | undefined, id: string, key: s
   return hooks.length === 1 ? hooks[0] : undefined
 }
 
+function plausible(key: string | null, observed?: ProcessObservation): boolean {
+  return !!key && (observed ? !!canonical(key, null, observed, true) : !!processPid(key))
+}
+
+function oldEnough(row: EndpointRow, observed: ProcessObservation): boolean {
+  return Number.isSafeInteger(row.created_at) && row.created_at >= 1000 * observed.seconds
+}
+
+function derivedKeys(row: EndpointRow): boolean {
+  return (!row.session || row.session === row.process) && (!row.session_key || row.session_key === row.process)
+}
+
+function rowSessions(row: EndpointRow, live: Map<string, SessionPresence>): Set<string> {
+  const values = new Set(live.get(row.id)?.sessions ?? [])
+  if (row.surface) values.add(row.surface)
+  if (row.harness_session) values.add(row.harness_session)
+  return values
+}
+
+function skewPair(
+  rows: EndpointRow[],
+  live: Map<string, SessionPresence>,
+  observed: ProcessObservation | undefined,
+  holders: string[],
+  owner?: string,
+  attempt?: SessionAttempt,
+): SessionPair | undefined {
+  if (!observed || rows.length !== 2) return
+  const tool = rows.find(toolHolder)
+  const hook = rows.find((row) => !toolHolder(row))
+  if (!tool || !hook || tool.process === hook.process || hook.wakers || wakeOf(hook)) return
+  if (owner !== undefined ? owner !== hook.id : hook.hook_seen === null) return
+  const key = hook.session ?? hook.session_key
+  const session = hook.harness_session
+  if (!key || !session || !HARNESS_SESSION.test(session)) return
+  const evidence = attempt?.evidence
+  if (attempt && (!evidence || (attempt.session && attempt.session !== evidence.caller) || !canonical(evidence.caller, evidence.hint, observed, true))) return
+  if ((attempt?.harnessSession && attempt.harnessSession !== session) || (evidence?.eventSession && evidence.eventSession !== session)) return
+  if (holders.some((id) => id !== tool.id && id !== hook.id)) return
+  if (evidence && evidence.rows.length !== 2) return
+  for (const row of rows) {
+    const prior = evidence ? evidence.rows.find((old) => old.id === row.id) : row
+    if (!prior || prior.process !== row.process || toolHolder(prior) !== toolHolder(row) || live.get(row.id)?.draining) return
+    if (row.id === hook.id && (prior.wakers || wakeOf(prior) || (prior.session ?? prior.session_key) !== key)) return
+    for (const side of [prior, row]) {
+      if (!candidate(side) || !side.process || !derivedKeys(side) || !oldEnough(side, observed)) return
+      if (side.harness_session !== session || [...rowSessions(side, live)].some((value) => value !== session)) return
+      if (!canonical(side.process, side.process_key, observed, true)) return
+    }
+  }
+  return { tool, hook, key }
+}
+
 function sessionPair(rows: EndpointRow[], live: Map<string, SessionPresence>, owner?: string, attempt?: SessionAttempt): SessionPair | undefined {
+  const evidence = attempt?.evidence
+  if (evidence?.skew) return skewPair(rows, live, evidence.observed, evidence.holders, owner, attempt)
   const cohort = rows.filter(candidate)
   if (cohort.length !== 2) return
   const tool = cohort.find(toolHolder)

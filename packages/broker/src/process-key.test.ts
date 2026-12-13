@@ -1,0 +1,83 @@
+import { expect, test } from "bun:test"
+import { canonical, type ProcessObservation } from "@scp-dev/core"
+import { linuxObservation, parseLinuxStart, parseMacStarts, ProcessReader, readProcessKey } from "./process-key"
+
+const boot = "00000000-0000-0000-0000-000000000001"
+const stat = (state: string, ticks: string) => `42 (a ) very odd (name)) ${state} ${"0 ".repeat(18)}${ticks} 99 0\n`
+const start = { pid: 42, key: "pid:42:u1704067200", seconds: 1704067200 }
+
+test("Linux keeps ticks lossless, validates the PID and reads after the last parenthesis", () => {
+  const value = parseLinuxStart(42, boot, stat("S", "36"))!
+  expect(value).toEqual({ key: "pid:42:b0000000000000000000000001-10", ticks: 36n })
+  expect(linuxObservation(42, value, "btime 1704067199\n", 32n)?.seconds).toBe(start.seconds)
+  expect(linuxObservation(42, value, "btime 0\n", 0n)).toBeUndefined()
+  expect(linuxObservation(42, value, "btime ?", 100n)).toBeUndefined()
+  expect(parseLinuxStart(42, boot, stat("R", "18446744073709551615"))?.ticks).toBe(18446744073709551615n)
+  expect(parseLinuxStart(42, boot, stat("R", "18446744073709551616"))).toBeUndefined()
+  expect(parseLinuxStart(42, boot, stat("Z", "36"))).toBeUndefined()
+  expect(parseLinuxStart(42, boot, stat("X", "36"))).toBeUndefined()
+  expect(parseLinuxStart(42, boot, "42 (short) S 1 1 1")).toBeUndefined()
+  expect(parseLinuxStart(43, boot, stat("S", "36"))).toBeUndefined()
+  expect(parseLinuxStart(42, boot.replace("-", ""), stat("S", "36"))).toBeUndefined()
+  expect(parseLinuxStart(42, boot.replace("1", "2"), stat("S", "36"))?.key).not.toBe(value.key)
+})
+
+test("macOS UTC records are keyed by PID, with absent, zombie, duplicate and incomplete records omitted", () => {
+  const line = "   42 Ss+  Mon Jan  1 00:00:00 2024    \n"
+  expect(parseMacStarts(line, [42]).get(42)).toEqual(start)
+  for (const bad of [line + line, line.trim(), line.replace("Ss+", "Z"), line.replace("42", "41"), line.replace("Mon", "Sun"), ""]) {
+    expect(parseMacStarts(bad, [42]).size).toBe(0)
+  }
+})
+
+test("macOS coalesces concurrent reads, batches, checks presence and refreshes at 60 seconds or before merge", async () => {
+  let now = 0
+  let alive = true
+  const calls: number[][] = []
+  const reader = new ProcessReader(
+    "darwin",
+    async (pids) => {
+      calls.push(pids)
+      return new Map([[42, start]])
+    },
+    () => alive,
+    () => now,
+  )
+  const [a, b] = await Promise.all([reader.sample([42, 43]), reader.sample([42])])
+  expect(a.get(42)).toEqual(start)
+  expect(a.get(43)).toBeUndefined()
+  expect(b.get(42)).toEqual(start)
+  expect(calls).toEqual([[42, 43]])
+  now = 59_999
+  for (let i = 0; i < 10; i++) expect((await reader.sample([42])).get(42)).toEqual(start)
+  expect(reader.liveness(42)).toEqual(start)
+  expect(calls).toHaveLength(1)
+  now++
+  await reader.sample([42])
+  await reader.sample([42], true)
+  alive = false
+  await reader.sample([42])
+  expect(calls).toEqual([[42, 43], [42], [42], [42]])
+})
+
+test("macOS a shorter deadline cannot wait out another request", async () => {
+  const gate = Promise.withResolvers<Map<number, ProcessObservation>>()
+  const reader = new ProcessReader("darwin", () => gate.promise)
+  const first = reader.sample([42])
+  expect((await reader.sample([42], false, Date.now() + 10)).size).toBe(0)
+  gate.resolve(new Map([[42, start]]))
+  expect((await first).get(42)).toEqual(start)
+  const unavailable = new ProcessReader("darwin", async () => {
+    throw new Error("unreadable")
+  })
+  expect((await unavailable.sample([42])).size).toBe(0)
+})
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("the client and broker agree on this process", async () => {
+  const key = readProcessKey(process.pid)
+  expect(key).toBeString()
+  const observed = (await new ProcessReader().sample([process.pid])).get(process.pid)
+  expect(canonical(key!, null, observed)).toBe(key)
+  expect(readProcessKey(0)).toBeUndefined()
+  expect(readProcessKey(process.pid, 0)).toBeUndefined()
+})

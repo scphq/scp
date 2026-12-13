@@ -134,3 +134,36 @@ test("server hooks use supplied process starts and confine file access", async (
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test("only the direct hook contributes a process hint, keeping the legacy literal and RPC frame", async () => {
+  const { runHook } = await import("./hooks")
+  const { Readable } = await import("node:stream")
+  const payload = { hook_event_name: "PostToolUse", tool_name: "Read", session_id: "one" }
+  const start = "Mon-Jan-1-01:00:00-2024"
+  const input = { ...params(), args: ["claude", "--no-inject"], payload, procs: [{ pid: 30, ppid: 1, start, args: "claude", comm: "claude" }] }
+  const hellos: object[] = []
+  const client = {
+    hello: async (params: object) => {
+      hellos.push(params)
+      return {}
+    },
+    request: async () => ({}),
+    close: () => {},
+  } as unknown as RelayClient
+  for (const direct of [true, false]) {
+    await runHook(input.args, {
+      env: input.env,
+      cwd: "/tmp",
+      stdin: Readable.from([JSON.stringify(payload)]),
+      connect: async () => client,
+      ...procOptions(input),
+      ...(direct ? { readProcessKey: (pid: number) => `pid:${pid}:u1704067200` } : {}),
+    })
+  }
+  expect(hellos).toHaveLength(2)
+  const process = `pid:30:${start}`
+  expect(hellos[0]).toMatchObject({ transient: true, claim: { process, session: process, process_key: "pid:30:u1704067200" } })
+  expect(hellos[1]).toMatchObject({ transient: true, claim: { process, session: process } })
+  expect(hellos[1]).not.toHaveProperty("claim.process_key")
+  expect(JSON.stringify(input)).not.toContain("process_key")
+})
