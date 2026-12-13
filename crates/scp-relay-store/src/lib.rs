@@ -137,6 +137,9 @@ pub struct Machine {
     pub token_id: String,
     pub actor_id: String,
     pub user_id: String,
+    /// Stable across reconnects, absent on machines bound by older relays.
+    #[serde(default)]
+    pub binding: Option<String>,
     pub kind: String,
     pub created_at: i64,
     pub last_seen: Option<i64>,
@@ -290,6 +293,8 @@ pub struct HubWrite {
     /// Machines this credential may bind: each must be unbound or bound to it, else
     /// the write is a Conflict and changes nothing.
     pub own_machines: Vec<(String, String)>,
+    /// Machine binding ids a write must still see, even if a name and credential were reused.
+    pub require_bindings: Vec<(String, Option<String>)>,
     /// Endpoints, by id, that must still sit on this machine under this handle, else
     /// the write is a Conflict and changes nothing.
     pub require_endpoints: Vec<(String, String, String)>,

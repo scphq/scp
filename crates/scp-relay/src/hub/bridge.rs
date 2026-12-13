@@ -10,6 +10,7 @@ impl AccountHub {
         p: &Value,
     ) -> Result<Value> {
         match method {
+            "obj_chat_sync" if c.chat_sync => self.obj_chat_sync(c, p).await,
             "mirror" => {
                 self.mirrored_full = false;
                 let result = self.mirror(c, p).await;

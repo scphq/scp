@@ -163,6 +163,8 @@ struct Connection {
     socket: Option<SocketHandle>,
     role: String,
     machine: String,
+    binding: Option<String>,
+    chat_sync: bool,
     endpoint: String,
     watching: bool,
     subscribed: bool,

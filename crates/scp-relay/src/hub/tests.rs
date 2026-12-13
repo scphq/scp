@@ -615,6 +615,54 @@ async fn null_incarnation_keeps_caps_and_a_new_holder_discards_delivery_rows() {
 }
 
 #[tokio::test]
+async fn a_stale_hello_cannot_restore_a_replaced_binding() {
+    let (hub, g) = fixture().await;
+    let (local, _, _rx) = bridge(&hub, &g, "desk").await;
+    let machines = hub.store.machines(&g.user_id).await.unwrap();
+    let mut next = Connection {
+        machine: "desk".into(),
+        ..Connection::default()
+    };
+    let mut stale = HubWrite::default();
+    next.stage_machine(&mut stale, &g, Some(&machines[0]), "bridge");
+    let other = Grant {
+        actor_id: "another".into(),
+        ..g.clone()
+    };
+    let (_, _, _back) = bridge(&hub, &other, "desk").await;
+    let current = hub.store.machines(&g.user_id).await.unwrap();
+    assert_ne!(current[0].binding, next.binding);
+    let error = local.lock().await.write_rows(stale).await.unwrap_err();
+    assert_eq!(error.code, "unauthorized");
+    assert_eq!(hub.store.machines(&g.user_id).await.unwrap(), current);
+}
+
+#[tokio::test]
+async fn a_stale_disconnect_cannot_take_a_rebound_bridge_offline() {
+    let (hub, g) = fixture().await;
+    let (old, id, _rx) = bridge(&hub, &g, "desk").await;
+    let other = Grant {
+        actor_id: "another".into(),
+        ..g.clone()
+    };
+    let relay = Hub::new(hub.store.clone(), crate::http::Limits::default());
+    let (local, back, _new_rx) = bridge(&relay, &other, "desk").await;
+    let mirror = json!({"full":true,"endpoints":[view("impl")]});
+    let result = relay
+        .call(&local, &back, request(2, "mirror", mirror), false)
+        .await;
+    assert!(result.get("error").is_none(), "{result}");
+    let current = hub.store.machines(&g.user_id).await.unwrap();
+    let previous = old.lock().await.connections[&id].binding.clone();
+    assert_ne!(current[0].binding, previous);
+    old.lock().await.closed(&id, false).await;
+    assert_eq!(hub.store.machines(&g.user_id).await.unwrap(), current);
+    let rows = local.lock().await.endpoints().await.unwrap();
+    let agent = rows.iter().find(|e| e.handle == "impl").unwrap();
+    assert_eq!(fields(agent)["presence"], "online");
+}
+
+#[tokio::test]
 async fn idle_purge_preserves_tombstones() {
     let (hub, g) = fixture().await;
     let (account, id, _) = bridge(&hub, &g, "host").await;
@@ -915,6 +963,7 @@ async fn maintenance_sweeps_an_account_no_one_touched_since_a_restart() {
             &g.user_id,
             scp_relay_store::Machine {
                 name: "idle".into(),
+                binding: None,
                 token_id: g.token_id.clone(),
                 actor_id: g.actor_id.clone(),
                 user_id: g.user_id.clone(),

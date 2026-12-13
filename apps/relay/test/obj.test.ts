@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterAll, beforeAll, describe, expect, mock, setDefaultTimeout, test } from "bun:test";
+import { type HubConn, RelayHub } from "@scp-dev/hub";
 import { join } from "node:path";
 import { Browser, type Relay, startRelay } from "./harness";
 
@@ -234,4 +236,65 @@ describe("the objectives assets binding", () => {
     expect(root.status).toBe(303);
     expect((await withAssets.fetch("/orgs")).status).toBe(303);
   });
+});
+
+test("the hosted hub restores chat sync only from a negotiated bridge attachment", async () => {
+  mock.module("cloudflare:workers", () => ({
+    DurableObject: class {
+      constructor(
+        public ctx: DurableObjectState,
+        public env: unknown,
+      ) {}
+    },
+  }));
+  const path = "../src/hub/object";
+  const { OrgHub } = (await import(path)) as {
+    OrgHub: new (ctx: unknown, env: unknown) => { webSocketMessage(ws: unknown, message: string): Promise<void> };
+  };
+  const db = new Database(":memory:");
+  let attachment: HubConn = RelayHub.connection({
+    tokenId: "tok",
+    actorId: "ana",
+    userId: "user",
+    expiresAt: Date.now() + 60_000,
+    scoped: false,
+    role: "owner",
+  });
+  const call = async (method: string, params: object) => {
+    let reply = "";
+    const ws = {
+      deserializeAttachment: () => structuredClone(attachment),
+      serializeAttachment: (conn: HubConn) => {
+        attachment = structuredClone(conn);
+      },
+      send: (text: string) => {
+        reply = text;
+      },
+    };
+    const ctx = {
+      storage: {
+        get: (key: string) => (key === "hub:org" ? "ada" : false),
+        getAlarm: () => 0,
+        sql: { exec: (q: string, ...args: (string | number | null)[]) => ({ toArray: () => db.query(q).all(...args) }) },
+        transactionSync: (fn: () => unknown) => db.transaction(fn)(),
+      },
+      getTags: () => ["hub"],
+      getWebSockets: (tag: string) => (tag === "hub" ? [ws] : []),
+    };
+    const hub = new OrgHub(ctx, {});
+    await hub.webSocketMessage(ws, JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+    return JSON.parse(reply);
+  };
+  const hello = await call("hello", { protocol: "scp/1", machine: "desk", bridge: true, objectives: true, chat_sync: true });
+  const params = { chats: [{ chat: "chat_abcdef", endpoint: "chat-abcdef" }] };
+  expect(hello.result.chat_sync).toBe(true);
+  expect(await call("obj_chat_sync", params)).toMatchObject({ result: { states: ["unknown"] } });
+  const negotiated = attachment;
+  attachment = { ...negotiated };
+  delete attachment.grantBinding;
+  expect(await call("obj_chat_sync", params)).toMatchObject({ error: { data: { code: "method_not_found" } } });
+  attachment = { ...negotiated };
+  delete attachment.chatSync;
+  expect(await call("obj_chat_sync", params)).toMatchObject({ error: { data: { code: "method_not_found" } } });
+  db.close();
 });

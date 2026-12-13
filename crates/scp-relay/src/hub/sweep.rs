@@ -151,6 +151,13 @@ impl AccountHub {
                     .saturating_mul(1000)
                     .min(i64::MAX as u64) as i64
             {
+                if let Some(home) = &self.obj {
+                    home.engine
+                        .sql()
+                        .all("DELETE FROM hub_chat_binding", &[])
+                        .await
+                        .map_err(super::obj::relay_error)?;
+                }
                 self.store
                     .hub_write(
                         &self.account_id,

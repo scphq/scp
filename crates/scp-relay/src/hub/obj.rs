@@ -4,11 +4,13 @@
 use super::obj_host::{Outbox, Queued, RelayHost};
 use super::*;
 use scp_core::protocol::{ErrorCode, LIMITS, RelayError};
-use scp_objectives::engine::{AskSent, ObjSql, Objectives};
+use scp_objectives::engine::{AskSent, ObjChatLaunch, ObjSql, Objectives, SqlValue, sql};
+use scp_objectives::sql_args;
 use scp_objectives::store::{PostgresObjStore, SqliteObjStore};
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use scp_relay_store::{Delivery, Machine, Message as StoredMessage, NewDelivery, PairEvent};
 use std::path::PathBuf;
+use validation::pattern;
 
 /// Where each account's objectives live: beside the relay's own database, one store per account, since an engine keeps one home.
 #[derive(Clone, Debug)]
@@ -221,6 +223,134 @@ pub(super) struct ObjHome {
     pub host: Arc<RelayHost>,
 }
 
+const CHAT_STOP_MS: i64 = 86_400_000;
+
+impl Connection {
+    fn chat_binding(&self, machines: &[Machine]) -> Option<&str> {
+        let binding = self.binding.as_deref()?;
+        let grant = self.grant.as_ref()?;
+        if grant.expires_at <= crate::now_ms() {
+            return None;
+        }
+        machines
+            .iter()
+            .any(|m| {
+                m.name == self.machine
+                    && m.kind == "bridge"
+                    && m.token_id == grant.token_id
+                    && m.actor_id == grant.actor_id
+                    && m.user_id == grant.user_id
+                    && m.binding.as_deref() == Some(binding)
+            })
+            .then_some(binding)
+    }
+}
+
+impl ObjHome {
+    /// One committed read, independent of the launcher's endpoint and the chat's message retention.
+    pub(super) async fn chat_states(
+        &self,
+        machine: &str,
+        binding: &str,
+        requested: &HashMap<&str, (usize, &str)>,
+        now: i64,
+    ) -> std::result::Result<Value, RelayError> {
+        let ids: Vec<_> = requested.keys().copied().collect();
+        let rows = self
+            .engine
+            .sql()
+            .all(
+                "SELECT c.id, c.endpoint, c.state, c.ended_at FROM obj_chats c
+                 JOIN hub_chat_binding b ON b.chat = c.id
+                 WHERE c.machine = ? AND b.binding = ?
+                 AND c.id IN (SELECT value FROM json_each(?))",
+                &[machine.into(), binding.into(), SqlValue::json_list(&ids)],
+            )
+            .await?;
+        let mut states = vec!["unknown"; requested.len()];
+        for row in rows {
+            let id = row.str("id")?;
+            let Some(&(index, endpoint)) = requested.get(id.as_str()) else {
+                continue;
+            };
+            if row.str("endpoint")? != endpoint {
+                continue;
+            }
+            states[index] = match (row.str("state")?.as_str(), row.opt_int("ended_at")?) {
+                ("starting", None) => "starting",
+                ("ready", None) => "ready",
+                ("ended" | "failed", Some(at)) if at > now - CHAT_STOP_MS => "stop",
+                _ => "unknown",
+            };
+        }
+        Ok(json!({"states":states}))
+    }
+
+    /// A replay can reuse the original pin but cannot move it to a new binding.
+    async fn chat_launch(
+        &self,
+        chat: &ObjChatLaunch,
+        machine: &str,
+        binding: &str,
+        sync: bool,
+    ) -> std::result::Result<bool, RelayError> {
+        let db = self.engine.sql();
+        if sync {
+            db.all(
+                "INSERT INTO hub_chat_binding (chat, binding)
+                 SELECT id, ? FROM obj_chats WHERE id = ? AND machine = ? AND source = ?
+                 AND endpoint = ? AND state = 'starting'
+                 AND NOT EXISTS (SELECT 1 FROM hub_chat_binding WHERE chat = obj_chats.id)
+                 ON CONFLICT(chat) DO NOTHING",
+                &sql_args![binding, &chat.chat, machine, &chat.source, &chat.endpoint],
+            )
+            .await?;
+        }
+        let row = sql::one(
+            db,
+            "SELECT c.state, b.binding FROM obj_chats c
+             LEFT JOIN hub_chat_binding b ON b.chat = c.id
+             WHERE c.id = ? AND c.machine = ? AND c.source = ? AND c.endpoint = ?",
+            &sql_args![&chat.chat, machine, &chat.source, &chat.endpoint],
+        )
+        .await?;
+        let Some(row) = row else {
+            return Err(RelayError::new(
+                ErrorCode::Unavailable,
+                "chat source changed",
+            ));
+        };
+        if row.str("state")? != "starting" {
+            return Ok(false);
+        }
+        let pin = row.opt_str("binding")?;
+        if pin.as_deref().map_or(sync, |p| p != binding) {
+            return Err(RelayError::new(
+                ErrorCode::Unavailable,
+                "chat binding changed",
+            ));
+        }
+        Ok(true)
+    }
+
+    async fn chat_end_matches(&self, chat: &str, binding: &str) -> bool {
+        match sql::one(
+            self.engine.sql(),
+            "SELECT binding FROM hub_chat_binding WHERE chat = ?",
+            &sql_args![chat],
+        )
+        .await
+        {
+            Ok(Some(row)) => row.str("binding").is_ok_and(|pin| pin == binding),
+            Ok(None) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "objectives chat end binding unavailable");
+                false
+            }
+        }
+    }
+}
+
 /// A wait an `obj_ask` or `obj_chat_messages` asked for, run with the account released.
 pub(super) struct ObjWait {
     engine: Arc<Objectives>,
@@ -415,6 +545,7 @@ pub(super) fn wait_ms(wait: Option<&Value>, max_s: u64) -> u64 {
 const NOT_OVER_HTTP: &[&str] = &[
     "obj_forward",
     "obj_watch",
+    "obj_chat_sync",
     "obj_chat_state",
     "obj_chat_reply",
     "obj_grant_map",
@@ -493,6 +624,11 @@ impl AccountHub {
             ),
             "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 .to_owned(),
+            "CREATE TABLE IF NOT EXISTS hub_chat_binding (
+                chat TEXT PRIMARY KEY,
+                binding TEXT NOT NULL
+            )"
+            .to_owned(),
             format!(
                 "CREATE TABLE IF NOT EXISTS obj_host_outbox (id {serial}, kind TEXT NOT NULL, payload TEXT NOT NULL)"
             ),
@@ -553,6 +689,38 @@ impl AccountHub {
         )
     }
 
+    pub(super) async fn obj_chat_sync(&mut self, c: &Connection, p: &Value) -> Result<Value> {
+        let chats = p["chats"]
+            .as_array()
+            .filter(|chats| !chats.is_empty() && p.as_object().is_some_and(|o| o.len() == 1))
+            .ok_or_else(|| invalid("chats is a non-empty list of {chat, endpoint}"))?;
+        if chats.len() > 64 {
+            return Err(Error::new("too_large", "at most 64 chats per call"));
+        }
+        let mut requested = HashMap::with_capacity(chats.len());
+        for (index, entry) in chats.iter().enumerate() {
+            let chat = string(entry, "chat");
+            let endpoint = string(entry, "endpoint");
+            if entry.as_object().is_none_or(|o| o.len() != 2)
+                || !pattern!(r"^chat_[A-Za-z0-9_-]+$", chat)
+                || !pattern!(r"^chat-[a-z0-9]{6}$", endpoint)
+                || requested.insert(chat, (index, endpoint)).is_some()
+            {
+                return Err(invalid("expected distinct chat ids with endpoint handles"));
+            }
+        }
+        let machines = self.store.machines(&self.account_id).await?;
+        let stale = || Error::new("unauthorized", "the machine binding is no longer current");
+        let binding = c.chat_binding(&machines).ok_or_else(stale)?;
+        if !self.obj_machine(&c.machine, &machines).await? {
+            return Err(stale());
+        }
+        let home = self.obj_home().await?;
+        home.chat_states(&c.machine, binding, &requested, home.engine.host().now())
+            .await
+            .map_err(relay_error)
+    }
+
     /// An account member as an objectives caller (SPEC 21.1): owners and admins are stewards; a scoped session only reads. The hub
     /// notes the member's name and role as the call carries them.
     pub(super) async fn obj_member_caller(
@@ -599,6 +767,13 @@ impl AccountHub {
         method: &str,
         params: Value,
     ) -> Result<Value> {
+        if method == "obj_batch"
+            && params["ops"]
+                .as_array()
+                .is_some_and(|ops| ops.iter().any(|op| op["method"] == "obj_chat_sync"))
+        {
+            return Err(Error::new("method_not_found", "a bridge method only"));
+        }
         let home = self.obj_home().await?;
         home.host.refresh(self.all_endpoints().await?);
         home.host.refresh_directory(super::obj_host::Directory {
@@ -622,6 +797,9 @@ impl AccountHub {
         method: &str,
         p: &Value,
     ) -> Result<xacct::Dispatch> {
+        if method == "obj_chat_sync" {
+            return Err(Error::new("method_not_found", "a bridge method only"));
+        }
         if method == "obj_watch" {
             return Err(Error::new(
                 "method_not_found",
@@ -682,6 +860,9 @@ impl AccountHub {
         c: &Connection,
         p: &Value,
     ) -> Result<xacct::Dispatch> {
+        if p["method"] == "obj_chat_sync" {
+            return Err(Error::new("method_not_found", "a bridge method only"));
+        }
         let from = p["from"]
             .as_str()
             .filter(|s| !s.contains('/'))
@@ -1305,6 +1486,20 @@ impl AccountHub {
             tracing::warn!(error = %e, "objectives chat sweep failed");
         }
         self.obj_flush().await;
+        if let Err(e) = home
+            .engine
+            .sql()
+            .all(
+                "DELETE FROM hub_chat_binding WHERE NOT EXISTS (
+                    SELECT 1 FROM obj_chats c WHERE c.id = hub_chat_binding.chat
+                    AND (c.ended_at IS NULL OR c.ended_at > ?)
+                 )",
+                &sql_args![home.engine.host().now() - CHAT_STOP_MS],
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "objectives chat binding sweep failed");
+        }
     }
 
     /// Publishes what committed changes made: the live frames and notices first, then the staged messages, wakes and chat
@@ -1411,42 +1606,50 @@ impl AccountHub {
                 self.obj_write_delivery(home, &rows, id, &d, now).await?
             }
             "start" => {
-                let chat: scp_objectives::engine::ObjChatLaunch =
-                    match serde_json::from_value(payload.clone()) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            tracing::warn!(
-                                "objectives: an unreadable staged chat start is dropped"
-                            );
-                            return Ok(());
-                        }
-                    };
-                let source = rows.iter().find(|e| e.id == chat.source).cloned();
-                let machine = source
-                    .as_ref()
-                    .map(|e| e.machine.clone())
-                    .unwrap_or_default();
-                let bridge = if self.obj_machine(&machine, &machines).await? {
-                    self.obj_bridge(&machine)
+                let chat: ObjChatLaunch = match serde_json::from_value(payload.clone()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        tracing::warn!("objectives: an unreadable staged chat start is dropped");
+                        return Ok(());
+                    }
+                };
+                let source = rows.iter().find(|e| e.id == chat.source);
+                let machine = source.map_or("", |e| e.machine.as_str());
+                let bridge = if self.obj_machine(machine, &machines).await? {
+                    self.obj_bridge(machine, &machines)
                 } else {
                     None
                 };
-                match (bridge, source) {
-                    (Some(socket), Some(source)) => {
-                        socket.send(json!({"jsonrpc":"2.0","method":"obj_chat","params":{"chat":chat.chat,"chat_endpoint":chat.endpoint,"endpoint":self.address(&source),"mode":chat.mode,"seed":chat.seed,"item":chat.item,"at_seq":chat.at_seq,"token":chat.token}}).to_string());
+                let reason = if let (Some((socket, binding, sync)), Some(e)) = (bridge, source) {
+                    match home.chat_launch(&chat, machine, binding, sync).await {
+                        Ok(true) => {
+                            let params = json!({
+                                "chat": chat.chat, "chat_endpoint": chat.endpoint,
+                                "endpoint": self.address(e), "mode": chat.mode,
+                                "seed": chat.seed, "item": chat.item, "at_seq": chat.at_seq,
+                                "token": chat.token
+                            });
+                            let frame = json!({
+                                "jsonrpc": "2.0", "method": "obj_chat", "params": params
+                            });
+                            socket.send(frame.to_string());
+                            return Ok(());
+                        }
+                        Ok(false) => return Ok(()),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "objectives chat binding failed");
+                            "could not dispatch the chat to the agent's machine"
+                        }
                     }
-                    _ => {
-                        let reason = if machine.is_empty() {
-                            "the agent runs on no bridged machine"
-                        } else {
-                            "the agent's machine is not linked or serves no objectives"
-                        };
-                        home.engine
-                            .host_chat_failed(&chat.chat, reason, false)
-                            .await
-                            .map_err(relay_error)?;
-                    }
-                }
+                } else if machine.is_empty() {
+                    "the agent runs on no bridged machine"
+                } else {
+                    "the agent's machine is not linked or serves no objectives"
+                };
+                home.engine
+                    .host_chat_failed(&chat.chat, reason, false)
+                    .await
+                    .map_err(relay_error)?;
                 Vec::new()
             }
             "end" => {
@@ -1458,11 +1661,16 @@ impl AccountHub {
                             return Ok(());
                         }
                     };
-                let machine = stop.machine.clone().unwrap_or_default();
-                if self.obj_machine(&machine, &machines).await?
-                    && let Some(socket) = self.obj_bridge(&machine)
+                let machine = stop.machine.as_deref().unwrap_or_default();
+                if self.obj_machine(machine, &machines).await?
+                    && let Some((socket, binding, _)) = self.obj_bridge(machine, &machines)
+                    && home.chat_end_matches(&stop.chat, binding).await
                 {
-                    socket.send(json!({"jsonrpc":"2.0","method":"obj_chat_end","params":{"chat":stop.chat,"endpoint":stop.endpoint}}).to_string());
+                    let frame = json!({
+                        "jsonrpc":"2.0", "method":"obj_chat_end",
+                        "params":{"chat":stop.chat, "endpoint":stop.endpoint}
+                    });
+                    socket.send(frame.to_string());
                 }
                 Vec::new()
             }
@@ -1767,12 +1975,17 @@ impl AccountHub {
         Ok(cache.as_ref().expect("filled above"))
     }
 
-    /// The socket of a machine's bridge.
-    fn obj_bridge(&self, machine: &str) -> Option<SocketHandle> {
-        self.connections
+    /// The current socket, binding and chat agreement of a machine's bridge.
+    fn obj_bridge(
+        &self,
+        machine: &str,
+        machines: &[Machine],
+    ) -> Option<(&SocketHandle, &str, bool)> {
+        let c = self
+            .connections
             .values()
-            .find(|c| c.role == "bridge" && c.machine == machine && c.socket.is_some())
-            .and_then(|c| c.socket.clone())
+            .find(|c| c.role == "bridge" && c.machine == machine)?;
+        Some((c.socket.as_ref()?, c.chat_binding(machines)?, c.chat_sync))
     }
 
     /// Writes an ask, a wake or a chat turn objectives checked when it asked for it.
