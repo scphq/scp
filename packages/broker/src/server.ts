@@ -2192,21 +2192,37 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return id(kept) !== undefined && id(kept) === id(cached)
   }
 
-  function bindingChanged(target: string, home: string): boolean {
-    return target !== providerTarget || (objServed && home !== objProvider?.providerOps?.()?.home)
+  type BindingChange = "binding_changed" | "downgraded"
+
+  function bindingChange(target: string, home: string): BindingChange | undefined {
+    if (target !== providerTarget) return "binding_changed"
+    if (!objServed) return
+    const ops = objProvider?.providerOps?.()
+    if (!ops) return "downgraded"
+    if (home !== ops.home) return "binding_changed"
   }
 
   function requireBinding(target: string, home: string): void {
-    if (!objServed || bindingChanged(target, home)) throw new RelayError("unavailable", "the original provider binding is not available")
+    if (!objServed || bindingChange(target, home)) throw new RelayError("unavailable", "the original provider binding is not available")
+  }
+
+  function expireProviderForget(id: number, caller: string, key: string, op: string, reason: BindingChange): boolean {
+    if (!objServed || !core.objFinishDone(id, caller, key, op, "expired", reason)) return false
+    log(`relay broker: pending provider forget expired (${reason})`)
+    return true
   }
 
   function priorProviderSend(caller: string, key: string): ProviderSend | null {
     const prior = core.objProviderSend(caller, key)
     if (!prior) return null
     if (prior.state === "forget") {
-      if (!prior.job && prior.expires <= (options.now ?? Date.now)()) return core.objProviderSend(caller, key, null)
+      if (prior.expires <= (options.now ?? Date.now)()) {
+        if (!prior.job) return core.objProviderSend(caller, key, null)
+        const change = bindingChange(prior.target, prior.home)
+        if (change && prior.op_id && expireProviderForget(prior.job, caller, key, prior.op_id, change)) return null
+      }
       requireBinding(prior.target, prior.home)
-    } else if (bindingChanged(prior.target, prior.home)) {
+    } else if (bindingChange(prior.target, prior.home)) {
       if (prior.job && prior.op_id) core.objFinishDone(prior.job, caller, key, prior.op_id, "stale")
       else core.objProviderSend(caller, key, null)
       return null
@@ -2291,8 +2307,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (closing) return
       try {
         const finish = job.kind === "provider_idem_store" ? (job.payload as Finish) : null
-        if (finish && finish.result !== null && bindingChanged(finish.target, finish.home)) {
-          core.objFinishDone(job.id, finish.caller, finish.key, finish.expected_op, "stale")
+        const change = finish && bindingChange(finish.target, finish.home)
+        if (finish && change) {
+          if (finish.result !== null) core.objFinishDone(job.id, finish.caller, finish.key, finish.expected_op, "stale")
+          else if (!expireProviderForget(job.id, finish.caller, finish.key, finish.expected_op, change))
+            core.objJobDone(job.id, true, job.attempts, options.objectivesRetryMs)
           continue
         }
         await principalsFresh()

@@ -8849,19 +8849,25 @@ export class RelayCore {
     )!.id
   }
 
+  private objSendTable(): void {
+    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_sends (caller TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (caller, key))`)
+  }
+
   /** A v1 operation stays separate from the legacy copy and its generation counter. */
   objProviderSend(caller: string, key: string, value?: ProviderSend | null): ProviderSend | null {
-    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_sends (caller TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (caller, key))`)
+    this.objSendTable()
     if (value === null) this.sql.all(`DELETE FROM obj_host_sends WHERE caller = ? AND key = ?`, caller, key)
     else if (value) {
-      // A fresh plan tells us the provider's time. A host clock cannot expire a pending forget.
+      // A different target must retire pending forgets through the audited expiry path.
       if (value.state === "planned")
         this.tx(() => {
           const expired = this.sql.all<{ job: number | null }>(
             `DELETE FROM obj_host_sends WHERE json_extract(value,'$.home') = ? AND json_extract(value,'$.expires') <= ?
+             AND NOT (json_extract(value,'$.state') = 'forget' AND json_extract(value,'$.job') IS NOT NULL AND json_extract(value,'$.target') != ?)
              RETURNING json_extract(value,'$.job') AS job`,
             value.home,
             value.expires - LIMITS.idempotencyS * 1000,
+            value.target,
           )
           for (const { job } of expired) if (job !== null) this.objJobDone(job, false, 0)
         })
@@ -8878,15 +8884,34 @@ export class RelayCore {
     })
   }
 
-  objFinishDone(id: number, caller: string, key: string, op: string, status: "stored" | "forgotten" | "stale" | "refused"): void {
-    this.tx(() => {
-      this.objJobDone(id, false, 0)
+  objFinishDone(
+    id: number,
+    caller: string,
+    key: string,
+    op: string,
+    ...[status, reason]: ["stored" | "forgotten" | "stale" | "refused"] | ["expired", "binding_changed" | "downgraded"]
+  ): boolean {
+    return this.tx(() => {
       const current = this.objProviderSend(caller, key)
-      if (current?.op_id !== op || current.job !== id) return
+      const matches = current?.op_id === op && current.job === id
+      if (status === "expired") {
+        if (!matches || current.state !== "forget" || current.expires > this.now()) return false
+        const job = one(
+          this.sql,
+          `DELETE FROM obj_host_jobs WHERE id = ? AND kind = 'provider_idem_store'
+           AND json_extract(payload,'$.expected_op') = ? AND json_type(payload,'$.result') = 'null' RETURNING id`,
+          id,
+          op,
+        )
+        if (!job) return false
+        this.audit("provider_forget_expired", null, null, { home: current.home, op_id: op, key, reason })
+      } else this.objJobDone(id, false, 0)
+      if (!matches) return false
       if (status === "stored" || status === "refused") {
         delete current.job
         this.objProviderSend(caller, key, current)
       } else this.objProviderSend(caller, key, null)
+      return true
     })
   }
 
@@ -8910,17 +8935,29 @@ export class RelayCore {
   /** the due host calls, oldest first, answers after the rest so the registrations they wait for always run first */
   objJobsDue(limit = 50): { id: number; kind: string; payload: unknown; attempts: number }[] {
     this.objHostTable()
+    this.objSendTable()
     const now = this.now()
+    // A known binding change makes the forget deadline take precedence over retry backoff.
+    const binding = this.objExternal?.binding?.()
+    const legacy = this.objExternal?.binding && !binding
     return this.sql
       .all<{ id: number; kind: string; payload: string; attempts: number }>(
         `SELECT id, kind, payload, attempts FROM obj_host_jobs j
-         WHERE (next_at <= ? OR (kind = 'provider_grant_map' AND json_extract(payload,'$.mapping') IS NULL AND json_extract(payload,'$.expires') <= ?))
+         WHERE (next_at <= ? OR (kind = 'provider_grant_map' AND json_extract(payload,'$.mapping') IS NULL AND json_extract(payload,'$.expires') <= ?)
+           OR (kind = 'provider_idem_store' AND json_type(payload,'$.result') = 'null'
+             AND (? OR json_extract(payload,'$.target') != ? OR json_extract(payload,'$.home') != ?)
+             AND EXISTS (SELECT 1 FROM obj_host_sends WHERE caller = json_extract(j.payload,'$.caller') AND key = json_extract(j.payload,'$.key')
+               AND json_extract(value,'$.job') = j.id AND json_extract(value,'$.expires') <= ?)))
          AND (kind != 'provider_grant_map' OR NOT EXISTS (
            SELECT 1 FROM obj_host_jobs e WHERE e.kind = j.kind AND e.id < j.id
              AND json_extract(e.payload,'$.target') = json_extract(j.payload,'$.target')
              AND json_extract(e.payload,'$.endpoint') = json_extract(j.payload,'$.endpoint')))
          ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?`,
         now,
+        now,
+        legacy ? 1 : 0,
+        binding?.home ? binding.target : null,
+        binding?.home ?? null,
         now,
         limit,
       )
