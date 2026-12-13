@@ -786,7 +786,10 @@ mod grant_receipts {
                 ..input
             },
         ] {
-            let result = g.w.obj.map_grant_receipt(SCOPE, &id, &g.lead, changed).await;
+            let result =
+                g.w.obj
+                    .map_grant_receipt(SCOPE, &id, &g.lead, changed)
+                    .await;
             assert_eq!(result.unwrap_err().code, ErrorCode::InvalidParams);
         }
         for objective in [
@@ -844,7 +847,14 @@ mod grant_receipts {
         let first = map(true).await;
         assert_eq!(first["mapping"]["item"], g.parent);
         assert_eq!(
-            g.w.state.lock().unwrap().emitted.last().unwrap().event.actor,
+            g.w.state
+                .lock()
+                .unwrap()
+                .emitted
+                .last()
+                .unwrap()
+                .event
+                .actor,
             "mb_owner"
         );
         let before = g.effects();
@@ -870,7 +880,10 @@ mod grant_receipts {
             op(9_007_199_254_740_992),
             format!("g_100000000000000000000_{}", "a".repeat(32)),
         ] {
-            assert_eq!(g.map(&bad).await.unwrap_err().code, ErrorCode::InvalidParams);
+            assert_eq!(
+                g.map(&bad).await.unwrap_err().code,
+                ErrorCode::InvalidParams
+            );
         }
         g.objective["brief"] = json!("bad\0text");
         assert_eq!(g.map(&id).await.unwrap_err().code, ErrorCode::InvalidParams);
@@ -915,7 +928,10 @@ mod grant_receipts {
             assert_eq!(g.effects(), before);
             assert!(g.rows("SELECT * FROM obj_grant_receipts").await.is_empty());
             assert_eq!(g.rows("SELECT id FROM obj_items").await.len(), 1);
-            assert_eq!(g.rows("SELECT id FROM obj_events ORDER BY seq").await, events);
+            assert_eq!(
+                g.rows("SELECT id FROM obj_events ORDER BY seq").await,
+                events
+            );
         }
         g.w.state.lock().unwrap().deliver_fails = false;
         for agent in [Value::Null, json!("ep_lead")] {
@@ -955,12 +971,11 @@ mod grant_receipts {
         g.w.set_parent("ep_worker", "ep_lead");
         assert_eq!(g.map(&id).await.unwrap(), json!({"mapping": null}));
         assert_eq!(g.effects(), before);
-        let other = g
-            .w
-            .obj
-            .map_grant_receipt("bridge:other", &id, &g.lead, g.input())
-            .await
-            .unwrap();
+        let other =
+            g.w.obj
+                .map_grant_receipt("bridge:other", &id, &g.lead, g.input())
+                .await
+                .unwrap();
         assert_eq!(other["mapping"]["short_id"], "SCP-2");
         assert_ne!(checked_on(&g.w).await, checked);
     }
@@ -994,7 +1009,15 @@ mod grant_receipts {
             assert_eq!(rows[0].str("answer").unwrap(), answer.to_string());
             assert_eq!(rows[0].int("expires_at").unwrap(), START + 86_400_000);
             let inputs = json!([
-                "ep_lead", "lead", "ep_worker", "worker", null, "issue", "hello", "test", g.parent
+                "ep_lead",
+                "lead",
+                "ep_worker",
+                "worker",
+                null,
+                "issue",
+                "hello",
+                "test",
+                g.parent
             ]);
             assert_eq!(rows[0].str("inputs").unwrap(), inputs.to_string());
 

@@ -143,9 +143,10 @@ impl GrantInputs<'_> {
             self.granter_item,
         ];
         if fields.iter().flatten().any(|s| s.contains('\0'))
-            || self.objective.iter().any(|(k, v)| {
-                !matches!(k.as_str(), "item" | "kind" | "brief") || !v.is_string()
-            })
+            || self
+                .objective
+                .iter()
+                .any(|(k, v)| !matches!(k.as_str(), "item" | "kind" | "brief") || !v.is_string())
         {
             return Err(invalid("invalid grant spend"));
         }
@@ -159,7 +160,9 @@ fn grant_spent(op_id: &str) -> Option<i64> {
     ((0..=9_007_199_254_740_991).contains(&spent)
         && spent.to_string() == at
         && nonce.len() == 32
-        && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
     .then_some(spent)
 }
 
