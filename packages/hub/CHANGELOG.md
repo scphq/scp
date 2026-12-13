@@ -1,5 +1,28 @@
 # @scp-dev/hub
 
+## 0.19.0
+
+### Minor Changes
+
+- f1b6e8a: A bridge could miss a side chat's end while disconnected. Bridges that negotiate `chat_sync` can now check launchers against the hub's committed chat state on reconnect. The hub reports a stop for 24 hours after a chat ends or fails.
+- b43bc68: Spawn grants for an org objective now assign the worker on the hub and show the confirmed objective on the worker. A broker and hub that both support the mapping can retry it for up to a day without creating duplicate children. Claims still succeed when the hub is offline or the assignment is denied.
+
+### Patch Changes
+
+- 322584d: The self-hosted relay retries failed hand-backs of open work after machine removal, including after a restart. Cancelling a request during review releases its judge budget and no longer leaves a chat turn pending, an ask stuck or a later publish restricted to the previous audience. When review runs out of retries, the relay explains that resending an ask takes a new `client_id`.
+
+  The hosted and self-hosted relays suppress repeated live events and numbered chat messages on objectives dashboards. The hosted relay retries failed dashboard updates up to twice. A failed update or chat launch no longer interrupts other chats or prevents clients from receiving replies.
+
+- 54ad608: Hosted and self-hosted relays now expire asks and clean up side chats even when an account has only objectives data left.
+- ff1ea2b: Bun loaded TypeScript sources from npm, so `@scp-dev/broker` failed under Bun starting in 0.8.0 with `Cannot find module '../../spec/schema/broker/hook-env.json'`. This also broke `swarm` under Bun starting with `@scp-dev/cli` 0.13.0. The published packages now load their built files from `dist` on every runtime and no longer ship `src`.
+- a2eb55a: Claude Code sessions keep their address and inbox wake across broker restarts. After repair, messages sent to the former address also reach the session.
+- Updated dependencies [b43bc68]
+- Updated dependencies [6c9d032]
+- Updated dependencies [ff1ea2b]
+- Updated dependencies [a2eb55a]
+- Updated dependencies [ed2ddbd]
+  - @scp-dev/core@0.25.0
+
 ## 0.18.1
 
 ### Patch Changes

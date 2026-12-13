@@ -1,5 +1,23 @@
 # scp-relay
 
+## 2.1.0
+
+### Minor Changes
+
+- f1b6e8a: A bridge could miss a side chat's end while disconnected. Bridges that negotiate `chat_sync` can now check launchers against the hub's committed chat state on reconnect. The hub reports a stop for 24 hours after a chat ends or fails.
+
+### Patch Changes
+
+- 3c9e960: Objectives on PostgreSQL refresh planner statistics after bulk writes, so lists stay fast right after a large import.
+- a1ba8c8: Faster bulk writes to objectives on PostgreSQL.
+- ba740b1: Concurrent reads for objectives on SQLite files and PostgreSQL.
+- 322584d: The self-hosted relay retries failed hand-backs of open work after machine removal, including after a restart. Cancelling a request during review releases its judge budget and no longer leaves a chat turn pending, an ask stuck or a later publish restricted to the previous audience. When review runs out of retries, the relay explains that resending an ask takes a new `client_id`.
+
+  The hosted and self-hosted relays suppress repeated live events and numbered chat messages on objectives dashboards. The hosted relay retries failed dashboard updates up to twice. A failed update or chat launch no longer interrupts other chats or prevents clients from receiving replies.
+
+- 54ad608: Hosted and self-hosted relays now expire asks and clean up side chats even when an account has only objectives data left.
+- ee6df02: The self-hosted relay now counts messages against the tree an agent belonged to when it sent them. Moving or retiring the agent no longer transfers or clears that usage before the rate limit window ends.
+
 ## 2.0.1
 
 ### Patch Changes
