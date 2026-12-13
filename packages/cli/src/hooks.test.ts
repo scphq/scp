@@ -98,6 +98,7 @@ for (const mode of hookModes)
         expect(detectHarness({ CODEX_THREAD_ID: "t" })).toBe("codex")
         expect(detectHarness({ CLAUDECODE: "1", ANTIGRAVITY_AGENT: "1" })).toBe("agy")
         expect(detectHarness({ ANTIGRAVITY_CONVERSATION_ID: "c1" })).toBe("agy")
+        expect(detectHarness({ KIMI_CODE_SESSION_ID: "session_k" })).toBe("kimi")
         expect(detectHarness({ CLAUDECODE: "1", KIMI_CODE_SESSION_ID: "session_k" })).toBe("kimi")
         expect(resolveHarness(undefined, {}, "claude")).toBe("claude-code")
         expect(resolveHarness(undefined, { SCP_HARNESS: "Rev Agent" }, "mcp")).toBe("rev-agent")
@@ -1312,6 +1313,16 @@ for (const mode of hookModes)
         })
         return { reply, calls, sent: (method: string) => calls.filter(([m]) => m === method).map(([, params]) => params) }
       }
+
+      test("Kimi infers titles and records peek turns from prompt parts and stop fields", async () => {
+        const prompt = [{ type: "text", text: " " }, { type: "image" }, { type: "text", text: "Fix the build" }, { type: "text", text: "Run tests" }]
+        const user = await stopWith(["kimi"], {}, { payload: { hook_event_name: "UserPromptSubmit", prompt } })
+        expect(user.sent("title_infer")).toEqual([{ from: "prompt", text: "Fix the build" }])
+        expect(user.sent("peek_turn")).toEqual([{ role: "user", text: "Fix the build\nRun tests" }])
+        const assistant = await stopWith(["kimi"], {}, { payload: { hook_event_name: "Stop", session_title: "Build fixes", response_text: "Tests passed" } })
+        expect(assistant.sent("title_infer")).toEqual([{ from: "summary", text: "Build fixes" }])
+        expect(assistant.sent("peek_turn")).toEqual([{ role: "assistant", text: "Tests passed" }])
+      })
 
       test("a stop always asks the broker, holds with one line per request and never their text, and confirms the printed nudges uncounted", async () => {
         const { reply, sent } = await stopWith(["claude"], {

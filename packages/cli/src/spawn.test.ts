@@ -1510,7 +1510,16 @@ describe("harness argv and environment", () => {
 
   test("the child environment drops the spawner's identity and never names the grant in argv", () => {
     const env = spawnEnvironment(
-      { SCP_NAME: "lead", SCP_SESSION: "s", SCP_GRANT: "old", SCP_PARENT: "p", SCP_HARNESS: "cli", SCP_LABELS: "role=lead", HOME: "/h" },
+      {
+        SCP_NAME: "lead",
+        SCP_SESSION: "s",
+        SCP_GRANT: "old",
+        SCP_PARENT: "p",
+        SCP_HARNESS: "cli",
+        SCP_LABELS: "role=lead",
+        KIMI_CODE_SESSION_ID: "k",
+        HOME: "/h",
+      },
       { SCP_GRANT: grant.SCP_GRANT },
     )
     expect(env).toEqual({ HOME: "/h", SCP_LABELS: "role=lead", SCP_GRANT: grant.SCP_GRANT })

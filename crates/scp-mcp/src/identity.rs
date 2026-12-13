@@ -1028,6 +1028,17 @@ mod tests {
             "codex"
         );
         assert_eq!(
+            detect_harness(&env(&[("KIMI_CODE_SESSION_ID", "session_k")])),
+            Some("kimi")
+        );
+        assert_eq!(
+            detect_harness(&env(&[
+                ("KIMI_CODE_SESSION_ID", "session_k"),
+                ("CLAUDECODE", "1")
+            ])),
+            Some("kimi")
+        );
+        assert_eq!(
             detect_harness(&env(&[
                 ("CODEX_SANDBOX", "seatbelt"),
                 ("SCP_HARNESS_DETECT", "0")

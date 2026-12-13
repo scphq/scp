@@ -304,6 +304,22 @@ for (const mode of hookModes)
         expect(sent("injected")).toEqual([{ seqs: [], hold: null, stop: true }])
       })
 
+      test("Kimi waits for a worker only on the first stop of a turn", async () => {
+        const run = (active: boolean) =>
+          stop(["kimi", PUSH_WAIT, "570"], { workers: 1 }, [{ ...EMPTY, messages: [DONE], offered: [12], hold: "hld_1" }], {
+            payload: { hook_event_name: "Stop", stop_hook_active: active, cwd: process.env.HOME },
+          })
+        const active = await run(true)
+        expect(active.reply).toBeUndefined()
+        expect(active.sent("inject")).toEqual([])
+        expect(active.sent("stop_wait")).toEqual([])
+        const first = await run(false)
+        expect(first.sent("stop_wait")).toHaveLength(1)
+        expect(JSON.parse(first.reply!)).toEqual({
+          hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("done-42") },
+        })
+      })
+
       test("codex, grok and muse wait too; agy, OpenCode and a subagent's stop never do", async () => {
         const got = { ...EMPTY, messages: [DONE], offered: [12], hold: "hld_1" }
         expect((await stop(["codex", PUSH_WAIT, "600"], { workers: 1 }, [got], { env: { CLAUDECODE: "" } })).sent("stop_wait")).toHaveLength(1)
