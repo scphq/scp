@@ -2640,12 +2640,18 @@ fn closed_frame() -> scp_objectives::provider::ObjProviderEvent {
     close
 }
 
-async fn grant_jobs() -> (
+type GrantJobs = (
     crate::core::SharedCore,
     Arc<GateProvider>,
     Arc<super::external::External>,
-) {
-    let (_dir, mut core) = core().await;
+);
+
+async fn grant_jobs() -> GrantJobs {
+    grant_jobs_with(Engine::Sqlite).await
+}
+
+async fn grant_jobs_with(engine: Engine) -> GrantJobs {
+    let (_dir, mut core) = core_with(engine).await;
     core.store
         .all(
             "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_w', 'w', 'agent', 'codex', 1, '{}')",
@@ -2838,6 +2844,58 @@ async fn a_superseded_recheck_cannot_clear_the_grant() {
     let row = core.must_endpoint("ep_w").await.expect("row");
     assert!(text(&row, "objective").is_some());
     assert_eq!(core.obj_jobs_due(50).await.expect("due").len(), 1);
+}
+
+async fn recheck_with_malformed_rows(engine: Engine) {
+    let (shared, provider, external) = grant_jobs_with(engine).await;
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    {
+        let mut core = shared.lock().await;
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels, objective)
+                 VALUES ('ep_bad', 'bad', 'agent', 'codex', 1, '{}', 'not json')",
+                &[],
+            )
+            .await
+            .expect("malformed objective");
+        core.store
+            .all(
+                "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at)
+                 VALUES ('obj_release', 'not json', 0, 9000000000000), ('grant_recheck', 'not json', 0, 9000000000000)",
+                &[],
+            )
+            .await
+            .expect("malformed jobs");
+        external
+            .event(&mut core, closed_frame())
+            .await
+            .expect("close");
+        let jobs = core.obj_jobs_due(50).await.expect("due");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].1, "grant_recheck");
+        assert_eq!(jobs[0].2, json!({"item": "obj_1", "endpoint": "ep_w"}));
+    }
+    *super::locked(&provider.next) = Some(Ok(json!({"agent": null})));
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    let core = shared.lock().await;
+    let row = core.must_endpoint("ep_w").await.expect("worker");
+    assert_eq!(text(&row, "objective"), None);
+    let bad = core.must_endpoint("ep_bad").await.expect("other endpoint");
+    assert_eq!(text(&bad, "objective"), Some("not json"));
+}
+
+#[tokio::test]
+async fn grant_recheck_ignores_malformed_rows_on_sqlite() {
+    recheck_with_malformed_rows(Engine::Sqlite).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_recheck_ignores_malformed_rows_on_turso() {
+    recheck_with_malformed_rows(Engine::Turso).await;
 }
 
 #[tokio::test]

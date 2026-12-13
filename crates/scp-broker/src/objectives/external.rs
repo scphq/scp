@@ -608,7 +608,8 @@ impl External {
                 (None, false) => {
                     core.store
                         .all(
-                            "UPDATE endpoints SET objective = NULL WHERE id = ? AND json_extract(objective, '$.item') = ?",
+                            "UPDATE endpoints SET objective = NULL WHERE id = ?
+                             AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?",
                             &[s(endpoint), s(item)],
                         )
                         .await?;
@@ -1230,7 +1231,8 @@ impl Core {
         for row in self
             .store
             .all(
-                "SELECT id FROM endpoints WHERE objective IS NOT NULL AND json_extract(objective, '$.item') = ?",
+                "SELECT id FROM endpoints WHERE objective IS NOT NULL
+                 AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?",
                 &[s(item)],
             )
             .await?
@@ -1241,7 +1243,9 @@ impl Core {
             }
             self.store
                 .all(
-                    "DELETE FROM obj_host_jobs WHERE kind = 'grant_recheck' AND json_extract(payload, '$.item') = ? AND json_extract(payload, '$.endpoint') = ?",
+                    "DELETE FROM obj_host_jobs WHERE kind = 'grant_recheck'
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.item') = ?
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.endpoint') = ?",
                     &[s(item), s(id)],
                 )
                 .await?;

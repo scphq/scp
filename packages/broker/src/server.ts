@@ -2971,11 +2971,17 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (item && moved) advanceGrantRevision(item)
     if (item && (closed || typeof from === "string")) {
       const mapped = db
-        .all<{ id: string }>("SELECT id FROM endpoints WHERE objective IS NOT NULL AND json_extract(objective, '$.item') = ?", item)
+        .all<{ id: string }>(
+          `SELECT id FROM endpoints WHERE objective IS NOT NULL AND obj_spend IS NULL
+           AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?`,
+          item,
+        )
         .filter(({ id }) => closed || id === from)
       for (const { id } of mapped) {
         db.all(
-          "DELETE FROM obj_host_jobs WHERE kind = 'grant_recheck' AND json_extract(payload, '$.item') = ? AND json_extract(payload, '$.endpoint') = ?",
+          `DELETE FROM obj_host_jobs WHERE kind = 'grant_recheck'
+           AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.item') = ?
+           AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.endpoint') = ?`,
           item,
           id,
         )

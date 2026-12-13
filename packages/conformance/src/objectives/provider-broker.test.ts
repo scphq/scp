@@ -438,7 +438,7 @@ async function grantJobs(closure: "done" | "archive" = "done") {
   const map = () => core.objSetObjective(lead.id, mapped);
   const grant = () => core.objJobAdd("obj_grant_map", { endpoint: lead.id }, 0);
   const revision = () => core.objState(`rev:${item.id}`);
-  return { provider, close, map, grant, jobs, settled, objective, revision, lead, item };
+  return { provider, close, map, grant, jobs, settled, objective, revision, lead, item, db };
 }
 
 test("an archive frame clears an open item's objective only after confirmation", async () => {
@@ -504,6 +504,28 @@ for (const read of ["grant", "recheck"]) {
     expect(g.objective()).toBeNull();
   });
 }
+
+test("a close frame queues a grant recheck despite malformed objectives and host jobs", async () => {
+  const g = await grantJobs();
+  g.map();
+  g.db.run(`INSERT INTO endpoints (id, handle, kind, harness, created_at, labels, objective)
+            VALUES ('ep_bad', 'bad', 'agent', 'codex', 1, '{}', 'not json')`);
+  g.db.run(`INSERT INTO obj_host_jobs (kind, payload, attempts, next_at)
+            VALUES ('obj_release', 'not json', 0, 9000000000000), ('grant_recheck', 'not json', 0, 9000000000000)`);
+  expect(g.close).not.toThrow();
+  const jobs = g.db.query<{ payload: string }, []>("SELECT payload FROM obj_host_jobs WHERE kind = 'grant_recheck' ORDER BY id").all();
+  expect(jobs).toHaveLength(2);
+  expect(jobs[0]!.payload).toBe("not json");
+  expect(JSON.parse(jobs[1]!.payload)).toEqual({ item: g.item.id, endpoint: g.lead.id });
+});
+
+test("a close frame skips grant rechecks for bridge-bound endpoints", async () => {
+  const g = await grantJobs();
+  g.map();
+  g.db.query("UPDATE endpoints SET obj_spend = '{}' WHERE id = ?").run(g.lead.id);
+  g.close();
+  expect(g.jobs()).toHaveLength(0);
+});
 
 test("repeated close frames replace a pending grant recheck during an outage", async () => {
   const g = await grantJobs();
