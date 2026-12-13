@@ -10,8 +10,9 @@
 //!
 //! `--count` reports engine SQL statements per issue for the load loop alone.
 //!
-//! `--analyze now` refreshes planner statistics after the load (default `none`). `--settle <seconds>` waits after any
-//! analysis and before the timed queries (default 0).
+//! `--analyze now` refreshes planner statistics after the load. The default `--analyze none` skips that step.
+//! On PostgreSQL the store still refreshes statistics in the background during the load.
+//! `--settle <seconds>` waits before the timed queries (default 0).
 //!
 //! OBJ_SCALE_PG_JIT=off sets the session's `jit` on the PostgreSQL connections.
 //!

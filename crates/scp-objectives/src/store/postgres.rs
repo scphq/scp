@@ -28,12 +28,16 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+mod analyze;
+use analyze::{Analyzer, Changes};
+
 /// The advisory lock every objectives transaction holds, so writers serialize as they do on SQLite.
 const LOCK_KEY: i64 = 0x6f62_6a5f_7478;
 
 /// A pool for statements outside a transaction; a transaction holds one of its connections to its end.
 pub struct PostgresObjStore {
     pool: PgPool,
+    analyzer: Analyzer,
     gate: Mutex<()>,
     id: usize,
     lock: i64,
@@ -41,21 +45,21 @@ pub struct PostgresObjStore {
 
 /// Savepoints of one transaction whose work was dropped before it ended: rolled back before that transaction's next statement
 /// or end. Each transaction keeps its own, so a closed connection's names never reach another.
-type Abandoned = Arc<std::sync::Mutex<Vec<String>>>;
+type Abandoned = Arc<std::sync::Mutex<Vec<(String, Changes)>>>;
 
 /// A savepoint whose work has not ended. Dropped before then, it leaves its name to be rolled back.
 struct Pending {
     abandoned: Abandoned,
-    name: Option<String>,
+    savepoint: Option<(String, Changes)>,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(name) = self.name.take() {
+        if let Some(savepoint) = self.savepoint.take() {
             self.abandoned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(name);
+                .push(savepoint);
         }
     }
 }
@@ -74,6 +78,7 @@ static SAVEPOINTS: AtomicUsize = AtomicUsize::new(0);
 /// of returning it to the pool, so a cancelled transaction never leaves an open transaction or the advisory lock behind.
 struct TxConn {
     conn: Option<PoolConnection<Postgres>>,
+    changes: Changes,
     clean: bool,
     abandoned: Abandoned,
 }
@@ -307,6 +312,7 @@ impl PostgresObjStore {
         let pool = pool.options().clone().connect_lazy_with(options);
         Self {
             pool,
+            analyzer: Analyzer::default(),
             gate: Mutex::new(()),
             id: STORES.fetch_add(1, Ordering::Relaxed),
             lock: LOCK_KEY,
@@ -343,15 +349,14 @@ impl PostgresObjStore {
         work: TxWork<'a>,
     ) -> Result<Value, RelayError> {
         let name = format!("obj_sp{}", SAVEPOINTS.fetch_add(1, Ordering::Relaxed));
-        let abandoned = {
+        let mut pending = {
             let mut begin = tx.lock().await;
             self.settle(&mut begin).await?;
             begin.run(&format!("SAVEPOINT {name}")).await?;
-            begin.abandoned.clone()
-        };
-        let mut pending = Pending {
-            abandoned,
-            name: Some(name.clone()),
+            Pending {
+                abandoned: begin.abandoned.clone(),
+                savepoint: Some((name.clone(), begin.changes.clone())),
+            }
         };
         let out = work.await;
         let mut end = tx.lock().await;
@@ -359,7 +364,11 @@ impl PostgresObjStore {
             end.run(&format!("ROLLBACK TO SAVEPOINT {name}")).await?;
         }
         end.run(&format!("RELEASE SAVEPOINT {name}")).await?;
-        pending.name = None;
+        if let Some((_, before)) = pending.savepoint.take()
+            && out.is_err()
+        {
+            end.changes = before;
+        }
         out
     }
 
@@ -368,6 +377,7 @@ impl PostgresObjStore {
         let _gate = self.gate.lock().await;
         let tx = Arc::new(Mutex::new(TxConn {
             conn: Some(self.pool.acquire().await.map_err(storage)?),
+            changes: Changes::default(),
             clean: false,
             abandoned: Abandoned::default(),
         }));
@@ -392,6 +402,8 @@ impl PostgresObjStore {
                     end.clean = end.run("ROLLBACK").await.is_ok();
                     return Err(e);
                 }
+                self.analyzer
+                    .committed(&self.pool, std::mem::take(&mut end.changes));
             }
             Err(_) => end.run("ROLLBACK").await?,
         }
@@ -409,17 +421,21 @@ impl PostgresObjStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .last()
                 .cloned();
-            let Some(name) = next else { return Ok(()) };
+            let Some((name, before)) = next else {
+                return Ok(());
+            };
             tx.run(&format!("ROLLBACK TO SAVEPOINT {name}")).await?;
             tx.run(&format!("RELEASE SAVEPOINT {name}")).await?;
+            tx.changes = before;
             tx.abandoned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|n| *n != name);
+                .retain(|(n, _)| *n != name);
         }
     }
 
     pub async fn close(&self) {
+        self.analyzer.close().await;
         self.pool.close().await;
     }
 }
@@ -432,22 +448,32 @@ impl ObjSql for PostgresObjStore {
 
     async fn all(&self, statement: &str, params: &[SqlValue]) -> Result<Vec<Row>, RelayError> {
         let (statement, arrays) = rewritten(statement);
+        let target = analyze::target(&statement);
         let statement = signed(&statement, params);
+        let query = query(&statement, params, &arrays)?;
         let fetched = match self.current() {
             Some(tx) => {
                 let mut tx = tx.lock().await;
                 self.settle(&mut tx).await?;
-                query(&statement, params, &arrays)?
-                    .fetch_all(&mut **tx.conn()?)
+                let (rows, count) = analyze::fetch(query, &mut **tx.conn()?, target)
                     .await
+                    .map_err(storage)?;
+                tx.changes.record(target, count);
+                rows
             }
             None => {
-                query(&statement, params, &arrays)?
-                    .fetch_all(&self.pool)
+                let (rows, count) = analyze::fetch(query, &self.pool, target)
                     .await
+                    .map_err(storage)?;
+                if count > 0 {
+                    let mut changes = Changes::default();
+                    changes.record(target, count);
+                    self.analyzer.committed(&self.pool, changes);
+                }
+                rows
             }
         };
-        rows(fetched.map_err(storage)?)
+        rows(fetched)
     }
 
     async fn transaction<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
@@ -466,6 +492,7 @@ impl ObjSql for PostgresObjStore {
         }
         let tx = Arc::new(Mutex::new(TxConn {
             conn: Some(self.pool.acquire().await.map_err(storage)?),
+            changes: Changes::default(),
             clean: false,
             abandoned: Abandoned::default(),
         }));
