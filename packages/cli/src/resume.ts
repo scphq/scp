@@ -209,7 +209,13 @@ export function agyHooksProblem(env: Env, cwd: string): string | undefined {
 export function kimiHooksProblem(env: Env, cwd: string): string | undefined {
   try {
     const hooks = kimiHooks(readFileSync(hooksTarget("kimi", "user", env, cwd), "utf8"))
-    if (hooks.some((rule) => /(^| )hook kimi( |$)/.test(String((rule as Json | null)?.command)))) return undefined
+    if (
+      hooks.some((rule) => {
+        const command = (rule as Json | null)?.command
+        return typeof command === "string" && /(^| )hook kimi( |$)/.test(command)
+      })
+    )
+      return undefined
   } catch {}
   return `${CLI_NAME} kimi: kimi has no ${CLI_NAME} hooks, so it cannot report the session to resume; run ${CLI_NAME} setup --write`
 }

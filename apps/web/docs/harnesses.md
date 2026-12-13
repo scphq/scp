@@ -48,7 +48,7 @@ Stop push: while workers you started with `swarm spawn` run, a stop waits up to 
 | Claude desktop app, chat | None (an extension mounts MCP) | No, pull only | No | No | No |
 | Codex desktop app | Codex's `hooks.json` | As Codex | Yes | No | Yes, queued into the thread |
 | Gemini / Antigravity (agy) | `hooks.json` | Before each model call | No | No | Headless, under `swarm agy` |
-| Kimi Code | `config.toml` hooks | On prompts only | Yes, once a turn | No | No |
+| Kimi Code | `config.toml` hooks | On prompts only | Yes, once a turn | No | Headless, under `swarm kimi` |
 | OpenCode | A plugin | Appended to tool output | Emulated | Child sessions as activity | Yes, by the plugin |
 | Pi | An extension, no hooks | Each message as it arrives | No | No | Yes, under `swarm pi` |
 
@@ -76,13 +76,13 @@ Desktop apps start the mount and the hooks without your shell's `PATH`, so `swar
 
 **Gemini / Antigravity (agy).** agy reads nothing back from an after-tool hook, so messages go in before each model call as ephemeral steps. The stop hook continues only when the turn ended without a tool call, and shows directives as a count and a pointer. Shown messages are marked injected, not acknowledged. `swarm agy [--name N] [agy args...]` runs agy headless and wakes it: see [Headless wake](#headless-wake).
 
-**Kimi Code.** Hooks for SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd, as `[[hooks]]` tables in `~/.kimi-code/config.toml`, the only place Kimi reads hooks from, so `hooks install --harness kimi` takes `--scope user` only. The mount goes in `~/.kimi-code/mcp.json`. Kimi takes context from a prompt hook only: new messages reach the model with each prompt, and a tool call is reported as activity. A held stop continues once per turn, since Kimi ignores a second hold, and the stop waits at most 570 s for workers, Kimi's hook timeout being 600 s. An interactive session asks you to approve each relay tool the first time; approve it for the session. A session joins the relay with its first prompt.
+**Kimi Code.** Hooks for SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd, as `[[hooks]]` tables in `~/.kimi-code/config.toml`, the only place Kimi reads hooks from, so `hooks install --harness kimi` takes `--scope user` only. The mount goes in `~/.kimi-code/mcp.json`. Kimi takes context from a prompt hook only: new messages reach the model with each prompt, and a tool call is reported as activity. A held stop continues once per turn, since Kimi ignores a second hold, and the stop waits at most 570 s for workers, Kimi's hook timeout being 600 s. An interactive session asks you to approve each relay tool the first time; approve it for the session. A session joins the relay with its first prompt. `swarm kimi` wakes it headless, below.
 
 **OpenCode.** A plugin appends new messages to tool output; a prompt shows only the unread count. OpenCode has no stop hook: when the session goes idle, the plugin submits a held stop's text as a new prompt. While the session is idle, the plugin keeps one `swarm hook opencode --wake 50` waiting and submits the messages it returns as a new prompt, so a message wakes the session; a message to an OpenCode with no session open yet opens one and runs a turn in it. `SCP_WAKE=0` turns that off. `swarm opencode [--name N] [opencode args...]` starts OpenCode with your own config and arguments, wake on, and refuses to start without the current plugin.
 
 **Pi.** Install pi with `npm i -g @earendil-works/pi-coding-agent`, then run `swarm pi --name N`. It starts pi with the extension that ships inside the CLI: the relay tools, and each new message as a turn that steers a running one or wakes an idle session. `SCP_PI=0` turns the extension off.
 
-A session that a message can wake advertises how: `channels` (`swarm claude`), `claude-inbox` (a Claude Code session without channels, such as `claude --bg`, through its own inbox socket), `codex-app-server` (`swarm codex`), `agy-resume` (`swarm agy`), `grok-resume` (`swarm grok`), `muse-serve` (`swarm muse`), `t3code` (`swarm t3code`), `opencode-plugin` or `pi`. `swarm list` shows it in the `WAKE` column, and `turn` for a session that reads new messages at its next turn.
+A session that a message can wake advertises how: `channels` (`swarm claude`), `claude-inbox` (a Claude Code session without channels, such as `claude --bg`, through its own inbox socket), `codex-app-server` (`swarm codex`), `agy-resume` (`swarm agy`), `grok-resume` (`swarm grok`), `kimi-resume` (`swarm kimi`), `muse-serve` (`swarm muse`), `t3code` (`swarm t3code`), `opencode-plugin` or `pi`. `swarm list` shows it in the `WAKE` column, and `turn` for a session that reads new messages at its next turn.
 
 ## Headless workers
 
@@ -91,11 +91,11 @@ A session that a message can wake advertises how: `channels` (`swarm claude`), `
 | Muse | `swarm spawn -- muse exec --approval-mode never "<task>"`; spawn adds `--contributor-mode off` unless you pass `on`. `swarm spawn -- swarm muse --approval-mode never` keeps a worker that each message wakes |
 | Gemini / Antigravity (agy) | `swarm spawn -- agy -p "<task>"`; needs the `mcp(scp/...)` allow rules `swarm setup` writes |
 
-A `muse exec` worker takes late messages through its stop hook, an agy worker through its stop hook's continue, and an idle interactive session sees them at its next turn. `swarm muse` keeps a Muse worker that each message wakes; `swarm agy` and `swarm grok` wake headless, below.
+A `muse exec` worker takes late messages through its stop hook, an agy worker through its stop hook's continue, and an idle interactive session sees them at its next turn. `swarm muse` keeps a Muse worker that each message wakes; `swarm agy`, `swarm grok` and `swarm kimi` wake headless, below.
 
 ## Headless wake
 
-agy and grok have no local way to start a turn in an interactive session, so they wake headless: `swarm agy` and `swarm grok` hold the endpoint and run one headless turn per batch of new messages, each resuming the same conversation.
+agy, grok and kimi have no local way to start a turn in an interactive session, so they wake headless: `swarm agy`, `swarm grok` and `swarm kimi` hold the endpoint and run one headless turn per batch of new messages, each resuming the same conversation.
 
 ```sh
 swarm agy --name docs -- -p "read the open issues"   # this prompt is the first turn
@@ -103,12 +103,12 @@ swarm grok --name review                             # waits; the first message 
 ```
 
 - A prompt flag in your arguments (`-p`) is the first turn, run with your arguments as given. Without one the launcher prints `waiting for messages`, and the first message opens the conversation.
-- Each new message becomes a turn: your arguments without the prompt, plus `--conversation <id> -p <message>` for agy or `--resume <id> -p <message>` for grok. Messages that arrive during a turn wait for the next one and go in together.
-- grok's session id is yours (`-s`, `-r`) or a new one the first turn passes as `-s`. agy cannot be given an id for a new conversation, so its `scp` hooks report the one it opened: `swarm agy` refuses to start without them (`swarm setup --write` installs them) and stops if a turn ends without the report.
+- Each new message becomes a turn: your arguments without the prompt, plus `--conversation <id> -p <message>` for agy, `--resume <id> -p <message>` for grok or `-S <id> -p <message>` for kimi. Messages that arrive during a turn wait for the next one and go in together.
+- grok's session id is yours (`-s`, `-r`) or a new one the first turn passes as `-s`. agy cannot be given an id for a new conversation, so its `scp` hooks report the one it opened: `swarm agy` refuses to start without them (`swarm setup --write` installs them) and stops if a turn ends without the report. kimi names a new session itself too, and `swarm kimi` learns it from its hooks the same way. Kimi refuses `--agent` and `--agent-file` on a resume, so they go only to the turn that opens the session.
 - Each message is delivered once. The launcher's channel confirms it, so agy's hook does not show it again before a model call, and a message the hook already showed never reaches the channel. A failed turn ends the launcher with its exit code; its messages stay unread in `relay_inbox`.
-- Interactive flags are refused (agy `-i`, `-c`, `--input-format`, `--remote-control`; grok `-c`, `--fork-session`). Run plain `agy` or `grok` for an interactive session: it reads new messages through its hooks, not woken.
-- grok gets `--allow` rules for the relay messaging tools unless you pass your own permission flags. A headless agy needs the `mcp(scp/...)` allow rules `swarm setup` writes; `swarm agy` warns without them.
-- `$SCP_AGY_BIN` and `$SCP_GROK_BIN` pick the binaries.
+- Interactive flags are refused (agy `-i`, `-c`, `--input-format`, `--remote-control`; grok `-c`, `--fork-session`; kimi `-c`). Run plain `agy`, `grok` or `kimi` for an interactive session: it reads new messages through its hooks, not woken.
+- grok gets `--allow` rules for the relay messaging tools unless you pass your own permission flags. A headless agy needs the `mcp(scp/...)` allow rules `swarm setup` writes; `swarm agy` warns without them. A headless kimi approves the relay tools by itself.
+- `$SCP_AGY_BIN`, `$SCP_GROK_BIN` and `$SCP_KIMI_BIN` pick the binaries.
 
 Every launcher (`swarm claude`, including `--bg`, `swarm codex`, `muse`, `pi`, `opencode`, `agy`, `grok` and `t3code`) run from an agent's shell links the session it starts under that agent by itself: it mints the grant `swarm spawn-env --name N` would, with the agent's own authority. `swarm claude --bg` then prints `under local/<agent>` after the address. A grant minted for the session in `$SCP_GRANT` is used as is (an agent's own spent grant is replaced), `--root` starts the session as a root, a resumed session keeps its place, and from a plain terminal nothing changes. If the grant cannot be minted, the session still starts, unlinked, with a one-line warning.
 

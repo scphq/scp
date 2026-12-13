@@ -401,6 +401,9 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     if harness_arg == Some("agy") {
         record_agy_conversation(payload, env, &|path| host.allow_write(path));
     }
+    if harness_arg == Some("kimi") {
+        record_kimi_session(payload, env, &|path| host.allow_write(path));
+    }
     if wake_s.is_finite() && wake_s > 0.0 {
         return wake_hook(harness_arg, wake_s, hook, host).await;
     }

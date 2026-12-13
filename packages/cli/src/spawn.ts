@@ -1146,11 +1146,7 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
       harness && worker?.joined && !signals?.caught()
         ? resumeSession(
             command,
-            reported
-              ? readConversation(env[reported])
-              : harness === "grok" || harness === "muse"
-                ? opening.session
-                : (worker.session ?? codexThread(run)),
+            reported ? readConversation(env[reported]) : harness === "grok" || harness === "muse" ? opening.session : (worker.session ?? codexThread(run)),
           )
         : undefined
     const held = session

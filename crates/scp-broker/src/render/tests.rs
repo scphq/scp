@@ -673,6 +673,15 @@ fn the_agy_conversation_is_recorded_once_where_writes_are_allowed() {
     record_agy_conversation(&obj(json!({"conversationId": "c1"})), &e, &|_| true);
     record_agy_conversation(&obj(json!({"conversationId": "c2"})), &e, &|_| true);
     assert_eq!(std::fs::read_to_string(file).unwrap(), "c1");
+    let kimi = scratch.0.join("session");
+    let kimi = kimi.to_str().unwrap();
+    let e = env(&[("SCP_KIMI_SESSION_FILE", kimi)]);
+    record_kimi_session(&obj(json!({"session_id": "session_1"})), &e, &|_| false);
+    record_kimi_session(&obj(json!({"session_id": "-bad"})), &e, &|_| true);
+    assert!(std::fs::metadata(kimi).is_err());
+    record_kimi_session(&obj(json!({"session_id": "session_1"})), &e, &|_| true);
+    record_kimi_session(&obj(json!({"session_id": "session_2"})), &e, &|_| true);
+    assert_eq!(std::fs::read_to_string(kimi).unwrap(), "session_1");
     let root = scratch.0.join("state");
     assert!(inside(root.join("x").to_str().unwrap(), &[root.as_path()]));
     assert!(!inside(

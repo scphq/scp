@@ -7,8 +7,8 @@ use super::argv::{
 use super::grant::{request_params, spawn_environment, spawn_params};
 use super::harness::{self, Input, RunOptions, STDIN_WAIT_MS, harness_stdin, run_harness, tty};
 use super::hold::{
-    Held, HoldClaim, agy_conversation_dir, durable_ref, first_run, framed, hold_claim,
-    hold_endpoint, hold_loop, idle_seconds, read_conversation, ref_problem, resumable, resume_base,
+    Held, HoldClaim, conversation_dir, durable_ref, first_run, framed, hold_claim, hold_endpoint,
+    hold_loop, idle_seconds, read_conversation, ref_problem, reported, resumable, resume_base,
     resume_session, watch_signals, woke_by,
 };
 use super::muse::contributor_refusal;
@@ -114,7 +114,7 @@ pub fn durable_check(
     let base = harness.and_then(|_| resume_base(command, &session));
     let (Some(harness), Some(base)) = (harness, base) else {
         return Err(usage(
-            "--durable resumes a headless session: codex exec (not --ephemeral), agy -p or grok -p with its prompt in the command, or muse exec with a session log",
+            "--durable resumes a headless session: codex exec (not --ephemeral), agy -p, grok -p or kimi -p with its prompt in the command, or muse exec with a session log",
         ));
     };
     let parent = format!("local/{}", "x".repeat(63));
@@ -426,16 +426,14 @@ impl Spawn<'_> {
         let idle_s = spawn_idle(&worker.values, self.detached, self.idle_after)?;
         let harness = (idle_s > 0.0).then(|| resumable(self.command)).flatten();
         let mut signals = harness.map(|_| watch_signals());
-        let agy_dir = if harness == Some("agy") {
-            let dir = agy_conversation_dir(&run_env)
-                .map_err(|error| Fail::Call(CallError::Io(error.to_string())))?;
-            run_env.insert(
-                "SCP_AGY_CONVERSATION_FILE".into(),
-                join(&[&dir, "conversation"]),
-            );
-            Some(dir)
-        } else {
-            None
+        let agy_dir = match harness.and_then(|harness| Some((harness, reported(harness)?))) {
+            Some((harness, variable)) => {
+                let dir = conversation_dir(&run_env, harness)
+                    .map_err(|error| Fail::Call(CallError::Io(error.to_string())))?;
+                run_env.insert(variable.into(), join(&[&dir, "conversation"]));
+                Some(dir)
+            }
+            None => None,
         };
         let done = worker
             .supervise(harness, idle_s, run_env, steer, &mut signals, channel)
@@ -742,10 +740,14 @@ impl Worker<'_> {
         let caught = signals.as_ref().is_some_and(|signals| signals.caught());
         let joined = worker.as_ref().is_some_and(|worker| worker.joined);
         let resumed_session = match harness.filter(|_| joined && !caught) {
-            Some("agy") => resume_session(
+            Some(harness @ ("agy" | "kimi")) => resume_session(
                 command,
-                read_conversation(env.get("SCP_AGY_CONVERSATION_FILE").map(String::as_str))
-                    .as_deref(),
+                read_conversation(
+                    reported(harness)
+                        .and_then(|variable| env.get(variable))
+                        .map(String::as_str),
+                )
+                .as_deref(),
             ),
             Some("grok" | "muse") => resume_session(command, session.as_deref()),
             Some(_) => {

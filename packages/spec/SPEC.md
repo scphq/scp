@@ -1189,7 +1189,7 @@ A broker MAY load a policy document with the schema below. Where the document li
   | `opencode-plugin` | An OpenCode plugin's waiter. |
   | `codex-app-server` | A launcher driving the Codex app server. |
   | `claude-inbox` | The message is queued on the Claude Code session's own inbox socket. |
-  | `agy-resume`, `grok-resume` | A launcher runs a headless turn that resumes the conversation. |
+  | `agy-resume`, `grok-resume`, `kimi-resume` | A launcher runs a headless turn that resumes the conversation. |
   | `muse-serve` | A launcher driving a Muse server session. |
   | `t3code` | A launcher driving a T3 Code session. |
   | `spawn-resume` | A spawn holding its exited worker runs a resumed run of the worker's session (section 9.5). |

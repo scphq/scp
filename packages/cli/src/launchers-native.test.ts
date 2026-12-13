@@ -162,6 +162,7 @@ if (args[0] === "app-server") {
 } else {
   appendFileSync(root + "/turns.log", JSON.stringify(args) + "\\n" + shown + "\\n")
   if (process.env.SCP_AGY_CONVERSATION_FILE && !process.env.FAKE_NO_CONVERSATION) writeFileSync(process.env.SCP_AGY_CONVERSATION_FILE, "conv-1\\n")
+  if (process.env.SCP_KIMI_SESSION_FILE && !process.env.FAKE_NO_CONVERSATION) writeFileSync(process.env.SCP_KIMI_SESSION_FILE, "session_1\\n")
   if (args.some((word) => String(word).includes("please-fail"))) process.exit(4)
   process.exit(Number(process.env.FAKE_CODE ?? 0))
 }
@@ -174,7 +175,7 @@ function machine(engine: Engine) {
   const work = join(root, "Work Dir")
   mkdirSync(bin)
   mkdirSync(join(work, ".git"), { recursive: true })
-  for (const harness of ["codex", "muse", "t3", "agy", "grok", "opencode", "pi"]) writeFileSync(join(bin, harness), FAKE, { mode: 0o755 })
+  for (const harness of ["codex", "muse", "t3", "agy", "grok", "kimi", "opencode", "pi"]) writeFileSync(join(bin, harness), FAKE, { mode: 0o755 })
   const env: Record<string, string> = {
     HOME: root,
     PATH: `${bin}:/usr/bin:/bin`,
@@ -726,7 +727,15 @@ async function agyMachine(m: Machine) {
   await broker(m)
 }
 
-describe.skipIf(!swarmBinary || !node)("swarm agy and swarm grok: the native swarm runs them as the TypeScript CLI does", () => {
+/** a machine with a kimi hook of ours in Kimi's config and a broker of its own */
+async function kimiMachine(m: Machine) {
+  const file = hooksTarget("kimi", "user", m.env, m.work)
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, '[[hooks]]\nevent = "SessionStart"\ncommand = "swarm hook kimi"\n')
+  await broker(m)
+}
+
+describe.skipIf(!swarmBinary || !node)("swarm agy, swarm grok and swarm kimi: the native swarm runs them as the TypeScript CLI does", () => {
   test("usage errors, refusals and what they need before they start", async () => {
     await same(
       each("agy", [
@@ -749,6 +758,32 @@ describe.skipIf(!swarmBinary || !node)("swarm agy and swarm grok: the native swa
       mkdirSync(dirname(file), { recursive: true })
       writeFileSync(file, JSON.stringify({ scp: { enabled: false, SessionStart: [{}] } }))
     })
+    await same(
+      each("kimi", [[["-c"]], [["--continue=x"]], [["--prompt"]], [["-S"]], [["--agent"]], [[], { SCP_KIMI_BIN: "", PATH: "/nonexistent" }], [["-p", "hi"]]]),
+    )
+    for (const config of ['[[hooks]]\nevent = "Stop"\ncommand = "other hook kimino"\n', '[[hooks]]\ncommand = ["swarm hook kimi"]\n', "hooks = 1\n", "[x\n"])
+      await same(each("kimi", [[[]]]), async (m) => {
+        const file = hooksTarget("kimi", "user", m.env, m.work)
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(file, config)
+      })
+  })
+
+  test("kimi: its agent goes to the turn that opens the session, each message resumes the session its hooks reported, and an unreported one stops it", async () => {
+    const out = await same(async (m) => {
+      const waited = supervise(m, "kimi", ["--name", "k", "--", "-m", "m", "--agent", "rev", "-p", "hi"], /$^/)
+      await until(() => turns(m) === 1)
+      await send(m, "local/k", "ping")
+      await until(() => turns(m) === 2)
+      waited.stop()
+      const silent = supervise(m, "kimi", ["--name", "q", "--agent-file=a.md"], /$^/, { FAKE_NO_CONVERSATION: "1" })
+      await until(() => silent.stderr().includes("waiting for messages"))
+      await send(m, "local/q", "ping")
+      return [await waited, await silent]
+    }, kimiMachine)
+    const log = (out[0] as { records: Record<string, string> }).records["turns.log"]
+    expect(log).toContain('["-m","m","--agent","rev","-p","hi"]')
+    expect(log).toContain('["-m","m","-S","session_1","-p"')
   })
 
   test("agy: a prompt is the first turn and each message resumes the conversation its hooks reported", async () => {
