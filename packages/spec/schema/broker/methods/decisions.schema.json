@@ -10,7 +10,8 @@
           "type": "string"
         },
         "limit": {
-          "type": "integer"
+          "type": "number",
+          "description": "floored; clamped to 1 to 100"
         }
       },
       "additionalProperties": false

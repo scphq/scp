@@ -1222,18 +1222,44 @@
           "type": "boolean"
         },
         "decision": {
-          "$ref": "#/$defs/Decision"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "choice": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
         }
       },
       "required": [
-        "to",
-        "body"
+        "to"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "required": [
+            "choice"
+          ]
+        }
+      ]
     },
     "SendResult": {
       "type": "object",
@@ -4437,7 +4463,7 @@
     },
     "Decision": {
       "type": "object",
-      "description": "SPEC 7.14. A sender may omit type (choice); the broker stores and returns it set.",
+      "description": "SPEC 7.14, as the broker stores and returns it. maxLength counts code points, a bound the broker's limit in UTF-16 code units implies.",
       "properties": {
         "type": {
           "type": "string",
@@ -4450,6 +4476,7 @@
         },
         "context": {
           "type": "string",
+          "minLength": 1,
           "maxLength": 4096
         },
         "options": {
@@ -4468,10 +4495,11 @@
               },
               "effect": {
                 "type": "string",
+                "minLength": 1,
                 "maxLength": 280
               },
               "recommended": {
-                "type": "boolean"
+                "const": true
               }
             },
             "required": [
@@ -4489,6 +4517,84 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 512
+          },
+          "minItems": 1,
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "type",
+        "title",
+        "options"
+      ],
+      "additionalProperties": false
+    },
+    "DecisionInput": {
+      "type": "object",
+      "description": "SPEC 7.14, as a sender writes it: null counts as absent; the lengths of text are checked by the broker after it removes control characters and trims, in UTF-16 code units (SPEC 7.14).",
+      "properties": {
+        "type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "title": {
+          "type": "string",
+          "description": "one line of 1 to 200 characters, checked by the broker after it removes control characters and trims, in UTF-16 code units (SPEC 7.14)"
+        },
+        "context": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "at most 4096 characters, checked by the broker after it removes control characters and trims, in UTF-16 code units (SPEC 7.14)"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+              },
+              "label": {
+                "type": "string",
+                "description": "one line of 1 to 200 characters, checked by the broker after it removes control characters and trims, in UTF-16 code units (SPEC 7.14)"
+              },
+              "effect": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "one line of at most 280 characters, checked by the broker after it removes control characters and trims, in UTF-16 code units (SPEC 7.14)"
+              },
+              "recommended": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "label"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "refs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "description": "one line of 1 to 512 characters, checked by the broker after it removes control characters and trims, in UTF-16 code units (SPEC 7.14)"
           },
           "maxItems": 8
         }

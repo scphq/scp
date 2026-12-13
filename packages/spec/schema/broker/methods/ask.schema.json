@@ -78,10 +78,20 @@
           "minimum": 0
         },
         "decision": {
-          "$ref": "../types.schema.json#/$defs/Decision"
+          "anyOf": [
+            {
+              "$ref": "../types.schema.json#/$defs/DecisionInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "choice": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
         }
       },
