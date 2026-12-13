@@ -44,10 +44,15 @@ const LAUNCHER_KILL_GRACE: Duration = Duration::from_secs(10);
 
 /// a test-only hook's value: read only while `SCP_TEST_HOOKS=1` is set as well, so no single production variable turns one on
 pub(crate) fn test_hook(name: &str) -> Option<String> {
-    if std::env::var("SCP_TEST_HOOKS").ok().as_deref() != Some("1") {
+    let hooks = std::env::var("SCP_TEST_HOOKS").ok();
+    test_hook_value(hooks.as_deref(), || std::env::var(name).ok())
+}
+
+fn test_hook_value(hooks: Option<&str>, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    if hooks != Some("1") {
         return None;
     }
-    std::env::var(name).ok().filter(|v| !v.is_empty())
+    read().filter(|v| !v.is_empty())
 }
 
 /// the name objectives gives the human of this broker
@@ -167,6 +172,7 @@ pub struct Obj {
     pub(crate) chats: Shared<HashMap<ChatId, Launcher>>,
     pub(crate) pending_chats: HashMap<HubChat, PendingChat>,
     pub(crate) reservations: HashMap<HubChat, Reservation>,
+    pub(crate) chat_grace: Duration,
     chat_changed: Arc<Notify>,
     /// the side chat launcher (`swarm obj-chat`); without it a chat start fails `unsupported`
     pub(crate) chat_command: Option<Vec<String>>,
@@ -179,11 +185,12 @@ pub struct Obj {
 
 impl Obj {
     pub fn new(store: Arc<dyn Storage>, dir: PathBuf) -> Self {
-        Self::over(store, dir, false)
+        let grace = chat_sync::grace(test_hook("SCP_TEST_CHAT_GRACE_MS").as_deref());
+        Self::over(store, dir, false, grace)
     }
 
     /// over `store`; `snapshot` for a pinned read of it, whose reads already see one snapshot
-    fn over(store: Arc<dyn Storage>, dir: PathBuf, snapshot: bool) -> Self {
+    fn over(store: Arc<dyn Storage>, dir: PathBuf, snapshot: bool, chat_grace: Duration) -> Self {
         let outbox: Shared<Outbox> = Arc::default();
         let sql = Arc::new(sql::BrokerSql {
             store,
@@ -204,6 +211,7 @@ impl Obj {
             chats: Arc::default(),
             pending_chats: HashMap::new(),
             reservations: HashMap::new(),
+            chat_grace,
             chat_changed: Arc::default(),
             chat_command: None,
             remote_peek: false,
@@ -215,7 +223,7 @@ impl Obj {
 
     /// the objectives of a read-only replica of the core, over its pinned store
     pub fn replica(&self, store: Arc<dyn Storage>) -> Self {
-        let mut obj = Self::over(store, self.dir.clone(), true);
+        let mut obj = Self::over(store, self.dir.clone(), true, self.chat_grace);
         obj.external = self.external.clone();
         obj.served = self.served.clone();
         obj.chat_command = self.chat_command.clone();

@@ -2,7 +2,6 @@ import {
   LOCAL_ADDRESSES,
   legacyAddresses,
   OBJ_MUTATING,
-  OBJ_PARTS,
   objEventHides,
   peekAnchor,
   type ObjectivesProvider,
@@ -37,6 +36,7 @@ import {
   type PublishResult,
   type TopicView,
   parsePolicy,
+  type Policy,
   PREAMBLE,
   type Presence,
   PROTOCOL,
@@ -217,6 +217,7 @@ interface Connection {
 /** the caller the broker is when it calls its objectives provider itself (Appendix I, host calls) */
 const OBJ_SYSTEM = { principal: "system", kind: "human" as const, name: "relay", steward: true, read_only: false }
 const SWEEP_MS = 10 * 60_000
+const POLICY_RETRY_MS = 3_000
 /** this broker process, so a host copy of a send left pending by an earlier process is not taken for one still running */
 const BOOT = randomUUID()
 const PRESENCE_MS = 60_000
@@ -401,6 +402,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     (options.log ?? console.error)(`relay broker: the user database has no home for this account; the policy path ${policyFile} comes from HOME`)
   let policyText: string | null | undefined
   let policyError: string | null = null
+  let policyRetry: { text: string | null; at: number; logged: Set<string> } | undefined
   const outboundCap = options.outboundCapBytes ?? 4 * 1024 * 1024
   const maxPending = options.maxPending ?? 32
   const partialLineMs = options.partialLineMs ?? 30_000
@@ -499,6 +501,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
       options.now,
       chatClock,
+      testChatGrace(options.env ?? process.env),
     )
     core.objRefHome = objRefHome
     core.relabelMachine()
@@ -816,6 +819,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const dangling = code === "ENOENT" && lstatSync(policyFile, { throwIfNoEntry: false }) !== undefined
       if (code !== "ENOENT" || dangling) {
         policyText = undefined
+        policyRetry = undefined
         policyError = dangling
           ? `the relay policy at ${policyFile} is a link to a missing file; messages are refused until it is fixed`
           : `the relay policy at ${policyFile} cannot be read (${code ?? String(error)}); messages are refused until it is fixed`
@@ -823,23 +827,32 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       text = null
     }
-    if (text === policyText) return
-    policyText = text
-    if (text === null) {
-      core.setPolicy(null)
-      judge.configure(undefined)
-      policyError = null
-      bridge?.resync()
+    if (text === policyText && !policyError) return
+    if (policyRetry?.text !== text) policyRetry = undefined
+    if (policyRetry && (options.now ?? Date.now)() < policyRetry.at) return
+    let policy: Policy | null
+    try {
+      policy = text === null ? null : parsePolicy(JSON.parse(text))
+    } catch (error) {
+      policyError = `the relay policy at ${policyFile} is invalid (${error instanceof Error ? error.message : String(error)}); messages are refused until it is fixed`
       return
     }
     try {
-      const policy = parsePolicy(JSON.parse(text))
       core.setPolicy(policy)
-      judge.configure(policy.judge)
+      judge.configure(policy?.judge)
+      policyText = text
       policyError = null
       bridge?.resync()
+      policyRetry = undefined
     } catch (error) {
-      policyError = `the relay policy at ${policyFile} is invalid (${error instanceof Error ? error.message : String(error)}); messages are refused until it is fixed`
+      const message = thrownText(error)
+      policyError = `the relay policy at ${policyFile} could not be applied (${message}); messages are refused until it loads`
+      const logged = policyRetry?.logged ?? new Set<string>()
+      policyRetry = { text, at: (options.now ?? Date.now)() + POLICY_RETRY_MS, logged }
+      if (!logged.has(message)) {
+        logged.add(message)
+        log(`relay broker: ${policyError}`)
+      }
     }
   }
 
@@ -2872,7 +2885,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** what `hello` lists: the broker's capabilities, `hook` with a hook handler, and the optional objectives parts its provider serves */
   function helloCapabilities(): string[] {
-    const objectives = objServed ? ["objectives", ...(options.objectivesProvider?.capabilities() ?? OBJ_PARTS)] : []
+    const objectives = objServed ? ["objectives", ...(options.objectivesProvider?.capabilities() ?? core.objParts())] : []
     return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...objectives]
   }
 
@@ -3495,6 +3508,13 @@ type Compact<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] }
 /** a test hook's value, read only while `SCP_TEST_HOOKS=1`, so a production variable never sets one */
 function testHook(env: Record<string, string | undefined>, name: string): string | undefined {
   return env.SCP_TEST_HOOKS === "1" ? env[name] : undefined
+}
+
+function testChatGrace(env: Record<string, string | undefined>): number | undefined {
+  const raw = testHook(env, "SCP_TEST_CHAT_GRACE_MS")
+  if (!raw || !/^\d+$/.test(raw)) return
+  const ms = Number(raw)
+  return ms > 0 && ms <= 2 ** 31 - 1 ? ms : undefined
 }
 
 function testChatCommand(env: Record<string, string | undefined>): string[] | undefined {

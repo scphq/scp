@@ -10,7 +10,17 @@
           "type": "string"
         },
         "set": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "settings": {
+              "type": "object",
+              "properties": {
+                "review": {
+                  "$ref": "../types.schema.json#/$defs/ObjReviewPolicy"
+                }
+              }
+            }
+          }
         },
         "client_id": {
           "type": "string"
@@ -20,6 +30,11 @@
             "local",
             "org"
           ]
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 1024
         }
       },
       "required": [

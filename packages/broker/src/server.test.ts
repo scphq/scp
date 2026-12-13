@@ -96,6 +96,7 @@ describe("broker", () => {
       "objectives.wake",
       "objectives.cycles",
       "objectives.views",
+      "objectives.reviews",
     ])
   })
 
@@ -253,6 +254,91 @@ describe("broker", () => {
     expect(await code(grok.client.request("send", { to: "local/", body: "x" }))).toBe("policy_refused")
     rmSync(policyPath)
     expect(await code(grok.client.request("send", { to: "rev", body: "open again" }))).toBeUndefined()
+  })
+
+  for (const change of ["removed", "changed"]) {
+    test(`a ${change} policy retries a failed swap at most once every three seconds`, async () => {
+      let now = Date.now()
+      const logged: string[] = []
+      const { broker, policyPath } = await setup({
+        policy: { rules: [{ match: "handle:a", send_to: ["kind:human"] }] },
+        now: () => now,
+        log: (line) => logged.push(line),
+      })
+      const { client } = await agent(broker, "a")
+      await agent(broker, "b")
+      expect(broker.core.checkPolicy("a", "b")).not.toBeNull()
+      if (change === "removed") rmSync(policyPath)
+      else writeFileSync(policyPath, JSON.stringify({ rules: [] }))
+      let message = "review failed"
+      const failure = spyOn(broker.core, "setPolicy").mockImplementation(() => {
+        throw new Error(message)
+      })
+      expect(await client.request("policy")).toMatchObject({ state: "error", error: expect.stringContaining("could not be applied (review failed)") })
+      now += 2_999
+      for (let i = 0; i < 5; i++) expect(await code(client.request("send", { to: "local/", body: "x" }))).toBe("policy_refused")
+      expect(failure).toHaveBeenCalledTimes(1)
+      expect(logged).toEqual([expect.stringContaining("could not be applied (review failed)")])
+      now++
+      expect(await client.request("policy")).toMatchObject({ state: "error" })
+      expect(await client.request("policy")).toMatchObject({ state: "error" })
+      expect(failure).toHaveBeenCalledTimes(2)
+      expect(logged).toHaveLength(1)
+      message = "store busy"
+      now += 3_000
+      expect(await client.request("policy")).toMatchObject({ state: "error", error: expect.stringContaining("store busy") })
+      expect(logged).toHaveLength(2)
+      expect(logged[1]).toContain("store busy")
+      message = "review failed"
+      now += 3_000
+      expect(await client.request("policy")).toMatchObject({ state: "error", error: expect.stringContaining("review failed") })
+      expect(logged).toHaveLength(2)
+      failure.mockRestore()
+      expect(broker.core.checkPolicy("a", "b")).not.toBeNull()
+      now += 3_000
+      expect(await client.request("policy")).toMatchObject({ state: change === "removed" ? "open" : "loaded" })
+      expect(broker.core.checkPolicy("a", "b")).toBeNull()
+    })
+  }
+
+  test("a new policy text is tried immediately even when the previous apply failed", async () => {
+    const now = Date.now()
+    const logged: string[] = []
+    const { broker, policyPath } = await setup({ now: () => now, log: (line) => logged.push(line) })
+    const { client } = await agent(broker, "a")
+    await agent(broker, "b")
+    const failure = spyOn(broker.core, "setPolicy").mockImplementation(() => {
+      throw new Error("review failed")
+    })
+    writeFileSync(policyPath, JSON.stringify({ rules: [] }))
+    expect(await client.request("policy")).toMatchObject({ state: "error" })
+    writeFileSync(policyPath, JSON.stringify({ rules: [] }, null, 2))
+    expect(await client.request("policy")).toMatchObject({ state: "error" })
+    expect(failure).toHaveBeenCalledTimes(2)
+    expect(logged).toHaveLength(2)
+    failure.mockRestore()
+    writeFileSync(policyPath, JSON.stringify({ rules: [{ match: "handle:a", send_to: ["kind:human"] }] }))
+    expect(await client.request("policy")).toMatchObject({ state: "loaded" })
+    expect(broker.core.checkPolicy("a", "b")).not.toBeNull()
+  })
+
+  test("restoring the last loaded policy after a parse error retries until it applies", async () => {
+    let now = Date.now()
+    const policy = { rules: [] }
+    const { broker, policyPath } = await setup({ policy, now: () => now, log: () => {} })
+    const { client } = await agent(broker, "a")
+    writeFileSync(policyPath, "{")
+    expect(await client.request("policy")).toMatchObject({ state: "error", error: expect.stringContaining("invalid") })
+    const apply = spyOn(broker.core, "setPolicy").mockImplementationOnce(() => {
+      throw new Error("review failed")
+    })
+    writeFileSync(policyPath, JSON.stringify(policy))
+    expect(await client.request("policy")).toMatchObject({ state: "error", error: expect.stringContaining("could not be applied") })
+    expect(apply).toHaveBeenCalledTimes(1)
+    apply.mockRestore()
+    expect(await client.request("policy")).toMatchObject({ state: "error" })
+    now += 3_000
+    expect(await client.request("policy")).toMatchObject({ state: "loaded" })
   })
 
   test("attachments must exist inside the sender's cwd", async () => {

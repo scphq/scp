@@ -1,5 +1,36 @@
 # @scp-dev/cli
 
+## 2.1.0
+
+### Minor Changes
+
+- 6e223bd: A side chat could keep working when its machine missed an end notification. With a hub that supports `chat_sync`, the broker now checks for missed stops when it reconnects. The launcher waits for confirmation before each turn and reply, and stops a running turn after a minute without confirmation.
+
+### Patch Changes
+
+- af292d1: the native broker now refuses local objectives writes on homes that have required review, and a space settings update keeps stored settings it does not know.
+- 3c9e960: Objectives on PostgreSQL refresh planner statistics after bulk writes, so lists stay fast right after a large import.
+- a1ba8c8: Faster bulk writes to objectives on PostgreSQL.
+- ba740b1: Concurrent reads for objectives on SQLite files and PostgreSQL.
+- ff1ea2b: Bun loaded TypeScript sources from npm, so `@scp-dev/broker` failed under Bun starting in 0.8.0 with `Cannot find module '../../spec/schema/broker/hook-env.json'`. This also broke `swarm` under Bun starting with `@scp-dev/cli` 0.13.0. The published packages now load their built files from `dist` on every runtime and no longer ship `src`.
+- a2eb55a: Claude Code sessions keep their address and inbox wake across broker restarts. After repair, messages sent to the former address also reach the session.
+- ed2ddbd: Seeded side chats missed the working agent's recent peek turns. When local peek access allows it, the launcher now includes up to ten redacted turns through the decision time, within an 8 KiB limit. For chats started by a hub or external provider, the machine operator must also set `SCP_OBJ_CHAT_REMOTE_PEEK=1` on the broker.
+- 9db055e: Long side chats could lose earlier exchanges when each question rebuilt the prompt. Codex, Grok and Muse now resume the chat's own session when available. If a resume fails, the next question uses the original seed and recent turns. Reconnecting to send a reply never runs the question twice.
+- Updated dependencies [755ed47]
+- Updated dependencies [6e223bd]
+- Updated dependencies [f1b6e8a]
+- Updated dependencies [322584d]
+- Updated dependencies [54ad608]
+- Updated dependencies [b43bc68]
+- Updated dependencies [6c9d032]
+- Updated dependencies [ff1ea2b]
+- Updated dependencies [a2eb55a]
+- Updated dependencies [ed2ddbd]
+  - @scp-dev/broker@0.18.0
+  - @scp-dev/hub@0.19.0
+  - @scp-dev/core@0.25.0
+  - @scp-dev/mcp@0.7.2
+
 ## 2.0.1
 
 ### Patch Changes

@@ -2,7 +2,7 @@ import { RelayError } from "@scp-dev/core"
 import type { ChatLink, ChatStatus } from "./bridge"
 import type { Database } from "./sqlite"
 
-const GRACE = 60_000
+export const GRACE = 60_000
 const PERIOD = 30_000
 const RETENTION = 86_400_000
 
@@ -61,6 +61,7 @@ export class ChatLaunches {
     },
     private readonly wall = Date.now,
     private readonly clock = monotonic,
+    private readonly grace = GRACE,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS broker_chat_launches (
       hub TEXT NOT NULL, account TEXT NOT NULL, machine TEXT NOT NULL, chat TEXT NOT NULL,
@@ -68,7 +69,7 @@ export class ChatLaunches {
       stopped_at INTEGER, endpoint_id TEXT,
       PRIMARY KEY (hub, account, machine, chat)
     )`)
-    const deadline = clock.now() + GRACE
+    const deadline = clock.now() + grace
     for (const row of db.all<Row>("SELECT * FROM broker_chat_launches")) {
       const restored = { ...row, confirmBy: deadline, rebindBy: deadline }
       this.remember(restored)
@@ -106,7 +107,7 @@ export class ChatLaunches {
       return true
     })
     if (!inserted) return
-    const deadline = this.clock.now() + GRACE
+    const deadline = this.clock.now() + this.grace
     const row: Reservation = {
       hub,
       account,
@@ -145,7 +146,7 @@ export class ChatLaunches {
 
   spawned(row: Reservation) {
     row.rebindBy = Infinity
-    row.confirmBy = this.clock.now() + GRACE
+    row.confirmBy = this.clock.now() + this.grace
   }
 
   bind(row: Reservation, id: string) {
@@ -224,7 +225,7 @@ export class ChatLaunches {
       const state = states[i]
       if (state === "stop" || state === "unknown") this.stop(row)
       else if (state === "starting" || state === "ready") {
-        if (state === "ready") row.confirmBy = this.clock.now() + GRACE
+        if (state === "ready") row.confirmBy = this.clock.now() + this.grace
         this.hooks.admit(row, state)
       }
     }
@@ -236,9 +237,10 @@ export class ChatLaunches {
     this.retry?.()
     this.retry = null
     this.backoff = 1000
+    const period = Math.min(PERIOD, Math.max(1, Math.floor(this.grace / 2)))
     const tick = () => {
       if (this.closed || link !== this.hooks.link()) return
-      this.periodic = this.clock.after(PERIOD, tick)
+      this.periodic = this.clock.after(period, tick)
       return this.reconcile(link)
     }
     await tick()
