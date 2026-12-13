@@ -1,6 +1,75 @@
-use super::tests::{fixture, fixture_at, fixture_judged, fixture_limits, request};
+use super::tests::{fixture, fixture_at, fixture_judged, fixture_limits, request, serve_socket};
 use super::*;
+use scp_objectives::engine::SqlValue;
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
+use tokio::sync::oneshot;
+
+const ITEM: &str = "SELECT * FROM obj_items WHERE id = ?";
+const SPACES: &str = "SELECT * FROM obj_spaces WHERE archived_at IS NULL ORDER BY slug LIMIT ?";
+const CHAT: &str = "SELECT * FROM obj_chats WHERE id = ?";
+
+struct Stop {
+    query: &'static str,
+    param: SqlValue,
+    before: bool,
+    skip: usize,
+    arrive: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+/// A specific transactional statement and binding on one home.
+#[derive(Default)]
+pub(super) struct StatementPause {
+    next: std::sync::Mutex<Option<Stop>>,
+    pub reads: AtomicUsize,
+    pub flushes: AtomicUsize,
+}
+
+impl StatementPause {
+    fn arm(
+        &self,
+        query: &'static str,
+        param: SqlValue,
+        before: bool,
+        skip: usize,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrive, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let mut next = self.next.lock().unwrap();
+        assert!(
+            next.replace(Stop {
+                query,
+                param,
+                before,
+                skip,
+                arrive,
+                resume
+            })
+            .is_none()
+        );
+        (reached, release)
+    }
+
+    pub(super) async fn hit(&self, query: &str, params: &[SqlValue], before: bool) {
+        let stop = {
+            let mut next = self.next.lock().unwrap();
+            let Some(stop) = next.as_mut() else { return };
+            if stop.query != query
+                || params != std::slice::from_ref(&stop.param)
+                || before != stop.before
+            {
+                return;
+            }
+            if stop.skip > 0 {
+                stop.skip -= 1;
+                return;
+            }
+            next.take().unwrap()
+        };
+        stop.arrive.send(()).unwrap();
+        stop.resume.await.expect("paused statement interrupted");
+    }
+}
 
 fn member(id: &str, role: Role, scoped: bool) -> ObjMember {
     ObjMember {
@@ -450,6 +519,1111 @@ fn backends_sit_beside_the_store() {
         ObjBackend::beside("postgres://h/db"),
         ObjBackend::Postgres(_)
     ));
+}
+
+#[test]
+fn forwarded_reads_use_socket_tasks_but_writes_and_memory_do_not() {
+    let file = obj::ObjStores::new(ObjBackend::Sqlite("obj".into()));
+    let memory = obj::ObjStores::new(ObjBackend::Memory);
+    let forward = |method: &str| request(2, "obj_forward", json!({"method":method}));
+    for method in scp_objectives::engine::OBJ_CONCURRENT_READS {
+        assert!(file.socket_read(&forward(method)));
+        assert!(!memory.socket_read(&forward(method)));
+    }
+    for method in scp_objectives::engine::OBJ_MUTATING {
+        assert!(!file.socket_read(&forward(method)));
+        assert!(!file.socket_read(&request(2, method, json!({}))));
+    }
+    for (method, waits) in [
+        ("obj_get", false),
+        ("obj_ask", true),
+        ("obj_chat_messages", true),
+    ] {
+        let params = json!({"wait_s":1});
+        assert_eq!(long_poll(&request(2, method, params.clone())), waits);
+        assert_eq!(
+            long_poll(&request(
+                2,
+                "obj_forward",
+                json!({"method":method,"params":params})
+            )),
+            waits
+        );
+    }
+}
+
+type Client = WebSocketStream<tokio::io::DuplexStream>;
+
+async fn socket_send(client: &mut Client, body: Value) {
+    client
+        .send(Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn socket_reply(client: &mut Client) -> Value {
+    let frame = client.next().await.unwrap().unwrap();
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+}
+
+async fn human_socket(hub: &Arc<Hub>, g: &Grant) -> (Client, tokio::task::JoinHandle<()>) {
+    let (mut client, serving) = serve_socket(hub, g, 64).await;
+    socket_send(
+        &mut client,
+        request(
+            1,
+            "hello",
+            json!({
+                "protocol":"scp/1","human":true,"machine":"desk","tty":true
+            }),
+        ),
+    )
+    .await;
+    let hello = socket_reply(&mut client).await;
+    assert_eq!(hello["result"]["account"], "acme", "{hello}");
+    (client, serving)
+}
+
+#[tokio::test]
+async fn full_poll_window_still_takes_writes_and_answers() {
+    let (hub, g) = fixture().await;
+    let (mut client, serving) = human_socket(&hub, &g).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        socket_send(
+            &mut client,
+            request(
+                2,
+                "send",
+                json!({
+                    "to":"acme/","kind":"request","body":"ready?"
+                }),
+            ),
+        )
+        .await;
+        let sent = socket_reply(&mut client).await;
+        let message = sent["result"]["id"].as_str().unwrap();
+        socket_send(
+            &mut client,
+            request(3, "ask_wait", json!({"id":message,"wait_s":30})),
+        )
+        .await;
+        for n in 4..35 {
+            socket_send(
+                &mut client,
+                request(n, "inbox", json!({"after":1000,"wait_s":30})),
+            )
+            .await;
+        }
+        socket_send(
+            &mut client,
+            request(35, "status", json!({"state":"working"})),
+        )
+        .await;
+        let write = socket_reply(&mut client).await;
+        assert_eq!(write["id"], 35, "{write}");
+        assert_eq!(write["result"]["status"]["state"], "working", "{write}");
+        socket_send(
+            &mut client,
+            request(
+                36,
+                "send",
+                json!({
+                    "to":"acme/","kind":"reply","reply_to":message,"body":"yes"
+                }),
+            ),
+        )
+        .await;
+        let mut replies = [
+            socket_reply(&mut client).await,
+            socket_reply(&mut client).await,
+        ];
+        replies.sort_by_key(|r| r["id"].as_i64().unwrap());
+        assert_eq!(replies[0]["id"], 3);
+        assert_eq!(replies[0]["result"]["reply"]["body"]["text"], "yes");
+        assert_eq!(replies[1]["id"], 36);
+        assert_eq!(
+            replies[1]["result"]["id"],
+            replies[0]["result"]["reply"]["id"]
+        );
+        drop(client);
+        serving.await.unwrap();
+    })
+    .await
+    .expect("a frame was parked behind 32 polls");
+}
+
+#[tokio::test]
+async fn a_panic_after_sending_does_not_reply_twice() {
+    let (texts, mut rx) = mpsc::channel(2);
+    let (close, _closing) = watch::channel(None);
+    let output = SocketHandle { texts, close };
+    let mut requests = SocketRequests::default();
+    let replied = Arc::new(AtomicBool::new(false));
+    let sent = replied.clone();
+    let socket = output.clone();
+    let task = requests.tasks.spawn(async move {
+        let text = json!({"jsonrpc":"2.0","id":7,"result":{}}).to_string();
+        assert!(SocketRequest::reply(&socket, true, &sent, text).await);
+        panic!("after sending");
+    });
+    requests.pending.insert(
+        task.id(),
+        SocketRequest {
+            poll: false,
+            read: true,
+            id: Some(json!(7)),
+            replied,
+            abort: None,
+        },
+    );
+    let joined = requests.tasks.join_next_with_id().await.unwrap();
+    assert!(joined.as_ref().unwrap_err().is_panic());
+    requests.joined(joined, &output);
+    let answer: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+    assert_eq!(answer["id"], 7);
+    assert_eq!(answer["result"], json!({}));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn only_an_excess_long_poll_closes_the_socket() {
+    let (hub, g) = fixture().await;
+    let local = hub.account(&g).await;
+    let (mut client, serving) = human_socket(&hub, &g).await;
+    let held = local.lock().await;
+    for n in 2..=34 {
+        socket_send(&mut client, request(n, "inbox", json!({"wait_s":10}))).await;
+    }
+    let close = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .unwrap();
+    let Some(Ok(Message::Close(Some(frame)))) = close else {
+        panic!("expected a close after 33 long polls");
+    };
+    assert_eq!(u16::from(frame.code), 1013);
+    drop(held);
+    drop(client);
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn pipelined_reads_cannot_overtake_a_paged_hello() {
+    let (base, g) = fixture().await;
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-parts-"));
+    let hub = Arc::new(
+        Hub::new(base.store.clone(), crate::http::Limits::default())
+            .with_objectives(ObjBackend::Sqlite(dir.clone())),
+    );
+    let local = hub.account(&g).await;
+    local.lock().await.initialize().await.unwrap();
+    for handle in ["one", "two"] {
+        hub.store
+            .put_endpoint(
+                &g.user_id,
+                Endpoint {
+                    id: validation::new_id("ep_"),
+                    machine: "big".into(),
+                    handle: handle.into(),
+                    kind: "agent".into(),
+                    token_hash: None,
+                    last_seen: None,
+                    created_at: crate::now_ms(),
+                    fields: json!({"presence":"online","title":"x".repeat(notify::PART_BYTES / 2)})
+                        .to_string(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let (mut client, serving) = serve_socket(&hub, &g, 65536).await;
+    let read = |n| {
+        request(
+            n,
+            "obj_forward",
+            json!({"from":"missing","method":"obj_spaces"}),
+        )
+    };
+    socket_send(&mut client, read(1)).await;
+    socket_send(
+        &mut client,
+        request(
+            2,
+            "hello",
+            json!({
+                "protocol":"scp/1","bridge":true,"machine":"paged","parts":true
+            }),
+        ),
+    )
+    .await;
+    socket_send(&mut client, read(3)).await;
+    let early = socket_reply(&mut client).await;
+    assert_eq!(early["id"], 1);
+    assert_eq!(early["error"]["data"]["code"], "unauthorized");
+    let hello = socket_reply(&mut client).await;
+    assert_eq!(hello["id"], 2);
+    assert_eq!(hello["result"]["follow"], json!(["big"]));
+    for part in 1..=2 {
+        let frame = socket_reply(&mut client).await;
+        assert_eq!(frame["method"], "endpoints");
+        assert_eq!(frame["params"]["sync"]["part"], part);
+    }
+    let late = socket_reply(&mut client).await;
+    assert_eq!(late["id"], 3);
+    assert_eq!(late["error"]["data"]["code"], "not_found");
+    drop(client);
+    serving.await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn socket_pipeline(hub: &Arc<Hub>, g: &Grant, id: &str) {
+    let local = hub.account(g).await;
+    let (mut client, serving) = human_socket(hub, g).await;
+    let get = |n| request(n, "obj_get", json!({"item":id}));
+    // Keep every task pending while the socket consumes its first window.
+    let held = local.lock().await;
+    let home = held.obj.clone().unwrap();
+    for n in 2..34 {
+        socket_send(&mut client, get(n)).await;
+    }
+    // The duplex buffer cannot hold eight more frames.
+    let mut overflow = Box::pin(async {
+        for n in 34..42 {
+            socket_send(&mut client, get(n)).await;
+        }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut overflow)
+            .await
+            .is_err()
+    );
+    drop(held);
+    overflow.await;
+    let mut ids = Vec::new();
+    for _ in 0..40 {
+        let reply = socket_reply(&mut client).await;
+        assert_eq!(reply["result"]["title"], "latest", "{reply}");
+        ids.push(reply["id"].as_i64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, (2..42).collect::<Vec<_>>());
+
+    let (reached, release) = home.pause.arm(ITEM, id.into(), false, 0);
+    socket_send(&mut client, get(42)).await;
+    reached.await.unwrap();
+    // Force request 43 to touch last_seen, regardless of how long the burst took.
+    {
+        let held = local.lock().await;
+        let mut human = held
+            .endpoints()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.machine.is_empty() && e.kind == "human")
+            .unwrap();
+        human.last_seen = None;
+        hub.store.put_endpoint(&g.user_id, human).await.unwrap();
+    }
+    socket_send(
+        &mut client,
+        request(
+            43,
+            "obj_update",
+            json!({
+                "item":id,"set":{"title":"committed"}
+            }),
+        ),
+    )
+    .await;
+    socket_send(&mut client, get(44)).await;
+    let write = socket_reply(&mut client).await;
+    assert_eq!(write["id"], 43, "{write}");
+    assert_eq!(write["result"]["title"], "committed", "{write}");
+    let after = socket_reply(&mut client).await;
+    assert_eq!(after["id"], 44, "{after}");
+    assert_eq!(after["result"]["title"], "committed");
+    assert_eq!(after["result"]["version"], write["result"]["version"]);
+    release.send(()).unwrap();
+    let before = socket_reply(&mut client).await;
+    assert_eq!(before["id"], 42, "{before}");
+    assert_eq!(before["result"]["title"], "latest");
+
+    let (reached, release) = home.pause.arm(ITEM, id.into(), false, 0);
+    socket_send(
+        &mut client,
+        json!({"id":"panic","method":"obj_get","params":{"item":id}}),
+    )
+    .await;
+    reached.await.unwrap();
+    drop(release); // Panic inside the statement.
+    let error = socket_reply(&mut client).await;
+    assert_eq!(error["id"], "panic");
+    assert_eq!(error["error"]["code"], -32603, "{error}");
+    assert_eq!(error["error"]["data"]["code"], "unavailable");
+    socket_send(&mut client, get(45)).await;
+    let after = socket_reply(&mut client).await;
+    assert_eq!(after["id"], 45);
+    assert_eq!(after["result"]["title"], "committed", "{after}");
+    drop(client);
+    serving.await.unwrap();
+}
+
+async fn agent_reads(hub: &Arc<Hub>, g: &Grant) {
+    let local = hub.account(g).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let (mut client, serving) = serve_socket(hub, g, 65536).await;
+    socket_send(
+        &mut client,
+        request(
+            1,
+            "hello",
+            json!({
+                "protocol":"scp/1","machine":"direct","claim":{"handle":"reader"}
+            }),
+        ),
+    )
+    .await;
+    let hello = socket_reply(&mut client).await;
+    assert!(hello["result"]["token"].is_string(), "{hello}");
+    let limit = (home.engine.limits.obj_spaces_max * 4) as i64;
+    let spaces = |n| request(n, "obj_spaces", json!({}));
+    let calls = home.pause.reads.load(Ordering::SeqCst);
+    let flushes = home.pause.flushes.load(Ordering::SeqCst);
+    let (reached, release) = home.pause.arm(SPACES, limit.into(), false, 0);
+    socket_send(&mut client, spaces(2)).await;
+    reached.await.unwrap();
+    {
+        let held = local.lock().await;
+        let mut other = held
+            .endpoints()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.machine == "laptop" && e.handle == "impl")
+            .unwrap();
+        let mut f = fields(&other);
+        f["status"] = json!({"state":"waiting","note":"on review"});
+        other.fields = f.to_string();
+        other.last_seen = Some(other.last_seen.unwrap_or_default() + 1);
+        hub.store.put_endpoint(&g.user_id, other).await.unwrap();
+        let mut machine = hub
+            .store
+            .machines(&g.user_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "direct")
+            .unwrap();
+        machine.last_seen = None;
+        hub.store.put_machine(&g.user_id, machine).await.unwrap();
+    }
+    release.send(()).unwrap();
+    let read = socket_reply(&mut client).await;
+    assert_eq!(read["id"], 2);
+    assert_eq!(read["result"]["spaces"], json!([]), "{read}");
+    assert_eq!(home.pause.reads.load(Ordering::SeqCst), calls + 1);
+    assert_eq!(home.pause.flushes.load(Ordering::SeqCst), flushes);
+
+    // The same caller inherits access across machines only while its parent link holds.
+    let reader = {
+        let held = local.lock().await;
+        let reader = held
+            .endpoints()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.machine == "direct" && e.handle == "reader")
+            .unwrap();
+        let mut child = reader.clone();
+        let mut f = fields(&child);
+        f["parent_addr"] = json!("laptop/impl");
+        child.fields = f.to_string();
+        hub.store.put_endpoint(&g.user_id, child).await.unwrap();
+        reader
+    };
+    socket_send(&mut client, spaces(6)).await;
+    assert_eq!(
+        socket_reply(&mut client).await["result"]["spaces"][0]["address"],
+        "acme/scp"
+    );
+    let (reached, release) = home.pause.arm(SPACES, limit.into(), false, 0);
+    socket_send(&mut client, spaces(7)).await;
+    reached.await.unwrap();
+    {
+        let _held = local.lock().await;
+        hub.store.put_endpoint(&g.user_id, reader).await.unwrap();
+    }
+    release.send(()).unwrap();
+    assert_eq!(
+        socket_reply(&mut client).await["result"]["spaces"],
+        json!([])
+    );
+    assert_eq!(home.pause.reads.load(Ordering::SeqCst), calls + 4);
+
+    let (reached, release) = home.pause.arm(SPACES, limit.into(), false, 0);
+    socket_send(&mut client, spaces(3)).await;
+    reached.await.unwrap();
+    socket_send(&mut client, request(4, "leave", json!({}))).await;
+    let leave = socket_reply(&mut client).await;
+    assert_eq!(leave["id"], 4, "{leave}");
+    assert!(leave.get("error").is_none(), "{leave}");
+    release.send(()).unwrap();
+    let refused = socket_reply(&mut client).await;
+    assert_eq!(refused["id"], 3);
+    assert_eq!(
+        refused["error"]["data"]["code"], "unauthorized",
+        "{refused}"
+    );
+    assert_eq!(refused["error"]["message"], "endpoint released");
+    socket_send(&mut client, spaces(5)).await;
+    assert_eq!(socket_reply(&mut client).await["error"], refused["error"]);
+    assert_eq!(home.pause.reads.load(Ordering::SeqCst), calls + 5);
+    drop(client);
+    serving.await.unwrap();
+}
+
+async fn unlocked_chat_ticks(
+    hub: &Hub,
+    a: &scp_relay_store::Account,
+    owner: &ObjMember,
+    item: &Value,
+) -> Value {
+    let chat = call(hub, a, owner, "obj_chat_start", json!({"item":item["id"]}))
+        .await
+        .unwrap();
+    let local = hub.account_by_id(&a.id, &a.handle).await;
+    let mut held = local.lock().await;
+    let home = held.obj_home().await.unwrap();
+    let step = held
+        .obj_member_request(
+            "wait",
+            owner,
+            "obj_chat_messages",
+            &json!({
+                "chat":chat["id"],"after":1000,"wait_s":0.5
+            }),
+        )
+        .await
+        .unwrap();
+    // Even with a flush pending, the initial query and two ticks must run under contention.
+    home.host.staged_pending.fetch_add(1, Ordering::Release);
+    let (reached, release) = home
+        .pause
+        .arm(CHAT, chat["id"].as_str().unwrap().into(), false, 2);
+    let mut wait = Box::pin(hub.complete(&local, step));
+    tokio::select! {
+        hit = reached => hit.unwrap(),
+        out = &mut wait => panic!("chat wait missed its tick: {out:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("chat tick waited for the account"),
+    }
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut wait)
+            .await
+            .is_err()
+    );
+    drop(held);
+    assert_eq!(wait.await.unwrap()["messages"], json!([]));
+    assert!(!home.host.needs_flush());
+    chat
+}
+
+async fn cancelled_read_retries_only_unpublished_frames(
+    hub: &Hub,
+    a: &scp_relay_store::Account,
+    owner: &ObjMember,
+    chat: &Value,
+) {
+    let local = hub.account_by_id(&a.id, &a.handle).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let mut frames = local.lock().await.dashboard.subscribe();
+    let host: &dyn scp_objectives::engine::ObjHost = home.host.as_ref();
+    let id = chat["id"].as_str().unwrap();
+    for seq in [1, 2] {
+        host.chat_message(scp_objectives::engine::ObjChatMessageOut {
+            chat: id.into(),
+            owner: format!("mb_{}", owner.id),
+            space: "scp".into(),
+            message: serde_json::from_value(json!({"seq":seq,"from":"chat","text":"hi"})).unwrap(),
+        })
+        .await
+        .unwrap();
+    }
+
+    // Drop a retry while the dashboard checks the second turn's audience.
+    let members = hub.store.members(&a.id).await.unwrap();
+    assert!(!members.is_empty());
+    let retry = Some((
+        home.host.staged_pending.load(Ordering::Acquire),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    ));
+    *home.host.tick_retry.lock().unwrap() = retry;
+    let (reached, _release) = home.pause.arm(CHAT, id.into(), false, members.len());
+    let read = Box::pin(call(hub, a, owner, "obj_spaces", json!({})));
+    tokio::select! {
+        hit = reached => hit.unwrap(),
+        out = read => panic!("read missed publication: {out:?}"),
+    }
+    assert_eq!(frames.try_recv().unwrap()["message"]["seq"], 1);
+    assert!(frames.try_recv().is_err());
+    assert!(home.host.needs_flush());
+    assert_eq!(home.host.out.lock().unwrap().messages.len(), 1);
+    assert_eq!(*home.host.tick_retry.lock().unwrap(), retry);
+    call(hub, a, owner, "obj_spaces", json!({})).await.unwrap();
+    assert_eq!(frames.try_recv().unwrap()["message"]["seq"], 2);
+    assert!(frames.try_recv().is_err());
+    assert!(!home.host.needs_flush());
+    assert!(home.host.tick_retry.lock().unwrap().is_none());
+}
+
+async fn chat_ticks_back_off_only_unchanged_failures(
+    hub: &Hub,
+    a: &scp_relay_store::Account,
+    owner: &ObjMember,
+    chat: &Value,
+) {
+    let local = hub.account_by_id(&a.id, &a.handle).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let host = &home.host;
+    let id = chat["id"].as_str().unwrap();
+    let before = home.pause.flushes.load(Ordering::SeqCst);
+    host.stage("fail", &json!({})).await.unwrap();
+    let (tick, resume) = home.pause.arm(CHAT, id.into(), true, 2);
+    let mut wait = Box::pin(call(
+        hub,
+        a,
+        owner,
+        "obj_chat_messages",
+        json!({"chat":id,"after":1000,"wait_s":10}),
+    ));
+    tokio::select! {
+        hit = tick => hit.unwrap(),
+        out = &mut wait => panic!("chat wait missed its tick: {out:?}"),
+    }
+    assert_eq!(home.pause.flushes.load(Ordering::SeqCst), before + 1);
+    assert!(host.needs_flush());
+    assert!(!host.tick_due());
+
+    // New work makes the next tick retry the failed row without passing it.
+    host.stage("purge", &json!({"thread":"chat:gone"}))
+        .await
+        .unwrap();
+    assert!(host.tick_due());
+    let (next, _resume) = home.pause.arm(CHAT, id.into(), true, 0);
+    resume.send(()).unwrap();
+    tokio::select! {
+        hit = next => hit.unwrap(),
+        out = wait => panic!("chat wait ended before the next tick: {out:?}"),
+    }
+    assert_eq!(home.pause.flushes.load(Ordering::SeqCst), before + 2);
+    let remaining = host.staged(2).await.unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].kind, "fail");
+    assert_eq!(remaining[1].kind, "purge");
+    assert!(host.needs_flush());
+    assert!(!host.tick_due());
+
+    // A final locked read must retry even during the tick delay.
+    host.unstage(remaining[0].id).await.unwrap();
+    call(hub, a, owner, "obj_spaces", json!({})).await.unwrap();
+    assert_eq!(home.pause.flushes.load(Ordering::SeqCst), before + 3);
+    assert!(host.staged(1).await.unwrap().is_empty());
+    assert!(!host.needs_flush());
+}
+
+async fn chat_tick_publishes_rollover(
+    hub: &Hub,
+    a: &scp_relay_store::Account,
+    owner: &ObjMember,
+    chat: &Value,
+) {
+    let local = hub.account_by_id(&a.id, &a.handle).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let mut frames = local.lock().await.dashboard.subscribe();
+    let id = chat["id"].as_str().unwrap();
+    let (tick, resume) = home.pause.arm(CHAT, id.into(), true, 1);
+    let mut wait = Box::pin(call(
+        hub,
+        a,
+        owner,
+        "obj_chat_messages",
+        json!({"chat":id,"after":1000,"wait_s":10}),
+    ));
+    tokio::select! {
+        hit = tick => hit.unwrap(),
+        out = &mut wait => panic!("chat wait missed its tick: {out:?}"),
+    }
+
+    // Drop the retry after its rollover committed, leaving the cycle event in the engine queue.
+    home.host.skew.store(21 * 86_400_000, Ordering::Relaxed);
+    let limit = (home.engine.limits.obj_spaces_max * 4) as i64;
+    let (committed, _release) = home.pause.arm(SPACES, limit.into(), false, 1);
+    let rollover = Box::pin(call(hub, a, owner, "obj_spaces", json!({})));
+    tokio::select! {
+        hit = committed => hit.unwrap(),
+        out = rollover => panic!("missed rollover: {out:?}"),
+    }
+    assert!(frames.try_recv().is_err());
+    let (next, _resume) = home.pause.arm(CHAT, id.into(), true, 0);
+    resume.send(()).unwrap();
+    tokio::select! {
+        hit = next => hit.unwrap(),
+        out = &mut wait => panic!("chat wait ended before publication: {out:?}"),
+    }
+    let frame = frames.try_recv().expect("tick missed the cycle event");
+    assert_eq!(frame["type"], "obj");
+    assert_eq!(frame["event"]["type"], "cycle");
+}
+
+async fn close_during_upkeep_retry(hub: &Arc<Hub>, g: &Grant) {
+    let local = hub.account(g).await;
+    let connections = local.lock().await.connections.len();
+    let (mut client, mut serving) = human_socket(hub, g).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let mut frames = local.lock().await.dashboard.subscribe();
+    home.host.skew.store(14 * 86_400_000, Ordering::Relaxed);
+    let limit = (home.engine.limits.obj_spaces_max * 4) as i64;
+    // The second pass starts after rollover committed and before the engine drains its queue.
+    let (reached, release) = home.pause.arm(SPACES, limit.into(), false, 1);
+    socket_send(&mut client, request(2, "obj_spaces", json!({}))).await;
+    reached.await.unwrap();
+    assert!(frames.try_recv().is_err());
+    client.close(None).await.unwrap();
+    drop(client);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut serving)
+            .await
+            .is_err()
+    );
+    release.send(()).expect("teardown aborted the read");
+    serving.await.unwrap();
+    assert_eq!(local.lock().await.connections.len(), connections);
+    let mut seen = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        if frame["type"] == "obj" && frame["event"]["type"] == "cycle" {
+            seen.push(frame);
+        }
+    }
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(home.host.take().is_empty());
+    assert!(home.host.staged(1).await.unwrap().is_empty());
+}
+
+async fn close_with_stuck_read(hub: &Arc<Hub>, g: &Grant) {
+    let local = hub.account(g).await;
+    let connections = local.lock().await.connections.len();
+    let (mut client, serving) = human_socket(hub, g).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let limit = (home.engine.limits.obj_spaces_max * 4) as i64;
+    let (reached, mut release) = home.pause.arm(SPACES, limit.into(), false, 0);
+    socket_send(&mut client, request(2, "obj_spaces", json!({}))).await;
+    reached.await.unwrap();
+    client.close(None).await.unwrap();
+    drop(client);
+    tokio::time::timeout(hub.close_left() + Duration::from_secs(2), async {
+        release.closed().await;
+        serving.await.unwrap();
+        assert_eq!(local.lock().await.connections.len(), connections);
+    })
+    .await
+    .expect("a stuck read kept the socket open");
+}
+
+#[tokio::test]
+async fn demotion_before_the_snapshot_hides_a_later_private_edit() {
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-demote-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite://{}", dir.join("relay.db").display());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (hub, g) = fixture_at(&url, crate::http::Limits::default(), None).await;
+        let a = account(&hub, &g).await;
+        let owner = member("ana", Role::Owner, false);
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_space_create",
+            json!({"slug":"priv","key":"PRIV"}),
+        )
+        .await
+        .unwrap();
+        let item = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_create",
+            json!({
+                "space":"priv","kind":"issue","title":"original"
+            }),
+        )
+        .await
+        .unwrap();
+        let local = hub.account(&g).await;
+        let home = local.lock().await.obj_home().await.unwrap();
+        let (mut client, serving) = human_socket(&hub, &g).await;
+        let get = |n| request(n, "obj_get", json!({"item":item["id"]}));
+        socket_send(&mut client, get(2)).await;
+        assert_eq!(
+            socket_reply(&mut client).await["result"]["title"],
+            "original"
+        );
+        let (reached, release) = home
+            .pause
+            .arm(ITEM, item["id"].as_str().unwrap().into(), true, 0);
+        socket_send(&mut client, get(3)).await;
+        reached.await.unwrap();
+        let reader = member("member", Role::Owner, false);
+        let (batch_reached, resume_batch) =
+            home.pause
+                .arm(ITEM, item["id"].as_str().unwrap().into(), true, 0);
+        let checks = AtomicUsize::new(0);
+        let mut batch = Box::pin(hub.obj_rpc_while(
+            &a,
+            &reader,
+            json!([
+                {"jsonrpc":"2.0","id":7,"method":"obj_get","params":{"item":item["id"]}},
+                {"jsonrpc":"2.0","id":8,"method":"obj_spaces"}
+            ]),
+            || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                async { SignedIn::Ended }
+            },
+        ));
+        tokio::select! {
+            hit = batch_reached => hit.unwrap(),
+            out = &mut batch => panic!("member read missed its pause: {out}"),
+        }
+        assert!(futures_util::poll!(&mut batch).is_pending());
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+        {
+            let _held = local.lock().await;
+            let mut reader = hub.store.member(&a.id, "member").await.unwrap().unwrap();
+            reader.role = Role::Member;
+            let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+            let changed = sqlx::query(
+                "UPDATE members SET role = 'member', payload = ? WHERE account_id = ? AND id = ?",
+            )
+            .bind(serde_json::to_string(&reader).unwrap())
+            .bind(&a.id)
+            .bind(&reader.id)
+            .execute(&db)
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            db.close().await;
+        }
+        call(
+            &hub,
+            &a,
+            &owner,
+            "obj_update",
+            json!({
+                "item":item["id"],"set":{"title":"private edit"}
+            }),
+        )
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        let paused = socket_reply(&mut client).await;
+        assert_eq!(paused["id"], 3);
+        assert!(paused.get("result").is_none(), "{paused}");
+        assert_eq!(paused["error"]["data"]["code"], "not_found");
+        resume_batch.send(()).unwrap();
+        let replies = batch.await;
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[0]["error"], paused["error"]);
+        assert_eq!(replies[1]["id"], 8);
+        assert_eq!(replies[1]["error"]["data"]["code"], "unauthorized");
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        socket_send(&mut client, get(4)).await;
+        assert_eq!(paused["error"], socket_reply(&mut client).await["error"]);
+        drop(client);
+        serving.await.unwrap();
+    })
+    .await
+    .expect("demotion test stalled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn writers_serialize(
+    hub: &Hub,
+    a: &scp_relay_store::Account,
+    owner: &ObjMember,
+    item: &Value,
+) {
+    let local = hub.account_by_id(&a.id, &a.handle).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let update = |title: &str| {
+        call(
+            hub,
+            a,
+            owner,
+            "obj_update",
+            json!({"item":item["id"],"if_version":item["version"],"set":{"title":title}}),
+        )
+    };
+    let (reached, release) = home
+        .pause
+        .arm(ITEM, item["id"].as_str().unwrap().into(), false, 0);
+    let mut first = Box::pin(update("changed"));
+    tokio::select! {
+        hit = reached => hit.unwrap(),
+        out = &mut first => panic!("write missed its pause: {out:?}"),
+    }
+    assert!(local.try_lock().is_err());
+    let mut second = Box::pin(update("stale"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap()["title"], "changed");
+    assert_eq!(second.await.unwrap_err(), "conflict");
+}
+
+async fn concurrent_reads(backend: ObjBackend) {
+    let (base, g) = fixture().await;
+    let hub = Arc::new(
+        Hub::new(base.store.clone(), crate::http::Limits::default()).with_objectives(backend),
+    );
+    let a = account(&hub, &g).await;
+    let b = crate::admin::account(hub.store.as_ref(), "beta")
+        .await
+        .unwrap();
+    let owner = member("member", Role::Owner, false);
+    let other = member("bea", Role::Owner, false);
+    let (local, _, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    for (org, who) in [(&a, &owner), (&b, &other)] {
+        call(
+            &hub,
+            org,
+            who,
+            "obj_space_create",
+            json!({"slug":"scp","key":"SCP"}),
+        )
+        .await
+        .unwrap();
+    }
+    call(
+        &hub,
+        &a,
+        &owner,
+        "obj_space_member",
+        json!({"space":"scp","principal":"acme/laptop/impl","role":"member","tree":true}),
+    )
+    .await
+    .unwrap();
+    let item = call(
+        &hub,
+        &a,
+        &owner,
+        "obj_create",
+        json!({"space":"scp","kind":"issue","title":"original","agent":"acme/laptop/impl"}),
+    )
+    .await
+    .unwrap();
+    let peer = call(
+        &hub,
+        &b,
+        &other,
+        "obj_create",
+        json!({"space":"scp","kind":"issue","title":"other account"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item["short_id"], peer["short_id"]);
+    let home = local.lock().await.obj_home().await.unwrap();
+    let beta = hub.account_by_id(&b.id, &b.handle).await;
+    let peer_home = beta.lock().await.obj_home().await.unwrap();
+    let id = item["id"].as_str().unwrap();
+    peer_home
+        .host
+        .sql
+        .all(
+            "UPDATE obj_items SET id = ?, path = ? WHERE id = ?",
+            &[
+                id.into(),
+                format!("/{id}/").into(),
+                peer["id"].as_str().unwrap().into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let (mut client, serving) = serve_socket(&hub, &g, 65536).await;
+    let frame = |v: Value| Message::Text(v.to_string().into());
+    client
+        .send(frame(request(
+            1,
+            "hello",
+            json!({"protocol":"scp/1","observe":true}),
+        )))
+        .await
+        .unwrap();
+    let hello = socket_reply(&mut client).await;
+    assert_eq!(hello["result"]["account"], "acme", "{hello}");
+    let (slow, release_slow) = home.pause.arm(ITEM, id.into(), false, 0);
+    home.engine.sweep_chats().await.unwrap();
+    client
+        .send(frame(
+            json!({"id":"slow","method":"obj_get","params":{"item":id}}),
+        ))
+        .await
+        .unwrap();
+    slow.await.unwrap();
+    let limit = (home.engine.limits.obj_spaces_max * 4) as i64;
+    let (fast, release_fast) = home.pause.arm(SPACES, limit.into(), false, 0);
+    client
+        .send(frame(request(42, "obj_spaces", json!({}))))
+        .await
+        .unwrap();
+    fast.await.unwrap();
+    assert!(local.try_lock().is_ok());
+
+    let theirs = call(&hub, &b, &other, "obj_get", json!({"item":id}))
+        .await
+        .unwrap();
+    assert_eq!(theirs["id"], id);
+    assert_eq!(theirs["title"], "other account");
+    assert_eq!(theirs["space"], "beta/scp");
+    assert_eq!(theirs["principals"]["mb_bea"]["name"], "bea");
+    release_fast.send(()).unwrap();
+    let fast = socket_reply(&mut client).await;
+    assert_eq!(fast["id"], 42, "{fast}");
+    assert_eq!(fast["result"]["spaces"][0]["address"], "acme/scp");
+
+    writers_serialize(&hub, &a, &owner, &item).await;
+    let (reached, release) = home.pause.arm(ITEM, id.into(), false, 0);
+    let checks = AtomicUsize::new(0);
+    let mut batch = Box::pin(hub.obj_rpc_while(&a, &owner, json!([
+        {"jsonrpc":"2.0","id":7,"method":"obj_get","params":{"item":id}},
+        {"jsonrpc":"2.0","id":8,"method":"obj_update","params":{"item":id,"set":{"title":"latest"}}},
+        {"jsonrpc":"2.0","id":9,"method":"obj_get","params":{"item":id}}
+    ]), || {
+        checks.fetch_add(1, Ordering::SeqCst);
+        async { SignedIn::Holds }
+    }));
+    tokio::select! {
+        hit = reached => hit.unwrap(),
+        out = &mut batch => panic!("member read missed its pause: {out}"),
+    }
+    assert!(local.try_lock().is_ok());
+    assert!(futures_util::poll!(&mut batch).is_pending());
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        0,
+        "entry 8 started before 7 finished"
+    );
+    release.send(()).unwrap();
+    let replies = batch.await;
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    for (reply, id, title) in [
+        (&replies[0], 7, "changed"),
+        (&replies[1], 8, "latest"),
+        (&replies[2], 9, "latest"),
+    ] {
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["title"], title, "{reply}");
+    }
+    // Replace both hub caches before the old snapshot renders its principals.
+    home.host.refresh_view(
+        Vec::new(),
+        obj_host::Directory {
+            members: Vec::new(),
+            machines: Vec::new(),
+        },
+    );
+    release_slow.send(()).unwrap();
+    let slow = socket_reply(&mut client).await;
+    assert_eq!(slow["id"], "slow", "{slow}");
+    let old = &slow["result"];
+    assert_eq!(old["id"], id);
+    assert_eq!(old["title"], "original");
+    assert_eq!(old["space"], "acme/scp");
+    assert_eq!(old["principals"]["mb_member"]["name"], "member");
+    assert_eq!(
+        old["principals"][item["agent"].as_str().unwrap()]["name"],
+        "impl"
+    );
+    // The member keeps its role, but the machine no longer contributes to my_agents.
+    let mine = |n| request(n, "obj_items", json!({"view":"my_agents"}));
+    socket_send(&mut client, mine(50)).await;
+    assert_eq!(
+        socket_reply(&mut client).await["result"]["items"][0]["id"],
+        id
+    );
+    let (reached, release) = home.pause.arm(SPACES, limit.into(), false, 0);
+    socket_send(&mut client, mine(51)).await;
+    reached.await.unwrap();
+    let machine = {
+        let _held = local.lock().await;
+        let machine = hub
+            .store
+            .machines(&a.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "laptop")
+            .unwrap();
+        hub.store
+            .remove_machine(&a.id, "laptop", None)
+            .await
+            .unwrap();
+        machine
+    };
+    release.send(()).unwrap();
+    let refreshed = socket_reply(&mut client).await;
+    assert_eq!(refreshed["id"], 51);
+    assert_eq!(refreshed["result"]["items"], json!([]), "{refreshed}");
+    hub.store.put_machine(&a.id, machine).await.unwrap();
+    drop(client);
+    serving.await.unwrap();
+    socket_pipeline(&hub, &g, id).await;
+    agent_reads(&hub, &g).await;
+    let chat = unlocked_chat_ticks(&hub, &a, &owner, &item).await;
+    cancelled_read_retries_only_unpublished_frames(&hub, &a, &owner, &chat).await;
+    chat_ticks_back_off_only_unchanged_failures(&hub, &a, &owner, &chat).await;
+    check_upkeep_on_error(&hub, &g, &a, &owner).await;
+    close_during_upkeep_retry(&hub, &g).await;
+    chat_tick_publishes_rollover(&hub, &a, &owner, &chat).await;
+    close_with_stuck_read(&hub, &g).await;
+
+    for home in [home, peer_home] {
+        if home.host.sql.dialect() == scp_objectives::engine::Dialect::Postgres {
+            let schema = obj::ObjStores::schema(&home.host.account_id);
+            home.host
+                .sql
+                .all(&format!("DROP SCHEMA \"{schema}\" CASCADE"), &[])
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_objectives_reads_overlap_on_one_socket_and_stay_in_their_account() {
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-reads-"));
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        concurrent_reads(ObjBackend::Sqlite(dir.clone())),
+    )
+    .await
+    .expect("SQLite relay stalled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn postgres_objectives_reads_overlap_on_one_socket_and_stay_in_their_account() {
+    let Ok(url) = std::env::var("SCP_RELAY_TEST_PG").or_else(|_| std::env::var("SCP_TEST_PG_URL"))
+    else {
+        return;
+    };
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        concurrent_reads(ObjBackend::Postgres(url)),
+    )
+    .await
+    .expect("PostgreSQL relay stalled");
 }
 
 #[tokio::test]
@@ -923,34 +2097,43 @@ async fn upkeep_a_failing_read_committed_still_reaches_the_dashboards() {
     )
     .await
     .unwrap();
+    check_upkeep_on_error(&hub, &g, &a, &owner).await;
+}
+
+async fn check_upkeep_on_error(
+    hub: &Hub,
+    g: &Grant,
+    a: &scp_relay_store::Account,
+    owner: &ObjMember,
+) {
     call(
-        &hub,
-        &a,
-        &owner,
+        hub,
+        a,
+        owner,
         "obj_space_update",
         json!({"space":"scp","set":{"cycles":{"weeks":1,"starts_on":this_monday()}}}),
     )
     .await
     .unwrap();
     let cycles = call(
-        &hub,
-        &a,
-        &owner,
+        hub,
+        a,
+        owner,
         "obj_records",
         json!({"type":"cycle","space":"scp"}),
     )
     .await
     .unwrap();
     let item = call(
-        &hub,
-        &a,
-        &owner,
+        hub,
+        a,
+        owner,
         "obj_create",
         json!({"space":"scp","kind":"issue","title":"x","cycle":cycles["records"][0]["id"]}),
     )
     .await
     .unwrap();
-    let local = hub.account(&g).await;
+    let local = hub.account(g).await;
     let mut frames = local.lock().await.dashboard.subscribe();
     local
         .lock()
@@ -963,9 +2146,9 @@ async fn upkeep_a_failing_read_committed_still_reaches_the_dashboards() {
         .store(7 * 86_400_000, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
         call(
-            &hub,
-            &a,
-            &owner,
+            hub,
+            a,
+            owner,
             "obj_get",
             json!({"item":item["id"],"include":["nothing"]})
         )
@@ -1417,6 +2600,31 @@ async fn a_staged_message_goes_only_to_agents_that_may_still_read_its_event() {
             .any(|d| d["message"]["obj"]["type"] == "assigned"),
         "{sent:?}"
     );
+}
+
+#[tokio::test]
+async fn cancelling_a_staging_transaction_marks_work_after_a_racing_empty_drain() {
+    let (hub, g) = fixture().await;
+    let account = hub.account(&g).await;
+    let home = account.lock().await.obj_home().await.unwrap();
+    let (staged, reached) = oneshot::channel();
+    let host = &home.host;
+    let mut write = home.engine.sql().transaction(Box::pin(async move {
+        host.stage("purge", &json!({"thread":"chat:gone"})).await?;
+        staged.send(()).unwrap();
+        std::future::pending().await
+    }));
+    tokio::select! {
+        hit = reached => hit.unwrap(),
+        out = &mut write => panic!("transaction ended before cancellation: {out:?}"),
+    }
+    // A concurrent empty SELECT may clear the marker before the INSERT is visible.
+    assert_ne!(home.host.staged_pending.swap(0, Ordering::AcqRel), 0);
+    drop(write);
+    assert!(home.host.needs_flush());
+    account.lock().await.obj_flush().await;
+    assert!(!home.host.needs_flush());
+    assert!(home.host.staged(1).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2947,7 +4155,10 @@ async fn an_objectives_wait_over_a_socket_runs_to_the_websocket_limit_and_over_h
     let started = tokio::time::Instant::now();
     let step = account
         .obj_forward(
-            "wait",
+            obj::Request {
+                key: "wait",
+                connection: Some(&lid),
+            },
             &conn,
             &json!({"from":"","method":"obj_ask","params":{"item":item["id"],"text":"A or B?","wait_s":40}}),
         )
@@ -2957,6 +4168,11 @@ async fn an_objectives_wait_over_a_socket_runs_to_the_websocket_limit_and_over_h
         panic!("the ask does not wait");
     };
     assert!(wait.until() >= started + Duration::from_secs(40));
+    conn.socket.as_ref().unwrap().close(1000, "closed");
+    let closed = tokio::time::timeout(Duration::from_secs(1), wait.run())
+        .await
+        .expect("the forwarded wait missed its socket closing");
+    assert_eq!(closed.unwrap_err().code, "unauthorized");
     let step = account
         .obj_member_request(
             "http",
@@ -3956,6 +5172,61 @@ fn cancelling_a_read_does_not_defer_the_next_inline_judgement() {
             assert_eq!(t.judge.calls.load(Ordering::SeqCst), 1);
             assert!(!t.local.lock().await.judge.has_pending());
         }
+    });
+}
+
+#[test]
+fn aborting_a_snapshot_preserves_a_judged_ask_and_its_charge_on_the_same_socket() {
+    deep(async {
+        let dir = std::env::temp_dir().join(crate::random("scp-obj-judge-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("sqlite://{}", dir.join("relay.db").display());
+        for url in relay_stores(&file) {
+            let t = JudgedItem::new(&url).await;
+            let home = {
+                let mut local = t.local.lock().await;
+                let mut policy = local.judge.policy.clone().unwrap();
+                policy["budget"]["per_minute"] = json!(1);
+                local.judge.configure(Some(&policy));
+                local.obj_home().await.unwrap()
+            };
+            let p = json!({"item":t.item["id"],"client_id":"ask","text":"which?"});
+            let asking = t.forward("obj_ask", p.clone());
+            t.paused(1).await;
+
+            let limit = (home.engine.limits.obj_spaces_max * 4) as i64;
+            let (reached, _release) = home.pause.arm(SPACES, limit.into(), false, 0);
+            let read = t.forward("obj_spaces", json!({}));
+            tokio::time::timeout(Duration::from_secs(5), reached)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut local = t.local.try_lock().expect("snapshot held the account");
+            read.abort();
+            assert!(read.await.unwrap_err().is_cancelled());
+            assert_eq!(local.obj_kept.len(), 1);
+            assert!(!local.obj_kept.contains_key(&t.id));
+            assert_eq!(local.obj_sending.len(), 1);
+            assert!(!local.judge.has_pending());
+            assert!(
+                local
+                    .judge
+                    .spend("other", "other", crate::now_ms())
+                    .is_err()
+            );
+            drop(local);
+
+            t.judge.gate.add_permits(1);
+            let sent = asking.await.unwrap();
+            assert!(sent["result"]["message"].is_string(), "{sent}");
+            let replay = call(&t.hub, &t.account, &t.owner, "obj_ask", p)
+                .await
+                .unwrap();
+            assert_eq!(replay, sent["result"]);
+            assert_eq!(t.judge.calls.load(Ordering::SeqCst), 1);
+            t.check_settled().await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
     });
 }
 

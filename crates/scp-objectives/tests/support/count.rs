@@ -1,7 +1,7 @@
 //! Statement counter shared by the batch guard and obj_scale.
 use async_trait::async_trait;
 use scp_core::protocol::RelayError;
-use scp_objectives::engine::sql::{Dialect, ObjSql, Row, SqlValue, TxWork};
+use scp_objectives::engine::sql::{Dialect, ObjSql, Row, SnapshotReader, SqlValue, TxWork};
 use serde_json::Value;
 use std::sync::{
     Arc,
@@ -124,6 +124,10 @@ impl ObjSql for Counting {
 
     fn snapshots(&self) -> bool {
         self.inner.snapshots()
+    }
+
+    fn concurrent_reader(&self) -> Option<&dyn SnapshotReader> {
+        self.inner.concurrent_reader()
     }
 
     fn in_transaction(&self) -> Option<bool> {

@@ -9,8 +9,9 @@ use scp_objectives::engine::{
     ObjEndpointState, ObjEndpointStatus, ObjHost, ObjRequest, ObjSql, SqlValue,
 };
 use scp_objectives::types::{
-    ObjAgentStatus, ObjCaller, ObjPresence, ObjPrincipalKind, ObjPrincipalView,
+    ObjAgentStatus, ObjCaller, ObjCallerKind, ObjPresence, ObjPrincipalKind, ObjPrincipalView,
 };
+use std::collections::HashSet;
 use std::str::FromStr;
 
 /// Sequence numbers are local to a space or chat within this account.
@@ -84,11 +85,15 @@ pub(super) struct RelayHost {
     pub store: Arc<dyn RelayStore>,
     pub limits: crate::http::Limits,
     pub sql: Arc<dyn ObjSql>,
-    /// the account's endpoints as the running call sees them; the hub refreshes them before each call
+    /// the latest endpoints for work under the account lock
     pub rows: std::sync::Mutex<Arc<Vec<Endpoint>>>,
     pub out: std::sync::Mutex<Outbox>,
+    /// Advances on new work and transaction completion. Zero after a complete drain.
+    pub staged_pending: AtomicUsize,
+    /// Only intermediate chat polls back off after a failed flush.
+    pub tick_retry: std::sync::Mutex<Option<(usize, tokio::time::Instant)>>,
     /// set when staging work inside a change failed, which fails the change
-    pub failed: Arc<std::sync::atomic::AtomicBool>,
+    pub failed: AtomicBool,
     /// milliseconds the engine's clock runs ahead of the relay's, for tests
     pub skew: std::sync::atomic::AtomicI64,
     /// the account's members and machine bindings as the running call sees them, refreshed with the endpoints; none before the first
@@ -99,6 +104,150 @@ pub(super) struct RelayHost {
 pub(super) struct Directory {
     pub members: Vec<scp_relay_store::Member>,
     pub machines: Vec<scp_relay_store::Machine>,
+}
+
+/// An unlocked read keeps the endpoints and bindings it was admitted with, including across upkeep.
+#[derive(Clone)]
+pub(super) struct ReadView {
+    host: Arc<RelayHost>,
+    pub rows: Arc<Vec<Endpoint>>,
+    pub directory: Arc<Directory>,
+    access: Arc<std::sync::Mutex<ReadAccess>>,
+}
+
+/// Visibility lookups made by the engine, including filters from saved views.
+#[derive(Default)]
+pub(super) struct ReadAccess {
+    lineage: HashSet<String>,
+    all_rows: bool,
+    pub agents: Option<ObjCallerKind>,
+    pub machine_member: bool,
+    pub member_names: bool,
+    pub stewards: bool,
+}
+
+impl ReadAccess {
+    fn trace(&mut self, id: &str, ancestors: &[String]) {
+        if self.agents != Some(ObjCallerKind::Agent) {
+            self.lineage.insert(id.to_owned());
+            self.lineage.extend(ancestors.iter().cloned());
+        }
+    }
+}
+
+fn same_endpoint(a: &Endpoint, b: &Endpoint) -> bool {
+    a.id == b.id
+        && a.machine == b.machine
+        && a.handle == b.handle
+        && a.kind == b.kind
+        && a.token_hash.is_some() == b.token_hash.is_some()
+}
+
+fn same_parents(a: &Endpoint, b: &Endpoint) -> bool {
+    if a.fields == b.fields {
+        return true;
+    }
+    let (a, b) = (fields(a), fields(b));
+    ["parent_ep", "parent_addr"]
+        .iter()
+        .all(|&key| a[key].as_str() == b[key].as_str())
+}
+
+impl ReadView {
+    pub fn take_access(&self) -> ReadAccess {
+        std::mem::take(&mut *locked(&self.access))
+    }
+
+    pub async fn sender(&self, old: &Endpoint) -> Result<Option<Endpoint>> {
+        let host = &self.host;
+        Ok(host
+            .store
+            .endpoints_named(
+                &host.account_id,
+                &old.machine,
+                std::slice::from_ref(&old.handle),
+            )
+            .await?
+            .into_iter()
+            .find(|e| same_endpoint(old, e) && !retired(e)))
+    }
+
+    /// Check the sender and paths to its ancestors by address. A directory-wide filter can
+    /// also gain matches, so it needs the complete set of endpoint identities.
+    pub async fn check_rows(
+        &self,
+        access: &ReadAccess,
+        sender: Option<&Endpoint>,
+    ) -> Result<(bool, bool)> {
+        let host = &self.host;
+        let mut all = access.agents.is_some() || access.all_rows;
+        if !all && access.lineage.is_empty() && sender.is_none() {
+            return Ok((true, true));
+        }
+        if !all
+            && let Some(old) = sender
+            && (access.lineage.is_empty()
+                || (access.lineage.len() == 1 && access.lineage.contains(&old.id)))
+        {
+            let Some(current) = self.sender(old).await? else {
+                return Ok((false, false));
+            };
+            return Ok((
+                true,
+                access.lineage.is_empty() || same_parents(old, &current),
+            ));
+        }
+        let mut named = BTreeMap::<&str, Vec<String>>::new();
+        let mut expected = Vec::new();
+        if !all {
+            expected.extend(self.rows.iter().filter(|e| access.lineage.contains(&e.id)));
+            all = expected.len() != access.lineage.len();
+            if let Some(row) = sender
+                && !access.lineage.contains(&row.id)
+            {
+                expected.push(row);
+            }
+            for &row in &expected {
+                named
+                    .entry(&row.machine)
+                    .or_default()
+                    .push(row.handle.clone());
+            }
+        }
+        let mut current = Vec::new();
+        // Bound round trips even for a long path across many machines.
+        if all || named.len() > 2 || expected.len() > 500 {
+            current = host.store.endpoints(&host.account_id, None).await?;
+            expected = self.rows.iter().collect();
+        } else {
+            for (machine, handles) in named {
+                current.extend(
+                    host.store
+                        .endpoints_named(&host.account_id, machine, &handles)
+                        .await?,
+                );
+            }
+        }
+        let by_id: HashMap<_, _> = current.iter().map(|e| (&e.id, e)).collect();
+        let live = sender.is_none_or(|old| {
+            by_id
+                .get(&old.id)
+                .is_some_and(|e| same_endpoint(old, e) && !retired(e))
+        });
+        let subtree = access.agents == Some(ObjCallerKind::Agent);
+        let unchanged = expected.len() == current.len()
+            && expected.into_iter().all(|old| {
+                by_id.get(&old.id).is_some_and(|e| {
+                    same_endpoint(old, e)
+                        && (!(subtree || access.lineage.contains(&old.id)) || same_parents(old, e))
+                })
+            });
+        Ok((live, unchanged))
+    }
+}
+
+tokio::task_local! {
+    pub(super) static READ_VIEW: ReadView;
 }
 
 pub(super) fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -113,20 +262,60 @@ pub(super) struct MemberRow {
 }
 
 impl RelayHost {
+    pub fn needs_flush(&self) -> bool {
+        self.staged_pending.load(Ordering::Acquire) != 0 || !locked(&self.out).is_empty()
+    }
+
+    pub fn tick_due(&self) -> bool {
+        self.needs_flush()
+            && locked(&self.tick_retry).is_none_or(|(before, next)| {
+                self.staged_pending.load(Ordering::Acquire) != before
+                    || tokio::time::Instant::now() >= next
+            })
+    }
+
+    /// A cancelled INSERT or COMMIT can still land after another task's empty drain.
+    pub fn pending_on_drop(&self) -> impl Drop + '_ {
+        struct Pending<'a>(&'a AtomicUsize);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        Pending(&self.staged_pending)
+    }
+
+    fn read_view<T>(&self, get: impl FnOnce(&ReadView) -> T) -> Option<T> {
+        READ_VIEW
+            .try_with(|view| std::ptr::eq(self, view.host.as_ref()).then(|| get(view)))
+            .ok()
+            .flatten()
+    }
+
     pub fn rows(&self) -> Arc<Vec<Endpoint>> {
-        locked(&self.rows).clone()
+        self.read_view(|view| view.rows.clone())
+            .unwrap_or_else(|| locked(&self.rows).clone())
     }
 
     pub fn refresh(&self, rows: Vec<Endpoint>) {
         *locked(&self.rows) = Arc::new(rows);
     }
 
-    pub fn refresh_directory(&self, directory: Directory) {
-        *locked(&self.directory) = Some(Arc::new(directory));
+    pub fn refresh_view(self: &Arc<Self>, rows: Vec<Endpoint>, directory: Directory) -> ReadView {
+        let view = ReadView {
+            host: self.clone(),
+            rows: Arc::new(rows),
+            directory: Arc::new(directory),
+            access: Arc::default(),
+        };
+        *locked(&self.rows) = view.rows.clone();
+        *locked(&self.directory) = Some(view.directory.clone());
+        view
     }
 
     fn directory(&self) -> Option<Arc<Directory>> {
-        locked(&self.directory).clone()
+        self.read_view(|view| view.directory.clone())
+            .or_else(|| locked(&self.directory).clone())
     }
 
     /// A member principal as the account lists it now, with its current name and role; before the directory is read, as the hub
@@ -170,13 +359,14 @@ impl RelayHost {
 
     /// Stages work in the objectives store: inside a change, in its transaction.
     pub async fn stage(&self, kind: &str, payload: &Value) -> std::result::Result<(), RelayError> {
+        let _pending = self.pending_on_drop();
         self.sql
             .all(
                 "INSERT INTO obj_host_outbox (kind, payload) VALUES (?, ?)",
                 &[SqlValue::from(kind), SqlValue::from(payload.to_string())],
             )
-            .await
-            .map(|_| ())
+            .await?;
+        Ok(())
     }
 
     /// The oldest staged work.
@@ -230,11 +420,17 @@ impl RelayHost {
         if machine.is_empty() {
             return false;
         }
-        let client = self
-            .store
-            .machines(&self.account_id)
-            .await
-            .is_ok_and(|ms| ms.iter().any(|m| m.name == machine && m.kind == "client"));
+        let client = |ms: &[scp_relay_store::Machine]| {
+            ms.iter().any(|m| m.name == machine && m.kind == "client")
+        };
+        let client = match self.read_view(|view| client(&view.directory.machines)) {
+            Some(found) => found,
+            None => self
+                .store
+                .machines(&self.account_id)
+                .await
+                .is_ok_and(|ms| client(&ms)),
+        };
         client
             || self
                 .store
@@ -433,6 +629,7 @@ impl RelayHost {
         {
             if let Some(notice) = refusal.notice {
                 locked(&self.out).notices.push(notice);
+                self.staged_pending.fetch_add(1, Ordering::Release);
             }
             let code = ErrorCode::from_str(refusal.code).unwrap_or(ErrorCode::Unavailable);
             let mut error = RelayError::new(code, refusal.message);
@@ -529,6 +726,7 @@ impl ObjHost for RelayHost {
         if let Some(name) = input.strip_prefix("member:")
             && let Some(directory) = self.directory()
         {
+            self.read_view(|view| locked(&view.access).member_names = true);
             return directory
                 .members
                 .iter()
@@ -548,9 +746,20 @@ impl ObjHost for RelayHost {
             return rows.into_iter().next()?.str("id").ok();
         }
         if input.starts_with("mb_") {
+            self.read_view(|view| locked(&view.access).stewards = true);
             return self.listed(input).await.map(|m| m.id);
         }
-        let row = self.by_id(input).or_else(|| self.lookup(input))?;
+        let row = self.by_id(input).or_else(|| self.lookup(input));
+        self.read_view(|view| {
+            let mut access = locked(&view.access);
+            if let Some(row) = &row {
+                access.trace(&row.id, &[]);
+                access.machine_member |= row.kind == "human" && !row.machine.is_empty();
+            } else {
+                access.all_rows = true;
+            }
+        });
+        let row = row?;
         match self.machine_member(&row) {
             Some(member) => member,
             None => Some(row.id),
@@ -571,10 +780,15 @@ impl ObjHost for RelayHost {
                 break;
             }
             out.append(&mut up);
-            row = fields(top)["parent_addr"].as_str().and_then(|key| {
+            let f = fields(top);
+            row = f["parent_addr"].as_str().and_then(|key| {
                 rows.iter()
                     .find(|e| format!("{}/{}", e.machine, e.handle) == key)
             });
+            // A missing local parent can later supersede a cross-machine parent.
+            if f["parent_ep"].is_string() || (f["parent_addr"].is_string() && row.is_none()) {
+                self.read_view(|view| locked(&view.access).all_rows = true);
+            }
             if let Some(next) = row {
                 if next.id == endpoint || out.contains(&next.id) || out.len() > 512 {
                     break;
@@ -582,6 +796,7 @@ impl ObjHost for RelayHost {
                 out.push(next.id.clone());
             }
         }
+        self.read_view(|view| locked(&view.access).trace(endpoint, &out));
         out
     }
 
@@ -591,12 +806,23 @@ impl ObjHost for RelayHost {
             rows.iter().find(|e| e.id == a),
             rows.iter().find(|e| e.id == b),
         ) else {
+            self.read_view(|view| locked(&view.access).all_rows = true);
             return false;
         };
-        w.kind == "agent" && w.id != d.id && scope::ancestors(d, &rows).contains(&w.id)
+        if w.kind != "agent" || w.id == d.id {
+            return false;
+        }
+        let ancestors = scope::ancestors(d, &rows);
+        self.read_view(|view| {
+            let mut access = locked(&view.access);
+            access.trace(b, &ancestors);
+            access.trace(a, &[]);
+        });
+        ancestors.contains(&w.id)
     }
 
     async fn steward(&self, principal: &str) -> bool {
+        self.read_view(|view| locked(&view.access).stewards = true);
         if principal.starts_with("mb_") {
             return self
                 .listed(principal)
@@ -609,6 +835,7 @@ impl ObjHost for RelayHost {
 
     /// A member's agents are those on the machines it bound, an agent's its spawn subtree.
     async fn my_agents(&self, caller: &ObjCaller) -> MyAgents {
+        self.read_view(|view| locked(&view.access).agents = Some(caller.kind));
         let rows = self.rows();
         let agents = rows.iter().filter(|e| e.kind == "agent");
         match caller.kind {
@@ -721,6 +948,7 @@ impl ObjHost for RelayHost {
         message: ObjChatMessageOut,
     ) -> std::result::Result<(), RelayError> {
         locked(&self.out).messages.push(message);
+        self.staged_pending.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -735,6 +963,7 @@ impl ObjHost for RelayHost {
 
     async fn emit(&self, event: ObjEmitted) -> std::result::Result<(), RelayError> {
         locked(&self.out).events.push(event);
+        self.staged_pending.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }

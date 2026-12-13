@@ -119,10 +119,10 @@ pub enum MyAgents {
 /// What an engine needs from the broker or hub around it. Calls made while the engine holds a transaction run on the engine's
 /// task, so a host whose store routes by task (like the broker's) reads within that transaction.
 ///
-/// Every callback runs while the engine runs a call, so none may call back into the engine (its calls and its public methods
-/// such as `chat_reader` wait for the running call and would deadlock). `emit`, `start_chat`, `end_chat`, `chat_message` and
-/// `purge_thread` run once the change commits. `request` and `deliver` run inside the call's transaction: a host makes them part
-/// of its own transaction or outbox, so a call that rolls back sends nothing.
+/// Lookups must not reenter the engine. With concurrent reads they can overlap other lookups and writes, so keep
+/// caller state isolated. `request` and `deliver` run inside the call's transaction. The host enlists them in its
+/// transaction or outbox so a rollback sends nothing. `emit`, `start_chat`, `end_chat`, `chat_message` and `purge_thread`
+/// run after commit with the engine gate released and may call the engine again.
 #[async_trait]
 pub trait ObjHost: Send + Sync {
     /// `local` on a broker, the org handle on a hub

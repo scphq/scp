@@ -16,7 +16,7 @@ mod views;
 pub use events::{HIDDEN_ITEM_TEXT, ObjTarget, replace_short_id};
 pub use host::*;
 pub use rows::*;
-pub use sql::{Dialect, ObjSql, Row, SqlValue};
+pub use sql::{Dialect, ObjSql, Row, SnapshotReader, SqlValue};
 
 use crate::sql_args;
 pub(crate) use crate::types::{
@@ -97,6 +97,19 @@ pub const OBJ_MUTATING: &[&str] = &[
     "obj_chat_sent",
     "obj_idem_store",
     "obj_chat_failed",
+];
+
+/// Snapshot passes may only query, compute and record due upkeep.
+pub const OBJ_CONCURRENT_READS: &[&str] = &[
+    "obj_spaces",
+    "obj_get",
+    "obj_items",
+    "obj_records",
+    "obj_events",
+    "obj_inbox",
+    "obj_context",
+    "obj_chat_messages",
+    "obj_chats",
 ];
 
 pub const IDEMPOTENCY_MS: i64 = 86_400_000;
@@ -249,12 +262,13 @@ impl Ctx {
     }
 }
 
-/// The objectives engine of one home: a broker's local spaces or a hub's org spaces. Calls run one at a time, as in the
-/// single-threaded TS engine.
+/// The objectives engine of one home. Units run one at a time by default.
 pub struct Objectives {
     pub(crate) sql: Arc<dyn ObjSql>,
     pub(crate) host: Arc<dyn ObjHost>,
     pub limits: ObjLimits,
+    /// Snapshot passes share this lock. Host work and gated reads take it exclusively before `gate`.
+    exclusion: Option<tokio::sync::RwLock<()>>,
     gate: tokio::sync::Mutex<()>,
     /// committed callbacks waiting to be published, queued under `gate` and so in commit order; one leaves the queue only
     /// once its callback returned
@@ -267,6 +281,11 @@ pub struct Objectives {
     /// how many drains in a row the host refused the queue's head
     refusals: Mutex<u32>,
 }
+
+type Exclusive<'a> = (
+    tokio::sync::MutexGuard<'a, ()>,
+    Option<tokio::sync::RwLockWriteGuard<'a, ()>>,
+);
 
 /// Drains in a row a host may refuse one callback before it is dropped, so it never holds back the rest for good.
 const REFUSALS_MAX: u32 = 5;
@@ -662,12 +681,21 @@ impl Objectives {
             sql: Arc::new(sql::Classified(sql)),
             host,
             limits: limits.unwrap_or(OBJ_LIMITS),
+            exclusion: None,
             gate: tokio::sync::Mutex::new(()),
             queue: Mutex::new(std::collections::VecDeque::new()),
             draining: tokio::sync::Mutex::new(()),
             committing: Mutex::new(None),
             refusals: Mutex::new(0),
         }
+    }
+
+    /// Allows [`OBJ_CONCURRENT_READS`], ask polls and chat permission checks on capable stores to overlap one another
+    /// and the writer. Host lookups must be safe to run concurrently and keep caller state isolated. Reads may see a
+    /// commit before its callbacks queue.
+    pub fn with_concurrent_reads(mut self) -> Self {
+        self.exclusion = Some(tokio::sync::RwLock::new(()));
+        self
     }
 
     pub fn sql(&self) -> &dyn ObjSql {
@@ -683,8 +711,7 @@ impl Objectives {
         schema::migrate(self.sql.as_ref()).await
     }
 
-    /// Runs `work` alone, as a call does: in a transaction when `write`, else in one read. The engine's public methods for
-    /// hosts use it.
+    /// Runs `work` alone, excluding even concurrent reads, in a transaction when `write`, else in one read.
     pub async fn exclusive<'a>(
         &'a self,
         write: bool,
@@ -693,9 +720,41 @@ impl Objectives {
         self.exclusive_held(write, work).await.0
     }
 
+    async fn snapshot_reader(
+        &self,
+    ) -> Option<(&dyn SnapshotReader, tokio::sync::RwLockReadGuard<'_, ()>)> {
+        let lock = self.exclusion.as_ref()?;
+        if !self.sql.snapshots() || self.sql.in_transaction() != Some(false) {
+            return None;
+        }
+        let reader = self.sql.concurrent_reader()?;
+        Some((reader, lock.read().await))
+    }
+
+    async fn lookup<'a>(&'a self, work: sql::TxWork<'a>) -> Res<Value> {
+        if let Some((reader, _shared)) = self.snapshot_reader().await {
+            reader.read_only(work).await
+        } else {
+            self.exclusive(false, work).await
+        }
+    }
+
     /// [`Objectives::exclusive`], answering also the engine gate it still holds, so the caller queues what the work committed
     /// before another unit can commit.
     pub(crate) async fn exclusive_held<'s: 'a, 'a>(
+        &'s self,
+        write: bool,
+        work: BoxFuture<'a, Res<Value>>,
+    ) -> (Res<Value>, Exclusive<'s>) {
+        let exclusion = match &self.exclusion {
+            Some(lock) => Some(lock.write().await),
+            None => None,
+        };
+        let (out, gate) = self.gated(write, work).await;
+        (out, (gate, exclusion))
+    }
+
+    async fn gated<'s: 'a, 'a>(
         &'s self,
         write: bool,
         work: BoxFuture<'a, Res<Value>>,
@@ -885,8 +944,7 @@ impl Objectives {
         }
     }
 
-    /// One unit of a call under the engine gate: a mutating call's transaction, or one read. What it committed is queued
-    /// before the gate is released; a read's queues even when the read failed, as upkeep it ran committed on its own.
+    /// One pass of a call. A gated read queues even on failure, since its upkeep can commit independently.
     async fn unit(
         &self,
         ctx: &mut Ctx,
@@ -894,23 +952,38 @@ impl Objectives {
         params: Params,
         mutating: bool,
     ) -> Res<Value> {
+        if !mutating {
+            if ctx.snapshot
+                && OBJ_CONCURRENT_READS.contains(&method)
+                && let Some((reader, _shared)) = self.snapshot_reader().await
+            {
+                let out = reader.read_only(self.dispatch(ctx, method, params)).await;
+                if !ctx.outbox().is_empty() || !ctx.deliveries.is_empty() {
+                    ctx.deliveries.clear();
+                    return Err(sql::storage("snapshot read produced side effects"));
+                }
+                return out;
+            }
+            let (out, gate) = self
+                .exclusive_held(false, self.dispatch(ctx, method, params))
+                .await;
+            self.enqueue(ctx.outbox());
+            drop(gate);
+            return out;
+        }
         let ctx_ref = &mut *ctx;
         let (out, gate) = self
-            .exclusive_held(
-                mutating,
+            .gated(
+                true,
                 Box::pin(async move {
-                    if mutating {
-                        let out = self.idempotent(ctx_ref, method, params).await?;
-                        self.deliver(ctx_ref).await?;
-                        self.stage(ctx_ref);
-                        Ok(out)
-                    } else {
-                        self.dispatch(ctx_ref, method, params).await
-                    }
+                    let out = self.idempotent(ctx_ref, method, params).await?;
+                    self.deliver(ctx_ref).await?;
+                    self.stage(ctx_ref);
+                    Ok(out)
                 }),
             )
             .await;
-        if out.is_ok() || !mutating {
+        if out.is_ok() {
             self.enqueue(ctx.outbox());
         } else {
             ctx.outbox();
@@ -925,7 +998,7 @@ impl Objectives {
         local.in_tx = true;
         let local_ref = &mut local;
         let (out, gate) = self
-            .exclusive_held(
+            .gated(
                 true,
                 Box::pin(async move {
                     let fresh = self.space_fresh(space).await?;

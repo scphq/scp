@@ -2,7 +2,7 @@
 //! PostgreSQL form, and results decode to the same [`SqlValue`]s SQLite would give.
 use crate::engine::{
     schema::{OBJ_COLUMNS, OBJ_SCHEMA},
-    sql::{Dialect, ObjSql, Row, SqlValue, TxWork, storage},
+    sql::{Dialect, ObjSql, Row, SnapshotReader, SqlValue, TxWork, storage},
 };
 use async_trait::async_trait;
 use scp_core::protocol::RelayError;
@@ -26,18 +26,20 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 mod analyze;
 use analyze::{Analyzer, Changes};
 
-/// The advisory lock every objectives transaction holds, so writers serialize as they do on SQLite.
+/// The advisory lock every objectives writer holds, so writers serialize as they do on SQLite.
 const LOCK_KEY: i64 = 0x6f62_6a5f_7478;
 
-/// A pool for statements outside a transaction; a transaction holds one of its connections to its end.
+/// One connection reserved for write transactions when the pool has room for concurrent reads.
 pub struct PostgresObjStore {
     pool: PgPool,
     analyzer: Analyzer,
+    writer: PgPool,
+    readers: Option<Semaphore>,
     gate: Mutex<()>,
     id: usize,
     lock: i64,
@@ -70,6 +72,7 @@ tokio::task_local! {
     static IN_TX: (usize, Arc<Mutex<TxConn>>);
     /// the store whose read snapshot the current task runs in, `usize::MAX` for none
     static IN_READ: usize;
+    static STRICT_READ: usize;
 }
 
 static SAVEPOINTS: AtomicUsize = AtomicUsize::new(0);
@@ -305,14 +308,39 @@ impl PostgresObjStore {
         Ok(Self::from_pool(pool))
     }
 
-    /// A store on the pool's database, with the pool's settings. Its connections are its own, opened as they are needed
-    /// with the pool's connect options through [`session_options`].
+    /// A store on the pool's database with its own connections and [`session_options`].
+    /// One slot is reserved for writes and takes the first connection of any requested minimum.
+    /// A single-slot pool shares it with all work and disables snapshots.
+    /// With two slots, snapshots share the second with outside statements. Larger pools leave one
+    /// general slot for non-snapshot work.
     pub fn from_pool(pool: PgPool) -> Self {
         let options = session_options((*pool.connect_options()).clone());
-        let pool = pool.options().clone().connect_lazy_with(options);
+        let settings = pool.options();
+        let max = settings.get_max_connections();
+        let min = settings.get_min_connections().min(max);
+        let writer = settings
+            .clone()
+            .max_connections(max.min(1))
+            .min_connections(min.min(1))
+            .connect_lazy_with(options.clone());
+        let pool = if max > 1 {
+            settings
+                .clone()
+                .max_connections(max - 1)
+                .min_connections(min.saturating_sub(1))
+                .connect_lazy_with(options)
+        } else {
+            writer.clone()
+        };
         Self {
             pool,
             analyzer: Analyzer::default(),
+            writer,
+            readers: match max {
+                0 | 1 => None,
+                2 => Some(Semaphore::new(1)),
+                _ => Some(Semaphore::new((max - 2) as usize)),
+            },
             gate: Mutex::new(()),
             id: STORES.fetch_add(1, Ordering::Relaxed),
             lock: LOCK_KEY,
@@ -326,6 +354,7 @@ impl PostgresObjStore {
         self
     }
 
+    /// Connections for reads and outside statements, excluding the reserved writer.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
@@ -340,6 +369,10 @@ impl PostgresObjStore {
 
     fn reading(&self) -> bool {
         IN_READ.try_with(|id| *id == self.id).unwrap_or(false)
+    }
+
+    fn strict(&self) -> bool {
+        STRICT_READ.try_with(|id| *id == self.id).unwrap_or(false)
     }
 
     /// A transaction inside the open one: an `Err` from its work rolls back that work alone.
@@ -376,7 +409,7 @@ impl PostgresObjStore {
     async fn own<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
         let _gate = self.gate.lock().await;
         let tx = Arc::new(Mutex::new(TxConn {
-            conn: Some(self.pool.acquire().await.map_err(storage)?),
+            conn: Some(self.writer.acquire().await.map_err(storage)?),
             changes: Changes::default(),
             clean: false,
             abandoned: Abandoned::default(),
@@ -396,17 +429,16 @@ impl PostgresObjStore {
             Ok(v) => self.settle(&mut end).await.map(|()| v),
             e => e,
         };
-        match &out {
-            Ok(_) => {
-                if let Err(e) = end.run("COMMIT").await {
-                    end.clean = end.run("ROLLBACK").await.is_ok();
-                    return Err(e);
-                }
-                self.analyzer
-                    .committed(&self.pool, std::mem::take(&mut end.changes));
-            }
-            Err(_) => end.run("ROLLBACK").await?,
+        if out.is_err() {
+            end.clean = end.run("ROLLBACK").await.is_ok();
+            return out;
         }
+        if let Err(e) = end.run("COMMIT").await {
+            end.clean = end.run("ROLLBACK").await.is_ok();
+            return Err(e);
+        }
+        self.analyzer
+            .committed(&self.pool, std::mem::take(&mut end.changes));
         end.clean = true;
         out
     }
@@ -436,7 +468,26 @@ impl PostgresObjStore {
 
     pub async fn close(&self) {
         self.analyzer.close().await;
-        self.pool.close().await;
+        tokio::join!(self.pool.close(), self.writer.close());
+    }
+}
+
+#[async_trait]
+impl SnapshotReader for PostgresObjStore {
+    async fn read_only<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
+        if self.strict() {
+            return work.await;
+        }
+        if self.current().is_some() {
+            return Err(storage("a snapshot needs its own transaction"));
+        }
+        let readers = self
+            .readers
+            .as_ref()
+            .ok_or_else(|| storage("no reader capacity"))?;
+        // Queue excess snapshot passes before the pool's acquisition timeout starts.
+        let _permit = readers.acquire().await.map_err(storage)?;
+        STRICT_READ.scope(self.id, self.read(work)).await
     }
 }
 
@@ -477,6 +528,9 @@ impl ObjSql for PostgresObjStore {
     }
 
     async fn transaction<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
+        if self.strict() {
+            return Err(storage("transaction inside a read-only snapshot"));
+        }
         if self.reading() {
             return IN_READ.scope(usize::MAX, self.own(work)).await;
         }
@@ -504,14 +558,21 @@ impl ObjSql for PostgresObjStore {
             .scope(self.id, IN_TX.scope((self.id, tx.clone()), work))
             .await;
         let mut end = tx.lock().await;
-        end.run(if out.is_ok() { "COMMIT" } else { "ROLLBACK" })
-            .await?;
+        if out.is_err() {
+            end.clean = end.run("ROLLBACK").await.is_ok();
+            return out;
+        }
+        end.run("COMMIT").await?;
         end.clean = true;
         out
     }
 
     fn snapshots(&self) -> bool {
         true
+    }
+
+    fn concurrent_reader(&self) -> Option<&dyn SnapshotReader> {
+        self.readers.as_ref().map(|_| self as &dyn SnapshotReader)
     }
 
     fn in_transaction(&self) -> Option<bool> {
@@ -1208,4 +1269,75 @@ fn rewritten(statement: &str) -> (String, Vec<usize>) {
     sql.subquery_aliases();
     sql.order_nulls();
     sql.emit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scp_core::protocol::ErrorCode;
+
+    #[tokio::test]
+    async fn pool_budget_preserves_idle_settings_and_room_for_outside_statements() {
+        let idle = std::time::Duration::from_secs(60);
+        for (max, readers) in [
+            (1, None),
+            (2, Some(1)),
+            (3, Some(1)),
+            (4, Some(2)),
+            (8, Some(6)),
+        ] {
+            for min in 0..=max {
+                let pool = PgPoolOptions::new()
+                    .max_connections(max)
+                    .min_connections(min)
+                    .idle_timeout(idle)
+                    .connect_lazy_with(PgConnectOptions::new_without_pgpass());
+                let store = PostgresObjStore::from_pool(pool);
+                let writer = store.writer.options();
+                let general = store.pool.options();
+                assert_eq!(writer.get_max_connections(), 1);
+                assert_eq!(writer.get_min_connections(), min.min(1));
+                assert_eq!(writer.get_idle_timeout(), Some(idle));
+                assert_eq!(general.get_max_connections(), (max - 1).max(1));
+                let general_min = general.get_min_connections();
+                if max == 1 {
+                    assert_eq!(general_min, min);
+                } else {
+                    assert_eq!(writer.get_min_connections() + general_min, min);
+                }
+                assert_eq!(general.get_idle_timeout(), Some(idle));
+                assert_eq!(
+                    store.readers.as_ref().map(Semaphore::available_permits),
+                    readers
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_the_writer_before_rollback_keeps_the_refusal() {
+        let Ok(url) =
+            std::env::var("SCP_TEST_PG_URL").or_else(|_| std::env::var("SCP_RELAY_TEST_PG"))
+        else {
+            return;
+        };
+        let store = PostgresObjStore::connect(&url).await.unwrap();
+        let result = store
+            .transaction(Box::pin(async {
+                let tx = store.current().unwrap();
+                let conn = tx.lock().await.conn.take().unwrap();
+                conn.close().await.unwrap();
+                Err(RelayError::new(ErrorCode::InvalidParams, "refused"))
+            }))
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            RelayError::new(ErrorCode::InvalidParams, "refused")
+        );
+        store
+            .transaction(Box::pin(async { Ok(Value::Null) }))
+            .await
+            .unwrap();
+        store.close().await;
+    }
 }
