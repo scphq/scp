@@ -404,6 +404,18 @@ describe("relay setup", () => {
     expect(text).toContain("kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)")
   })
 
+  test("Kimi hooks follow the first line break and leave a CRLF config intact on uninstall", () => {
+    const rules = kimiHookRules()
+    const tables = kimiHooksToml(undefined, rules).text.replaceAll("\n", "\r\n")
+    for (const config of [KIMI_CONFIG.replaceAll("\n", "\r\n"), "# keep  \r\n\r\n", "# first\r\n# second\n# last\r\n"]) {
+      const { text } = kimiHooksToml(config, rules)
+      expect(text).toBe(`${config}\r\n${tables}`)
+      expect(kimiHooksToml(text, rules).text).toBe(text)
+      expect(kimiHooksToml(text.trimEnd(), []).text).toBe(config)
+      expect(kimiHooksToml(text, [])).toEqual({ text: config, removed: rules.length })
+    }
+  })
+
   test("a Kimi config is cut only where a table is wholly ours, and what cannot be read names no line of it", () => {
     expect(kimiHooksToml("hooks = []\n", [])).toEqual({ text: "hooks = []\n", removed: 0 })
     expect(kimiHooksToml("rate = nan\n", [])).toEqual({ text: "rate = nan\n", removed: 0 })
@@ -1250,6 +1262,8 @@ describe("relay setup failures and leftovers", () => {
 
   test("an unreadable hooks path is a ! problem for that harness, and the others are still set up and undone", () => {
     const f = fixture()
+    renameSync(f.files.kimiConfig, `${f.files.kimiConfig}.old`)
+    mkdirSync(f.files.kimiConfig)
     mkdirSync(userHooks(f).claude, { recursive: true })
     mkdirSync(dirname(userHooks(f).codex), { recursive: true })
     symlinkSync(userHooks(f).codex, userHooks(f).codex)
@@ -1257,6 +1271,7 @@ describe("relay setup failures and leftovers", () => {
     expect(code).toBe(1)
     expect(text).toMatch(/claude:\n(.*\n)*? {2}! hooks: skipped, ~\/\.claude\/settings\.json is unreadable/)
     expect(text).toContain("! hooks: skipped, ~/.codex/hooks.json: too many levels of symlinks")
+    expect(text).toContain("! hooks: skipped, ~/.kimi-code/config.toml is unreadable (EISDIR: illegal operation on a directory, read)")
     expect(readFileSync(userHooks(f).opencode, "utf8")).toBe(opencodePlugin())
     expect(readJson(f.files.claude).mcpServers[SERVER]).toBeDefined()
     expect(() => setup(f, { undo: true, hooks: true })).not.toThrow()

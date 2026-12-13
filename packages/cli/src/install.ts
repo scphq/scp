@@ -12,6 +12,7 @@ import {
   hookClient,
   hookEntries,
   type HookHarness,
+  KIMI_PUSH_WAIT_MAX_S,
   kimiHookRules,
   mergeHooks,
   musePlugin,
@@ -228,9 +229,10 @@ export function installHooks(options: InstallOptions): number {
 }
 
 /** how new relay messages reach each harness, and what it lacks */
-function injectionNotes(harness: HookHarness, scope: Scope, target: string, blockStop: boolean, wait: number): string[] {
+function injectionNotes(harness: HookHarness, scope: Scope, target: string, blockStop: boolean, pushWait: number): string[] {
   const stop = `a stop names each request not yet answered once, and is held while a require_reply request waits (at most ${LIMITS.stopBlocks} times a session)`
   const held = `${stop}; ${blockStop ? `with ${BLOCK_STOP} it is also held while messages are unread` : `add ${BLOCK_STOP} to also hold it while messages are unread`}`
+  const wait = harness === "kimi" ? Math.min(pushWait, KIMI_PUSH_WAIT_MAX_S) : pushWait
   const pushed =
     wait > 0
       ? `while workers you started with ${CLI_NAME} spawn still run, a stop waits up to ${wait} s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; ${PUSH_WAIT} 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it`
@@ -268,7 +270,7 @@ function injectionNotes(harness: HookHarness, scope: Scope, target: string, bloc
     case "kimi":
       return [
         `Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; ${held}`,
-        `${pushed}; Kimi continues a held stop once a turn, and caps the wait at 570 s`,
+        `${pushed}; Kimi continues a held stop once a turn`,
       ]
   }
 }

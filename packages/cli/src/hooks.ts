@@ -1596,11 +1596,12 @@ export const AGY_HOOK_SET = "scp"
 export type KimiRule = { event: string; command: string; timeout: number }
 /** the longest timeout Kimi gives a hook, in seconds */
 const KIMI_TIMEOUT_MAX_S = 600
+export const KIMI_PUSH_WAIT_MAX_S = KIMI_TIMEOUT_MAX_S - PUSH_TIMEOUT_MARGIN_S
 
 /** Kimi awaits every hook and takes nothing from one after a tool, which so offers none; its stop's push wait is cut so its timeout stays within Kimi's 600 s. */
 export function kimiHookRules(options: { blockStop?: boolean; pushWait?: number } & HookLaunch = {}): KimiRule[] {
   const line = (...extra: string[]) => hookCommand(options, ["hook", "kimi", ...extra])
-  const stop = stopArgs({ ...options, pushWait: Math.min(options.pushWait ?? PUSH_WAIT_DEFAULT_S, KIMI_TIMEOUT_MAX_S - PUSH_TIMEOUT_MARGIN_S) })
+  const stop = stopArgs({ ...options, pushWait: Math.min(options.pushWait ?? PUSH_WAIT_DEFAULT_S, KIMI_PUSH_WAIT_MAX_S) })
   return [
     ...["SessionStart", "UserPromptSubmit"].map((event) => ({ event, command: line(), timeout: HOOK_TIMEOUT_S })),
     { event: "PostToolUse", command: line(NO_INJECT), timeout: HOOK_TIMEOUT_S },

@@ -322,9 +322,23 @@ const SCENARIOS: Scenario[] = [
       { harness: "kimi", write: true },
       { harness: "kimi", write: true },
       { harness: "kimi", scope: "user", write: true, blockStop: true, pushWait: 3600 },
+      { harness: "kimi", pushWait: 15 },
       { harness: "kimi", write: true, pushWait: 0, env: { KIMI_CODE_HOME: "<root>/elsewhere" } },
       { harness: "kimi", scope: "project" },
     ],
+  },
+  {
+    name: "kimi keeps CRLF on install and reinstall",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[2]!.replaceAll("\n", "\r\n") },
+    runs: [
+      { harness: "kimi", write: true },
+      { harness: "kimi", write: true },
+    ],
+  },
+  {
+    name: "kimi config.toml is a directory",
+    dirs: [".kimi-code/config.toml"],
+    runs: [{ harness: "kimi", write: true }],
   },
   {
     name: "kimi names no line of a config that is not TOML",

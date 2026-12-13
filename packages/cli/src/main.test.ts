@@ -209,6 +209,13 @@ describe("swarm help", () => {
     expect((await swarm(["help", "frobnicate"])).stderr).toContain('unknown command "frobnicate"')
   })
 
+  test("Kimi help distinguishes prompt delivery and the stop limits", () => {
+    const help = RELAY_HELP.replace(/\s+/g, " ")
+    expect(help).toContain("with prompts only for kimi")
+    expect(help).toContain("swarm caps --push-wait at 570 s in the stop hook it writes for Kimi")
+    expect(help).toContain("Kimi continues a held stop once a turn")
+  })
+
   test("a verb's --help prints its entries of the full reference, with the notes after them and the placeholders they use", async () => {
     const send = (await swarm(["send", "--help"])).stdout
     expect(send).toBe(`${verbHelp("send")}\n`)

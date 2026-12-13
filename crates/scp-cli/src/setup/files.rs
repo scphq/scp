@@ -21,7 +21,7 @@ pub fn fs_error(syscall: &str, path: &str) -> impl Fn(std::io::Error) -> String 
     move |error| node_fs_error(&error, &syscall, &path)
 }
 
-fn read_bytes(file: &str) -> Result<Vec<u8>, String> {
+pub(super) fn read_bytes(file: &str) -> Result<Vec<u8>, String> {
     std::fs::read(file).map_err(|error| match error.raw_os_error() {
         Some(libc::EISDIR) => "EISDIR: illegal operation on a directory, read".to_owned(),
         _ => node_fs_error(&error, "open", file),

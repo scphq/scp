@@ -217,14 +217,17 @@ agent sessions:
   swarm hooks install --harness claude|codex|opencode|agy|muse|kimi [--scope project|user|local] [--write]
         [--block-stop-on-unread] [--push-wait S] prints the hooks and their file; --write merges them in (with a backup); claude
                                                  defaults to local (.claude/settings.local.json), muse and kimi to user, the others to project.
-                                                 They report activity and hand the model new messages after tools and with prompts;
+                                                 They report activity and hand the model new messages after tools and with prompts
+                                                 (with prompts only for kimi);
                                                  a stop names each unanswered request once and is held while a require_reply request
                                                  waits; --block-stop-on-unread also holds it while messages are unread (3 times a session).
                                                  While workers you started with swarm spawn (not --no-push) run, a stop of claude,
-                                                 codex, grok, muse or kimi waits up to --push-wait S (default 600) for their next message
+                                                 codex, grok or muse waits up to --push-wait S (default 600) for their next message
                                                  or handback and continues with it, at most 20 times a prompt; a prompt you type ends
                                                  the wait. On by default, since spawning is explicit; 0 turns it off, and
-                                                 $SCP_PUSH_WAIT=S lowers it for one session (0 opts out)
+                                                 $SCP_PUSH_WAIT=S lowers it for one session (0 opts out).
+                                                 Kimi also waits for workers. swarm caps --push-wait at 570 s in the stop hook it writes
+                                                 for Kimi, and Kimi continues a held stop once a turn.
   swarm setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--undo] [--bin PATH] [--engine auto|ts|native]
                                                  mounts the shim and installs the hooks (--no-hooks: the shim only) in every installed
                                                  harness at user scope; prints the plan, --write applies it, --undo removes what it added
