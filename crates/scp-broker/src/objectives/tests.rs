@@ -1342,7 +1342,10 @@ async fn review_fence(engine: Engine) {
         let error = call(method, args).await.expect_err(method);
         let code = error.data.expect("code").code;
         assert_eq!(code, ErrorCode::Unavailable, "{method}");
-        assert_eq!(error.message, "this home requires review support", "{method}");
+        assert_eq!(
+            error.message, "this home requires review support",
+            "{method}"
+        );
     };
 
     let space = call("obj_space_create", json!({"slug": "alpha", "key": "ALP"}))
