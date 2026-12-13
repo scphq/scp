@@ -3315,7 +3315,10 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
         )
         .await;
         let objectives = started.elapsed();
-        assert!(matches!(updated, Ok(Ok(_))), "{url}: poll {polls} {updated:?}");
+        assert!(
+            matches!(updated, Ok(Ok(_))),
+            "{url}: poll {polls} {updated:?}"
+        );
         let started = tokio::time::Instant::now();
         let probe = hub
             .store
@@ -3411,7 +3414,12 @@ async fn a_waiting_ask_dropped_at_any_point(url: &str) {
         );
         let seqs: Vec<_> = open.iter().map(|d| d.seq).collect();
         let reply = ack(&seqs).await;
-        assert_eq!(reply["result"]["acked"], open.len(), "{}: {reply}", context());
+        assert_eq!(
+            reply["result"]["acked"],
+            open.len(),
+            "{}: {reply}",
+            context()
+        );
         if let Some(answer) = answer {
             let result = answer.unwrap_or_else(|e| panic!("{}: {e}", context()));
             assert_eq!(result["message"].as_str(), ask_id, "{}", context());
