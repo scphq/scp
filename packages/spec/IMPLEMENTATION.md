@@ -85,13 +85,16 @@ An agent's shell commands run as children of its harness. A CLI that runs in suc
 1. The CLI reads the process table once and computes `lineage` (process keys from its parent upward) and `self` (the harness lineage).
 2. The harness lineage walk follows SPEC Appendix E.4.
 3. When the harness lineage is empty in a codex shell, the CLI tries a local shim binding:
-   - Codex markers are `CODEX_THREAD_ID`, then `CODEX_SANDBOX` (such as `seatbelt`) or `CODEX_SANDBOX_NETWORK_DISABLED`. With a nonempty `KIMI_CODE_SESSION_ID`, these markers alone cannot select the fallback. An explicit `SCP_HARNESS=codex` or `SCP_HARNESS=codex-desktop` selects it even with `SCP_HARNESS_DETECT=0`, which disables marker-based inference.
+   - Codex markers are `CODEX_THREAD_ID`, then `CODEX_SANDBOX` (such as `seatbelt`) or `CODEX_SANDBOX_NETWORK_DISABLED`. An explicit `SCP_HARNESS=codex` or `SCP_HARNESS=codex-desktop` selects the fallback even with `SCP_HARNESS_DETECT=0`, which disables marker-based inference.
+   - With a nonempty `KIMI_CODE_SESSION_ID`, a failed process-table read skips both bindings and leaves the walk unread (SPEC Appendix E.7). A successful read with a hidden harness uses the usual Codex rules.
    - The codex MCP shim writes `<relay dir>/bindings/pid-<harness pid>.json` containing `{process, handle, harness}`, with mode `0600`, and removes it on exit when possible. The process MUST be a full `pid:<pid>:<start time>` key.
    - `swarm codex` sets a fresh random 32-character hex `SCP_SHIM_BINDING` in the harness environment and passes it to the shim through `env_vars`. The shim also writes `bindings/key-<SCP_SHIM_BINDING>.json`. The CLI tries this binding first, so a pid namespace can recover the host harness key. `swarm spawn` removes the spawner's binding key from the worker's environment.
    - Without a usable key binding, the CLI climbs from its parent through the visible process table to the first missing parent pid and tries that pid's binding. The binding's process pid MUST equal the missing pid.
    - With a valid codex binding, both `lineage` and `self` contain the visible keys followed by the binding's process key, and the harness is codex. Without one, `swarm join` reports that the codex sandbox hides the harness and directs the agent to `relay_join` (MCP) with the name and `under` it was given.
    - A binding does not open the socket: a sandbox that refuses the connection to the relay socket ("Joining and linking from the CLI") makes the CLI name the MCP tools instead.
 4. The CLI sends `hello {observe, self, lineage}`. The broker binds the endpoint that `self` places with auth `self`.
+
+When `KIMI_CODE_SESSION_ID` is nonempty, the nearest identified harness takes precedence over inherited markers and `SCP_HARNESS` for broker startup and thread forwarding. The `t3code` label can refer to several providers, so the CLI uses the usual Codex environment checks for that label.
 
 ### Identity resolution in the CLI
 
@@ -141,7 +144,7 @@ A harness whose tool protocol supports server-initiated messages MAY receive mes
 The spawn operation (reference: `swarm spawn [flags] -- <harness command>`) runs a worker harness under a fresh spawn grant:
 
 1. Mint a spawn grant with `ttl_s` 3600, `bind_process` set to the spawner's own process key, and the defaults of SPEC section 9.2.
-2. Build the worker's environment from the spawner's minus the spawner's identity variables (those of SPEC Appendix E.5, plus `SCP_SPAWN_RUNNER` and `CODEX_INTERNAL_ORIGINATOR_OVERRIDE`), plus the grant's environment and labels.
+2. Remove the spawner's identity variables from the worker's environment, including those of SPEC Appendix E.5, `SCP_SPAWN_RUNNER`, `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` and the spawning harness's session markers. Keep `CODEX_SANDBOX` and `CODEX_SANDBOX_NETWORK_DISABLED`. Then add the grant's environment and labels.
 3. Append the steer note (SPEC section 8.7) to the worker's prompt where the harness takes a prompt argument, and apply harness-specific arguments that let the worker use its relay tools.
 4. Run the harness, forwarding signals, and capture the tail of its output when standard output is not a terminal.
 5. When the worker exits 0 and its harness resumes a headless session (reference: `codex exec`), call `spawn_steers {grant, take: true}`. It returns the harness session id the worker's hooks reported and the spawner's messages to the worker it never read; with a session and such steers they are marked read, and the spawn resumes the session with them as the prompt, at most twice. A resumed run that exits non-zero leaves those steers `unapplied` (SPEC section 9.3).
@@ -474,7 +477,7 @@ Kimi Code reads hooks from the `[[hooks]]` tables of `~/.kimi-code/config.toml` 
 - Only interactive Kimi sessions continue a held stop, once per turn. In print mode (`kimi -p`), Kimi drops a denied stop. Messages arrive with the next prompt.
 - Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang `kimi -p`. It asks `inject` for `prompt_only` and, at Stop, `push_now` unless `--push-wait 0` or `SCP_PUSH_WAIT=0` disables pushes. Installs omit positive waits and use a 10 s Stop timeout.
 - After printing a denial the hook sends `injected` with `pending_stop`. The broker stores it on the endpoint. A Stop with `stop_hook_active: true` or a UserPromptSubmit with `is_steer: true` from the same `session_id` confirms it. That Stop offers nothing. A steer sends `prompted {steer: true, session_id}` before injecting other unread messages. Any other prompt or a matching SessionEnd releases the offer immediately without confirming it.
-- A session starts with its first prompt, so its endpoint appears then. Kimi's shell tool sets `KIMI_CODE_SESSION_ID` to identify its shells. Another harness started from a Kimi shell can inherit it, so any other recognized harness marker takes precedence in environment detection.
+- A session starts with its first prompt, so its endpoint appears then. Kimi's shell tool sets `KIMI_CODE_SESSION_ID` to identify its shells. Another harness started from a Kimi shell can inherit it, so other recognized harness markers take precedence in environment detection. The Codex sandbox markers count only when `SCP_HARNESS_DETECT` is not `0`.
 - A Kimi session's claims carry no `harness_session`. The broker repairs split sessions across restarts and reports wake diagnostics (`wake_note`) only for Claude Code. This release has no idle wake for Kimi, so `swarm list` shows `turn` in the `WAKE` column when the session is idle.
 - An interactive session asks the user to approve each relay tool; `kimi -p` approves by itself.
 

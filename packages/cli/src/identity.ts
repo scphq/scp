@@ -42,11 +42,13 @@ const BOUND_HARNESSES: ReadonlySet<string> = new Set(["codex", "codex-desktop", 
 const BINDING_KEY = /^[0-9a-f]{1,128}$/
 const BINDING_PROCESS = /^pid:([1-9][0-9]*):[A-Za-z0-9:-]{1,64}$/
 
-/** Kimi and Codex shells can inherit each other's markers in either nesting order. */
+/**
+ * Whether to use Codex shell rules for shim recovery, broker startup and thread forwarding.
+ * `walked` is the nearest harness found by the process walk or a shim binding. T3 Code's label alone leaves the provider unknown.
+ */
 export function codexShell(env: Env, walked?: string): boolean {
-  const kimi = !!env.KIMI_CODE_SESSION_ID
-  const harness = kimi && inferring(env) && walked ? walked : env.SCP_HARNESS
-  return harness === "codex" || harness === "codex-desktop" || (!kimi && inferring(env) && detectHarness(env) === "codex")
+  if (env.KIMI_CODE_SESSION_ID && walked && walked !== T3CODE) return walked === "codex" || walked === "codex-desktop"
+  return env.SCP_HARNESS === "codex" || env.SCP_HARNESS === "codex-desktop" || (inferring(env) && detectHarness(env) === "codex")
 }
 
 /** publish the codex shim's harness key for shells whose sandbox hides its process */
@@ -120,6 +122,8 @@ export function readMuseLaunch(key: string, env: Env, dir?: string): MuseLaunch 
 
 /** a shim binding by launch key, else the first ancestor pid missing from the sandbox's process table */
 export function readShimBinding(env: Env, pid: number, table: PsCommTable | undefined): ShimBinding | undefined {
+  // A Kimi shell can inherit both the Codex launch key and SCP_HARNESS from its parent.
+  if (!table && env.KIMI_CODE_SESSION_ID) return undefined
   const read = (name: string, expectedPid?: number): ShimBinding | undefined => {
     try {
       const binding = JSON.parse(readOwnedFile(join(relayDir(env), "bindings", `${name}.json`))) as ShimBinding
