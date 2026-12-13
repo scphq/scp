@@ -623,6 +623,12 @@ export function askText(result: AskResult): string {
   return [`no reply yet, call relay_ask_wait with id ${result.id}`, ...reachLines(result.deliveries ?? [], true)].join("\n")
 }
 
+/** relay_decide's answer: the reply or expiry as relay_ask shows them, else that the answer reaches the agent as a message */
+export function decideText(result: AskResult): string {
+  if (result.reply || result.expired) return askText(result)
+  return `decision ${result.id} has no answer yet: end your turn, since your user's answer reaches you as a message; relay_ask_wait with id ${result.id} waits for it here instead`
+}
+
 const REMOTE_NAMES = new Set([
   "relay_whoami",
   "relay_list",

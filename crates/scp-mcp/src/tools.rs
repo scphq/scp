@@ -748,6 +748,17 @@ pub fn ask_text(result: &Value) -> String {
     lines.join("\n")
 }
 
+/// relay_decide's answer: the reply or expiry as relay_ask shows them, else that the answer reaches the agent as a message
+pub fn decide_text(result: &Value) -> String {
+    if truthy(get(result, "reply")) || truthy(get(result, "expired")) {
+        return ask_text(result);
+    }
+    let id = js(get(result, "id"));
+    format!(
+        "decision {id} has no answer yet: end your turn, since your user's answer reaches you as a message; relay_ask_wait with id {id} waits for it here instead"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

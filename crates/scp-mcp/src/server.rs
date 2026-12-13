@@ -7,10 +7,10 @@ use crate::render::{
     widen_text, wrap_message, wrap_peek,
 };
 use crate::tools::{
-    MCP_PROTOCOLS, ToolInputError, ToolResult, ask_text, bool_arg, delivered, get, group_text,
-    held_text, js, js_trim, list_line, one_of, peek_turns, publish_text, quote, recipients,
-    redacted_text, required, scope_text, seconds, seen_text, selectors, sent_content, shown_rows,
-    status_line, str_arg, text, tool_names, tools_json, topic_text, truthy, whole,
+    MCP_PROTOCOLS, ToolInputError, ToolResult, ask_text, bool_arg, decide_text, delivered, get,
+    group_text, held_text, js, js_trim, list_line, one_of, peek_turns, publish_text, quote,
+    recipients, redacted_text, required, scope_text, seconds, seen_text, selectors, sent_content,
+    shown_rows, status_line, str_arg, text, tool_names, tools_json, topic_text, truthy, whole,
 };
 use crate::{Claim, LocalFuture, Membership};
 use scp_core::protocol::{CLI_NAME, LIMITS, STATUS_STATES};
@@ -689,7 +689,27 @@ impl Shim {
     /// a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call
     /// tried once more
     async fn call(self: &Rc<Self>, method: &str, params: Value) -> Result<Value, CallError> {
+        self.call_serving(method, params, None).await
+    }
+
+    /// [`Self::call`], each attempt refused `unavailable` before it is sent when its connection's broker does not list `needs`:
+    /// the capability and the refusal
+    async fn call_serving(
+        self: &Rc<Self>,
+        method: &str,
+        params: Value,
+        needs: Option<(&str, &str)>,
+    ) -> Result<Value, CallError> {
+        let serves = || match needs {
+            Some((capability, refusal))
+                if !self.served.borrow().iter().any(|c| c == capability) =>
+            {
+                Err(CallError::relay("unavailable", refusal))
+            }
+            _ => Ok(()),
+        };
         let first = self.ensure().await?;
+        serves()?;
         match self.request(&first, method, params.clone()).await {
             Ok(result) => Ok(result),
             Err(error) if self.stopped.get() => Err(error),
@@ -706,7 +726,9 @@ impl Shim {
                         first.close();
                     }
                 }
-                self.request(&self.ensure().await?, method, params).await
+                let next = self.ensure().await?;
+                serves()?;
+                self.request(&next, method, params).await
             }
         }
     }
@@ -1041,14 +1063,6 @@ impl Shim {
                 for key in ["options", "context", "refs"] {
                     put(&mut decision, key, args.get(key).cloned());
                 }
-                self.ensure().await?;
-                if !self.served.borrow().iter().any(|c| c == "decisions") {
-                    return Err(CallError::relay(
-                        "unavailable",
-                        "the relay broker serves no decisions: update it",
-                    )
-                    .into());
-                }
                 let mut params = Map::new();
                 params.insert("to".into(), "local/".into());
                 params.insert("decision".into(), Value::Object(decision));
@@ -1057,11 +1071,17 @@ impl Shim {
                     params.insert("data_class".into(), "private".into());
                 }
                 params.insert("client_id".into(), Value::String(client_id()));
-                let result = self.call("ask", Value::Object(params)).await?;
+                let needs = (
+                    "decisions",
+                    "the relay broker serves no decisions: update it",
+                );
+                let result = self
+                    .call_serving("ask", Value::Object(params), Some(needs))
+                    .await?;
                 if let Some(reply) = get(&result, "reply").filter(|r| truthy(Some(r))) {
                     self.remember(reply);
                 }
-                Ok(text(&ask_text(&result), false))
+                Ok(text(&decide_text(&result), false))
             }
             "relay_set_status" => {
                 let state = required(args, "state")?;
