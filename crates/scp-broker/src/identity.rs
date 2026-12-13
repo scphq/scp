@@ -1478,6 +1478,7 @@ pub(crate) struct SessionTree {
     parents: std::collections::HashMap<String, Vec<String>>,
     aliases: HashSet<String>,
     selectors: Vec<String>,
+    judge_selectors: Vec<String>,
 }
 
 fn compatible_rules(tool: &Row, hook: &Row) -> bool {
@@ -1597,6 +1598,10 @@ impl SessionTree {
         let compatible = compatible_rules(a, b)
             && self.selectors.iter().all(|sel| {
                 matches(sel, tool, None, Some(&bound)) == matches(sel, hook, None, Some(&bound))
+            })
+            // The survivor may gain judge coverage but must keep the tool's coverage.
+            && self.judge_selectors.iter().all(|sel| {
+                !matches(sel, tool, None, Some(&bound)) || matches(sel, hook, None, Some(&bound))
             });
         Some(MergeGraph {
             compatible,
@@ -1613,12 +1618,14 @@ impl Core {
         &self,
         world: &crate::world::World,
     ) -> Result<SessionTree, RpcError> {
+        let (selectors, judge_selectors) = world
+            .policy
+            .as_ref()
+            .map(crate::policy::session_selectors)
+            .unwrap_or_default();
         let mut tree = SessionTree {
-            selectors: world
-                .policy
-                .as_ref()
-                .map(crate::policy::session_selectors)
-                .unwrap_or_default(),
+            selectors,
+            judge_selectors,
             ..SessionTree::default()
         };
         for row in world.agents() {

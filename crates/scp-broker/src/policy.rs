@@ -336,8 +336,8 @@ fn group_selectors(policy: &Value) -> Vec<String> {
     sels
 }
 
-pub(crate) fn session_selectors(policy: &Value) -> Vec<String> {
-    let mut selectors = group_selectors(policy);
+pub(crate) fn session_selectors(policy: &Value) -> (Vec<String>, Vec<String>) {
+    let mut judge = Vec::new();
     if let Some(boundaries) = policy
         .pointer("/judge/boundaries")
         .and_then(Value::as_array)
@@ -345,12 +345,12 @@ pub(crate) fn session_selectors(policy: &Value) -> Vec<String> {
         for boundary in boundaries {
             for key in ["from", "to"] {
                 if let Some(sel) = boundary.get(key).and_then(Value::as_str) {
-                    selectors.push(sel.to_owned());
+                    judge.push(sel.to_owned());
                 }
             }
         }
     }
-    selectors
+    (group_selectors(policy), judge)
 }
 
 /// `SCP_TEST_JUDGE_URL` (with `SCP_TEST_HOOKS=1`): a test's stand-in for the judge model's API base (http on a loopback host)

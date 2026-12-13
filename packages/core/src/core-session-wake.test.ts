@@ -379,7 +379,6 @@ test("asymmetric policy selectors veto repair without hiding the split", () => {
     { rules: [{ match: "ep:coordinator", scope: ["tree:self"] }] },
     { rules: [{ match: "*", send_to: ["ep:tool"] }] },
     { rules: [], groups: [{ name: "staff", members: ["ep:coordinator"] }] },
-    { rules: [], judge: { boundaries: [{ from: "ep:tool" }] } },
   ]) {
     core.setPolicy(parsePolicy(policy))
     expect(repair().merge).toBeUndefined()
@@ -389,6 +388,25 @@ test("asymmetric policy selectors veto repair without hiding the split", () => {
   expect(aliases()).toEqual([])
   core.setPolicy(parsePolicy({ rules: [{ match: "harness:claude-code", scope: ["tree:self"] }] }))
   expect(repair().merge?.survivor).toBe(b)
+})
+
+test("a judge boundary matching only the tool keeps the split visible", () => {
+  for (const boundary of [{ from: "ep:tool" }, { to: "ep:tool" }]) {
+    const { core, b, live, repair, merges, aliases } = split()
+    core.setPolicy(parsePolicy({ rules: [], judge: { boundaries: [boundary] } }))
+    expect(repair().merge).toBeUndefined()
+    expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
+    expect(merges()).toEqual([])
+    expect(aliases()).toEqual([])
+  }
+})
+
+test("a judge boundary matching only the hook allows repair", () => {
+  for (const boundary of [{ from: "ep:coordinator" }, { to: "ep:coordinator" }]) {
+    const { core, b, repair } = split()
+    core.setPolicy(parsePolicy({ rules: [], judge: { boundaries: [boundary] } }))
+    expect(repair().merge?.survivor).toBe(b)
+  }
 })
 
 test("repair preserves B and rolls back together", () => {

@@ -1641,7 +1641,8 @@ async fn conflicting_rules_or_policy_leave_a_visible_split() {
         json!({"rules":[{"match":"ep:coordinator","send_to":[]}]}),
         json!({"rules":[{"match":"ep:elsewhere","accept_from":["ep:tool"]}]}),
         json!({"rules":[],"groups":[{"name":"ops","members":["handle:coordinator"]}]}),
-        json!({"rules":[],"judge":{"boundaries":[{"to":"ep:coordinator"}]}}),
+        json!({"rules":[],"judge":{"boundaries":[{"from":"ep:tool"}]}}),
+        json!({"rules":[],"judge":{"boundaries":[{"to":"ep:tool"}]}}),
     ] {
         let (mut core, dir) = fixture().await;
         let token = seed_split(&core).await;
@@ -1664,6 +1665,25 @@ async fn conflicting_rules_or_policy_leave_a_visible_split() {
         assert_no_merge(&core, &policy.to_string()).await;
         call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
         assert_split_note(&mut core, true).await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn judge_boundary_matching_only_the_hook_allows_repair() {
+    for boundary in [
+        json!({"from":"ep:coordinator"}),
+        json!({"to":"ep:coordinator"}),
+    ] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        let policy = json!({"rules":[],"judge":{"boundaries":[boundary]}});
+        tokio::fs::write(&core.policy_file, policy.to_string())
+            .await
+            .expect("policy");
+        let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
+        assert_eq!(resumed["endpoint"]["id"], "b", "{policy}");
         drop(core);
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }

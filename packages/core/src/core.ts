@@ -853,6 +853,7 @@ export class RelayCore {
   protected readonly historicAfterS: number
   private policy: Policy | null = null
   private policySelectors: string[] = []
+  private judgeSelectors: string[] = []
   /** the identity each policy `group:<name>` naming no policy group bound to when the policy's text first loaded: that group's then, or `none` */
   private policyBinds = new Map<string, string>()
   private scopeDepth = 0
@@ -1145,6 +1146,7 @@ export class RelayCore {
     this.policy = policy
     this.policyBinds = new Map()
     this.policySelectors = []
+    this.judgeSelectors = policy?.judge?.boundaries.flatMap(({ from, to }) => [from, to]) ?? []
     if (!policy) return
     const key = this.hash(canonicalPolicy(policy))
     const fixed = new Set((policy.groups ?? []).map((group) => group.name))
@@ -1152,7 +1154,7 @@ export class RelayCore {
       ...policy.rules.flatMap((rule) => [rule.match, ...(rule.scope ?? []), ...(rule.send_to ?? []), ...(rule.accept_from ?? [])]),
       ...(policy.groups ?? []).flatMap((group) => [...group.members, ...(group.rules ?? []), ...(group.in ?? []), ...(group.out ?? [])]),
     ]
-    this.policySelectors = [...sels, ...(policy.judge?.boundaries.flatMap(({ from, to }) => [from, to]) ?? [])]
+    this.policySelectors = sels
     this.tx(() => {
       this.sql.all(`DELETE FROM policy_loads WHERE policy = ?`, key)
       this.sql.all(`INSERT INTO policy_loads (policy, at) VALUES (?, ?)`, key, this.now())
@@ -2727,10 +2729,14 @@ export class RelayCore {
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow): boolean {
     if (tool.rules !== null && hook.rules !== null && tool.rules !== hook.rules && normalizedRules(tool.rules) !== normalizedRules(hook.rules)) return false
-    if (!this.policySelectors.length) return true
+    if (!this.policySelectors.length && !this.judgeSelectors.length) return true
     const from = this.subjectOf(tool)
     const to = this.subjectOf(hook)
-    return this.policySelectors.every((sel) => matches(sel, from, undefined, this.policyBound) === matches(sel, to, undefined, this.policyBound))
+    // The survivor may gain judge coverage but must keep the tool's coverage.
+    return (
+      this.policySelectors.every((sel) => matches(sel, from, undefined, this.policyBound) === matches(sel, to, undefined, this.policyBound)) &&
+      this.judgeSelectors.every((sel) => !matches(sel, from, undefined, this.policyBound) || matches(sel, to, undefined, this.policyBound))
+    )
   }
 
   /** Conflicting settings prevent a merge but leave a proven split visible to discovery. */
