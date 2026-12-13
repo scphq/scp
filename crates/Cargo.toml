@@ -34,3 +34,4 @@ indexmap = "=2.14.2"
 ratatui = { version = "=0.30.0", default-features = false, features = ["crossterm"] }
 crossterm = "=0.29.0"
 unicode-width = "=0.2.2"
+unicode-segmentation = "=1.14.0"

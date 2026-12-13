@@ -9,13 +9,24 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use scp_cli::args::Parsed;
 use scp_cli::open::Mode;
 use scp_cli::{Fail, report, usage};
+use scp_core::address::{Host, Located, Users, locate, valid_handle};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::{CallError, Client, relay_dir};
 use scp_mcp::ps::Env;
 use serde_json::json;
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::rc::Rc;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
+
+/// the human endpoint a connection is bound to, and the broker's inbox page size
+#[derive(Debug, Clone, PartialEq)]
+pub struct Human {
+    pub address: String,
+    pub id: String,
+    pub page: usize,
+}
 
 struct Args {
     target: Option<String>,
@@ -49,16 +60,28 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
     Ok(parsed)
 }
 
-/// the local handle `--start` launches: the target without `local/` or `me/`, else lead
-fn start_name(target: Option<&str>) -> Result<String, Fail> {
+/// the local handle `--start` launches, `me` being the human's address and `machine` this machine's name: the target as any local
+/// address form names it, else lead
+fn start_name(target: Option<&str>, me: &str, machine: Option<&str>) -> Result<String, Fail> {
     let raw = target.unwrap_or("lead");
-    let handle = scp_core::address::without_local(raw);
-    if !scp_core::address::valid_handle(handle) {
-        return Err(usage(format!(
-            "{CLI_NAME} meta --start claude starts a local agent: name it <handle> or local/<handle>, not {raw}"
-        )));
+    let host = Host {
+        users: Users {
+            user: me.trim_end_matches('/'),
+            aliases: &[],
+        },
+        machine,
+        scope: None,
+        known_account: &|_| false,
+    };
+    match locate(raw, &host) {
+        Ok(Located {
+            machine: None,
+            handle,
+        }) if valid_handle(handle) => Ok(handle.to_owned()),
+        _ => Err(usage(format!(
+            "{CLI_NAME} meta --start claude starts an agent of this machine: name it <handle> or local/<handle>, not {raw}"
+        ))),
     }
-    Ok(handle.to_owned())
 }
 
 fn failed(message: impl Into<String>) -> Fail {
@@ -78,72 +101,96 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(usage(format!("{CLI_NAME} meta needs a terminal")));
     }
-    let start = match parsed.start {
-        Some(_) => Some(start_name(parsed.target.as_deref())?),
-        None => None,
-    };
     if let Ok(exe) = std::env::current_exe() {
         scp_mcp::spawn::set_native_daemon(exe);
     }
     let env: Env = std::env::vars().collect();
     scp_cli::open::block_on(async move {
-        let (client, me) = open(&env).await?;
-        let mut model = model::Model::new(me.clone(), parsed.target);
+        let (client, human) = open(&env).await?;
+        let mut model = model::Model::new(
+            human.address.clone(),
+            human.id.clone(),
+            parsed.target.clone(),
+        );
         let mut started = None;
-        if let Some(name) = start {
-            let address = format!("{me}{name}");
-            let snapshot = client.request("snapshot", json!({"all": true})).await?;
-            let held = snapshot["endpoints"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|e| e["address"] == address.as_str()));
-            if held {
-                eprintln!(
-                    "{CLI_NAME} meta: {address} is already on the relay: attaching to it without starting claude"
-                );
-            } else {
-                start_claude(&name)?;
-                model.starting = true;
-                started = Some(address.clone());
+        if parsed.start.is_some() {
+            let machine = scp_cli::account::cloud::machine_name(None, &env).ok();
+            let name = start_name(parsed.target.as_deref(), &human.address, machine.as_deref())?;
+            let address = format!("{}{name}", human.address);
+            let all = client.request("snapshot", json!({"all": true})).await?;
+            let endpoints = all["endpoints"].as_array().cloned().unwrap_or_default();
+            model.want = Some(address.clone());
+            match endpoints.iter().find(|e| e["address"] == address.as_str()) {
+                Some(holder) => {
+                    model.resolved(Some(holder));
+                    model.note(format!(
+                        "{address} is already on the relay: attached to it without starting claude"
+                    ));
+                }
+                None => {
+                    model.want = None;
+                    start_claude(&name)?;
+                    let before = endpoints
+                        .iter()
+                        .filter_map(|e| e["id"].as_str().map(str::to_owned));
+                    model.starting = Some(model::Start {
+                        address: address.clone(),
+                        before: before.collect::<HashSet<_>>(),
+                    });
+                    started = Some(address);
+                }
             }
-            model.want = Some(address);
         }
         let connect: app::Connect = Rc::new(move || {
             let env = env.clone();
             Box::pin(async move {
                 open(&env).await.map_err(|fail| match fail {
-                    Fail::Usage(message) | Fail::Call(CallError::Relay { message, .. }) => message,
-                    Fail::Call(CallError::Io(message)) => message,
+                    Fail::Usage(message) => app::Refused {
+                        message,
+                        fatal: true,
+                    },
+                    Fail::Call(error) => app::Refused {
+                        message: error.message().to_owned(),
+                        fatal: false,
+                    },
                 })
             })
         });
-        let ran = screen(client, connect, &mut model).await;
+        let ran = screen((client, human), connect, &mut model).await;
         if let (Err(_), Some(address)) = (&ran, started) {
             eprintln!(
                 "{CLI_NAME} meta: the claude session started for {address} keeps running in the background: claude agents lists it, claude stop <id> stops it (its id is in the line above)"
             );
         }
-        let unsent = ran.map_err(failed)?;
-        for text in &unsent {
-            eprintln!("{CLI_NAME} meta: not confirmed sent: {text}");
+        let undone = ran.map_err(failed)?;
+        for line in &undone {
+            eprintln!("{CLI_NAME} meta: not delivered: {line}");
         }
-        Ok(i32::from(!unsent.is_empty()))
+        Ok(i32::from(!undone.is_empty()))
     })?
 }
 
 /// a connection to the broker, started when none runs, bound as the human at this terminal
-async fn open(env: &Env) -> Result<(Client, String), Fail> {
+async fn open(env: &Env) -> Result<(Client, Human), Fail> {
     let dir = relay_dir(env).to_string_lossy().into_owned();
     let client = scp_cli::open::connect_shell(&dir, env, "the scp MCP tools (relay_*)").await?;
-    let me = bind_human(&client, env).await?;
-    Ok((client, me))
+    let human = bind_human(&client, env).await?;
+    Ok((client, human))
 }
 
-/// the terminal set up for the app and given back as it was, also when setting it up fails or a signal ends the app
+fn quit() -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+}
+
+/// the terminal set up for the app and given back as it was. SIGTERM and SIGHUP are caught before the terminal changes, and they
+/// and a failed key reader quit as Ctrl-C does, so every way out restores it
 async fn screen(
-    client: Client,
+    bound: (Client, Human),
     connect: app::Connect,
     model: &mut model::Model,
 ) -> Result<Vec<String>, String> {
+    let term = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+    let hup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
     let mut terminal = ratatui::try_init().map_err(|error| {
         ratatui::restore();
         error.to_string()
@@ -154,15 +201,16 @@ async fn screen(
     std::thread::spawn(move || {
         while let Ok(event) = crossterm::event::read() {
             if reader.send(event).is_err() {
-                break;
+                return;
             }
         }
+        let _ = reader.send(quit());
     });
-    hang_up(keys);
+    hang_up(term, hup, keys);
     let ran = app::run(
         &mut terminal,
         &mut events,
-        client,
+        bound,
         connect,
         model,
         app::Pace::default(),
@@ -173,28 +221,19 @@ async fn screen(
     ran
 }
 
-/// SIGTERM and SIGHUP quit as Ctrl-C does, so they take the same way out
-fn hang_up(keys: mpsc::UnboundedSender<Event>) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut hup)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::hangup()),
-    ) else {
-        return;
-    };
+fn hang_up(mut term: Signal, mut hup: Signal, keys: mpsc::UnboundedSender<Event>) {
     tokio::task::spawn_local(async move {
         tokio::select! {
             _ = term.recv() => {}
             _ = hup.recv() => {}
         }
-        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let _ = keys.send(Event::Key(quit));
+        let _ = keys.send(quit());
     });
 }
 
-/// binds `client` as the human at a terminal with the hello the CLI's own human sends, lineage included; the human's address.
-/// A shell whose lineage lands on an agent binds that agent instead, which `swarm meta` refuses
-pub async fn bind_human(client: &Client, env: &Env) -> Result<String, Fail> {
+/// binds `client` as the human at a terminal with the hello the CLI's own human sends, lineage included. A shell whose lineage
+/// lands on an agent binds that agent instead, which `swarm meta` refuses
+pub async fn bind_human(client: &Client, env: &Env) -> Result<Human, Fail> {
     let shell = scp_cli::route::shell_pid();
     let plan = scp_cli::open::plan("meta", &Parsed::default(), env, shell, true)?;
     if plan.mode != Mode::Human || plan.hub.is_some() {
@@ -210,10 +249,18 @@ pub async fn bind_human(client: &Client, env: &Env) -> Result<String, Fail> {
             endpoint["address"].as_str().unwrap_or("?")
         )));
     }
-    endpoint["address"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| failed("the relay broker bound this terminal to no endpoint"))
+    let text = |key: &str| endpoint[key].as_str().map(str::to_owned);
+    let (Some(address), Some(id)) = (text("address"), text("id")) else {
+        return Err(failed(
+            "the relay broker bound this terminal to no endpoint",
+        ));
+    };
+    let page = bound["limits"]["inboxPage"].as_u64().unwrap_or(100).max(1);
+    Ok(Human {
+        address,
+        id,
+        page: usize::try_from(page).unwrap_or(100),
+    })
 }
 
 /// starts a headless, wakeable Claude Code root named `name` through `swarm claude --bg`, which prints its own lines
@@ -259,12 +306,14 @@ mod tests {
     }
 
     #[test]
-    fn start_launches_only_a_local_handle() {
-        assert_eq!(start_name(None).ok().as_deref(), Some("lead"));
-        assert_eq!(start_name(Some("me/boss")).ok().as_deref(), Some("boss"));
-        assert_eq!(start_name(Some("local/boss")).ok().as_deref(), Some("boss"));
-        for remote in ["mini/lead", "acme/mini/lead", "local/", "Bad Name"] {
-            assert!(start_name(Some(remote)).is_err(), "{remote}");
+    fn start_launches_only_an_agent_of_this_machine() {
+        let start = |target| start_name(target, "local/", Some("mini")).ok();
+        assert_eq!(start(None).as_deref(), Some("lead"));
+        for local in ["boss", "me/boss", "local/boss", "mini/boss", "me/mini/boss"] {
+            assert_eq!(start(Some(local)).as_deref(), Some("boss"), "{local}");
+        }
+        for other in ["other/lead", "acme/mini/lead", "local/", "Bad Name"] {
+            assert_eq!(start(Some(other)), None, "{other}");
         }
     }
 }

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const HISTORY: usize = 1000;
 /// the most chips one thread keeps; `count` still counts the dropped ones
 const CHIPS: usize = 100;
-/// how many message ids each dedup remembers
+/// how many message ids the chip dedup remembers
 const RECENT: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,25 +26,32 @@ pub struct Agent {
     pub agent: bool,
 }
 
-/// the orchestrator: its endpoint id, which a rename keeps, and its address as of the latest snapshot
+/// the orchestrator: its endpoint id, which a rename keeps, and its address as of the latest snapshot that lists it
 #[derive(Debug, Clone, PartialEq)]
 pub struct Orch {
     pub id: String,
     pub address: String,
 }
 
-/// a chip's direction: from the orchestrator to the other agent, or to the orchestrator
+/// `--start` launched the orchestrator: it is a new endpoint at `address`, none of `before`
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Start {
+    pub address: String,
+    pub before: HashSet<String>,
+}
+
+/// a chip's direction: from the orchestrator to the other agents, or to the orchestrator
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
     Out,
     In,
 }
 
-/// one message between the orchestrator and another agent; the broker never shows the human its body
+/// one message between the orchestrator and other agents; the broker never shows the human its body
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chip {
     pub dir: Dir,
-    pub other: String,
+    pub others: Vec<String>,
     pub kind: String,
 }
 
@@ -89,8 +96,10 @@ pub struct Item {
 pub enum Pending {
     Waiting,
     Sending,
-    /// the judge held the answer: the human reviews it with `swarm holds`
-    Held,
+    /// a judge held the answer; `local` when this broker's, which delivers it, and with it acknowledges the request, on release
+    Held {
+        local: bool,
+    },
     /// the bridge queued the answer until it links again
     Queued,
 }
@@ -100,13 +109,15 @@ pub enum Pending {
 pub struct Ask {
     pub id: String,
     pub thread: String,
+    /// the asker's address as the broker last rendered it
     pub from: String,
-    /// the endpoint that asked: by the time the answer goes, `from` may name another one
     pub from_id: String,
     pub text: String,
     /// unix milliseconds
     pub expires: Option<i64>,
     pub state: Pending,
+    /// the answer while its outcome is pending
+    pub answer: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,14 +147,17 @@ pub enum Key {
     Quit,
 }
 
+/// a send to an endpoint by its id, at the address the latest snapshot gives it
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Send {
         to: String,
+        to_id: String,
         text: String,
     },
     Reply {
         ask: Ask,
+        to: String,
         text: String,
     },
     /// the orchestrator was picked: its mail is due
@@ -187,16 +201,14 @@ impl Recent {
 
 #[derive(Debug, Default)]
 pub struct Model {
-    /// the human's address
+    /// the human's address and endpoint id
     pub me: String,
+    pub me_id: String,
     pub orch: Option<Orch>,
-    /// the orchestrator asked for: as given until the broker resolves it, then as the broker renders it
+    /// the orchestrator asked for, as given, until the broker resolves it
     pub want: Option<String>,
-    /// the broker is resolving `want`, so a snapshot without it does not fall back to the picker yet
-    pub resolving: bool,
-    /// `--start` launched the orchestrator: nothing is sent until it is online
-    pub starting: bool,
-    /// why the broker connection is down, while it is
+    pub starting: Option<Start>,
+    /// why nothing can be sent: no connection, or its first snapshot is not in yet
     pub link: Option<String>,
     pub agents: Vec<Agent>,
     pub timeline: VecDeque<Item>,
@@ -206,6 +218,8 @@ pub struct Model {
     pub input: String,
     /// drafts of answers, by request id
     pub drafts: HashMap<String, String>,
+    /// the selected request left the dock under the human's typing: keys wait for a move before they type or send again
+    pub lost: bool,
     /// the picker's selection, an endpoint id
     pub picked: Option<String>,
     /// the dock's selection, a request id
@@ -221,10 +235,10 @@ pub struct Model {
     pub dock_page: usize,
     /// endpoint ids
     pub folded: HashSet<String>,
-    snapshotted: bool,
     next_key: u64,
     chipped: Recent,
-    read: Recent,
+    /// the highest inbox seq handled: deliveries get rising seqs, so a lower one was shown or filed before
+    seen: i64,
 }
 
 /// a text field of the broker's, without the control and bidirectional format characters an agent could use to garble a row
@@ -246,7 +260,7 @@ fn body(message: &Value) -> String {
 }
 
 impl Agent {
-    fn from(e: &Value) -> Self {
+    pub fn from(e: &Value) -> Self {
         let status = &e["status"];
         Agent {
             id: text(&e["id"]).unwrap_or_default(),
@@ -262,9 +276,10 @@ impl Agent {
 }
 
 impl Model {
-    pub fn new(me: String, want: Option<String>) -> Self {
+    pub fn new(me: String, me_id: String, want: Option<String>) -> Self {
         Model {
             me,
+            me_id,
             want,
             page: 1,
             dock_page: 1,
@@ -288,6 +303,15 @@ impl Model {
         self.orch.as_ref().map(|o| o.address.as_str())
     }
 
+    /// where endpoint `id`, last seen as `last`, is reached now: its listed address, else `last` unless another endpoint holds it
+    pub fn address_of(&self, id: &str, last: &str) -> Option<String> {
+        if let Some(agent) = self.by_id(id) {
+            return Some(agent.address.clone());
+        }
+        let taken = !id.is_empty() && self.agents.iter().any(|a| a.address == last);
+        (!taken).then(|| last.to_owned())
+    }
+
     pub fn selected(&self) -> Option<&Ask> {
         let id = self.dock_at.as_deref()?;
         self.dock.iter().find(|a| a.id == id)
@@ -296,16 +320,26 @@ impl Model {
     /// what the human is typing: the answer to the selected request with the dock focused, else the message to the orchestrator
     pub fn draft(&self) -> &str {
         match self.selected().filter(|_| self.focus == Focus::Dock) {
-            Some(ask) => self.drafts.get(&ask.id).map_or("", String::as_str),
+            Some(ask) => self
+                .drafts
+                .get(&ask.id)
+                .or(ask.answer.as_ref())
+                .map_or("", String::as_str),
             None => &self.input,
         }
     }
 
-    fn draft_mut(&mut self) -> &mut String {
-        match self.dock_at.clone().filter(|_| self.focus == Focus::Dock) {
-            Some(id) => self.drafts.entry(id).or_default(),
-            None => &mut self.input,
+    /// the draft keys edit; none while the selected request's answer is out
+    fn draft_mut(&mut self) -> Option<&mut String> {
+        if self.focus != Focus::Dock {
+            return Some(&mut self.input);
         }
+        let ask = self.selected()?;
+        if ask.state != Pending::Waiting {
+            return None;
+        }
+        let id = ask.id.clone();
+        Some(self.drafts.entry(id).or_default())
     }
 
     /// a snapshot's endpoints replace the known agents
@@ -314,7 +348,6 @@ impl Model {
             .as_array()
             .map(|list| list.iter().map(Agent::from).collect())
             .unwrap_or_default();
-        self.snapshotted = true;
         let address = self.orch.as_ref().and_then(|o| self.by_id(&o.id));
         if let Some(address) = address.map(|a| a.address.clone())
             && let Some(orch) = &mut self.orch
@@ -324,48 +357,58 @@ impl Model {
         self.settle()
     }
 
-    /// the broker's address for `want`, or none when it could not resolve it and `want` stays as given
-    pub fn resolved(&mut self, address: Option<String>) -> Due {
-        self.resolving = false;
-        if address.is_some() {
-            self.want = address;
-        }
-        self.settle()
-    }
-
-    /// takes `want` as the orchestrator once an agent holds it; after the first snapshot, falls back to the picker without one
-    fn settle(&mut self) -> Due {
-        let mut due = Due::default();
-        if self.orch.is_none()
-            && let Some(want) = self.want.clone()
-        {
-            match self.agents.iter().find(|a| a.address == want && a.agent) {
-                Some(agent) => {
-                    self.orch = Some(Orch {
-                        id: agent.id.clone(),
-                        address: agent.address.clone(),
-                    });
-                    self.want = None;
-                    due.mail = true;
+    /// the broker's endpoint view for `want`, or none when no agent holds it
+    pub fn resolved(&mut self, found: Option<&Value>) -> Due {
+        let want = self.want.take().unwrap_or_default();
+        match found.map(Agent::from).filter(|a| a.agent) {
+            Some(agent) if self.orch.is_none() => {
+                self.orch = Some(Orch {
+                    id: agent.id,
+                    address: agent.address,
+                });
+                Due {
+                    mail: true,
+                    snapshot: false,
                 }
-                None if self.snapshotted && !self.resolving && !self.starting => {
-                    self.want = None;
-                    self.note(format!(
-                        "{want} is no agent on the relay: pick the orchestrator"
-                    ));
-                }
-                None => {}
+            }
+            Some(_) => Due::default(),
+            None => {
+                self.note(format!(
+                    "{want} is no agent on the relay: pick the orchestrator"
+                ));
+                Due::default()
             }
         }
-        if self.starting
-            && let Some(orch) = &self.orch
-            && self
-                .by_id(&orch.id)
-                .is_some_and(|a| a.presence != "offline")
-        {
-            self.starting = false;
+    }
+
+    /// takes the endpoint `--start` launched once it is online.
+    /// shortcut: it is told apart by a new id at the name and a claude harness, not by its session; upgrade when `swarm claude --bg`
+    /// reports the endpoint it claimed
+    fn settle(&mut self) -> Due {
+        let Some(start) = self.starting.as_ref().filter(|_| self.orch.is_none()) else {
+            return Due::default();
+        };
+        let launched = self.agents.iter().find(|a| {
+            a.agent
+                && a.address == start.address
+                && !start.before.contains(&a.id)
+                && a.harness
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("claude"))
+                && a.presence == "online"
+        });
+        let Some(agent) = launched else {
+            return Due::default();
+        };
+        self.orch = Some(Orch {
+            id: agent.id.clone(),
+            address: agent.address.clone(),
+        });
+        self.starting = None;
+        Due {
+            mail: true,
+            snapshot: false,
         }
-        due
     }
 
     /// one `fleet` notification's params
@@ -386,9 +429,7 @@ impl Model {
             },
             Some("message") => due.mail = self.message(event) && self.orch.is_some(),
             Some("lagged") => {
-                self.note(
-                    "the relay dropped events here, so lines between agents may be missing".into(),
-                );
+                self.gap("the relay dropped events here");
                 due = Due {
                     mail: self.orch.is_some(),
                     snapshot: true,
@@ -396,18 +437,24 @@ impl Model {
             }
             _ => {}
         }
-        self.settle();
+        due.mail |= self.settle().mail;
         due
     }
 
-    /// a message event: a chip when it is between the orchestrator and another agent; true when it reached the human
+    /// a note that lines between agents may be missing since `why`
+    pub fn gap(&mut self, why: &str) {
+        self.note(format!("{why}, so lines between agents may be missing"));
+    }
+
+    /// a message event: one chip when it is between the orchestrator and other agents; true when it reached the human
     fn message(&mut self, event: &Value) -> bool {
         let to: Vec<String> = event["to"]
             .as_array()
             .map(|list| list.iter().filter_map(text).collect())
             .unwrap_or_default();
         let mine = to.contains(&self.me);
-        let Some(orch) = self.orch_address().map(str::to_owned) else {
+        let orch = self.orch.as_ref();
+        let Some(orch) = orch.and_then(|o| self.address_of(&o.id, &o.address)) else {
             return mine;
         };
         let from = text(&event["from"]).unwrap_or_default();
@@ -426,25 +473,19 @@ impl Model {
         }
         let thread = text(&event["thread"]).unwrap_or_default();
         let kind = text(&event["kind"]).unwrap_or_else(|| "message".into());
-        for other in others {
-            let chip = Chip {
-                dir,
-                other,
-                kind: kind.clone(),
-            };
-            self.chip(&thread, chip);
-        }
+        self.chip(&thread, Chip { dir, others, kind });
         mine
     }
 
     fn push(&mut self, entry: Entry) {
-        self.timeline.push_back(Item {
-            key: self.next_key,
-            entry,
-        });
+        let key = self.next_key;
+        self.timeline.push_back(Item { key, entry });
         self.next_key += 1;
         if self.timeline.len() > HISTORY {
             self.timeline.pop_front();
+        }
+        if self.focus == Focus::Timeline && self.cursor.is_none() {
+            self.cursor = Some((key, 0));
         }
     }
 
@@ -473,17 +514,24 @@ impl Model {
     }
 
     /// the human's unread messages from `inbox`: requests join the timeline whole and pin to the dock until answered, every other
-    /// message joins the timeline. Returns the seqs of the ones now shown, to acknowledge
-    pub fn mail(&mut self, messages: &[Value]) -> Vec<Value> {
+    /// message joins the timeline once. Returns the seqs of every non-request, to acknowledge
+    pub fn mail(&mut self, messages: &[Value]) -> Vec<i64> {
         let mut shown = Vec::new();
         for message in messages {
             let id = text(&message["id"]).unwrap_or_default();
             let from = text(&message["from"]["address"]).unwrap_or_default();
-            let words = body(message);
+            let seq = message["seq"].as_i64();
+            let new = seq.is_none_or(|seq| seq > self.seen);
+            self.seen = self.seen.max(seq.unwrap_or(0));
             if message["kind"] == "request" {
-                if self.dock.iter().any(|a| a.id == id) || !self.read.insert(&id) {
+                if let Some(ask) = self.dock.iter_mut().find(|a| a.id == id) {
+                    ask.from = from;
                     continue;
                 }
+                if !new {
+                    continue;
+                }
+                let words = body(message);
                 self.push(Entry::Asked {
                     from: from.clone(),
                     text: words.clone(),
@@ -498,13 +546,15 @@ impl Model {
                         .as_str()
                         .and_then(scp_core::protocol::parse_timestamp),
                     state: Pending::Waiting,
+                    answer: None,
                 });
                 self.dock_at.get_or_insert(id);
             } else {
-                if self.read.insert(&id) {
+                if new {
+                    let words = body(message);
                     self.push(Entry::Said { from, text: words });
                 }
-                shown.push(message["seq"].clone());
+                shown.extend(seq);
             }
         }
         shown
@@ -515,14 +565,14 @@ impl Model {
         self.push(Entry::You(text));
     }
 
-    /// the human's answer to request `id` was delivered
-    pub fn answered(&mut self, id: &str, answer: String) {
+    /// the human's answer to request `id` was delivered to `to`
+    pub fn answered(&mut self, id: &str, to: &str, answer: String) {
         let Some(ask) = self.dock.iter().find(|a| a.id == id).cloned() else {
             return;
         };
-        self.drop_ask(id);
+        self.drop_ask(id, true);
         self.push(Entry::Answered {
-            to: ask.from,
+            to: to.to_owned(),
             question: ask.text,
             answer,
         });
@@ -534,27 +584,42 @@ impl Model {
         }
     }
 
-    /// the answer to `id` was refused: the request waits again, the answer back in its draft
-    pub fn unanswered(&mut self, id: &str, answer: String, why: &str) {
-        let Some(ask) = self.dock.iter_mut().find(|a| a.id == id) else {
-            return;
-        };
-        ask.state = Pending::Waiting;
-        let from = ask.from.clone();
-        self.drafts.entry(id.to_owned()).or_insert(answer);
-        self.note(format!("your answer to {from} was not sent: {why}"));
+    /// a send that did not get through: its text back in the draft it came from when that is free, else in the note
+    pub fn returned(&mut self, ask: Option<&str>, text: String, why: &str) {
+        if let Some(id) = ask {
+            let Some(ask) = self.dock.iter_mut().find(|a| a.id == id) else {
+                return self.note(format!("{why}; your answer: {text}"));
+            };
+            ask.state = Pending::Waiting;
+            ask.answer = None;
+            let from = ask.from.clone();
+            self.drafts.insert(id.to_owned(), text);
+            return self.note(format!("{why}; your answer to {from} is back in its draft"));
+        }
+        if self.input.trim().is_empty() {
+            self.input = text;
+            self.note(format!("{why}; your message is back in the box"));
+        } else {
+            self.note(format!("{why}; your message: {text}"));
+        }
     }
 
-    /// the reconcile pass: a request no longer unread and not being answered here was answered or acknowledged elsewhere
+    /// the reconcile pass: a request no longer unread was answered or acknowledged elsewhere, unless the answer from here is out
+    /// where the request's unread state cannot tell its outcome.
+    /// shortcut: an answer a hub's judge holds or the bridge queues stays pending until its request expires, as no structured field
+    /// ties the broker's release, refusal or drop notice to it; upgrade when those notices carry the message id
     pub fn unread(&mut self, ids: &HashSet<String>) {
         let gone: Vec<String> = self
             .dock
             .iter()
-            .filter(|a| a.state != Pending::Sending && !ids.contains(&a.id))
+            .filter(|a| {
+                matches!(a.state, Pending::Waiting | Pending::Held { local: true })
+                    && !ids.contains(&a.id)
+            })
             .map(|a| a.id.clone())
             .collect();
         for id in gone {
-            self.drop_ask(&id);
+            self.drop_ask(&id, false);
         }
     }
 
@@ -562,16 +627,28 @@ impl Model {
         let gone: Vec<String> = self
             .dock
             .iter()
-            .filter(|a| a.expires.is_some_and(|at| at <= now))
+            .filter(|a| a.state != Pending::Sending && a.expires.is_some_and(|at| at <= now))
             .map(|a| a.id.clone())
             .collect();
         for id in gone {
-            self.drop_ask(&id);
+            self.drop_ask(&id, false);
         }
     }
 
-    /// takes `id` off the dock, its selection to the next request; an unsent draft for it becomes a note
-    fn drop_ask(&mut self, id: &str) {
+    /// the relay's human is another endpoint (a new broker database): what was filed for the old one is gone
+    pub fn rebound(&mut self, id: String) {
+        self.me_id = id;
+        self.seen = 0;
+        let ids: Vec<String> = self.dock.iter().map(|a| a.id.clone()).collect();
+        for id in ids {
+            self.drop_ask(&id, false);
+        }
+        self.note("the relay broker's human endpoint changed, as with a new broker database: mail and requests start over".into());
+    }
+
+    /// takes `id` off the dock; an unsent draft or a pending answer for it becomes a note. When it was the request the human typed
+    /// for and not the human's own delivered answer that took it, keys wait for a move
+    fn drop_ask(&mut self, id: &str, own: bool) {
         let Some(at) = self.dock.iter().position(|a| a.id == id) else {
             return;
         };
@@ -582,7 +659,14 @@ impl Model {
                 ask.from
             ));
         }
+        if let Some(answer) = ask.answer.filter(|_| !own) {
+            self.note(format!(
+                "{} left the dock with your answer still out, its outcome unknown: {answer}",
+                ask.from
+            ));
+        }
         if self.dock_at.as_deref() == Some(id) {
+            self.lost |= !own && self.focus == Focus::Dock;
             self.dock_at = self
                 .dock
                 .get(at.min(self.dock.len().saturating_sub(1)))
@@ -595,16 +679,7 @@ impl Model {
     }
 
     pub fn note(&mut self, line: String) {
-        self.push(Entry::Note(line));
-    }
-
-    /// whether the address that asked now names another endpoint, or the endpoint that asked goes by another address
-    fn asker_moved(&self, ask: &Ask) -> bool {
-        !ask.from_id.is_empty()
-            && self.agents.iter().any(|a| {
-                (a.address == ask.from && a.id != ask.from_id)
-                    || (a.id == ask.from_id && a.address != ask.from)
-            })
+        self.push(Entry::Note(strip_control(&line)));
     }
 
     /// the orchestrator's subtree, folder style: folded agents hide their children
@@ -648,7 +723,7 @@ impl Model {
 
     /// pasted text: one line of the draft, its newlines as spaces
     pub fn paste(&mut self, text: &str) {
-        if self.orch.is_none() {
+        if self.orch.is_none() || self.lost {
             return;
         }
         if !matches!(self.focus, Focus::Input | Focus::Dock) {
@@ -658,7 +733,9 @@ impl Model {
             .chars()
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
-        self.draft_mut().push_str(&line);
+        if let Some(draft) = self.draft_mut() {
+            draft.push_str(&line);
+        }
     }
 
     pub fn key(&mut self, key: Key) -> Option<Action> {
@@ -667,6 +744,12 @@ impl Model {
         }
         if self.orch.is_none() {
             return self.pick(key);
+        }
+        if self.lost {
+            if matches!(key, Key::Char(_) | Key::Backspace | Key::Enter) {
+                return None;
+            }
+            self.lost = false;
         }
         match key {
             Key::Tab => self.turn(1),
@@ -678,13 +761,17 @@ impl Model {
             Key::PageDown => self.step(1, true),
             Key::Enter => return self.enter(),
             Key::Backspace => {
-                self.draft_mut().pop();
+                if let Some(draft) = self.draft_mut() {
+                    draft.pop();
+                }
             }
             Key::Char(c) => {
                 if !matches!(self.focus, Focus::Input | Focus::Dock) {
                     self.focus(Focus::Input);
                 }
-                self.draft_mut().push(c);
+                if let Some(draft) = self.draft_mut() {
+                    draft.push(c);
+                }
             }
             Key::Quit => {}
         }
@@ -702,7 +789,7 @@ impl Model {
             Key::Up => self.picked = ids.get(at.saturating_sub(1)).cloned(),
             Key::Down => self.picked = ids.get((at + 1).min(ids.len().saturating_sub(1))).cloned(),
             Key::Esc => return Some(Action::Quit),
-            Key::Enter => {
+            Key::Enter if self.link.is_none() && self.starting.is_none() && self.want.is_none() => {
                 let agent = self.by_id(ids.get(at)?)?;
                 self.orch = Some(Orch {
                     id: agent.id.clone(),
@@ -801,28 +888,42 @@ impl Model {
             Focus::Dock => {
                 let ask = self.selected()?.clone();
                 let text = self.draft().trim().to_owned();
-                if text.is_empty() || matches!(ask.state, Pending::Sending | Pending::Queued) {
+                if text.is_empty() || ask.state != Pending::Waiting || self.link.is_some() {
                     return None;
                 }
-                if self.asker_moved(&ask) {
+                let Some(to) = self.address_of(&ask.from_id, &ask.from) else {
                     self.note(format!(
-                        "{} now names another agent than the one that asked: your answer was not sent",
+                        "the agent that asked left the relay and {} now names another one: your answer was not sent",
                         ask.from
                     ));
                     return None;
-                }
+                };
                 self.drafts.remove(&ask.id);
-                self.pending(&ask.id, Pending::Sending);
-                Some(Action::Reply { ask, text })
+                if let Some(pending) = self.dock.iter_mut().find(|a| a.id == ask.id) {
+                    pending.state = Pending::Sending;
+                    pending.answer = Some(text.clone());
+                }
+                Some(Action::Reply { ask, to, text })
             }
             Focus::Input => {
                 let text = self.input.trim().to_owned();
-                if text.is_empty() || self.starting {
+                if text.is_empty() || self.link.is_some() {
                     return None;
                 }
-                let to = self.orch_address()?.to_owned();
+                let orch = self.orch.clone()?;
+                let Some(to) = self.address_of(&orch.id, &orch.address) else {
+                    self.note(format!(
+                        "the orchestrator left the relay and {} now names another agent: not sent",
+                        orch.address
+                    ));
+                    return None;
+                };
                 self.input.clear();
-                Some(Action::Send { to, text })
+                Some(Action::Send {
+                    to,
+                    to_id: orch.id,
+                    text,
+                })
             }
         }
     }
@@ -907,8 +1008,19 @@ mod tests {
         ]})
     }
 
+    fn view(model: &Value, address: &str) -> Value {
+        model["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["address"] == address)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
     fn fleet() -> Model {
-        let mut model = Model::new("local/".into(), Some("local/lead".into()));
+        let mut model = Model::new("local/".into(), "ep_me".into(), Some("lead".into()));
+        model.resolved(Some(&view(&endpoints(), "local/lead")));
         model.snapshot(&endpoints());
         model
     }
@@ -991,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn only_traffic_with_the_orchestrator_makes_chips_one_per_message_and_a_thread_keeps_its_key() {
+    fn traffic_with_the_orchestrator_makes_one_chip_per_message_and_a_thread_keeps_its_key() {
         let mut model = fleet();
         model.fleet(&event("m1", "local/lead", &["local/impl"], "t1", "message"));
         model.fleet(&event("m2", "local/impl", &["local/lead"], "t2", "request"));
@@ -1003,7 +1115,13 @@ mod tests {
             "message",
         ));
         let key = model.timeline[0].key;
-        model.fleet(&event("m4", "local/lead", &["local/impl"], "t1", "message"));
+        model.fleet(&event(
+            "m4",
+            "local/lead",
+            &["local/impl", "local/other", "local/"],
+            "t1",
+            "message",
+        ));
         model.fleet(&event(
             "m4",
             "local/lead",
@@ -1025,6 +1143,7 @@ mod tests {
             (id.as_str(), chips.len(), *count, *open),
             ("t1", 2, 2, false)
         );
+        assert_eq!(chips[1].others, ["local/impl", "local/other"]);
         assert_eq!(model.timeline[1].key, key);
         let Entry::Thread { chips, .. } = &model.timeline[0].entry else {
             panic!()
@@ -1033,7 +1152,7 @@ mod tests {
             chips[0],
             Chip {
                 dir: Dir::In,
-                other: "local/impl".into(),
+                others: vec!["local/impl".into()],
                 kind: "request".into()
             }
         );
@@ -1056,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn mail_files_requests_whole_and_shows_every_other_message_with_its_sender() {
+    fn mail_files_requests_whole_and_shows_every_other_message_once_with_its_sender() {
         let mut model = fleet();
         let due = model.fleet(&event("m1", "local/lead", &["local/"], "t", "message"));
         assert!(due.mail);
@@ -1072,8 +1191,8 @@ mod tests {
             ),
             json!({"seq": 6, "id": "m3", "kind": "message", "thread": "v", "from": {"address": "mini/other"}, "body": {"text": "hi \u{202e}olleh\u{2066}"}}),
         ];
-        assert_eq!(model.mail(&mail), vec![json!(4), json!(6)]);
-        assert_eq!(model.mail(&mail), vec![json!(4), json!(6)]);
+        assert_eq!(model.mail(&mail), vec![4, 6]);
+        assert_eq!(model.mail(&mail), vec![4, 6]);
         assert_eq!(
             entries(&model),
             [
@@ -1093,10 +1212,16 @@ mod tests {
         );
         assert_eq!(model.dock.len(), 1);
         assert_eq!(model.dock_at.as_deref(), Some("m2"));
+        model.unread(&HashSet::new());
+        assert_eq!(model.mail(&mail[1..2]), Vec::<i64>::new());
+        assert!(
+            model.dock.is_empty(),
+            "a request filed before is not filed again"
+        );
     }
 
     #[test]
-    fn an_answer_is_drafted_for_its_request_and_sent_once() {
+    fn an_answer_is_drafted_for_its_request_sent_once_and_read_only_while_out() {
         let mut model = fleet();
         model.mail(&[
             request(1, "q1", "local/impl", "ep_impl", "squash?"),
@@ -1111,46 +1236,91 @@ mod tests {
         typed(&mut model, "no");
         model.key(Key::Up);
         assert_eq!(model.draft(), "squash");
-        let Some(Action::Reply { ask, text }) = model.key(Key::Enter) else {
+        let Some(Action::Reply { ask, to, text }) = model.key(Key::Enter) else {
             panic!("no reply")
         };
-        assert_eq!((ask.id.as_str(), text.as_str()), ("q1", "squash"));
+        assert_eq!(
+            (ask.id.as_str(), to.as_str(), text.as_str()),
+            ("q1", "local/impl", "squash")
+        );
         assert_eq!(model.dock[0].state, Pending::Sending);
         typed(&mut model, "again");
+        model.key(Key::Backspace);
+        assert_eq!(model.draft(), "squash");
         assert_eq!(model.key(Key::Enter), None);
-        model.answered("q1", text);
+        model.returned(Some("q1"), text, "refused");
+        assert_eq!(
+            (model.dock[0].state, model.draft()),
+            (Pending::Waiting, "squash")
+        );
+        let Some(Action::Reply { text, .. }) = model.key(Key::Enter) else {
+            panic!("no second try")
+        };
+        model.answered("q1", "local/impl", text);
+        assert!(!model.lost);
         assert_eq!(model.dock.len(), 1);
         assert_eq!(model.draft(), "no");
         assert!(matches!(
             entries(&model).last(),
             Some(Entry::Answered { .. })
         ));
-        model.unread(&HashSet::new());
-        assert!(model.dock.is_empty());
-        assert_eq!(model.focus, Focus::Input);
-        assert_eq!(model.draft(), "to lead");
-        assert!(noted(&model).ends_with("your unsent draft: no"));
     }
 
     #[test]
-    fn a_held_or_refused_answer_waits_and_a_reconcile_spares_the_one_in_flight() {
+    fn a_request_leaving_under_the_typing_holds_the_keys_until_a_move() {
+        let mut model = fleet();
+        model.mail(&[
+            request(1, "q1", "local/impl", "ep_impl", "merge?"),
+            request(2, "q2", "local/impl", "ep_impl", "rebase?"),
+        ]);
+        typed(&mut model, "to lead");
+        model.key(Key::Tab);
+        typed(&mut model, "yes, me");
+        model.unread(&HashSet::from(["q2".to_owned()]));
+        assert!(model.lost);
+        assert!(noted(&model).ends_with("your unsent draft: yes, me"));
+        typed(&mut model, "rge it");
+        assert_eq!(model.key(Key::Enter), None);
+        assert_eq!(model.drafts.get("q2"), None);
+        model.key(Key::Down);
+        assert!(!model.lost);
+        assert_eq!(model.dock_at.as_deref(), Some("q2"));
+
+        model.unread(&HashSet::new());
+        assert!(model.lost && model.focus == Focus::Input);
+        assert_eq!(model.key(Key::Enter), None);
+        model.key(Key::Esc);
+        assert!(matches!(model.key(Key::Enter), Some(Action::Send { .. })));
+    }
+
+    #[test]
+    fn a_pending_answer_survives_the_reconcile_only_where_it_must() {
         let mut model = fleet();
         model.mail(&[
             request(1, "q1", "local/impl", "ep_impl", "a?"),
             request(2, "q2", "local/impl", "ep_impl", "b?"),
+            request(3, "q3", "local/impl", "ep_impl", "c?"),
+            request(4, "q4", "local/impl", "ep_impl", "d?"),
         ]);
         model.pending("q1", Pending::Sending);
-        model.pending("q2", Pending::Held);
-        model.unread(&HashSet::from(["q2".to_owned()]));
-        assert_eq!(model.dock.len(), 2);
-        model.unanswered("q1", "yes".into(), "judge_refused");
-        assert_eq!(model.dock[0].state, Pending::Waiting);
-        assert_eq!(model.drafts["q1"], "yes");
-        model.dock[1].expires = Some(1_000);
+        model.pending("q2", Pending::Held { local: false });
+        model.pending("q3", Pending::Queued);
+        model.pending("q4", Pending::Held { local: true });
+        model.unread(&HashSet::new());
+        let left: Vec<&str> = model.dock.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(left, ["q1", "q2", "q3"]);
+        for ask in &mut model.dock {
+            ask.expires = Some(1_000);
+        }
         model.expire(999);
-        assert_eq!(model.dock.len(), 2);
+        assert_eq!(model.dock.len(), 3);
         model.expire(1_000);
-        assert_eq!(model.dock.len(), 1);
+        assert_eq!(
+            model.dock.len(),
+            1,
+            "a request whose answer is in flight stays"
+        );
+        assert_eq!(model.dock[0].id, "q1");
     }
 
     #[test]
@@ -1160,68 +1330,119 @@ mod tests {
         let mut renamed = endpoints();
         renamed["endpoints"][1]["address"] = json!("local/boss");
         renamed["endpoints"][2]["parent"] = json!("local/boss");
-        renamed["endpoints"].as_array_mut().unwrap().push(
-            json!({"id": "ep_new", "address": "local/lead", "kind": "agent", "presence": "online"}),
-        );
         model.snapshot(&renamed);
         assert_eq!(model.orch_address(), Some("local/boss"));
         assert_eq!(names(&model)[0], ("boss".into(), 0));
+        model.mail(&[request(1, "q1", "local/boss", "ep_lead", "ship?")]);
+        assert_eq!(
+            model.dock[0].from, "local/boss",
+            "a reread refreshes the asker"
+        );
+        model.dock[0].from = "local/lead".into();
+        model.key(Key::Tab);
+        typed(&mut model, "yes");
+        let Some(Action::Reply { to, .. }) = model.key(Key::Enter) else {
+            panic!("a renamed asker is answered")
+        };
+        assert_eq!(to, "local/boss");
+
+        let mut model = fleet();
+        model.mail(&[request(1, "q1", "local/lead", "ep_lead", "ship?")]);
+        let mut reused = endpoints();
+        reused["endpoints"][1]["id"] = json!("ep_new");
+        model.snapshot(&reused);
         model.fleet(&event("m1", "local/lead", &["local/impl"], "t", "message"));
         assert_eq!(model.timeline.len(), 1, "{:?}", model.timeline);
-        model.fleet(&event("m2", "local/boss", &["local/impl"], "t", "message"));
-        assert_eq!(model.timeline.len(), 2);
         model.key(Key::Tab);
         typed(&mut model, "yes");
         assert_eq!(model.key(Key::Enter), None);
         assert_eq!(model.dock[0].state, Pending::Waiting);
-        assert!(noted(&model).contains("local/lead now names another agent"));
+        assert!(noted(&model).contains("local/lead now names another one"));
         model.key(Key::Esc);
         typed(&mut model, "hi");
-        assert_eq!(
-            model.key(Key::Enter),
-            Some(Action::Send {
-                to: "local/boss".into(),
-                text: "hi".into()
-            })
-        );
+        assert_eq!(model.key(Key::Enter), None);
+        assert!(noted(&model).contains("the orchestrator left the relay"));
+        assert_eq!(model.input, "hi");
+    }
+
+    #[test]
+    fn nothing_is_sent_or_picked_while_not_connected() {
+        let mut model = fleet();
+        model.link = Some("reconnecting".into());
+        typed(&mut model, "hello");
+        assert_eq!(model.key(Key::Enter), None);
+        assert_eq!(model.input, "hello");
+        model.link = None;
+        assert!(matches!(model.key(Key::Enter), Some(Action::Send { .. })));
+
+        let mut picker = Model::new("local/".into(), "ep_me".into(), None);
+        picker.snapshot(&endpoints());
+        picker.link = Some("reconnecting".into());
+        assert_eq!(picker.key(Key::Enter), None);
+        picker.link = None;
+        assert_eq!(picker.key(Key::Enter), Some(Action::Picked));
     }
 
     #[test]
     fn a_target_resolves_to_an_agent_or_falls_back_to_the_picker() {
-        let mut model = Model::new("local/".into(), Some("me/lead".into()));
-        model.resolving = true;
-        model.snapshot(&endpoints());
-        assert!(model.orch.is_none() && model.want.is_some());
-        let due = model.resolved(Some("local/lead".into()));
+        let mut model = Model::new("local/".into(), "ep_me".into(), Some("me/lead".into()));
+        assert_eq!(model.key(Key::Enter), None, "no pick while resolving");
+        let due = model.resolved(Some(&view(&endpoints(), "local/lead")));
         assert!(due.mail);
         assert_eq!(model.orch_address(), Some("local/lead"));
 
         for given in ["local/", "local/relay", "local/ghost"] {
-            let mut model = Model::new("local/".into(), Some(given.into()));
-            model.snapshot(&endpoints());
+            let mut model = Model::new("local/".into(), "ep_me".into(), Some(given.into()));
+            let found = view(&endpoints(), given);
+            model.resolved(Some(&found).filter(|v| !v.is_null()));
             assert!(model.orch.is_none() && model.want.is_none(), "{given}");
             assert!(noted(&model).starts_with(given));
         }
     }
 
     #[test]
-    fn a_started_orchestrator_takes_messages_once_it_is_online() {
-        let mut model = Model::new("local/".into(), Some("local/fresh".into()));
-        model.starting = true;
-        model.snapshot(&endpoints());
-        assert!(model.orch.is_none() && model.want.is_some());
-        let mut joined = endpoints();
-        joined["endpoints"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id": "ep_fresh", "address": "local/fresh", "kind": "agent", "presence": "offline"}));
-        model.snapshot(&joined);
-        assert_eq!(model.orch_address(), Some("local/fresh"));
-        typed(&mut model, "go");
-        assert_eq!(model.key(Key::Enter), None);
+    fn start_takes_only_the_launched_endpoint_once_it_is_online() {
+        let mut model = Model::new("local/".into(), "ep_me".into(), None);
+        model.starting = Some(Start {
+            address: "local/fresh".into(),
+            before: HashSet::from(["ep_old".to_owned()]),
+        });
+        let joined = |id: &str, harness: &str, presence: &str| {
+            let mut all = endpoints();
+            all["endpoints"].as_array_mut().unwrap().push(json!({"id": id, "address": "local/fresh", "kind": "agent", "harness": harness, "presence": presence}));
+            all
+        };
+        for (id, harness, presence) in [
+            ("ep_old", "claude-code", "online"),
+            ("ep_new", "codex", "online"),
+            ("ep_new", "claude-code", "hibernated"),
+            ("ep_new", "claude-code", "offline"),
+        ] {
+            model.snapshot(&joined(id, harness, presence));
+            assert!(model.orch.is_none(), "{id} {harness} {presence}");
+            assert_eq!(model.key(Key::Enter), None, "the picker waits");
+        }
         model.fleet(&json!({"type": "presence", "endpoint": "local/fresh", "presence": "online"}));
-        assert!(!model.starting);
+        assert_eq!(model.orch_address(), Some("local/fresh"));
+        assert!(model.starting.is_none());
+        typed(&mut model, "go");
         assert!(matches!(model.key(Key::Enter), Some(Action::Send { .. })));
+    }
+
+    #[test]
+    fn a_new_human_endpoint_starts_mail_over() {
+        let mut model = fleet();
+        model.mail(&[
+            request(7, "q1", "local/impl", "ep_impl", "a?"),
+            json!({"seq": 8, "id": "m1", "kind": "message", "from": {"address": "local/lead"}, "body": {"text": "old"}}),
+        ]);
+        model.rebound("ep_me2".into());
+        assert!(model.dock.is_empty());
+        let shown = model.mail(&[
+            json!({"seq": 1, "id": "m9", "kind": "message", "from": {"address": "local/lead"}, "body": {"text": "new"}}),
+        ]);
+        assert_eq!(shown, vec![1]);
+        assert!(matches!(entries(&model).last(), Some(Entry::Said { text, .. }) if text == "new"));
     }
 
     #[test]
@@ -1249,7 +1470,7 @@ mod tests {
         model.key(Key::Down);
         assert_eq!(model.fleet_at.as_deref(), Some("ep_sub"));
 
-        let mut picker = Model::new("local/".into(), None);
+        let mut picker = Model::new("local/".into(), "ep_me".into(), None);
         picker.snapshot(&endpoints());
         for _ in 0..5 {
             picker.key(Key::Down);
@@ -1290,15 +1511,15 @@ mod tests {
     }
 
     #[test]
-    fn tab_skips_an_empty_dock_and_the_timeline_follows_the_newest_line_once_left() {
+    fn the_timeline_follows_the_newest_line_once_left_and_takes_a_cursor_with_its_first_entry() {
         let mut model = fleet();
-        model.sent("a".into());
-        model.sent("b".into());
         model.key(Key::Tab);
-        assert_eq!(model.focus, Focus::Timeline);
-        assert_eq!(model.cursor, Some((model.timeline[1].key, 0)));
+        assert_eq!((model.focus, model.cursor), (Focus::Timeline, None));
+        model.sent("a".into());
+        assert_eq!(model.cursor, Some((model.timeline[0].key, 0)));
+        model.sent("b".into());
         model.key(Key::Up);
-        assert_eq!(model.cursor, Some((model.timeline[1].key, -1)));
+        assert_eq!(model.cursor, Some((model.timeline[0].key, -1)));
         model.key(Key::Tab);
         assert_eq!((model.focus, model.cursor), (Focus::Fleet, None));
         model.key(Key::BackTab);

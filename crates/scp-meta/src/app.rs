@@ -1,5 +1,6 @@
 //! The app loop: the human's connection to the broker, the keys and the screen, over any ratatui backend.
 
+use crate::Human;
 use crate::model::{Action, Ask, Key, Model, Pending};
 use crate::render;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -8,7 +9,7 @@ use ratatui::backend::Backend;
 use scp_mcp::LocalFuture;
 use scp_mcp::client::{CallError, Client};
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -16,8 +17,15 @@ use tokio::time::Instant;
 
 type Answer = Result<Value, CallError>;
 
-/// a new connection to the broker bound as the human at a terminal, and the human's address
-pub type Connect = Rc<dyn Fn() -> LocalFuture<'static, Result<(Client, String), String>>>;
+/// why no connection was made: a `fatal` reason ends the app, any other is tried again
+#[derive(Debug, Clone)]
+pub struct Refused {
+    pub message: String,
+    pub fatal: bool,
+}
+
+/// a new connection to the broker bound as the human at a terminal
+pub type Connect = Rc<dyn Fn() -> LocalFuture<'static, Result<(Client, Human), Refused>>>;
 
 /// how often the app reconciles with the broker and how it backs off
 #[derive(Debug, Clone)]
@@ -29,6 +37,9 @@ pub struct Pace {
     pub retry_max: Duration,
     /// how long quitting waits for sends in flight
     pub quit: Duration,
+    /// how long after its first try a send a lost connection cut off is tried once more under its `client_id`, well inside the
+    /// 24 h the broker keeps one
+    pub resend_within: Duration,
 }
 
 impl Default for Pace {
@@ -38,17 +49,18 @@ impl Default for Pace {
             retry: Duration::from_millis(500),
             retry_max: Duration::from_secs(30),
             quit: Duration::from_secs(3),
+            resend_within: Duration::from_secs(600),
         }
     }
 }
 
 enum Done {
-    Connected(Result<(Client, String), String>),
+    Connected(Result<(Client, Human), Refused>),
     Snapshot(Answer),
-    Resolved(Answer),
+    Resolved(Result<Option<Value>, CallError>),
     Mail(Answer),
-    Acked(Answer),
-    Sent(String, Answer),
+    Acked(Vec<i64>),
+    Sent(u64, Answer),
 }
 
 enum What {
@@ -56,11 +68,22 @@ enum What {
     Answer(Ask, String),
 }
 
-/// a send not yet answered, sent again under its `client_id` after a reconnect so the broker delivers it once
+impl What {
+    fn text(&self) -> &str {
+        match self {
+            What::Message(text) | What::Answer(_, text) => text,
+        }
+    }
+}
+
+/// a send not yet answered; `attempt` names its latest try, whose answer alone counts
 struct Out {
-    id: String,
+    attempt: u64,
     params: Value,
     what: What,
+    to_id: String,
+    first: Instant,
+    retried: bool,
     flying: bool,
 }
 
@@ -73,30 +96,42 @@ struct Link {
     backoff: Duration,
     retry_at: Option<Instant>,
     connecting: bool,
+    /// the connection's first snapshot is in, so sends may start
+    ready: bool,
+    /// a connection was lost since the last one was ready
+    dropped: bool,
     snaps: usize,
-    /// an event changed an agent while a snapshot was in flight, which may predate it: one more snapshot follows
+    /// an event changed an agent while a snapshot was in flight, which may predate it: that snapshot is dropped for a new one
     stale: bool,
     after: Value,
     reading: bool,
     again: bool,
     read_failed: bool,
+    read_noted: bool,
     sweep_due: bool,
     /// the ids a full inbox read has seen so far
     sweep: Option<HashSet<String>>,
-    acks: VecDeque<Vec<Value>>,
+    acks: BTreeSet<i64>,
     acking: bool,
+    page: usize,
     outbox: Vec<Out>,
+    attempts: u64,
     sends: u64,
     started: u128,
+    /// the human endpoint's id
+    human: String,
+    quitting: bool,
+    /// what quitting saw go undelivered, and why
+    undone: Vec<String>,
 }
 
-fn now_ms() -> u128 {
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// a lost connection rather than a refusal: worth sending again once connected
+/// a lost connection rather than a refusal
 fn transport(error: &CallError) -> bool {
     !error.is_relay() || error.is_broker_stopping()
 }
@@ -135,13 +170,40 @@ impl Link {
         }
     }
 
+    /// asks the broker for the agent `want` names: its canonical address from `rules`, then that address among all endpoints,
+    /// listed or not
+    fn resolve(&self, want: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let (tx, epoch) = (self.done.clone(), self.epoch);
+        tokio::task::spawn_local(async move {
+            let found = async {
+                let address = match client.request("rules", json!({"endpoint": want})).await {
+                    Ok(view) => view["address"].as_str().unwrap_or(&want).to_owned(),
+                    Err(error) if transport(&error) => return Err(error),
+                    Err(_) => want,
+                };
+                let all = client.request("snapshot", json!({"all": true})).await?;
+                Ok(all["endpoints"]
+                    .as_array()
+                    .and_then(|list| list.iter().find(|e| e["address"] == address.as_str()))
+                    .cloned())
+            };
+            let _ = tx.send((epoch, Done::Resolved(found.await)));
+        });
+    }
+
     /// reads the human's unread mail past the last page, or again once the read in flight is back; a due sweep starts from the first
     fn mail(&mut self) {
         if self.reading {
             self.again = true;
             return;
         }
-        if self.sweep_due && self.client.is_some() {
+        if self.read_failed || self.client.is_none() {
+            return;
+        }
+        if self.sweep_due {
             self.sweep_due = false;
             self.after = json!(0);
             self.sweep = Some(HashSet::new());
@@ -150,32 +212,33 @@ impl Link {
         self.reading = self.ask("inbox", json!({"after": self.after}), Done::Mail);
     }
 
+    /// a full inbox read, unless one is still on its way to the last page
     fn sweep(&mut self) {
-        self.sweep_due = true;
+        if self.sweep.is_none() {
+            self.sweep_due = true;
+        }
         self.mail();
     }
 
     fn acks(&mut self) {
-        if self.acking {
+        if self.acking || self.acks.is_empty() {
             return;
         }
-        if let Some(seqs) = self.acks.front().cloned() {
-            self.acking = self.ask("ack", json!({"seqs": seqs}), Done::Acked);
-        }
+        let batch: Vec<i64> = self.acks.iter().take(self.page).copied().collect();
+        let seqs = batch.clone();
+        self.acking = self.ask("ack", json!({"seqs": seqs}), move |_| Done::Acked(batch));
     }
 
-    fn flush(&mut self) {
-        for at in 0..self.outbox.len() {
-            if !self.outbox[at].flying {
-                let id = self.outbox[at].id.clone();
-                let params = self.outbox[at].params.clone();
-                self.outbox[at].flying =
-                    self.ask("send", params, move |answer| Done::Sent(id, answer));
-            }
-        }
+    fn send(&mut self, at: usize) {
+        self.attempts += 1;
+        let attempt = self.attempts;
+        self.outbox[at].attempt = attempt;
+        let params = self.outbox[at].params.clone();
+        self.outbox[at].flying =
+            self.ask("send", params, move |answer| Done::Sent(attempt, answer));
     }
 
-    fn push(&mut self, what: What, mut params: Value) {
+    fn push(&mut self, what: What, to_id: String, mut params: Value) {
         self.sends += 1;
         let id = format!(
             "meta-{}-{}-{}",
@@ -185,12 +248,15 @@ impl Link {
         );
         params["client_id"] = json!(id);
         self.outbox.push(Out {
-            id,
+            attempt: 0,
             params,
             what,
+            to_id,
+            first: Instant::now(),
+            retried: false,
             flying: false,
         });
-        self.flush();
+        self.send(self.outbox.len() - 1);
     }
 
     fn connect(&mut self, connect: &Connect) {
@@ -204,33 +270,160 @@ impl Link {
         });
     }
 
-    /// takes a bound connection: watches, reads the whole inbox once the orchestrator is known, and sends what waited
-    fn up(&mut self, client: Client, model: &Model) -> mpsc::UnboundedReceiver<Vec<u8>> {
+    /// what did not get through: back to the draft it came from, and in the quit report while quitting
+    fn undelivered(&mut self, model: &mut Model, what: What, why: &str) {
+        if self.quitting {
+            self.undone.push(format!("{why}: {}", what.text()));
+        }
+        match what {
+            What::Message(text) => model.returned(None, text, why),
+            What::Answer(ask, text) => model.returned(Some(&ask.id), text, why),
+        }
+    }
+
+    /// what a send came back with: delivered, held by a judge, queued for the bridge, or refused
+    fn report(&mut self, model: &mut Model, what: What, to: &str, answer: Answer) {
+        let sent = match answer {
+            Ok(sent) => sent,
+            Err(error) => {
+                let why = format!("not sent ({})", error.message());
+                return self.undelivered(model, what, &why);
+            }
+        };
+        let fate = if sent.get("held").is_some_and(|h| !h.is_null()) {
+            Some(Pending::Held {
+                local: sent["held"]["side"] == "local",
+            })
+        } else if sent["queued"] == true {
+            Some(Pending::Queued)
+        } else {
+            None
+        };
+        let why = match fate {
+            None => {
+                return match what {
+                    What::Message(text) => model.sent(text),
+                    What::Answer(ask, text) => model.answered(&ask.id, to, text),
+                };
+            }
+            Some(Pending::Held { local: true }) => "held by the judge (swarm holds reviews it)",
+            Some(Pending::Held { local: false }) => "held by the hub's judge",
+            Some(_) => "queued until the bridge links again",
+        };
+        match what {
+            What::Message(text) => {
+                if self.quitting {
+                    self.undone.push(format!("{why}: {text}"));
+                }
+                model.note(format!("{why}, not delivered: {text}"));
+            }
+            What::Answer(ask, text) => {
+                model.pending(&ask.id, fate.unwrap_or(Pending::Queued));
+                model.note(format!("your answer to {} is {why}: {text}", ask.from));
+            }
+        }
+    }
+
+    /// takes a bound connection: watches, resolves a target still unresolved and reads the whole inbox. Acks waiting from the last
+    /// connection are dropped, as the sweep finds what to acknowledge again
+    fn up(
+        &mut self,
+        client: Client,
+        human: Human,
+        model: &mut Model,
+    ) -> mpsc::UnboundedReceiver<Vec<u8>> {
         self.epoch += 1;
         let fleet = client.notifications();
         self.client = Some(Rc::new(client));
-        self.backoff = self.pace.retry;
-        (self.snaps, self.stale, self.reading, self.acking) = (0, false, false, false);
+        (self.ready, self.snaps, self.stale) = (false, 0, false);
+        (self.reading, self.read_failed, self.acking) = (false, false, false);
+        self.acks.clear();
+        self.page = human.page;
+        if !self.human.is_empty() && human.id != self.human {
+            model.rebound(human.id.clone());
+            for out in std::mem::take(&mut self.outbox) {
+                self.undelivered(
+                    model,
+                    out.what,
+                    "outcome unknown: the relay's human changed",
+                );
+            }
+            self.after = json!(0);
+            self.sweep = None;
+        }
+        self.human = human.id;
+        model.me = human.address;
+        model.me_id = self.human.clone();
         self.watch();
+        if model.orch.is_none()
+            && model.starting.is_none()
+            && let Some(want) = model.want.clone()
+        {
+            self.resolve(want);
+        }
         if model.orch.is_some() {
             self.sweep();
         }
-        self.acks();
-        self.flush();
         fleet
     }
 
-    fn down(&mut self, model: &mut Model, connect: &Connect) {
+    fn down(&mut self, model: &mut Model) {
         self.client = None;
         self.epoch += 1;
+        (self.ready, self.dropped) = (false, true);
+        (self.reading, self.acking, self.snaps) = (false, false, 0);
+        self.acks.clear();
         for out in &mut self.outbox {
             out.flying = false;
         }
         model.link = Some("the relay broker closed the connection: reconnecting".into());
-        self.connect(connect);
+        self.later();
+    }
+
+    /// the connection's first snapshot is in: sends may start, and a send a lost connection cut off is tried once more when it
+    /// still can be, under its `client_id`, else returned with its outcome unknown
+    fn ready(&mut self, model: &mut Model) {
+        self.ready = true;
+        self.backoff = self.pace.retry;
+        model.link = None;
+        if std::mem::take(&mut self.dropped) {
+            model.gap("the connection to the relay was lost");
+        }
+        let mut at = 0;
+        while at < self.outbox.len() {
+            let out = &self.outbox[at];
+            if out.flying {
+                at += 1;
+                continue;
+            }
+            let last = out.params["to"].as_str().unwrap_or_default();
+            let asks = match &out.what {
+                What::Answer(ask, _) => model.dock.iter().any(|a| {
+                    a.id == ask.id
+                        && a.state == Pending::Sending
+                        && a.expires.is_none_or(|at| at > now_ms())
+                }),
+                What::Message(_) => true,
+            };
+            let fresh = !out.retried && out.first.elapsed() < self.pace.resend_within;
+            match model.address_of(&out.to_id, last).filter(|_| asks && fresh) {
+                Some(to) => {
+                    self.outbox[at].retried = true;
+                    self.outbox[at].params["to"] = json!(to);
+                    self.send(at);
+                    at += 1;
+                }
+                None => {
+                    let out = self.outbox.remove(at);
+                    let why = "outcome unknown: the connection was lost while it was sent";
+                    self.undelivered(model, out.what, why);
+                }
+            }
+        }
     }
 }
 
+/// a terminal key as the model reads it
 fn key_of(key: KeyEvent) -> Option<Key> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     Some(match key.code {
@@ -256,46 +449,12 @@ async fn next(fleet: &mut Option<mpsc::UnboundedReceiver<Vec<u8>>>) -> Option<Ve
     }
 }
 
-/// what a send came back with: delivered, held by the judge, queued for the bridge, or refused
-fn report(model: &mut Model, what: What, answer: Answer) {
-    let fate = match &answer {
-        Ok(sent) if sent.get("held").is_some_and(|h| !h.is_null()) => Some(Pending::Held),
-        Ok(sent) if sent["queued"] == true => Some(Pending::Queued),
-        _ => None,
-    };
-    match (what, answer) {
-        (What::Message(text), Err(error)) => {
-            model.note(format!("not sent ({}): {text}", error.message()));
-        }
-        (What::Answer(ask, text), Err(error)) => model.unanswered(&ask.id, text, error.message()),
-        (What::Message(text), Ok(_)) => match fate {
-            Some(Pending::Held) => model.note(format!(
-                "held by the judge, not delivered (swarm holds reviews it): {text}"
-            )),
-            Some(_) => model.note(format!("queued until the bridge links again: {text}")),
-            None => model.sent(text),
-        },
-        (What::Answer(ask, text), Ok(_)) => match fate {
-            Some(state) => {
-                model.pending(&ask.id, state);
-                let why = if state == Pending::Held {
-                    "held by the judge, not delivered (swarm holds reviews it)"
-                } else {
-                    "queued until the bridge links again"
-                };
-                model.note(format!("your answer to {}: {why}: {text}", ask.from));
-            }
-            None => model.answered(&ask.id, text),
-        },
-    }
-}
-
-/// runs until the human quits or `events` ends, on `client`, bound as the human at a terminal, and on `connect` once that connection
-/// is lost. Returns the texts of sends still unconfirmed when quitting stopped waiting for them
+/// runs until the human quits or `events` ends, on `bound`, a connection bound as the human at a terminal, and on `connect` once
+/// that is lost. Returns what quitting found undelivered, each with why: refused, held, queued or of unknown outcome
 pub async fn run<B: Backend>(
     terminal: &mut Terminal<B>,
     events: &mut mpsc::UnboundedReceiver<Event>,
-    client: Client,
+    bound: (Client, Human),
     connect: Connect,
     model: &mut Model,
     pace: Pace,
@@ -309,25 +468,30 @@ pub async fn run<B: Backend>(
         pace,
         retry_at: None,
         connecting: false,
+        ready: false,
+        dropped: false,
         snaps: 0,
         stale: false,
         after: json!(0),
         reading: false,
         again: false,
         read_failed: false,
+        read_noted: false,
         sweep_due: false,
         sweep: None,
-        acks: VecDeque::new(),
+        acks: BTreeSet::new(),
         acking: false,
+        page: 100,
         outbox: Vec::new(),
+        attempts: 0,
         sends: 0,
-        started: now_ms(),
+        started: u128::try_from(now_ms()).unwrap_or(0),
+        human: String::new(),
+        quitting: false,
+        undone: Vec::new(),
     };
-    let mut fleet = Some(link.up(client, model));
-    if model.orch.is_none() && model.want.is_some() && !model.starting {
-        let want = model.want.clone();
-        model.resolving = link.ask("rules", json!({"endpoint": want}), Done::Resolved);
-    }
+    model.link = Some("loading the fleet".into());
+    let mut fleet = Some(link.up(bound.0, bound.1, model));
     let mut reconcile_at = Instant::now() + link.pace.reconcile;
     let mut quit_at: Option<Instant> = None;
     loop {
@@ -335,13 +499,22 @@ pub async fn run<B: Backend>(
             .draw(|frame| render::draw(frame, model))
             .map_err(|error| error.to_string())?;
         if quit_at.is_some_and(|at| link.outbox.is_empty() || Instant::now() >= at) {
-            return Ok(link
-                .outbox
-                .into_iter()
-                .map(|out| match out.what {
-                    What::Message(text) | What::Answer(_, text) => text,
-                })
-                .collect());
+            let mut undone = link.undone;
+            undone.extend(
+                link.outbox
+                    .iter()
+                    .map(|out| format!("outcome unknown: {}", out.what.text())),
+            );
+            undone.extend(model.dock.iter().filter_map(|ask| {
+                let why = match ask.state {
+                    Pending::Held { .. } => "held by a judge",
+                    Pending::Queued => "queued for the bridge",
+                    _ => return None,
+                };
+                let answer = ask.answer.as_deref().unwrap_or_default();
+                Some(format!("your answer to {} is {why}: {answer}", ask.from))
+            }));
+            return Ok(undone);
         }
         let wake = [link.retry_at, quit_at]
             .into_iter()
@@ -351,7 +524,7 @@ pub async fn run<B: Backend>(
             line = next(&mut fleet) => {
                 let Some(line) = line else {
                     fleet = None;
-                    link.down(model, &connect);
+                    link.down(model);
                     continue;
                 };
                 let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
@@ -386,18 +559,20 @@ pub async fn run<B: Backend>(
                 match action {
                     Some(Action::Quit) => {
                         quit_at = Some(Instant::now() + link.pace.quit);
+                        link.quitting = true;
                         if !link.outbox.is_empty() {
-                            model.note(format!("quitting once {} sends are confirmed", link.outbox.len()));
+                            model.note(format!("quitting once {} sends are answered", link.outbox.len()));
                         }
                     }
                     Some(Action::Picked) => link.mail(),
-                    Some(Action::Send { to, text }) => {
+                    Some(Action::Send { to, to_id, text }) => {
                         let params = json!({"to": to, "body": text});
-                        link.push(What::Message(text), params);
+                        link.push(What::Message(text), to_id, params);
                     }
-                    Some(Action::Reply { ask, text }) => {
-                        let params = json!({"to": ask.from, "body": text, "kind": "reply", "reply_to": ask.id, "thread": ask.thread});
-                        link.push(What::Answer(ask, text), params);
+                    Some(Action::Reply { ask, to, text }) => {
+                        let params = json!({"to": to, "body": text, "kind": "reply", "reply_to": ask.id, "thread": ask.thread});
+                        let to_id = ask.from_id.clone();
+                        link.push(What::Answer(ask, text), to_id, params);
                     }
                     None => {}
                 }
@@ -407,42 +582,51 @@ pub async fn run<B: Backend>(
                     continue;
                 }
                 match answer {
-                    Done::Connected(Ok((client, me))) => {
+                    Done::Connected(Ok((client, human))) => {
                         link.connecting = false;
-                        model.me = me;
-                        model.link = None;
-                        fleet = Some(link.up(client, model));
+                        model.link = Some("reconnected: loading the fleet".into());
+                        fleet = Some(link.up(client, human, model));
                     }
-                    Done::Connected(Err(error)) => {
+                    Done::Connected(Err(refused)) if refused.fatal => return Err(refused.message),
+                    Done::Connected(Err(refused)) => {
                         link.connecting = false;
-                        model.link = Some(format!("the relay broker is unreachable ({error}): reconnecting"));
+                        model.link = Some(format!("the relay broker is unreachable ({}): reconnecting", refused.message));
                         link.later();
                     }
                     Done::Snapshot(answer) => {
                         link.snaps = link.snaps.saturating_sub(1);
                         match answer {
+                            Ok(_) if link.stale => {
+                                if link.snaps == 0 {
+                                    link.stale = false;
+                                    link.snapshot();
+                                }
+                            }
                             Ok(snapshot) => {
                                 if model.snapshot(&snapshot).mail {
                                     link.mail();
+                                }
+                                if !link.ready {
+                                    link.ready(model);
                                 }
                             }
                             Err(error) if !transport(&error) => model.note(error.message().to_owned()),
                             Err(_) => {}
                         }
-                        if link.stale && link.snaps == 0 {
-                            link.stale = false;
-                            link.snapshot();
+                    }
+                    Done::Resolved(Ok(found)) => {
+                        if model.want.is_some() && model.orch.is_none() && model.resolved(found.as_ref()).mail {
+                            link.sweep();
                         }
                     }
-                    Done::Resolved(answer) => {
-                        let address = answer.ok().and_then(|view| view["address"].as_str().map(str::to_owned));
-                        if model.resolved(address).mail {
-                            link.mail();
+                    Done::Resolved(Err(error)) => {
+                        if !transport(&error) && model.want.is_some() {
+                            model.resolved(None);
                         }
                     }
                     Done::Mail(Ok(page)) => {
                         link.reading = false;
-                        link.backoff = link.pace.retry;
+                        link.read_noted = false;
                         let messages = page["messages"].as_array().cloned().unwrap_or_default();
                         if !page["next"].is_null() {
                             link.after = page["next"].clone();
@@ -450,11 +634,8 @@ pub async fn run<B: Backend>(
                         if let Some(seen) = &mut link.sweep {
                             seen.extend(messages.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)));
                         }
-                        let seqs = model.mail(&messages);
-                        if !seqs.is_empty() {
-                            link.acks.push_back(seqs);
-                            link.acks();
-                        }
+                        link.acks.extend(model.mail(&messages));
+                        link.acks();
                         if messages.is_empty() && let Some(seen) = link.sweep.take() {
                             model.unread(&seen);
                         }
@@ -466,30 +647,27 @@ pub async fn run<B: Backend>(
                     Done::Mail(Err(error)) => {
                         link.reading = false;
                         link.read_failed = true;
-                        if !transport(&error) {
+                        if !transport(&error) && !std::mem::replace(&mut link.read_noted, true) {
                             model.note(format!("reading your inbox failed, retrying: {}", error.message()));
                         }
                         link.later();
                     }
-                    Done::Acked(Ok(_)) => {
+                    Done::Acked(batch) => {
+                        // best effort: a failed batch is dropped, and the next sweep acknowledges what is still unread
                         link.acking = false;
-                        link.acks.pop_front();
+                        for seq in batch {
+                            link.acks.remove(&seq);
+                        }
                         link.acks();
                     }
-                    Done::Acked(Err(_)) => {
-                        link.acking = false;
-                        link.later();
-                    }
-                    Done::Sent(id, answer) => {
-                        let Some(at) = link.outbox.iter().position(|out| out.id == id) else { continue };
+                    Done::Sent(attempt, answer) => {
+                        let Some(at) = link.outbox.iter().position(|out| out.attempt == attempt) else { continue };
                         match answer {
-                            Err(error) if transport(&error) => {
-                                link.outbox[at].flying = false;
-                                link.later();
-                            }
+                            Err(error) if transport(&error) => link.outbox[at].flying = false,
                             answer => {
                                 let out = link.outbox.remove(at);
-                                report(model, out.what, answer);
+                                let to = out.params["to"].as_str().unwrap_or_default();
+                                link.report(model, out.what, to, answer);
                             }
                         }
                     }
@@ -499,7 +677,7 @@ pub async fn run<B: Backend>(
                 let now = Instant::now();
                 if now >= reconcile_at {
                     reconcile_at = now + link.pace.reconcile;
-                    model.expire(now_ms() as i64);
+                    model.expire(now_ms());
                     link.snapshot();
                     if model.orch.is_some() {
                         link.sweep();
@@ -509,12 +687,8 @@ pub async fn run<B: Backend>(
                     link.retry_at = None;
                     if link.client.is_none() {
                         link.connect(&connect);
-                    } else {
-                        if std::mem::take(&mut link.read_failed) {
-                            link.mail();
-                        }
-                        link.acks();
-                        link.flush();
+                    } else if std::mem::take(&mut link.read_failed) {
+                        link.mail();
                     }
                 }
             }

@@ -7,7 +7,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 use scp_cli::fleet::view::quoted;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// the most requests the dock lists at once
 const DOCK_ROWS: usize = 4;
@@ -39,10 +40,6 @@ fn block(title: String, focused: bool) -> Block<'static> {
     }
 }
 
-fn width_of(c: char) -> usize {
-    c.width().unwrap_or(0)
-}
-
 /// `text` cut to `width` columns, an ellipsis marking the cut
 fn cut(text: &str, width: usize) -> String {
     if text.width() <= width {
@@ -50,12 +47,12 @@ fn cut(text: &str, width: usize) -> String {
     }
     let mut kept = String::new();
     let mut used = 0;
-    for c in text.chars() {
-        if used + width_of(c) + 1 > width {
+    for grapheme in text.graphemes(true) {
+        if used + grapheme.width() + 1 > width {
             break;
         }
-        used += width_of(c);
-        kept.push(c);
+        used += grapheme.width();
+        kept.push_str(grapheme);
     }
     if width > 0 {
         kept.push('…');
@@ -63,11 +60,17 @@ fn cut(text: &str, width: usize) -> String {
     kept
 }
 
-/// `text` broken into lines of at most `width` columns; `indent` starts every line after the first.
+/// `text` broken into at most `max` lines of at most `width` columns; `indent`, cut to leave the text a column, starts every line
+/// after the first.
 /// shortcut: breaks mid-word; a word wrap would read better
-fn wrap(text: &str, width: usize, indent: &str) -> Vec<String> {
+fn wrap(text: &str, width: usize, indent: &str, max: usize) -> Vec<String> {
+    let width = width.max(1);
+    let indent = &indent[..indent.len().min(width - 1)];
     let mut lines: Vec<String> = Vec::new();
     for paragraph in text.split('\n') {
+        if lines.len() >= max {
+            break;
+        }
         let mut line = if lines.is_empty() {
             String::new()
         } else {
@@ -75,13 +78,16 @@ fn wrap(text: &str, width: usize, indent: &str) -> Vec<String> {
         };
         let mut used = line.width();
         let mut empty = true;
-        for c in paragraph.chars() {
-            if !empty && used + width_of(c) > width.max(1) {
+        for grapheme in paragraph.graphemes(true) {
+            if !empty && used + grapheme.width() > width {
                 lines.push(std::mem::replace(&mut line, indent.to_owned()));
+                if lines.len() >= max {
+                    return lines;
+                }
                 used = indent.width();
             }
-            line.push(c);
-            used += width_of(c);
+            line.push_str(grapheme);
+            used += grapheme.width();
             empty = false;
         }
         lines.push(line);
@@ -133,17 +139,30 @@ fn chip_line(model: &Model, chip: &Chip) -> String {
         Dir::Out => '▸',
         Dir::In => '◂',
     };
-    let harness = model.agent(&chip.other).and_then(|a| a.harness.as_deref());
-    format!("{arrow} [{}] {}", badge(harness), name(&chip.other))
+    let others: Vec<String> = chip
+        .others
+        .iter()
+        .map(|other| {
+            let harness = model.agent(other).and_then(|a| a.harness.as_deref());
+            format!("[{}] {}", badge(harness), name(other))
+        })
+        .collect();
+    format!("{arrow} {}", others.join(", "))
 }
 
-fn entry_lines(model: &Model, entry: &Entry, width: usize, orch: &str) -> Vec<String> {
+/// an entry's lines, at most `max` of them
+fn entry_lines(model: &Model, entry: &Entry, width: usize, orch: &str, max: usize) -> Vec<String> {
     match entry {
-        Entry::You(text) => wrap(&format!("you: {text}"), width, "  "),
-        Entry::Said { from, text } => wrap(&format!("{}: {text}", who(from, orch)), width, "  "),
-        Entry::Asked { from, text } => {
-            wrap(&format!("? {} asks: {text}", who(from, orch)), width, "  ")
+        Entry::You(text) => wrap(&format!("you: {text}"), width, "  ", max),
+        Entry::Said { from, text } => {
+            wrap(&format!("{}: {text}", who(from, orch)), width, "  ", max)
         }
+        Entry::Asked { from, text } => wrap(
+            &format!("? {} asks: {text}", who(from, orch)),
+            width,
+            "  ",
+            max,
+        ),
         Entry::Thread {
             chips, count, open, ..
         } => {
@@ -179,8 +198,9 @@ fn entry_lines(model: &Model, entry: &Entry, width: usize, orch: &str) -> Vec<St
             &format!("✓ you → {}: {answer} (re: {question})", who(to, orch)),
             width,
             "  ",
+            max,
         ),
-        Entry::Note(text) => wrap(&format!("! {text}"), width, "  "),
+        Entry::Note(text) => wrap(&format!("! {text}"), width, "  ", max),
     }
 }
 
@@ -192,17 +212,19 @@ struct Shown {
     below: bool,
 }
 
-/// lays out only the entries it shows and the ones the cursor walks across
+/// lays out only the entries it shows and the ones the cursor walks across.
+/// shortcut: the bottom page and a walk upward wrap their entries whole, at most a 64 KiB body each; keep lines per width if that
+/// ever shows
 fn timeline_window(model: &Model, width: usize, height: usize, orch: &str) -> Shown {
     let items = &model.timeline;
-    let lines_of = |at: usize| entry_lines(model, &items[at].entry, width, orch);
+    let lines_of = |at: usize, max: usize| entry_lines(model, &items[at].entry, width, orch, max);
     let bottom = |selected: Option<usize>| {
         let mut shown: Vec<(String, bool)> = Vec::new();
         for at in (0..items.len()).rev() {
             if shown.len() >= height {
                 break;
             }
-            let mut lines: Vec<(String, bool)> = lines_of(at)
+            let mut lines: Vec<(String, bool)> = lines_of(at, usize::MAX)
                 .into_iter()
                 .map(|l| (l, Some(at) == selected))
                 .collect();
@@ -222,24 +244,24 @@ fn timeline_window(model: &Model, width: usize, height: usize, orch: &str) -> Sh
         Some(at) => (at, off),
         None => (0, 0),
     };
-    let mut lines = lines_of(at);
     while off < 0 && at > 0 {
         at -= 1;
-        lines = lines_of(at);
-        off += lines.len() as isize;
+        off += lines_of(at, usize::MAX).len() as isize;
     }
     let mut off = off.max(0) as usize;
+    let mut lines = lines_of(at, off + height + 2);
     while off >= lines.len() && at + 1 < items.len() {
         off -= lines.len();
         at += 1;
-        lines = lines_of(at);
+        lines = lines_of(at, off + height + 2);
     }
     let off = off.min(lines.len().saturating_sub(1));
     let cursor = Some((items[at].key, off as isize));
     let mut shown: Vec<(String, bool)> = lines[off..].iter().map(|l| (l.clone(), true)).collect();
     let mut next = at + 1;
     while shown.len() <= height && next < items.len() {
-        shown.extend(lines_of(next).into_iter().map(|l| (l, false)));
+        let room = height + 1 - shown.len();
+        shown.extend(lines_of(next, room).into_iter().map(|l| (l, false)));
         next += 1;
     }
     if shown.len() <= height && next >= items.len() {
@@ -288,28 +310,39 @@ fn state(ask: &Ask) -> &'static str {
     match ask.state {
         Pending::Waiting => "",
         Pending::Sending => " (sending)",
-        Pending::Held => " (answer held by the judge: swarm holds)",
+        Pending::Held { local: true } => " (answer held by the judge: swarm holds)",
+        Pending::Held { local: false } => " (answer held by the hub's judge)",
         Pending::Queued => " (answer queued for the bridge)",
     }
 }
 
-fn asked(ask: &Ask, width: usize) -> Vec<String> {
-    let mut lines = wrap(&format!("{} asks{}:", ask.from, state(ask)), width, "  ");
-    lines.extend(wrap(&ask.text, width, ""));
+/// the selected request whole, at most `max` lines: who asked, then its text
+fn asked(ask: &Ask, width: usize, max: usize) -> Vec<String> {
+    let mut lines = wrap(
+        &format!("{} asks{}:", ask.from, state(ask)),
+        width,
+        "  ",
+        max,
+    );
+    let left = max.saturating_sub(lines.len());
+    if left > 0 {
+        lines.extend(wrap(&ask.text, width, "", left));
+    }
     lines
 }
 
 /// the dock's rows, and with the dock focused the selected request whole, within what leaves the timeline three rows
 fn dock_height(model: &Model, left: Rect) -> u16 {
     let rows = model.dock.len().min(DOCK_ROWS) + 3;
+    let room = (left.height as usize).saturating_sub(6).max(rows);
     let whole = match model.selected().filter(|_| model.focus == Focus::Dock) {
-        Some(ask) => asked(ask, left.width.saturating_sub(2) as usize).len(),
+        Some(ask) => asked(ask, left.width.saturating_sub(2) as usize, room).len(),
         None => 0,
     };
-    let room = (left.height as usize).saturating_sub(6).max(rows);
     (rows + whole).min(room) as u16
 }
 
+/// the dock: a row per request and a hint; focused, the selected request whole, which takes the room first when rows are few
 fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
     let (width, height) = inner(area);
     let focused = model.focus == Focus::Dock;
@@ -318,65 +351,85 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
         .as_ref()
         .and_then(|id| model.dock.iter().position(|a| &a.id == id))
         .unwrap_or(0);
+    let row = |i: usize, ask: &Ask| {
+        let first = ask.text.lines().next().unwrap_or("");
+        let row = format!("{} {}{}: {first}", i + 1, name(&ask.from), state(ask));
+        styled(cut(&row, width), focused && i == at)
+    };
     let skip = at.saturating_sub(DOCK_ROWS - 1);
-    let mut lines: Vec<Line> = model
+    let mut rows: Vec<Line> = model
         .dock
         .iter()
         .enumerate()
         .skip(skip)
         .take(DOCK_ROWS)
-        .map(|(i, ask)| {
-            let first = ask.text.lines().next().unwrap_or("");
-            let row = format!("{} {}{}: {first}", i + 1, name(&ask.from), state(ask));
-            styled(cut(&row, width), focused && i == at)
-        })
+        .map(|(i, ask)| row(i, ask))
         .collect();
     let mut hint = match (model.dock.is_empty(), focused) {
-        (true, _) => "nothing waiting",
-        (false, true) => "  (type an answer, Enter sends, PgUp/PgDn scroll)",
-        (false, false) => "  (Tab to answer)",
+        (true, _) => Some("nothing waiting"),
+        (false, true) => Some("  (type an answer, Enter sends, PgUp/PgDn scroll)"),
+        (false, false) => Some("  (Tab to answer)"),
     };
+    let mut body: Vec<Line> = Vec::new();
+    let mut more = false;
     let whole = model
         .selected()
         .filter(|_| focused)
-        .map(|ask| asked(ask, width));
+        .map(|ask| asked(ask, width, model.dock_scroll + height + 1));
     if let Some(whole) = whole {
-        let room = height.saturating_sub(lines.len() + 1);
+        let wanted = whole.len().min(3);
+        if height < rows.len() + 1 + wanted {
+            hint = None;
+        }
+        if height < rows.len() + wanted {
+            rows = model
+                .dock
+                .get(at)
+                .filter(|_| height > wanted)
+                .map(|ask| row(at, ask))
+                .into_iter()
+                .collect();
+        }
+        let room = height.saturating_sub(rows.len() + usize::from(hint.is_some()));
         model.dock_page = room.max(1);
         model.dock_scroll = model.dock_scroll.min(whole.len().saturating_sub(room));
-        if model.dock_scroll + room < whole.len() {
-            hint = "  ↓ more: PgDn";
-        }
-        lines.extend(
-            whole
-                .into_iter()
-                .skip(model.dock_scroll)
-                .take(room)
-                .map(Line::from),
-        );
+        more = model.dock_scroll + room < whole.len();
+        body = whole
+            .into_iter()
+            .skip(model.dock_scroll)
+            .take(room)
+            .map(Line::from)
+            .collect();
     }
-    lines.push(Line::from(cut(hint, width)));
-    let title = format!("needs you ({})", model.dock.len());
-    frame.render_widget(Paragraph::new(lines).block(block(title, focused)), area);
+    rows.extend(body);
+    rows.extend(hint.map(|hint| Line::from(cut(hint, width))));
+    let mut block = block(format!("needs you ({})", model.dock.len()), focused);
+    if more {
+        block = block.title_bottom(" ↓ more: PgDn ");
+    }
+    frame.render_widget(Paragraph::new(rows).block(block), area);
 }
 
 fn prompt(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     let (width, _) = inner(area);
     let title = match model.selected().filter(|_| model.focus == Focus::Dock) {
+        _ if model.lost => {
+            "the request you were typing for left: Tab or an arrow picks where to type".into()
+        }
+        _ if model.link.is_some() => "not connected: Enter sends nothing".into(),
         Some(ask) => format!("reply to {}", ask.from),
-        None if model.starting => format!("starting {orch}: it takes messages once it is online"),
         None => format!("to {}", name(orch)),
     };
     let typing = matches!(model.focus, Focus::Input | Focus::Dock);
     let room = width.saturating_sub(3);
-    let mut shown: Vec<char> = Vec::new();
+    let mut shown: Vec<&str> = Vec::new();
     let mut used = 0;
-    for c in model.draft().chars().rev() {
-        if used + width_of(c) > room {
+    for grapheme in model.draft().graphemes(true).rev() {
+        if used + grapheme.width() > room {
             break;
         }
-        used += width_of(c);
-        shown.push(c);
+        used += grapheme.width();
+        shown.push(grapheme);
     }
     let shown: String = shown.into_iter().rev().collect();
     let block = block(title, typing).title_bottom(" Tab focus · Enter send · Ctrl-C quit ");
@@ -424,7 +477,10 @@ fn fleet(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     }
     if lines.is_empty() {
         lines.push((
-            cut(&format!("{orch} is not on the relay"), width),
+            cut(
+                &format!("{orch} is not in the fleet list: offline a day or more, or gone"),
+                width,
+            ),
             usize::MAX,
         ));
     }
@@ -441,6 +497,7 @@ fn fleet(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     );
 }
 
+/// the agents to pick the orchestrator from, after why the picker is up and what Enter waits for
 fn picker(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     let (width, height) = inner(area);
@@ -451,10 +508,25 @@ fn picker(frame: &mut Frame, model: &mut Model) {
         .and_then(|id| agents.iter().position(|a| &a.id == id))
         .unwrap_or(0);
     let picked = agents.get(at).map(|a| a.id.clone());
-    let mut lines: Vec<(String, usize)> = Vec::new();
+    let mut said: Vec<String> = Vec::new();
     if let Some(Entry::Note(note)) = model.timeline.back().map(|i| &i.entry) {
-        lines.extend(wrap(note, width, "  ").into_iter().map(|l| (l, usize::MAX)));
+        said.push(note.clone());
     }
+    if let Some(link) = &model.link {
+        said.push(format!("{link}: Enter waits for the relay"));
+    } else if let Some(start) = &model.starting {
+        said.push(format!(
+            "starting {}: it is taken as the orchestrator once it is online",
+            start.address
+        ));
+    } else if let Some(want) = &model.want {
+        said.push(format!("looking up {want}"));
+    }
+    let mut lines: Vec<(String, usize)> = said
+        .iter()
+        .flat_map(|line| wrap(line, width, "  ", usize::MAX))
+        .map(|line| (line, usize::MAX))
+        .collect();
     lines.extend(agents.iter().enumerate().map(|(i, agent)| {
         let (glyph, word) = glyph(agent);
         let mark = if i == at { '>' } else { ' ' };
@@ -483,7 +555,7 @@ fn picker(frame: &mut Frame, model: &mut Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Key;
+    use crate::model::{Key, Start};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
@@ -500,15 +572,17 @@ mod tests {
     }
 
     fn model() -> Model {
-        let mut model = Model::new("local/".into(), Some("local/lead".into()));
-        model.snapshot(&json!({"endpoints": [
+        let fleet = json!({"endpoints": [
             {"id": "ep_me", "address": "local/", "kind": "human", "presence": "online"},
             {"id": "ep_lead", "address": "local/lead", "kind": "agent", "harness": "claude-code", "presence": "online", "status": {"state": "working"}},
             {"id": "ep_impl", "address": "local/impl", "kind": "agent", "harness": "claude-code", "parent": "local/lead", "presence": "online", "status": {"state": "working", "note": "writing hook tests"}},
             {"id": "ep_sub", "address": "local/sub-1", "kind": "agent", "harness": "codex", "parent": "local/impl", "presence": "idle"},
             {"id": "ep_rev", "address": "local/rev", "kind": "agent", "harness": "codex", "parent": "local/lead", "presence": "online", "status": {"state": "waiting"}},
             {"id": "ep_docs", "address": "local/docs", "kind": "agent", "harness": "pi", "parent": "local/lead", "presence": "offline", "status": {"state": "done"}},
-        ]}));
+        ]});
+        let mut model = Model::new("local/".into(), "ep_me".into(), Some("lead".into()));
+        model.resolved(Some(&fleet["endpoints"][1]));
+        model.snapshot(&fleet);
         model.sent("ship the kimi harness".into());
         model.mail(&[json!({"seq": 1, "id": "m1", "kind": "message", "thread": "t0", "from": {"address": "local/lead"}, "body": {"text": "plan is 3 workers, starting now"}})]);
         let message = |id: &str, from: &str, to: &str, thread: &str, kind: &str| json!({"type": "message", "id": id, "from": from, "to": [to], "thread": thread, "kind": kind});
@@ -527,14 +601,14 @@ mod tests {
         model
     }
 
-    fn ask(model: &mut Model, id: &str, from: &str, text: &str) {
-        model.mail(&[json!({"seq": 9, "id": id, "kind": "request", "thread": "t9", "from": {"address": from, "endpoint": "ep_x"}, "body": {"text": text}})]);
+    fn ask(model: &mut Model, seq: u64, id: &str, from: &str, text: &str) {
+        model.mail(&[json!({"seq": seq, "id": id, "kind": "request", "thread": "t9", "from": {"address": from, "endpoint": "ep_x"}, "body": {"text": text}})]);
     }
 
     #[test]
     fn the_main_screen() {
         let mut model = model();
-        ask(&mut model, "m9", "local/lead", "squash or keep commits?");
+        ask(&mut model, 9, "m9", "local/lead", "squash or keep commits?");
         model.input = "hello".into();
         assert_eq!(
             screen(&mut model, 80, 17),
@@ -563,7 +637,7 @@ mod tests {
     #[test]
     fn an_open_thread_lists_its_chips_and_the_dock_takes_the_answer() {
         let mut model = model();
-        ask(&mut model, "m9", "local/lead", "squash or keep commits?");
+        ask(&mut model, 9, "m9", "local/lead", "squash or keep commits?");
         model.key(Key::Tab);
         model.key(Key::Tab);
         model.key(Key::Up);
@@ -579,7 +653,6 @@ mod tests {
             assert!(line.starts_with("│   ◂ [cc] impl: message "), "{lines:#?}");
         }
         model.key(Key::BackTab);
-        model.dock_at = Some("m9".into());
         model.drafts.insert("m9".into(), "squash".into());
         let lines = screen(&mut model, 60, 20);
         assert!(
@@ -607,7 +680,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        ask(&mut model, "m9", "acme/mini/rev", &text);
+        ask(&mut model, 9, "m9", "acme/mini/rev", &text);
         let lines = screen(&mut model, 60, 24);
         assert!(
             lines.iter().any(|l| l.starts_with("│1 rev: first line ")),
@@ -662,32 +735,70 @@ mod tests {
     }
 
     #[test]
-    fn wide_characters_keep_every_character_across_wraps_and_cuts() {
+    fn a_short_focused_dock_gives_the_selected_request_its_rows_first() {
+        let mut model = model();
+        for n in 0..4 {
+            ask(
+                &mut model,
+                20 + n,
+                &format!("q{n}"),
+                "local/rev",
+                &format!("question {n}\nline two\nline three"),
+            );
+        }
+        model.key(Key::Tab);
+        let lines = screen(&mut model, 60, 13);
+        assert!(
+            lines.iter().any(|l| l.contains("│local/rev asks:")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("│question 0")),
+            "{lines:#?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("2 rev")), "{lines:#?}");
+    }
+
+    #[test]
+    fn graphemes_keep_every_character_across_wraps_cuts_and_the_cursor() {
         let wide = "日本語のテキストと😀絵文字";
-        let lines = wrap(wide, 7, "  ");
+        let lines = wrap(wide, 7, "  ", usize::MAX);
         assert!(lines.iter().all(|l| l.width() <= 7), "{lines:?}");
         let joined: String = lines.iter().map(|l| l.trim_start()).collect();
         assert_eq!(joined, wide);
+        let joined_emoji = "a👩‍💻b❤️c⚠️d";
+        let lines = wrap(joined_emoji, 3, "", usize::MAX);
+        assert!(lines.iter().all(|l| l.width() <= 3), "{lines:?}");
+        assert_eq!(lines.concat(), joined_emoji);
+        assert!(lines.iter().any(|l| l.contains("👩‍💻")), "{lines:?}");
         assert_eq!(cut("日本語", 4), "日…");
         assert_eq!(cut("日本語", 6), "日本語");
-        assert_eq!(wrap("abcdef\ngh", 4, "  "), ["abcd", "  ef", "  gh"]);
+        assert_eq!(cut("❤️❤️", 3), "❤️…");
         assert_eq!(
-            wrap("abcdefgh\n\nij", 4, "  "),
+            wrap("abcdef\ngh", 4, "  ", usize::MAX),
+            ["abcd", "  ef", "  gh"]
+        );
+        assert_eq!(
+            wrap("abcdefgh\n\nij", 4, "  ", usize::MAX),
             ["abcd", "  ef", "  gh", "  ", "  ij"]
         );
+        assert_eq!(wrap("abcd", 2, "  ", usize::MAX), ["ab", " c", " d"]);
+        assert_eq!(wrap("abcdefgh", 2, "", 2), ["ab", "cd"]);
         let mut model = model();
-        model.input = "日本語".into();
-        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
-        terminal.draw(|frame| draw(frame, &mut model)).unwrap();
-        let cursor = terminal.get_cursor_position().unwrap();
-        assert_eq!(cursor.x, 3 + 6);
+        for (input, columns) in [("日本語", 6), ("❤️⚠️", 4)] {
+            model.input = input.into();
+            let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut model)).unwrap();
+            let cursor = terminal.get_cursor_position().unwrap();
+            assert_eq!(cursor.x, 3 + columns, "{input}");
+        }
     }
 
     #[test]
     fn a_tiny_or_empty_terminal_draws_without_panicking() {
         for (width, height) in [(0, 0), (1, 1), (2, 5), (10, 3), (5, 40), (120, 2)] {
             let mut model = model();
-            ask(&mut model, "m9", "local/lead", "a\nb\nc");
+            ask(&mut model, 9, "m9", "local/lead", "a\nb\nc");
             screen(&mut model, width, height);
             model.key(Key::Tab);
             screen(&mut model, width, height);
@@ -700,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_lists_the_agents_and_says_why_it_is_up() {
+    fn the_picker_lists_the_agents_and_says_why_it_is_up_and_what_it_waits_for() {
         let mut model = model();
         model.orch = None;
         model.picked = Some("ep_impl".into());
@@ -732,12 +843,37 @@ mod tests {
         assert!(lines[1].contains("local/ghost is no agent"), "{lines:#?}");
         assert!(lines[2].starts_with("│> local/lead"), "{lines:#?}");
         assert_eq!(model.picked.as_deref(), Some("ep_lead"));
+        model.link = Some("reconnecting".into());
+        let lines = screen(&mut model, 70, 9);
+        assert!(
+            lines[2].contains("reconnecting: Enter waits for the relay"),
+            "{lines:#?}"
+        );
+        model.link = None;
+        model.starting = Some(Start {
+            address: "local/fresh".into(),
+            ..Start::default()
+        });
+        let lines = screen(&mut model, 90, 9);
+        assert!(lines[2].contains("starting local/fresh"), "{lines:#?}");
     }
 
     #[test]
-    fn a_lost_connection_shows_in_the_title() {
+    fn the_prompt_says_when_keys_send_nothing() {
         let mut model = model();
         model.link = Some("reconnecting".into());
-        assert!(screen(&mut model, 60, 16)[0].starts_with("┌ main · reconnecting "));
+        let lines = screen(&mut model, 80, 16);
+        assert!(lines[0].starts_with("┌ main · reconnecting "), "{lines:#?}");
+        assert!(
+            lines[13].starts_with("┌ not connected: Enter sends nothing "),
+            "{lines:#?}"
+        );
+        model.link = None;
+        model.lost = true;
+        let lines = screen(&mut model, 120, 16);
+        assert!(
+            lines[13].starts_with("┌ the request you were typing for left"),
+            "{lines:#?}"
+        );
     }
 }
