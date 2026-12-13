@@ -581,7 +581,7 @@ mod tests {
             {"id": "ep_docs", "address": "local/docs", "kind": "agent", "harness": "pi", "parent": "local/lead", "presence": "offline", "status": {"state": "done"}},
         ]});
         let mut model = Model::new("local/".into(), "ep_me".into(), Some("lead".into()));
-        model.resolved(Some(&fleet["endpoints"][1]));
+        model.resolved(Some(&fleet["endpoints"][1]), "");
         model.snapshot(&fleet);
         model.timeline.clear();
         model.sent("ship the kimi harness".into());

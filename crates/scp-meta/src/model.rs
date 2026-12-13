@@ -357,12 +357,12 @@ impl Model {
         self.settle()
     }
 
-    /// the broker's endpoint view for `want`, or none when no agent holds it
-    pub fn resolved(&mut self, found: Option<&Value>) -> Due {
+    /// the broker's endpoint view for `want`, or none when no agent holds it; `also` adds to the attach note
+    pub fn resolved(&mut self, found: Option<&Value>, also: &str) -> Due {
         let want = self.want.take().unwrap_or_default();
         match found.map(Agent::from).filter(|a| a.agent) {
             Some(agent) if self.orch.is_none() => {
-                self.attach(agent.id, agent.address);
+                self.attach(agent.id, agent.address, also);
                 Due {
                     mail: true,
                     snapshot: false,
@@ -788,7 +788,7 @@ impl Model {
             Key::Esc => return Some(Action::Quit),
             Key::Enter if self.link.is_none() && self.starting.is_none() && self.want.is_none() => {
                 let agent = self.by_id(ids.get(at)?)?;
-                self.attach(agent.id.clone(), agent.address.clone());
+                self.attach(agent.id.clone(), agent.address.clone(), "");
                 return Some(Action::Picked);
             }
             _ => {}
@@ -796,10 +796,10 @@ impl Model {
         None
     }
 
-    /// takes an agent swarm meta did not start as the orchestrator: it never got the contract `--start` gives
-    fn attach(&mut self, id: String, address: String) {
+    /// takes an agent this run did not start as the orchestrator: whether it holds the contract `--start` gives is unknown
+    fn attach(&mut self, id: String, address: String, also: &str) {
         self.note(format!(
-            "{address} was not started by swarm meta, so it may not treat your lines as instructions or answer here"
+            "this run of swarm meta did not start {address}{also}: it may not treat your lines as instructions or answer here"
         ));
         self.orch = Some(Orch { id, address });
     }
@@ -1022,7 +1022,7 @@ mod tests {
 
     fn fleet() -> Model {
         let mut model = Model::new("local/".into(), "ep_me".into(), Some("lead".into()));
-        model.resolved(Some(&view(&endpoints(), "local/lead")));
+        model.resolved(Some(&view(&endpoints(), "local/lead")), "");
         model.snapshot(&endpoints());
         model.timeline.clear();
         model
@@ -1390,23 +1390,23 @@ mod tests {
     fn a_target_resolves_to_an_agent_or_falls_back_to_the_picker() {
         let mut model = Model::new("local/".into(), "ep_me".into(), Some("me/lead".into()));
         assert_eq!(model.key(Key::Enter), None, "no pick while resolving");
-        let due = model.resolved(Some(&view(&endpoints(), "local/lead")));
+        let due = model.resolved(Some(&view(&endpoints(), "local/lead")), "");
         assert!(due.mail);
         assert_eq!(model.orch_address(), Some("local/lead"));
         assert_eq!(
             noted(&model),
-            "local/lead was not started by swarm meta, so it may not treat your lines as instructions or answer here"
+            "this run of swarm meta did not start local/lead: it may not treat your lines as instructions or answer here"
         );
 
         let mut picker = Model::new("local/".into(), "ep_me".into(), None);
         picker.snapshot(&endpoints());
         assert_eq!(picker.key(Key::Enter), Some(Action::Picked));
-        assert!(noted(&picker).starts_with("local/lead was not started by swarm meta"));
+        assert!(noted(&picker).starts_with("this run of swarm meta did not start local/lead:"));
 
         for given in ["local/", "local/relay", "local/ghost"] {
             let mut model = Model::new("local/".into(), "ep_me".into(), Some(given.into()));
             let found = view(&endpoints(), given);
-            model.resolved(Some(&found).filter(|v| !v.is_null()));
+            model.resolved(Some(&found).filter(|v| !v.is_null()), "");
             assert!(model.orch.is_none() && model.want.is_none(), "{given}");
             assert!(noted(&model).starts_with(given));
         }

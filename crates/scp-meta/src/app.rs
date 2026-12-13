@@ -495,9 +495,12 @@ pub async fn run<B: Backend>(
     let mut reconcile_at = Instant::now() + link.pace.reconcile;
     let mut quit_at: Option<Instant> = None;
     loop {
-        terminal
-            .draw(|frame| render::draw(frame, model))
-            .map_err(|error| error.to_string())?;
+        // a quit, a signal's among them, draws no more: the terminal may be gone
+        if quit_at.is_none() {
+            terminal
+                .draw(|frame| render::draw(frame, model))
+                .map_err(|error| error.to_string())?;
+        }
         if quit_at.is_some_and(|at| link.outbox.is_empty() || Instant::now() >= at) {
             let mut undone = link.undone;
             undone.extend(
@@ -560,13 +563,10 @@ pub async fn run<B: Backend>(
                     Some(Action::Quit) => {
                         quit_at = Some(Instant::now() + link.pace.quit);
                         link.quitting = true;
-                        if !link.outbox.is_empty() {
-                            model.note(format!("quitting once {} sends are answered", link.outbox.len()));
-                        }
                     }
                     Some(Action::Picked) => link.mail(),
                     Some(Action::Send { to, to_id, text }) => {
-                        // a request, as the relay frames a line the orchestrator should act on, not information only
+                        // a request: the relay frames it as a question to answer with relay_reply, not as information
                         let params = json!({"to": to, "body": text, "kind": "request"});
                         link.push(What::Message(text), to_id, params);
                     }
@@ -616,13 +616,13 @@ pub async fn run<B: Backend>(
                         }
                     }
                     Done::Resolved(Ok(found)) => {
-                        if model.want.is_some() && model.orch.is_none() && model.resolved(found.as_ref()).mail {
+                        if model.want.is_some() && model.orch.is_none() && model.resolved(found.as_ref(), "").mail {
                             link.sweep();
                         }
                     }
                     Done::Resolved(Err(error)) => {
                         if !transport(&error) && model.want.is_some() {
-                            model.resolved(None);
+                            model.resolved(None, "");
                         }
                     }
                     Done::Mail(Ok(page)) => {
