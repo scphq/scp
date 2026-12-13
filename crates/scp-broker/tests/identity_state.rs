@@ -2512,6 +2512,59 @@ async fn releasing_a_held_request_after_repair_sends_from_the_survivor() {
 }
 
 #[tokio::test]
+async fn active_chat_launch_keeps_either_endpoint_split_by_handle_or_id_until_stopped() {
+    for (id, by_id) in [("a", false), ("b", false), ("a", true), ("b", true)] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        let bound = if by_id {
+            SqlValue::Text(id.into())
+        } else {
+            core.store
+                .all(
+                    "UPDATE endpoints SET handle = 'chat-abcdef' WHERE id = ?",
+                    &[SqlValue::Text(id.into())],
+                )
+                .await
+                .expect("chat handle");
+            SqlValue::Null
+        };
+        core.store
+            .all(
+                "INSERT INTO broker_chat_launches (hub, account, machine, chat, endpoint, source, state, endpoint_id)
+                 VALUES ('hub', 'acme', 'desk', 'chat_abcdef', 'chat-abcdef', 'source', 'active', ?),
+                        ('hub', 'acme', 'desk', 'chat_ghijkl', 'chat-ghijkl', 'source', 'active', NULL)",
+                &[bound],
+            )
+            .await
+            .expect("reserve chats");
+        let (tool, resumed) = hello(&mut core, json!({"resume":token})).await;
+        assert_eq!(resumed["endpoint"]["id"], "a", "{id} by_id={by_id}");
+        assert_no_merge(&core, id).await;
+        call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+        let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+        let list = call(&mut core, human, "list", json!({})).await;
+        assert!(
+            list["endpoints"]
+                .as_array()
+                .expect("endpoints")
+                .iter()
+                .any(|row| row["id"] == "b" && row["wake_note"] == "split")
+        );
+        core.store
+            .all(
+                "UPDATE broker_chat_launches SET state = 'stopped', stopped_at = ? WHERE chat = 'chat_abcdef'",
+                &[SqlValue::Int(scp_broker::core::now_ms())],
+            )
+            .await
+            .expect("stop chat");
+        hello(&mut core, json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}})).await;
+        assert_eq!(call(&mut core, tool, "whoami", json!({})).await["id"], "b");
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
 async fn the_tool_keeps_its_open_objective_until_finished() {
     let (mut core, dir) = fixture().await;
     let token = seed_split(&core).await;

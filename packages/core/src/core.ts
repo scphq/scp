@@ -2776,6 +2776,17 @@ export class RelayCore {
         renaming.add(id)
     }
     const objective = pair && this.holdsObjective(pair.tool)
+    // A launch reserves its handle before the launcher can claim it.
+    const chatLaunch =
+      !!pair &&
+      !!one(this.sql, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'broker_chat_launches'") &&
+      !!one(
+        this.sql,
+        "SELECT 1 FROM broker_chat_launches WHERE state = 'active' AND (endpoint_id IN (?, ?) OR endpoint IN (?, ?)) LIMIT 1",
+        ...args,
+        pair.tool.handle,
+        pair.hook.handle,
+      )
     const paused =
       !!pair &&
       !!one(
@@ -2785,7 +2796,7 @@ export class RelayCore {
         `tree:${pair.hook.tree ?? pair.hook.id}`,
         this.now(),
       )
-    return { children, parents, aliases, bridge, renaming, objective, paused }
+    return { children, parents, aliases, bridge, renaming, objective, chatLaunch, paused }
   }
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
@@ -2862,6 +2873,7 @@ export class RelayCore {
       capsCompatible &&
       (!tree.paused || movePause || (sameTree && root.id === priorRoot)) &&
       !tree.objective &&
+      !tree.chatLaunch &&
       !tree.renaming.has(tool.id) &&
       !bridgeBound(tool) &&
       !bridgeBound(hook) &&

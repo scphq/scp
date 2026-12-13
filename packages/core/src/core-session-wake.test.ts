@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
+import { ChatLaunches } from "../../broker/src/chat-launches"
 import { FederatedCore } from "../../hub/src/federation"
 import { type Deliver, JudgeGate } from "../../hub/src/judge-gate"
 import { type EndpointRow, RelayCore, type SessionPresence } from "./core"
@@ -608,6 +609,36 @@ test("an org grant on either issuer keeps the split through expiry while the spe
     expect(repair().merge?.survivor).toBe(b)
   }
 })
+
+for (const reference of ["handle", "id"]) {
+  test(`an active chat launch keeps either endpoint split by ${reference} until stopped`, () => {
+    for (const side of ["a", "b"] as const) {
+      const pair = split()
+      const { core, db, sql, row, b, repair } = pair
+      const id = pair[side]
+      const owner = { hub: "hub", account: "acme", machine: "desk" }
+      const launches = new ChatLaunches(
+        { ...sql, exec: (statement) => db.run(statement), transaction: (fn) => db.transaction(fn)(), close: () => db.close() },
+        { link: () => null, route() {}, cleanup() {}, admit() {}, warn() {} },
+      )
+      try {
+        const chat = launches.reserve(owner, "chat_abcdef", "chat-abcdef", "source")!
+        if (reference === "id") launches.bind(chat, id)
+        else {
+          core.rename(human, { endpoint: row(id).handle, handle: chat.endpoint })
+          expect(core.objChatEndpoint(chat.endpoint)).toBe(id)
+        }
+        expectSplit(pair)
+        launches.stop(chat)
+        launches.reserve(owner, "chat_ghijkl", "chat-ghijkl", "source")
+        expect(repair().merge?.survivor).toBe(b)
+        expect(core.objChatEndpoint(chat.endpoint)).toBe(reference === "handle" && side === "b" ? b : null)
+      } finally {
+        launches.close()
+      }
+    }
+  })
+}
 
 test("a malformed bridge rename record does not interrupt a claim", () => {
   const { core, b, repair } = split()

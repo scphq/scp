@@ -1712,6 +1712,24 @@ impl Core {
         if self.holds_objective(tool).await? {
             return Ok(None);
         }
+        // A launch reserves its handle before the launcher can claim it.
+        if !self
+            .store
+            .all(
+                "SELECT 1 FROM broker_chat_launches WHERE state = 'active'
+                 AND (endpoint_id IN (?, ?) OR endpoint IN (?, ?)) LIMIT 1",
+                &[
+                    opt(Some(&pair.tool)),
+                    opt(Some(&pair.hook)),
+                    opt(text(tool, "handle")),
+                    opt(text(hook, "handle")),
+                ],
+            )
+            .await?
+            .is_empty()
+        {
+            return Ok(None);
+        }
         let mut tree = self.session_tree(&world).await?;
         tree.paused = !self
             .store
