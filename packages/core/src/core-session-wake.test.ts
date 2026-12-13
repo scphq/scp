@@ -515,6 +515,94 @@ test("an external objective mapping keeps its tool split", () => {
   expect(repair().merge?.survivor).toBe(b)
 })
 
+const providerObjective = { item: "local/work/W-1", kind: "issue" }
+const providerMapping = { item: "obj_work", short_id: "W-2", address: "local/work/W-2" }
+
+function bindProvider(core: RelayCore) {
+  core.objExternal = { binding: () => ({ target: "desk", home: "work" }), mapGrant() {}, release() {}, answered() {} }
+}
+
+function providerGrantJob(core: RelayCore) {
+  const { id, payload } = core.objJobsDue().find((job) => job.kind === "provider_grant_map")!
+  return { id, job: payload as Parameters<RelayCore["objProviderGrantLive"]>[0] }
+}
+
+function providerWorker(side: "a" | "b") {
+  const state = setup()
+  const { core } = state
+  bindProvider(core)
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  const grant = core.grant(self(lead), { name: side === "a" ? "tool" : hook.handle, objective: providerObjective })
+  const pair = split(state, side === "a" ? grant.token : undefined)
+  core.adopt(human, { endpoint: hook.handle, parent: "lead" })
+  if (side === "b") core.claim({ ...hook, grant: grant.token }, { transient: true })
+  const { id, job } = providerGrantJob(core)
+  expect(job.endpoint).toBe(pair[side])
+  return { pair, lead, id, job }
+}
+
+test("a pending or confirmed provider binding keeps either worker split even without a visible objective", () => {
+  for (const side of ["a", "b"] as const) {
+    const { pair, id, job } = providerWorker(side)
+    const { core, row, sql } = pair
+    const worker = pair[side]
+    expect(row(worker).objective).toBeNull()
+    expectSplit(pair)
+    expect(core.objProviderGrantLive(job)).toBe(true)
+    core.objProviderGrantDone(id, { ...job, mapping: providerMapping }, true)
+    expect(core.whoami(worker).objective).toEqual(providerMapping)
+    core.objClearObjective(providerMapping.item, worker)
+    expect(row(worker).objective).toBeNull()
+    expectSplit(pair)
+    sql.all("UPDATE endpoints SET obj_provider = NULL WHERE id = ?", worker)
+    expect(pair.repair().merge?.survivor).toBe(pair.b)
+  }
+})
+
+test("an unused provider grant keeps either issuer split until expiry or revocation", () => {
+  for (const side of ["a", "b"] as const) {
+    const pair = split()
+    const { core, clock } = pair
+    bindProvider(core)
+    const issuer = self(pair[side])
+    const grant = core.grant(issuer, { name: "worker", objective: providerObjective, spawn: true, ttl_s: 1 })
+    expectSplit(pair)
+    if (side === "a") clock.now += 1000
+    else core.spawnExit(issuer, { grant: grant.token, code: 1, started: false })
+    expect(pair.repair().merge?.survivor).toBe(pair.b)
+  }
+})
+
+test("a spent provider grant keeps its issuer split until the provider answers", () => {
+  const pair = split()
+  const { core, a, b, repair } = pair
+  bindProvider(core)
+  const grant = core.grant(self(a), { name: "worker", objective: providerObjective })
+  core.claim({ handle: "worker", harness: "codex", grant: grant.token })
+  const { id, job } = providerGrantJob(core)
+  expect(job.spend.granter).toBe(a)
+  expectSplit(pair)
+  expect(core.objProviderGrantLive(job)).toBe(true)
+  job.mapping = providerMapping
+  core.objProviderGrantSave(id, job)
+  expect(repair().merge?.survivor).toBe(b)
+  core.objProviderGrantDone(id, job, true)
+  expect(core.whoami(job.endpoint).objective).toEqual(providerMapping)
+})
+
+test("a pending provider job keeps its worker split after another grant replaces the binding", () => {
+  const { pair, lead, id, job } = providerWorker("b")
+  const { core, b, row, repair } = pair
+  core.objExternal = { mapGrant() {}, release() {}, answered() {} }
+  const next = core.grant(self(lead), { name: hook.handle, objective: { item: "local/work/W-3" } })
+  core.claim({ ...hook, grant: next.token }, { transient: true })
+  expect(row(b).obj_provider).toBeNull()
+  expect(core.objProviderGrantLive(job)).toBe(true)
+  expectSplit(pair)
+  core.objProviderGrantDone(id, job)
+  expect(repair().merge?.survivor).toBe(b)
+})
+
 const orgObjective = { item: "acme/work/W-1", kind: "issue" }
 const orgAnswer = { endpoint: "ep_hub", mapping: { item: "obj_org", short_id: "W-2", address: "acme/work/W-2" } }
 

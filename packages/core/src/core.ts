@@ -2731,6 +2731,37 @@ export class RelayCore {
     return { retired: tool.id, from, survivor: hook.id, session: key, ...(was && was !== hook.handle ? { survivorWas: was } : {}) }
   }
 
+  private sessionGrantBound({ tool, hook }: SessionPair): boolean {
+    if ([tool, hook].some((row) => row.obj_spend != null || row.obj_provider != null)) return true
+    const ids = [tool.id, hook.id]
+    if (
+      one(
+        this.sql,
+        `SELECT 1 FROM (
+           SELECT worker AS id FROM obj_bridge_grants
+           UNION ALL SELECT issuer FROM grants WHERE (obj_bridge IS NOT NULL OR obj_provider IS NOT NULL)
+             AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ?
+           UNION ALL SELECT json_extract(spend, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
+         ) WHERE id IN (?, ?) LIMIT 1`,
+        this.now(),
+        ...ids,
+      )
+    )
+      return true
+    // A newer grant can replace the worker's binding while an earlier spend still awaits its answer.
+    return (
+      !!one(this.sql, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_host_jobs'") &&
+      !!one(
+        this.sql,
+        `SELECT 1 FROM obj_host_jobs WHERE kind = 'provider_grant_map' AND json_valid(payload)
+         AND (json_extract(payload, '$.endpoint') IN (?, ?)
+           OR (json_extract(payload, '$.mapping') IS NULL AND json_extract(payload, '$.spend.granter') IN (?, ?))) LIMIT 1`,
+        ...ids,
+        ...ids,
+      )
+    )
+  }
+
   private sessionTree(pair?: SessionPair) {
     const below = pair
       ? `WITH RECURSIVE branch(id) AS (SELECT id FROM endpoints WHERE id IN (?, ?) UNION SELECT e.id FROM endpoints e JOIN branch b ON e.parent_ep = b.id)`
@@ -2755,17 +2786,7 @@ export class RelayCore {
       parents.set(used_by, required)
     }
     const aliases = pair ? undefined : new Set(this.sql.all<{ handle: string }>("SELECT handle FROM aliases").map((row) => row.handle))
-    const bridge = new Set<string>()
-    for (const { id } of this.sql.all<{ id: string }>(
-      `SELECT id FROM (
-         SELECT worker AS id FROM obj_bridge_grants
-         UNION ALL SELECT issuer FROM grants WHERE obj_bridge IS NOT NULL AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ?
-         UNION ALL SELECT json_extract(spend, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
-       ) ${pair ? "WHERE id IN (?, ?)" : ""}`,
-      this.now(),
-      ...args,
-    ))
-      bridge.add(id)
+    const grantBound = pair && this.sessionGrantBound(pair)
     // Dropping one pending mirror rename can break a chain of handles on reconnect.
     const renaming = new Set<string>()
     if (one(this.sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_host_state'`)) {
@@ -2796,7 +2817,7 @@ export class RelayCore {
         `tree:${pair.hook.tree ?? pair.hook.id}`,
         this.now(),
       )
-    return { children, parents, aliases, bridge, renaming, objective, chatLaunch, paused }
+    return { children, parents, aliases, grantBound, renaming, objective, chatLaunch, paused }
   }
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
@@ -2865,7 +2886,6 @@ export class RelayCore {
         depths.set(id, depth + 1)
       }
     }
-    const bridgeBound = (row: EndpointRow) => row.obj_spend != null || tree.bridge.has(row.id)
     const priorRoot = tool.tree ?? tool.id
     const sameTree = priorRoot === (hook.tree ?? hook.id)
     const movePause = tree.paused && sameTree && priorRoot === tool.id && detach && root.id === hook.id
@@ -2875,8 +2895,7 @@ export class RelayCore {
       !tree.objective &&
       !tree.chatLaunch &&
       !tree.renaming.has(tool.id) &&
-      !bridgeBound(tool) &&
-      !bridgeBound(hook) &&
+      !tree.grantBound &&
       this.sessionSettingsMatch(tool, hook, detach, root.handle)
     return { detach, depths, root: root.id, compatible, movePause }
   }
