@@ -74,11 +74,11 @@ ${ROOT_HELP}`
 
 export const KIMI_HELP = `${CLI_NAME} kimi [--name N | --as N] [--root] [--under ADDR] [--] [kimi args...]
   runs kimi headless, wake on: a -p prompt is its first turn, and each new message resumes the same session as a turn
-  (kimi -S <id> -p <message>); without a prompt the first message starts it. Kimi names a new session itself, so
-  what it binds then (--agent, --agent-file, --environment) goes to the turn that starts it only, and not with a
-  session to resume (-S <id>). Refuses -c and -S without an id: nothing local starts a turn in an interactive
-  kimi, so run plain kimi for that (its hooks still deliver with each prompt). Refuses to start without
-  the ${CLI_NAME} hooks, which report the session; ${CLI_NAME} setup --write installs them.
+  (kimi -S <id> -p <message>). Without a prompt the first message starts it. Kimi assigns each new session an id.
+  Only the opening turn takes --agent, --agent-file, --environment and --environment-cwd. ${CLI_NAME} kimi refuses them
+  with a session id. It also refuses -c, --continue and -C. Each of -S, --session, -r and --resume requires an id.
+  Run plain kimi for an interactive session. Its hooks deliver messages with each prompt, but nothing local can
+  start a turn. ${CLI_NAME} kimi won't start without the hooks that report the session. ${CLI_NAME} setup --write installs them.
   $SCP_KIMI_BIN picks the kimi binary (default kimi on PATH).
 ${ROOT_HELP}`
 
@@ -173,7 +173,7 @@ export function resumeLaunch(harness: ResumeHarness, args: string[], env: Env, u
     const last = (pair: number) => [...ids].filter(([flag]) => spec.ids.slice(pair, pair + 2).includes(flag)).at(-1)?.[1]
     const id = last(0) ?? last(2)
     if (id !== undefined && opens.length)
-      throw new RelayUsage(`${CLI_NAME} ${harness}: ${opens[0]} does not go with a session to resume: it keeps the agent it started with`)
+      throw new RelayUsage(`${CLI_NAME} ${harness}: ${opens[0]} does not go with a session to resume: it keeps the agent and environment it started with`)
     return {
       harness,
       ...named,
@@ -321,7 +321,7 @@ export async function resumeCommand(
       id = readConversation(file) ?? id
       if (id === undefined) {
         err(
-          `${CLI_NAME} ${harness}: ${harness}'s ${CLI_NAME} hooks did not report the ${harness === "kimi" ? "session" : "conversation"}, so it cannot be resumed; run ${CLI_NAME} setup --write`,
+          `${CLI_NAME} ${harness}: ${harness}'s ${CLI_NAME} hooks did not report the ${harness === "kimi" ? "session" : "conversation"}, so it cannot be resumed. Run ${CLI_NAME} setup --write, or ${CLI_NAME} daemon restart if the broker is older than this CLI`,
         )
         return finish(1)
       }

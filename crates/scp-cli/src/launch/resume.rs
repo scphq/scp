@@ -279,7 +279,7 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
         });
         if let (Some(_), Some(flag)) = (&id, opens.first()) {
             return Err(usage(format!(
-                "{CLI_NAME} {word}: {flag} does not go with a session to resume: it keeps the agent it started with"
+                "{CLI_NAME} {word}: {flag} does not go with a session to resume: it keeps the agent and environment it started with"
             )));
         }
         parsed.first = prompt.then(|| rest.to_vec());
@@ -465,7 +465,7 @@ impl Run {
                 "conversation"
             };
             term::err(&format!(
-                "{CLI_NAME} {word}: {word}'s {CLI_NAME} hooks did not report the {what}, so it cannot be resumed; run {CLI_NAME} setup --write"
+                "{CLI_NAME} {word}: {word}'s {CLI_NAME} hooks did not report the {what}, so it cannot be resumed. Run {CLI_NAME} setup --write, or {CLI_NAME} daemon restart if the broker is older than this CLI"
             ));
             self.latch.finish(1);
             return;
