@@ -1059,7 +1059,7 @@ impl GrantStore for Database {
         let lock = match self {
             Self::Sqlite(_) => "",
             Self::Postgres(_) => {
-                // New parents need a foreign key lock on the account even at an empty address.
+                // New endpoints referencing this account must wait for the grant to finish.
                 tx.rows("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", args![a])
                     .await?;
                 " FOR SHARE"
@@ -1110,7 +1110,7 @@ impl GrantStore for Database {
             if let Some(machine) = key.strip_prefix("obj_machine:") {
                 objective_machines.insert(machine.to_owned());
             } else if key == denied {
-                denied_at = Some(row.payload()?);
+                denied_at = parse(&row.text("payload")?).ok();
             }
         }
         let snapshot = GrantSnapshot {

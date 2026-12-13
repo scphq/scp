@@ -120,10 +120,11 @@ impl AccountHub {
         let home = self.obj_home().await?;
         let (snapshot, guard) = store.lock_grant(&self.account_id, &grant.token_id).await?;
         let result = self.map_grant(&home, c, grant, p, spec, snapshot).await;
-        guard.release().await?;
+        let released = guard.release().await;
         if result.is_ok() {
             self.obj_flush().await;
         }
+        released?;
         result
     }
 

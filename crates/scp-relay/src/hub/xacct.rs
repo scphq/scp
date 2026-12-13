@@ -1155,8 +1155,8 @@ impl Hub {
             method
         };
         let step = if matches!(inner, "obj_ask" | "obj_chat_send") || method == "bridge_grant_map" {
-            // The sender is a drop guard. Let a locked store operation finish, but interrupt
-            // an unlocked judge wait even if the socket task was aborted.
+            // A disconnect cancels an unlocked judge wait. An admitted send or grant
+            // must finish its locked work even if the socket task is aborted.
             let (guard, cancelled) = watch::channel(());
             let local = account.clone();
             let method = method.to_owned();
@@ -1165,7 +1165,7 @@ impl Hub {
                 Self::rounds(&local, requester, &method, &params, Some(cancelled)).await
             })
             .await
-            .map_err(|_| Error::new("unavailable", "objectives send interrupted"))?;
+            .map_err(|_| Error::new("unavailable", "objectives operation interrupted"))?;
             drop(guard);
             result?
         } else {

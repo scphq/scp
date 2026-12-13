@@ -572,6 +572,17 @@ async fn a_state_sort_over_a_space_named_twice_lists_each_item_once() {
 struct Failing {
     inner: std::sync::Arc<dyn scp_objectives::engine::ObjSql>,
     fail: std::sync::Mutex<Option<&'static str>>,
+    savepoint_error: std::sync::Mutex<Option<scp_core::protocol::RelayError>>,
+}
+
+impl Failing {
+    async fn new() -> Self {
+        Self {
+            inner: store().await,
+            fail: Default::default(),
+            savepoint_error: Default::default(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -602,7 +613,26 @@ impl scp_objectives::engine::ObjSql for Failing {
         &'a self,
         work: scp_objectives::engine::sql::TxWork<'a>,
     ) -> Result<serde_json::Value, scp_core::protocol::RelayError> {
-        self.inner.transaction(work).await
+        let nested = self.inner.in_transaction() == Some(true);
+        let fail = *self.fail.lock().unwrap();
+        if !nested && fail == Some("COMMIT") {
+            return self
+                .inner
+                .transaction(Box::pin(async move {
+                    let answer = work.await.expect("mapping must finish before commit");
+                    self.inner
+                        .all("INSERT INTO fail_commit (item) VALUES ('missing')", &[])
+                        .await
+                        .unwrap();
+                    Ok(answer)
+                }))
+                .await;
+        }
+        let result = self.inner.transaction(work).await;
+        if nested {
+            *self.savepoint_error.lock().unwrap() = result.as_ref().err().cloned();
+        }
+        result
     }
 
     fn in_transaction(&self) -> Option<bool> {
@@ -615,10 +645,7 @@ async fn a_store_failure_of_its_own_wording_still_fails_a_grant_map_rather_than_
     use scp_objectives::engine::Objectives;
     use std::sync::Arc;
     let base = World::new().await;
-    let failing = Arc::new(Failing {
-        inner: store().await,
-        fail: Default::default(),
-    });
+    let failing = Arc::new(Failing::new().await);
     let obj = Objectives::new(failing.clone(), Arc::new(Host(base.state.clone())), None);
     obj.migrate().await.unwrap();
     let w = World {
@@ -667,6 +694,7 @@ async fn a_store_failure_of_its_own_wording_still_fails_a_grant_map_rather_than_
 mod grant_receipts {
     use super::*;
     use scp_core::protocol::ErrorCode;
+    use scp_objectives::engine::sql::is_storage;
     use scp_objectives::engine::{GrantInputs, ObjSql, Objectives, Res, Row};
     use scp_objectives::store::{PostgresObjStore, SqliteObjStore};
     use serde_json::Value;
@@ -909,10 +937,7 @@ mod grant_receipts {
 
     #[tokio::test]
     async fn failures_roll_back_the_child_and_events_but_a_refusal_commits_a_stable_null() {
-        let sql = Arc::new(Failing {
-            inner: store().await,
-            fail: Default::default(),
-        });
+        let sql = Arc::new(Failing::new().await);
         let g = Spend::new(sql.clone()).await;
         let id = op(START);
         let before = g.effects();
@@ -950,6 +975,78 @@ mod grant_receipts {
         assert_eq!(rows[0].str("answer").unwrap(), r#"{"mapping":null}"#);
         let fresh = g.map(&op(START + 1)).await.unwrap();
         assert_eq!(fresh["mapping"]["short_id"], "SCP-2");
+    }
+
+    #[tokio::test]
+    async fn only_a_mapping_refusal_commits_null_when_both_rollbacks_are_unavailable() {
+        let sql = Arc::new(Failing::new().await);
+        let g = Spend::new(sql.clone()).await;
+        let id = op(START);
+        let before = g.effects();
+        *sql.fail.lock().unwrap() = Some("SELECT 1 FROM obj_items WHERE id = ? AND agent = ?");
+        let failure = g.map(&id).await.unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Unavailable);
+        assert!(is_storage(&failure));
+        assert_eq!(sql.savepoint_error.lock().unwrap().take(), Some(failure));
+        assert!(g.rows("SELECT * FROM obj_grant_receipts").await.is_empty());
+        assert_eq!(g.rows("SELECT id FROM obj_items").await.len(), 1);
+
+        *sql.fail.lock().unwrap() = None;
+        g.w.state.lock().unwrap().parents.remove("ep_worker");
+        let none = json!({"mapping": null});
+        assert_eq!(g.map(&id).await.unwrap(), none);
+        let refusal = sql.savepoint_error.lock().unwrap().take().unwrap();
+        assert_eq!(refusal.code, ErrorCode::Unavailable);
+        assert!(!is_storage(&refusal));
+        let rows = g.rows("SELECT op_id, answer FROM obj_grant_receipts").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].str("op_id").unwrap(), id);
+        assert_eq!(rows[0].str("answer").unwrap(), none.to_string());
+        g.w.set_parent("ep_worker", "ep_lead");
+        assert_eq!(g.map(&id).await.unwrap(), none);
+        assert_eq!(g.effects(), before);
+        assert_eq!(g.rows("SELECT id FROM obj_items").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_leaves_the_same_spend_free_to_map_once() {
+        let sql = Arc::new(Failing::new().await);
+        let g = Spend::new(sql.clone()).await;
+        if sql.dialect() == Dialect::Sqlite {
+            g.rows("PRAGMA foreign_keys = ON").await;
+        }
+        g.rows(
+            "CREATE TABLE fail_commit (item TEXT REFERENCES obj_items(id) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .await;
+        let id = op(START);
+        let events = g.rows("SELECT id FROM obj_events ORDER BY seq").await;
+        let emitted = g.effects().0;
+        *sql.fail.lock().unwrap() = Some("COMMIT");
+        assert!(is_storage(&g.map(&id).await.unwrap_err()));
+        assert!(g.rows("SELECT * FROM obj_grant_receipts").await.is_empty());
+        assert_eq!(g.rows("SELECT id FROM obj_items").await.len(), 1);
+        assert_eq!(
+            g.rows("SELECT id FROM obj_events ORDER BY seq").await,
+            events
+        );
+        assert_eq!(g.effects().0, emitted);
+
+        *sql.fail.lock().unwrap() = None;
+        let answer = g.map(&id).await.unwrap();
+        assert_eq!(answer["mapping"]["short_id"], "SCP-2");
+        assert_eq!(g.effects().0, emitted + 2);
+        let after = g.effects();
+        assert_eq!(g.map(&id).await.unwrap(), answer);
+        assert_eq!(g.effects(), after);
+        let children = g
+            .rows("SELECT id FROM obj_items WHERE parent IS NOT NULL")
+            .await;
+        assert_eq!(children.len(), 1);
+        assert_eq!(answer["mapping"]["item"], children[0].str("id").unwrap());
+        let rows = g.rows("SELECT answer FROM obj_grant_receipts").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].str("answer").unwrap(), answer.to_string());
     }
 
     #[tokio::test]
@@ -1026,6 +1123,18 @@ mod grant_receipts {
             g.w.obj
                 .sql()
                 .transaction(Box::pin(async {
+                    for (id, title) in [("bad", "test"), (next.as_str(), "bad\0text")] {
+                        let input = GrantInputs { title, ..g.input() };
+                        let mut invalid =
+                            Box::pin(peer.map_grant_receipt(SCOPE, id, &g.lead, input));
+                        let poll = futures_util::poll!(invalid.as_mut());
+                        let std::task::Poll::Ready(result) = poll else {
+                            panic!("invalid spend waited for the writer");
+                        };
+                        let err = result.unwrap_err();
+                        assert_eq!(err.code, ErrorCode::InvalidParams);
+                        assert_eq!(err.message, "invalid grant spend");
+                    }
                     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
                     g.w.advance(86_400_001);
                     Ok(Value::Null)
@@ -1972,10 +2081,7 @@ async fn upkeep_that_rolls_back_publishes_nothing() {
     use scp_objectives::engine::Objectives;
     use std::sync::Arc;
     let base = World::new().await;
-    let failing = Arc::new(Failing {
-        inner: store().await,
-        fail: Default::default(),
-    });
+    let failing = Arc::new(Failing::new().await);
     let obj = Objectives::new(failing.clone(), Arc::new(Host(base.state.clone())), None);
     obj.migrate().await.unwrap();
     let w = World {
@@ -2208,10 +2314,7 @@ async fn a_failed_native_grant_mapping_rolls_back_alone_and_the_claim_goes_on() 
     use scp_objectives::engine::{Objectives, SqlValue};
     use std::sync::Arc;
     let base = World::new().await;
-    let failing = Arc::new(Failing {
-        inner: store().await,
-        fail: Default::default(),
-    });
+    let failing = Arc::new(Failing::new().await);
     let obj = Objectives::new(failing.clone(), Arc::new(Host(base.state.clone())), None);
     obj.migrate().await.unwrap();
     let w = World {
@@ -2633,10 +2736,7 @@ async fn a_storage_failure_inside_a_batch_names_its_op() {
     use scp_objectives::engine::Objectives;
     use std::sync::Arc;
     let base = World::new().await;
-    let failing = Arc::new(Failing {
-        inner: store().await,
-        fail: Default::default(),
-    });
+    let failing = Arc::new(Failing::new().await);
     let obj = Objectives::new(failing.clone(), Arc::new(Host(base.state.clone())), None);
     obj.migrate().await.unwrap();
     let w = World {

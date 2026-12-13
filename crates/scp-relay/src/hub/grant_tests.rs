@@ -175,6 +175,112 @@ fn binding_survives_reconnect_but_not_unbind_or_member_change() {
 }
 
 #[test]
+fn a_rebound_machine_rejects_mirrors_from_the_old_bridge_with_the_same_token() {
+    deep(async {
+        let dir = std::env::temp_dir().join(crate::random("scp-grant-mirror-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("sqlite://{}", dir.join("relay.db").display());
+        for url in relay_stores(&file) {
+            let (hub, g) = relay_fixture(&url, None).await;
+            let old = Link::open(&hub, &g).await;
+            let store = scp_relay_store::connect(&url).await.unwrap();
+            store.remove_machine(&g.user_id, "desk", None).await.unwrap();
+            let peer = Arc::new(
+                Hub::new(store.clone(), crate::http::Limits::default())
+                    .with_objectives(ObjBackend::beside(&url)),
+            );
+            let current = Link::open(&peer, &g).await;
+            assert_ne!(old.binding, current.binding);
+            let before = store.endpoints(&g.user_id, None).await.unwrap();
+            let mirror = json!({"endpoints":[
+                {"address":"local/late","kind":"agent","incarnation":"first.0",
+                 "parent_ep":"impl","depth":1}
+            ]});
+            let err = old.rpc("mirror", &mirror).await.unwrap_err();
+            assert_eq!(err.code, "unauthorized");
+            assert_eq!(store.endpoints(&g.user_id, None).await.unwrap(), before);
+            let mut p = current.spend(&json!("SCP-1"));
+            p["child"] = json!("late");
+            let err = current.rpc(MAP, &p).await.unwrap_err();
+            assert_eq!(err.code, "unavailable");
+            assert_eq!(err.retry, Some(1));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn a_grant_rechecks_denial_after_dispatch_and_ignores_a_malformed_timestamp() {
+    deep(async {
+        let dir = std::env::temp_dir().join(crate::random("scp-grant-denied-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("sqlite://{}", dir.join("relay.db").display());
+        for url in relay_stores(&file) {
+            let (hub, g) = relay_fixture(&url, None).await;
+            let link = Link::open(&hub, &g).await;
+            let item = link.project().await;
+            let p = link.spend(&item["id"]);
+            let other = scp_relay_store::connect(&url).await.unwrap();
+            let key = format!("denied:{}", g.token_id);
+            {
+                let mut local = link.local.lock().await;
+                let conn = local.connections[&link.id].clone();
+                local.refuse_denied(&link.id, &conn).await.unwrap();
+                let now = crate::now_ms().to_string();
+                other.put_state(&g.user_id, &key, Some(&now)).await.unwrap();
+                let err = local.bridge_grant_map(&conn, &p).await.unwrap_err();
+                assert_eq!(err.code, "unauthorized");
+            }
+            other.put_state(&g.user_id, &key, Some("{}")).await.unwrap();
+            let answer = link.rpc(MAP, &p).await.unwrap();
+            assert_eq!(answer["mapping"]["short_id"], "SCP-2");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn removing_objectives_from_the_machine_blocks_grant_replay() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let (hub, g) = relay_fixture(&url, None).await;
+            let link = Link::open(&hub, &g).await;
+            let item = link.project().await;
+            let p = link.spend(&item["id"]);
+            let answer = link.rpc(MAP, &p).await.unwrap();
+            assert_eq!(answer["mapping"]["short_id"], "SCP-2");
+            hub.store
+                .put_state(&g.user_id, "obj_machine:desk", None)
+                .await
+                .unwrap();
+            assert_eq!(link.rpc(MAP, &p).await.unwrap_err().code, "unauthorized");
+        }
+    });
+}
+
+#[test]
+fn an_expired_stored_credential_refuses_a_grant_on_a_live_connection() {
+    deep(async {
+        for url in relay_stores("sqlite::memory:") {
+            let (hub, mut g) = relay_fixture(&url, None).await;
+            let a = account(&hub, &g).await;
+            let m = hub.store.member(&a.id, "member").await.unwrap().unwrap();
+            let (_, credential) =
+                crate::admin::credential(&a, &m, true, "expired".into(), Some(crate::now_ms()));
+            g.token_id = credential.id.clone();
+            let link = Link::open(&hub, &g).await;
+            let item = link.project().await;
+            let p = link.spend(&item["id"]);
+            let answer = link.rpc(MAP, &p).await.unwrap();
+            assert_eq!(answer["mapping"]["short_id"], "SCP-2");
+            hub.store.create_credential(credential).await.unwrap();
+            assert!(g.expires_at > crate::now_ms());
+            assert_eq!(link.rpc(MAP, &p).await.unwrap_err().code, "unauthorized");
+        }
+    });
+}
+
+#[test]
 fn invalid_spends_and_changed_holders_never_reserve_a_receipt() {
     deep(async {
         let (hub, mut g) = fixture().await;

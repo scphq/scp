@@ -13,8 +13,7 @@ use futures_util::future::BoxFuture;
 use indexmap::{IndexMap, IndexSet};
 use unicode_normalization::UnicodeNormalization;
 
-/// The failure of a native mapping's own work, which its savepoint rolled back: the mapping answers null. Any other
-/// failure is the savepoint's, and the host's transaction cannot go on.
+/// A savepoint rollback that answers null. A receipt reserves this marker for mapping refusals.
 const MAPPING_FAILED: &str = "the objective mapping failed";
 /// Rows a bulk change reads or writes per statement.
 const RELEASE_PAGE: i64 = 200;
@@ -80,6 +79,13 @@ impl Labels {
 pub(super) struct Side {
     pub labels: IndexSet<String>,
     pub initiatives: IndexSet<String>,
+}
+
+struct GrantReceipt<'a> {
+    scope: &'a str,
+    op_id: &'a str,
+    spent: i64,
+    inputs: String,
 }
 
 /// Where a release hands an agent's items.
@@ -2622,13 +2628,15 @@ impl Objectives {
         if self.host_transaction()? {
             return Err(invalid("a grant receipt needs its own transaction"));
         }
+        let receipt = GrantReceipt {
+            scope,
+            op_id,
+            spent: grant_spent(op_id).ok_or_else(|| invalid("invalid grant spend"))?,
+            inputs: input.stored()?,
+        };
         let mut outbox = ObjOutbox::default();
-        let (out, gate) = self
-            .exclusive_held(
-                true,
-                Box::pin(self.grant_receipt(scope, op_id, caller, input, &mut outbox)),
-            )
-            .await;
+        let work = self.grant_receipt(receipt, caller, input, &mut outbox);
+        let (out, gate) = self.exclusive_held(true, Box::pin(work)).await;
         if out.is_ok() {
             self.enqueue(outbox);
         }
@@ -2639,15 +2647,18 @@ impl Objectives {
 
     async fn grant_receipt(
         &self,
-        scope: &str,
-        op_id: &str,
+        receipt: GrantReceipt<'_>,
         caller: &ObjCaller,
         input: GrantInputs<'_>,
         outbox: &mut ObjOutbox,
     ) -> Res<Value> {
-        let spent = grant_spent(op_id).ok_or_else(|| invalid("invalid grant spend"))?;
+        let GrantReceipt {
+            scope,
+            op_id,
+            spent,
+            inputs,
+        } = receipt;
         let expires = spent + IDEMPOTENCY_MS;
-        let inputs = input.stored()?;
         let reserved = sql::one(
             self.sql(),
             "INSERT INTO obj_grant_receipts (scope, op_id, inputs, answer, expires_at) VALUES (?, ?, ?, '{}', ?) ON CONFLICT (scope, op_id) DO NOTHING RETURNING op_id",
@@ -2717,14 +2728,16 @@ impl Objectives {
                     )
                     .await?;
                 if mapping.is_null() {
-                    return Err(err(ErrorCode::ScopeRefused, "grant did not map"));
+                    return Err(err(ErrorCode::Unavailable, MAPPING_FAILED));
                 }
                 Ok(mapping)
             }))
             .await;
         let answer = match mapped {
             Ok(mapping) => json!({ "endpoint": input.child, "mapping": mapping }),
-            Err(e) if e.code == ErrorCode::ScopeRefused => json!({ "mapping": null }),
+            Err(e) if e.code == ErrorCode::Unavailable && e.message == MAPPING_FAILED => {
+                json!({ "mapping": null })
+            }
             Err(e) => return Err(e),
         };
         sql::one(
