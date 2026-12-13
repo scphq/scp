@@ -306,6 +306,7 @@ impl Core {
                     .await
             }
             "message" => self.message_rpc(&endpoint, params).await,
+            "decisions" => self.decisions(&endpoint, params).await,
             "receipts" => self.receipts(&endpoint, params).await,
             "watch" => self.watch(conn).await,
             "status" => {

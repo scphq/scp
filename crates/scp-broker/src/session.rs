@@ -435,6 +435,15 @@ pub fn wrap_message(m: &Value) -> String {
     let kind = s(&m["kind"]);
     let id = s(&m["id"]);
     attrs.push(("kind", kind.clone()));
+    if m["decision"].is_object() {
+        attrs.push((
+            "decision",
+            m["decision"]["type"].as_str().unwrap_or("choice").into(),
+        ));
+    }
+    if let Some(choice) = m["choice"].as_str() {
+        attrs.push(("choice", choice.into()));
+    }
     attrs.push(("class", s(&m["data_class"])));
     attrs.push(("id", id.clone()));
     attrs.push(("short", id[id.len().saturating_sub(6)..].to_owned()));

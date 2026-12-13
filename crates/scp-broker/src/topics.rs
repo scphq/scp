@@ -1406,6 +1406,11 @@ impl Core {
                 "a publish names its topic, not to",
             ));
         }
+        if params.contains_key("decision") || params.contains_key("choice") {
+            return Err(RpcError::invalid_params(
+                "a publish carries no decision or choice",
+            ));
+        }
         let named = params
             .get("topic")
             .and_then(Value::as_str)

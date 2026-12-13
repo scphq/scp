@@ -54,21 +54,25 @@ fn fingerprint(params: &Map<String, Value>, default_ttl: u64) -> String {
         .collect();
     paths.sort_by_key(Value::to_string);
     let get = |k: &str, default: Value| params.get(k).cloned().unwrap_or(default);
-    hash(
-        &json!([
-            to,
-            params.get("body"),
-            get("kind", json!("message")),
-            get("thread", Value::Null),
-            get("reply_to", Value::Null),
-            get("data_class", json!("public")),
-            paths,
-            get("mime", Value::Null),
-            get("ttl_s", json!(default_ttl)),
-            get("require_reply", Value::Null)
-        ])
-        .to_string(),
-    )
+    let mut print = vec![
+        json!(to),
+        json!(params.get("body")),
+        get("kind", json!("message")),
+        get("thread", Value::Null),
+        get("reply_to", Value::Null),
+        get("data_class", json!("public")),
+        json!(paths),
+        get("mime", Value::Null),
+        get("ttl_s", json!(default_ttl)),
+        get("require_reply", Value::Null),
+    ];
+    if let Some(decision) = params.get("decision").filter(|d| d.is_object()) {
+        print.push(json!(["decision", crate::messages::decision_key(decision)]));
+    }
+    if let Some(choice) = params.get("choice").and_then(Value::as_str) {
+        print.push(json!(["choice", choice]));
+    }
+    hash(&Value::Array(print).to_string())
 }
 fn recipients(params: &Map<String, Value>) -> Vec<String> {
     match params.get("to") {
@@ -280,7 +284,15 @@ impl Core {
             ));
         }
         let mut detail = about(params, judge_detail(&verdict, body, &groups));
-        match verdict.verdict.as_str() {
+        // shortcut: a decision or choice the judge would hold or redact is refused instead; upgrade to reviewable holds that show and purge the decision
+        let decided = ["decision", "choice"]
+            .iter()
+            .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+        match if decided && verdict.verdict != "pass" {
+            "refuse"
+        } else {
+            verdict.verdict.as_str()
+        } {
             "refuse" => {
                 self.audit("judge_refuse", Some(endpoint), None, detail)
                     .await?;

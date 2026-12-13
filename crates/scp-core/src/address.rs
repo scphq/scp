@@ -76,7 +76,7 @@ fn rendered_local(text: &str) -> bool {
     })
 }
 
-/// `value` as a connection without [`LOCAL_ADDRESSES`] reads it: every local address `local/<handle>` and `local/`, as a value or a key, as `me/`; free text and ids untouched.
+/// `value` as a connection without [`LOCAL_ADDRESSES`] reads it: every local address `local/<handle>` and `local/`, as a value or a key, as `me/`; free text, ids and a decision untouched.
 pub fn legacy_addresses(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
@@ -86,7 +86,7 @@ pub fn legacy_addresses(value: &mut serde_json::Value) {
             let renamed = members.keys().any(|key| rendered_local(key));
             let taken = std::mem::take(members);
             for (key, mut member) in taken {
-                if !(member.is_string() && FREE_TEXT.contains(&key.as_str())) {
+                if !(member.is_string() && FREE_TEXT.contains(&key.as_str())) && key != "decision" {
                     legacy_addresses(&mut member);
                 }
                 let key = if renamed && rendered_local(&key) {

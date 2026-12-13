@@ -346,6 +346,9 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             ("via", "TEXT"),
             ("topic_seq", "INTEGER"),
             ("obj", "TEXT"),
+            ("decision", "TEXT"),
+            ("choice", "TEXT"),
+            ("answered_at", "INTEGER"),
         ],
         &columns(store, "messages").await?,
     )
