@@ -876,6 +876,28 @@ export class FederatedCore extends RelayCore {
     return row.id
   }
 
+  /** A bridge can attest only a mirror of the holder it spent the grant for. */
+  grantMirror(machine: string, handle: string, holder: string | undefined): string {
+    const row = this.byRemote(`${machine}/${handle}`)
+    if (!row) throw new RelayError("unavailable", "waiting for the grant mirror", 1)
+    if (
+      row.token_hash !== null ||
+      row.auth !== "account+bridge" ||
+      (handle === "" ? row.kind !== "human" : row.kind !== "agent" || !row.incarnation?.startsWith(`${holder}.`))
+    )
+      throw new RelayError("unauthorized", "the grant mirror or its holder changed")
+    return row.id
+  }
+
+  grantObjective(value: unknown): { item?: string; kind?: "issue" | "project"; brief?: string } {
+    const text = this.objectiveParam(value)
+    if (!text || text === "false") throw new RelayError("invalid_params", "a grant mapping requires an objective")
+    const objective = JSON.parse(text) as { item?: string; kind?: "issue" | "project"; brief?: string }
+    const { item } = objective
+    if (item?.includes("/") && !item.startsWith(`${this.user}/`)) throw new RelayError("invalid_params", "the objective must belong to this account")
+    return objective
+  }
+
   /** the machine an endpoint row belongs to, or null for a row of this host */
   machineOf(endpoint: string): string | null {
     const row = this.byId(endpoint) as FederatedRow | undefined
@@ -1366,7 +1388,7 @@ export class FederatedCore extends RelayCore {
       rules: Object.keys(rules).length ? rules : null,
       caps: wire,
       title: row.title ?? null,
-      incarnation: `${this.hash(row.spawned_at ? `${row.id}@${row.spawned_at}` : row.id).slice(0, 24)}.${epoch}`,
+      incarnation: `${this.mirrorHolder(row)}.${epoch}`,
     }
   }
 

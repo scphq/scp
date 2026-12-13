@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
+import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -137,6 +137,16 @@ async function hubLog(fake: FakeHubServer, token: string, event: string): Promis
 }
 
 describe("bridge", () => {
+  test("the default grant drain polls every five seconds", async () => {
+    const intervals = spyOn(globalThis, "setInterval")
+    try {
+      const broker = await machine(hubServer(), "desk")
+      expect(intervals.mock.calls.find(([callback]) => callback === broker.core.objBridge!.drain)?.[1]).toBe(5000)
+    } finally {
+      intervals.mockRestore()
+    }
+  })
+
   test("machines see each other's endpoints, and sends and asks cross them", async () => {
     const fake = hubServer()
     const a = await machine(fake, "a")

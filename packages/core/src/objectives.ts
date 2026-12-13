@@ -53,7 +53,7 @@ import {
   type ObjState,
   type ObjStatus,
 } from "./obj-types"
-import { RelayError } from "./protocol"
+import { LIMITS, RelayError } from "./protocol"
 import { one, type Sql, type SqlValue } from "./sql"
 
 /** what an engine needs from the broker or hub around it */
@@ -191,6 +191,9 @@ export const OBJ_SCHEMA: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS obj_terms_item ON obj_terms (item)`,
   `CREATE TABLE IF NOT EXISTS obj_idem (caller TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL,
     created_at INTEGER NOT NULL, PRIMARY KEY (caller, client_id))`,
+  `CREATE TABLE IF NOT EXISTS obj_grant_receipts (scope TEXT NOT NULL, op_id TEXT NOT NULL, inputs TEXT NOT NULL, answer TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, PRIMARY KEY (scope, op_id))`,
+  `CREATE INDEX IF NOT EXISTS obj_grant_expiry ON obj_grant_receipts (expires_at)`,
   `CREATE TABLE IF NOT EXISTS obj_wakes (item TEXT NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL, reason TEXT NOT NULL, outcome TEXT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS obj_wakes_item ON obj_wakes (item, at)`,
   `CREATE INDEX IF NOT EXISTS obj_wakes_by ON obj_wakes (by, at)`,
@@ -348,7 +351,18 @@ const RECORD_TABLES = [
 const RESERVED_SLUGS = new Set(["local", "me", "relay", "inbox", "views", "all"])
 const COLOR = /^#[0-9a-fA-F]{6}$/
 const TIMEZONES = new Set<string>()
-const IDEMPOTENCY_MS = 86_400_000
+const IDEMPOTENCY_MS = LIMITS.idempotencyS * 1000
+
+type GrantAnswer = { mapping: null } | { endpoint: string; mapping: { item: string; short_id: string; address: string } }
+interface GrantInputs {
+  from: string
+  from_holder?: string
+  child: string
+  child_holder: string
+  objective: { item?: string; kind?: "issue" | "project"; brief?: string }
+  title: string
+  granter_item?: string
+}
 const PUBLISH_REFUSALS_MAX = 5
 const TITLE_CHARS = 256
 const BODY_BYTES = 65_536
@@ -2307,6 +2321,60 @@ export class Objectives {
     } finally {
       this.emit(ctx)
     }
+  }
+
+  /** One authenticated bridge spend. Handles have already been resolved to this home's endpoint ids. */
+  mapGrantReceipt(scope: string, opId: string, caller: ObjCaller, input: GrantInputs): GrantAnswer {
+    const spent = Number(/^g_(0|[1-9]\d*)_[0-9a-f]{32}$/.exec(opId)?.[1])
+    if (!Number.isSafeInteger(spent) || !wellFormed(input)) throw new RelayError("invalid_params", "invalid grant spend")
+    const expires = spent + IDEMPOTENCY_MS
+    const { from, from_holder, child, child_holder, objective, title, granter_item } = input
+    const inputs = JSON.stringify([from, from_holder, child, child_holder, objective.item, objective.kind, objective.brief, title, granter_item])
+    const ctx: Ctx = { caller, events: [], deliveries: [], inTx: true }
+    const result = this.tx<GrantAnswer>(() => {
+      const reserved = one(
+        this.sql,
+        `INSERT INTO obj_grant_receipts (scope, op_id, inputs, answer, expires_at) VALUES (?, ?, ?, '{}', ?)
+         ON CONFLICT (scope, op_id) DO NOTHING RETURNING op_id`,
+        scope,
+        opId,
+        inputs,
+        expires,
+      )
+      const now = this.host.now()
+      if (spent > now + 300_000) throw new RelayError("invalid_params", "grant spend is in the future")
+      this.sql.all(`DELETE FROM obj_grant_receipts WHERE expires_at <= ?`, now)
+      if (expires <= now) return { mapping: null }
+      if (!reserved) {
+        const seen = one<{ inputs: string; answer: string }>(
+          this.sql,
+          `SELECT inputs, answer FROM obj_grant_receipts WHERE scope = ? AND op_id = ?`,
+          scope,
+          opId,
+        )!
+        if (inputs !== seen.inputs) throw new RelayError("invalid_params", "op_id was already used for a different grant")
+        const answer = JSON.parse(seen.answer) as GrantAnswer
+        if (!answer.mapping) return answer
+        const space = this.itemRow(answer.mapping.item)?.space
+        return space && this.sees(caller, space) && this.sees({ principal: child, kind: "agent", steward: false }, space) ? answer : { mapping: null }
+      }
+      let answer: GrantAnswer = { mapping: null }
+      try {
+        const mapping = this.tx(() => {
+          const mapped = this.mapInto(ctx, child, objective, title, granter_item ?? null)
+          if (!mapped) throw new RelayError("scope_refused", "grant did not map")
+          return mapped
+        })
+        answer = { endpoint: child, mapping }
+      } catch (error) {
+        if (!(error instanceof RelayError) || error.code === "unavailable") throw error
+      }
+      this.sql.all(`UPDATE obj_grant_receipts SET answer = ? WHERE scope = ? AND op_id = ?`, JSON.stringify(answer), scope, opId)
+      if (answer.mapping) this.deliver(ctx)
+      return answer
+    })
+    if (result.mapping) this.emit(ctx)
+    return result
   }
 
   private mapInto(

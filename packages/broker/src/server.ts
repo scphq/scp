@@ -447,6 +447,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
     })
     core.migrate()
+    core.objRefHome = objRefHome
     core.relabelMachine()
     core.resetConnections()
     if (options.objectivesProvider)
@@ -637,7 +638,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       )
     },
   }
-  if (options.bridge) bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now })
+  if (options.bridge)
+    bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now, grantRetryMs: options.objectivesRetryMs })
   else if (options.link) bridge = options.link({ core, hooks: remoteHooks, send: (from, params, origin) => judge.send(from, params, origin, deliver) })
   const objProvider = options.objectivesProvider
   /** whether the broker serves objectives now: its own engine, or an external provider that answered its capabilities */
