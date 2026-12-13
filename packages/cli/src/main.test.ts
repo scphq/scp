@@ -212,6 +212,7 @@ describe("swarm help", () => {
   test("Kimi help distinguishes prompt delivery and the stop limits", () => {
     const help = RELAY_HELP.replace(/\s+/g, " ")
     expect(help).toContain("with prompts only for kimi")
+    expect(help).toContain("Kimi holds stops and waits for workers in interactive sessions only")
     expect(help).toContain("swarm caps --push-wait at 570 s in the stop hook it writes for Kimi")
     expect(help).toContain("Kimi continues a held stop once a turn")
   })

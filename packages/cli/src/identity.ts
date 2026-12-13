@@ -596,6 +596,38 @@ export function t3Hosted(env: Env, pid: number, table: () => PsCommTable | undef
   return parent !== undefined && t3Process(ps?.get(parent)?.args)
 }
 
+const KIMI_VALUED = new Set([
+  "-S",
+  "--session",
+  "-r",
+  "--resume",
+  "-m",
+  "--model",
+  "--output-format",
+  "--skills-dir",
+  "--agent",
+  "--agent-file",
+  "--add-dir",
+  "--environment",
+  "--environment-cwd",
+  "--worktree-base",
+])
+
+export function kimiPrint(args: string | undefined): boolean {
+  if (!args) return false
+  const words = args.split(/\s+/)
+  const end = words.indexOf("--")
+  if (end !== -1) words.length = end
+  const start = words.findIndex((word) => !word.startsWith("-") && word.split("/").some((part) => harnessId(part) === "kimi")) + 1
+  if (!start) return false
+  for (let i = start; i < words.length; i++) {
+    const word = words[i]!
+    if (word.startsWith("-p") || word === "--prompt" || word.startsWith("--prompt=")) return true
+    if (KIMI_VALUED.has(word)) i++
+  }
+  return false
+}
+
 /** codex's top-level options that take a value */
 export const CODEX_VALUED = new Set([
   "-c",

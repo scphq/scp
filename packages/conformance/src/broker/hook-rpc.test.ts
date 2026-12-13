@@ -92,6 +92,24 @@ brokerSuite("broker hook rpc", (start) => {
     expect((await worker.request<Receipts>("receipts", { id: sent.id })).recipients[0]!.read_at).not.toBeNull();
   });
 
+  test("Kimi print mode leaves worker mail unread at Stop and delivers it with the next prompt", async () => {
+    const broker = await start();
+    const main = await subject(broker, "kimi");
+    const grant = await main.request<{ token: string }>("grant", { name: "w1", spawn: true });
+    const worker = await broker.agent("w1", "codex", {}, { grant: grant.token, process: "pid:999991:conformance", session: "worker-session" });
+    const { id } = await worker.request<{ id: string }>("send", { to: "subject", body: "worker result" });
+    const readAt = async () => (await worker.request<Receipts>("receipts", { id })).recipients[0]!.read_at;
+    const kimi = env(broker, { KIMI_CODE_SESSION_ID: "rpc-session" });
+    const options = { command: "node /opt/bin/kimi -p hi" };
+    const stop = await hookRpc(broker, ["kimi", "--push-wait", "5"], event(broker, "Stop"), kimi, options);
+    expect(stop.stdout).toBe("");
+    expect(stop.deadlines).toEqual([]);
+    expect(await readAt()).toBeNull();
+    const prompt = await hookRpc(broker, ["kimi"], event(broker, "UserPromptSubmit", { prompt: "continue" }), kimi, options);
+    expect(JSON.parse(prompt.stdout).hookSpecificOutput.additionalContext).toContain("worker result");
+    expect(await readAt()).not.toBeNull();
+  });
+
   test("an opencode wake hook waits for mail and offers it as the next prompt", async () => {
     const broker = await start();
     await subject(broker, "opencode");

@@ -53,6 +53,7 @@ describe("swarm hooks install", () => {
       const { lines, install } = setup()
       install({ harness: "kimi", pushWait })
       expect(lines.join("\n")).toContain(`swarm hook kimi --push-wait ${effective}`)
+      expect(lines.join("\n")).toContain("Stop holds and worker waits apply to interactive sessions only")
       expect(lines.at(-1)).toContain(effective ? `waits up to ${effective} s` : "never waits")
       expect(lines.at(-1)).toContain("Kimi continues a held stop once a turn")
       expect(lines.at(-1)).not.toContain("caps the wait")

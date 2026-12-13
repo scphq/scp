@@ -668,10 +668,9 @@ fn injection_notes(
             ),
         ],
         "kimi" => vec![
-            format!(
-                "Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; {held}"
-            ),
-            format!("{pushed}; Kimi continues a held stop once a turn"),
+            "Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.".into(),
+            held,
+            format!("{pushed}. Kimi continues a held stop once a turn"),
         ],
         _ => vec![
             format!(

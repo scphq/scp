@@ -20,7 +20,7 @@ import {
   REPLY_HOW,
   steerPrompt,
 } from "./hooks"
-import { processKey } from "./identity"
+import { type PsCommTable, processKey } from "./identity"
 import { hookModes, testBroker, testHook } from "./hook-test"
 import { waitFor } from "./testing/fixtures"
 
@@ -107,7 +107,7 @@ for (const mode of hookModes)
       args: string[],
       inject: Record<string, unknown>,
       waits: StopWaitResult[] = [],
-      options: { env?: Record<string, string>; payload?: Record<string, unknown> } = {},
+      options: { env?: Record<string, string>; payload?: Record<string, unknown>; psTable?: () => PsCommTable | undefined } = {},
     ) {
       const calls: Call[] = []
       const deadlines: number[] = []
@@ -128,6 +128,7 @@ for (const mode of hookModes)
         stdin: Readable.from([JSON.stringify(options.payload ?? { hook_event_name: "Stop", cwd: process.env.HOME })]),
         connect: async () => client as unknown as RelayClient,
         harnessPid: () => process.pid,
+        ...(options.psTable ? { psTable: options.psTable } : {}),
         deadline: (ms) => {
           deadlines.push(ms)
           left = ms
@@ -304,16 +305,48 @@ for (const mode of hookModes)
         expect(sent("injected")).toEqual([{ seqs: [], hold: null, stop: true }])
       })
 
-      test("Kimi waits for a worker only on the first stop of a turn", async () => {
-        const run = (active: boolean) =>
+      const harness = (args: string) => () => new Map([[process.pid, { ppid: 1, start: "fixture", args }]])
+
+      test("Kimi reports a print mode stop without holding unread mail", async () => {
+        const run = (psTable: () => PsCommTable | undefined) => stop(["kimi", BLOCK_STOP], { unread: 1, block: true, forced: true }, [], { psTable })
+        const printed = await run(harness("kimi -p hi"))
+        expect(printed.sent("event")).toEqual([{ kind: "stop" }])
+        expect(printed.reply).toBeUndefined()
+        expect(printed.sent("inject")).toEqual([])
+        expect(printed.sent("injected")).toEqual([])
+        for (const psTable of [harness("kimi"), () => undefined, () => new Map()]) {
+          const held = await run(psTable)
+          expect(JSON.parse(held.reply!).hookSpecificOutput).toEqual({
+            permissionDecision: "deny",
+            permissionDecisionReason: expect.stringContaining("1 unread relay message"),
+          })
+        }
+      })
+
+      test("Kimi still delivers and confirms worker mail with a print mode prompt", async () => {
+        const prompt = await stop(["kimi"], { messages: [DONE], offered: [12], hold: "hld_1" }, [], {
+          psTable: harness("kimi -c --prompt=continue"),
+          payload: { hook_event_name: "UserPromptSubmit", prompt: "continue" },
+        })
+        expect(JSON.parse(prompt.reply!).hookSpecificOutput.additionalContext).toContain("done-42")
+        expect(prompt.sent("injected")).toEqual([{ seqs: [12], hold: "hld_1", read: [12], preamble: true }])
+      })
+
+      test("Kimi waits for a worker only on the first interactive stop of a turn", async () => {
+        const run = (active: boolean, command: string) =>
           stop(["kimi", PUSH_WAIT, "570"], { workers: 1 }, [{ ...EMPTY, messages: [DONE], offered: [12], hold: "hld_1" }], {
+            psTable: harness(command),
             payload: { hook_event_name: "Stop", stop_hook_active: active, cwd: process.env.HOME },
           })
-        const active = await run(true)
-        expect(active.reply).toBeUndefined()
-        expect(active.sent("inject")).toEqual([])
-        expect(active.sent("stop_wait")).toEqual([])
-        const first = await run(false)
+        for (const skipped of [await run(true, "kimi"), await run(false, "kimi -p hi")]) {
+          expect(skipped.sent("event")).toEqual([{ kind: "stop" }])
+          expect(skipped.sent("stop_wait")).toEqual([])
+          expect(skipped.sent("inject")).toEqual([])
+          expect(skipped.sent("injected")).toEqual([])
+          expect(skipped.deadlines).toEqual([])
+          expect(skipped.reply).toBeUndefined()
+        }
+        const first = await run(false, "kimi")
         expect(first.sent("stop_wait")).toHaveLength(1)
         expect(JSON.parse(first.reply!)).toEqual({
           hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("done-42") },

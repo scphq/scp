@@ -42,6 +42,7 @@ import {
   hookFormat,
   hookHarness,
   hookHarnessPid,
+  kimiPrint,
   normalizeHarness,
   processKey,
   psStart,
@@ -596,7 +597,7 @@ export function fitText(text: string, cap: { chars: number; lines: number }): st
   }
 }
 
-/** Formats harness replies; older Claude Code needs a blocking reason instead of Stop context, and its text is fitted to Claude Code's caps. Kimi continues a stop it is denied, with the reason as the next turn. */
+/** Formats harness replies; older Claude Code needs a blocking reason instead of Stop context, and its text is fitted to Claude Code's caps. Interactive Kimi continues a denied stop with the reason as the next turn. */
 export function hookReply(harness: string, kind: HookEvent["kind"], raw: string, unread = 0, continues = true): string {
   const claude = harness === "claude-code"
   const text = claude ? fitText(raw, kind === "stop" && !continues ? CLAUDE_CAPS.reason : CLAUDE_CAPS.context) : raw
@@ -736,7 +737,8 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     if (!("value" in table)) table.value = readPsTable()
     return table.value
   }
-  if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, () => (options.psTable ?? psTable)()?.get(pid)?.args)) return
+  const harnessArgs = () => (options.psTable ?? psTable)()?.get(pid)?.args
+  if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, harnessArgs)) return
   const identify = (as: string | undefined) =>
     relayIdentity({
       ...(as ? { as } : {}),
@@ -761,12 +763,14 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   if (joined !== keyed) claim = identify(joined.handle)
   if (!validHandle(claim.handle)) return
   const format = hookFormat(claim.harness, harness)
-  if (joinsOnly(options.env, format, () => (options.psTable ?? psTable)()?.get(pid)?.args)) claim = { ...claim, join_only: true }
+  if (joinsOnly(options.env, format, harnessArgs)) claim = { ...claim, join_only: true }
   const transcript = "transcript_path" in payload ? payload.transcript_path : payload.transcriptPath
-  if (transcript === null && format === "codex" && appServer((options.psTable ?? psTable)()?.get(pid)?.args)) return
+  if (transcript === null && format === "codex" && appServer(harnessArgs())) return
   const named = eventName(asString(field(payload, "hook_event_name", "hookEventName")) ?? eventArg)
-  const ended = format === "kimi" ? payload.stop_hook_active !== true : format !== "agy" || payload.terminationReason === "NO_TOOL_CALL"
-  const stop = event.kind === "stop" && named === "stop" && ended
+  const stop =
+    event.kind === "stop" &&
+    named === "stop" &&
+    (format === "kimi" ? payload.stop_hook_active !== true && !kimiPrint(harnessArgs()) : format !== "agy" || payload.terminationReason === "NO_TOOL_CALL")
   const counts = stop || (format === "opencode" && event.kind === "prompt")
   if (sub && !SUBAGENT_HARNESSES.has(format)) return
   const client = await options.connect(event.kind === "session_start", { ...hookRetry(options), env: options.env })

@@ -1,6 +1,7 @@
 use super::run::*;
 use super::text::*;
 use super::*;
+use crate::hooks::HookProc;
 use scp_core::protocol::LIMITS;
 use scp_mcp::render::PREAMBLE;
 use serde_json::json;
@@ -778,6 +779,7 @@ struct Case {
     args: Vec<String>,
     payload: Value,
     env: Vec<(String, String)>,
+    procs: Vec<HookProc>,
     inject: Value,
     waits: Vec<Value>,
     hello: Value,
@@ -790,6 +792,7 @@ impl Case {
             args: args(words),
             payload: json!({"hook_event_name": "Stop"}),
             env: vec![],
+            procs: vec![],
             inject,
             waits,
             hello: json!({"endpoint": {"title": "t", "address": "local/orch"}}),
@@ -817,7 +820,7 @@ impl Case {
             state_dir: format!("{home}/state"),
             began: now_ms() as f64,
             ppid: 1,
-            procs: vec![],
+            procs: self.procs,
             harness_pid: Some(std::process::id() as i64),
         };
         let host = FakeHost {
@@ -995,9 +998,16 @@ async fn a_stop_passes_without_workers_budget_or_wait() {
 }
 
 #[tokio::test]
-async fn kimi_holds_unread_mail_or_waits_for_workers_only_on_the_first_stop() {
-    let stop = |active: bool, inject: Value| Case {
+async fn kimi_holds_unread_mail_or_waits_for_workers_only_on_the_first_interactive_stop() {
+    let stop = |command: &str, active: bool, inject: Value| Case {
         payload: json!({"hook_event_name": "Stop", "stop_hook_active": active}),
+        procs: vec![HookProc {
+            pid: std::process::id().into(),
+            ppid: 1,
+            start: Some("fixture".into()),
+            args: command.into(),
+            comm: Some("kimi".into()),
+        }],
         ..Case::stop(
             &["kimi", BLOCK_STOP, PUSH_WAIT, "570"],
             inject,
@@ -1009,14 +1019,23 @@ async fn kimi_holds_unread_mail_or_waits_for_workers_only_on_the_first_stop() {
     };
     let mail = json!({"unread": 1, "block": true, "forced": true});
     let workers = json!({"workers": 1});
-    for inject in [mail.clone(), workers.clone()] {
-        let active = stop(true, inject).run().await;
-        assert_eq!(active.reply, None);
-        assert!(active.sent("inject").is_empty());
-        assert!(active.sent("stop_wait").is_empty());
+    for (command, active) in [("kimi", true), ("kimi -p hi", false)] {
+        for inject in [mail.clone(), workers.clone()] {
+            let skipped = stop(command, active, inject).run().await;
+            assert_eq!(skipped.sent("event"), vec![json!({"kind": "stop"})]);
+            assert_eq!(skipped.reply, None);
+            assert!(lock(&skipped.host.printed).is_empty());
+            assert!(lock(&skipped.host.deadlines).is_empty());
+            assert!(skipped.sent("inject").is_empty());
+            assert!(skipped.sent("stop_wait").is_empty());
+            assert!(skipped.sent("injected").is_empty());
+        }
     }
 
-    let held = stop(false, mail).run().await;
+    let mut missing = stop("kimi -p hi", false, mail.clone());
+    missing.procs[0].pid += 1;
+    let held = stop("kimi", false, mail).run().await;
+    assert_eq!(missing.run().await.reply, held.reply);
     assert_eq!(
         serde_json::from_str::<Value>(held.reply.as_ref().unwrap()).unwrap(),
         json!({"hookSpecificOutput": {
@@ -1026,7 +1045,7 @@ async fn kimi_holds_unread_mail_or_waits_for_workers_only_on_the_first_stop() {
     );
     assert!(held.sent("stop_wait").is_empty());
 
-    let pushed = stop(false, workers).run().await;
+    let pushed = stop("kimi", false, workers).run().await;
     assert_eq!(pushed.sent("stop_wait").len(), 1);
     let reply: Value = serde_json::from_str(pushed.reply.as_ref().unwrap()).unwrap();
     let output = &reply["hookSpecificOutput"];

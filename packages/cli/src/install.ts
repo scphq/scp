@@ -269,8 +269,9 @@ function injectionNotes(harness: HookHarness, scope: Scope, target: string, bloc
       ]
     case "kimi":
       return [
-        `Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; ${held}`,
-        `${pushed}; Kimi continues a held stop once a turn`,
+        "Kimi gets new relay messages with each prompt. Stop holds and worker waits apply to interactive sessions only.",
+        held,
+        `${pushed}. Kimi continues a held stop once a turn`,
       ]
   }
 }

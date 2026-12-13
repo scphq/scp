@@ -13,7 +13,9 @@ use scp_mcp::identity::{
     hook_format, joins_only, normalize_harness, relay_identity, session_key,
 };
 use scp_mcp::membership::membership;
-use scp_mcp::ps::{Parent, PsCommTable, PsEntry, app_server, harness_at, harness_pid, process_key};
+use scp_mcp::ps::{
+    Parent, PsCommTable, PsEntry, app_server, harness_at, harness_pid, kimi_print, process_key,
+};
 use scp_mcp::tools::{js, truthy};
 use serde_json::{Map, Value, json};
 
@@ -261,6 +263,7 @@ fn handle_of(membership: &Membership) -> Option<String> {
 struct Speaker {
     claim: Claim,
     format: String,
+    kimi_print: bool,
 }
 
 fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option<Speaker> {
@@ -301,7 +304,8 @@ fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option
         return None;
     }
     let format = hook_format(claim_field(&claim, "harness"), harness).to_string();
-    if joins_only(&hook.env, &format, procs.args_of(pid).as_deref()) {
+    let args = procs.args_of(pid);
+    if joins_only(&hook.env, &format, args.as_deref()) {
         claim.insert("join_only".into(), Value::Bool(true));
     }
     let transcript = if payload.contains_key("transcript_path") {
@@ -309,13 +313,15 @@ fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option
     } else {
         payload.get("transcriptPath")
     };
-    if transcript.is_some_and(Value::is_null)
-        && format == "codex"
-        && app_server(procs.args_of(pid).as_deref())
-    {
+    if transcript.is_some_and(Value::is_null) && format == "codex" && app_server(args.as_deref()) {
         return None;
     }
-    Some(Speaker { claim, format })
+    let kimi_print = event.kind == "stop" && format == "kimi" && kimi_print(args.as_deref());
+    Some(Speaker {
+        claim,
+        format,
+        kimi_print,
+    })
 }
 
 fn wake_speaker(hook: &Hook, harness: &str) -> Option<(Claim, String)> {
@@ -425,13 +431,18 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     if event.kind == "session_end" {
         host.deadline(SESSION_END_DEADLINE_MS);
     }
-    let Some(Speaker { claim, format }) = speaker(hook, &harness, &event, child) else {
+    let Some(Speaker {
+        claim,
+        format,
+        kimi_print,
+    }) = speaker(hook, &harness, &event, child)
+    else {
         return Ok(None);
     };
     let named =
         event_name(as_string(field(payload, &["hook_event_name", "hookEventName"])).or(event_arg));
     let ended = match format.as_str() {
-        "kimi" => payload.get("stop_hook_active") != Some(&Value::Bool(true)),
+        "kimi" => !kimi_print && payload.get("stop_hook_active") != Some(&Value::Bool(true)),
         "agy" => payload.get("terminationReason").and_then(Value::as_str) == Some("NO_TOOL_CALL"),
         _ => true,
     };
