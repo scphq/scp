@@ -151,7 +151,8 @@ usage:
                                                  which way, the kind; never the body), the requests waiting for your
                                                  answer and its tree; what you type goes to it. Without an address you
                                                  pick one; --start claude starts it first with claude --bg, named
-                                                 <address> or lead. Native swarm only
+                                                 <address> or lead, told that you are its user; words after -- go to
+                                                 that claude. Native swarm only
   ${CLI_NAME} set-status <state> [note]          your status line: working, waiting, blocked or done
   ${CLI_NAME} set-title <text>                   what you work on, shown in list, peers and whoami ("" clears it)
   ${CLI_NAME} set-now <text>                     what you are doing right now, one line: your status note, keeping the state

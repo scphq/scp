@@ -171,7 +171,11 @@ fn meta_help_routes_to_its_entry_and_meta_needs_a_terminal() {
     );
     let bare = output(temp.swarm(&["meta"]));
     assert!(!bare.status.success());
-    assert!(text(&bare.stderr).contains("swarm meta needs a terminal"));
+    let stderr = text(&bare.stderr);
+    assert!(stderr.contains("swarm meta needs a terminal"), "{stderr}");
+    assert!(!stderr.contains("for usage"), "{stderr}");
+    let stray = output(temp.swarm(&["meta", "lead", "--", "--model", "x"]));
+    assert!(text(&stray.stderr).contains("add --start claude"));
 }
 
 #[test]

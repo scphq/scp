@@ -14,6 +14,7 @@ use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::{CallError, Client, relay_dir};
 use scp_mcp::ps::Env;
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::rc::Rc;
@@ -28,19 +29,27 @@ pub struct Human {
     pub page: usize,
 }
 
+/// the standing instruction `--start` gives the session it launches, `{me}` standing for the human's address
+const CONTRACT: &str = include_str!("contract.txt");
+
 struct Args {
     target: Option<String>,
     start: Option<String>,
+    /// the words after `--`, for the claude that `--start` launches
+    claude: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, Fail> {
     let mut parsed = Args {
         target: None,
         start: None,
+        claude: Vec::new(),
     };
     let mut words = args.iter();
     while let Some(word) = words.next() {
-        if word == "--start" {
+        if word == "--" {
+            parsed.claude = words.by_ref().cloned().collect();
+        } else if word == "--start" {
             parsed.start = Some(words.next().cloned().unwrap_or_default());
         } else if let Some(harness) = word.strip_prefix("--start=") {
             parsed.start = Some(harness.to_owned());
@@ -54,10 +63,40 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
     }
     if parsed.start.as_ref().is_some_and(|h| h != "claude") {
         return Err(usage(format!(
-            "{CLI_NAME} meta --start takes claude: {CLI_NAME} meta --start claude [<name>]"
+            "{CLI_NAME} meta --start takes claude: {CLI_NAME} meta --start claude [<name>] [-- <claude args>]"
+        )));
+    }
+    if parsed.start.is_none() && !parsed.claude.is_empty() {
+        return Err(usage(format!(
+            "{CLI_NAME} meta passes the words after -- to the claude it starts: add --start claude"
         )));
     }
     Ok(parsed)
+}
+
+/// the claude arguments of the session `--start` launches: the user's own, then the contract as an appended system prompt and the
+/// relay messaging tools allowed, as the headless worker preset allows them, both before any `--` of the user's
+fn claude_args(me: &str, extra: &[String]) -> Result<Vec<String>, Fail> {
+    if scp_cli::spawn::argv::has_flag(extra, &["--system-prompt", "--append-system-prompt"]) {
+        return Err(usage(format!(
+            "{CLI_NAME} meta --start claude sets the system prompt itself: it gives the session its contract with you"
+        )));
+    }
+    let mut ours = vec![
+        "--append-system-prompt".to_owned(),
+        CONTRACT.trim_end().replace("{me}", me),
+    ];
+    ours.extend(scp_cli::spawn::argv::messaging_allow("claude", extra));
+    let at = extra.iter().position(|w| w == "--").unwrap_or(extra.len());
+    let mut args = extra[..at].to_vec();
+    args.extend(ours);
+    args.extend_from_slice(&extra[at..]);
+    Ok(args)
+}
+
+/// the exit status: 128 and the signal that ended the app, else 1 when something was not delivered
+fn status(signal: Option<i32>, undone: &[String]) -> i32 {
+    signal.map_or(i32::from(!undone.is_empty()), |signal| 128 + signal)
 }
 
 /// the local handle `--start` launches, `me` being the human's address and `machine` this machine's name: the target as any local
@@ -99,7 +138,7 @@ pub fn main(args: &[String]) -> i32 {
 fn meta(args: &[String]) -> Result<i32, Fail> {
     let parsed = parse(args)?;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err(usage(format!("{CLI_NAME} meta needs a terminal")));
+        return Err(failed(format!("{CLI_NAME} meta needs a terminal")));
     }
     if let Ok(exe) = std::env::current_exe() {
         scp_mcp::spawn::set_native_daemon(exe);
@@ -114,6 +153,7 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
         );
         let mut started = None;
         if parsed.start.is_some() {
+            let claude = claude_args(&human.address, &parsed.claude)?;
             let machine = scp_cli::account::cloud::machine_name(None, &env).ok();
             let name = start_name(parsed.target.as_deref(), &human.address, machine.as_deref())?;
             let address = format!("{}{name}", human.address);
@@ -129,7 +169,7 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
                 }
                 None => {
                     model.want = None;
-                    start_claude(&name)?;
+                    start_claude(&name, &claude)?;
                     let before = endpoints
                         .iter()
                         .filter_map(|e| e["id"].as_str().map(str::to_owned));
@@ -162,11 +202,11 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
                 "{CLI_NAME} meta: the claude session started for {address} keeps running in the background: claude agents lists it, claude stop <id> stops it (its id is in the line above)"
             );
         }
-        let undone = ran.map_err(failed)?;
+        let (undone, signal) = ran.map_err(failed)?;
         for line in &undone {
             eprintln!("{CLI_NAME} meta: not delivered: {line}");
         }
-        Ok(i32::from(!undone.is_empty()))
+        Ok(status(signal, &undone))
     })?
 }
 
@@ -182,13 +222,14 @@ fn quit() -> Event {
     Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
 }
 
-/// the terminal set up for the app and given back as it was. SIGTERM and SIGHUP are caught before the terminal changes, and they
-/// and a failed key reader quit as Ctrl-C does, so every way out restores it
+/// the terminal set up for the app and given back as it was, with what was not delivered and the signal that ended the app, if one
+/// did. SIGTERM and SIGHUP are caught before the terminal changes, and they and a failed key reader quit as Ctrl-C does, so every
+/// way out restores it
 async fn screen(
     bound: (Client, Human),
     connect: app::Connect,
     model: &mut model::Model,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Option<i32>), String> {
     let term = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
     let hup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
     let mut terminal = ratatui::try_init().map_err(|error| {
@@ -206,7 +247,8 @@ async fn screen(
         }
         let _ = reader.send(quit());
     });
-    hang_up(term, hup, keys);
+    let caught = Rc::new(Cell::new(None));
+    hang_up(term, hup, keys, caught.clone());
     let ran = app::run(
         &mut terminal,
         &mut events,
@@ -218,15 +260,21 @@ async fn screen(
     .await;
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     ratatui::restore();
-    ran
+    ran.map(|undone| (undone, caught.get()))
 }
 
-fn hang_up(mut term: Signal, mut hup: Signal, keys: mpsc::UnboundedSender<Event>) {
+fn hang_up(
+    mut term: Signal,
+    mut hup: Signal,
+    keys: mpsc::UnboundedSender<Event>,
+    caught: Rc<Cell<Option<i32>>>,
+) {
     tokio::task::spawn_local(async move {
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
-        }
+        let kind = tokio::select! {
+            _ = term.recv() => SignalKind::terminate(),
+            _ = hup.recv() => SignalKind::hangup(),
+        };
+        caught.set(Some(kind.as_raw_value()));
         let _ = keys.send(quit());
     });
 }
@@ -263,11 +311,20 @@ pub async fn bind_human(client: &Client, env: &Env) -> Result<Human, Fail> {
     })
 }
 
-/// starts a headless, wakeable Claude Code root named `name` through `swarm claude --bg`, which prints its own lines
-fn start_claude(name: &str) -> Result<(), Fail> {
+/// `swarm claude --bg` words that start a headless, wakeable Claude Code root named `name` with claude arguments `args`
+fn start_words(name: &str, args: &[String]) -> Vec<String> {
+    let mut words: Vec<String> = ["claude", "--bg", "--root", "--name", name, "--"]
+        .map(str::to_owned)
+        .to_vec();
+    words.extend_from_slice(args);
+    words
+}
+
+/// starts the orchestrator through `swarm claude --bg`, which prints its own lines
+fn start_claude(name: &str, args: &[String]) -> Result<(), Fail> {
     let exe = std::env::current_exe().map_err(|error| failed(error.to_string()))?;
     let status = std::process::Command::new(exe)
-        .args(["claude", "--bg", "--root", "--name", name])
+        .args(start_words(name, args))
         .status()
         .map_err(|error| failed(error.to_string()))?;
     if status.success() {
@@ -295,14 +352,67 @@ mod tests {
             (Some("lead"), Some("claude"))
         );
         assert!(parse(&words(&["--start=claude"])).unwrap().target.is_none());
+        let parsed = parse(&words(&[
+            "--start", "claude", "boss", "--", "--model", "opus",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.target.as_deref(), Some("boss"));
+        assert_eq!(parsed.claude, ["--model", "opus"]);
         for bad in [
             &["a", "b"][..],
             &["--as", "x"],
             &["--start", "codex"],
             &["--start"],
+            &["lead", "--", "--model", "opus"],
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn start_gives_the_session_its_contract_and_only_the_messaging_tools() {
+        let args = claude_args("local/", &[]).unwrap();
+        assert_eq!(args[0], "--append-system-prompt");
+        assert!(args[1].starts_with("You are the orchestrator for one person"));
+        assert!(args[1].contains("from=\"local/\"") && !args[1].contains("{me}"));
+        assert!(!args[1].contains('\u{2014}') && !args[1].contains('\u{2013}'));
+        assert_eq!(args[2], "--allowedTools");
+        assert_eq!(args[3..], scp_cli::spawn::argv::MESSAGING);
+        assert!(
+            !args.iter().any(|a| a.contains("Bash")
+                || a.contains("spawn")
+                || a.starts_with("--dangerously"))
+        );
+
+        let extra = words(&["--model", "opus", "--", "first prompt"]);
+        let args = claude_args("acme/", &extra).unwrap();
+        assert_eq!(args[..2], ["--model", "opus"]);
+        assert!(args[3].contains("send to acme/"));
+        assert_eq!(args[args.len() - 2..], ["--", "first prompt"]);
+
+        let decided = claude_args("local/", &words(&["--permission-mode", "plan"])).unwrap();
+        assert!(
+            !decided.iter().any(|a| a == "--allowedTools"),
+            "the user decides the tools"
+        );
+        assert!(claude_args("local/", &words(&["--append-system-prompt", "x"])).is_err());
+
+        assert_eq!(
+            start_words("lead", &words(&["--x"])),
+            ["claude", "--bg", "--root", "--name", "lead", "--", "--x"]
+        );
+    }
+
+    #[test]
+    fn a_signal_exits_with_its_conventional_status() {
+        let term = SignalKind::terminate().as_raw_value();
+        assert_eq!(status(Some(term), &[]), 128 + term);
+        assert_eq!(
+            status(Some(SignalKind::hangup().as_raw_value()), &["x".into()]),
+            129
+        );
+        assert_eq!(status(None, &[]), 0);
+        assert_eq!(status(None, &["x".into()]), 1);
     }
 
     #[test]
