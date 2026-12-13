@@ -2210,21 +2210,21 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     core.objState(`rev:${item}`, String(Number(core.objState(`rev:${item}`) ?? 0) + 1))
   }
 
-  async function grantMapped(endpoint: string, mapped: unknown): Promise<void> {
-    const objective = await checkGrant(endpoint, { mapped })
-    if (closing || !objective) return
-    advanceGrantRevision(objective.item)
-    core.objSetObjective(endpoint, objective)
+  function grantMapped(endpoint: string, mapped: unknown): Promise<boolean> {
+    return checkGrant(endpoint, { mapped, finish: (objective) => !!objective && core.objSetObjective(endpoint, objective) })
   }
 
-  /** Return a confirmed grant to its installer. A frame can only remove the mapping it questioned. */
-  async function checkGrant(endpoint: string, check: { mapped: unknown } | { item: string; job: number }): Promise<EndpointView["objective"]> {
+  type GrantCheck = { mapped: unknown; finish: (objective: EndpointView["objective"]) => boolean } | { item: string; job: number }
+
+  /** Finish a mapping in the same turn as the revision check. A frame can only remove the mapping it questioned. */
+  async function checkGrant(endpoint: string, check: GrantCheck): Promise<boolean> {
+    if (closing) return false
     let item: string
     let objective: EndpointView["objective"]
     if ("job" in check) item = check.item
     else {
       const { mapped } = check
-      if (!mapped || typeof mapped !== "object" || !("item" in mapped) || typeof mapped.item !== "string") return
+      if (!mapped || typeof mapped !== "object" || !("item" in mapped) || typeof mapped.item !== "string") return check.finish(undefined)
       objective = mapped as NonNullable<EndpointView["objective"]>
       item = objective.item
     }
@@ -2240,16 +2240,21 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       } catch (error) {
         if (error instanceof RelayError && error.code === "rate_limited") throw new RelayError("unavailable", error.message)
         if (error instanceof RelayError && error.code === "unavailable") throw error
-        if (objective && !(error instanceof RelayError && error.code === "not_found")) throw error
+        if (objective && !(error instanceof RelayError)) throw error
         result = { agent: null }
       }
-      if (closing || ("job" in check && !core.objJobLive(check.job))) return
+      if (closing || ("job" in check && !core.objJobLive(check.job))) return false
       if (marks() !== before) continue
       if (!result || typeof result !== "object" || Array.isArray(result)) throw new RelayError("unavailable", "obj_get did not return an object")
       const now = result as Record<string, unknown>
-      if (now.agent === endpoint && now.state_category !== "completed" && now.state_category !== "canceled" && !now.archived_at) return objective
-      if ("job" in check) core.objClearObjective(item, endpoint)
-      return
+      const current = now.agent === endpoint && now.state_category !== "completed" && now.state_category !== "canceled" && !now.archived_at
+      if ("job" in check) {
+        if (!current) core.objClearObjective(item, endpoint)
+        return false
+      }
+      const installed = check.finish(current ? objective : undefined)
+      if (installed) advanceGrantRevision(item)
+      return installed
     }
     throw new RelayError("unavailable", `${objective?.short_id ?? item} kept changing while its mapping was checked`)
   }
@@ -2391,7 +2396,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
   }
 
-  async function mapProviderGrant(provider: ObjectivesProvider, id: number, job: ProviderGrant): Promise<void> {
+  async function mapProviderGrant(provider: ObjectivesProvider, id: number, job: ProviderGrant): Promise<boolean> {
     const { target, endpoint, op_id, spend } = job
     if (!core.objProviderGrantLive(job)) return core.objProviderGrantDone(id, job)
     if (target !== providerTarget || !objServed) throw new RelayError("unavailable", "waiting for the original provider")
@@ -2402,7 +2407,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           core.objProviderGrantDone(id, job)
           core.objJobAdd("obj_grant_map", { ...spend, ...job.legacy, endpoint, client_id: `grant:${endpoint}` }, 0)
         })
-        return
+        return false
       }
       job.home = home
       core.objProviderGrantSave(id, job)
@@ -2412,17 +2417,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const answer = (await provider.call(OBJ_SYSTEM, "provider_grant_map", { home: job.home, op_id, endpoint, ...spend })) as {
         mapping: ProviderGrant["mapping"] | null
       }
-      if (closing) return
+      if (closing) return false
       if (answer?.mapping === undefined) throw new RelayError("unavailable", "invalid grant answer")
       if (!answer.mapping) return core.objProviderGrantDone(id, job)
       job.mapping = answer.mapping
       core.objProviderGrantSave(id, job)
     }
     if (!core.objProviderGrantLive(job)) return core.objProviderGrantDone(id, job)
-    const objective = await checkGrant(endpoint, { mapped: job.mapping })
-    if (closing) return
-    if (objective) advanceGrantRevision(objective.item)
-    core.objProviderGrantDone(id, job, !!objective)
+    return checkGrant(endpoint, { mapped: job.mapping, finish: (objective) => core.objProviderGrantDone(id, job, !!objective) })
   }
 
   /** retries the provider jobs that are due */

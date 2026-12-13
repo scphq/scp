@@ -303,6 +303,97 @@ async function lateClose(providerOps: boolean) {
   expect(row()).toEqual({ objective: null, obj_provider: installed });
 }
 
+async function pendingGrant(grantMethod: "obj_grant_map" | "provider_grant_map", retryMap = false) {
+  const grants: string[] = [];
+  const reading = Promise.withResolvers<unknown>();
+  const answer = Promise.withResolvers<unknown>();
+  const closed = Promise.withResolvers<ObjProviderEvent>();
+  let deliver!: (frame: ObjProviderEvent) => void;
+  let reads = 0;
+  const s = await setup({
+    providerOps: grantMethod === "provider_grant_map",
+    wrap: (inner) => ({
+      name: inner.name,
+      providerOps: () => inner.providerOps?.(),
+      capabilities: () => inner.capabilities(),
+      limits: () => inner.limits(),
+      start: () => inner.start!(),
+      syncPrincipals: (records) => inner.syncPrincipals!(records),
+      subscribe(listener, store) {
+        deliver = listener;
+        return inner.subscribe!((frame) => {
+          if (frame.type === "event" && frame.item?.state_category === "completed") closed.resolve(frame);
+        }, store);
+      },
+      call(caller, method, params) {
+        if (method.endsWith("grant_map")) {
+          grants.push(method);
+          if (retryMap && grants.length === 1) return Promise.reject(new RelayError("method_not_found", method));
+        }
+        if (method === "obj_get" && ++reads === 1) {
+          reading.resolve(inner.call(caller, method, params));
+          return answer.promise;
+        }
+        return inner.call(caller, method, params);
+      },
+    }),
+  });
+  const { lead } = await lane(s);
+  const item = await s.call<Item>(s.human, "obj_create", { space: "local/scp", kind: "issue", title: "work", agent: lead.id });
+  const { token } = await s.call<{ token: string }>(lead, "grant", { name: "worker", objective: { item: item.short_id } });
+  const worker = await s.connect({ claim: { handle: "worker", harness: "codex", grant: token } });
+  const open = await reading.promise;
+  expect(grants).toEqual(retryMap ? [grantMethod, grantMethod] : [grantMethod]);
+  expect(open).toMatchObject({ agent: worker.id });
+  const db = new Database(join(s.root, "state", "relay.db"));
+  cleanups.push(() => db.close());
+  const jobs = () =>
+    db.query<{ attempts: number }, []>("SELECT attempts FROM obj_host_jobs WHERE kind IN ('grant_recheck', 'obj_grant_map', 'provider_grant_map')").all();
+  const settled = () => waitFor(() => !s.broker.core.objExternal!.busy!(lead.id, worker.id) && jobs().length === 0, "the grant and any recheck to finish");
+  const row = () => db.query("SELECT objective, obj_provider FROM endpoints WHERE id = ?").get(worker.id);
+  const revision = () => s.broker.core.objState(`rev:${item.id}`);
+  const replace = () => {
+    db.query("UPDATE endpoints SET obj_provider = ? WHERE id = ?").run('{"op_id":"newer"}', worker.id);
+    answer.resolve(open);
+  };
+  const close = async () => {
+    await s.call(s.human, "obj_update", { item: item.id, set: { state: "done" } });
+    const frame = await closed.promise;
+    // Queue the close behind the broker's obj_get continuation, ahead of any awaiting installer.
+    answer.resolve(open);
+    queueMicrotask(() => deliver(frame));
+  };
+  return { reads: () => reads, close, replace, revision, answer, jobs, row, settled };
+}
+
+for (const method of ["obj_grant_map", "provider_grant_map"] as const) {
+  test(`a close queued just after the ${method} confirmation leaves no objective`, async () => {
+    const g = await pendingGrant(method);
+    await g.close();
+    await g.settled();
+    expect(g.row()).toMatchObject({ objective: null });
+    expect(g.reads()).toBe(2);
+  });
+
+  test(`a superseded ${method} confirmation does not advance the grant revision`, async () => {
+    const g = await pendingGrant(method);
+    const before = g.revision();
+    g.replace();
+    await g.settled();
+    expect(g.row()).toEqual({ objective: null, obj_provider: '{"op_id":"newer"}' });
+    expect(g.revision()).toBe(before);
+  });
+}
+
+test("method_not_found retries provider_grant_map but finishes a refused obj_get unconfirmed", async () => {
+  const g = await pendingGrant("provider_grant_map", true);
+  g.answer.reject(new RelayError("method_not_found", "obj_get"));
+  await waitFor(() => g.jobs()[0]?.attempts !== 1, "the confirmation to finish or retry");
+  expect(g.jobs()).toHaveLength(0);
+  expect(g.row()).toEqual({ objective: null, obj_provider: null });
+  expect(g.reads()).toBe(1);
+});
+
 async function grantJobs(closure: "done" | "archive" = "done") {
   let deliver!: (frame: ObjProviderEvent) => void;
   let closed: ObjProviderEvent | undefined;
