@@ -1898,7 +1898,7 @@ describe("broker, spawn bindings and ended asks", () => {
     const events: Record<string, unknown>[] = []
     watcher.onNotification((method, params) => method === "fleet" && events.push(params as Record<string, unknown>))
     await watcher.request("watch")
-    const { token } = await orch.grant({ name: "wm", bind_process: key(250) })
+    const { token } = await orch.grant({ name: "wm", bind_process: key(250), spawn: true })
     expect(await code(orch.grant({ bind_process: "pid:250" }))).toBe("invalid_params")
     const shim = await connect(broker)
     const hello = await shim.hello({ claim: { handle: "muse-work", harness: "muse", process: key(260), lineage: [260, 250, 200].map(key) } })
@@ -1916,7 +1916,7 @@ describe("broker, spawn bindings and ended asks", () => {
     await Bun.sleep(50)
     expect(events).toContainEqual(expect.objectContaining({ type: "status", endpoint: "local/wm", status: { state: "done", note: "exited 3; on it" } }))
     expect(events).toContainEqual(expect.objectContaining({ type: "message", id: exited.handback, from: "local/wm", to: ["local/orch"] }))
-    const never = await orch.grant({ name: "nj", bind_process: key(270) })
+    const never = await orch.grant({ name: "nj", bind_process: key(270), spawn: true })
     expect(await orch.spawnExit({ grant: never.token, code: 0 })).toEqual({
       joined: false,
       name: "nj",

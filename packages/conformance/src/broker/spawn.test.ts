@@ -133,6 +133,8 @@ brokerSuite("broker spawn", (start) => {
       { id: result.handback, from: { address: "local/w" }, body: { text: "worker local/w finished (exit 3)\n\nshipped" } },
     ]);
     expect((await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 3 })).handback).toBeNull();
+    const plain = await lead.request<Grant>("grant", { name: "plain" });
+    expect(await refusal(lead.request("spawn_exit", { grant: plain.token, code: 0 }))).toBe("not_found");
     expect(await inbox(lead)).toHaveLength(1);
     expect(await refusal(lead.request("spawn_exit", { grant: `krt_${"0".repeat(64)}`, code: 0 }))).toBe("not_found");
     expect(await refusal(lead.request("spawn_exit", { grant: grant.token, code: -1 }, { unchecked: true }))).toBe("invalid_params");
@@ -241,7 +243,7 @@ brokerSuite("broker spawn", (start) => {
     test(`handback preserves ${name}`, async () => {
       const broker = await start();
       const lead = await broker.agent("lead");
-      const { token } = await lead.request<Grant>("grant", { name: "w" });
+      const { token } = await lead.request<Grant>("grant", { name: "w", spawn: true });
       await lead.request("spawn_exit", { grant: token, code: 0, output });
       const text = (await inbox(lead))[0]!.body.text.split("\n\n").slice(1).join("\n\n");
       if (check === "whole") expect(text).toBe(output!);
@@ -375,7 +377,7 @@ brokerSuite("broker spawn supervision", (start) => {
     const broker = await start();
     const main = await broker.agent("main", "codex", {}, claim(1));
     const lead = await broker.agent("lead", "codex", {}, claim(40, [1]));
-    const { token } = await lead.request<Grant>("grant", { name: "w", bind_process: key(45), scope: "parent" });
+    const { token } = await lead.request<Grant>("grant", { name: "w", bind_process: key(45), scope: "parent", spawn: true });
     await broker.agent("app", "codex", {}, claim(46, [45, 40, 1]));
     const result = await main.request<Exit>("spawn_exit", { grant: token, code: 2 });
     expect(await inbox(lead)).toMatchObject([{ id: result.handback, body: { text: "worker local/w exited without replying (exit 2)" } }]);

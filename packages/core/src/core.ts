@@ -6690,7 +6690,7 @@ export class RelayCore {
    * and its hook presence ends, as at a session_end; a grant no one spent is revoked. Either way the actor gets the handback, the worker's
    * `output` (its last terminal output) framed with the exit as one unread message ({@link handback}), naming as not applied the `unapplied`
    * steers spawn took ({@link spawnSteers}) but could not hand the worker, and the tail of its `stderr` when it never joined, exited
-   * non-zero or left no output. A harness that never `started` (its spawn reported why) hands nothing back. The grant's issuer or an ancestor of that endpoint only
+   * non-zero or left no output. A harness that never `started` (its spawn reported why) hands nothing back. The grant's issuer or an ancestor of that endpoint only, and only for a spawn grant
    */
   spawnExit(
     actor: ScopeActor,
@@ -6726,6 +6726,7 @@ export class RelayCore {
     const me = this.actorRow(actor)
     return this.tx(() => {
       const { grant, spender } = this.spawnGrant(me, p.grant)
+      if (grant.spawn !== 1) throw new RelayError("not_found", "no such spawn grant")
       const now = this.now()
       const spawner = this.byId(grant.issuer) ?? me
       if (!spender && run > 1) return { joined: false, name: grant.name, endpoint: null, handback: null, spawner: spawner.id }

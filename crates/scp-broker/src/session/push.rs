@@ -1160,6 +1160,9 @@ impl Core {
         let me = self.actor_row(conn).await?;
         let (result, spawner, posted) = crate::store::transaction(self.store.clone(), async {
             let (grant, spender) = self.spawn_grant(&me, token).await?;
+            if integer(&grant, "spawn") != Some(1) {
+                return Err(RpcError::new(ErrorCode::NotFound, "no such spawn grant"));
+            }
             let now = now_ms();
             let spawner = match self.by_id(text(&grant, "issuer").unwrap_or("")).await? {
                 Some(row) => row,
