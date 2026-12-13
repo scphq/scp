@@ -90,6 +90,8 @@ pub(crate) struct External {
     /// a pass was asked for while one ran: the running pass reads the due calls again before it ends
     again: AtomicBool,
     pub retry_ms: u64,
+    /// First attempts have no host job until they need a retry.
+    mapping: std::sync::Mutex<Vec<Arc<Value>>>,
     cursor: Shared<Option<String>>,
     subscription: std::sync::Mutex<Option<Subscription>>,
     pub closing: AtomicBool,
@@ -133,6 +135,7 @@ impl External {
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
             retry_ms: retry_ms.unwrap_or(RETRY_MS),
+            mapping: std::sync::Mutex::default(),
             cursor: Arc::default(),
             subscription: std::sync::Mutex::default(),
             closing: AtomicBool::new(false),
@@ -429,6 +432,8 @@ impl External {
         let Some(shared) = shared else {
             return;
         };
+        let job = Arc::new(job);
+        locked(&self.mapping).push(job.clone());
         tokio::spawn(async move {
             let outcome: Result<(), RpcError> = async {
                 self.principals_fresh(&shared).await?;
@@ -449,6 +454,7 @@ impl External {
                 let core = shared.lock().await;
                 let _ = core.obj_job_add("obj_grant_map", &job, self.retry_ms).await;
             }
+            locked(&self.mapping).retain(|pending| !Arc::ptr_eq(pending, &job));
         });
     }
 
@@ -678,6 +684,79 @@ impl External {
 }
 
 impl Core {
+    pub(crate) async fn obj_host_bound(&self, tool: &str, hook: &str) -> Result<bool, RpcError> {
+        if self.obj.external.as_ref().is_some_and(|external| {
+            locked(&external.mapping).iter().any(|job| {
+                [tool, hook]
+                    .iter()
+                    .any(|id| job["endpoint"] == *id || job["granter"] == *id)
+            })
+        }) {
+            return Ok(true);
+        }
+        let tables = self
+            .store
+            .all(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('obj_host_idem', 'obj_host_sends', 'obj_host_jobs')",
+                &[],
+            )
+            .await?;
+        let has = |name: &str| tables.iter().any(|row| text(row, "name") == Some(name));
+        let now = now_ms();
+        if has("obj_host_idem")
+            && !self
+                .store
+                .all(
+                    "SELECT 1 FROM obj_host_idem WHERE caller IN (?, ?, ?, ?) AND at >= ? LIMIT 1",
+                    &[
+                        s(tool),
+                        s(hook),
+                        s(format!("gen:{tool}")),
+                        s(format!("gen:{hook}")),
+                        SqlValue::Int(now - LIMITS.idempotency_s as i64 * 1000),
+                    ],
+                )
+                .await?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        // A store opened after the TypeScript broker can still have live provider operations.
+        if has("obj_host_sends")
+            && !self
+                .store
+                .all(
+                    "SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_valid(value)
+                     AND json_extract(value, '$.expires') > ? LIMIT 1",
+                    &[s(tool), s(hook), SqlValue::Int(now)],
+                )
+                .await?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        if !has("obj_host_jobs") {
+            return Ok(false);
+        }
+        Ok(!self
+            .store
+            .all(
+                "WITH pair(tool, hook) AS (VALUES (?, ?))
+                 SELECT 1 FROM pair, obj_host_jobs WHERE json_valid(payload) AND (
+                   (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
+                   OR (kind = 'obj_grant_map' AND (json_extract(payload, '$.endpoint') IN (tool, hook)
+                     OR json_extract(payload, '$.granter') IN (tool, hook)))
+                   OR (kind = 'obj_release' AND tool IN (json_extract(payload, '$.agent'), json_extract(payload, '$.to')))
+                   OR (kind = 'obj_ask_sent' AND json_extract(payload, '$.to') = tool)
+                   OR (kind = 'obj_answered' AND json_extract(payload, '$.from') = tool)
+                 ) LIMIT 1",
+                &[s(tool), s(hook)],
+            )
+            .await?
+            .is_empty())
+    }
+
     async fn obj_host_table(&self) -> Result<(), RpcError> {
         for statement in [
             "CREATE TABLE IF NOT EXISTS obj_host_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)",

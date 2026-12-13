@@ -2565,6 +2565,204 @@ async fn active_chat_launch_keeps_either_endpoint_split_by_handle_or_id_until_st
 }
 
 #[tokio::test]
+async fn provider_keys_keep_either_caller_split_until_the_host_copy_expires() {
+    let day = scp_core::protocol::LIMITS.idempotency_s as i64 * 1000;
+    for caller in ["a", "b", "gen:a", "gen:b"] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        core.store
+            .all(
+                "CREATE TABLE IF NOT EXISTS obj_host_idem (caller TEXT NOT NULL, key TEXT NOT NULL,
+                 value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (caller, key))",
+                &[],
+            )
+            .await
+            .expect("host copies");
+        core.store
+            .all(
+                "INSERT INTO obj_host_idem VALUES (?, 'key', ?, ?), ('other', 'key', '{}', ?)",
+                &[
+                    SqlValue::Text(caller.into()),
+                    SqlValue::Text(if caller.starts_with("gen:") {
+                        "gen_first".into()
+                    } else {
+                        json!({"result":{"id":"msg_first"}}).to_string()
+                    }),
+                    SqlValue::Int(scp_broker::core::now_ms() - day + 60_000),
+                    SqlValue::Int(scp_broker::core::now_ms()),
+                ],
+            )
+            .await
+            .expect("live key");
+        let tool = assert_host_split(&mut core, &token).await;
+        core.store
+            .all(
+                "UPDATE obj_host_idem SET at = ? WHERE caller = ?",
+                &[
+                    SqlValue::Int(scp_broker::core::now_ms() - day - 1),
+                    SqlValue::Text(caller.into()),
+                ],
+            )
+            .await
+            .expect("expire key");
+        assert_host_repair(&mut core, tool).await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn a_provider_send_from_a_shared_store_keeps_either_caller_split_until_expiry() {
+    for caller in ["a", "b"] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        core.store
+            .all(
+                "CREATE TABLE IF NOT EXISTS obj_host_sends (caller TEXT NOT NULL, key TEXT NOT NULL,
+                 value TEXT NOT NULL, PRIMARY KEY (caller, key))",
+                &[],
+            )
+            .await
+            .expect("host sends");
+        let send = json!({
+            "target":"desk", "home":"work", "state":"stored", "op_id":"s_first",
+            "expires":scp_broker::core::now_ms() + 60_000
+        });
+        core.store
+            .all(
+                "INSERT INTO obj_host_sends VALUES (?, 'key', ?)",
+                &[SqlValue::Text(caller.into()), SqlValue::Text(send.to_string())],
+            )
+            .await
+            .expect("stored send");
+        let tool = assert_host_split(&mut core, &token).await;
+        core.store
+            .all(
+                "UPDATE obj_host_sends SET value = json_set(value, '$.expires', ?)",
+                &[SqlValue::Int(scp_broker::core::now_ms())],
+            )
+            .await
+            .expect("expire send");
+        assert_host_repair(&mut core, tool).await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+async fn assert_host_split(core: &mut Core, token: &str) -> u64 {
+    let (tool, resumed) = hello(core, json!({"resume":token})).await;
+    assert_eq!(resumed["endpoint"]["id"], "a");
+    assert_no_merge(core, "provider").await;
+    call(core, tool, "wake", json!({"via":"claude-inbox"})).await;
+    assert_split_note(core, true).await;
+    tool
+}
+
+async fn assert_host_repair(core: &mut Core, tool: u64) {
+    hello(core, json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}})).await;
+    assert_eq!(call(core, tool, "whoami", json!({})).await["id"], "b");
+}
+
+async fn pending_host_job(kind: &str, payload: Value) {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    core.store
+        .all(
+            "CREATE TABLE IF NOT EXISTS obj_host_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT,
+             kind TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)",
+            &[],
+        )
+        .await
+        .expect("host jobs");
+    core.store
+        .all(
+            "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES (?, ?, 1, ?),
+             ('obj_release', '{\"agent\":\"other\",\"to\":\"b\"}', 0, 0)",
+            &[
+                SqlValue::Text(kind.into()),
+                SqlValue::Text(payload.to_string()),
+                SqlValue::Int(scp_broker::core::now_ms() + 60_000),
+            ],
+        )
+        .await
+        .expect("pending job");
+    let tool = assert_host_split(&mut core, &token).await;
+    core.store
+        .all("DELETE FROM obj_host_jobs WHERE attempts = 1", &[])
+        .await
+        .expect("finish job");
+    assert_host_repair(&mut core, tool).await;
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_pending_provider_finish_keeps_either_caller_split_without_a_local_copy() {
+    for caller in ["a", "b"] {
+        for kind in ["obj_idem_store", "provider_idem_store"] {
+            pending_host_job(kind, json!({"caller":caller,"key":"key","result":null})).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pending_legacy_grant_mapping_keeps_its_worker_and_granter_split() {
+    for id in ["a", "b"] {
+        pending_host_job("obj_grant_map", json!({"endpoint":id,"granter":"lead"})).await;
+        pending_host_job("obj_grant_map", json!({"endpoint":"worker","granter":id})).await;
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_mapping_keeps_its_granter_split_before_the_first_retry() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    let env = std::collections::BTreeMap::from([
+        ("SCP_OBJECTIVES_URL".into(), "http://127.0.0.1:1".into()),
+        (
+            "SCP_OBJECTIVES_SECRET_FILE".into(),
+            dir.join("absent").to_string_lossy().into_owned(),
+        ),
+    ]);
+    scp_broker::objectives::configure(&mut core, &env, None)
+        .await
+        .expect("external home");
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    // Keep the core locked so the first attempt cannot sync principals or queue a retry.
+    let mut core = shared.lock().await;
+    scp_broker::objectives::spawn(&shared, &mut core);
+    let (tool, _) = hello(&mut core, json!({"resume":token,"process":"pid:123"})).await;
+    call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+    let grant = call(
+        &mut core,
+        tool,
+        "grant",
+        json!({"name":"worker","objective":{"item":"local/work/W-1","kind":"issue"}}),
+    )
+    .await;
+    hello(
+        &mut core,
+        json!({"claim":{"handle":"worker","harness":"codex","grant":grant["token"]}}),
+    )
+    .await;
+    hello(&mut core, json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}})).await;
+    assert_no_merge(&core, "first mapping").await;
+    assert_split_note(&mut core, true).await;
+    core.state.closing = true;
+    drop(core);
+    drop(shared);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn pending_provider_releases_and_ask_reports_keep_the_tool_split() {
+    pending_host_job("obj_release", json!({"agent":"a","to":"none"})).await;
+    pending_host_job("obj_release", json!({"agent":"worker","to":"a"})).await;
+    pending_host_job("obj_ask_sent", json!({"to":"a","message":"msg_1"})).await;
+    pending_host_job("obj_answered", json!({"from":"a","message":"msg_1"})).await;
+}
+
+#[tokio::test]
 async fn the_tool_keeps_its_open_objective_until_finished() {
     let (mut core, dir) = fixture().await;
     let token = seed_split(&core).await;

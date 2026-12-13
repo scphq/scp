@@ -417,6 +417,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   let core!: FederatedCore
   let judge!: JudgeGate
   const objProvider = options.objectivesProvider
+  /** Keyed asks and turns in progress, by caller and client_id. */
+  const objSending = new Set<string>()
   /** whether the broker serves objectives now: its own engine, or an external provider that answered its capabilities */
   let objServed = !objProvider?.start
   const providerTarget = objProvider
@@ -729,20 +731,19 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     },
   )
   if (objProvider) {
-    const system = { principal: "system", kind: "human" as const, name: "relay", steward: true, read_only: false }
     core.objExternal = {
       binding: providerBinding,
+      // A retry can still be waiting for a new plan under an expired key.
+      sending: (caller) => {
+        for (const key of objSending) if (key.startsWith(`${caller}\0`)) return true
+        return false
+      },
       drain: () => {
         if (!closing) void providerJobs()
       },
       mapGrant: (d) => {
-        const job = { ...d, client_id: `grant:${d.endpoint}` }
-        void principalsFresh()
-          .then(() => objProvider.call(system, "obj_grant_map", job))
-          .then((mapped) => grantMapped(job.endpoint, mapped))
-          .catch((error) => {
-            if (!closing && (!(error instanceof RelayError) || error.code === "unavailable")) core.objJobAdd("obj_grant_map", job, options.objectivesRetryMs)
-          })
+        core.objJobAdd("obj_grant_map", { ...d, client_id: `grant:${d.endpoint}` }, 0)
+        void Promise.resolve().then(() => providerJobs())
       },
       release: (agent, parent) => {
         core.objJobAdd("obj_release", { agent, to: parent ?? "none" }, 0)
@@ -2493,12 +2494,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         idemGen(caller, key, true)
         core.objIdemLocal(caller, key, null)
       }
-      if (!prior || prior.state === "forget")
+      // Reusing an expired key can create a new operation even if its answer is lost.
+      const now = (options.now ?? Date.now)()
+      const planning = !prior || prior.state === "forget" || prior.expires <= now
+      if (planning)
         core.objProviderSend(caller, key, {
           target: providerTarget,
           home,
           state: "planning",
-          expires: (options.now ?? Date.now)() + LIMITS.idempotencyS * 1000,
+          expires: now + LIMITS.idempotencyS * 1000,
         })
       const answer = (await provider.call(actor, "provider_send", { home, method, params })) as {
         op_id: string | null
@@ -2516,6 +2520,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (answer.result.duplicate) {
         const { send: _, duplicate: __, ...cached } = answer.result
         if (prior?.op_id === op.op_id && prior?.result) {
+          if (planning) core.objProviderSend(caller, key, { ...op, result: prior.result })
           for (const field of ["message", "pending", "held", "error", "id"]) if (field in prior.result) cached[field] = prior.result[field]
         } else core.objProviderSend(caller, key, op)
         return cached
@@ -2579,12 +2584,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const provider = options.objectivesProvider
     if (provider) {
       await principalsFresh()
-      const pcaller = core.objProviderCaller(actor)
       const key = (method === "obj_ask" || method === "obj_chat_send") && typeof params.client_id === "string" ? params.client_id : null
       if (key !== null && !objServed) {
         await objStart()
         if (!objServed) throw new RelayError("unavailable", "provider capabilities unavailable")
       }
+      const pcaller = core.objProviderCaller(key === null ? actor : objLiveActor(s))
       const home = provider.providerOps?.()?.home
       let out: Record<string, unknown>
       if (key !== null && home) out = await keyedProviderSend(s, provider, pcaller, method, local, key, home)
@@ -2673,10 +2678,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }).then((r) => r ?? result)
     return result
   }
-
-  /** an ask's answer comment at an external provider, read from the item's comments */
-  /** the asks and chat turns whose send is in progress on the local engine, by caller and client_id */
-  const objSending = new Set<string>()
 
   /** the provider caller for a poll that may disclose a result: the principals synced and the caller derived again */
   async function pollCaller(actor: ScopeActor | null): Promise<ReturnType<typeof core.objProviderCaller>> {

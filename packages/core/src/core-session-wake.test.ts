@@ -1,6 +1,11 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { ChatLaunches } from "../../broker/src/chat-launches"
+import { RelayClient } from "../../broker/src/client"
+import { startBroker } from "../../broker/src/server"
 import { FederatedCore } from "../../hub/src/federation"
 import { type Deliver, JudgeGate } from "../../hub/src/judge-gate"
 import { type EndpointRow, RelayCore, type SessionPresence } from "./core"
@@ -15,7 +20,9 @@ const hook = { handle: "coordinator", harness, process: processKey, session }
 const human: ScopeActor = { kind: "human", tty: true }
 const self = (id: string): ScopeActor => ({ kind: "endpoint", id, auth: "session" })
 const opened: Database[] = []
-afterEach(() => {
+const cleanups: (() => void | Promise<void>)[] = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
   for (const db of opened.splice(0)) db.close()
 })
 
@@ -521,6 +528,185 @@ const providerMapping = { item: "obj_work", short_id: "W-2", address: "local/wor
 function bindProvider(core: RelayCore) {
   core.objExternal = { binding: () => ({ target: "desk", home: "work" }), mapGrant() {}, release() {}, answered() {} }
 }
+
+test("a keyed provider send keeps either caller split through replay and releases at expiry", () => {
+  for (const side of ["a", "b"] as const) {
+    for (const state of ["planning", "planned", "stored", "forget"] as const) {
+      const pair = split()
+      const { core, b, clock, repair } = pair
+      bindProvider(core)
+      const send = {
+        target: "desk",
+        home: "work",
+        state,
+        expires: clock.now + LIMITS.idempotencyS * 1000,
+        ...(state === "planning" ? {} : { op_id: "s_first" }),
+      }
+      core.objProviderSend(pair[side], "key", send)
+      clock.now = send.expires - 1
+      expectSplit(pair)
+      expect(core.objProviderSend(pair[side], "key")).toEqual(send)
+      clock.now++
+      core.objProviderSend("other", "key", { ...send, expires: clock.now + 1000 })
+      expect(repair().merge?.survivor).toBe(b)
+    }
+  }
+})
+
+async function waitingProvider(method: "provider_send" | "obj_grant_map", loseAnswer = false) {
+  const dir = mkdtempSync(join(tmpdir(), "scp-send-"))
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  const entered = Promise.withResolvers<string>()
+  const resume = Promise.withResolvers<void>()
+  const home = `h_${"1".repeat(32)}`
+  const clock = { now: Date.now() }
+  const broker = await startBroker({
+    dir,
+    policyPath: join(dir, "policy.json"),
+    now: () => clock.now,
+    startOf: () => "fixture",
+    objectivesProvider: {
+      name: "test",
+      providerOps: () => (method === "provider_send" ? { version: 1, home } : undefined),
+      capabilities: () => ["objectives.chat"],
+      limits: () => ({}),
+      async call(caller, name, params) {
+        if (name !== method) return {}
+        entered.resolve(String(params.granter ?? caller.principal))
+        if (loseAnswer) throw new RelayError("unavailable", "lost reply")
+        await resume.promise
+        if (method === "obj_grant_map") return null
+        return {
+          op_id: "s_new",
+          state: "stored",
+          expires_at: new Date(clock.now + LIMITS.idempotencyS * 1000).toISOString(),
+          result: { seq: 1, duplicate: true },
+        }
+      },
+    },
+  })
+  cleanups.push(() => broker.stop())
+  const tool = await RelayClient.connect(broker.socket)
+  cleanups.push(() => tool.close())
+  const owner = await RelayClient.connect(broker.socket)
+  cleanups.push(() => owner.close())
+  cleanups.push(resume.resolve)
+  const claim = { ...hook, process: `pid:${process.pid}:fixture` }
+  const a = (await tool.hello({ claim: { handle: "tool", harness, process: claim.process } })).endpoint!.id
+  broker.core.joinSession(claim, claim.handle)
+  const check = async (advance = 0) => {
+    expect(await entered.promise).toBe(a)
+    clock.now += advance
+    await owner.hello({ claim, transient: true })
+    expect(await tool.request("whoami", {})).toMatchObject({ id: a })
+    resume.resolve()
+  }
+  return { core: broker.core, a, tool, check, home, now: clock.now }
+}
+
+test("repair waits for a new plan when the provider key expires during the call", async () => {
+  const { core, a, tool, check, home, now } = await waitingProvider("provider_send")
+  const target = core.objExternal!.binding!()!.target
+  core.objProviderSend(a, "key", { target, home, op_id: "s_old", state: "stored", expires: now + 1 })
+  const response = tool.request("obj_chat_send", { chat: "chat_test", text: "turn", client_id: "key" })
+  await check(1)
+  expect(await response).toEqual({ seq: 1 })
+  expect(core.objProviderSend(a, "key")?.op_id).toBe("s_new")
+})
+
+test("a lost plan under an expired key still protects the original provider caller", async () => {
+  const { core, a, tool, check, home, now } = await waitingProvider("provider_send", true)
+  const target = core.objExternal!.binding!()!.target
+  core.objProviderSend(a, "key", { target, home, op_id: "s_old", state: "stored", expires: now })
+  await expect(tool.request("obj_chat_send", { chat: "chat_test", text: "turn", client_id: "key" })).rejects.toMatchObject({ code: "unavailable" })
+  await check()
+  expect(core.objProviderSend(a, "key")).toMatchObject({ state: "planning", expires: now + LIMITS.idempotencyS * 1000 })
+})
+
+test("a legacy mapping keeps its granter split before the first retry", async () => {
+  const { core, a, check } = await waitingProvider("obj_grant_map")
+  const grant = core.grant(self(a), { name: "worker", objective: providerObjective })
+  core.claim({ handle: "worker", harness: "codex", grant: grant.token })
+  await check()
+})
+
+test("a legacy provider key keeps either caller split for the host's whole retention window", () => {
+  for (const side of ["a", "b"] as const) {
+    for (const value of [{ result: null, boot: "old" }, { result: { id: "msg_sent" } }, "forgotten", "generation"] as const) {
+      const pair = split()
+      const { core, b, clock, repair } = pair
+      bindProvider(core)
+      if (value === "generation") core.objIdemGen(pair[side], "key", true)
+      else core.objIdemLocal(pair[side], "key", value)
+      clock.now += LIMITS.idempotencyS * 1000
+      expectSplit(pair)
+      if (value !== "generation") expect(core.objIdemLocal(pair[side], "key")).toEqual(value)
+      clock.now++
+      expect(repair().merge?.survivor).toBe(b)
+    }
+  }
+})
+
+test("a queued provider finish keeps either caller split beyond the local deadline", () => {
+  for (const side of ["a", "b"] as const) {
+    for (const result of [null, { id: "msg_sent" }]) {
+      const pair = split()
+      const { core, b, clock, repair } = pair
+      bindProvider(core)
+      const send = { target: "desk", home: "work", state: "planned" as const, op_id: "s_first", expires: clock.now + 1000 }
+      core.objQueueFinish(pair[side], "key", send, result)
+      const id = core.objProviderSend(pair[side], "key")!.job!
+      clock.now = send.expires
+      expectSplit(pair)
+      expect(core.objFinishDone(id, pair[side], "key", send.op_id, "stale")).toBe(true)
+      expect(repair().merge?.survivor).toBe(b)
+    }
+  }
+})
+
+test("a queued legacy provider finish keeps either caller split until the job leaves the queue", () => {
+  for (const side of ["a", "b"] as const) {
+    const pair = split()
+    const { core, b, repair } = pair
+    const id = core.objJobAdd("obj_idem_store", { caller: pair[side], key: "key", result: null, gen: "first" })
+    expectSplit(pair)
+    core.objJobDone(id, false, 0)
+    expect(repair().merge?.survivor).toBe(b)
+  }
+})
+
+test("a pending legacy grant mapping keeps its worker and granter split", () => {
+  for (const side of ["a", "b"] as const) {
+    for (const role of ["endpoint", "granter"]) {
+      const pair = split()
+      const { core, b, repair } = pair
+      bindProvider(core)
+      const job = { endpoint: "worker", granter: "lead", objective: providerObjective, title: "work", [role]: pair[side] }
+      const id = core.objJobAdd("obj_grant_map", { ...job, client_id: `grant:${job.endpoint}` })
+      expectSplit(pair)
+      core.objJobDone(id, false, 0)
+      expect(repair().merge?.survivor).toBe(b)
+    }
+  }
+})
+
+test("provider releases and ask reports keep the tool split while they name it", () => {
+  for (const [kind, field] of [
+    ["obj_release", "agent"],
+    ["obj_release", "to"],
+    ["obj_ask_sent", "to"],
+    ["obj_answered", "from"],
+  ] as const) {
+    const pair = split()
+    const { core, a, b, repair } = pair
+    bindProvider(core)
+    const id = core.objJobAdd(kind, { [field]: a })
+    core.objJobAdd(kind, { [field]: b })
+    expectSplit(pair)
+    core.objJobDone(id, false, 0)
+    expect(repair().merge?.survivor).toBe(b)
+  }
+})
 
 function providerGrantJob(core: RelayCore) {
   const { id, payload } = core.objJobsDue().find((job) => job.kind === "provider_grant_map")!

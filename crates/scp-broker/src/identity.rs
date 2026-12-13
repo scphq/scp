@@ -1709,7 +1709,7 @@ impl Core {
         let (Some(tool), Some(hook)) = (world.row(&pair.tool), world.row(&pair.hook)) else {
             return Ok(None);
         };
-        if self.holds_objective(tool).await? {
+        if self.holds_objective(tool).await? || self.obj_host_bound(&pair.tool, &pair.hook).await? {
             return Ok(None);
         }
         // A launch reserves its handle before the launcher can claim it.

@@ -2731,9 +2731,12 @@ export class RelayCore {
     return { retired: tool.id, from, survivor: hook.id, session: key, ...(was && was !== hook.handle ? { survivorWas: was } : {}) }
   }
 
-  private sessionGrantBound({ tool, hook }: SessionPair): boolean {
+  private sessionObjectiveBound({ tool, hook }: SessionPair): boolean {
+    if (this.holdsObjective(tool)) return true
     if ([tool, hook].some((row) => row.obj_spend != null || row.obj_provider != null)) return true
     const ids = [tool.id, hook.id]
+    if (ids.some((id) => this.objExternal?.sending?.(id))) return true
+    const now = this.now()
     if (
       one(
         this.sql,
@@ -2743,20 +2746,49 @@ export class RelayCore {
              AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ?
            UNION ALL SELECT json_extract(spend, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
          ) WHERE id IN (?, ?) LIMIT 1`,
-        this.now(),
+        now,
         ...ids,
       )
     )
       return true
-    // A newer grant can replace the worker's binding while an earlier spend still awaits its answer.
+    // The host creates these tables independently, on first use.
+    const tables = new Set(
+      this.sql
+        .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('obj_host_sends', 'obj_host_idem', 'obj_host_jobs')")
+        .map((r) => r.name),
+    )
+    if (
+      tables.has("obj_host_sends") &&
+      one(this.sql, `SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_valid(value) AND json_extract(value, '$.expires') > ? LIMIT 1`, ...ids, now)
+    )
+      return true
+    if (
+      tables.has("obj_host_idem") &&
+      one(
+        this.sql,
+        `SELECT 1 FROM obj_host_idem WHERE caller IN (?, ?, ?, ?) AND at >= ? LIMIT 1`,
+        ...ids,
+        `gen:${tool.id}`,
+        `gen:${hook.id}`,
+        now - LIMITS.idempotencyS * 1000,
+      )
+    )
+      return true
+    // A finish can outlive its local copy, and a spend can outlive the worker's binding.
     return (
-      !!one(this.sql, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_host_jobs'") &&
+      tables.has("obj_host_jobs") &&
       !!one(
         this.sql,
-        `SELECT 1 FROM obj_host_jobs WHERE kind = 'provider_grant_map' AND json_valid(payload)
-         AND (json_extract(payload, '$.endpoint') IN (?, ?)
-           OR (json_extract(payload, '$.mapping') IS NULL AND json_extract(payload, '$.spend.granter') IN (?, ?))) LIMIT 1`,
-        ...ids,
+        `WITH pair(tool, hook) AS (VALUES (?, ?))
+         SELECT 1 FROM pair, obj_host_jobs WHERE json_valid(payload) AND (
+           (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
+           OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
+           OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))
+           OR (kind = 'provider_grant_map' AND json_extract(payload, '$.mapping') IS NULL AND json_extract(payload, '$.spend.granter') IN (tool, hook))
+           OR (kind = 'obj_release' AND tool IN (json_extract(payload, '$.agent'), json_extract(payload, '$.to')))
+           OR (kind = 'obj_ask_sent' AND json_extract(payload, '$.to') = tool)
+           OR (kind = 'obj_answered' AND json_extract(payload, '$.from') = tool)
+         ) LIMIT 1`,
         ...ids,
       )
     )
@@ -2786,7 +2818,6 @@ export class RelayCore {
       parents.set(used_by, required)
     }
     const aliases = pair ? undefined : new Set(this.sql.all<{ handle: string }>("SELECT handle FROM aliases").map((row) => row.handle))
-    const grantBound = pair && this.sessionGrantBound(pair)
     // Dropping one pending mirror rename can break a chain of handles on reconnect.
     const renaming = new Set<string>()
     if (one(this.sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_host_state'`)) {
@@ -2796,7 +2827,7 @@ export class RelayCore {
       ))
         renaming.add(id)
     }
-    const objective = pair && this.holdsObjective(pair.tool)
+    const objective = pair && this.sessionObjectiveBound(pair)
     // A launch reserves its handle before the launcher can claim it.
     const chatLaunch =
       !!pair &&
@@ -2817,7 +2848,7 @@ export class RelayCore {
         `tree:${pair.hook.tree ?? pair.hook.id}`,
         this.now(),
       )
-    return { children, parents, aliases, grantBound, renaming, objective, chatLaunch, paused }
+    return { children, parents, aliases, renaming, objective, chatLaunch, paused }
   }
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
@@ -2895,7 +2926,6 @@ export class RelayCore {
       !tree.objective &&
       !tree.chatLaunch &&
       !tree.renaming.has(tool.id) &&
-      !tree.grantBound &&
       this.sessionSettingsMatch(tool, hook, detach, root.handle)
     return { detach, depths, root: root.id, compatible, movePause }
   }
@@ -9486,6 +9516,7 @@ export class RelayCore {
   objExternal: {
     binding?(): ProviderBinding | undefined
     drain?(): void
+    sending?(caller: string): boolean
     mapGrant(d: { granter: string; endpoint: string; objective: unknown; title: string; granter_item?: string }): void
     release(agent: string, parent: string | null): void
     answered(message: string, from: string, body: string): void
