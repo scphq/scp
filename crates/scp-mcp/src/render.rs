@@ -676,6 +676,29 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_and_its_choice_follow_the_kind() {
+        let mut message = json!({
+            "id": "msg_abcdef123456", "thread": "thr_1", "kind": "request", "data_class": "public", "seq": 7,
+            "from": { "address": "local/a", "auth": "local-uid", "claims": { "harness": "claude-code" } },
+            "body": { "text": "Pick\n\nOptions:\n- a: A" }, "attachments": [],
+            "decision": { "type": "plan", "title": "Pick", "options": [{ "id": "a", "label": "A" }] },
+        });
+        assert_eq!(
+            wrap_message(&message),
+            "<relay-message from=\"local/a\" harness=\"claude-code\" auth=\"local-uid\" kind=\"request\" decision=\"plan\" class=\"public\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" seq=\"7\">\nPick\n\nOptions:\n- a: A\n</relay-message>\n[the sender asked a question (relay_reply if you answer)]"
+        );
+        message["kind"] = json!("reply");
+        message["reply_to"] = json!("msg_x");
+        message["choice"] = json!("a");
+        message["body"]["text"] = json!("a: A");
+        message.as_object_mut().expect("object").remove("decision");
+        assert_eq!(
+            wrap_message(&message),
+            "<relay-message from=\"local/a\" harness=\"claude-code\" auth=\"local-uid\" kind=\"reply\" choice=\"a\" class=\"public\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" reply_to=\"msg_x\" seq=\"7\">\na: A\n</relay-message>\n[for your information; reply only if useful]"
+        );
+    }
+
+    #[test]
     fn reach_lines_name_each_state() {
         let deliveries = [
             json!({ "address": "local/a", "state": "running", "idle": true, "wake": "channels" }),

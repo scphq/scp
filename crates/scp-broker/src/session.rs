@@ -1404,6 +1404,18 @@ mod tests {
     }
 
     #[test]
+    fn budgets_size_a_decision_and_a_choice_as_the_renderer_shows_them() {
+        let decision = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"request","data_class":"public","seq":7,"attachments":[],"from":{"address":"local/a","auth":"local-uid","claims":{"harness":"claude-code"}},"body":{"text":"Pick"},"decision":{"title":"Pick","options":[]}});
+        let choice = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"reply","reply_to":"msg_x","choice":"a","data_class":"public","seq":7,"attachments":[],"from":{"address":"local/","auth":"local-uid","claims":{"harness":"human"}},"body":{"text":"a: A"}});
+        for message in [decision, choice] {
+            assert_eq!(
+                wrap_message(&message),
+                scp_mcp::render::wrap_message(&message)
+            );
+        }
+    }
+
+    #[test]
     fn seq_lists_are_integers_within_a_page() {
         assert_eq!(seq_list(Some(&json!([1, 2.0])), 100).ok(), Some(vec![1, 2]));
         assert!(seq_list(Some(&json!([1.5])), 100).is_err());
