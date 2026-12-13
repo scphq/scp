@@ -2779,6 +2779,7 @@ async fn queued_host_jobs_do_not_block_repair_without_a_provider() {
     let token = seed_split(&core).await;
     for (kind, payload) in [
         ("obj_grant_map", json!({"endpoint":"a"})),
+        ("grant_recheck", json!({"endpoint":"a","item":"obj_1"})),
         ("provider_grant_map", json!({"spend":{"granter":"b"}})),
         ("obj_release", json!({"agent":"a"})),
         ("obj_ask_sent", json!({"to":"a"})),
@@ -2796,7 +2797,7 @@ async fn queued_host_jobs_do_not_block_repair_without_a_provider() {
             .await
             .expect("retained jobs")
             .len(),
-        7
+        8
     );
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
@@ -2890,6 +2891,13 @@ async fn a_pending_legacy_grant_mapping_keeps_its_worker_and_granter_split() {
     for id in ["a", "b"] {
         pending_host_job("obj_grant_map", json!({"endpoint":id,"granter":"lead"})).await;
         pending_host_job("obj_grant_map", json!({"endpoint":"worker","granter":id})).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pending_grant_recheck_keeps_either_endpoint_split_until_the_job_finishes() {
+    for id in ["a", "b"] {
+        pending_host_job("grant_recheck", json!({"endpoint":id,"item":"obj_1"})).await;
     }
 }
 

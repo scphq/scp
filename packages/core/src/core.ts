@@ -2860,7 +2860,7 @@ export class RelayCore {
          jobs AS (SELECT kind, CASE WHEN json_valid(payload) THEN payload END AS payload FROM obj_host_jobs)
          SELECT 1 FROM pair, jobs WHERE (
            (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
-           OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
+           OR (kind IN ('obj_grant_map', 'provider_grant_map', 'grant_recheck') AND json_extract(payload, '$.endpoint') IN (tool, hook))
            OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))
            OR (kind = 'provider_grant_map' AND json_extract(payload, '$.mapping') IS NULL AND json_extract(payload, '$.spend.granter') IN (tool, hook))
            OR (kind = 'obj_release' AND tool IN (json_extract(payload, '$.agent'), json_extract(payload, '$.to')))

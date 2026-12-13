@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Bridge, type BridgeHooks, type BrokerOptions, RelayClient, startBroker } from "@scp-dev/broker";
-import { FakeJudgeClient, HttpObjectivesProvider, type ObjectivesProvider, RelayError } from "@scp-dev/core";
+import { FakeJudgeClient, HttpObjectivesProvider, type ObjectivesProvider, type ObjProviderEvent, RelayError } from "@scp-dev/core";
 import { waitFor } from "../targets";
 import { startReferenceProvider } from "./reference-provider";
 
@@ -210,6 +210,260 @@ test("a provider ask waits for its answer at the host, and a retried client_id g
       (await s.call<{ message: string | null }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })).message === first.message,
     "the retried ask's message id",
   );
+});
+
+test("a late close keeps a fresh grant, and a reassignment clears it only after a successful recheck", () => lateClose(false));
+test("a late close rechecks a provider_grant_map objective and a confirmed reassignment keeps its binding", () => lateClose(true));
+
+async function lateClose(providerOps: boolean) {
+  const frames: ObjProviderEvent[] = [];
+  const grants: string[] = [];
+  let deliver!: (frame: ObjProviderEvent) => void;
+  let worker = "";
+  let offline = false;
+  let failures = 0;
+  let reads = 0;
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const s = await setup({
+    providerOps,
+    wrap: (inner) => ({
+      name: inner.name,
+      providerOps: () => inner.providerOps?.(),
+      capabilities: () => inner.capabilities(),
+      limits: () => inner.limits(),
+      start: () => inner.start!(),
+      syncPrincipals: (records) => inner.syncPrincipals!(records),
+      subscribe(listener, store) {
+        deliver = listener;
+        return inner.subscribe!((frame) => {
+          if (frame.type === "event") frames.push(frame);
+        }, store);
+      },
+      async call(caller, method, params) {
+        if (method.endsWith("grant_map")) grants.push(method);
+        if (method !== "obj_get" || caller.principal !== worker) return inner.call(caller, method, params);
+        if (offline) {
+          failures++;
+          throw new RelayError("unavailable", "offline");
+        }
+        const answer = await inner.call(caller, method, params);
+        if (++reads === 2) {
+          paused.resolve();
+          await resume.promise;
+        }
+        return answer;
+      },
+    }),
+  });
+  const { lead } = await lane(s);
+  const target = await s.call<Item>(s.human, "obj_create", { space: "local/scp", kind: "issue", title: "existing", agent: lead.id });
+  const update = (set: Record<string, unknown>) => s.call(s.human, "obj_update", { item: target.id, set });
+  const send = async (match: (frame: ObjProviderEvent) => boolean) =>
+    deliver(await waitFor(() => frames.find((f) => f.event.item === target.id && match(f)), "the provider frame"));
+  await update({ state: "done" });
+  await update({ state: "todo" });
+  const { token } = await s.call<{ token: string }>(lead, "grant", { name: "worker", objective: { item: target.short_id } });
+  worker = (await s.connect({ claim: { handle: "worker", harness: "codex", grant: token } as never })).id;
+  const objective = async () =>
+    (await s.call<{ endpoints: { id: string; objective?: { item: string } }[] }>(s.human, "list", { all: true })).endpoints.find((e) => e.id === worker)
+      ?.objective?.item;
+  await waitFor(async () => (await objective()) === target.id, "the fresh grant");
+  expect(grants).toEqual([providerOps ? "provider_grant_map" : "obj_grant_map"]);
+  expect(s.broker.core.objState(`rev:${target.id}`)).toBe("1");
+  const db = new Database(join(s.root, "state", "relay.db"));
+  cleanups.push(() => db.close());
+  const row = () =>
+    db.query<{ objective: string | null; obj_provider: string | null }, [string]>("SELECT objective, obj_provider FROM endpoints WHERE id = ?").get(worker)!;
+  const installed = row().obj_provider;
+  if (providerOps) expect(installed).toBeString();
+  else expect(installed).toBeNull();
+  reads = 0;
+  await send((f) => f.item?.state_category === "completed");
+  expect(await objective()).toBe(target.id);
+  await waitFor(() => reads === 1, "the late close recheck");
+  expect(await objective()).toBe(target.id);
+
+  await update({ agent: null });
+  await send((f) => f.event.changes?.agent?.from === worker && f.event.changes.agent.to === null);
+  await paused.promise;
+  await update({ agent: worker });
+  await send((f) => f.event.changes?.agent?.from === null && f.event.changes.agent.to === worker);
+  resume.resolve();
+  await waitFor(() => reads === 3, "a fresh read after the assignment changed during the check");
+  expect(await objective()).toBe(target.id);
+
+  offline = true;
+  await update({ agent: lead.id });
+  await send((f) => f.event.changes?.agent?.from === worker && f.event.changes.agent.to === lead.id);
+  await waitFor(() => failures > 0, "the unavailable recheck");
+  expect(await objective()).toBe(target.id);
+  offline = false;
+  await waitFor(async () => !(await objective()), "the retry to confirm reassignment without another frame");
+  expect(row()).toEqual({ objective: null, obj_provider: installed });
+}
+
+async function grantJobs(closure: "done" | "archive" = "done") {
+  let deliver!: (frame: ObjProviderEvent) => void;
+  let closed: ObjProviderEvent | undefined;
+  const provider = {
+    get: async (): Promise<unknown> => {
+      throw new RelayError("unavailable", "offline");
+    },
+  };
+  const s = await setup({
+    wrap: (inner) => ({
+      name: inner.name,
+      capabilities: () => inner.capabilities(),
+      limits: () => inner.limits(),
+      start: () => inner.start!(),
+      syncPrincipals: (records) => inner.syncPrincipals!(records),
+      subscribe(listener, store) {
+        deliver = listener;
+        return inner.subscribe!((frame) => {
+          if (frame.type === "event" && (frame.item?.state_category === "completed" || frame.item?.archived_at)) closed = frame;
+        }, store);
+      },
+      async call(caller, method, params) {
+        if (method === "obj_grant_map") return mapped;
+        if (method === "obj_get") return provider.get();
+        return inner.call(caller, method, params);
+      },
+    }),
+  });
+  const { lead } = await lane(s);
+  const item = await s.call<Item & { address: string }>(s.human, "obj_create", { space: "local/scp", kind: "issue", title: "work", agent: lead.id });
+  const mapped = { item: item.id, short_id: item.short_id, address: item.address };
+  const set = closure === "archive" ? { archived: true } : { state: "done" };
+  await s.call(s.human, "obj_update", { item: item.id, set });
+  const frame = await waitFor(() => closed, "the closing frame");
+  const db = new Database(join(s.root, "state", "relay.db"));
+  cleanups.push(() => db.close());
+  const jobs = () => db.query<{ attempts: number }, []>("SELECT attempts FROM obj_host_jobs WHERE kind IN ('grant_recheck', 'obj_grant_map')").all();
+  const settled = () => waitFor(() => jobs().every((job) => job.attempts > 0), "the grant job to finish or retry");
+  const objective = () => db.query<{ objective: string | null }, [string]>("SELECT objective FROM endpoints WHERE id = ?").get(lead.id)?.objective;
+  const core = s.broker.core;
+  const close = () => deliver(frame);
+  const map = () => core.objSetObjective(lead.id, mapped);
+  const grant = () => core.objJobAdd("obj_grant_map", { endpoint: lead.id }, 0);
+  const revision = () => core.objState(`rev:${item.id}`);
+  return { provider, close, map, grant, jobs, settled, objective, revision, lead, item };
+}
+
+test("an archive frame clears an open item's objective only after confirmation", async () => {
+  const g = await grantJobs("archive");
+  g.map();
+  const mapped = g.objective();
+  expect(mapped).toBeString();
+  let duringRead: string | null | undefined;
+  g.provider.get = async () => {
+    duringRead = g.objective();
+    return { agent: g.lead.id, state_category: "started", archived_at: "2026-12-10T00:00:00.000Z" };
+  };
+  g.close();
+  expect(g.objective()).toBe(mapped);
+  await g.settled();
+  expect(duringRead).toBe(mapped);
+  expect(g.objective()).toBeNull();
+  expect(g.jobs()).toHaveLength(0);
+});
+
+test("a rate-limited grant recheck keeps the mapping until a retry returns not_found", async () => {
+  const g = await grantJobs();
+  g.map();
+  const mapped = g.objective();
+  expect(mapped).toBeString();
+  g.provider.get = async () => {
+    throw new RelayError("rate_limited", "busy");
+  };
+  g.close();
+  await g.settled();
+  expect(g.jobs()).toHaveLength(1);
+  expect(g.objective()).toBe(mapped);
+  g.provider.get = async () => {
+    throw new RelayError("not_found", "gone");
+  };
+  await waitFor(() => g.jobs().length === 0, "the grant recheck retry");
+  expect(g.objective()).toBeNull();
+});
+
+test("a forbidden grant recheck clears the mapping", async () => {
+  const g = await grantJobs();
+  g.map();
+  g.provider.get = async () => {
+    throw new RelayError("unauthorized", "forbidden");
+  };
+  g.close();
+  await g.settled();
+  expect(g.objective()).toBeNull();
+  expect(g.jobs()).toHaveLength(0);
+});
+
+for (const read of ["grant", "recheck"]) {
+  test(`an omitted agent means unassigned on a ${read}`, async () => {
+    const g = await grantJobs();
+    g.provider.get = async () => ({ id: g.item.id, principals: {} });
+    if (read === "grant") g.grant();
+    else {
+      g.map();
+      g.close();
+    }
+    await g.settled();
+    expect(g.jobs()).toHaveLength(0);
+    expect(g.objective()).toBeNull();
+  });
+}
+
+test("repeated close frames replace a pending grant recheck during an outage", async () => {
+  const g = await grantJobs();
+  g.map();
+  g.close();
+  await g.settled();
+  for (let i = 0; i < 5; i++) g.close();
+  expect(g.jobs()).toEqual([{ attempts: 0 }]);
+});
+
+test("repeated close frames advance the grant revision only once", async () => {
+  const g = await grantJobs();
+  g.close();
+  const revision = g.revision();
+  expect(revision).not.toBeNull();
+  g.close();
+  expect(g.revision()).toBe(revision);
+});
+
+test("a superseded grant recheck cannot clear the mapping before the fresh read", async () => {
+  const g = await grantJobs();
+  g.map();
+  let reads = 0;
+  g.provider.get = async () => {
+    if (++reads === 1) {
+      g.close();
+      return { agent: null };
+    }
+    return { agent: g.lead.id, state_category: "started" };
+  };
+  g.close();
+  await g.settled();
+  expect(reads).toBe(2);
+  expect(g.objective()).not.toBeNull();
+});
+
+test("a close during a grant read still invalidates it after an earlier close", async () => {
+  const g = await grantJobs();
+  g.close();
+  let reads = 0;
+  g.provider.get = async () => {
+    if (++reads === 1) {
+      g.close();
+      return { agent: g.lead.id, state_category: "started" };
+    }
+    return { agent: g.lead.id, state_category: "completed" };
+  };
+  g.grant();
+  await g.settled();
+  expect(reads).toBe(2);
+  expect(g.objective()).toBeNull();
 });
 
 test("a provider's event that closes an item clears the objective of the endpoint working on it", async () => {
