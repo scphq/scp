@@ -1158,8 +1158,8 @@ export class RelayCore {
     ]
     this.policySelectors = sels
     const hasSelector = (test: (sel: string) => boolean) => sels.some(test) || this.judgeSelectors.some(test)
-    this.policyHasTreeRelations = boundaries.some((boundary) => boundary.across === "tree") || hasSelector((sel) => sel.startsWith("tree:"))
-    this.policyHasNamedFleet = hasSelector((sel) => sel.startsWith("fleet:") && sel !== "fleet:*")
+    this.policyHasTreeRelations = boundaries.some((boundary) => boundary.across === "tree") || hasSelector(treeRelation)
+    this.policyHasNamedFleet = hasSelector(namedFleet)
     if (!policy) return
     const key = this.hash(canonicalPolicy(policy))
     const fixed = new Set((policy.groups ?? []).map((group) => group.name))
@@ -2746,7 +2746,7 @@ export class RelayCore {
     for (const { id } of this.sql.all<{ id: string }>(
       `SELECT id FROM (
          SELECT worker AS id FROM obj_bridge_grants
-         UNION ALL SELECT issuer FROM grants WHERE obj_bridge IS NOT NULL AND expires_at > ?
+         UNION ALL SELECT issuer FROM grants WHERE obj_bridge IS NOT NULL AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ?
          UNION ALL SELECT json_extract(spend, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
        ) ${pair ? "WHERE id IN (?, ?)" : ""}`,
       this.now(),
@@ -2757,7 +2757,8 @@ export class RelayCore {
     const renaming = new Set<string>()
     if (one(this.sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_host_state'`)) {
       for (const { id } of this.sql.all<{ id: string }>(
-        `SELECT h.key AS id FROM obj_host_state s, json_each(NULLIF(s.value, ''), '$.handles') h WHERE s.key GLOB 'renames:grant_maps:*'`,
+        `SELECT h.key AS id FROM obj_host_state s, json_each(CASE WHEN json_valid(s.value) THEN s.value END, '$.handles') h
+         WHERE s.key GLOB 'renames:grant_maps:*'`,
       ))
         renaming.add(id)
     }
@@ -2766,11 +2767,14 @@ export class RelayCore {
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
     if (tool.rules !== null && hook.rules !== null && tool.rules !== hook.rules && normalizedRules(tool.rules) !== normalizedRules(hook.rules)) return false
-    if (this.policyHasTreeRelations && !detach && (tool.parent_ep === null || tool.parent_ep !== hook.parent_ep)) return false
-    if (!this.policySelectors.length && !this.judgeSelectors.length) return true
-    const from = this.subjectOf(tool)
-    if (this.policyHasNamedFleet && from.scope?.rootHandle !== rootHandle) return false
-    const to = this.subjectOf(hook)
+    const a = this.nodeOf(tool)
+    const b = this.nodeOf(hook)
+    const local = [a, b].flatMap(sessionRuleSelectors)
+    const siblings = tool.parent_ep !== null && tool.parent_ep === hook.parent_ep
+    if (!detach && !siblings && (this.policyHasTreeRelations || local.some(treeRelation))) return false
+    const from = a.subject
+    const to = b.subject
+    if (from.scope?.rootHandle !== rootHandle && (this.policyHasNamedFleet || local.some(namedFleet))) return false
     // The survivor may gain judge coverage but must keep the tool's coverage.
     return (
       this.policySelectors.every((sel) => matches(sel, from, undefined, this.policyBound) === matches(sel, to, undefined, this.policyBound)) &&
@@ -10296,6 +10300,23 @@ export function subagentHandle(root: string, subagent: { id: string; type?: stri
     .replace(/[^a-z0-9]/g, "")
     .slice(0, 4)}`
   return `${root.slice(0, 58 - tail.length).replace(/[-.]+$/, "")}${tail}`
+}
+
+function treeRelation(sel: string): boolean {
+  return sel.startsWith("tree:")
+}
+
+function namedFleet(sel: string): boolean {
+  return sel.startsWith("fleet:") && sel !== "fleet:*"
+}
+
+function sessionRuleSelectors({ rules, groups }: ScopeNode): string[] {
+  const sels = [...(rules.in ?? []), ...(rules.out ?? [])]
+  for (const group of groups) {
+    for (const entry of group.in ?? []) sels.push(entry.sel)
+    for (const entry of group.out ?? []) sels.push(entry.sel)
+  }
+  return sels
 }
 
 function normalizedRules(rules: string): string {

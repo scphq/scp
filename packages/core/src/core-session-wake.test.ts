@@ -257,6 +257,25 @@ test("a shared session key permits harness session drift in discovery and repair
   expect(row(b)).toMatchObject({ surface: "one", harness_session: "two" })
 })
 
+test("a draining holder or waker prevents a split note and a binding move", () => {
+  for (const endpoint of ["a", "b"] as const) {
+    const pair = split()
+    const { core, sql, live, token, a, b, row, merges, aliases } = pair
+    sql.all("UPDATE endpoints SET session = NULL WHERE id = ?", b)
+    live.set(pair[endpoint], { connections: 0, wakers: 0, sessions: [], draining: true })
+    const resumed = core.sessionOperation(
+      () => live,
+      (probe) => ({ endpoint: core.resume(token, { session }, probe) }),
+    )
+    expect(resumed.endpoint.id).toBe(a)
+    expect(row(a).session).toBe(session)
+    expect(row(b)).toMatchObject({ session: null, session_key: session })
+    expect(core.list({ all: true }, live).find((view) => view.id === b)).not.toHaveProperty("wake_note")
+    expect(merges()).toEqual([])
+    expect(aliases()).toEqual([])
+  }
+})
+
 test("a connecting claim cannot prove a pair by replacing a bare process key", () => {
   const { core, row, aliases } = setup()
   const a = core.claim({ handle: "tool", harness, process: "pid:123" }).endpoint.id
@@ -335,6 +354,7 @@ test("repair cannot lift a child's inherited policy restriction", () => {
 test("repair fills missing hook settings and preserves inbound restrictions", () => {
   const { core, row, a, b, repair } = split()
   const peer = core.claim({ handle: "peer" }).endpoint.id
+  core.adopt(human, { endpoint: "coordinator", parent: "tool" })
   core.rulesSet(self(a), { in: ["tree:children"] })
   core.title(a, "Tool title")
   core.status(a, "waiting", "review")
@@ -355,6 +375,7 @@ test("an inherited automatic title can still be refreshed by the hook", () => {
 
 test("conflicting rules leave a visible split and equal rules keep the hook settings", () => {
   const { core, row, sql, a, b, live, repair, aliases } = split()
+  core.adopt(human, { endpoint: "coordinator", parent: "tool" })
   core.rulesSet(self(a), { in: ["tree:children"], out: ["tree:self"] })
   core.rulesSet(self(b), { in: ["tree:parent"] })
   expect(repair().merge).toBeUndefined()
@@ -454,6 +475,30 @@ test("a bridge worker stays split when another mapping replaces its spend", () =
   expect(repair().merge?.survivor).toBe(b)
 })
 
+test("an org grant stops blocking its issuer once the spend is answered", () => {
+  const pair = split()
+  const { core, a, b, repair } = pair
+  orgBridge(core)
+  const grant = core.grant(self(a), { name: "worker", objective: orgObjective })
+  expectSplit(pair)
+  core.claim({ handle: "worker", harness: "codex", grant: grant.token })
+  const job = core.objGrantDue()[0]!
+  expect(job.spend?.granter).toBe(a)
+  expectSplit(pair)
+  core.objGrantAnswered(job, orgAnswer)
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("revoking an unused org grant allows its issuer to merge", () => {
+  const pair = split()
+  const { core, b, repair } = pair
+  orgBridge(core)
+  const grant = core.grant(self(b), { name: "worker", spawn: true, objective: orgObjective })
+  expectSplit(pair)
+  core.spawnExit(self(b), { grant: grant.token, code: 1, started: false })
+  expect(repair().merge?.survivor).toBe(b)
+})
+
 test("an org grant on either issuer keeps the split through expiry while the spend is pending", () => {
   for (const issuer of ["a", "b"] as const) {
     const pair = split()
@@ -469,6 +514,12 @@ test("an org grant on either issuer keeps the split through expiry while the spe
     core.objGrantAnswered(job, orgAnswer)
     expect(repair().merge?.survivor).toBe(b)
   }
+})
+
+test("a malformed bridge rename record does not interrupt a claim", () => {
+  const { core, b, repair } = split()
+  core.objState('renames:grant_maps:["hub","desk"]', '{"handles":')
+  expect(repair().merge?.survivor).toBe(b)
 })
 
 test("a bridge rename keeps the tool split until the hub acknowledges its old handle", () => {
@@ -525,6 +576,52 @@ for (const [name, policy] of [
     expectSplit(pair)
   })
 }
+
+for (const source of ["endpoint", "group"]) {
+  test(`a tree selector in the tool's ${source} rules keeps a hook in another tree split`, () => {
+    const pair = split()
+    const { core, a } = pair
+    core.claim({ handle: "lead", harness: "codex" })
+    core.adopt(human, { endpoint: "coordinator", parent: "lead" })
+    const out = ["tree:children"]
+    if (source === "endpoint") core.rulesSet(self(a), { out })
+    else {
+      core.group(human, { action: "create", name: "ops", out })
+      core.group(human, { action: "add", name: "ops", endpoint: "tool" })
+    }
+    expectSplit(pair)
+  })
+
+  test(`a named fleet in the hook's ${source} rules prevents replacing the root`, () => {
+    const pair = split()
+    const { core, b } = pair
+    core.adopt(human, { endpoint: "coordinator", parent: "tool" })
+    const inbound = ["fleet:elsewhere"]
+    if (source === "endpoint") core.rulesSet(self(b), { in: inbound })
+    else {
+      core.group(human, { action: "create", name: "ops", in: inbound })
+      core.group(human, { action: "add", name: "ops", endpoint: "coordinator" })
+    }
+    expectSplit(pair)
+  })
+}
+
+test("a root tool can merge with a hook in another tree without rules", () => {
+  const { core, b, repair } = split()
+  core.claim({ handle: "lead", harness: "codex" })
+  core.adopt(human, { endpoint: "coordinator", parent: "lead" })
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("a wildcard fleet and unrelated group rules allow repair across trees", () => {
+  const { core, a, b, repair } = split()
+  core.claim({ handle: "lead", harness: "codex" })
+  core.adopt(human, { endpoint: "coordinator", parent: "lead" })
+  core.rulesSet(self(a), { out: ["fleet:*"] })
+  core.group(human, { action: "create", name: "ops", out: ["tree:children", "fleet:elsewhere"] })
+  core.group(human, { action: "add", name: "ops", endpoint: "lead" })
+  expect(repair().merge?.survivor).toBe(b)
+})
 
 test("an across-tree judge boundary allows the hook to take the tool's place", () => {
   const { core, b, repair } = split()
@@ -808,6 +905,7 @@ test("aliases forward only messages", () => {
   expect(refusal(() => core.send(peer, { to: "leader", body: "blocked" }))).toBe("not_found")
   sql.all("UPDATE endpoints SET session = NULL, session_key = NULL WHERE id = ?", b)
   const c = core.joinSession(hook, "coordinator").id
+  core.adopt(human, { endpoint: "coordinator", parent: "leader" })
   live.set(b, live.get(a)!)
   live.delete(a)
   expect(repair().merge?.survivor).toBe(c)

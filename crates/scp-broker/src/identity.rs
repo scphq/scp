@@ -1192,6 +1192,7 @@ fn consistent_sessions<'a>(
 pub(crate) fn session_pair(
     cohort: &[&Row],
     surfaces: &crate::state::SurfaceSessions,
+    draining: &HashSet<&str>,
     owner: Option<&str>,
     reported: Option<&str>,
     before: &[Row],
@@ -1209,6 +1210,8 @@ pub(crate) fn session_pair(
     let tool = text(a, "id")?;
     let hook = text(b, "id")?;
     if tool == hook
+        || draining.contains(tool)
+        || draining.contains(hook)
         || !crate::claims::process_key(process, true)
         || text(b, "process") != Some(process)
         || integer(b, "wakers").unwrap_or(0) != 0
@@ -1249,6 +1252,18 @@ pub(crate) struct SessionMerge {
 }
 
 impl Core {
+    // A draining socket still owes its original row a disconnect.
+    pub(crate) fn draining_endpoints(&self) -> HashSet<&str> {
+        let mut draining = HashSet::new();
+        for c in self.state.connections.values().filter(|c| c.ended) {
+            if c.counts_presence() {
+                draining.extend(c.endpoint.as_deref());
+            }
+            draining.extend(c.waker.as_deref());
+        }
+        draining
+    }
+
     async fn session_cohort(&self, process: &str) -> Result<Vec<Row>, RpcError> {
         let mut rows = self.store.all("SELECT * FROM endpoints WHERE process = ? AND harness = 'claude-code' AND kind = 'agent' AND remote IS NULL", &[opt(Some(process))]).await?;
         let mut counts = std::collections::HashMap::<&str, (i64, i64)>::new();
@@ -1298,7 +1313,14 @@ impl Core {
         }
         let key = key.filter(|s| !s.is_empty());
         let selected = if call == SessionCall::Claim && key.is_some() && cohort.len() == 2 {
-            session_pair(&cohort, &self.state.surface_sessions(), None, reported, &[])
+            session_pair(
+                &cohort,
+                &self.state.surface_sessions(),
+                &self.draining_endpoints(),
+                None,
+                reported,
+                &[],
+            )
         } else {
             None
         };
@@ -1361,6 +1383,7 @@ impl Core {
         let Some(pair) = session_pair(
             &cohort,
             &surfaces,
+            &self.draining_endpoints(),
             hook,
             proof.reported.as_deref(),
             &proof.before,
@@ -1592,14 +1615,19 @@ impl SessionTree {
             }
         }
         // Different rules prevent a merge but leave a recognizable split for discovery.
-        let tool = world.subject(old)?;
-        let hook = world.subject(id)?;
+        let from = world.node_of(old)?;
+        let to = world.node_of(id)?;
+        let mut placement = self.selectors.placement;
+        placement.include_rules(from);
+        placement.include_rules(to);
+        let tool = &from.subject;
+        let hook = &to.subject;
         let siblings = text(a, "parent_ep").is_some_and(|p| text(b, "parent_ep") == Some(p));
         let root_handle = text(root, "handle")?;
         let bound = |name: &str| world.bound(name);
         let compatible = compatible_rules(a, b)
-            && (!self.selectors.tree_relations || detach || siblings)
-            && (!self.selectors.named_fleet
+            && (!placement.tree_relations || detach || siblings)
+            && (!placement.named_fleet
                 || tool.scope.as_ref().is_some_and(|s| s.root_handle == root_handle))
             && self.selectors.ordinary.iter().all(|sel| {
                 matches(sel, tool, None, Some(&bound)) == matches(sel, hook, None, Some(&bound))
@@ -1666,15 +1694,6 @@ impl Core {
         &self,
         pair: &SessionPair,
     ) -> Result<Option<(MergeGraph, crate::world::World)>, RpcError> {
-        // A draining socket still owes its original row a disconnect.
-        if self.state.connections.values().any(|c| {
-            c.ended
-                && ((c.counts_presence()
-                    && c.endpoint.as_deref().is_some_and(|id| pair.includes(id)))
-                    || c.waker.as_deref().is_some_and(|id| pair.includes(id)))
-        }) {
-            return Ok(None);
-        }
         let world = self.world().await?;
         Ok(self
             .session_tree(&world)

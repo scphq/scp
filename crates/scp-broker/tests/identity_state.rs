@@ -1463,17 +1463,109 @@ async fn leave_disqualifies_old_hooks_even_after_the_endpoint_rejoins() {
 #[tokio::test]
 async fn repair_waits_for_a_draining_tool_to_disconnect() {
     use scp_broker::core::{integer, text};
-    let (mut core, dir) = fixture().await;
-    let token = seed_split(&core).await;
-    let (tool, resumed) = hello(&mut core, json!({"resume":token,"process":"pid:123"})).await;
-    assert_eq!(resumed["endpoint"]["id"], "a");
-    call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
-    core.state.connections.get_mut(&tool).expect("tool").ended = true;
-    let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
-    let (_, claimed) = hello(&mut core, hook).await;
-    assert_eq!(claimed["endpoint"]["id"], "b");
-    assert_no_merge(&core, "draining").await;
-    core.disconnect(tool).await;
+    use scp_broker::server::{Broker, BrokerOptions, MAX_LINE};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Duration, timeout};
+
+    let dir = std::env::temp_dir().join(format!("scp-drain-{:016x}", rand::random::<u64>()));
+    let paths = Paths::new(dir.clone());
+    let socket = paths.socket.clone();
+    let broker = Broker::start(BrokerOptions {
+        paths,
+        limits: Limits::default(),
+        policy_file: dir.join("policy.json"),
+        idle: Duration::ZERO,
+        env: Default::default(),
+        engine: Default::default(),
+    })
+    .await
+    .expect("broker");
+    let shared = broker.core.clone();
+    let token = seed_split(&*shared.lock().await).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(broker.run(async { stopped.await.expect("stop") }));
+    let mut client = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("connect");
+    let resume = json!({"id":1,"method":"hello","params":{"protocol":"scp/1","resume":token,"process":"pid:123"}});
+    let wake = json!({"id":2,"method":"wake","params":{"via":"claude-inbox"}});
+    let inbox = json!({"id":3,"method":"inbox","params":{"wait_s":30}});
+    let requests = format!("{resume}\n{wake}\n{inbox}\n{}", "x".repeat(MAX_LINE + 1));
+    client
+        .write_all(requests.as_bytes())
+        .await
+        .expect("requests");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let core = shared.lock().await;
+            if core
+                .state
+                .connections
+                .values()
+                .any(|c| c.ended && c.waker.as_deref() == Some("a"))
+            {
+                break;
+            }
+            drop(core);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("draining inbox");
+    {
+        let mut core = shared.lock().await;
+        let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
+        let (_, claimed) = hello(&mut core, hook).await;
+        assert_eq!(claimed["endpoint"]["id"], "b");
+        core.store
+            .all("UPDATE endpoints SET session = NULL WHERE id = 'b'", &[])
+            .await
+            .expect("remembered hook");
+        let (other, resumed) = hello(&mut core, json!({"resume":token,"session":"env:team"})).await;
+        assert_eq!(resumed["endpoint"]["id"], "a");
+        assert_eq!(
+            text(&core.must_endpoint("a").await.expect("tool"), "session"),
+            Some("env:team")
+        );
+        let hook = core.must_endpoint("b").await.expect("hook");
+        assert_eq!(text(&hook, "session"), None);
+        assert_eq!(text(&hook, "session_key"), Some("env:team"));
+        assert_no_merge(&core, "draining").await;
+        assert_split_note(&mut core, false).await;
+        core.disconnect(other).await;
+        let (peer, _) = hello(
+            &mut core,
+            json!({"claim":{"handle":"peer","harness":"codex"}}),
+        )
+        .await;
+        call(
+            &mut core,
+            peer,
+            "send",
+            json!({"to":"tool","body":"finish"}),
+        )
+        .await;
+    }
+    let mut replies = String::new();
+    timeout(Duration::from_secs(5), client.read_to_string(&mut replies))
+        .await
+        .expect("drain")
+        .expect("replies");
+    let frames: Vec<Value> = replies
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("frame"))
+        .collect();
+    assert!(
+        frames
+            .iter()
+            .any(|r| r["id"] == 3 && r["result"]["messages"][0]["body"]["text"] == "finish"),
+        "{replies}"
+    );
+    assert_eq!(
+        frames.last().expect("error")["error"]["data"]["code"],
+        "too_large"
+    );
+    let mut core = shared.lock().await;
     let row = core.must_endpoint("a").await.expect("tool");
     assert_eq!(integer(&row, "connections"), Some(0));
     assert_eq!(integer(&row, "wakers"), Some(0));
@@ -1481,6 +1573,9 @@ async fn repair_waits_for_a_draining_tool_to_disconnect() {
     let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
     assert_eq!(resumed["endpoint"]["id"], "b");
     drop(core);
+    stop.send(()).expect("stop");
+    task.await.expect("task").expect("shutdown");
+    drop(shared);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
 
@@ -1608,6 +1703,10 @@ async fn repair_preserves_self_set_rules_and_session_details() {
         let (mut core, dir) = fixture().await;
         let token = seed_split(&core).await;
         core.store
+            .all(HOOK_UNDER_TOOL, &[])
+            .await
+            .expect("placement");
+        core.store
             .all(
                 "UPDATE endpoints SET rules = ?,title = 'tool title',title_auto = 'tool title',status_state = 'working',
                  status_note = 'tool note',peek = 'local' WHERE id = 'a'",
@@ -1728,9 +1827,11 @@ async fn assert_policy_placement(policy: &Value, placement: &[&str], expected: &
     for sql in placement {
         core.store.all(sql, &[]).await.expect("placement");
     }
-    tokio::fs::write(&core.policy_file, policy.to_string())
-        .await
-        .expect("policy");
+    if !policy.is_null() {
+        tokio::fs::write(&core.policy_file, policy.to_string())
+            .await
+            .expect("policy");
+    }
     let (tool, resumed) = hello(&mut core, json!({"resume":token})).await;
     assert_eq!(
         resumed["endpoint"]["id"], expected,
@@ -1743,6 +1844,40 @@ async fn assert_policy_placement(policy: &Value, placement: &[&str], expected: &
     }
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn tool_and_group_tree_rules_keep_a_hook_in_another_tree_split() {
+    let hook_under_lead =
+        "UPDATE endpoints SET parent_ep = 'r',tree = 'r',depth = 1 WHERE id = 'b'";
+    let own = r#"UPDATE endpoints SET rules = '{"out":["tree:children"]}' WHERE id = 'a'"#;
+    let group = r#"INSERT INTO groups (name,owner,rules,created_at) VALUES ('ops','r','{"out":[{"sel":"tree:children"}]}',0)"#;
+    let member = "INSERT INTO group_members VALUES ('ops','a','r',0)";
+    assert_policy_placement(&Value::Null, &[ADD_LEAD, hook_under_lead, own], "a").await;
+    assert_policy_placement(
+        &Value::Null,
+        &[ADD_LEAD, hook_under_lead, group, member],
+        "a",
+    )
+    .await;
+    assert_policy_placement(&Value::Null, &[ADD_LEAD, hook_under_lead], "b").await;
+    let wildcard = r#"UPDATE endpoints SET rules = '{"out":["fleet:*"]}' WHERE id = 'a'"#;
+    let unrelated = "INSERT INTO group_members VALUES ('ops','r','r',0)";
+    assert_policy_placement(
+        &Value::Null,
+        &[ADD_LEAD, hook_under_lead, wildcard, group, unrelated],
+        "b",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hook_and_group_named_fleet_rules_prevent_replacing_the_root() {
+    let own = r#"UPDATE endpoints SET rules = '{"in":["fleet:elsewhere"]}' WHERE id = 'b'"#;
+    let group = r#"INSERT INTO groups (name,owner,rules,created_at) VALUES ('ops','a','{"in":[{"sel":"fleet:elsewhere"}]}',0)"#;
+    let member = "INSERT INTO group_members VALUES ('ops','b','a',0)";
+    assert_policy_placement(&Value::Null, &[HOOK_UNDER_TOOL, own], "a").await;
+    assert_policy_placement(&Value::Null, &[HOOK_UNDER_TOOL, group, member], "a").await;
 }
 
 #[tokio::test]
@@ -1988,6 +2123,11 @@ async fn a_judged_objectives_retry_uses_the_rebound_sender() {
     )
     .await
     .expect("policy");
+    core.load_policy().await.expect("load policy");
+    assert_eq!(
+        core.judge.policy.as_ref().expect("judge")["mode"],
+        "enforce"
+    );
     let hook = json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}});
     hello(&mut core, hook).await;
     assert_eq!(
@@ -2001,6 +2141,12 @@ async fn a_judged_objectives_retry_uses_the_rebound_sender() {
         ..Origin::default()
     };
     let sent = core.judged_send(from, params, origin).await.expect("retry");
+    assert!(
+        core.judge
+            .take_charged()
+            .iter()
+            .any(|(key, _)| key == "ep:b")
+    );
     let inbox = call(&mut core, peer, "inbox", json!({})).await;
     assert_eq!(inbox["messages"][0]["id"], sent["id"]);
     assert_eq!(inbox["messages"][0]["from"]["endpoint"], "b");

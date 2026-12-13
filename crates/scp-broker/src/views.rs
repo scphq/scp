@@ -937,6 +937,7 @@ impl Core {
         let mut holders = HashMap::<&str, Vec<&str>>::new();
         let mut tools = HashSet::<&str>::new();
         let mut hooks = Vec::new();
+        let draining = self.draining_endpoints();
         let sessions = self
             .state
             .frozen_sessions
@@ -991,7 +992,7 @@ impl Core {
                 }
                 continue;
             }
-            let Some(pair) = session_pair(cohort, &sessions, None, None, &[]) else {
+            let Some(pair) = session_pair(cohort, &sessions, &draining, None, None, &[]) else {
                 continue;
             };
             let Some(tool) = world.row(&pair.tool) else {
