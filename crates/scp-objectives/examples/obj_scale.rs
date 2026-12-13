@@ -10,6 +10,9 @@
 //!
 //! `--count` reports engine SQL statements per issue for the load loop alone.
 //!
+//! `--analyze now` refreshes planner statistics after the load (default `none`). `--settle <seconds>` waits after any
+//! analysis and before the timed queries (default 0).
+//!
 //! OBJ_SCALE_PG_JIT=off sets the session's `jit` on the PostgreSQL connections.
 //!
 //! `--clients 8,16` then drives the same engine from that many tokio tasks at once, each running `--ops` calls of a mixed
@@ -155,6 +158,29 @@ async fn pg_store(url: &str) -> Arc<dyn ObjSql> {
         .unwrap();
     eprintln!("schema {schema}");
     Arc::new(PostgresObjStore::from_pool(pool))
+}
+
+async fn analyze(sql: &dyn ObjSql) -> Res<()> {
+    match sql.dialect() {
+        Dialect::Sqlite => {
+            sql.all("ANALYZE", &[]).await?;
+        }
+        Dialect::Postgres => {
+            // Bare ANALYZE reaches beyond the benchmark schema.
+            let statements = sql
+                .all(
+                    "SELECT format('ANALYZE %I.%I', schemaname, tablename) AS stmt FROM pg_catalog.pg_tables \
+                     WHERE schemaname = current_schema() AND left(tablename, 4) = 'obj_'",
+                    &[],
+                )
+                .await?;
+            assert!(!statements.is_empty(), "no objectives tables to analyze");
+            for row in statements {
+                sql.all(&row.str("stmt")?, &[]).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Bench {
@@ -315,6 +341,8 @@ async fn main() {
     let mut ops = 200usize;
     let mut pragmas = String::new();
     let mut count = false;
+    let mut analyze_now = false;
+    let mut settle_s = 0u64;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--count" {
@@ -334,6 +362,14 @@ async fn main() {
             }
             "--ops" => ops = v.parse().expect("--ops"),
             "--pragmas" => pragmas = v,
+            "--analyze" => {
+                analyze_now = match v.as_str() {
+                    "none" => false,
+                    "now" => true,
+                    _ => panic!("--analyze expects none or now"),
+                }
+            }
+            "--settle" => settle_s = v.parse().expect("--settle"),
             _ => panic!("unknown argument {a}"),
         }
     }
@@ -464,6 +500,18 @@ async fn main() {
     results.insert("issues".into(), json!(issues));
     results.insert("rounds".into(), json!(rounds));
     results.insert("load_s".into(), json!(load_s));
+    if analyze_now {
+        let start = Instant::now();
+        analyze(b.obj.sql()).await.unwrap();
+        let analyze_s = start.elapsed().as_secs_f64();
+        eprintln!("analyzed in {analyze_s:.3}s");
+        results.insert("analyze".into(), json!("now"));
+        results.insert("analyze_s".into(), json!(analyze_s));
+    }
+    if settle_s > 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(settle_s)).await;
+    }
+    results.insert("settle_s".into(), json!(settle_s));
     let cases = [
         ("list_default", json!({})),
         ("state_in", json!({"filter": "state:todo,in_progress"})),
