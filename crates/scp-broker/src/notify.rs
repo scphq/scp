@@ -14,20 +14,23 @@ use crate::proto::RpcError;
 use crate::store::SqlValue;
 use crate::views::address;
 use crate::wake::{
-    ConfigFile, WakeOutcome, WakerConfig, audit_error, exec, hook_command, short_hostname,
+    ConfigFile, RunResult, WakeOutcome, WakerConfig, finish, hook_command, short_hostname, spawn,
     whole_seconds,
 };
 
 const AFTER_DEFAULT_S: u64 = 300;
 const AFTER_MIN_S: u64 = 60;
 const AFTER_MAX_S: u64 = 86_400;
-/// the wait after a first failed run, doubling after each one up to [`RETRY_MAX_S`]
+const TIMEOUT_MAX_S: u64 = 300;
+/// the wait after a first failed run, doubling after each one up to [`RETRY_MAX_S`], which every later retry waits while the decision is
+/// open
 const RETRY_S: i64 = 60;
 const RETRY_MAX_S: i64 = 900;
-/// failed runs after which a notifier gives a decision up
-pub const TRIES: i64 = 8;
-/// runs in flight at once, across notifiers
-const RUNNING_MAX: usize = 4;
+/// runs in flight at once, across notifiers and for one
+pub const RUNNING_MAX: usize = 4;
+pub const RUNNING_PER_NOTIFIER: usize = 2;
+/// the broker's SCP_ variables a notifier keeps, so a `swarm` it runs reaches the native swarm the broker runs on
+const KEPT: [&str; 3] = ["SCP_NATIVE", "SCP_SWARM_BIN", "SCP_CLI_ARGV"];
 
 /// an open decision a notifier may carry, unexpired at the one parameter: stored as SPEC 7.14 counts it, unanswered, public, of type
 /// `choice`
@@ -55,7 +58,7 @@ pub fn parse_notifiers(value: &Value) -> Result<NotifierConfigs, String> {
             .as_object()
             .ok_or_else(|| format!("notifier {name} is not an object"))?;
         let what = format!("notifier {name}");
-        let hook = hook_command(entry, &what)?;
+        let hook = hook_command(entry, &what, TIMEOUT_MAX_S)?;
         let after_s = whole_seconds(entry, "after_s", AFTER_DEFAULT_S, AFTER_MIN_S, AFTER_MAX_S)
             .map_err(|e| format!("{what}: {e}"))?;
         out.insert(name.clone(), NotifierConfig { hook, after_s });
@@ -63,10 +66,12 @@ pub fn parse_notifiers(value: &Value) -> Result<NotifierConfigs, String> {
     Ok(out)
 }
 
-/// the configured notifiers and the runs in flight, by decision and notifier
+/// the configured notifiers, the runs in flight and the runs whose result could not be recorded, by decision and notifier
 pub struct Notifiers {
     file: ConfigFile<NotifierConfigs>,
     running: HashSet<(String, String)>,
+    /// not run again by this process, so a store that refuses the record costs one resend per process, not one per pass
+    unrecorded: HashSet<(String, String)>,
 }
 
 impl Notifiers {
@@ -78,6 +83,7 @@ impl Notifiers {
                 "the notifiers are invalid; no notifier runs until they are fixed",
             ),
             running: HashSet::new(),
+            unrecorded: HashSet::new(),
         }
     }
 
@@ -85,20 +91,32 @@ impl Notifiers {
         Self {
             file: self.file.detached(),
             running: HashSet::new(),
+            unrecorded: HashSet::new(),
         }
     }
 
     pub fn configs(&self) -> NotifierConfigs {
         self.file.get()
     }
+
+    /// the runs in flight
+    pub fn in_flight(&self) -> usize {
+        self.running.len()
+    }
 }
 
-/// one due run: a decision and the notifier that tells the human about it
+/// one due run: a decision and the notifier that tells the human about it, as configured when it was picked
 #[derive(Debug, Clone)]
 pub struct NoticeJob {
     pub decision: String,
     pub notifier: String,
     pub config: NotifierConfig,
+}
+
+impl NoticeJob {
+    fn key(&self) -> (String, String) {
+        (self.decision.clone(), self.notifier.clone())
+    }
 }
 
 /// how long after `fails` failed runs the next one waits, in ms
@@ -107,47 +125,64 @@ fn retry_wait(fails: i64) -> i64 {
 }
 
 impl Core {
-    /// the runs due at `now`, each counted in flight: an open decision older than the notifier's `after_s`, not notified through it, that
-    /// failed fewer than [`TRIES`] times and not within the backoff, at most [`RUNNING_MAX`] runs in flight
+    /// the runs due at `now`, each counted in flight: an open decision older than the notifier's `after_s`, not notified through it and
+    /// not within the backoff of its last failed run. Every notifier is read before any run is counted; runs are taken a notifier at a
+    /// time, at most [`RUNNING_PER_NOTIFIER`] for one and [`RUNNING_MAX`] in all
     pub async fn notices_due(&mut self, now: i64) -> Result<Vec<NoticeJob>, RpcError> {
-        let mut jobs = Vec::new();
+        let mut due = Vec::new();
         for (notifier, config) in self.notifiers.configs() {
-            let rows = self.store.all(&format!("SELECT m.id, n.tried_at, n.fails FROM messages m LEFT JOIN decision_notices n ON n.message_id = m.id AND n.notifier = ? WHERE {NOTIFIABLE} AND m.created_at <= ? AND n.notified_at IS NULL AND COALESCE(n.fails, 0) < ? ORDER BY m.id"), &[
-                SqlValue::Text(notifier.clone()), SqlValue::Int(now), SqlValue::Int(now - config.after_s as i64 * 1000), SqlValue::Int(TRIES),
+            let rows = self.store.all(&format!("SELECT m.id, n.tried_at, n.fails FROM messages m LEFT JOIN decision_notices n ON n.message_id = m.id AND n.notifier = ? WHERE {NOTIFIABLE} AND m.created_at <= ? AND n.notified_at IS NULL ORDER BY m.id"), &[
+                SqlValue::Text(notifier.clone()), SqlValue::Int(now), SqlValue::Int(now - config.after_s as i64 * 1000),
             ]).await?;
-            for row in rows {
-                let Some(decision) = text(&row, "id") else {
-                    continue;
-                };
-                let fails = integer(&row, "fails").unwrap_or(0);
-                let waited = integer(&row, "tried_at").is_none_or(|t| now - t >= retry_wait(fails));
-                if waited
-                    && self.notifiers.running.len() < RUNNING_MAX
-                    && self
-                        .notifiers
-                        .running
-                        .insert((decision.to_owned(), notifier.clone()))
+            let jobs: Vec<NoticeJob> = rows
+                .iter()
+                .filter(|row| {
+                    let fails = integer(row, "fails").unwrap_or(0);
+                    integer(row, "tried_at").is_none_or(|t| now - t >= retry_wait(fails))
+                })
+                .filter_map(|row| text(row, "id"))
+                .map(|decision| NoticeJob {
+                    decision: decision.to_owned(),
+                    notifier: notifier.clone(),
+                    config: config.clone(),
+                })
+                .collect();
+            due.push(jobs);
+        }
+        let notifiers = &mut self.notifiers;
+        let mut taken = Vec::new();
+        for round in 0..due.iter().map(Vec::len).max().unwrap_or(0) {
+            for job in due.iter().filter_map(|jobs| jobs.get(round)) {
+                let theirs = notifiers
+                    .running
+                    .iter()
+                    .filter(|(_, n)| *n == job.notifier)
+                    .count();
+                if notifiers.running.len() < RUNNING_MAX
+                    && theirs < RUNNING_PER_NOTIFIER
+                    && !notifiers.unrecorded.contains(&job.key())
+                    && notifiers.running.insert(job.key())
                 {
-                    jobs.push(NoticeJob {
-                        decision: decision.to_owned(),
-                        notifier: notifier.clone(),
-                        config: config.clone(),
-                    });
+                    taken.push(job.clone());
                 }
             }
         }
-        Ok(jobs)
+        Ok(taken)
     }
 
-    /// what the run hands its notifier, when its decision is still open and not notified through it
+    /// what the run hands its notifier, when at `now` its decision is still open, unexpired, old enough under the notifier's
+    /// `after_s` and not notified through it, and the notifier is configured as it was when the job was picked
     pub async fn notice_event(
         &self,
         job: &NoticeJob,
         now: i64,
         machine: &str,
     ) -> Result<Option<Value>, RpcError> {
-        let Some(row) = self.store.all(&format!("SELECT m.* FROM messages m WHERE m.id = ? AND {NOTIFIABLE} AND NOT EXISTS (SELECT 1 FROM decision_notices n WHERE n.message_id = m.id AND n.notifier = ? AND n.notified_at IS NOT NULL)"), &[
-            SqlValue::Text(job.decision.clone()), SqlValue::Int(now), SqlValue::Text(job.notifier.clone()),
+        if self.notifiers.configs().get(&job.notifier) != Some(&job.config) {
+            return Ok(None);
+        }
+        let Some(row) = self.store.all(&format!("SELECT m.* FROM messages m WHERE m.id = ? AND {NOTIFIABLE} AND m.created_at <= ? AND NOT EXISTS (SELECT 1 FROM decision_notices n WHERE n.message_id = m.id AND n.notifier = ? AND n.notified_at IS NOT NULL)"), &[
+            SqlValue::Text(job.decision.clone()), SqlValue::Int(now), SqlValue::Int(now - job.config.after_s as i64 * 1000), SqlValue::Text(job.notifier.clone()),
         ]).await?.into_iter().next() else {
             return Ok(None);
         };
@@ -169,71 +204,70 @@ impl Core {
         })))
     }
 
-    /// ends a run: a success marks the decision notified through the notifier, a failure counts toward its backoff. Audited
-    /// `notify {notifier, decision, ok, code?, ms, error?}`, never the decision's text
+    /// ends a run at `now`, in one transaction: a success marks the decision notified through the notifier, a failure counts toward its
+    /// backoff, and the run is audited `notify {notifier, decision, ok, code?, ms, error?}` with the error as the broker words it, never
+    /// the command's output nor the decision's text. A run that cannot be recorded is not run again by this process
     pub async fn notice_result(
         &mut self,
         job: &NoticeJob,
-        outcome: Option<WakeOutcome>,
+        outcome: &WakeOutcome,
         now: i64,
     ) -> Result<(), RpcError> {
-        self.notifiers
-            .running
-            .remove(&(job.decision.clone(), job.notifier.clone()));
-        let Some(outcome) = outcome else {
-            return Ok(());
-        };
-        let ok = outcome.ok;
-        let mut detail = json!({"notifier": job.notifier, "decision": job.decision, "ok": ok});
-        if let Some(code) = outcome.code {
-            detail["code"] = json!(code);
+        self.notifiers.running.remove(&job.key());
+        let this = &*self;
+        let recorded = crate::store::transaction(this.store.clone(), async {
+            let query = if outcome.ok {
+                "INSERT INTO decision_notices (message_id, notifier, notified_at, tried_at, fails) VALUES (?, ?, ?, ?, 0) ON CONFLICT (message_id, notifier) DO UPDATE SET notified_at = excluded.notified_at, tried_at = excluded.tried_at"
+            } else {
+                "INSERT INTO decision_notices (message_id, notifier, notified_at, tried_at, fails) VALUES (?, ?, NULL, ?, 1) ON CONFLICT (message_id, notifier) DO UPDATE SET tried_at = excluded.tried_at, fails = decision_notices.fails + 1"
+            };
+            let mut args = vec![
+                SqlValue::Text(job.decision.clone()),
+                SqlValue::Text(job.notifier.clone()),
+                SqlValue::Int(now),
+            ];
+            if outcome.ok {
+                args.push(SqlValue::Int(now));
+            }
+            this.store.all(query, &args).await?;
+            let mut detail =
+                json!({"notifier": job.notifier, "decision": job.decision, "ok": outcome.ok});
+            if let Some(code) = outcome.code {
+                detail["code"] = json!(code);
+            }
+            detail["ms"] = json!(outcome.ms.max(0));
+            if let Some(error) = &outcome.error {
+                detail["error"] = json!(error);
+            }
+            this.audit("notify", None, Some(&job.decision), detail)
+                .await
+        })
+        .await;
+        if recorded.is_err() {
+            self.notifiers.unrecorded.insert(job.key());
         }
-        detail["ms"] = json!(outcome.ms.max(0));
-        if let Some(error) = outcome
-            .error
-            .as_deref()
-            .map(audit_error)
-            .filter(|e| !e.is_empty())
-        {
-            detail["error"] = json!(error);
-        }
-        self.audit("notify", None, Some(&job.decision), detail)
-            .await?;
-        let query = if ok {
-            "INSERT INTO decision_notices (message_id, notifier, notified_at, tried_at, fails) VALUES (?, ?, ?, ?, 0) ON CONFLICT (message_id, notifier) DO UPDATE SET notified_at = excluded.notified_at, tried_at = excluded.tried_at"
-        } else {
-            "INSERT INTO decision_notices (message_id, notifier, notified_at, tried_at, fails) VALUES (?, ?, NULL, ?, 1) ON CONFLICT (message_id, notifier) DO UPDATE SET tried_at = excluded.tried_at, fails = decision_notices.fails + 1"
-        };
-        let mut args = vec![
-            SqlValue::Text(job.decision.clone()),
-            SqlValue::Text(job.notifier.clone()),
-            SqlValue::Int(now),
-        ];
-        if ok {
-            args.push(SqlValue::Int(now));
-        }
-        self.store.all(query, &args).await?;
-        Ok(())
+        recorded
     }
 }
 
-/// the child environment: the broker's own without any SCP_ variable, then the relay directory
-fn child_env(dir: &str) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(key, _)| !key.starts_with("SCP_"))
+/// the child environment: the broker's own (`vars`) without its SCP_ variables but [`KEPT`], then the relay directory
+fn child_env(vars: impl Iterator<Item = (String, String)>, dir: &str) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = vars
+        .filter(|(key, _)| !key.starts_with("SCP_") || KEPT.contains(&key.as_str()))
         .collect();
     env.push(("SCP_DIR".into(), dir.into()));
     env
 }
 
-/// starts the runs due at `now` off the core, which each takes only to check its decision is still open and to record its result
-pub async fn pass(core: &SharedCore, now: i64) -> Vec<tokio::task::JoinHandle<()>> {
+/// starts the runs due now off the core, which each takes only to check its decision and start its command, then to record its
+/// result. The pass and its runs read the clock `skew` ms ahead: 0 but in tests
+pub async fn pass(core: &SharedCore, skew: i64) -> Vec<tokio::task::JoinHandle<()>> {
     let jobs = {
         let mut guard = core.lock().await;
         if guard.state.closing {
             return Vec::new();
         }
-        match guard.notices_due(now).await {
+        match guard.notices_due(now_ms() + skew).await {
             Ok(jobs) => jobs,
             Err(error) => {
                 tracing::error!(%error, "the notifier pass failed");
@@ -242,40 +276,54 @@ pub async fn pass(core: &SharedCore, now: i64) -> Vec<tokio::task::JoinHandle<()
         }
     };
     jobs.into_iter()
-        .map(|job| tokio::spawn(run(core.clone(), job, now)))
+        .map(|job| tokio::spawn(run(core.clone(), job, skew)))
         .collect()
 }
 
-/// one run: the decision checked open again, the notifier run off the core, its result recorded
-pub async fn run(core: SharedCore, job: NoticeJob, now: i64) {
-    let ready = {
-        let guard = core.lock().await;
+/// one run: under the core, the decision and the notifier checked at the current time and the command started; then, off it, the
+/// command fed and waited for; then its result recorded
+pub async fn run(core: SharedCore, job: NoticeJob, skew: i64) {
+    let started = {
+        let mut guard = core.lock().await;
         let event = if guard.state.closing {
             Ok(None)
         } else {
-            guard.notice_event(&job, now, &short_hostname()).await
+            guard
+                .notice_event(&job, now_ms() + skew, &short_hostname())
+                .await
         };
-        event.map(|event| event.map(|e| (e, guard.paths.dir.to_string_lossy().into_owned())))
-    };
-    let outcome = match ready {
-        Ok(Some((event, dir))) => {
-            let started = now_ms();
-            let result = exec(&job.config.hook, format!("{event}\n"), child_env(&dir)).await;
-            Some(WakeOutcome {
-                ok: result.ok,
-                code: result.code,
-                error: result.error,
-                ms: now_ms() - started,
-                ..WakeOutcome::default()
-            })
-        }
-        Ok(None) => None,
-        Err(error) => {
-            tracing::error!(%error, "a notifier did not start");
-            None
+        match event {
+            Ok(Some(event)) => {
+                let env = child_env(std::env::vars(), &guard.paths.dir.to_string_lossy());
+                Some((now_ms(), event, spawn(&job.config.hook, env)))
+            }
+            Ok(None) => {
+                guard.notifiers.running.remove(&job.key());
+                None
+            }
+            Err(error) => {
+                tracing::error!(%error, "a notifier did not start");
+                guard.notifiers.running.remove(&job.key());
+                None
+            }
         }
     };
-    if let Err(error) = core.lock().await.notice_result(&job, outcome, now).await {
+    let Some((started, event, child)) = started else {
+        return;
+    };
+    let result: RunResult = match child {
+        Ok(child) => finish(child, format!("{event}\n"), job.config.hook.timeout_s).await,
+        Err(failed) => failed,
+    };
+    let outcome = WakeOutcome {
+        ok: result.ok,
+        code: result.code,
+        error: result.reason,
+        ms: now_ms() - started,
+        ..WakeOutcome::default()
+    };
+    let mut guard = core.lock().await;
+    if let Err(error) = guard.notice_result(&job, &outcome, now_ms() + skew).await {
         tracing::error!(%error, "a notifier result was not recorded");
     }
 }
@@ -300,9 +348,10 @@ mod tests {
                 after_s: 300
             }
         );
-        let set = parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 60, "timeout_s": 5}}))
-            .unwrap();
-        assert_eq!((set["t"].after_s, set["t"].hook.timeout_s), (60, 5));
+        let set =
+            parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 60, "timeout_s": 300}}))
+                .unwrap();
+        assert_eq!((set["t"].after_s, set["t"].hook.timeout_s), (60, 300));
         assert_eq!(
             parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 86400}})).unwrap()["t"]
                 .after_s,
@@ -321,7 +370,7 @@ mod tests {
             json!({"t": {"command": ["a"], "after_s": 90.5}}),
             json!({"t": {"command": ["a"], "after_s": "300"}}),
             json!({"t": {"command": ["a"], "timeout_s": 0}}),
-            json!({"t": {"command": ["a"], "timeout_s": 3601}}),
+            json!({"t": {"command": ["a"], "timeout_s": 301}}),
         ] {
             assert!(parse_notifiers(&bad).is_err(), "{bad}");
         }
@@ -329,6 +378,23 @@ mod tests {
             parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 10}})).unwrap_err(),
             "notifier t: after_s is a whole number of seconds from 60 to 86400"
         );
+    }
+
+    #[test]
+    fn the_frozen_fixtures_read_as_their_names_say() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/spec/schema/cli/fixtures/notifiers");
+        let mut read = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let parsed = serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap())
+                .map_err(|e| e.to_string())
+                .and_then(|value| parse_notifiers(&value));
+            assert_eq!(parsed.is_err(), name.starts_with("invalid-"), "{name}");
+            read += 1;
+        }
+        assert!(read > 1);
     }
 
     #[test]
@@ -347,17 +413,42 @@ mod tests {
     }
 
     #[test]
-    fn retries_back_off_from_a_minute_to_fifteen() {
-        let waits: Vec<i64> = (1..=6).map(|f| retry_wait(f) / 1000).collect();
-        assert_eq!(waits, [60, 120, 240, 480, 900, 900]);
+    fn retries_back_off_from_a_minute_to_fifteen_and_stay_there() {
+        let waits: Vec<i64> = (1..=12).map(|f| retry_wait(f) / 1000).collect();
+        assert_eq!(
+            waits,
+            [60, 120, 240, 480, 900, 900, 900, 900, 900, 900, 900, 900]
+        );
+        assert_eq!(retry_wait(i64::MAX) / 1000, 900);
     }
 
     #[test]
-    fn child_env_keeps_no_scp_variable_but_the_relay_directory() {
-        let env = child_env("/relay");
-        assert!(
-            env.iter()
-                .all(|(k, _)| !k.starts_with("SCP_") || k == "SCP_DIR")
+    fn child_env_keeps_only_the_scp_variables_that_reach_the_native_swarm() {
+        let broker = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/u"),
+            ("SCP_DIR", "/elsewhere"),
+            ("SCP_NATIVE", "1"),
+            ("SCP_SWARM_BIN", "/opt/swarm"),
+            ("SCP_CLI_ARGV", "[\"node\",\"/cli.js\"]"),
+            ("SCP_TELEGRAM_BOT_TOKEN", "1:secret"),
+            ("SCP_TELEGRAM_API_URL", "http://127.0.0.1:9"),
+            ("SCP_TOKEN", "t"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let mut env = child_env(broker.into_iter(), "/relay");
+        env.sort();
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "HOME",
+                "PATH",
+                "SCP_CLI_ARGV",
+                "SCP_DIR",
+                "SCP_NATIVE",
+                "SCP_SWARM_BIN"
+            ]
         );
         assert!(env.contains(&("SCP_DIR".into(), "/relay".into())));
     }

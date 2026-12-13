@@ -54,14 +54,18 @@ pub fn parse_wakers(value: &Value) -> Result<WakerConfigs, String> {
             .ok_or_else(|| format!("waker {provider} is not an object"))?;
         out.insert(
             provider.clone(),
-            hook_command(entry, &format!("waker {provider}"))?,
+            hook_command(entry, &format!("waker {provider}"), TIMEOUT_MAX_S)?,
         );
     }
     Ok(out)
 }
 
-/// an entry's `command` (a nonempty array of nonempty strings) and `timeout_s` (whole seconds, 1 to 3600, default 60)
-pub(crate) fn hook_command(entry: &Map<String, Value>, what: &str) -> Result<WakerConfig, String> {
+/// an entry's `command` (a nonempty array of nonempty strings) and `timeout_s` (whole seconds from 1, default 60)
+pub(crate) fn hook_command(
+    entry: &Map<String, Value>,
+    what: &str,
+    timeout_max_s: u64,
+) -> Result<WakerConfig, String> {
     let command = entry
         .get("command")
         .and_then(Value::as_array)
@@ -72,7 +76,7 @@ pub(crate) fn hook_command(entry: &Map<String, Value>, what: &str) -> Result<Wak
                 .collect::<Option<Vec<_>>>()
         })
         .ok_or_else(|| format!("{what}: command is a nonempty array of strings"))?;
-    let timeout_s = whole_seconds(entry, "timeout_s", TIMEOUT_DEFAULT_S, 1, TIMEOUT_MAX_S)
+    let timeout_s = whole_seconds(entry, "timeout_s", TIMEOUT_DEFAULT_S, 1, timeout_max_s)
         .map_err(|e| format!("{what}: {e}"))?;
     Ok(WakerConfig { command, timeout_s })
 }
@@ -275,7 +279,19 @@ pub(crate) struct RunResult {
     pub(crate) ok: bool,
     pub(crate) code: Option<i32>,
     pub(crate) error: Option<String>,
+    /// the error as the broker words it, without anything the command printed
+    pub(crate) reason: Option<String>,
     stdout: String,
+}
+
+impl RunResult {
+    fn failed(error: String, reason: String) -> Self {
+        Self {
+            error: Some(error),
+            reason: Some(reason),
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) fn broker_wake(row: &Row) -> bool {
@@ -392,6 +408,17 @@ pub(crate) async fn exec(
     input: String,
     env: Vec<(String, String)>,
 ) -> RunResult {
+    match spawn(config, env) {
+        Ok(child) => finish(child, input, config.timeout_s).await,
+        Err(failed) => failed,
+    }
+}
+
+/// starts the command from its argv, never a shell, in a process group of its own, with `env` alone
+pub(crate) fn spawn(
+    config: &WakerConfig,
+    env: Vec<(String, String)>,
+) -> Result<tokio::process::Child, RunResult> {
     let mut command = tokio::process::Command::new(&config.command[0]);
     command
         .args(&config.command[1..])
@@ -402,15 +429,17 @@ pub(crate) async fn exec(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return RunResult {
-                error: Some(error.to_string()),
-                ..RunResult::default()
-            };
-        }
-    };
+    command
+        .spawn()
+        .map_err(|error| RunResult::failed(error.to_string(), format!("could not start: {error}")))
+}
+
+/// feeds `input` to a started command and waits for it, killing its process group after `timeout_s`
+pub(crate) async fn finish(
+    mut child: tokio::process::Child,
+    input: String,
+    timeout_s: u64,
+) -> RunResult {
     let mut group = Group(child.id().map(|pid| pid as i32));
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -440,27 +469,22 @@ pub(crate) async fn exec(
         );
         (out, err, status)
     };
-    let finished = tokio::time::timeout(Duration::from_secs(config.timeout_s), run).await;
+    let finished = tokio::time::timeout(Duration::from_secs(timeout_s), run).await;
     let Ok((out, err, status)) = finished else {
         drop(group);
         let _ = child.wait().await;
-        return RunResult {
-            error: Some(format!("timed out after {} s", config.timeout_s)),
-            ..RunResult::default()
-        };
+        let timed_out = format!("timed out after {timeout_s} s");
+        return RunResult::failed(timed_out.clone(), timed_out);
     };
     group.0 = None;
     let stdout = String::from_utf8_lossy(&out).into_owned();
     match status {
-        Err(error) => RunResult {
-            error: Some(error.to_string()),
-            ..RunResult::default()
-        },
+        Err(error) => RunResult::failed(error.to_string(), format!("could not wait: {error}")),
         Ok(status) if status.success() => RunResult {
             ok: true,
             code: Some(0),
-            error: None,
             stdout,
+            ..RunResult::default()
         },
         Ok(status) => {
             let stderr = String::from_utf8_lossy(&err);
@@ -476,10 +500,11 @@ pub(crate) async fn exec(
                 ok: false,
                 code: status.code(),
                 error: Some(if last.is_empty() {
-                    what
+                    what.clone()
                 } else {
                     format!("{what}: {last}")
                 }),
+                reason: Some(what),
                 stdout,
             }
         }

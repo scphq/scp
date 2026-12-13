@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::core::{Core, SharedCore, now_ms};
+use crate::core::{Core, SharedCore};
 use crate::hooks::{HookCalls, HookHandler};
 use crate::paths::{BrokerLock, Paths};
 use crate::proto::{Limits, RpcError};
@@ -309,7 +309,7 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
                         Err(error) => tracing::error!(%error, "wake pass failed"),
                     }
                 }
-                crate::notify::pass(&core, now_ms()).await;
+                crate::notify::pass(&core, 0).await;
             },
             _ = judge.tick() => {
                 if let Err(error) = core.lock().await.judge_sweep().await {
