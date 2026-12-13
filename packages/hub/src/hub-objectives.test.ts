@@ -319,6 +319,18 @@ test("a retried ask through the hub returns its first result and sends once", as
   expect(laptop.pushes("deliver").filter((d) => d.message.body?.text?.includes("A or B?")).length).toBe(1)
 })
 
+test("objectives alone keep the retention alarm running to expire asks", async () => {
+  const { hub, member, call, clock, db } = setup()
+  await call(member("ana", "owner"), "obj_space_create", { slug: "scp", key: "SCP" })
+  db.run(`INSERT INTO obj_asks (message, item, comment, asker, target, created_at, expires_at)
+          VALUES ('expired', 'item', 'comment', 'mb_ana', 'agent', 0, 1)`)
+  expect(hub.nextAlarm()).toBe(clock.now + 86_400_000)
+  clock.now += 86_400_000
+  expect(await hub.alarm(async () => true)).toBe(clock.now + 86_400_000)
+  expect(db.query("SELECT message FROM obj_asks").all()).toEqual([])
+  expect(hub.purgeDue()).toBe(false)
+})
+
 test("an account that keeps objectives is never purged as idle", async () => {
   const { hub, member, call, clock } = setup()
   await hub.alarm(async () => true)
