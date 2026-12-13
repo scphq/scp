@@ -90,6 +90,15 @@
         },
         {
           "$ref": "#/$defs/ObjChatNotification"
+        },
+        {
+          "$ref": "#/$defs/StartedNotification"
+        },
+        {
+          "$ref": "#/$defs/PromptNotification"
+        },
+        {
+          "$ref": "#/$defs/PromptEndNotification"
         }
       ]
     },
@@ -349,6 +358,118 @@
           },
           "required": [
             "ends"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "StartedNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "started"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "address": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "address"
+              ],
+              "additionalProperties": false
+            },
+            "approvals": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "endpoint",
+            "approvals"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "PromptNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "prompt"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "prompt": {
+              "$ref": "types.schema.json#/$defs/PromptView"
+            }
+          },
+          "required": [
+            "prompt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "PromptEndNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "prompt_end"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "reason": {
+              "enum": [
+                "answered",
+                "withdrawn",
+                "expired"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "reason"
           ],
           "additionalProperties": false
         }

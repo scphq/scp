@@ -65,6 +65,7 @@
     "peers",
     "policy",
     "policy_check",
+    "prompt_answer",
     "prompted",
     "publish",
     "receipts",

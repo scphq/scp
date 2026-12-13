@@ -80,6 +80,9 @@
         },
         "cwd": {
           "type": "string"
+        },
+        "operator": {
+          "const": true
         }
       },
       "required": [

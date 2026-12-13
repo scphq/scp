@@ -4420,6 +4420,63 @@
         "field"
       ],
       "additionalProperties": false
+    },
+    "PromptView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^prm_[0-9a-f]{16}$"
+        },
+        "endpoint": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "address": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "address"
+          ],
+          "additionalProperties": false
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "ends_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "tool_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "tool_input": {
+          "type": "object"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "permission_mode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "endpoint",
+        "created_at",
+        "ends_at",
+        "tool_name",
+        "tool_input"
+      ],
+      "additionalProperties": false
     }
   }
 }

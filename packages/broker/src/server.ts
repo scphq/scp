@@ -1446,6 +1446,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (s.data.endpoint || s.data.observer) throw new RelayError("invalid_params", "hello was already called on this connection")
       s.data.legacy = !(Array.isArray(params.capabilities) && params.capabilities.includes(LOCAL_ADDRESSES))
       if (params.protocol !== PROTOCOL) throw new RelayError("invalid_params", `this broker speaks ${PROTOCOL}`)
+      // operators and permission prompts (SPEC 6.13, 8.11) are served by the native broker only; this one never lists `approvals`
+      if (params.operator !== undefined) throw new RelayError("invalid_params", "this broker serves no operators")
       if (params.transient === true) {
         if (params.human === true || params.observe === true || params.resume !== undefined) {
           throw new RelayError("invalid_params", "a hook connection claims an agent endpoint: transient does not go with human, observe or resume")
