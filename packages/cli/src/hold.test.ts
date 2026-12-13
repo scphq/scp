@@ -50,6 +50,8 @@ describe("a held worker's resume", () => {
     expect(resumed[5]).toBe("--allow")
     expect(resumeBase(["grok", "-p", "hi", "--always-approve"], "sess-1")).toEqual(["grok", "--always-approve", "--resume", "sess-1", "-p"])
     expect(resumeBase(["grok", "-c"], "sess-1")).toBeUndefined()
+    expect(resumeBase(["kimi", "--agent", "rev", "-p", "hi", "--auto"], "session_1")).toEqual(["kimi", "--auto", "-S", "session_1", "-p"])
+    expect(resumeBase(["kimi", "--auto"], "session_1")).toBeUndefined()
   })
 
   test("muse exec resumes as exec --session-id <id>, without the first prompt's file, images and worktree; not without a session log", () => {
@@ -93,6 +95,9 @@ describe("a held worker's resume", () => {
     expect(firstRun(["codex", "exec", "go"], uuid)).toEqual({ command: ["codex", "exec", "go"] })
     expect(resumeSession(["agy", "-p", "hi", "--conversation", "c-9"], undefined)).toBe("c-9")
     expect(resumeSession(["agy", "-p", "hi", "--conversation", "c-9"], "c-hook")).toBe("c-hook")
+    expect(resumeSession(["kimi", "-p", "hi", "-S", "session_9"], undefined)).toBe("session_9")
+    expect(resumeSession(["kimi", "-p", "hi"], "session_hook")).toBe("session_hook")
+    expect(firstRun(["kimi", "-p", "hi"], uuid)).toEqual({ command: ["kimi", "-p", "hi"] })
     expect(resumeSession(["codex", "exec", "go"], null)).toBeUndefined()
   })
 

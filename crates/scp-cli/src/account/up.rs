@@ -41,6 +41,10 @@ fn wake_launch() -> [(&'static str, String); 7] {
             format!("{CLI_NAME} grok --name <name>       headless: each message resumes its session"),
         ),
         (
+            "kimi",
+            format!("{CLI_NAME} kimi --name <name>       headless: each message resumes its session"),
+        ),
+        (
             "t3code",
             format!("{CLI_NAME} t3code --thread <id>    T3 Code: messages start or steer the thread's turns"),
         ),

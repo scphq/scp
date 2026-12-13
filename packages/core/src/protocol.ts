@@ -285,6 +285,7 @@ export type Wake =
   | "claude-inbox"
   | "agy-resume"
   | "grok-resume"
+  | "kimi-resume"
   | "muse-serve"
   | "t3code"
   | "spawn-resume"
@@ -299,6 +300,7 @@ export const WAKES: readonly Wake[] = [
   "claude-inbox",
   "agy-resume",
   "grok-resume",
+  "kimi-resume",
   "muse-serve",
   "t3code",
   "spawn-resume",

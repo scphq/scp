@@ -628,15 +628,23 @@ const NUDGE = `${CLI_NAME} (optional): a title and a one-line now (relay_set_tit
 /** the conversation ids `swarm agy` resumes: no leading dash, so one never reads as a flag */
 export const AGY_CONVERSATION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 
-/** under `swarm agy`: records the first root conversation a hook reports, which the launcher resumes; a subagent's never counts */
-export function recordAgyConversation(payload: Json, env: Env, allowWrite?: (path: string) => boolean): void {
-  const file = env.SCP_AGY_CONVERSATION_FILE
-  if (!file || (allowWrite && !allowWrite(file)) || field(payload, "parentConversationId", "parent_conversation_id") !== undefined) return
-  const id = asString(field(payload, "conversationId", "conversation_id")) ?? env.ANTIGRAVITY_CONVERSATION_ID
-  if (!id || !AGY_CONVERSATION.test(id)) return
+/** `id` in `file` unless the file exists: the first conversation reported is the one a launcher resumes */
+function recordFirst(file: string | undefined, id: string | undefined, allowWrite?: (path: string) => boolean): void {
+  if (!file || (allowWrite && !allowWrite(file)) || !id || !AGY_CONVERSATION.test(id)) return
   try {
     writeFileSync(file, id, { flag: "wx", mode: 0o600 })
   } catch {}
+}
+
+/** under `swarm agy`: records the first root conversation a hook reports, which the launcher resumes; a subagent's never counts */
+export function recordAgyConversation(payload: Json, env: Env, allowWrite?: (path: string) => boolean): void {
+  if (field(payload, "parentConversationId", "parent_conversation_id") !== undefined) return
+  recordFirst(env.SCP_AGY_CONVERSATION_FILE, asString(field(payload, "conversationId", "conversation_id")) ?? env.ANTIGRAVITY_CONVERSATION_ID, allowWrite)
+}
+
+/** under `swarm kimi` or a spawn: records the first session a hook reports, which is the one to resume */
+export function recordKimiSession(payload: Json, env: Env, allowWrite?: (path: string) => boolean): void {
+  recordFirst(env.SCP_KIMI_SESSION_FILE, asString(payload.session_id), allowWrite)
 }
 
 /** a hook's deadline, from process start: the harnesses kill a hook 5 s after spawning it, the runtime's cold start included */
@@ -708,6 +716,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     payload = {}
   }
   if (harnessArg === "agy") recordAgyConversation(payload, options.env, options.allowWrite)
+  if (harnessArg === "kimi") recordKimiSession(payload, options.env, options.allowWrite)
   if (Number.isFinite(wakeS) && wakeS > 0) return wakeHook(harnessArg, payload, wakeS, options)
   const event = mapHookPayload(payload, eventArg)
   if (!event || options.env.SCP_TRANSPORT === "cloud") return

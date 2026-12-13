@@ -1110,8 +1110,9 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
   const idleS = spawnIdle(values, runner !== undefined, await spawnIdleDefault())
   const harness = idleS > 0 ? resumable(command) : undefined
   const signals = harness ? watchSignals() : undefined
-  const agyDir = harness === "agy" ? mkdtempSync(join(privateDir(join(relayDir(env), "agy")), "spawn-")) : undefined
-  if (agyDir) env.SCP_AGY_CONVERSATION_FILE = join(agyDir, "conversation")
+  const reported = harness === "agy" ? "SCP_AGY_CONVERSATION_FILE" : harness === "kimi" ? "SCP_KIMI_SESSION_FILE" : undefined
+  const agyDir = reported ? mkdtempSync(join(privateDir(join(relayDir(env), harness!)), "spawn-")) : undefined
+  if (agyDir) env[reported!] = join(agyDir, "conversation")
   try {
     const opening = harness ? firstRun(command) : { command }
     const first = steerArgv(opening.command, steer)
@@ -1145,8 +1146,8 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
       harness && worker?.joined && !signals?.caught()
         ? resumeSession(
             command,
-            harness === "agy"
-              ? readConversation(env.SCP_AGY_CONVERSATION_FILE)
+            reported
+              ? readConversation(env[reported])
               : harness === "grok" || harness === "muse"
                 ? opening.session
                 : (worker.session ?? codexThread(run)),
@@ -1268,7 +1269,7 @@ export function durableCheck(values: Values, command: string[], cwd: string, idl
   const base = harness ? resumeBase(command, "0".repeat(64)) : undefined
   if (!harness || !base)
     throw new RelayUsage(
-      "--durable resumes a headless session: codex exec (not --ephemeral), agy -p or grok -p with its prompt in the command, or muse exec with a session log",
+      "--durable resumes a headless session: codex exec (not --ephemeral), agy -p, grok -p or kimi -p with its prompt in the command, or muse exec with a session log",
     )
   const problem = refProblem(durableRef(harness, "0".repeat(64), resolve(cwd), base, SPAWN_IDLE_S, `local/${"x".repeat(63)}`, process.env))
   if (problem) throw new RelayUsage(`--durable cannot keep this worker: ${problem}`)
