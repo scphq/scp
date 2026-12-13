@@ -53,6 +53,11 @@ tokio::task_local! {
     static STOP: (Arc<Pause>, Cell<bool>);
     static STRICT: ();
     static GATED_WRITE: ();
+    static GATE_CASE: String;
+}
+
+fn gate_case() -> String {
+    GATE_CASE.try_with(Clone::clone).unwrap_or_default()
 }
 
 impl Pause {
@@ -71,7 +76,7 @@ impl Pause {
     async fn wait(&self, barrier: &Barrier) {
         timeout(Duration::from_secs(20), barrier.wait())
             .await
-            .unwrap_or_else(|_| panic!("timed out at {:?}", self.point));
+            .unwrap_or_else(|_| panic!("timed out at {:?} {}", self.point, gate_case()));
     }
 
     async fn hit(point: Point) -> bool {
@@ -105,6 +110,7 @@ struct Counts {
     attempts: AtomicUsize,
     acquired: AtomicUsize,
     links: AtomicUsize,
+    items: AtomicUsize,
     members: AtomicUsize,
     pages: Mutex<Vec<usize>>,
 }
@@ -124,16 +130,16 @@ impl ObjSql for Probe {
 
     async fn all(&self, query: &str, params: &[SqlValue]) -> Res<Vec<Row>> {
         if STRICT.try_with(|_| ()).is_ok() {
-            assert_eq!(self.in_transaction(), Some(true));
-            assert_eq!(self.in_write_transaction(), Some(false));
-            assert!(query.trim_start().starts_with("SELECT"), "{query}");
+            assert_eq!(self.in_transaction(), Some(true), "{} {query}", gate_case());
+            assert_eq!(self.in_write_transaction(), Some(false), "{} {query}", gate_case());
+            assert!(query.trim_start().starts_with("SELECT"), "{} {query}", gate_case());
         }
         if GATED_WRITE.try_with(|_| ()).is_ok() {
-            assert_eq!(self.in_write_transaction(), Some(true), "{query}");
+            assert_eq!(self.in_write_transaction(), Some(true), "{} {query}", gate_case());
         }
         let rows = self.inner.all(query, params).await?;
         if query.starts_with("UPDATE obj_spaces SET checked_on") {
-            assert_eq!(self.in_write_transaction(), Some(true));
+            assert_eq!(self.in_write_transaction(), Some(true), "{} {query}", gate_case());
             self.counts.upkeep.fetch_add(1, SeqCst);
         }
         if query.starts_with("SELECT r.*, p.latest_id FROM obj_reviews") {
@@ -143,6 +149,9 @@ impl ObjSql for Probe {
         if query.starts_with("SELECT item, url, kind, meta FROM obj_links") {
             self.counts.links.fetch_add(1, SeqCst);
         }
+        if query == "SELECT * FROM obj_items WHERE id = ?" {
+            self.counts.items.fetch_add(1, SeqCst);
+        }
         if query.starts_with("SELECT principal, role, tree FROM obj_members") {
             self.counts.members.fetch_add(1, SeqCst);
         }
@@ -151,7 +160,7 @@ impl ObjSql for Probe {
         }
         if self.in_write_transaction() == Some(false) && Pause::hit(Point::FirstRead).await {
             // Include private evidence such as contributors, absent from the returned pins.
-            assert_eq!(self.inner.all(query, params).await?, rows, "{query}");
+            assert_eq!(self.inner.all(query, params).await?, rows, "{} {query}", gate_case());
         }
         Ok(rows)
     }
@@ -160,7 +169,7 @@ impl ObjSql for Probe {
         self.counts.attempts.fetch_add(1, SeqCst);
         let result = self.inner.transaction(Box::pin(async move {
             self.counts.acquired.fetch_add(1, SeqCst);
-            assert_eq!(self.in_write_transaction(), Some(true));
+            assert_eq!(self.in_write_transaction(), Some(true), "{}", gate_case());
             if self.check_isolation.load(SeqCst) {
                 let rows = self.inner.all(
                     "SELECT current_setting('default_transaction_isolation') AS configured,
@@ -359,8 +368,9 @@ fn close(id: &str) -> Value {
 }
 
 fn refused(error: RelayError, reason: &str) {
-    assert_eq!(error.code, ErrorCode::ScopeRefused, "{error:?}");
-    assert_eq!(error.detail.unwrap()["reason"], reason);
+    assert_eq!(error.code, ErrorCode::ScopeRefused, "{} {error:?}", gate_case());
+    let actual = error.detail.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str);
+    assert_eq!(actual, Some(reason), "{} {error:?}", gate_case());
 }
 
 async fn count(w: &World, query: &str) -> i64 {
@@ -531,14 +541,14 @@ async fn e7_two_writers() {
     }).await;
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Gate {
     Request,
     Decide,
     Done,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Change {
     Head,
     Contributor,
@@ -586,7 +596,7 @@ impl Attempt {
 
     // Leave version, latest pointer and round state intact so only the live gate can refuse.
     async fn invalidate(&self, sql: &dyn ObjSql, change: Change) {
-        assert_eq!(sql.in_write_transaction(), Some(true));
+        assert_eq!(sql.in_write_transaction(), Some(true), "{}", gate_case());
         let (statement, value) = match change {
             Change::Head => (
                 "UPDATE obj_links SET meta = ? WHERE item = ? RETURNING item",
@@ -598,7 +608,7 @@ impl Attempt {
             ),
         };
         let rows = sql.all(statement, &[value.to_string().into(), (&self.id).into()]).await.unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 1, "{}", gate_case());
     }
 
     async fn commit_change(&self, home: &Home, change: Change) {
@@ -618,20 +628,26 @@ impl Attempt {
     }
 
     async fn check(&self, home: &Home, change: Change) {
+        let case = gate_case();
         let counts = &home.probe.counts;
+        let items = counts.items.load(SeqCst);
         let members = counts.members.load(SeqCst);
         let links = counts.links.load(SeqCst);
         let before = effects(home).await;
-        refused(self.run(&home.b).await.unwrap_err(), self.reason);
-        assert!(counts.members.load(SeqCst) > members);
-        if change == Change::Head {
-            assert!(counts.links.load(SeqCst) > links);
+        refused(self.run(&home.b).await.expect_err(&case), self.reason);
+        match change {
+            Change::Head => assert!(counts.links.load(SeqCst) > links, "{case}"),
+            Change::Contributor => {
+                assert!(counts.items.load(SeqCst) > items, "{case}");
+                assert!(counts.members.load(SeqCst) > members, "{case}");
+            }
         }
-        assert_eq!(effects(home).await, before);
+        assert_eq!(effects(home).await, before, "{case}");
     }
 }
 
 async fn gate_with_old_reader(home: &Home, concurrent: bool, gate: Gate, change: Change) {
+    let case = gate_case();
     let attempt = Attempt::prepare(home, gate, change).await;
     let w = &home.b;
     let sql = w.obj.sql();
@@ -645,29 +661,29 @@ async fn gate_with_old_reader(home: &Home, concurrent: bool, gate: Gate, change:
             attempt.commit_change(home, change).await;
             attempt.check(home, change).await;
         }).await;
-        assert_eq!(old, before);
-        assert_eq!(counts.passes.load(SeqCst), passes + 1);
-        assert_eq!(counts.reads.load(SeqCst), reads);
+        assert_eq!(old, before, "{case}");
+        assert_eq!(counts.passes.load(SeqCst), passes + 1, "{case}");
+        assert_eq!(counts.reads.load(SeqCst), reads, "{case}");
     } else {
         // A non-strict read can open a writer beside its own older transaction.
         sql.read(Box::pin(async {
-            assert_eq!(history(w, &attempt.id).await, before);
+            assert_eq!(history(w, &attempt.id).await, before, "{case}");
             attempt.commit_change(home, change).await;
-            assert_eq!(history(w, &attempt.id).await, before);
-            assert_eq!(attempt.evidence(sql).await, evidence);
+            assert_eq!(history(w, &attempt.id).await, before, "{case}");
+            assert_eq!(attempt.evidence(sql).await, evidence, "{case}");
             attempt.check(home, change).await;
             Ok(Value::Null)
         })).await.unwrap();
-        assert_eq!(counts.passes.load(SeqCst), passes);
-        assert_eq!(counts.reads.load(SeqCst), reads + 3);
+        assert_eq!(counts.passes.load(SeqCst), passes, "{case}");
+        assert_eq!(counts.reads.load(SeqCst), reads + 3, "{case}");
     }
     let changed = attempt.evidence(sql).await;
-    assert_ne!(changed, evidence);
+    assert_ne!(changed, evidence, "{case}");
     let after = history(w, &attempt.id).await;
-    assert_eq!(before["version"], after["version"]);
-    assert_eq!(before["reviews"], after["reviews"]);
-    assert_eq!(before["latest_id"], after["latest_id"]);
-    assert_eq!(before["material"] != after["material"], change == Change::Head);
+    assert_eq!(before["version"], after["version"], "{case}");
+    assert_eq!(before["reviews"], after["reviews"], "{case}");
+    assert_eq!(before["latest_id"], after["latest_id"], "{case}");
+    assert_eq!(before["material"] != after["material"], change == Change::Head, "{case}");
 }
 
 #[tokio::test]
@@ -677,7 +693,8 @@ async fn write_gate_reads_current_state() {
             let home = Home::new(concurrent).await;
             for gate in [Gate::Request, Gate::Decide, Gate::Done] {
                 for change in [Change::Head, Change::Contributor] {
-                    gate_with_old_reader(&home, concurrent, gate, change).await;
+                    let case = format!("concurrent={concurrent} gate={gate:?} change={change:?}");
+                    GATE_CASE.scope(case, gate_with_old_reader(&home, concurrent, gate, change)).await;
                 }
             }
             home.assert_frames().await;

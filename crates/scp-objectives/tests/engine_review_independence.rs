@@ -1,7 +1,7 @@
 #![cfg(feature = "engine")]
 mod support;
 
-use scp_core::protocol::RelayError;
+use scp_core::protocol::{ErrorCode, RelayError};
 use scp_objectives::{
     engine::{Dialect, Objectives, ReviewPlacement, Row},
     types::{ObjCaller, ObjCallerKind},
@@ -693,15 +693,24 @@ async fn p13_admin() {
 }
 
 #[tokio::test]
-#[ignore = "reviewer_input returns not_found for foreign or unknown reviewers instead of review_ineligible"]
 async fn p14_contact() {
     let f = Fixture::either().await;
-    for id in ["elsewhere/member", "elsewhere/agent", "ep_unknown"] {
-        let err = f.refuse(
-            &human(), "obj_review_request", f.params(id).await, "review_ineligible",
-        ).await;
-        assert_eq!(err.message, "Reviewer is ineligible");
-        assert!(err.retry_after_s.is_none());
+    f.w.change(&[PEER.into(), ROOT.into()], None, |s| {
+        s.principals.get_mut(PEER).unwrap().address = Some("elsewhere/member".into());
+        s.principals.get_mut(ROOT).unwrap().address = Some("elsewhere/agent".into());
+    }).await.unwrap();
+    let missing = RelayError::new(ErrorCode::NotFound, "no such principal");
+    for id in [PEER, ROOT, "elsewhere/member", "elsewhere/agent", "ep_unknown"] {
+        let policy = json!({"mode":"required", "reviewer":"either", "default_reviewer":id});
+        for (method, params) in [
+            ("obj_review_request", f.params(id).await),
+            ("obj_space_update", json!({
+                "space":"work", "set":{"settings":{"review":policy}}, "reason":"Choose a default"
+            })),
+        ] {
+            let err = f.refuse(&f.admin, method, params, "not_found").await;
+            assert_eq!(err, missing, "{method} {id}");
+        }
     }
     assert_eq!(f.history().await["reviews"], json!([]));
 }

@@ -505,14 +505,53 @@ async fn guard_text_postgres_absent() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite migration replaces the newline and indentation before BEGIN in all three stored triggers"]
 async fn guard_text_sqlite_exact() {
+    use scp_objectives::engine::Objectives;
+    use sqlx::{Connection, sqlite::SqliteConnectOptions};
+    use std::sync::{Mutex, OnceLock};
+    use support::{Host, State};
+
+    const MASTER: &str = "SELECT rowid, * FROM sqlite_master ORDER BY rowid";
+    static INSERT_GUARD: OnceLock<String> = OnceLock::new();
+
     let fixture = Fixture::new(MARKED);
-    let db = fixture.open().await;
-    let before = rows(db.as_ref(), GUARDS).await;
-    assert_eq!(before.len(), 3);
+    let db = Arc::new(Counting::new(fixture.open().await));
+    let state = Arc::new(Mutex::new(State { guards: true, ..Default::default() }));
+    let obj = Objectives::new(db.clone(), Arc::new(Host(state.clone())), None);
+    let w = World { obj, state };
+    let sql = w.obj.sql();
+    let before = rows(sql, MASTER).await;
+    let mut expected = rows(sql, GUARDS).await;
+    assert_eq!(expected.len(), 3);
+    for row in &mut expected {
+        let old = row.str("sql").unwrap();
+        let (predicate, body) = old.split_once("\n    BEGIN SELECT RAISE").unwrap();
+        row.0.insert("sql".into(), format!("{predicate} BEGIN SELECT RAISE{body}").into());
+    }
+
+    let item = one(sql, "SELECT id FROM obj_items WHERE number = 2").await.str("id").unwrap();
+    let options = SqliteConnectOptions::new().filename(fixture.0.join("store.sqlite"));
+    let mut writer = sqlx::SqliteConnection::connect_with(&options).await.unwrap();
+    let create = INSERT_GUARD.get_or_init(|| {
+        expected.iter().find(|r| r.str("name").unwrap() == "obj_review_guard_v1_insert")
+            .unwrap().str("sql").unwrap()
+    });
+    *db.fail_statement.lock().unwrap() = Some((create.as_str(), 1));
+    assert_eq!(w.obj.migrate().await.unwrap_err().code.as_str(), "unavailable");
+    assert!(db.fail_statement.lock().unwrap().is_none());
+    assert!(db.signed.lock().unwrap().contains_key("DROP TRIGGER obj_review_guard_v1_insert"));
+    assert_eq!(rows(sql, MASTER).await, before);
+    guarded(&w, &mut writer, "scp", &item).await;
+
     let w = World::with_reviews(db, false).await;
-    assert_eq!(rows(w.obj.sql(), GUARDS).await, before);
+    let sql = w.obj.sql();
+    assert_eq!(rows(sql, GUARDS).await, expected);
+    guarded(&w, &mut writer, "scp", &item).await;
+    let installed = rows(sql, MASTER).await;
+    let version = one(sql, "PRAGMA schema_version").await;
+    w.obj.migrate().await.unwrap();
+    assert_eq!(rows(sql, MASTER).await, installed);
+    assert_eq!(one(sql, "PRAGMA schema_version").await, version);
 }
 
 async fn activation_failure(w: &World, db: &Counting) {
