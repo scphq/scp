@@ -128,10 +128,12 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
 
 - Path: config directory `setup.json`.
 - Writer: `swarm setup` after each applied step (and `--undo`), through symlinks, by rename from `.setup.json.tmp-<pid>`; mode 0600 when new,
-  else the file's own; no backup. Removed once nothing is left.
-- Reader: `swarm setup` at start. A file whose `added` is not a list (an empty file included) stops setup; items without a string
-  `harness`, `kind` and `file` are dropped; `version` is not checked.
-- Invariants: one item per (harness, kind, file); `rules` accumulates the agy rules setup added.
+  else the file's own; no backup. Removed once nothing is left. For agy rules it writes after the settings file, never before.
+- Reader: `swarm setup` at start, and again when it applies the agy rules. A file whose `added` is not a list (an empty file included), or an
+  item whose `rules` is present and not a list of strings, stops setup; other items without a string `harness`, `kind` and `file` are
+  dropped; `version` is not checked.
+- Invariants: one item per (harness, kind, file); `rules` is what setup owns in that file after its last edit: the rules it recorded that the
+  file still holds, one per copy, plus those the edit added. It is replaced, not accumulated.
 
 ## claude-version
 
