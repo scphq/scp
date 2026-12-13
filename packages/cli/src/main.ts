@@ -505,7 +505,8 @@ export function verbHelp(verb: string): string | undefined {
     const defined = /^ {2}An? (<[^>]+>) is /.exec(item.lines[0] ?? "")?.[1]
     if (!item.verb && defined && used.includes(defined) && !used.includes(item.lines[0]!)) out.push(...item.lines)
   }
-  return [...out, "", `Every command takes --json. Full reference: ${CLI_NAME} help --all.`].join("\n")
+  const json = verb === "meta" ? `${CLI_NAME} meta is a terminal screen and takes no --json.` : "Every command takes --json."
+  return [...out, "", `${json} Full reference: ${CLI_NAME} help --all.`].join("\n")
 }
 
 /** flags that mean something else for one verb: log --scope is a switch, admin --tree names a root */

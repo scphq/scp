@@ -222,6 +222,8 @@ describe("swarm help", () => {
     expect(verbHelp("peek")).not.toContain("swarm set-peek")
     expect(verbHelp("rules")).toContain("scopes (selectors are comma-separated")
     expect(verbHelp("frobnicate")).toBeUndefined()
+    expect(verbHelp("meta")).toEndWith("\n\nswarm meta is a terminal screen and takes no --json. Full reference: swarm help --all.")
+    expect((await swarm(["meta", "--help"])).stdout).toBe(`${verbHelp("meta")}\n`)
     for (const line of RELAY_HELP.split("\n")) {
       const verb = /^ {2}swarm (\S+)/.exec(line)?.[1]
       if (verb && verb !== "spawn") expect(verbHelp(verb)).toContain(line)
