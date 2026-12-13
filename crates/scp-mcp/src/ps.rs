@@ -390,8 +390,8 @@ pub fn harness_pid(ppid: i64, parent_of: &ParentOf) -> i64 {
     ppid
 }
 
-/// $SCP_HARNESS_PID when it is the parent of the harness process: `swarm agy` and `swarm grok` hold the endpoint across their per-turn
-/// harness processes
+/// $SCP_HARNESS_PID when it is the parent of the harness process: `swarm agy`, `swarm grok` and `swarm kimi` hold the endpoint across
+/// their per-turn harness processes
 pub fn launcher_pid(env: &Env, harness: &dyn Fn() -> i64, parent_of: &ParentOf) -> Option<i64> {
     let pid = js_integer(env.get("SCP_HARNESS_PID").map(String::as_str))?;
     if pid <= 1 {

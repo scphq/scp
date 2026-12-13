@@ -124,6 +124,21 @@ test("server hooks use supplied process starts and confine file access", async (
     }
     expect(readFileSync(join(dir, "conversation"), "utf8")).toBe("session")
     expect(existsSync(join(root, "outside"))).toBe(false)
+    for (const file of [join(dir, "kimi-session"), join(root, "outside")]) {
+      const client = await RelayClient.connect(broker.socket)
+      try {
+        await relayHookRpc(
+          client,
+          { ...params(), args: ["kimi"], payload: { session_id: "session_1" }, env: { SCP_KIMI_SESSION_FILE: file } },
+          () => true,
+          () => {},
+        )
+      } finally {
+        client.close()
+      }
+    }
+    expect(readFileSync(join(dir, "kimi-session"), "utf8")).toBe("session_1")
+    expect(existsSync(join(root, "outside"))).toBe(false)
     writeFileSync(join(root, "regular"), "data")
     symlinkSync(join(root, "regular"), join(root, "link"))
     expect(readOwnedFile(join(root, "regular"))).toBe("data")

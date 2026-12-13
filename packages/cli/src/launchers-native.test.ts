@@ -759,7 +759,18 @@ describe.skipIf(!swarmBinary || !node)("swarm agy, swarm grok and swarm kimi: th
       writeFileSync(file, JSON.stringify({ scp: { enabled: false, SessionStart: [{}] } }))
     })
     await same(
-      each("kimi", [[["-c"]], [["--continue=x"]], [["--prompt"]], [["-S"]], [["--agent"]], [[], { SCP_KIMI_BIN: "", PATH: "/nonexistent" }], [["-p", "hi"]]]),
+      each("kimi", [
+        [["-c"]],
+        [["--continue=x"]],
+        [["--prompt"]],
+        [["-S"]],
+        [["-S", "-p", "hi"]],
+        [["--resume="]],
+        [["-S", "s1", "--agent", "rev", "-p", "hi"]],
+        [["--agent"]],
+        [[], { SCP_KIMI_BIN: "", PATH: "/nonexistent" }],
+        [["-p", "hi"]],
+      ]),
     )
     for (const config of ['[[hooks]]\nevent = "Stop"\ncommand = "other hook kimino"\n', '[[hooks]]\ncommand = ["swarm hook kimi"]\n', "hooks = 1\n", "[x\n"])
       await same(each("kimi", [[[]]]), async (m) => {
@@ -784,6 +795,7 @@ describe.skipIf(!swarmBinary || !node)("swarm agy, swarm grok and swarm kimi: th
     const log = (out[0] as { records: Record<string, string> }).records["turns.log"]
     expect(log).toContain('["-m","m","--agent","rev","-p","hi"]')
     expect(log).toContain('["-m","m","-S","session_1","-p"')
+    expect(out[1]).toMatchObject({ code: 1, stderr: expect.stringContaining("kimi's swarm hooks did not report the session") })
   })
 
   test("agy: a prompt is the first turn and each message resumes the conversation its hooks reported", async () => {

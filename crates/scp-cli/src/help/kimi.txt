@@ -1,8 +1,9 @@
 swarm kimi [--name N | --as N] [--root] [--under ADDR] [--] [kimi args...]
   runs kimi headless, wake on: a -p prompt is its first turn, and each new message resumes the same session as a turn
   (kimi -S <id> -p <message>); without a prompt the first message starts it. Kimi names a new session itself, so
-  --agent and --agent-file go to the turn that starts it only. Refuses -c: nothing local starts a turn in an
-  interactive kimi, so run plain kimi for that (its hooks still deliver with each prompt). Refuses to start without
+  --agent and --agent-file go to the turn that starts it only, and not with a session to resume (-S <id>, the last
+  one given). Refuses -c and -S without an id: nothing local starts a turn in an interactive kimi, so run plain
+  kimi for that (its hooks still deliver with each prompt). Refuses to start without
   the swarm hooks, which report the session; swarm setup --write installs them.
   $SCP_KIMI_BIN picks the kimi binary (default kimi on PATH).
   --under ADDR links through the session claim to a local or cross-machine parent, without a grant; conflicts with --root.

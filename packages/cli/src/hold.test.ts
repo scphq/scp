@@ -52,6 +52,8 @@ describe("a held worker's resume", () => {
     expect(resumeBase(["grok", "-c"], "sess-1")).toBeUndefined()
     expect(resumeBase(["kimi", "--agent", "rev", "-p", "hi", "--auto"], "session_1")).toEqual(["kimi", "--auto", "-S", "session_1", "-p"])
     expect(resumeBase(["kimi", "--auto"], "session_1")).toBeUndefined()
+    expect(resumeBase(["kimi", "-S", "-p", "hi"], "session_1")).toBeUndefined()
+    expect(resumeBase(["kimi", "-S", "old", "--agent", "rev", "-p", "hi"], "session_1")).toBeUndefined()
   })
 
   test("muse exec resumes as exec --session-id <id>, without the first prompt's file, images and worktree; not without a session log", () => {

@@ -227,6 +227,15 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
         } else {
             Some(arg[valued.len() + 1..].to_owned())
         };
+        // kimi's session flags take an optional id, and open its interactive picker without one
+        if harness == Harness::Kimi
+            && spec.ids.contains(&valued)
+            && value
+                .as_deref()
+                .is_none_or(|id| id.is_empty() || id.starts_with('-'))
+        {
+            return Err(refusal(word, valued));
+        }
         let Some(value) = value else {
             return Err(usage(format!("{CLI_NAME} {word} {valued} takes a value")));
         };
@@ -257,7 +266,12 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
     parsed.env = clean;
     parsed.base = base;
     if harness != Harness::Grok {
-        let id = spec.ids.iter().find_map(|flag| id_of(flag));
+        let id = ids.last().map(|(_, value)| value.clone());
+        if let (Some(_), Some(flag)) = (&id, opens.first()) {
+            return Err(usage(format!(
+                "{CLI_NAME} {word}: {flag} does not go with a session to resume: it keeps the agent it started with"
+            )));
+        }
         parsed.first = prompt.then(|| rest.to_vec());
         parsed.opening = match &id {
             Some(id) => vec![spec.resume.to_owned(), id.clone()],

@@ -72,8 +72,9 @@ ${ROOT_HELP}`
 export const KIMI_HELP = `${CLI_NAME} kimi [--name N | --as N] [--root] [--under ADDR] [--] [kimi args...]
   runs kimi headless, wake on: a -p prompt is its first turn, and each new message resumes the same session as a turn
   (kimi -S <id> -p <message>); without a prompt the first message starts it. Kimi names a new session itself, so
-  --agent and --agent-file go to the turn that starts it only. Refuses -c: nothing local starts a turn in an
-  interactive kimi, so run plain kimi for that (its hooks still deliver with each prompt). Refuses to start without
+  --agent and --agent-file go to the turn that starts it only, and not with a session to resume (-S <id>, the last
+  one given). Refuses -c and -S without an id: nothing local starts a turn in an interactive kimi, so run plain
+  kimi for that (its hooks still deliver with each prompt). Refuses to start without
   the ${CLI_NAME} hooks, which report the session; ${CLI_NAME} setup --write installs them.
   $SCP_KIMI_BIN picks the kimi binary (default kimi on PATH).
 ${ROOT_HELP}`
@@ -151,16 +152,23 @@ export function resumeLaunch(harness: ResumeHarness, args: string[], env: Env, u
       continue
     }
     const value = arg === valued ? rest[++j] : arg.slice(valued.length + 1)
+    // kimi's session flags take an optional id, and open its interactive picker without one
+    if (harness === "kimi" && spec.ids.includes(valued) && (!value || value.startsWith("-"))) throw refusal(valued)
     if (value === undefined) throw new RelayUsage(`${CLI_NAME} ${harness} ${valued} takes a value`)
     if (spec.prompt.includes(valued)) prompt = true
     else if (spec.opens.includes(valued)) opens.push(valued, value)
-    else ids.set(valued, value)
+    else {
+      ids.delete(valued)
+      ids.set(valued, value)
+    }
   }
   const { SCP_SESSION: _session, SCP_PARENT: _parent, SCP_HARNESS_PID: _pid, ...clean } = env
   const launchEnv: Env = { ...clean, SCP_HARNESS: harness, SCP_SESSION: randomBytes(16).toString("hex"), ...(name !== undefined ? { SCP_NAME: name } : {}) }
   const named = { ...(name !== undefined ? { name } : {}), ...(root ? { root: true as const } : {}), ...(under !== undefined ? { under } : {}) }
   if (harness !== "grok") {
-    const id = spec.ids.map((flag) => ids.get(flag)).find((value) => value !== undefined)
+    const id = [...ids.values()].at(-1)
+    if (id !== undefined && opens.length)
+      throw new RelayUsage(`${CLI_NAME} ${harness}: ${opens[0]} does not go with a session to resume: it keeps the agent it started with`)
     return {
       harness,
       ...named,

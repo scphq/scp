@@ -132,6 +132,7 @@ pub fn resume_words(
     let mut base = Vec::new();
     let mut ids: Vec<(&str, String)> = Vec::new();
     let mut prompt = false;
+    let mut opened = false;
     let mut j = 0;
     while j < rest.len() {
         let arg = &rest[j];
@@ -156,7 +157,12 @@ pub fn resume_words(
         };
         if spec.prompt.contains(&valued) {
             prompt = true;
-        } else if !spec.opens.contains(&valued) {
+        } else if spec.opens.contains(&valued) {
+            opened = true;
+        } else {
+            if harness == "kimi" && (value.is_empty() || value.starts_with('-')) {
+                return None;
+            }
             ids.retain(|(flag, _)| *flag != valued);
             ids.push((valued, value));
         }
@@ -164,10 +170,11 @@ pub fn resume_words(
     }
     let id_of = |flag: &str| ids.iter().find(|(f, _)| *f == flag).map(|(_, v)| v.clone());
     if harness != "grok" {
-        return Some(ResumeWords {
+        let id = ids.last().map(|(_, value)| value.clone());
+        return (id.is_none() || !opened).then(|| ResumeWords {
             first: prompt.then(|| rest.to_vec()),
             base,
-            id: spec.ids.iter().find_map(|flag| id_of(flag)),
+            id,
         });
     }
     let chosen = id_of("-r")
