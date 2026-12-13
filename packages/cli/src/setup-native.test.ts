@@ -199,7 +199,9 @@ function lived(dir: string) {
   put(join(dir, ".codex", "hooks.json"), '{"hooks": {"Stop": [{"hooks": [{"command": "swarm hook codex --block-stop-on-unread"}]}]}}')
   put(
     join(dir, ".kimi-code", "mcp.json"),
-    JSON.stringify({ mcpServers: { other: { url: "https://x" }, scp: { command: "swarm", args: ["mcp"], enabled: false, startupTimeoutMs: 5000, env: { A: "b" } } } }),
+    JSON.stringify({
+      mcpServers: { other: { url: "https://x" }, scp: { command: "swarm", args: ["mcp"], enabled: false, startupTimeoutMs: 5000, env: { A: "b" } } },
+    }),
     0o600,
   )
   put(

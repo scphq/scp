@@ -4,7 +4,18 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { basename, dirname, join } from "node:path"
 import { spawnSync } from "node:child_process"
 import { renameSync } from "node:fs"
-import { BLOCK_STOP, claudeVersionFile, hookCommand, hookEntries, hasOurHooks, kimiHookRules, shellQuote, mergeHooks, musePlugin, opencodePlugin } from "./hooks"
+import {
+  BLOCK_STOP,
+  claudeVersionFile,
+  hookCommand,
+  hookEntries,
+  hasOurHooks,
+  kimiHookRules,
+  shellQuote,
+  mergeHooks,
+  musePlugin,
+  opencodePlugin,
+} from "./hooks"
 import { kimiHooks, kimiHooksToml } from "./kimi"
 import { goneHookClients } from "./install"
 import {
@@ -1476,7 +1487,8 @@ describe("native setup hooks", () => {
       const shells = ["/bin/sh", ...["/bin/bash", "/bin/zsh"].filter((shell) => existsSync(shell))]
       const env = { ...f.env, PATH: `${dirname(f.swarm)}:${f.env.PATH}` }
       const runAll = () => {
-        for (const shell of shells) for (const command of [claude, codex, agy, kimi]) expect(spawnSync(shell, ["-c", command], { input: "{}", env }).status).toBe(0)
+        for (const shell of shells)
+          for (const command of [claude, codex, agy, kimi]) expect(spawnSync(shell, ["-c", command], { input: "{}", env }).status).toBe(0)
         expect(spawnSync(muse[0]!, muse.slice(1), { input: "{}", env }).status).toBe(0)
         const lines = readFileSync(ran, "utf8").split("\n").filter(Boolean)
         writeFileSync(ran, "")

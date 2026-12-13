@@ -742,7 +742,11 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
             const existing = table[SERVER]
             value = isObject(existing) ? { ...withoutRemote(existing), ...changed } : fresh
             const base =
-              Object.keys(config).length || harness === "kimi" ? config : harness === "opencode" ? { $schema: "https://opencode.ai/config.json" } : { schema_version: 1 }
+              Object.keys(config).length || harness === "kimi"
+                ? config
+                : harness === "opencode"
+                  ? { $schema: "https://opencode.ai/config.json" }
+                  : { schema_version: 1 }
             return { ...base, [key]: { ...table, [SERVER]: value } }
           },
           now,
@@ -1141,7 +1145,14 @@ function planUnhook(plan: Plan, harness: SetupHarness, kind: Hooked, file: strin
     addStep(
       plan,
       found
-        ? { harness, label: "hooks", file, plan: [`remove the ${CLI_NAME} hooks from ${file}`], apply: () => writeFile(file, cut().text, now), manifest: forgotten }
+        ? {
+            harness,
+            label: "hooks",
+            file,
+            plan: [`remove the ${CLI_NAME} hooks from ${file}`],
+            apply: () => writeFile(file, cut().text, now),
+            manifest: forgotten,
+          }
         : { ...gone, plan: [`forget ${file}, which has no ${CLI_NAME} hooks left`] },
     )
     return

@@ -738,7 +738,9 @@ describe("swarm spawn", () => {
       const run = async (prompt: string, input?: string | ReturnType<typeof Bun.file>, shell: { agent?: boolean; delayMs?: number } = {}) => {
         const argv = [process.execPath, "--no-env-file", entry, "spawn", "--fg", "--", "codex", "exec", prompt]
         const base = Object.fromEntries(
-          Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID|ANTIGRAVITY_)/.test(key)),
+          Object.entries(process.env).filter(
+            ([key]) => !/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID|ANTIGRAVITY_)/.test(key),
+          ),
         )
         const options = {
           stdout: "pipe",

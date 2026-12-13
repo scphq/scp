@@ -867,7 +867,8 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
       positionals,
     )
   if (verb === "hooks") {
-    if (positionals[0] !== "install" || positionals.length > 1) throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi`)
+    if (positionals[0] !== "install" || positionals.length > 1)
+      throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi`)
     if (values.write && values.print) throw new RelayUsage("--print and --write: pick one")
     return (await import("./install")).installHooks({
       harness: values.harness as string | undefined,

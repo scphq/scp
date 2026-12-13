@@ -48,7 +48,8 @@ function hooksOf(config: Json): unknown[] {
 export const kimiHooks = (text: string): unknown[] => hooksOf(document(text))
 
 /** whether a hooks table is one setup wrote: our command, and no key Kimi does not take */
-export const kimiOurs = (rule: unknown, prefixes: readonly string[]): boolean => isObject(rule) && Object.keys(rule).every((key) => KEYS.has(key)) && ours(rule, prefixes)
+export const kimiOurs = (rule: unknown, prefixes: readonly string[]): boolean =>
+  isObject(rule) && Object.keys(rule).every((key) => KEYS.has(key)) && ours(rule, prefixes)
 
 /**
  * A Kimi config.toml with `rules` as its only hooks of ours: each `[[hooks]]` table of ours is cut from the text, the rest is kept as
