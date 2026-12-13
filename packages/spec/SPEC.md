@@ -2,7 +2,7 @@
 
 ## Status of this document
 
-This document is the stable specification of the Swarm Communication Protocol, version 1.2. Versions 1.1 and 1.2 are compatible revisions of version 1: peers of all three interoperate, and all are identified on the wire by the protocol string `scp/1`. Version 1.1 adds topics (section 20) and version 1.2 adds objectives (section 21, Appendices I and J); a server advertises each in its `hello` capabilities, and a peer that does not know one never sees it. The specification is normative: a conforming broker, hub or harness integration implements every MUST and MUST NOT stated here.
+This document is the stable specification of the Swarm Communication Protocol, version 2. Version 2 is a compatible revision of version 1. It was developed as the revisions 1.1 and 1.2, which this document still names where their behaviour differs: peers of all of them interoperate, and all are identified on the wire by the protocol string `scp/1`. Version 1.1 added topics (section 20) and version 1.2 added objectives (section 21, Appendices I and J); a server advertises each in its `hello` capabilities, and a peer that does not know one never sees it. The specification is normative: a conforming broker, hub or harness integration implements every MUST and MUST NOT stated here.
 
 ## Abstract
 
