@@ -120,6 +120,8 @@ impl Addresses {
 #[derive(Default)]
 pub struct State {
     pub connections: HashMap<ConnectionId, Connection>,
+    /// Skip repeat literal checks only for spellings this broker already verified.
+    pub(crate) checked_starts: HashMap<String, String>,
     pub(crate) frozen_sessions: Option<SurfaceSessions>,
     pub presence: HashMap<String, usize>,
     pub addresses: Addresses,

@@ -1394,7 +1394,8 @@ impl Core {
         let result = json!({"id":activity,"at":crate::core::timestamp(now),"endpoint":crate::views::address(&me),"kind":kind,"tool":tool.as_deref().map(redact_secrets),"summary":stored_summary,"agent":agent.as_deref().map(redact_secrets)});
         let merged = match proof {
             Some(proof) => {
-                Box::pin(self.reconcile(proof, &mut self.must_endpoint(id).await?, false)).await?
+                let mut trigger = self.must_endpoint(id).await?;
+                Box::pin(self.reconcile(proof, &mut trigger, false)).await?
             }
             None => None,
         };

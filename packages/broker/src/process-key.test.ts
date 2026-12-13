@@ -1,10 +1,28 @@
 import { expect, test } from "bun:test"
 import { canonical, type ProcessObservation } from "@scp-dev/core"
-import { linuxObservation, parseLinuxStart, parseMacStarts, ProcessReader, readProcessKey } from "./process-key"
+import { auxvClockTicks, linuxObservation, parseLinuxStart, parseMacStarts, ProcessReader, readProcessKey } from "./process-key"
 
 const boot = "00000000-0000-0000-0000-000000000001"
 const stat = (state: string, ticks: string) => `42 (a ) very odd (name)) ${state} ${"0 ".repeat(18)}${ticks} 99 0\n`
 const start = { pid: 42, key: "pid:42:u1704067200", seconds: 1704067200 }
+
+test("Linux reads AT_CLKTCK in native word pairs and stops at AT_NULL", () => {
+  for (const width of [4, 8] as const) {
+    for (const little of [true, false]) {
+      const fixture = Buffer.alloc(6 * width + 1).subarray(1)
+      const write = (value: number, index: number) => fixture.writeUInt32LE(value, index * width)
+      const put = little ? write : (value: number, index: number) => fixture.writeUInt32BE(value, (index + 1) * width - 4)
+      ;[6, 17, 17, 250, 0, 0].forEach(put)
+      expect(auxvClockTicks(fixture, width, little)).toBe(250n)
+      expect(auxvClockTicks(fixture.subarray(0, 4 * width - 1), width, little)).toBeUndefined()
+      put(0, 3)
+      expect(auxvClockTicks(fixture, width, little)).toBeUndefined()
+      put(100, 3)
+      put(0, 0)
+      expect(auxvClockTicks(fixture, width, little)).toBeUndefined()
+    }
+  }
+})
 
 test("Linux keeps ticks lossless, validates the PID and reads after the last parenthesis", () => {
   const value = parseLinuxStart(42, boot, stat("S", "36"))!
@@ -54,10 +72,35 @@ test("macOS coalesces concurrent reads, batches, checks presence and refreshes a
   expect(calls).toHaveLength(1)
   now++
   await reader.sample([42])
-  await reader.sample([42], true)
+  const confirmed = await Promise.all([reader.sample([42], true), reader.sample([42], true)])
+  for (const batch of confirmed) expect(batch.get(42)).toEqual(start)
   alive = false
   await reader.sample([42])
   expect(calls).toEqual([[42, 43], [42], [42], [42]])
+})
+
+test("macOS drops a reused PID's cached and pending starts even when the PID stays present", async () => {
+  let local = "first"
+  let observed = start
+  const reader = new ProcessReader(
+    "darwin",
+    async () => new Map([[42, observed]]),
+    () => true,
+    Date.now,
+    () => local,
+  )
+  expect((await reader.sample([42], false, undefined, "one")).get(42)).toEqual(start)
+  observed = { ...start, seconds: start.seconds + 2, key: "pid:42:u1704067202" }
+  expect((await reader.sample([42], false, undefined, "two")).get(42)).toEqual(observed)
+  local = "second"
+  observed = start
+  expect(reader.liveness(42)).toBeUndefined()
+  expect((await reader.sample([42])).get(42)).toEqual(start)
+  const refresh = reader.sample([42], true)
+  expect(reader.liveness(42)).toBeUndefined()
+  local = "third"
+  expect((await refresh).size).toBe(0)
+  expect((await reader.sample([42])).get(42)).toEqual(start)
 })
 
 test("macOS a shorter deadline cannot wait out another request", async () => {

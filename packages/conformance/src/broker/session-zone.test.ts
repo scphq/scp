@@ -351,6 +351,46 @@ async function draining(start: Start) {
 }
 
 brokerSuite("broker session zone", (start) => {
+  test("a direct tool claim on the hook survives a repair veto without replacing the waker", async () => {
+    const { broker, human, wire, id, survivor, a, b, token } = await held(start, { hookRules: true });
+    await wire.request("rules_set", { in: ["tree:children"] });
+    const next = await broker.agent("coordinator", "claude-code", { instance: "next" }, claim(b, harness));
+    expect(next.id).toBe(survivor);
+    expect(next.hello.token).toBeString();
+    expect(next.hello.token).not.toBe(token);
+    expect(await wire.request("whoami")).toMatchObject({ id, address: tool, wake });
+    expect((await resume(broker, token)).endpoint.id).toBe(id);
+    for (const rows of await discovery(human)) expect(rows.find((e) => e.address === hook)).toMatchObject({ wake_note: "split", wake_on: tool });
+    await broker.target.stop();
+    database(broker, (db) => {
+      history(db);
+      expect(stored(db, id)).toMatchObject({ ...literal(a), wakers: 1 });
+      expect(stored(db, survivor)).toMatchObject({ ...literal(b), token_hash: expect.any(String), wakers: 0 });
+    });
+  });
+
+  test("verified literal contact corrects a stale process key left by a previous broker", async () => {
+    const { a, b, wrong, key } = observation();
+    const broker = await start();
+    const agent = await broker.agent("tool", "claude-code", { instance }, claim(a, harness));
+    await broker.closeWires();
+    await broker.target.stop();
+    database(broker, (db) => {
+      db.query("UPDATE endpoints SET process_key = ?, session = ?, hook_seen = ? WHERE id = ?").run(wrong[0]!, a, Date.now(), agent.id);
+    });
+    await broker.target.start();
+    expect((await direct(broker, a, harness)).id).toBe(agent.id);
+    expect((await direct(broker, b, harness)).id).toBe(agent.id);
+    const cleaned = await broker.hook({ handle: "coordinator", ...claim(b, harness), process: ` ${b} `, join_only: true });
+    expect(cleaned.hello.endpoint?.id).toBe(agent.id);
+    await cleaned.close();
+    await broker.target.stop();
+    database(broker, (db) => {
+      history(db);
+      expect(stored(db, agent.id)).toMatchObject({ ...literal(a), process_key: key });
+    });
+  });
+
   test("a zone change between the MCP server's start and a hook does not split the session", async () => {
     for (const id of [harness, null]) {
       await singleton(start, id, "neither");

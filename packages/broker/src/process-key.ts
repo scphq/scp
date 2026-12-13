@@ -1,6 +1,7 @@
 import { calendarSeconds, linuxProcessKey, macProcessKey, type ProcessObservation } from "@scp-dev/core"
 import { execFile, execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
+import { endianness } from "node:os"
 
 const env = { PATH: "/usr/bin:/bin", LC_ALL: "C", TZ: "UTC0" }
 const timeout = 500
@@ -53,7 +54,34 @@ export function linuxObservation(pid: number, start: { key: string; ticks: bigin
   if (Number.isSafeInteger(seconds)) return { pid, key: start.key, seconds }
 }
 
-let frequency: bigint | undefined
+const wordBytes = ["arm", "ia32", "mips", "mipsel", "ppc", "s390"].includes(process.arch) ? 4 : 8
+
+export function auxvClockTicks(bytes: Uint8Array, width: 4 | 8 = wordBytes, little = endianness() === "LE"): bigint | undefined {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const word = (offset: number) => (width === 8 ? view.getBigUint64(offset, little) : BigInt(view.getUint32(offset, little)))
+  for (let offset = 0; offset + 2 * width <= bytes.byteLength; offset += 2 * width) {
+    const type = word(offset)
+    if (type === 0n) break
+    if (type === 17n) {
+      const hz = word(offset + width)
+      return hz > 0n && hz <= 999999999n ? hz : undefined
+    }
+  }
+}
+
+function clockTicks(): bigint | null {
+  try {
+    const hz = auxvClockTicks(readFileSync("/proc/self/auxv"))
+    if (hz) return hz
+  } catch {}
+  try {
+    const hz = execFileSync("getconf", ["CLK_TCK"], { env, timeout, maxBuffer, encoding: "utf8" }).trim()
+    if (/^[1-9]\d{0,8}$/.test(hz)) return BigInt(hz)
+  } catch {}
+  return null
+}
+
+let frequency: bigint | null | undefined
 let bootId: string | undefined
 function linuxStart(pid: number) {
   bootId ??= readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
@@ -62,13 +90,10 @@ function linuxStart(pid: number) {
 
 function readLinux(pid: number) {
   try {
+    if (frequency === undefined) frequency = clockTicks()
+    if (!frequency) return
     const start = linuxStart(pid)
     if (!start) return
-    if (!frequency) {
-      const hz = execFileSync("/usr/bin/getconf", ["CLK_TCK"], { env, timeout, maxBuffer, encoding: "utf8" }).trim()
-      if (!/^[1-9]\d{0,8}$/.test(hz)) return
-      frequency = BigInt(hz)
-    }
     return linuxObservation(pid, start, readFileSync("/proc/stat", "utf8"), frequency)
   } catch {
     return
@@ -105,23 +130,29 @@ function present(pid: number): boolean {
 }
 
 type Observations = Map<number, ProcessObservation>
+type MacStart = { start: string | undefined; caller: string | undefined }
 
 export class ProcessReader {
-  private cache = new Map<number, { at: number; value: ProcessObservation }>()
-  private pending = new Map<number, Promise<Observations>>()
+  private cache = new Map<number, MacStart & { at: number; value: ProcessObservation }>()
+  private pending = new Map<number, MacStart & { request: Promise<Observations>; fresh: boolean }>()
 
   constructor(
     private platform = process.platform,
     private read = readMac,
     private alive = present,
     private now = Date.now,
+    private startOf: (pid: number) => string | undefined = () => undefined,
   ) {}
 
-  private cached(pid: number): ProcessObservation | undefined {
+  private matches(pid: number, entry: MacStart, caller?: string): boolean {
+    return entry.start === this.startOf(pid) && (caller === undefined || entry.caller === caller)
+  }
+
+  private cached(pid: number, caller?: string): ProcessObservation | undefined {
     const entry = this.cache.get(pid)
     if (!entry) return
     const age = this.now() - entry.at
-    if (age >= 0 && age < 60_000 && this.alive(pid)) return entry.value
+    if (age >= 0 && age < 60_000 && this.matches(pid, entry, caller) && this.alive(pid)) return entry.value
     this.cache.delete(pid)
   }
 
@@ -133,7 +164,7 @@ export class ProcessReader {
     return value
   }
 
-  async sample(pids: number[], fresh = false, ends = this.now() + timeout): Promise<Observations> {
+  async sample(pids: number[], fresh = false, ends = this.now() + timeout, caller?: string): Promise<Observations> {
     const result: Observations = new Map()
     const missing: number[] = []
     const waits = new Set<Promise<Observations>>()
@@ -143,10 +174,10 @@ export class ProcessReader {
         const value = readLinux(pid)
         if (value) result.set(pid, value)
       } else if (this.platform === "darwin") {
-        const value = !fresh && this.cached(pid)
-        const pending = !fresh && this.pending.get(pid)
+        const value = !fresh && this.cached(pid, caller)
+        const pending = this.pending.get(pid)
         if (value) result.set(pid, value)
-        else if (pending) waits.add(pending)
+        else if (pending && (!fresh || pending.fresh) && this.matches(pid, pending, caller)) waits.add(pending.request)
         else missing.push(pid)
       }
     }
@@ -158,18 +189,23 @@ export class ProcessReader {
       const request = this.read(batch, budget)
         .catch(() => new Map<number, ProcessObservation>())
         .then((rows) => {
+          const current: Observations = new Map()
           for (const pid of batch) {
-            if (this.pending.get(pid) !== request) continue
+            const pending = this.pending.get(pid)
+            if (pending?.request !== request) continue
             this.pending.delete(pid)
             const value = rows.get(pid)
-            if (value) {
-              if (this.cache.size >= 4096) this.cache.delete(this.cache.keys().next().value!)
-              this.cache.set(pid, { at, value })
-            } else this.cache.delete(pid)
+            if (!value || value.pid !== pid || !this.matches(pid, pending, caller)) continue
+            if (this.cache.size >= 4096) this.cache.delete(this.cache.keys().next().value!)
+            this.cache.set(pid, { at, value, start: pending.start, caller })
+            current.set(pid, value)
           }
-          return rows
+          return current
         })
-      for (const pid of batch) this.pending.set(pid, request)
+      for (const pid of batch) {
+        this.cache.delete(pid)
+        this.pending.set(pid, { request, fresh, start: this.startOf(pid), caller })
+      }
       waits.add(request)
     }
     if (!waits.size) return result

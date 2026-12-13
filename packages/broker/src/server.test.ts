@@ -2062,6 +2062,22 @@ test("hello rejects malformed process hints on both claim and token resume, rele
   expect((await client.hello({ resume: hello.token! })).endpoint?.id).toBe(hello.endpoint!.id)
 })
 
+test("a resume with an unverified process does not become a surface of the token owner's process", async () => {
+  const { broker } = await setup()
+  const connect = async () => {
+    const client = await RelayClient.connect(broker.socket)
+    cleanups.push(() => client.close())
+    return client
+  }
+  const claim = { harness: "claude-code", handle: "tool", process: "pid:42:owner", session: "env:team", harness_session: "one" }
+  const original = await (await connect()).hello({ instance: "first", claim })
+  const foreign = await connect()
+  await foreign.hello({ resume: original.token!, process: "pid:43:other", instance: "foreign", harness_session: "one" })
+  const next = await (await connect()).hello({ instance: "next", claim })
+  expect(next.endpoint?.id).toBe(original.endpoint!.id)
+  expect(await foreign.request("whoami")).toMatchObject({ id: original.endpoint!.id })
+})
+
 test("pipelined hello, event and status use the confirmed local binding", async () => {
   const { broker } = await setup()
   const { ProcessReader } = await import("./process-key")

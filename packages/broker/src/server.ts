@@ -449,7 +449,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   let wakers: Wakers | null = null
   let listener!: Server
   const hookProcesses = new AsyncLocalStorage<Map<number, string | null>>()
-  const reader = new ProcessReader()
+  const reader = new ProcessReader(process.platform, undefined, undefined, Date.now, (pid) => starts?.byPid.get(pid))
   const observations = new AsyncLocalStorage<{ rows: Map<number, ProcessObservation>; merge?: number }>()
   /** the side chat launchers this broker started, by chat */
   const objChats = new Map<string | Reservation, ChildProcess>()
@@ -1059,7 +1059,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       subagentsMoved(survivor)
       bridge?.resync()
     }
-    return { ...result, admitted: binding.admitted?.process }
+    return { ...result, admitted: result.merge ? core.processOf(result.merge.survivor) : binding.admitted?.process }
   }
 
   /** the tool surfaces other connections than `s` hold `endpoint` with */
@@ -1526,26 +1526,27 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const claim = params.claim as Claim | undefined
       core.checkProcessHint(claim?.process, claim?.process_key)
       core.checkProcessHint(params.process, params.process_key)
-      if (typeof params.resume === "string") plan = core.processPlan(params.process, params.resume)
+      if (typeof params.resume === "string") plan = core.processPlan(params.process, { token: params.resume, hint: params.process_key })
       else if (claim?.harness === "claude-code" && !claim.exact && !claim.ticket && !claim.subagent && !params.observe && !params.human)
-        plan = core.processPlan(claim.process)
-    } else if (method === "event" && data.sessionHook && endpoint && !params.agent && (params.kind !== "session_end" || data.caller !== data.process)) {
-      plan = core.processPlan(data.caller, undefined, endpoint)
+        plan = core.processPlan(claim.process, { hint: claim.process_key })
+    } else if (method === "event" && data.sessionHook && endpoint && (data.caller !== data.process || (!params.agent && params.kind !== "session_end"))) {
+      plan = core.processPlan(data.caller, { endpoint, hint: data.processKey })
     }
     if (!plan) return await run()
-    const { pid } = plan
-    const rows = await reader.sample([pid], false, data.hookDeadline)
+    const { pid, start } = plan
+    const rows = await reader.sample([pid], false, data.hookDeadline, start)
     valid()
     const first = rows.get(pid)
     const hookKey = method === "event" ? data.process : params.transient === true ? (params.claim as Claim | undefined)?.session : undefined
-    const merge = plan.merge && !!first && (!hookKey || core.hookMayRepair(first, hookKey, sessionPresence()))
-    if (first && (merge || process.platform === "linux")) {
-      const confirmed = (await reader.sample([pid], true, data.hookDeadline)).get(pid)
+    const confirm =
+      !!first && ((plan.stored && plan.stored !== first.key) || (plan.merge && (!hookKey || core.hookMayRepair(first, hookKey, sessionPresence()))))
+    if (first && (confirm || process.platform === "linux")) {
+      const confirmed = (await reader.sample([pid], true, data.hookDeadline, start)).get(pid)
       if (confirmed?.key !== first.key || confirmed.seconds !== first.seconds || confirmed.pid !== first.pid) rows.delete(pid)
     }
     valid()
     if (data.hookDeadline !== undefined && Date.now() >= data.hookDeadline) rows.clear()
-    return await observations.run({ rows, ...(merge ? { merge: pid } : {}) }, run)
+    return await observations.run({ rows, ...(confirm ? { merge: pid } : {}) }, run)
   }
 
   async function dispatchNow(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -1665,10 +1666,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         params.resume === undefined ? core.claimViews(params.human === true ? undefined : params.claim, params.human === true) : new Map<string, EndpointView>()
       if (typeof params.resume === "string") {
         const token = params.resume
-        endpoint = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) })).endpoint
+        const resumed = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) }))
+        endpoint = resumed.endpoint
         if (typeof params.harness_session === "string") s.data.harnessSession = params.harness_session
         if (instance !== undefined && endpoint.kind === "agent")
-          surface = { process: core.processOf(endpoint.id), harness_session: typeof params.harness_session === "string" ? params.harness_session : null }
+          surface = {
+            process: resumed.admitted ?? (typeof params.process === "string" ? params.process : core.processOf(endpoint.id)),
+            harness_session: typeof params.harness_session === "string" ? params.harness_session : null,
+          }
       } else if (params.human === true) {
         s.data.tty = params.tty === true
         endpoint = core.claimHuman(s.data.tty)
@@ -1691,7 +1696,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         tookOver = claimed.superseded === true
         if (instance !== undefined && claim.exact !== true && claim.subagent === undefined && endpoint.kind === "agent")
           surface = {
-            process: core.processOf(endpoint.id),
+            process: claimed.admitted ?? (typeof claim.process === "string" ? claim.process : null),
             harness_session: typeof claim.harness_session === "string" ? claim.harness_session : null,
           }
         if (claimed.linkRefused) {
@@ -1703,7 +1708,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       s.data.endpoint = endpoint.id
       if (surface && typeof instance === "string") s.data.surface = { ...surface, instance }
-      if (tookOver) supersede(s, endpoint, core.processOf(endpoint.id) ?? undefined)
+      if (tookOver) supersede(s, endpoint, surface?.process ?? undefined)
       if (handedOff) {
         handOver(s, endpoint, handedOff)
         bridge?.resync()

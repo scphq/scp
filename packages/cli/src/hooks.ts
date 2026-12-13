@@ -1154,7 +1154,7 @@ export async function relayHookCommand(args: string[], startDaemon: (dir: string
     else
       print(
         await runHook(args, {
-          readProcessKey: (pid) => readProcessKey(pid, ends - Date.now()),
+          ...(process.platform === "linux" ? { readProcessKey: (pid: number) => readProcessKey(pid, ends - Date.now()) } : {}),
           env: process.env,
           cwd: safeCwd(),
           stdin: Readable.from([stdin]),

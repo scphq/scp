@@ -738,6 +738,7 @@ interface SessionAttempt {
 
 export interface SessionProbe {
   snapshot: () => Map<string, SessionPresence>
+  literalOnly?: boolean
   attempt?: SessionAttempt
   admitted?: { id: string; process: string }
   aligned?: { id: string; from: string; to: string }
@@ -875,6 +876,8 @@ export class RelayCore {
   private readonly startOf: ((pid: number, expected: string) => string | undefined) | undefined
   private readonly processPlatform: string | undefined
   private readonly observeProcess: CoreOptions["observeProcess"]
+  /** Skip repeat literal checks only for spellings this broker already verified. */
+  private readonly checkedStarts = new Map<string, string>()
   private readonly hostMachine: string | null
   private readonly namedMachine: string | null
   private readonly hostname: string | null
@@ -1680,7 +1683,7 @@ export class RelayCore {
         : undefined)
     const original = fields
     const attempt =
-      scope.probe && !scope.exact && !scope.subagent && !scope.ticket && harness === "claude-code"
+      scope.probe && !scope.probe.literalOnly && !scope.exact && !scope.subagent && !scope.ticket && harness === "claude-code"
         ? this.beginSession(scope.probe, transient ? "hook" : "claim", fields.process, fields.session, fields.harness_session ?? null, scope.processKey)
         : undefined
     const alternative = !row && attempt ? this.resolveInstance(attempt) : undefined
@@ -1689,7 +1692,10 @@ export class RelayCore {
       held.id === alternative?.id ? { ...original, process: held.process, session: original.session ? held.process : null } : original
     if (alternative) {
       const proposed = effective(alternative)
-      if (!transient) surfaced = this.surfacedRow(harness, proposed, scope)
+      if (!transient) {
+        const held = this.surfacedRow(harness, proposed, scope)
+        if (held?.id === alternative.id) surfaced = held
+      }
       if (surfaced?.id === alternative.id || (proposed.session && proposed.session === alternative.session)) {
         row = alternative
         fields = proposed
@@ -1713,7 +1719,7 @@ export class RelayCore {
     let back: EndpointRow | undefined
     const hooksLeft = ticketed ? this.ticketHooks(ticketed, harness, fields) : undefined
     if (hooksLeft) ({ moved, stopBlocks } = this.leaveHooks(hooksLeft, ticketed!.id))
-    const pair = attempt && !transient && attempt.before.length >= 2 ? this.sessionPairBefore(attempt, row?.id) : undefined
+    const pair = attempt && !transient && attempt.before.length >= 2 ? this.sessionPairBefore(attempt) : undefined
     const direct = pair && pair.hook.id === row?.id && pair.key === fields.session ? pair : undefined
     const open = !row || presenceOf(row, now) === "offline"
     let superseded = row && !transient && !open ? this.supersedes(row, harness, fields, scope, !!ticketed) : false
@@ -1894,12 +1900,11 @@ export class RelayCore {
     }
     const admitted = scope.probe?.attempt
     if (admitted && row.id === alternative?.id && fields !== original && row.process && row.process !== original.process) {
-      if (transient) scope.probe!.admitted = { id: row.id, process: row.process }
-      else if (!surfaced && !admitted.evidence?.skew && original.process && session === fields.process) {
+      if (!transient && !surfaced && !admitted.evidence?.skew && original.process && session === fields.process) {
         scope.probe!.aligned = { id: row.id, from: row.process, to: original.process }
         fields = original
         session = original.session
-      }
+      } else scope.probe!.admitted = { id: row.id, process: row.process }
     }
     const token = transient || live ? undefined : `kre_${randomHex(32)}`
     const field = (column: string) => (transient || ticketed ? `COALESCE(?, ${column})` : "?")
@@ -2689,12 +2694,18 @@ export class RelayCore {
     beforeMerge?: BeforeMerge,
   ): T & { merge?: SessionMerge } {
     const probe: SessionProbe = { snapshot }
-    const result: T & { merge?: SessionMerge } = this.scopeTx(() => {
-      const value = run(probe)
-      const merge = probe.attempt && this.reconcile(value.endpoint.id, probe.attempt, beforeMerge)
-      if (!merge && probe.attempt?.direct && probe.attempt.evidence?.skew) throw new RelayError("unauthorized", "the tool and hook sessions cannot be combined")
-      return merge ? { ...value, endpoint: this.whoami(merge.survivor), merge } : value
-    })
+    let result: T & { merge?: SessionMerge }
+    try {
+      result = this.scopeTx(() => {
+        const value = run(probe)
+        const merge = probe.attempt && this.reconcile(value.endpoint.id, probe.attempt, beforeMerge)
+        if (!merge && probe.attempt?.direct && probe.attempt.evidence?.skew) throw retryLiteralClaim
+        return merge ? { ...value, endpoint: this.whoami(merge.survivor), merge } : value
+      })
+    } catch (error) {
+      if (error !== retryLiteralClaim) throw error
+      return this.scopeTx(() => run({ snapshot, literalOnly: true }))
+    }
     if (result.merge) {
       const { retired, survivor } = result.merge
       for (const ids of this.pendingMail) {
@@ -2745,7 +2756,10 @@ export class RelayCore {
   }
 
   /** A read plan only. Reauthenticate and select again inside the transaction. */
-  processPlan(caller: unknown, token?: string, endpoint?: string): { pid: number; merge: boolean } | undefined {
+  processPlan(
+    caller: unknown,
+    { token, endpoint, hint }: { token?: string; endpoint?: string; hint?: unknown } = {},
+  ): { pid: number; start: string; merge: boolean; stored?: string } | undefined {
     const row =
       token !== undefined
         ? one<EndpointRow>(this.sql, "SELECT * FROM endpoints WHERE token_hash = ?", this.hash(token))
@@ -2753,15 +2767,23 @@ export class RelayCore {
           ? this.byId(endpoint)
           : undefined
     if ((token !== undefined || endpoint) && (!row || !sessionAgent(row))) return
+    if (typeof caller === "string") caller = stripControl(caller).trim()
     const process = row?.process ?? (typeof caller === "string" ? caller : null)
     const pid = processPid(process)
-    if (!pid) return
+    if (!pid || !process) return
     const rows = this.processRows(pid).filter((other) => candidate(other) && processPid(other.process) === pid)
     const exact = rows.filter((other) => other.process === process)
     if (exact.length >= 2) return
-    if (rows.length === 1 && exact[0]?.process_key && (caller === undefined || caller === process)) return
+    const stored = exact[0]?.process_key
+    const checked = caller === process && (!hint || hint === stored) && this.checkedStarts.get(process) === stored
+    if (rows.length === 1 && stored && (caller === undefined || checked)) return
     const tools = new Set(rows.filter(toolHolder).map((other) => other.harness_session))
-    return { pid, merge: rows.some((other) => !toolHolder(other) && !!other.harness_session && tools.has(other.harness_session)) }
+    return {
+      pid,
+      start: typeof hint === "string" ? hint : typeof caller === "string" ? caller : process,
+      merge: rows.some((other) => !toolHolder(other) && !!other.harness_session && tools.has(other.harness_session)),
+      ...(stored && caller === process ? { stored } : {}),
+    }
   }
 
   /** A blocked literal hook can stay split for many calls. Only re-read its start if repair could proceed. */
@@ -2775,19 +2797,30 @@ export class RelayCore {
 
   /** Fingerprint potential discovery pairs before waiting for a host read. */
   discoveryPlan(): Map<number, string> {
-    const groups = new Map<number, EndpointRow[]>()
-    for (const row of this.sql.all<EndpointRow>("SELECT * FROM endpoints WHERE process IS NOT NULL AND harness = 'claude-code' ORDER BY id")) {
-      if (!candidate(row)) continue
+    const groups = new Map<number, { rows: EndpointRow[]; holders: [string, string][] }>()
+    const group = (pid: number) => {
+      let found = groups.get(pid)
+      if (!found) {
+        found = { rows: [], holders: [] }
+        groups.set(pid, found)
+      }
+      return found
+    }
+    for (const row of this.sql.all<EndpointRow>(
+      "SELECT * FROM endpoints WHERE kind = 'agent' AND ((process IS NOT NULL AND harness = 'claude-code') OR session LIKE 'pid:%') ORDER BY id",
+    )) {
+      if (!localAgent(row)) continue
       const pid = processPid(row.process)
-      if (!pid) continue
-      const rows = groups.get(pid) ?? []
-      rows.push(row)
-      groups.set(pid, rows)
+      if (pid && candidate(row)) group(pid).rows.push(row)
+      const holder = processPid(row.session)
+      if (holder) group(holder).holders.push([row.id, row.session!])
     }
     const plan = new Map<number, string>()
-    for (const [pid, rows] of groups) {
-      if (rows.length >= 2 && rows.some((row) => row.process !== rows[0]!.process) && rows.some(toolHolder) && rows.some((row) => !toolHolder(row)))
-        plan.set(pid, JSON.stringify(rows))
+    for (const [pid, { rows, holders }] of groups) {
+      const hook = rows.find(hookWithoutWake)
+      if (!hook || (!rows.some((r) => r.process !== hook.process) && !holders.some(([id]) => id !== hook.id))) continue
+      const identity = rows.map((r) => [r.id, r.process, r.process_key, r.session, r.session_key, r.harness_session, r.surface, r.created_at])
+      plan.set(pid, JSON.stringify([identity, holders]))
     }
     return plan
   }
@@ -2835,7 +2868,7 @@ export class RelayCore {
           plausible(row.process, sample) ||
           sameInstance(caller, hint, row.process!, row.process_key, undefined, false, this.processPlatform),
       )
-      const skew = rows.length > 1 && rows.some((row) => row.process !== process)
+      const skew = !!sample && rows.length > 1 && rows.some((row) => row.process !== process)
       const observed = skew ? this.observeProcess(pid, "merge") : sample
       attempt.evidence = { pid, caller, hint, observed, rows, holders: this.processHolders(pid, process, sample), skew }
       if (skew) attempt.before = rows
@@ -2849,6 +2882,7 @@ export class RelayCore {
     if (!evidence || (attempt.session && attempt.session !== evidence.caller)) return
     const { rows, holders, observed, caller, hint } = evidence
     if (evidence.skew) {
+      if (attempt.mode === "claim" && !attempt.session) return
       const hook = attempt.mode === "hook" ? (owner ?? rows.find((row) => !toolHolder(row))?.id) : undefined
       const pair = skewPair(rows, attempt.live, observed, holders, hook, attempt)
       if (pair) return attempt.mode === "hook" ? pair.hook : pair.tool
@@ -2856,6 +2890,7 @@ export class RelayCore {
     }
     const row = rows[0]
     if (rows.length !== 1 || !row?.process || !derivedKeys(row) || holders.some((id) => id !== row.id)) return
+    if (observed && row.process_key && row.process_key !== observed.key && caller !== row.process) return
     const known = rowSessions(row, attempt.live)
     const supplied = attempt.harnessSession || evidence.eventSession
     if (new Set([...known, attempt.harnessSession, evidence.eventSession].filter(Boolean)).size > 1) return
@@ -2866,13 +2901,19 @@ export class RelayCore {
   private acceptedKey(row: EndpointRow, attempt: SessionAttempt | undefined, process: string | null, created = false): string | null {
     const current = row.process === process ? row.process_key : null
     const evidence = attempt?.evidence
-    if (!attempt || !evidence || !process || evidence.skew || !localAgent(row)) return current
+    if (!attempt || !evidence || !process || !localAgent(row)) return current
     const { caller, observed, hint, eventSession } = evidence
+    if (evidence.skew && (!current || caller !== process || current === observed?.key)) return current
     if (row.process && row.process !== caller && this.resolveInstance(attempt)?.id !== row.id) return current
     const known = rowSessions(row, attempt.live)
     if (new Set([...known, attempt.harnessSession, eventSession].filter(Boolean)).size > 1) return current
     const supplied = attempt.harnessSession || eventSession
     const near = !!supplied && known.has(supplied)
+    if (observed && (created || oldEnough(row, observed)) && canonical(caller, hint, observed, near) && canonical(process, null, observed, near)) {
+      if (this.checkedStarts.size >= 4096) this.checkedStarts.clear()
+      this.checkedStarts.set(process, observed.key)
+      return observed.key
+    }
     if (
       row.process_key &&
       row.process &&
@@ -2880,20 +2921,19 @@ export class RelayCore {
       (process === row.process || process === caller)
     )
       return row.process_key
-    if (!observed || (!created && !oldEnough(row, observed)) || !canonical(caller, hint, observed, near)) return current
-    return canonical(process, row.process_key, observed, near) ?? current
+    return current
   }
 
-  private sessionPairBefore(attempt: SessionAttempt, selected?: string): SessionPair | undefined {
+  private sessionPairBefore(attempt: SessionAttempt): SessionPair | undefined {
     const pair = sessionPair(attempt.before, attempt.live, undefined, attempt)
     if (pair && attempt.session && this.sessionPlan(pair)?.compatible) return pair
-    if (pair && pair.hook.id === selected && attempt.evidence?.skew) throw new RelayError("unauthorized", "the tool and hook sessions cannot be combined")
     return
   }
 
   private reconcile(id: string, attempt: SessionAttempt, beforeMerge?: BeforeMerge): SessionMerge | undefined {
     const { mode, live, direct } = attempt
     const skew = attempt.evidence?.skew ? attempt.evidence : undefined
+    if (skew && mode === "claim" && !attempt.session) return
     const rows = skew ? this.instanceRows(skew.pid, live).filter((row) => plausible(row.process, skew.observed)) : this.cohort(attempt.process, live)
     const current = rows.find((row) => row.id === id)
     if (!current || !sessionAgent(current)) return
@@ -3324,6 +3364,7 @@ export class RelayCore {
           if (different && (!attempt || this.resolveInstance(attempt)?.id !== row.id)) {
             if (probe) delete probe.attempt
           } else {
+            if (different && probe && row.process) probe.admitted = { id: row.id, process: row.process }
             const key = (different && session === process ? row.process : session) ?? row.session_key
             const occupied = key === row.process && attempt?.evidence?.holders.some((id) => id !== row.id)
             if (row.session === null && key && !occupied && !this.sessionHolders(key).some((id) => id !== row.id)) {
@@ -3332,7 +3373,8 @@ export class RelayCore {
               this.sql.all(`UPDATE endpoints SET session = ?, session_key = ? WHERE id = ?`, key, key, row.id)
             }
             const accepted = this.acceptedKey(row, attempt, row.process)
-            if (accepted && !row.process_key) this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, row.id)
+            if (accepted && accepted !== row.process_key && (process || !row.process_key))
+              this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, row.id)
           }
         }
       }
@@ -3468,7 +3510,8 @@ export class RelayCore {
       if (toolHolder(row)) {
         if (row.session) tools.add(row.session)
         if (row.session_key) tools.add(row.session_key)
-      } else if (row.hook_seen !== null && !row.wakers && !wakeOf(row)) hooks.push(row)
+      }
+      if (hookWithoutWake(row)) hooks.push(row)
     }
     let tree: ReturnType<RelayCore["sessionTree"]> | undefined
     for (const hook of hooks) {
@@ -3478,15 +3521,19 @@ export class RelayCore {
       let pair: SessionPair | undefined
       if (rows.length <= 1) {
         const pid = processPid(hook.process)
-        const others = pid && byPid.get(pid)
-        const occupied = pid ? (heldByPid.get(pid) ?? []) : []
-        if (pid && others && others.length > 1) {
-          const observed = this.observeProcess?.(pid, "match")
-          const possible = others.filter((row) => plausible(row.process, observed))
-          const outside = occupied.filter((row) => plausible(row.session, observed)).map((row) => row.id)
+        const others = pid ? (byPid.get(pid) ?? []) : []
+        const observed = pid ? this.observeProcess?.(pid, "match") : undefined
+        const possible = others.filter((row) => plausible(row.process, observed))
+        const outside = (pid ? (heldByPid.get(pid) ?? []) : []).filter((row) => plausible(row.session, observed)).map((row) => row.id)
+        if (possible.some((row) => row.id !== hook.id)) {
+          // A separate tool claim can leave the hook with its own token after a veto. Only discovery discounts it.
+          if (toolHolder(hook)) {
+            const index = possible.findIndex((row) => row.id === hook.id)
+            if (index >= 0) possible[index] = { ...hook, token_hash: null, connections: 0 }
+          }
           pair = skewPair(possible, live, observed, outside)
         } else {
-          if (!tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id) && !occupied.some((row) => row.id !== hook.id))
+          if (!toolHolder(hook) && !tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id) && !outside.some((id) => id !== hook.id))
             notes.set(hook.id, { wake_note: "no_tool_surface" })
           continue
         }
@@ -6209,7 +6256,7 @@ export class RelayCore {
     const holding = current.process === options.process
     const admitted = caller !== options.process
     let own = (!admitted || holding) && this.holds(current, options)
-    if (own && holding && !agent && options.transient && options.probe && current.harness === "claude-code") {
+    if (own && holding && (admitted || (!agent && params.kind !== "session_end")) && options.transient && options.probe && current.harness === "claude-code") {
       const eventSession = typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id) ? params.session_id : null
       const attempt = this.beginSession(
         options.probe,
@@ -6225,10 +6272,10 @@ export class RelayCore {
         if (admitted || attempt.evidence.skew) attempt.session = options.callerSession ?? (current.session ? (caller ?? null) : null)
       }
       if (admitted && (!attempt || this.resolveInstance(attempt, endpoint)?.id !== endpoint)) own = false
-      if (!own || params.kind === "session_end") delete options.probe.attempt
+      if (!own || agent || params.kind === "session_end") delete options.probe.attempt
       else {
         const accepted = this.acceptedKey(current, attempt, current.process)
-        if (accepted && !current.process_key) this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, current.id)
+        if (accepted && accepted !== current.process_key) this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, current.id)
       }
     }
     if (own && !agent && params.kind === "tool") {
@@ -10987,11 +11034,17 @@ function toolHolder(row: EndpointRow): boolean {
   return row.token_hash !== null || row.connections > 0
 }
 
+function hookWithoutWake(row: EndpointRow): boolean {
+  return row.hook_seen !== null && !row.wakers && !wakeOf(row)
+}
+
 function candidate(row: EndpointRow): boolean {
   // The socket that requested leave can remain connected after its token was cleared.
   if (!row.token_hash && !row.session && !row.session_key && row.hook_seen === null && row.hook_ended !== null) return false
   return sessionAgent(row) && !!(row.session || row.session_key || toolHolder(row))
 }
+
+const retryLiteralClaim = Symbol("retry literal claim")
 
 function hookForTransfer(attempt: SessionAttempt | undefined, id: string, key: string | null): EndpointRow | undefined {
   if (!attempt || attempt.mode === "hook" || attempt.direct || !key) return

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { type HookParams, RelayClient, startBroker, readOwnedFile } from "@scp-dev/broker"
 import { tmpdir } from "node:os"
@@ -130,6 +130,32 @@ test("server hooks use supplied process starts and confine file access", async (
     expect(() => readOwnedFile(root)).toThrow()
     expect(() => readOwnedFile(join(root, "link"))).toThrow()
   } finally {
+    await broker.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("direct hook fallback reads a hint only on Linux", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hook-direct-"))
+  const dir = join(root, "state")
+  const broker = await startBroker({ dir, idleMs: 0 })
+  const claim = spyOn(broker.core, "claim")
+  try {
+    const entry = JSON.stringify(join(import.meta.dir, "hooks.ts"))
+    const code = `import { relayHookCommand } from ${entry}; await relayHookCommand(["claude", "--no-inject"], () => {})`
+    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", code], {
+      env: { PATH: process.env.PATH, HOME: root, SCP_DIR: dir, SCP_NAME: "direct", CLAUDECODE: "1", CLAUDE_PID: String(process.pid) },
+      stdin: new Blob([JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Read" })]),
+      stderr: "pipe",
+    })
+    expect(await child.exited, await new Response(child.stderr).text()).toBe(0)
+    const literal = processKey(process.pid)
+    const fields = claim.mock.calls[0]?.[0]
+    expect(fields).toMatchObject({ process: literal, session: literal })
+    if (process.platform === "darwin") expect(fields).not.toHaveProperty("process_key")
+    else expect(fields).toHaveProperty("process_key", expect.any(String))
+  } finally {
+    claim.mockRestore()
     await broker.stop()
     rmSync(root, { recursive: true, force: true })
   }

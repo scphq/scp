@@ -946,8 +946,9 @@ pub fn wake_ticket(env: &Env) -> Option<String> {
 }
 
 /// Only direct local clients add evidence to the final claim.
-pub fn attach_process_key(claim: &mut Claim) {
-    if field(claim, "harness") == "claude-code"
+pub fn attach_process_key(claim: &mut Claim, env: &Env) {
+    if !is(env, "SCP_TRANSPORT", "cloud")
+        && field(claim, "harness") == "claude-code"
         && !claim.contains_key("subagent")
         && !field(claim, "session").starts_with("sub:")
         && let Some(pid) = crate::ps::start_key::full_pid(field(claim, "process"))
@@ -976,7 +977,9 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .clone();
-        attach_process_key(&mut claim);
+        attach_process_key(&mut claim, &env(&[("SCP_TRANSPORT", "cloud")]));
+        assert!(!claim.contains_key("process_key"));
+        attach_process_key(&mut claim, &Env::new());
         assert_eq!(
             field(&claim, "process_key"),
             crate::ps::observe_start(pid).unwrap().key
@@ -985,11 +988,11 @@ mod tests {
         assert_eq!(field(&claim, "session"), process);
         claim.remove("process_key");
         claim.insert("process".into(), Value::String(format!("pid:{pid}")));
-        attach_process_key(&mut claim);
+        attach_process_key(&mut claim, &Env::new());
         assert!(!claim.contains_key("process_key"));
         claim.insert("process".into(), Value::String(process));
         claim.insert("harness".into(), Value::String("cli".into()));
-        attach_process_key(&mut claim);
+        attach_process_key(&mut claim, &Env::new());
         assert!(!claim.contains_key("process_key"));
     }
 

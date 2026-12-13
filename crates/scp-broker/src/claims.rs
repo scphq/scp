@@ -2039,17 +2039,15 @@ impl Core {
                 "handle is not valid: lowercase letters, digits, . _ -",
             ));
         }
+        let process = clean_text(claim.get("process"), "process", 128)?;
         let mut fields = Fields {
             model: clean_text(claim.get("model"), "model", 128)?,
             cwd: clean_text(claim.get("cwd"), "cwd", 1024)?,
             parent: clean_text(claim.get("parent"), "parent", 128)?,
             labels: clean_labels(claim.get("labels"))?,
             session: clean_text(claim.get("session"), "session", 128)?,
-            process: clean_text(claim.get("process"), "process", 128)?,
-            original_process: claim
-                .get("process")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            original_process: process.clone(),
+            process,
             process_key: claim
                 .get("process_key")
                 .and_then(Value::as_str)
@@ -2503,6 +2501,7 @@ pub async fn hello_claim(
     let addresses = core.state.addresses.clone();
     let mut retry = false;
     let (claimed, merged) = loop {
+        let mut retry_direct = false;
         let attempt = crate::procs::checked_transaction(core.store.clone(), retry, async {
             let mut claimed = Box::pin(hello_transaction(core, params, transient)).await?;
             let direct = claimed.proof.as_ref().is_some_and(|p| p.direct && p.skew());
@@ -2513,21 +2512,17 @@ pub async fn hello_claim(
                 None => None,
             };
             if direct && merged.is_none() {
-                return Err(RpcError::new(
-                    ErrorCode::Unauthorized,
-                    "the tool and hook sessions cannot be combined",
-                ));
+                // Roll back the provisional supersession and retry the ordinary claim.
+                retry_direct = true;
+                return Err(RpcError::internal());
             }
             Ok::<_, RpcError>((claimed, merged))
         })
         .await;
         match attempt {
             Ok(Some(claimed)) => break claimed,
-            Ok(None) => {
-                retry = true;
-                core.state.addresses = addresses.clone();
-                core.state.deferred = None;
-            }
+            Ok(None) => {}
+            Err(_) if retry_direct && !retry => {}
             Err(error) => {
                 core.state.addresses = addresses;
                 if let Some((endpoint, detail)) = core.state.deferred.take() {
@@ -2537,6 +2532,9 @@ pub async fn hello_claim(
                 return Err(error);
             }
         }
+        retry = true;
+        core.state.addresses = addresses.clone();
+        core.state.deferred = None;
     };
     drop(addresses);
     let repaired = merged.is_some();
@@ -2582,7 +2580,12 @@ pub async fn hello_claim(
         let surface = if params.contains_key("resume") {
             Some(crate::state::Surface {
                 instance: instance.to_owned(),
-                process: text(&row, "process").map(str::to_owned),
+                process: if accepted {
+                    text(&row, "process")
+                } else {
+                    params.get("process").and_then(Value::as_str).or_else(|| text(&row, "process"))
+                }
+                .map(str::to_owned),
                 harness_session: params
                     .get("harness_session")
                     .and_then(Value::as_str)
@@ -2753,7 +2756,7 @@ impl Core {
         let proof = if text(row, "harness") == Some("claude-code") {
             self.session_proof(SessionInput {
                 call: SessionCall::Resume,
-                process: params.get("process").and_then(Value::as_str).or(stored),
+                process: process.as_deref(),
                 hint: params.get("process_key").and_then(Value::as_str),
                 key: session.as_deref(),
                 reported: reported.as_deref(),
