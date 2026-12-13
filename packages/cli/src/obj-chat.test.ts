@@ -871,3 +871,228 @@ describe("the side-chat launcher's lifetime", () => {
     expect(await gone(pid)).toBe(true)
   })
 })
+
+describe("chat_sync confirmation", () => {
+  const turn = { id: "m", seq: 1, thread: `chat:${turnTag.chat}`, obj: turnTag, body: { text: "question" } }
+  const input = chatInput(line({ chat_sync: true, harness: "/usr/bin/true" }))
+  test("only the explicit stdin flag enables chat_sync", () => {
+    expect(input.chat_sync).toBe(true)
+    for (const chat_sync of [undefined, false, 1, "true"]) expect(chatInput(line({ chat_sync }))).not.toHaveProperty("chat_sync")
+  })
+
+  for (const state of ["ended", "failed", "stop", "unknown"]) {
+    test(`chat_sync stops at binding on ${state}`, async () => {
+      const calls: [string, Record<string, unknown>][] = []
+      const client = fakeClient((method) => {
+        if (method === "obj_chat_state") return { state }
+        if (method === "inbox") return { messages: [turn] }
+      }, calls)
+      expect(await runChat(input, { connect: async () => client as never, env: {} })).toBe("ended")
+      expect(calls.map(([method]) => method)).toEqual(["hello", "obj_chat_state"])
+    })
+  }
+
+  test("chat_sync rechecks a pending reply after resume and discards it on a definitive refusal", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    const first = fakeClient((method) => {
+      if (method === "obj_chat_state") return { state: "ready" }
+      if (method === "inbox") return { messages: [turn] }
+      if (method === "obj_chat_reply") {
+        first.drop()
+        return new Error("closed")
+      }
+    }, calls)
+    const second = fakeClient((method) => {
+      if (method === "obj_chat_state") return new RelayError("unauthorized", "no access")
+    }, calls)
+    const clients = [first, second]
+    expect(await runChat(input, { connect: async () => clients.shift() as never, env: {} })).toBe("ended")
+    expect(calls.map(([method]) => method)).toEqual([
+      "hello",
+      "obj_chat_state",
+      "inbox",
+      "obj_chat_state",
+      "obj_chat_state",
+      "obj_chat_reply",
+      "hello",
+      "obj_chat_state",
+    ])
+    expect(calls.at(-2)?.[1]).toEqual({ resume: "resume-1" })
+    expect(second.closed).toBe(true)
+  })
+
+  for (const method of ["obj_chat_state", "inbox"]) {
+    for (const persistent of [false, true]) {
+      test(`chat_sync ${persistent ? "bounds repeated" : "recovers from one"} internal error on ${method}`, async () => {
+        let time = 0
+        let failed = false
+        let read = false
+        const calls: [string, Record<string, unknown>][] = []
+        const client = fakeClient((op, params) => {
+          if (params.state === "failed") return {}
+          if (op === method && (persistent || !failed)) {
+            failed = true
+            return new RelayError("internal" as RelayError["code"], "temporary error")
+          }
+          if (op === "obj_chat_state") return { state: read ? "ended" : "ready" }
+          if (op === "inbox") {
+            read = true
+            return { messages: [] }
+          }
+        }, calls)
+        const result = await runChat(input, {
+          connect: async () => client as never,
+          env: {},
+          now: () => time,
+          sleep: async (ms) => {
+            time += ms
+          },
+        })
+        expect(result).toBe(persistent ? "broker_lost" : "ended")
+        expect(time).toBe(persistent ? 60_000 : 1000)
+        expect(read).toBe(!persistent)
+        if (persistent) expect(calls.at(-1)?.[1]).toMatchObject({ state: "failed", token: input.token })
+      })
+    }
+  }
+
+  test("chat_sync reconnecting never grants a second minute after losing the broker", async () => {
+    const calls: [string, Record<string, unknown>][] = []
+    let time = 0
+    const client = fakeClient((method) => {
+      if (method === "obj_chat_state") return { state: "ready" }
+      if (method === "inbox") {
+        time += 55_000
+        client.drop()
+        return new Error("closed")
+      }
+    }, calls)
+    const result = await runChat(input, {
+      connect: async () => {
+        if (client.closed) throw new BrokerUnavailable("broker offline")
+        return client as never
+      },
+      env: {},
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms
+      },
+    })
+    expect(result).toBe("broker_lost")
+    expect(time).toBe(60_000)
+  })
+
+  test("chat_sync awaits explicit ready before each turn and discards a pending reply on refusal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chat-confirm-"))
+    const harness = join(dir, "run")
+    writeFileSync(harness, `#!/bin/sh\necho turn >> "${dir}/turns"\necho answer\n`, { mode: 0o755 })
+    const calls: [string, Record<string, unknown>][] = []
+    const answers = [{ state: "ready" }, {}, { state: "starting" }, { state: "ready" }, new RelayError("not_found", "gone")]
+    const client = fakeClient((method) => {
+      if (method === "obj_chat_state") return answers.shift() ?? { state: "ended" }
+      if (method === "inbox") return { messages: [turn] }
+    }, calls)
+    let retries = 0
+    try {
+      expect(
+        await runChat(
+          { ...input, harness },
+          {
+            connect: async () => client as never,
+            env: {},
+            sleep: async () => {
+              expect(existsSync(join(dir, "turns"))).toBe(false)
+              retries++
+            },
+          },
+        ),
+      ).toBe("ended")
+      expect(retries).toBe(2)
+      expect(readFileSync(join(dir, "turns"), "utf8")).toBe("turn\n")
+      expect(calls.some(([method]) => method === "obj_chat_reply")).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("chat_sync counts a hanging initial report toward the monotonic minute and ignores late ready", async () => {
+    let now = 0
+    let fire: (() => void) | undefined
+    const calls: [string, Record<string, unknown>][] = []
+    const response = Promise.withResolvers<{ state: string }>()
+    const client = fakeClient((method, params) => {
+      if (method === "obj_chat_state" && params.state === "ready") return response.promise
+    }, calls)
+    const result = runChat(input, {
+      connect: async () => client as never,
+      env: {},
+      now: () => now,
+      after: (ms, fn) => {
+        expect(ms).toBe(60_000)
+        fire = fn
+        return () => {
+          fire = undefined
+        }
+      },
+    })
+    await Bun.sleep(0)
+    expect(calls.at(-1)?.[0]).toBe("obj_chat_state")
+    now = 60_000
+    expect(fire).toBeDefined()
+    fire!()
+    expect(await result).toBe("broker_lost")
+    response.resolve({ state: "ready" })
+    await Bun.sleep(0)
+    expect(client.closed).toBe(true)
+    expect(calls.at(-1)?.[1]).toMatchObject({ state: "failed" })
+    expect(calls.some(([method]) => method === "inbox")).toBe(false)
+  })
+
+  test("chat_sync stops a running process group while the local connection and its single state request hang", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chat-hung-"))
+    const harness = join(dir, "run")
+    writeFileSync(harness, `#!/bin/sh\nsleep 40 &\necho $$ $! > "${dir}/pids"\nwait\necho late\n`, { mode: 0o755 })
+    const calls: [string, Record<string, unknown>][] = []
+    let now = 0
+    let fire: (() => void) | undefined
+    let probes = 0
+    const hung = Promise.withResolvers<void>()
+    const client = fakeClient((method, params) => {
+      if (method === "obj_chat_state" && params.state === "ready") {
+        if (++probes <= 2) return { state: "ready" }
+        hung.resolve()
+        return new Promise(() => {})
+      }
+      if (method === "inbox") return { messages: [turn] }
+    }, calls)
+    const result = runChat(
+      { ...input, harness },
+      {
+        connect: async () => client as never,
+        env: {},
+        now: () => now,
+        after: (ms, fn) => {
+          expect(ms).toBe(60_000)
+          fire = fn
+          return () => {
+            fire = undefined
+          }
+        },
+      },
+    )
+    try {
+      await hung.promise
+      const pids = readFileSync(join(dir, "pids"), "utf8").trim().split(" ").map(Number)
+      expect(client.closed).toBe(false)
+      now = 60_000
+      fire!()
+      expect(await result).toBe("broker_lost")
+      expect(probes).toBe(3)
+      expect(calls.some(([method]) => method === "obj_chat_reply")).toBe(false)
+      for (const pid of pids) expect(await gone(pid)).toBe(true)
+    } finally {
+      client.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 15_000)
+})

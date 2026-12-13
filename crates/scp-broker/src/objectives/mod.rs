@@ -2,6 +2,7 @@
 //! org's spaces through the hub, and what the broker does around every call: the messages it delivers, the agents it wakes, the
 //! watchers it tells and the side chats it starts and stops.
 mod calls;
+pub(crate) mod chat_sync;
 mod engine;
 mod external;
 mod host;
@@ -14,6 +15,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use scp_core::protocol::{ErrorCode, RelayError};
 use scp_objectives::engine::{
@@ -21,7 +23,7 @@ use scp_objectives::engine::{
 };
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 pub(crate) use calls::{
     execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
@@ -34,7 +36,11 @@ use crate::core::{Core, text};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue, Storage};
+use chat_sync::{HubChat, Reservation};
 use engine::ForHostExt;
+
+// Allow the launcher its 5 s harness group grace plus 5 s to finish cleanup.
+const LAUNCHER_KILL_GRACE: Duration = Duration::from_secs(10);
 
 /// a test-only hook's value: read only while `SCP_TEST_HOOKS=1` is set as well, so no single production variable turns one on
 pub(crate) fn test_hook(name: &str) -> Option<String> {
@@ -68,10 +74,28 @@ pub(crate) enum ChatOut {
     Message(ObjChatMessageOut),
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum ChatOrigin<'a> {
     Local,
     Provider(&'a str),
     Hub(&'a str),
+    Synced(&'a str, &'a HubChat, u64),
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) enum ChatId {
+    Legacy(String),
+    Synced(HubChat),
+}
+
+pub(crate) struct PendingChat {
+    pub params: Map<String, Value>,
+    pub report: Report,
+}
+
+pub(crate) struct Launcher {
+    report: Report,
+    stop: Arc<Notify>,
 }
 
 /// what objectives made since the last flush: delivered once its change committed
@@ -131,8 +155,10 @@ pub struct Obj {
     /// whether objectives is served now: the engine always, an external provider once it answered its capabilities
     pub(crate) served: Arc<AtomicBool>,
     pub(crate) watch: HashMap<ConnectionId, Watch>,
-    /// the side chat launchers this broker started, by chat: their process ids
-    pub(crate) chats: Shared<HashMap<String, u32>>,
+    pub(crate) chats: Shared<HashMap<ChatId, Launcher>>,
+    pub(crate) pending_chats: HashMap<HubChat, PendingChat>,
+    pub(crate) reservations: HashMap<HubChat, Reservation>,
+    chat_changed: Arc<Notify>,
     /// the side chat launcher (`swarm obj-chat`); without it a chat start fails `unsupported`
     pub(crate) chat_command: Option<Vec<String>>,
     pub(crate) remote_peek: bool,
@@ -166,6 +192,9 @@ impl Obj {
             served: Arc::new(AtomicBool::new(true)),
             watch: HashMap::new(),
             chats: Arc::default(),
+            pending_chats: HashMap::new(),
+            reservations: HashMap::new(),
+            chat_changed: Arc::default(),
             chat_command: None,
             remote_peek: false,
             dir,
@@ -238,6 +267,9 @@ pub async fn configure(
     env: &std::collections::BTreeMap<String, String>,
     cli: Option<&[String]>,
 ) -> Result<(), String> {
+    core.restore_chats()
+        .await
+        .map_err(|_| "could not load the hub chat registry".to_owned())?;
     core.obj.remote_peek = env
         .get("SCP_OBJ_CHAT_REMOTE_PEEK")
         .is_some_and(|v| v == "1");
@@ -265,6 +297,10 @@ pub async fn configure(
 /// Starts what runs beside the core: an external provider's principal syncs, host call retries and frames.
 pub fn spawn(shared: &crate::core::SharedCore, core: &mut Core) {
     let _ = core.obj.shared.set(Arc::downgrade(shared));
+    tokio::spawn(chat_sync::watchdog(
+        Arc::downgrade(shared),
+        core.obj.chat_changed.clone(),
+    ));
     if let Some(external) = core.obj.external.clone() {
         tokio::spawn(external.run(shared.clone()));
     }
@@ -470,7 +506,9 @@ impl Core {
                         self.obj_chat_start(chat, ChatOrigin::Local, None).await;
                     }
                 }
-                ChatOut::End(chat) => self.obj_chat_stop(&chat.chat, Some(&chat.endpoint)),
+                ChatOut::End(chat) => {
+                    self.obj_chat_stop(&chat.chat, Some(&chat.endpoint)).await;
+                }
                 ChatOut::Message(m) => {
                     for (conn, _) in &watchers {
                         let Ok(caller) = self.obj_conn_caller(*conn).await else {
@@ -715,6 +753,7 @@ impl Core {
 
     /// the side chats objectives ends during the sweep, and its retention purge
     pub(crate) async fn obj_sweep(&mut self) {
+        self.sweep_chat_markers(crate::core::now_ms()).await;
         let due = self
             .store
             .all(
@@ -732,34 +771,25 @@ impl Core {
     }
 
     /// stops a chat's launcher: the process this broker started, and any connection of the chat endpoint
-    pub(crate) fn obj_chat_stop(&self, chat: &str, endpoint: Option<&str>) {
-        if let Some(pid) = locked(&self.obj.chats).get(chat).copied()
-            && let Ok(pid) = i32::try_from(pid)
-        {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-        let tail: String = chat
-            .chars()
-            .rev()
-            .take(6)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let handle = endpoint.map_or_else(|| format!("chat-{tail}"), str::to_owned);
-        if !handle.starts_with("chat-") {
+    pub(crate) async fn obj_chat_stop(&self, chat: &str, endpoint: Option<&str>) {
+        if self.registered_chat(chat).is_some() {
             return;
         }
-        let id = self
-            .state
-            .addresses
-            .iter()
-            .find(|(_, a)| a.as_str() == format!("local/{handle}"))
-            .map(|(id, _)| id.clone());
-        if let Some(id) = id {
-            self.state.close_endpoint(&id, 0);
+        if let Some(child) = locked(&self.obj.chats).get(&ChatId::Legacy(chat.to_owned())) {
+            child.stop.notify_one();
+        }
+        let tail = chat.char_indices().rev().nth(5).map_or(0, |(at, _)| at);
+        let handle = endpoint.map_or_else(|| format!("chat-{}", &chat[tail..]), str::to_owned);
+        if handle.starts_with("chat-")
+            && let Ok(Some(row)) = self.by_handle(&handle).await
+            && self.local_row(&row)
+            && text(&row, "harness") == Some("obj-chat")
+            && text(&row, "labels")
+                .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                .is_some_and(|labels| labels["obj_chat"] == chat)
+            && let Some(id) = text(&row, "id")
+        {
+            self.state.close_endpoint(id, 0);
         }
     }
 
@@ -796,7 +826,7 @@ impl Core {
             return None;
         }
         match origin {
-            ChatOrigin::Hub(endpoint) => {
+            ChatOrigin::Hub(endpoint) | ChatOrigin::Synced(endpoint, _, _) => {
                 let account = self
                     .federation
                     .account
@@ -839,9 +869,14 @@ impl Core {
         chat: ObjChatLaunch,
         origin: ChatOrigin<'_>,
         report: Option<external::Report>,
-    ) {
-        if locked(&self.obj.chats).contains_key(&chat.chat) {
-            return;
+    ) -> bool {
+        let id = match origin {
+            ChatOrigin::Synced(_, key, _) => ChatId::Synced(key.clone()),
+            _ if self.registered_chat(&chat.chat).is_some() => return false,
+            _ => ChatId::Legacy(chat.chat.clone()),
+        };
+        if locked(&self.obj.chats).contains_key(&id) {
+            return false;
         }
         let shared = self.obj.core();
         let report = report.unwrap_or_else(|| {
@@ -866,7 +901,7 @@ impl Core {
         });
         let Some(mut process) = self.obj.chat_launcher() else {
             report("unsupported".into(), false);
-            return;
+            return false;
         };
         let mut line = match serde_json::to_value(&chat) {
             Ok(Value::Object(fields)) => fields,
@@ -877,34 +912,102 @@ impl Core {
         if let Some(digest) = self.chat_digest(&chat, origin).await {
             line.insert("peek_digest".into(), digest);
         }
+        if let ChatOrigin::Synced(_, key, generation) = origin {
+            if self.live_chat(key).is_err()
+                || !key.owns(self)
+                || !self.bridge().is_some_and(|b| b.sync_link(generation))
+            {
+                return false;
+            }
+            line.insert("chat_sync".into(), json!(true));
+        }
         let input = format!("{}\n", Value::Object(line));
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(_) => {
                 report("the launcher could not start".into(), false);
-                return;
+                return false;
             }
         };
-        if let Some(pid) = child.id() {
-            locked(&self.obj.chats).insert(chat.chat.clone(), pid);
+        if let ChatId::Synced(key) = &id {
+            self.chat_spawned(key);
         }
         let chats = self.obj.chats.clone();
-        let id = chat.chat;
-        tokio::spawn(async move {
-            if let Some(mut stdin) = child.stdin.take() {
+        let stop = Arc::new(Notify::new());
+        locked(&chats).insert(
+            id.clone(),
+            Launcher {
+                report: report.clone(),
+                stop: stop.clone(),
+            },
+        );
+        if let Some(mut stdin) = child.stdin.take() {
+            tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
                 let _ = stdin.write_all(input.as_bytes()).await;
                 let _ = stdin.shutdown().await;
+            });
+        }
+        tokio::spawn(async move {
+            let legacy = matches!(id, ChatId::Legacy(_));
+            let status = tokio::select! {
+                status = child.wait() => status,
+                _ = stop.notified() => {
+                    if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                    }
+                    if legacy {
+                        child.wait().await
+                    } else {
+                        match tokio::time::timeout(LAUNCHER_KILL_GRACE, child.wait()).await {
+                            Ok(status) => status,
+                            Err(_) => {
+                                let _ = child.start_kill();
+                                child.wait().await
+                            }
+                        }
+                    }
+                }
+            };
+            let remove = || {
+                let mut children = locked(&chats);
+                if children
+                    .get(&id)
+                    .is_some_and(|c| Arc::ptr_eq(&c.stop, &stop))
+                {
+                    children.remove(&id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if let (ChatId::Synced(key), Some(shared)) = (&id, shared) {
+                let mut core = shared.lock().await;
+                if !remove() || core.state.closing {
+                    return;
+                }
+                let Some(launch) = core.obj.reservations.get(key) else {
+                    return;
+                };
+                if launch.stopped_at.is_some() {
+                    return;
+                }
+                let expired = !launch.active(tokio::time::Instant::now());
+                core.stop_hub_chat(key, crate::core::now_ms()).await;
+                if expired {
+                    report("chat confirmation timed out".into(), false);
+                    return;
+                }
+            } else if !remove() {
+                return;
             }
-            drop(input);
-            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(0);
-            locked(&chats).remove(&id);
-            if code == 0 {
-                report("the launcher exited".into(), true);
-            } else {
-                report(format!("the launcher exited {code}"), false);
+            match status.ok().and_then(|s| s.code()) {
+                Some(0) => report("the launcher exited".into(), true),
+                Some(code) => report(format!("the launcher exited {code}"), false),
+                None => report("the launcher exited".into(), legacy),
             }
         });
+        true
     }
 
     /// the objective a grant carries: `{item?, kind?, brief?}` or `false`, checked and stored as JSON

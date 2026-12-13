@@ -37,6 +37,7 @@ export type ChatInput = {
   mode: "fork" | "seeded"
   seed: string
   peek_digest?: PeekDigest
+  chat_sync?: true
 }
 
 type SeededFamily = "codex" | "grok" | "muse"
@@ -137,6 +138,7 @@ export function chatInput(line: string): ChatInput {
     mode,
     seed: typeof parsed.seed === "string" ? parsed.seed : "",
   }
+  if (parsed.chat_sync === true) input.chat_sync = true
   if (parsed.mode === "seeded" && validDigest(parsed.peek_digest, input)) input.peek_digest = parsed.peek_digest
   return input
 }
@@ -439,9 +441,9 @@ export function stopTurn(child: ChildProcess, graceMs = KILL_GRACE_MS): Promise<
   }
   signal("SIGTERM")
   return new Promise((resolve) => {
-    const deadline = Date.now() + graceMs
+    const deadline = performance.now() + graceMs
     const check = setInterval(() => {
-      if (!gone() && Date.now() < deadline) return
+      if (!gone() && performance.now() < deadline) return
       clearInterval(check)
       if (!gone()) signal("SIGKILL")
       resolve()
@@ -507,12 +509,13 @@ function runTurn(
       void abort()
         .then(
           (stop) => {
-            if (stop && !aborted) {
+            if (stop && !settled && !aborted) {
               aborted = true
               halt()
             }
           },
           (error: unknown) => {
+            if (settled) return
             failure = { error }
             aborted = true
             halt()
@@ -573,22 +576,54 @@ export type ChatDeps = {
   env: NodeJS.ProcessEnv
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  after?: (ms: number, fn: () => void) => () => void
   turnTimeout?: typeof turnTimeout
   /** stop the running turn's harness and exit when the broker stops the launcher */
   signals?: boolean
   log?: (line: string) => void
 }
 
-/**
- * runs a side chat until it is over: claims the chat's endpoint, reports ready with the launch credential, then answers each human turn on
- * the chat's thread with one harness run, reported as `obj_chat_reply`. It stops when the chat ends (a reply or state report says so), when
- * its endpoint is retired (the broker refuses it), and when its broker stays unreachable for {@link RECONNECT_MS}.
- */
+const CONFIRM_MS = 60_000
+const later = (ms: number, fn: () => void) => {
+  const timer = setTimeout(fn, ms)
+  return () => clearTimeout(timer)
+}
+
+/** Run one side chat. The confirmation deadline also covers a stalled broker request. */
 export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExit> {
-  const now = deps.now ?? Date.now
+  const now = deps.now ?? (() => performance.now())
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   const log = deps.log ?? ((line: string) => void process.stderr.write(`${line}\n`))
-  let client = await deps.connect()
+  const running: { child: ChildProcess | null } = { child: null }
+  let client!: RelayClient
+  let stopped = false
+  let deadline = Infinity
+  let cancel: (() => void) | undefined
+  let expire!: () => void
+  const expired = new Promise<ChatExit>((resolve) => {
+    expire = () => {
+      if (stopped) return
+      stopped = true
+      if (client && !client.closed) void state("failed", "chat confirmation timed out").catch(() => {})
+      resolve("broker_lost")
+    }
+  })
+  const live = () => {
+    if (now() >= deadline) expire()
+    return !stopped
+  }
+  const renew = () => {
+    deadline = now() + CONFIRM_MS
+    cancel?.()
+    cancel = (deps.after ?? later)(CONFIRM_MS, expire)
+  }
+  const stop = () => {
+    stopped = true
+    client?.close()
+    const child = running.child
+    void (child ? stopTurn(child) : Promise.resolve()).then(() => process.exit(0))
+  }
+  const signals = ["SIGTERM", "SIGINT", "SIGHUP"] as const
   const state = (s: "ready" | "failed", reason?: string) =>
     client.request<{ state?: string }>("obj_chat_state", { chat: input.chat, state: s, token: input.token, ...(reason ? { reason } : {}) })
   const fail = async (reason: string) => {
@@ -596,40 +631,15 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     client.close()
     return "ended" as const
   }
-  if (!input.harness) return fail("the agent's harness is not known")
   let resume: string | undefined
-  try {
-    const hello = await client.hello({
-      claim: {
-        handle: input.endpoint,
-        exact: true,
-        harness: "obj-chat",
-        labels: { obj_chat: input.chat },
-        in: ["kind:human"],
-        out: ["kind:human"],
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-      },
-    })
-    resume = hello.token
-  } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error))
-  }
-  let lostAtStart = false
-  try {
-    await state("ready")
-  } catch (error) {
-    client.close()
-    if (!brokerStopping(error)) return "ended"
-    lostAtStart = true
-  }
   const reconnect = async (): Promise<ChatExit | null> => {
     client.close()
     if (!resume) return "broker_lost"
-    const deadline = now() + RECONNECT_MS
-    while (now() < deadline) {
+    const until = Math.min(deadline, now() + RECONNECT_MS)
+    while (!stopped && now() < until) {
       let next: RelayClient
       try {
-        const connected = await within(deps.connect(), deadline - now(), (late) => late.close())
+        const connected = await within(deps.connect(), until - now(), (late) => late.close())
         if (!connected) return "broker_lost"
         next = connected.value
       } catch (error) {
@@ -638,8 +648,8 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
         continue
       }
       try {
-        const resumed = await within(next.hello({ resume }), deadline - now(), () => undefined)
-        if (!resumed) {
+        const resumed = await within(next.hello({ resume }), until - now(), () => undefined)
+        if (!resumed || !live()) {
           next.close()
           return "broker_lost"
         }
@@ -660,18 +670,40 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     client.close()
     return true
   }
-  const tail = input.mode === "seeded" ? transcriptTail(input.transcript, TRANSCRIPT_BYTES, seedTime(input.seed)) : ""
-  const turns: ChatState = { forked: null, seededSession: null, turns: [] }
-  const running: { child: ChildProcess | null } = { child: null }
-  const thread = `chat:${input.chat}`
-  let stopped = false
-  const stop = () => {
-    stopped = true
-    client.close()
-    const child = running.child
-    void (child ? stopTurn(child) : Promise.resolve()).then(() => process.exit(0))
+  let checking: Promise<ChatExit | null> | null = null
+  const confirm = (): Promise<ChatExit | null> => {
+    checking ??= (async (): Promise<ChatExit | null> => {
+      let delay = 1000
+      while (live()) {
+        if (client.closed) {
+          const exit = await reconnect()
+          if (exit) return exit
+        }
+        try {
+          const answer = await state("ready")
+          if (!live()) break
+          if (answer?.state === "ready") {
+            renew()
+            return null
+          }
+          if (["stop", "unknown", "ended", "failed"].includes(answer?.state ?? "")) return "ended"
+        } catch (error) {
+          if (over(error)) return "ended"
+          if (gone(error)) {
+            const exit = await reconnect()
+            if (exit) return exit
+            continue
+          }
+        }
+        await sleep(Math.min(delay, Math.max(0, deadline - now())))
+        delay = Math.min(delay * 2, 8000)
+      }
+      return "broker_lost"
+    })().finally(() => {
+      checking = null
+    })
+    return checking
   }
-  if (deps.signals) for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.once(signal, stop)
   /** whether the chat still runs: the server answers a repeated ready report with the chat's state, and anything but `ready`, or a refusal, means it is over */
   const chatRuns = async (): Promise<boolean> => {
     try {
@@ -686,6 +718,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
   /** the connection back, or why the launcher is over: a lost broker past the reconnect window, a retired endpoint, an ended chat */
   let lost: Promise<ChatExit | null> | null = null
   const recover = (): Promise<ChatExit | null> => {
+    if (input.chat_sync) return confirm()
     lost ??= (async () => {
       const exit = await reconnect()
       if (exit) return exit
@@ -695,13 +728,47 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     })
     return lost
   }
-  if (lostAtStart) {
-    const exit = await recover()
-    if (exit) return exit
-  }
-  let finished = null as ChatExit | null
-  let after: number | undefined
-  try {
+  const serve = async (): Promise<ChatExit> => {
+    client = await deps.connect()
+    if (!live()) {
+      client.close()
+      return "broker_lost"
+    }
+    if (!input.harness) return fail("the agent's harness is not known")
+    try {
+      const hello = await client.hello({
+        claim: {
+          handle: input.endpoint,
+          exact: true,
+          harness: "obj-chat",
+          labels: { obj_chat: input.chat },
+          in: ["kind:human"],
+          out: ["kind:human"],
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+        },
+      })
+      resume = hello.token
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error))
+    }
+    if (input.chat_sync) {
+      const exit = await confirm()
+      if (exit) return exit
+    } else {
+      try {
+        await state("ready")
+      } catch (error) {
+        client.close()
+        if (!brokerStopping(error)) return "ended"
+        const exit = await recover()
+        if (exit) return exit
+      }
+    }
+    const tail = input.mode === "seeded" ? transcriptTail(input.transcript, TRANSCRIPT_BYTES, seedTime(input.seed)) : ""
+    const turns: ChatState = { forked: null, seededSession: null, turns: [] }
+    const thread = `chat:${input.chat}`
+    let finished = null as ChatExit | null
+    let after: number | undefined
     for (;;) {
       let messages: Envelope[]
       let next: number | undefined
@@ -719,7 +786,10 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
           continue
         }
         if (over(error)) return "retired"
-        throw error
+        if (!input.chat_sync) throw error
+        await sleep(Math.min(1000, Math.max(0, deadline - now())))
+        if (!live()) return "broker_lost"
+        continue
       }
       for (const message of messages) {
         if (typeof message.seq === "number" && after !== undefined && message.seq <= after) continue
@@ -728,9 +798,18 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
         const tagged = message.obj?.type === "chat" && message.obj.chat === input.chat
         if (onThread && !tagged) log(`obj-chat ${input.chat}: message ${message.id} on the chat's thread is not a turn the server sent, ignored`)
         if (onThread && tagged) {
+          if (input.chat_sync) {
+            const exit = await confirm()
+            if (exit || !live()) return exit ?? "broker_lost"
+          }
           const turn = chatTurn(input, turns, tail, text)
           let ticks = 0
           const run = await runTurn(turn, input, deps, running, async () => {
+            if (input.chat_sync) {
+              if (!client.closed && ++ticks % STATE_TICKS !== 0) return false
+              finished = await confirm()
+              return finished !== null
+            }
             if (!client.closed) return ++ticks % STATE_TICKS === 0 && !(await chatRuns().catch(() => true))
             finished = await recover()
             return finished !== null
@@ -742,11 +821,23 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
           remember(turns, text, answer)
           const prepared = { chat: input.chat, text: answer, client_id: `${input.chat}:${message.id}` }
           for (;;) {
+            if (input.chat_sync) {
+              if (checking) {
+                const exit = await checking
+                if (exit) return exit
+              }
+              const exit = await confirm()
+              if (exit || !live()) return exit ?? "broker_lost"
+            }
             try {
               await client.request("obj_chat_reply", prepared)
               break
             } catch (error) {
-              if (over(error) || stopped) return "ended"
+              if (stopped || over(error)) return "ended"
+              if (input.chat_sync) {
+                if (!gone(error)) await sleep(1000)
+                continue
+              }
               if (!gone(error)) throw error
               const exit = await recover()
               if (exit) return exit
@@ -764,11 +855,22 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
         if (exit) return exit
         continue
       }
-      if (!(await chatRuns())) return "ended"
+      if (input.chat_sync) {
+        const exit = await confirm()
+        if (exit) return exit
+      } else if (!(await chatRuns())) return "ended"
     }
+  }
+  if (deps.signals) for (const signal of signals) process.once(signal, stop)
+  if (input.chat_sync) renew()
+  try {
+    return await Promise.race([serve(), expired])
   } finally {
-    client.close()
+    stopped = true
+    cancel?.()
+    client?.close()
     if (running.child) await stopTurn(running.child)
+    if (deps.signals) for (const signal of signals) process.off(signal, stop)
   }
 }
 

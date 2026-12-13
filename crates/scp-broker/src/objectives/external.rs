@@ -537,7 +537,7 @@ impl External {
                 }
             }
             ObjProviderFrame::ChatStart(c) => self.chat_start(core, c).await?,
-            ObjProviderFrame::ChatEnd(c) => core.obj_chat_stop(&c.chat, None),
+            ObjProviderFrame::ChatEnd(c) => core.obj_chat_stop(&c.chat, None).await,
             ObjProviderFrame::Event(e) => self.event(core, e).await?,
         }
         Ok(())

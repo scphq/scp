@@ -972,6 +972,7 @@ async fn a_launcher_gets_the_chat_on_stdin_and_its_exit_is_reported() {
         serde_json::from_str(std::fs::read_to_string(&out).expect("stdin").trim()).expect("json");
     assert_eq!(line["scp"], 1);
     assert_eq!(line["event"], "chat");
+    assert!(line.get("chat_sync").is_none());
     assert_eq!(line["chat"], "chat_2");
     assert_eq!(line["at_seq"], 4);
     assert_eq!(line["token"], "tok");
@@ -2539,4 +2540,189 @@ async fn a_refused_ask_hold_forgets_what_it_kept() {
             .as_deref(),
         Some("")
     );
+}
+
+fn hub_chat(chat: &str) -> super::chat_sync::HubChat {
+    super::chat_sync::HubChat {
+        hub: "https://hub.example".into(),
+        account: "ada".into(),
+        machine: "desk".into(),
+        chat: chat.into(),
+    }
+}
+
+async fn chat_registry(store: Arc<dyn Storage>, dir: PathBuf) {
+    let paths = Paths::new(dir.clone());
+    let mut core = Core::new(store, Limits::default(), paths, dir.join("policy.json"))
+        .await
+        .unwrap();
+    let key = hub_chat("chat_fullabcdef");
+    let hint = format!("hubchat:{}", key.chat);
+    assert!(
+        core.reserve_chat(&key, "chat-abcdef", "ep_a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !core
+            .reserve_chat(&key, "chat-abcdef", "ep_b")
+            .await
+            .unwrap()
+    );
+    let rows = core
+        .store
+        .all("SELECT * FROM broker_chat_launches", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.len(), 9);
+    for (field, value) in [
+        ("hub", "https://hub.example"),
+        ("account", "ada"),
+        ("machine", "desk"),
+        ("chat", "chat_fullabcdef"),
+        ("source", "ep_a"),
+        ("endpoint", "chat-abcdef"),
+        ("state", "active"),
+    ] {
+        assert_eq!(text(row, field), Some(value));
+    }
+    assert_eq!(row["endpoint_id"], SqlValue::Null);
+    assert_eq!(row["stopped_at"], SqlValue::Null);
+    core.bind_chat(&key, "ep_bound").await.unwrap();
+    assert!(core.bind_chat(&key, "ep_other").await.is_err());
+    let at = crate::core::now_ms();
+    core.stop_hub_chat(&key, at).await;
+    core.stop_hub_chat(&key, at + 1000).await;
+    core.obj.reservations.clear();
+    core.restore_chats().await.unwrap();
+    assert_eq!(core.obj.reservations[&key].stopped_at, Some(at));
+    assert_eq!(
+        core.obj.reservations[&key].endpoint_id.as_deref(),
+        Some("ep_bound")
+    );
+    assert!(core.bind_chat(&key, "ep_bound").await.is_err());
+    core.sweep_chat_markers(at + 86_399_999).await;
+    assert!(
+        !core
+            .reserve_chat(&key, "chat-abcdef", "ep_a")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        core.obj_state(&hint, None).await.unwrap().as_deref(),
+        Some("1")
+    );
+    core.sweep_chat_markers(at + 86_400_000).await;
+    assert!(core.obj_state(&hint, None).await.unwrap().is_none());
+    assert!(
+        core.reserve_chat(&key, "chat-abcdef", "ep_a")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_reserves_only_identities_and_sweeps_the_first_stop_with_its_route() {
+    let dir = temp_dir();
+    let store = Arc::new(SqliteStore::open(&dir.join("relay.db")).unwrap());
+    chat_registry(store, dir).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn turso_reserves_only_identities_and_sweeps_the_first_stop_with_its_route() {
+    let dir = temp_dir();
+    let store = Arc::new(crate::store::turso::TursoStore::open(&dir.join("relay.db")).unwrap());
+    chat_registry(store, dir).await;
+}
+
+#[tokio::test]
+async fn a_failed_stop_stays_fenced_before_provider_routing_and_retries_the_first_timestamp() {
+    use scp_core::protocol::ErrorCode;
+
+    let (_dir, store, mut core) = failing_core().await;
+    core.obj.external = Some(Arc::new(super::external::External::new(fake(), None)));
+    let key = hub_chat("chat_fullabcdef");
+    let conn = core.state.connect();
+    core.state
+        .bind(conn, None, crate::state::Mode::Human { tty: true });
+    core.reserve_chat(&key, "chat-abcdef", "ep_a")
+        .await
+        .unwrap();
+    let at = crate::core::now_ms();
+    store.arm(Some("UPDATE broker_chat_launches"));
+    core.stop_hub_chat(&key, at).await;
+    let mut launch = seeded_launch(&core).await;
+    launch.chat = key.chat.clone();
+    core.obj.chat_command = Some(vec!["cat".into()]);
+    assert!(
+        !core
+            .obj_chat_start(launch, super::ChatOrigin::Provider("ep_a"), None)
+            .await
+    );
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    for method in ["obj_chat_state", "obj_chat_reply"] {
+        let result = super::execute(
+            shared.clone(),
+            shared.clone().lock_owned().await,
+            conn,
+            method.into(),
+            params(json!({"chat": key.chat, "state": "ready", "home": "local"})),
+        )
+        .await;
+        assert_eq!(super::code_of(&result.unwrap_err()), ErrorCode::NotFound);
+    }
+    store.arm(None);
+    let mut core = shared.lock().await;
+    core.expire_chats(tokio::time::Instant::now(), at + 1000)
+        .await;
+    core.obj.reservations.clear();
+    core.restore_chats().await.unwrap();
+    assert_eq!(core.obj.reservations[&key].stopped_at, Some(at));
+    for (method, p) in [
+        ("obj_chat_sync", json!({})),
+        ("obj_batch", json!({"ops": [{"method": "obj_chat_sync"}]})),
+    ] {
+        let result = super::calls::call_home(&core, method, &params(p)).await;
+        assert_eq!(
+            super::code_of(&result.unwrap_err()),
+            ErrorCode::MethodNotFound
+        );
+    }
+}
+
+#[tokio::test]
+async fn periodic_ready_cannot_claim_a_survivor_or_revive_a_stopped_chat() {
+    use std::time::Duration;
+    use tokio::time::{Instant, advance};
+
+    let (_dir, mut core) = core().await;
+    let orphan = hub_chat("chat_orphanabcdef");
+    let survivor = hub_chat("chat_survivor000001");
+    core.reserve_chat(&orphan, "chat-abcdef", "ep_a")
+        .await
+        .unwrap();
+    core.reserve_chat(&survivor, "chat-000001", "ep_a")
+        .await
+        .unwrap();
+    core.bind_chat(&survivor, "ep_bound").await.unwrap();
+    core.obj.reservations.clear();
+    tokio::time::pause();
+    core.restore_chats().await.unwrap();
+    advance(Duration::from_secs(59)).await;
+    core.confirm_chat(&orphan, Instant::now());
+    core.bind_chat(&survivor, "ep_bound").await.unwrap();
+    advance(Duration::from_secs(1)).await;
+    let after_grace = Instant::now();
+    tokio::time::resume();
+    core.expire_chats(after_grace, 1_000).await;
+    assert_eq!(core.obj.reservations[&orphan].stopped_at, Some(1_000));
+    assert!(core.live_chat(&survivor).is_ok());
+    core.confirm_chat(&orphan, Instant::now());
+    assert!(core.live_chat(&orphan).is_err());
+    core.expire_chats(after_grace + Duration::from_secs(59), 500)
+        .await;
+    assert_eq!(core.obj.reservations[&survivor].stopped_at, Some(500));
 }

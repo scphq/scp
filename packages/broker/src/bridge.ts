@@ -27,6 +27,16 @@ import {
 import { endpointParts, type FederatedCore, type LOCAL_EVENT_KINDS, LOCAL_EVENTS, type RemoteView, SyncTracker, syncPart } from "@scp-dev/hub"
 import type { Outbox, OutboxEntry } from "./outbox"
 
+export type ChatStatus = "starting" | "ready" | "stop" | "unknown"
+
+/** One agreement, valid only for the lifetime of its socket. */
+export interface ChatLink {
+  hub: string
+  account: string
+  machine: string
+  sync(chats: { chat: string; endpoint: string }[]): Promise<ChatStatus[]>
+}
+
 /** what the broker gives the bridge: waking local waiters, telling local watchers, the local policy's state */
 export interface BridgeHooks {
   /** a local endpoint got a message */
@@ -39,6 +49,7 @@ export interface BridgeHooks {
   objChat?(params: Record<string, unknown>): void
   /** a hub chat that ended: its launcher stops */
   objChatEnd?(params: Record<string, unknown>): void
+  reconcileChats?(link: ChatLink): Promise<void>
   log?(line: string): void
 }
 
@@ -118,6 +129,9 @@ export interface BridgeStatus {
   since: string
 }
 
+export type LauncherOrigin = { link: ChatLink; verify?: () => void }
+type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; launcher?: LauncherOrigin }
+
 export interface Bridge {
   /** a send whose recipients are all on other machines, on behalf of the local endpoint `from` */
   forward(from: string, params: SendParams, origin?: { tty?: boolean }): Promise<SendResult>
@@ -143,8 +157,9 @@ export interface Bridge {
   topicForward?(from: string, method: string, params: Record<string, unknown>, origin?: { tty?: boolean; narrow?: boolean }): Promise<unknown>
   /** whether the hub serves objectives */
   objectives?(): boolean
+  chatSync?(): ChatLink | null
   /** an `obj_*` call on the org's spaces, sent to the hub as `from` */
-  objForward?(from: string, method: string, params: Record<string, unknown>, origin?: { tty?: boolean; narrow?: boolean }): Promise<unknown>
+  objForward?(from: string, method: string, params: Record<string, unknown>, origin?: ObjectiveOrigin): Promise<unknown>
   /** sets (or with a null url clears) the URL the hub calls to wake this machine; the secret signs those calls and is never shown again */
   machineWake?(params: { url: string | null; secret?: string }): Promise<{ set: boolean }>
   status(): BridgeStatus
@@ -240,6 +255,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   let account: string | null = null
   let hubTopics = false
   let hubObjectives = false
+  let chatLink: ChatLink | null = null
   const grantKey = `grant_maps:${JSON.stringify([options.url, machine])}`
   let grantBinding: string | null = null
   let grantRunning = false
@@ -378,12 +394,15 @@ export function startBridge(options: BridgeOptions): Bridge {
         socket.close(1000, "handshake failed")
       })
     })
-    socket.addEventListener("message", (event) => onFrame(String((event as MessageEvent).data)))
+    socket.addEventListener("message", (event) => {
+      if (ws === socket && socket.readyState === 1) onFrame(String((event as MessageEvent).data))
+    })
     socket.addEventListener("error", () => {})
     socket.addEventListener("close", (event) => {
       clearTimeout(timer)
       if (ws !== socket) return
       ws = null
+      chatLink = null
       ready = false
       const close = event as CloseEvent
       const wasUp = connected
@@ -464,6 +483,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       follow?: unknown
       others?: string[]
       capabilities?: unknown
+      chat_sync?: unknown
       grant_maps?: { version?: unknown; binding?: unknown }
     }>("hello", {
       protocol: PROTOCOL,
@@ -472,12 +492,34 @@ export function startBridge(options: BridgeOptions): Bridge {
       parts: true,
       topics: true,
       objectives: true,
+      chat_sync: true,
       ...(yielding ? { yield: true } : {}),
     })
     if (socket !== ws) return
     account = hello.account
     hubTopics = Array.isArray(hello.capabilities) && hello.capabilities.includes("topics")
     hubObjectives = Array.isArray(hello.capabilities) && hello.capabilities.includes("objectives")
+    if (hubObjectives && hello.chat_sync === true) {
+      chatLink = {
+        hub: options.url,
+        account,
+        machine,
+        async sync(chats) {
+          if (ws !== socket || socket.readyState !== 1) throw unavailable()
+          const result = await request<{ states?: unknown }>("obj_chat_sync", { chats })
+          const states = result?.states
+          if (
+            ws !== socket ||
+            socket.readyState !== 1 ||
+            !Array.isArray(states) ||
+            states.length !== chats.length ||
+            !states.every((s) => s === "starting" || s === "ready" || s === "stop" || s === "unknown")
+          )
+            throw new RelayError("unavailable", "chat confirmation unavailable")
+          return states
+        },
+      }
+    }
     const maps = hello.grant_maps
     grantBinding = hubObjectives && maps?.version === 1 && typeof maps.binding === "string" && /^b_[a-f0-9]{32}$/.test(maps.binding) ? maps.binding : null
     grantLink.target = grantBinding ? JSON.stringify([grantKey, account, grantBinding]) : null
@@ -498,6 +540,8 @@ export function startBridge(options: BridgeOptions): Bridge {
       core.objState(renameKey, "")
       offlineRenames = null
     }
+    if (chatLink) await hooks.reconcileChats?.(chatLink)
+    if (ws !== socket) return
     await request("watch")
     await request("subscribe", { after: cursor() })
     if (ws !== socket) return
@@ -819,10 +863,10 @@ export function startBridge(options: BridgeOptions): Bridge {
       case "fleet":
         return remoteFleet(params)
       case "obj_chat_end":
-        hooks.objChatEnd?.(params)
+        if (ready) hooks.objChatEnd?.(params)
         return
       case "obj_chat":
-        hooks.objChat?.(params)
+        if (ready) hooks.objChat?.(params)
         return
       case "revoked":
         revokedReason = typeof params.reason === "string" ? params.reason : null
@@ -1403,6 +1447,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     for (const fn of waitingForLink.splice(0)) fn()
     const socket = ws
     ws = null
+    chatLink = null
     connected = false
     ready = false
     for (const p of pending.values()) p.reject(new RelayError("unavailable", "the bridge stopped"))
@@ -1447,7 +1492,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
   }
 
-  async function objForward(from: string, method: string, params: Record<string, unknown>, origin: { tty?: boolean; narrow?: boolean } = {}): Promise<unknown> {
+  async function objForward(from: string, method: string, params: Record<string, unknown>, origin: ObjectiveOrigin = {}): Promise<unknown> {
     const handle = handleOf(from)
     if (handle === null)
       throw new RelayError(
@@ -1456,6 +1501,10 @@ export function startBridge(options: BridgeOptions): Bridge {
       )
     if (!connected) throw unavailable()
     if (flushing) await flushing
+    if (origin.launcher) {
+      if (!connected || origin.launcher.link !== chatLink) throw unavailable()
+      origin.launcher.verify?.()
+    }
     const waitS = Math.min(Math.max(Number(params.wait_s ?? 0) || 0, 0), LIMITS.waitMaxS)
     return request(
       "obj_forward",
@@ -1488,6 +1537,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     topicForward,
     objectives: () => hubObjectives,
     objForward,
+    chatSync: () => (ws?.readyState === 1 ? chatLink : null),
   }
 }
 

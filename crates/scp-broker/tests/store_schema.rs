@@ -26,6 +26,15 @@ fn expected_schema() -> Value {
         serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("schema fixture");
     for (name, sql) in [
         (
+            "broker_chat_launches",
+            "CREATE TABLE broker_chat_launches (
+    hub TEXT NOT NULL, account TEXT NOT NULL, machine TEXT NOT NULL, chat TEXT NOT NULL,
+    endpoint TEXT NOT NULL, source TEXT NOT NULL, state TEXT NOT NULL,
+    stopped_at INTEGER, endpoint_id TEXT,
+    PRIMARY KEY (hub, account, machine, chat)
+  )",
+        ),
+        (
             "judge_holds",
             "CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER)",
         ),

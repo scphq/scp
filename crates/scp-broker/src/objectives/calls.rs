@@ -9,10 +9,12 @@ use scp_objectives::engine::{AskSent, OBJ_MUTATING};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
+use super::chat_sync::{self, HubChat};
 use super::engine::ForHostExt;
 use super::external::{External, boot, system};
 use super::{Watch, code_of, rpc};
 use crate::authority::Actor;
+use crate::bridge::link::ChatState;
 use crate::core::{Core, SharedCore, text};
 use crate::messages::Origin;
 use crate::proto::RpcError;
@@ -169,7 +171,7 @@ async fn objectives(
         if actor.is_none() && OBJ_MUTATING.contains(&method) {
             return Err(unauthorized("this session only reads objectives"));
         }
-        return forward(guard, conn, method, &params).await;
+        return forward(&shared, guard, conn, method, &params).await;
     }
     let mut local = params.clone();
     local.remove("home");
@@ -390,6 +392,9 @@ async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, Rp
             },
         ));
     }
+    if text.starts_with("chat_") && core.registered_chat(text).is_some() {
+        return Ok(Some(Home::Org));
+    }
     if core.obj.external.is_some()
         && core
             .obj_state(&format!("hubchat:{text}"), None)
@@ -484,6 +489,18 @@ pub(super) fn call_home<'a>(
     params: &'a Map<String, Value>,
 ) -> futures_util::future::BoxFuture<'a, Result<Option<Home>, RpcError>> {
     Box::pin(async move {
+        if method == "obj_chat_sync" {
+            return Err(RpcError::new(
+                ErrorCode::MethodNotFound,
+                "obj_chat_sync is a bridge method",
+            ));
+        }
+        if let Some(key) = launcher(core, method, params) {
+            core.live_chat(key)?;
+            if !key.owns(core) || core.bridge().and_then(|b| b.sync_generation()).is_none() {
+                return Err(chat_sync::unavailable());
+            }
+        }
         let home = params.get("home");
         if home.is_some_and(|h| h != "local" && h != "org") {
             return Err(RpcError::invalid_params("home is local or org"));
@@ -510,6 +527,11 @@ pub(super) fn call_home<'a>(
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                if launcher(core, &name, &inner).is_some() {
+                    return Err(RpcError::invalid_params(
+                        "a chat launcher must call the broker outside a batch",
+                    ));
+                }
                 let mut refs = Vec::new();
                 batch_refs(&Value::Object(inner.clone()), &mut refs);
                 let named: Vec<Option<Home>> = refs
@@ -568,8 +590,34 @@ pub(super) fn call_home<'a>(
     })
 }
 
+fn launcher<'a>(core: &'a Core, method: &str, params: &Map<String, Value>) -> Option<&'a HubChat> {
+    if !matches!(method, "obj_chat_state" | "obj_chat_reply") {
+        return None;
+    }
+    core.registered_chat(params.get("chat")?.as_str()?)
+}
+
+async fn verify_launcher(
+    core: &Core,
+    key: &HubChat,
+    conn: ConnectionId,
+    id: &str,
+) -> Result<(), RpcError> {
+    let bound = core.live_chat(key)?.endpoint_id.as_deref();
+    let connection = core.connection(conn).map_err(|_| chat_sync::missing())?;
+    if connection.lineage.is_some()
+        || connection.endpoint.as_deref() != Some(id)
+        || bound.is_some_and(|bound| bound != id)
+        || !core.chat_endpoint_matches(key, id).await
+    {
+        return Err(chat_sync::missing());
+    }
+    Ok(())
+}
+
 /// an `obj_*` call on the org's spaces, sent to the hub as the connection's endpoint once the core is released
 async fn forward(
+    shared: &SharedCore,
     guard: OwnedMutexGuard<Core>,
     conn: ConnectionId,
     method: &str,
@@ -619,12 +667,66 @@ async fn forward(
     if connection.lineage.is_some() && !connection.own {
         request["narrow"] = json!(true);
     }
+    let launch = launcher(&guard, method, params).cloned();
+    let ready = method == "obj_chat_state" && request["params"]["state"] == "ready";
+    let check = ready || method == "obj_chat_reply";
+    let generation = bridge.sync_generation();
+    if let Some(key) = &launch {
+        verify_launcher(&guard, key, conn, &from).await?;
+        if method == "obj_chat_reply" && guard.live_chat(key)?.endpoint_id.is_none() {
+            return Err(chat_sync::missing());
+        }
+    }
     drop(guard);
     if !bridge.connected() {
         return Err(bridge.unavailable());
     }
+    let Some(key) = launch else {
+        bridge.outbox_flushed().await?;
+        return bridge.obj_forward(request).await;
+    };
+    let generation = generation.ok_or_else(chat_sync::unavailable)?;
+    let state = if check {
+        Some(bridge.check_chat(shared, generation, &key).await?)
+    } else {
+        None
+    };
+    if matches!(state, Some(ChatState::Stop | ChatState::Unknown)) {
+        return Err(chat_sync::missing());
+    }
     bridge.outbox_flushed().await?;
-    bridge.obj_forward(request).await
+    {
+        let core = shared.lock().await;
+        verify_launcher(&core, &key, conn, &from).await?;
+        if !key.owns(&core) || !bridge.sync_link(generation) {
+            return Err(chat_sync::unavailable());
+        }
+        if state == Some(ChatState::Starting)
+            && (!ready || core.live_chat(&key)?.endpoint_id.is_some())
+        {
+            return Err(chat_sync::unavailable());
+        }
+    }
+    let answer = bridge.chat_forward(generation, request).await;
+    let mut core = shared.lock().await;
+    core.live_chat(&key)?;
+    if !key.owns(&core) || !bridge.sync_link(generation) {
+        return Err(chat_sync::unavailable());
+    }
+    let answer = answer?;
+    if method == "obj_chat_state" {
+        match answer["state"].as_str() {
+            Some("ready") if ready => {
+                verify_launcher(&core, &key, conn, &from)
+                    .await
+                    .map_err(|_| chat_sync::unavailable())?;
+                core.bind_chat(&key, &from).await?;
+            }
+            Some("failed" | "ended") => core.stop_hub_chat(&key, crate::core::now_ms()).await,
+            _ => return Err(chat_sync::unavailable()),
+        }
+    }
+    Ok(answer)
 }
 
 /// `SCP_TEST_ASK_REGISTER_DELAY_MS` (with `SCP_TEST_HOOKS=1`): a pause between an ask's send and its registration or held
@@ -1309,6 +1411,7 @@ pub(crate) async fn org_subscription(
     };
     let replay = params.get("replay").filter(|_| method == "subscribe");
     let answer = forward(
+        &shared,
         guard,
         conn,
         "obj_subscribe",
