@@ -22,7 +22,8 @@ pub struct Agent {
     pub presence: String,
     pub state: Option<String>,
     pub note: Option<String>,
-    pub human: bool,
+    /// an agent, not the human or the relay's own endpoint
+    pub agent: bool,
 }
 
 /// the orchestrator: its endpoint id, which a rename keeps, and its address as of the latest snapshot
@@ -255,7 +256,7 @@ impl Agent {
             presence: text(&e["presence"]).unwrap_or_else(|| "offline".into()),
             state: text(&status["state"]),
             note: text(&status["note"]),
-            human: e["kind"] == "human",
+            agent: e["kind"] == "agent",
         }
     }
 }
@@ -272,7 +273,7 @@ impl Model {
     }
 
     pub fn pickable(&self) -> Vec<&Agent> {
-        self.agents.iter().filter(|a| !a.human).collect()
+        self.agents.iter().filter(|a| a.agent).collect()
     }
 
     pub fn agent(&self, address: &str) -> Option<&Agent> {
@@ -338,7 +339,7 @@ impl Model {
         if self.orch.is_none()
             && let Some(want) = self.want.clone()
         {
-            match self.agents.iter().find(|a| a.address == want && !a.human) {
+            match self.agents.iter().find(|a| a.address == want && a.agent) {
                 Some(agent) => {
                     self.orch = Some(Orch {
                         id: agent.id.clone(),
@@ -902,6 +903,7 @@ mod tests {
             {"id": "ep_impl", "address": "local/impl", "kind": "agent", "harness": "codex", "parent": "local/lead", "presence": "online"},
             {"id": "ep_sub", "address": "local/sub-1", "kind": "agent", "harness": "codex", "parent": "local/impl", "presence": "idle"},
             {"id": "ep_other", "address": "local/other", "kind": "agent", "harness": "pi", "presence": "online"},
+            {"id": "ep_sys", "address": "local/relay", "kind": "system", "presence": "online"},
         ]})
     }
 
@@ -1194,7 +1196,7 @@ mod tests {
         assert!(due.mail);
         assert_eq!(model.orch_address(), Some("local/lead"));
 
-        for given in ["local/", "local/ghost"] {
+        for given in ["local/", "local/relay", "local/ghost"] {
             let mut model = Model::new("local/".into(), Some(given.into()));
             model.snapshot(&endpoints());
             assert!(model.orch.is_none() && model.want.is_none(), "{given}");
