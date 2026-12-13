@@ -3351,7 +3351,9 @@ async fn check_objectives_sweep(url: &str) {
     let store = hub.store.clone();
     drop(hub);
 
-    crate::admin::account(store.as_ref(), "empty").await.unwrap();
+    crate::admin::account(store.as_ref(), "empty")
+        .await
+        .unwrap();
     let off =
         Hub::new(store.clone(), crate::http::Limits::default()).with_objectives(ObjBackend::Off);
     store

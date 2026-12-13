@@ -10,7 +10,9 @@ use scp_objectives::engine::{
 use scp_objectives::sql_args;
 use scp_objectives::store::{PostgresObjStore, SqliteObjStore};
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
-use scp_relay_store::{Account, Delivery, Machine, Message as StoredMessage, NewDelivery, PairEvent};
+use scp_relay_store::{
+    Account, Delivery, Machine, Message as StoredMessage, NewDelivery, PairEvent,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use validation::pattern;
