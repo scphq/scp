@@ -3384,6 +3384,52 @@
       ]
     }
   ],
+  "kimiSetup": [
+    {
+      "dir": ".kimi",
+      "skip": "skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+      "targets": null
+    },
+    {
+      "dir": ".kimi-code",
+      "skip": null,
+      "targets": {
+        "mcp": "<root>/.kimi-code/mcp.json",
+        "hooks": "<root>/.kimi-code/config.toml"
+      }
+    },
+    {
+      "dir": ".kimi-code",
+      "override": "",
+      "skip": null,
+      "targets": {
+        "mcp": "<root>/.kimi-code/mcp.json",
+        "hooks": "<root>/.kimi-code/config.toml"
+      }
+    },
+    {
+      "dir": ".kimi-code",
+      "override": "custom",
+      "skip": "skipped, no Kimi Code home at ~/custom: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+      "targets": null
+    },
+    {
+      "dir": ".kimi-code",
+      "override": "custom",
+      "file": "custom",
+      "skip": "skipped, no Kimi Code home at ~/custom: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+      "targets": null
+    },
+    {
+      "dir": "custom",
+      "override": "custom",
+      "skip": null,
+      "targets": {
+        "mcp": "<root>/custom/mcp.json",
+        "hooks": "<root>/custom/config.toml"
+      }
+    }
+  ],
   "mcp": [
     {
       "harness": "claude",
