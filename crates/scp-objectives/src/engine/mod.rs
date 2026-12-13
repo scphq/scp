@@ -203,6 +203,11 @@ pub struct Ctx {
     pub upkeep: IndexSet<String>,
     /// where the current mutation's messages start in `deliveries`: a wake it triggers withholds only those
     pub delivery_mark: usize,
+    batch_op: Option<usize>,
+    batch_client_id: Option<String>,
+    replayed: bool,
+    review_wakes: Vec<decisions::ReviewWake>,
+    delivery_ends: Vec<usize>,
 }
 
 /// What a committed change publishes: its events for live watchers, and the side chats it starts, ends or streams to.
@@ -306,6 +311,11 @@ impl Ctx {
             snapshot: false,
             upkeep: IndexSet::new(),
             delivery_mark: 0,
+            batch_op: None,
+            batch_client_id: None,
+            replayed: false,
+            review_wakes: Vec::new(),
+            delivery_ends: Vec::new(),
         }
     }
 
@@ -359,6 +369,14 @@ const REFUSALS_MAX: u32 = 5;
 
 pub fn err(code: ErrorCode, message: impl Into<String>) -> RelayError {
     RelayError::new(code, message)
+}
+
+fn enlist_error(e: RelayError) -> RelayError {
+    err(
+        ErrorCode::Unavailable,
+        format!("the host could not enlist a message: {}", e.message),
+    )
+    .with_retry(1)
 }
 
 pub fn invalid(message: impl Into<String>) -> RelayError {
@@ -668,7 +686,7 @@ fn is_id(s: &str, prefix: &str) -> bool {
 }
 
 /// Fields that hold what a person wrote, never a reference the engine resolves.
-const FREE_TEXT: [&str; 19] = [
+const FREE_TEXT: [&str; 20] = [
     "answer",
     "body",
     "children",
@@ -684,6 +702,7 @@ const FREE_TEXT: [&str; 19] = [
     "q",
     "question",
     "reason",
+    "request_note",
     "summary",
     "text",
     "title",
@@ -704,7 +723,10 @@ fn named_ids(v: &Value, prefix: &str, out: &mut IndexSet<String>) {
                 if is_id(k, prefix) {
                     out.insert(k.clone());
                 }
-                if !FREE_TEXT.contains(&k.as_str()) {
+                let verdict = k == "comment" && x.is_string()
+                    && (o.contains_key("request_seq")
+                        || (o.contains_key("decision") && o.contains_key("review")));
+                if !verdict && !FREE_TEXT.contains(&k.as_str()) {
                     named_ids(x, prefix, out);
                 }
             }
@@ -1197,7 +1219,8 @@ impl Objectives {
                 let out = reader
                     .read_only(self.read_pass(ctx, method, params, revision))
                     .await;
-                if !ctx.outbox().is_empty() || !ctx.deliveries.is_empty() {
+                if !ctx.outbox().is_empty() || !ctx.deliveries.is_empty() || !ctx.review_wakes.is_empty() {
+                    ctx.review_wakes.clear();
                     ctx.deliveries.clear();
                     return Err(sql::storage("snapshot read produced side effects"));
                 }
@@ -1218,8 +1241,8 @@ impl Objectives {
                 Box::pin(async move {
                     self.check_writer(ctx_ref, own).await?;
                     self.check_revision(revision)?;
-                    let out = self.idempotent(ctx_ref, method, params).await?;
-                    self.deliver(ctx_ref).await?;
+                    let mut out = self.idempotent(ctx_ref, method, params).await?;
+                    self.deliver_result(ctx_ref, &mut out).await?;
                     self.check_revision(revision)?;
                     self.stage(ctx_ref);
                     Ok(out)
@@ -1297,6 +1320,9 @@ impl Objectives {
             Value::String(s) if !s.is_empty() && js_len(&s) <= 128 => s,
             _ => return Err(invalid("client_id is 1 to 128 characters")),
         };
+        if ctx.batch_client_id.as_ref() == Some(&client_id) {
+            return Err(invalid("a batch op cannot reuse the batch's client_id"));
+        }
         params.shift_remove("client_id");
         let hash = self.host.hash(&query::js_stringify(&json!([
             method,
@@ -1350,6 +1376,7 @@ impl Objectives {
                     self.chat_row(ctx, &Value::from(chat), true).await?;
                 }
             }
+            ctx.replayed = true;
             return Ok(match (method, cached) {
                 ("obj_ask" | "obj_chat_send", Value::Object(mut m)) => {
                     m.insert("duplicate".into(), true.into());
@@ -1359,8 +1386,15 @@ impl Objectives {
             });
         }
         let events_mark = ctx.events.len();
+        let wake_mark = ctx.review_wakes.len();
         let outer = ctx.touched.replace(IndexSet::new());
+        if method == "obj_batch" {
+            ctx.batch_client_id = Some(client_id.clone());
+        }
         let result = self.dispatch(ctx, method, params.clone()).await;
+        if method == "obj_batch" {
+            ctx.batch_client_id = None;
+        }
         let inner = std::mem::replace(&mut ctx.touched, outer).unwrap_or_default();
         if let Some(outer) = &mut ctx.touched {
             outer.extend(inner.iter().cloned());
@@ -1399,6 +1433,9 @@ impl Objectives {
                 ],
             )
             .await?;
+        for wake in &mut ctx.review_wakes[wake_mark..] {
+            wake.keys.push((client_id.clone(), method == "obj_batch"));
+        }
         Ok(result)
     }
 
@@ -1598,16 +1635,39 @@ impl Objectives {
 
     /// The messages of a change, written in its transaction.
     async fn deliver(&self, ctx: &mut Ctx) -> Res<()> {
-        for d in std::mem::take(&mut ctx.deliveries) {
-            self.host.deliver(d).await.map_err(|e| {
-                err(
-                    ErrorCode::Unavailable,
-                    format!("the host could not enlist a message: {}", e.message),
-                )
-                .with_retry(1)
-            })?;
+        let mut out = Value::Null;
+        Box::pin(self.deliver_result(ctx, &mut out)).await
+    }
+
+    async fn deliver_result(&self, ctx: &mut Ctx, out: &mut Value) -> Res<()> {
+        let mut deliveries = std::mem::take(&mut ctx.deliveries).into_iter().enumerate().peekable();
+        for wake in std::mem::take(&mut ctx.review_wakes) {
+            while let Some((index, d)) = deliveries.next_if(|(i, _)| *i < wake.delivery) {
+                self.deliver_event(ctx, index, d).await?;
+            }
+            if let Err(e) = Box::pin(self.finish_review_wake(ctx, &wake, out)).await {
+                return Err(match wake.op {
+                    Some(op) => decisions::op_error(e, op),
+                    None => e,
+                });
+            }
+        }
+        for (index, d) in deliveries {
+            self.deliver_event(ctx, index, d).await?;
         }
         Ok(())
+    }
+
+    async fn deliver_event(&self, ctx: &Ctx, index: usize, d: ObjDelivery) -> Res<()> {
+        let result = if self.reviews_enabled() {
+            Box::pin(self.deliver_checked(ctx, d)).await
+        } else {
+            self.host.deliver(d).await.map_err(enlist_error)
+        };
+        result.map_err(|e| match ctx.delivery_ends.iter().position(|end| index < *end) {
+            Some(op) => decisions::op_error(e, op),
+            None => e,
+        })
     }
 
     /// A committed change's events, for live watchers, and the side chats it starts or ends.
@@ -1651,11 +1711,12 @@ impl Objectives {
             {
                 return Err(invalid("reviews is an optional boolean on supported reads"));
             }
-            if !enabled && matches!(method, "obj_items" | "obj_put") {
-                review::reject_disabled_filter(p.get("filter"))?;
-            }
             match method {
                 "obj_reviews" => Box::pin(self.review_list(ctx, &p)).await,
+                "obj_review_request" | "obj_review_decide" => {
+                    let write = self.review_write(ctx)?;
+                    Box::pin(self.review_mutation(&write, ctx, method, &p)).await
+                }
                 "obj_spaces" => self.spaces(ctx, &p).await,
                 "obj_space_create" => self.space_create(ctx, &p).await,
                 "obj_space_update" => self.space_update(ctx, &p).await,
@@ -1793,7 +1854,7 @@ impl Objectives {
             .map_or_else(|| "worker".to_owned(), js_string);
         let mut map = Ctx::new(caller);
         map.in_tx = true;
-        map.touched = ctx.touched.take();
+        map.touched = ctx.touched.as_ref().map(|_| IndexSet::new());
         let out = self
             .map_objective_run(
                 &mut map,
@@ -1802,13 +1863,18 @@ impl Objectives {
                 &title,
                 p.get("granter_item").and_then(Value::as_str),
             )
-            .await;
-        ctx.touched = map.touched.take();
+            .await?;
+        if out.is_null() {
+            return Ok(out);
+        }
+        if let (Some(outer), Some(inner)) = (&mut ctx.touched, map.touched.take()) {
+            outer.extend(inner);
+        }
         ctx.events.append(&mut map.events);
         ctx.deliveries.append(&mut map.deliveries);
         ctx.chats.append(&mut map.chats);
         ctx.chats_ended.append(&mut map.chats_ended);
         ctx.chat_messages.append(&mut map.chat_messages);
-        out
+        Ok(out)
     }
 }

@@ -788,6 +788,49 @@ impl Objectives {
         Ok(seq)
     }
 
+    pub(super) async fn status_recipient(&self, id: &str, space: &Space) -> Res<bool> {
+        let facts = self.review_facts()?.principal_facts(id).await.map_err(lookup_error)?;
+        Ok(facts.is_some_and(|p| !p.retired && p.view.kind == ObjPrincipalKind::Agent)
+            && self.principal_role(id, space).await?.is_some())
+    }
+
+    pub(super) async fn deliver_checked(&self, ctx: &Ctx, mut d: ObjDelivery) -> Res<()> {
+        if d.to.is_empty() {
+            return Ok(());
+        }
+        let item = self.item_fresh(&d.obj.item).await?;
+        let space = self.space_fresh(&item.space).await?;
+        let related = if d.obj.kind == ObjEventType::Related {
+            Some(&ctx.events.iter().find(|e| e.space == item.space && e.seq == d.obj.seq)
+                .ok_or_else(|| sql::storage("missing relation event"))?.event)
+        } else {
+            None
+        };
+        let mut groups = IndexMap::<String, Vec<String>>::new();
+        for id in std::mem::take(&mut d.to) {
+            if !self.status_recipient(&id, &space).await? {
+                continue;
+            }
+            if d.obj.kind == ObjEventType::Updated {
+                let mut status = d.clone();
+                status.to.push(id);
+                self.review_facts()?.deliver_status(status).await.map_err(enlist_error)?;
+                continue;
+            }
+            let text = if let Some(event) = related {
+                let rendered = self.event_for(&self.caller_of(&id).await, event).await?;
+                format!("{} {}", self.short_id(&space, &item), rendered.summary)
+            } else {
+                d.text.clone()
+            };
+            groups.entry(text).or_default().push(id);
+        }
+        for (text, to) in groups {
+            self.host.deliver(ObjDelivery { text, to, ..d.clone() }).await.map_err(enlist_error)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn audience(
         &self,

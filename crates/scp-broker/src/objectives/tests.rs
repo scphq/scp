@@ -1755,18 +1755,23 @@ async fn review_fence(engine: Engine) {
 
     let space = call("obj_space_create", json!({"slug": "alpha", "key": "ALP"}))
         .await
-        .expect("write without a policy table");
-    store
-        .all(
-            "CREATE TABLE obj_review_policy (space TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)",
-            &[],
-        )
-        .await
-        .expect("policy table");
+        .expect("write before marking the home");
+    assert_eq!(
+        store
+            .all(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_review_policy'",
+                &[],
+            )
+            .await
+            .expect("policy table")
+            .len(),
+        1
+    );
     let space_id = space["id"].as_str().expect("space id");
     store
         .all(
-            "INSERT INTO obj_review_policy (space, generation) VALUES (?, 1)",
+            "INSERT INTO obj_review_policy (space, generation) VALUES (?, 1)
+             ON CONFLICT(space) DO UPDATE SET generation = excluded.generation",
             &[SqlValue::Text(space_id.into())],
         )
         .await
