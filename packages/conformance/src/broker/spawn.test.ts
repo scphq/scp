@@ -150,6 +150,29 @@ brokerSuite("broker spawn", (start) => {
     expect((await broker.agent("app", "codex", {}, claim(6, [5, 1]))).address).toBe("local/app");
   });
 
+  test("a handback is announced to watchers as a message event, filtered for scoped viewers", async () => {
+    const broker = await start();
+    const watcher = await broker.human();
+    await watcher.request("watch");
+    const scoped = await broker.observer();
+    await scoped.request("watch");
+    const { lead, grant } = await setup(broker);
+    await lead.request("watch");
+    const joined = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0, output: "shipped" });
+    const never = await lead.request<Grant>("grant", { name: "never", spawn: true });
+    const unspent = await lead.request<Exit>("spawn_exit", { grant: never.token, code: 5, output: "boom" });
+    const threads = new Map((await inbox(lead)).map((m) => [m.id, m.thread]));
+    const events = () => watcher.fleet("message").filter((e) => e.id === joined.handback || e.id === unspent.handback);
+    await waitFor(() => events().length === 2, "handback events");
+    expect(events()).toEqual([
+      { type: "message", id: joined.handback, thread: threads.get(joined.handback!), kind: "message", from: "local/w", to: ["local/lead"], hop: 0, at: expect.any(String) },
+      { type: "message", id: unspent.handback, thread: threads.get(unspent.handback!), kind: "message", from: "local/relay", to: ["local/lead"], hop: 0, at: expect.any(String) },
+    ]);
+    await Promise.all([scoped.request("snapshot"), lead.request("snapshot")]);
+    expect(lead.fleet("message").map((e) => e.id)).toEqual([joined.handback]);
+    expect(scoped.fleet("message")).toEqual([]);
+  });
+
   test("a harness that never started sends no handback and its grant cannot be redeemed", async () => {
     const broker = await start();
     const lead = await broker.agent("lead");
