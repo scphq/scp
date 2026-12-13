@@ -2117,6 +2117,48 @@ test("pipelined hello, event and status use the confirmed local binding", async 
   expect(sample).not.toHaveBeenCalled()
 })
 
+test("macOS shares a pending and cached observation across different caller spellings", async () => {
+  const { broker } = await setup()
+  const { ProcessReader } = await import("./process-key")
+  const pid = process.pid
+  const key = process.platform === "linux" ? `pid:${pid}:b0000000000000000000000001-10` : `pid:${pid}:u1704067200`
+  const rows = new Map([[pid, { pid, key, seconds: 1704067200 }]])
+  const gate = Promise.withResolvers<void>()
+  let reads = 0
+  const reader = new ProcessReader("darwin", async () => {
+    reads++
+    await gate.promise
+    return rows
+  })
+  const read = reader.sample.bind(reader)
+  let arrivals = 0
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation((...args) => {
+    if (args[1]) return Promise.resolve(rows)
+    if (++arrivals === 2) gate.resolve()
+    return read(...args)
+  })
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  const claim = (hour: string) => {
+    const process = `pid:${pid}:Mon-Jan-1-${hour}:00:00-2024`
+    return { harness: "claude-code", handle: "tool", process, session: process }
+  }
+  const id = broker.core.joinSession(claim("02")).id
+  const contact = async (hour: string) => {
+    const client = await RelayClient.connect(broker.socket)
+    cleanups.push(() => client.close())
+    return (await client.hello({ transient: true, claim: { ...claim(hour), join_only: true } })).endpoint?.id
+  }
+  const tool = await RelayClient.connect(broker.socket)
+  cleanups.push(() => tool.close())
+  const [opened, joined] = await Promise.all([tool.hello({ instance: "mcp", claim: claim("01") }), contact("03")])
+  expect(opened.endpoint?.id).toBe(id)
+  expect(joined).toBe(id)
+  expect(await contact("04")).toBe(id)
+  expect(reads).toBe(1)
+})
+
 test("repair discards an observation that changed before binding", async () => {
   const { broker } = await setup()
   const { ProcessReader } = await import("./process-key")

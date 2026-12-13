@@ -1699,15 +1699,29 @@ test("zone singleton requires corroboration for one-second drift", () => {
   }
 })
 
-test("zone singleton cannot acquire a key from an earlier incarnation or an unverified hint", () => {
-  const { open, row, contact, sql } = zone()
-  const { a } = open(undefined, "pid:42:u1704067201")
+test("zone only literal owning contact can stamp a reclaimed legacy row before a shifted join", () => {
+  const { core, open, row, contact, sql, live } = zone()
+  const { a, token } = open(undefined, "pid:42:u1704067201")
   expect(row(a).process_key).toBeNull()
   sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", instant.seconds * 1000 - 1, a)
+  core.sessionOperation(
+    () => live,
+    (probe) => ({ endpoint: core.resume(token, {}, probe) }),
+  )
+  expect(row(a).process_key).toBeNull()
+  expect(
+    refusal(() =>
+      core.sessionOperation(
+        () => live,
+        (probe) => core.claim({ ...shifted(west), join_only: true }, { transient: true, probe }),
+      ),
+    ),
+  ).toBe("not_found")
+  expect(row(a).process_key).toBeNull()
   expect(contact(east).endpoint.id).toBe(a)
-  expect(row(a).process_key).toBeNull()
-  expect(contact(west).endpoint.id).not.toBe(a)
-  expect(row(a).process_key).toBeNull()
+  expect(row(a).process_key).toBe(instant.key)
+  expect(core.processPlan(east)).toBeUndefined()
+  expect(contact(west).endpoint.id).toBe(a)
   const good = zone()
   const boundary = good.open().a
   good.sql.all("UPDATE endpoints SET created_at = ?, process_key = NULL WHERE id = ?", instant.seconds * 1000, boundary)
@@ -1967,8 +1981,8 @@ test("zone singleton never joins a remembered or explicit session, or an occupie
 })
 
 test("zone direct tool veto cannot transfer a token or supersede the existing waker", () => {
-  const { core, live, pair, aliases, row } = zone()
-  const { a, b, note } = pair()
+  const { core, live, pair, aliases, row, sql } = zone()
+  const { a, b, note, repair } = pair()
   core.rulesSet(self(a), { in: ["tree:children"] })
   core.rulesSet(self(b), { in: ["tree:parent"] })
   const before = row(a)
@@ -1984,6 +1998,26 @@ test("zone direct tool veto cannot transfer a token or supersede the existing wa
   expect(row(b)).toMatchObject({ token_hash: expect.any(String), connections: 1, process: west, session: west })
   expect(aliases()).toEqual([])
   expect(note()).toMatchObject({ wake_note: "split", wake_on: "local/tool" })
+  sql.all("UPDATE endpoints SET rules = NULL")
+  expect(repair().merge).toBeUndefined()
+  expect(note()).toMatchObject({ wake_note: "split", wake_on: "local/tool" })
+})
+
+test("zone a sessionless claim on the tool cannot repair a split", () => {
+  const { core, live, pair, row } = zone()
+  const { a, b, control } = pair()
+  const claimed = core.sessionOperation(
+    () => live,
+    (probe) =>
+      core.claim(
+        { handle: "tool", harness, process: east, harness_session: "one" },
+        { probe, instance: "next", holders: (process) => (process === east ? [a] : []) },
+      ),
+  )
+  expect(claimed.endpoint.id).toBe(a)
+  expect(claimed.merge).toBeUndefined()
+  expect(row(b).token_hash).toBeNull()
+  control()
 })
 
 test("zone a sessionless claim resumes the named hook without selecting the other surface", () => {
@@ -2030,11 +2064,11 @@ test("zone a late veto rolls back the provisional supersession before claiming t
 })
 
 test("zone exact owning contact corrects a stale key only with independent verification", () => {
-  for (const mode of ["hook", "resume", "event"]) {
+  for (const mode of ["hook", "claim", "resume", "event"]) {
     const { core, open, contact, live, host, row, sql } = zone()
     const { a, token } = open("one")
     const wrong = "pid:42:u0"
-    sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", wrong, a)
+    sql.all("UPDATE endpoints SET process_key = ?, created_at = ? WHERE id = ?", wrong, instant.seconds * 1000 - 1, a)
     host.readable = false
     expect(contact(east, "one").endpoint.id).toBe(a)
     host.readable = true
@@ -2053,12 +2087,14 @@ test("zone exact owning contact corrects a stale key only with independent verif
       core.sessionOperation(
         () => live,
         (probe) => {
+          if (mode === "claim") return core.claim({ handle: "tool", ...shifted(east, "one") }, { instance: "next", probe })
           if (mode === "resume") return { endpoint: core.resume(token, { ...shifted(east, "one"), process_key: instant.key }, probe) }
           core.event(a, { kind: "stop", session_id: "one" }, { transient: true, process: east, probe })
           return { endpoint: core.whoami(a) }
         },
       )
     expect(row(a).process_key, mode).toBe(instant.key)
+    expect(core.processPlan(east), mode).toBeUndefined()
     expect(contact(west, "one").endpoint.id).toBe(a)
   }
 })

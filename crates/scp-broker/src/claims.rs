@@ -2583,7 +2583,10 @@ pub async fn hello_claim(
                 process: if accepted {
                     text(&row, "process")
                 } else {
-                    params.get("process").and_then(Value::as_str).or_else(|| text(&row, "process"))
+                    params
+                        .get("process")
+                        .and_then(Value::as_str)
+                        .or_else(|| text(&row, "process"))
                 }
                 .map(str::to_owned),
                 harness_session: params

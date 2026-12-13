@@ -130,7 +130,7 @@ function present(pid: number): boolean {
 }
 
 type Observations = Map<number, ProcessObservation>
-type MacStart = { start: string | undefined; caller: string | undefined }
+type MacStart = { start: string | undefined }
 
 export class ProcessReader {
   private cache = new Map<number, MacStart & { at: number; value: ProcessObservation }>()
@@ -144,16 +144,12 @@ export class ProcessReader {
     private startOf: (pid: number) => string | undefined = () => undefined,
   ) {}
 
-  private matches(pid: number, entry: MacStart, caller?: string): boolean {
-    return entry.start === this.startOf(pid) && (caller === undefined || entry.caller === caller)
-  }
-
-  private cached(pid: number, caller?: string): ProcessObservation | undefined {
+  private cached(pid: number): ProcessObservation | undefined {
     const entry = this.cache.get(pid)
     if (!entry) return
     const age = this.now() - entry.at
-    if (age >= 0 && age < 60_000 && this.matches(pid, entry, caller) && this.alive(pid)) return entry.value
-    this.cache.delete(pid)
+    if (entry.start !== this.startOf(pid) || !this.alive(pid)) this.cache.delete(pid)
+    else if (age >= 0 && age < 60_000) return entry.value
   }
 
   liveness(pid: number): ProcessObservation | undefined {
@@ -164,20 +160,20 @@ export class ProcessReader {
     return value
   }
 
-  async sample(pids: number[], fresh = false, ends = this.now() + timeout, caller?: string): Promise<Observations> {
+  async sample(pids: number[], fresh = false, ends = this.now() + timeout): Promise<Observations> {
     const result: Observations = new Map()
     const missing: number[] = []
-    const waits = new Set<Promise<Observations>>()
+    const waits = new Map<number, Promise<Observations>>()
     for (const pid of new Set(pids)) {
       if (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647 || this.now() >= ends) continue
       if (this.platform === "linux") {
         const value = readLinux(pid)
         if (value) result.set(pid, value)
       } else if (this.platform === "darwin") {
-        const value = !fresh && this.cached(pid, caller)
+        const value = !fresh && this.cached(pid)
         const pending = this.pending.get(pid)
         if (value) result.set(pid, value)
-        else if (pending && (!fresh || pending.fresh) && this.matches(pid, pending, caller)) waits.add(pending.request)
+        else if (pending && (!fresh || pending.fresh) && pending.start === this.startOf(pid)) waits.set(pid, pending.request)
         else missing.push(pid)
       }
     }
@@ -186,42 +182,39 @@ export class ProcessReader {
       const at = this.now()
       const budget = Math.min(timeout, Math.floor(ends - at))
       if (budget < 1) break
+      const starts = batch.map((pid) => ({ pid, start: this.startOf(pid), seconds: this.cache.get(pid)?.value.seconds }))
       const request = this.read(batch, budget)
         .catch(() => new Map<number, ProcessObservation>())
         .then((rows) => {
           const current: Observations = new Map()
-          for (const pid of batch) {
-            const pending = this.pending.get(pid)
-            if (pending?.request !== request) continue
-            this.pending.delete(pid)
+          for (const { pid, start, seconds } of starts) {
             const value = rows.get(pid)
-            if (!value || value.pid !== pid || !this.matches(pid, pending, caller)) continue
+            const valid = value?.pid === pid && start === this.startOf(pid)
+            if (valid) current.set(pid, value)
+            if (this.pending.get(pid)?.request !== request) continue
+            this.pending.delete(pid)
+            if (!valid || (seconds !== undefined && value.seconds !== seconds)) continue
             if (this.cache.size >= 4096) this.cache.delete(this.cache.keys().next().value!)
-            this.cache.set(pid, { at, value, start: pending.start, caller })
-            current.set(pid, value)
+            this.cache.set(pid, { at, value, start })
           }
           return current
         })
-      for (const pid of batch) {
+      for (const { pid, start } of starts) {
         this.cache.delete(pid)
-        this.pending.set(pid, { request, fresh, start: this.startOf(pid), caller })
+        this.pending.set(pid, { request, fresh, start })
+        waits.set(pid, request)
       }
-      waits.add(request)
     }
     if (!waits.size) return result
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const batches = await Promise.race([
-        Promise.all(waits),
-        new Promise<Observations[]>((resolve) => {
+      const readings = await Promise.race([
+        Promise.all(Array.from(waits, async ([pid, request]) => (await request).get(pid))),
+        new Promise<[]>((resolve) => {
           timer = setTimeout(() => resolve([]), Math.max(0, Math.min(timeout, ends - this.now())))
         }),
       ])
-      for (const rows of batches)
-        for (const pid of pids) {
-          const value = rows.get(pid)
-          if (value) result.set(pid, value)
-        }
+      for (const value of readings) if (value) result.set(value.pid, value)
       return result
     } finally {
       clearTimeout(timer)

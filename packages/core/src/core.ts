@@ -1682,6 +1682,7 @@ export class RelayCore {
           )
         : undefined)
     const original = fields
+    const literalId = row && row.process === original.process ? row.id : undefined
     const attempt =
       scope.probe && !scope.probe.literalOnly && !scope.exact && !scope.subagent && !scope.ticket && harness === "claude-code"
         ? this.beginSession(scope.probe, transient ? "hook" : "claim", fields.process, fields.session, fields.harness_session ?? null, scope.processKey)
@@ -1911,7 +1912,7 @@ export class RelayCore {
     const keep = (transient && (joined || own)) || live
     const acceptedHarness = keptHarness(row.harness, harness)
     const acceptedProcess = keep ? (row.process ?? fields.process) : fields.process
-    const processKey = this.acceptedKey(row, admitted, acceptedProcess, created)
+    const processKey = this.acceptedKey(row, admitted, acceptedProcess, created || row.id === literalId)
     const hook = hookForTransfer(scope.probe?.attempt, row.id, session)
     const labels = ticketed || (transient && fields.labels === "{}") ? null : fields.labels
     const reconcile =
@@ -2759,7 +2760,7 @@ export class RelayCore {
   processPlan(
     caller: unknown,
     { token, endpoint, hint }: { token?: string; endpoint?: string; hint?: unknown } = {},
-  ): { pid: number; start: string; merge: boolean; stored?: string } | undefined {
+  ): { pid: number; merge: boolean; stored?: string } | undefined {
     const row =
       token !== undefined
         ? one<EndpointRow>(this.sql, "SELECT * FROM endpoints WHERE token_hash = ?", this.hash(token))
@@ -2780,7 +2781,6 @@ export class RelayCore {
     const tools = new Set(rows.filter(toolHolder).map((other) => other.harness_session))
     return {
       pid,
-      start: typeof hint === "string" ? hint : typeof caller === "string" ? caller : process,
       merge: rows.some((other) => !toolHolder(other) && !!other.harness_session && tools.has(other.harness_session)),
       ...(stored && caller === process ? { stored } : {}),
     }
@@ -2898,7 +2898,7 @@ export class RelayCore {
     if (sameInstance(caller, hint, row.process, row.process_key, observed, !!supplied && known.has(supplied), this.processPlatform)) return row
   }
 
-  private acceptedKey(row: EndpointRow, attempt: SessionAttempt | undefined, process: string | null, created = false): string | null {
+  private acceptedKey(row: EndpointRow, attempt: SessionAttempt | undefined, process: string | null, newOrLiteral: boolean): string | null {
     const current = row.process === process ? row.process_key : null
     const evidence = attempt?.evidence
     if (!attempt || !evidence || !process || !localAgent(row)) return current
@@ -2909,7 +2909,7 @@ export class RelayCore {
     if (new Set([...known, attempt.harnessSession, eventSession].filter(Boolean)).size > 1) return current
     const supplied = attempt.harnessSession || eventSession
     const near = !!supplied && known.has(supplied)
-    if (observed && (created || oldEnough(row, observed)) && canonical(caller, hint, observed, near) && canonical(process, null, observed, near)) {
+    if (observed && (newOrLiteral || oldEnough(row, observed)) && canonical(caller, hint, observed, near) && canonical(process, null, observed, near)) {
       if (this.checkedStarts.size >= 4096) this.checkedStarts.clear()
       this.checkedStarts.set(process, observed.key)
       return observed.key
@@ -3372,7 +3372,7 @@ export class RelayCore {
               this.clearOtherBindings("session_key", key, row.harness, row.id, hook?.id)
               this.sql.all(`UPDATE endpoints SET session = ?, session_key = ? WHERE id = ?`, key, key, row.id)
             }
-            const accepted = this.acceptedKey(row, attempt, row.process)
+            const accepted = this.acceptedKey(row, attempt, row.process, process === row.process)
             if (accepted && accepted !== row.process_key && (process || !row.process_key))
               this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, row.id)
           }
@@ -6274,7 +6274,7 @@ export class RelayCore {
       if (admitted && (!attempt || this.resolveInstance(attempt, endpoint)?.id !== endpoint)) own = false
       if (!own || agent || params.kind === "session_end") delete options.probe.attempt
       else {
-        const accepted = this.acceptedKey(current, attempt, current.process)
+        const accepted = this.acceptedKey(current, attempt, current.process, caller === current.process)
         if (accepted && accepted !== current.process_key) this.sql.all("UPDATE endpoints SET process_key = ? WHERE id = ?", accepted, current.id)
       }
     }

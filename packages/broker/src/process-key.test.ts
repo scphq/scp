@@ -79,6 +79,65 @@ test("macOS coalesces concurrent reads, batches, checks presence and refreshes a
   expect(calls).toEqual([[42, 43], [42], [42], [42]])
 })
 
+test("macOS delivers each batch to its waiters when a fresh read overlaps", async () => {
+  for (const confirmFirst of [true, false]) {
+    const first = Promise.withResolvers<Map<number, ProcessObservation>>()
+    const confirm = Promise.withResolvers<Map<number, ProcessObservation>>()
+    let reads = 0
+    const reader = new ProcessReader(
+      "darwin",
+      () => (++reads === 1 ? first : confirm).promise,
+      () => true,
+    )
+    const batch = reader.sample([42, 43])
+    const shared = reader.sample([42])
+    const fresh = reader.sample([42], true)
+    const newer = { ...start, seconds: start.seconds + 2, key: "pid:42:u1704067202" }
+    if (confirmFirst) {
+      confirm.resolve(new Map([[42, newer]]))
+      expect((await fresh).get(42)).toEqual(newer)
+    }
+    first.resolve(
+      new Map([
+        [42, start],
+        [43, start],
+      ]),
+    )
+    for (const result of await Promise.all([batch, shared])) expect([...result]).toEqual([[42, start]])
+    if (!confirmFirst) {
+      expect(reader.liveness(42)).toBeUndefined()
+      confirm.resolve(new Map([[42, newer]]))
+    }
+    expect((await fresh).get(42)).toEqual(newer)
+    expect(reader.liveness(42)).toEqual(newer)
+    expect(reads).toBe(2)
+  }
+})
+
+test("macOS invalidates a changed UTC start on refresh even without a process table update", async () => {
+  for (const fresh of [true, false]) {
+    let observed = start
+    let reads = 0
+    let now = 0
+    const reader = new ProcessReader(
+      "darwin",
+      async () => {
+        reads++
+        return new Map([[42, observed]])
+      },
+      () => true,
+      () => now,
+    )
+    expect((await reader.sample([42])).get(42)).toEqual(start)
+    observed = { ...start, seconds: start.seconds + 2, key: "pid:42:u1704067202" }
+    if (!fresh) now = 60_000
+    expect((await reader.sample([42], fresh)).get(42)).toEqual(observed)
+    expect((await reader.sample([42])).get(42)).toEqual(observed)
+    expect(reads).toBe(3)
+    expect(reader.liveness(42)).toEqual(observed)
+  }
+})
+
 test("macOS drops a reused PID's cached and pending starts even when the PID stays present", async () => {
   let local = "first"
   let observed = start
@@ -89,17 +148,16 @@ test("macOS drops a reused PID's cached and pending starts even when the PID sta
     Date.now,
     () => local,
   )
-  expect((await reader.sample([42], false, undefined, "one")).get(42)).toEqual(start)
-  observed = { ...start, seconds: start.seconds + 2, key: "pid:42:u1704067202" }
-  expect((await reader.sample([42], false, undefined, "two")).get(42)).toEqual(observed)
-  local = "second"
-  observed = start
-  expect(reader.liveness(42)).toBeUndefined()
   expect((await reader.sample([42])).get(42)).toEqual(start)
+  local = "second"
+  observed = { ...start, seconds: start.seconds + 2, key: "pid:42:u1704067202" }
+  expect(reader.liveness(42)).toBeUndefined()
+  expect((await reader.sample([42])).get(42)).toEqual(observed)
   const refresh = reader.sample([42], true)
   expect(reader.liveness(42)).toBeUndefined()
   local = "third"
   expect((await refresh).size).toBe(0)
+  observed = start
   expect((await reader.sample([42])).get(42)).toEqual(start)
 })
 

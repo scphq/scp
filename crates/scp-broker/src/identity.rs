@@ -1098,6 +1098,7 @@ pub(crate) struct SessionProof {
     hint: Option<String>,
     near_ok: bool,
     token_only: bool,
+    literal_id: Option<String>,
 }
 
 impl SessionProof {
@@ -1117,12 +1118,14 @@ impl SessionProof {
         let o = self.observed.as_ref()?;
         let process = text(row, "process")?;
         let current = text(row, "process_key");
+        let id = text(row, "id")?;
+        let literal = process == self.process && self.literal_id.as_deref() == Some(id);
+        let stale = current.is_some_and(|key| key != o.key);
         if (self.token_only && current.is_some())
-            || (self.alternatives
-                && (current.is_none() || process != self.process || current == Some(o.key.as_str())))
+            || (self.alternatives && (!stale || process != self.process))
             || !session_agent(row)
             || (process != self.process && !self.admits(row))
-            || (!created && !old_enough(row, o))
+            || (!created && !literal && !old_enough(row, o))
             || start_key::canonical(
                 HOST,
                 &self.process,
@@ -1513,6 +1516,10 @@ impl Core {
             hint: hint.map(str::to_owned),
             near_ok: false,
             token_only,
+            literal_id: target
+                .filter(|r| !token_only && text(r, "process") == Some(process))
+                .and(target_id)
+                .map(str::to_owned),
         };
         if cohort.len() == 2
             && call == SessionCall::Claim

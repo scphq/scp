@@ -1533,15 +1533,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       plan = core.processPlan(data.caller, { endpoint, hint: data.processKey })
     }
     if (!plan) return await run()
-    const { pid, start } = plan
-    const rows = await reader.sample([pid], false, data.hookDeadline, start)
+    const { pid } = plan
+    const rows = await reader.sample([pid], false, data.hookDeadline)
     valid()
     const first = rows.get(pid)
     const hookKey = method === "event" ? data.process : params.transient === true ? (params.claim as Claim | undefined)?.session : undefined
     const confirm =
       !!first && ((plan.stored && plan.stored !== first.key) || (plan.merge && (!hookKey || core.hookMayRepair(first, hookKey, sessionPresence()))))
     if (first && (confirm || process.platform === "linux")) {
-      const confirmed = (await reader.sample([pid], true, data.hookDeadline, start)).get(pid)
+      const confirmed = (await reader.sample([pid], true, data.hookDeadline)).get(pid)
       if (confirmed?.key !== first.key || confirmed.seconds !== first.seconds || confirmed.pid !== first.pid) rows.delete(pid)
     }
     valid()

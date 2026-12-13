@@ -3420,7 +3420,7 @@ mod zone {
     }
 
     #[tokio::test]
-    async fn near_requires_both_ids_and_age_precedes_first_stamp() {
+    async fn near_requires_both_ids_and_only_literal_contact_can_stamp_a_reclaimed_row() {
         let (mut core, dir) = fixture().await;
         let old = start("02:00:00");
         let (_, first) = with_observer(|_| None, hello(&mut core, json!({
@@ -3446,7 +3446,7 @@ mod zone {
                 )
                 .await
                 .unwrap();
-            hello(&mut core, hook(&old)).await;
+            hello(&mut core, json!({"resume":first["token"]})).await;
             assert_eq!(
                 text(&core.must_endpoint(id).await.unwrap(), "process_key"),
                 None
@@ -3455,13 +3455,11 @@ mod zone {
                 refuse_hello(&mut core, near.clone()).await,
                 ErrorCode::NotFound
             );
-            core.store
-                .all(
-                    "UPDATE endpoints SET created_at = ? WHERE id = ?",
-                    &[SqlValue::Int(START * 1000), SqlValue::Text(id.into())],
-                )
-                .await
-                .unwrap();
+            hello(&mut core, hook(&old)).await;
+            assert_eq!(
+                text(&core.must_endpoint(id).await.unwrap(), "process_key"),
+                Some(key(std::process::id(), 0).as_str())
+            );
             assert_eq!(hello(&mut core, near).await.1["endpoint"]["id"], id);
         })
         .await;
@@ -3620,8 +3618,12 @@ mod zone {
         let id = first["endpoint"]["id"].as_str().unwrap();
         core.store
             .all(
-                "UPDATE endpoints SET process_key = ? WHERE id = ?",
-                &[SqlValue::Text(stale.clone()), SqlValue::Text(id.into())],
+                "UPDATE endpoints SET process_key = ?, created_at = ? WHERE id = ?",
+                &[
+                    SqlValue::Text(stale.clone()),
+                    SqlValue::Int(START * 1000 - 1),
+                    SqlValue::Text(id.into()),
+                ],
             )
             .await
             .unwrap();
@@ -3641,6 +3643,7 @@ mod zone {
                 text(&core.must_endpoint(id).await.unwrap(), "process_key"),
                 Some(key(pid, 0).as_str())
             );
+            with_observer(|_| panic!("literal repeat"), hello(&mut core, hook(&old))).await;
             let mut cleaned = hook(&shifted);
             cleaned["claim"]["process"] = json!(format!(" {shifted} "));
             let (_, joined) = hello(&mut core, cleaned).await;
@@ -3713,6 +3716,77 @@ mod zone {
         assert!(text(&core.must_endpoint("b").await.unwrap(), "token_hash").is_some());
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_veto_rolls_back_supersession_and_preserves_the_literal_retry_result() {
+        for refuse_retry in [false, true] {
+            let (mut core, dir) = fixture().await;
+            let token = pair(&core).await;
+            let (tool, _) = with_observer(
+                |_| None,
+                hello(
+                    &mut core,
+                    json!({"resume":token,"instance":"active","harness_session":"same"}),
+                ),
+            )
+            .await;
+            call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
+            let trigger = format!(
+                "CREATE TEMP TRIGGER veto AFTER INSERT ON audit
+                 WHEN NEW.event = 'claim' AND NEW.endpoint = 'b'
+                 BEGIN
+                   UPDATE endpoints SET surface = 'other'
+                    WHERE id = 'b' AND instr(NEW.detail, 'superseded') > 0;
+                   DELETE FROM endpoints
+                    WHERE id = 'b' AND {refuse_retry} AND instr(NEW.detail, 'superseded') = 0;
+                 END"
+            );
+            core.store.all(&trigger, &[]).await.unwrap();
+            let process = start("01:00:00");
+            let request = json!({"instance":"next","claim":{
+                "handle":"coordinator","harness":"claude-code","harness_session":"same",
+                "process":process,"session":process
+            }});
+            let before = core.store.rollbacks().unwrap();
+            if refuse_retry {
+                let error = with_observer(observe, refuse_hello(&mut core, request)).await;
+                assert_eq!(error, ErrorCode::Unauthorized);
+            } else {
+                let (_, result) = with_observer(observe, hello(&mut core, request)).await;
+                assert_eq!(result["endpoint"]["id"], "b");
+                assert!(result["token"].is_string());
+                assert_ne!(result["token"], token);
+            }
+            assert_eq!(core.store.rollbacks(), Some(before + 1 + u64::from(refuse_retry)));
+            assert!(core.connection(tool).unwrap().farewell.is_none());
+            assert_eq!(core.connection(tool).unwrap().waker.as_deref(), Some("a"));
+            assert_eq!(
+                text(&core.must_endpoint("a").await.unwrap(), "token_hash"),
+                Some(scp_broker::claims::hash(&token).as_str())
+            );
+            let hook = core.must_endpoint("b").await.unwrap();
+            let count = i64::from(!refuse_retry);
+            assert_eq!(scp_broker::core::integer(&hook, "connections"), Some(count));
+            assert_eq!(text(&hook, "surface"), (!refuse_retry).then_some("same"));
+            assert_eq!(text(&hook, "token_hash").is_none(), refuse_retry);
+            let claims = core
+                .store
+                .all(
+                    "SELECT detail FROM audit WHERE event = 'claim' AND endpoint = 'b'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(claims.len(), usize::from(!refuse_retry));
+            for claim in claims {
+                assert!(!text(&claim, "detail").unwrap().contains("superseded"));
+            }
+            assert_no_merge(&core, "late veto").await;
+            with_observer(observe, assert_split_note(&mut core, true)).await;
+            drop(core);
+            tokio::fs::remove_dir_all(dir).await.unwrap();
+        }
     }
 
     #[tokio::test]
