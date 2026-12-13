@@ -1,6 +1,8 @@
 //! The screen: the view model drawn into a ratatui frame. Drawing normalizes the model's scroll positions to what fits; no I/O.
 
-use crate::model::{Ask, Chip, Dir, Entry, Focus, Model, Pending, badge, glyph, name};
+use crate::model::{
+    Approvals, Ask, Chip, Dir, Entry, Focus, Model, Pending, Prompt, badge, glyph, name, visible,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -331,13 +333,50 @@ fn asked(ask: &Ask, width: usize, max: usize) -> Vec<String> {
     lines
 }
 
-/// the dock's rows, and with the dock focused the selected request whole, within what leaves the timeline three rows
+/// a permission prompt whole: who asks for which tool, where, then the tool's input exactly as Claude Code holds it, every character
+/// outside printable ASCII escaped. The agent's own description is part of that input, unchecked
+fn operation(prompt: &Prompt, width: usize) -> Vec<String> {
+    let mut lines = wrap(
+        &visible(&format!(
+            "{} ({}) asks to run {} once{}",
+            prompt.address,
+            prompt.endpoint,
+            prompt.tool,
+            match prompt.sent {
+                Some(true) => " (allow sent)",
+                Some(false) => " (deny sent)",
+                None => "",
+            }
+        )),
+        width,
+        "  ",
+        usize::MAX,
+    );
+    let place = [("cwd", &prompt.cwd), ("mode", &prompt.mode)]
+        .iter()
+        .filter_map(|(key, value)| value.as_ref().map(|v| format!("{key} {}", visible(v))))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !place.is_empty() {
+        lines.extend(wrap(&place, width, "  ", usize::MAX));
+    }
+    lines.push("-".repeat(width.min(40)));
+    let input = serde_json::to_string_pretty(&prompt.input).unwrap_or_default();
+    lines.extend(wrap(&visible(&input), width, "", usize::MAX));
+    lines.push("(end of the operation)".into());
+    lines
+}
+
+/// the dock's rows, and with the dock focused the selected request or prompt whole, within what leaves the timeline three rows
 fn dock_height(model: &Model, left: Rect) -> u16 {
-    let rows = model.dock.len().min(DOCK_ROWS) + 3;
+    let rows = model.dock_ids().len().min(DOCK_ROWS) + 3;
     let room = (left.height as usize).saturating_sub(6).max(rows);
-    let whole = match model.selected().filter(|_| model.focus == Focus::Dock) {
-        Some(ask) => asked(ask, left.width.saturating_sub(2) as usize, room).len(),
-        None => 0,
+    let width = left.width.saturating_sub(2) as usize;
+    let whole = match (model.selected(), model.prompt_at()) {
+        _ if model.focus != Focus::Dock => 0,
+        (Some(ask), _) => asked(ask, width, room).len(),
+        (_, Some(prompt)) => operation(prompt, width).len(),
+        _ => 0,
     };
     (rows + whole).min(room) as u16
 }
@@ -346,47 +385,61 @@ fn dock_height(model: &Model, left: Rect) -> u16 {
 fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
     let (width, height) = inner(area);
     let focused = model.focus == Focus::Dock;
+    let ids = model.dock_ids();
     let at = model
         .dock_at
         .as_ref()
-        .and_then(|id| model.dock.iter().position(|a| &a.id == id))
+        .and_then(|id| ids.iter().position(|i| i == id))
         .unwrap_or(0);
-    let row = |i: usize, ask: &Ask| {
-        let first = ask.text.lines().next().unwrap_or("");
-        let row = format!("{} {}{}: {first}", i + 1, name(&ask.from), state(ask));
+    let row = |i: usize| {
+        let row = match model.prompts.get(i) {
+            Some(prompt) => visible(&format!(
+                "{} {} asks to run {}{}",
+                i + 1,
+                name(&prompt.address),
+                prompt.tool,
+                if prompt.sent.is_some() { " (sent)" } else { "" }
+            )),
+            None => model
+                .dock
+                .get(i - model.prompts.len())
+                .map_or_else(String::new, |ask| {
+                    let first = ask.text.lines().next().unwrap_or("");
+                    format!("{} {}{}: {first}", i + 1, name(&ask.from), state(ask))
+                }),
+        };
         styled(cut(&row, width), focused && i == at)
     };
     let skip = at.saturating_sub(DOCK_ROWS - 1);
-    let mut rows: Vec<Line> = model
-        .dock
-        .iter()
-        .enumerate()
-        .skip(skip)
-        .take(DOCK_ROWS)
-        .map(|(i, ask)| row(i, ask))
-        .collect();
-    let mut hint = match (model.dock.is_empty(), focused) {
+    let mut rows: Vec<Line> = (0..ids.len()).skip(skip).take(DOCK_ROWS).map(row).collect();
+    let prompt = model.prompt_at().filter(|_| focused).cloned();
+    let seen = prompt.as_ref().is_some_and(|p| model.shown.contains(&p.id));
+    let mut hint = match (ids.is_empty(), focused) {
         (true, _) => Some("nothing waiting"),
+        (false, true) if seen => Some("  (a allows it once, d denies it, PgUp/PgDn scroll)"),
+        (false, true) if prompt.is_some() => {
+            Some("  (PgDn to its end, then a allows it once; d denies it)")
+        }
         (false, true) => Some("  (type an answer, Enter sends, PgUp/PgDn scroll)"),
         (false, false) => Some("  (Tab to answer)"),
     };
     let mut body: Vec<Line> = Vec::new();
     let mut more = false;
-    let whole = model
-        .selected()
-        .filter(|_| focused)
-        .map(|ask| asked(ask, width, model.dock_scroll + height + 1));
+    let whole = match &prompt {
+        Some(prompt) => Some(operation(prompt, width)),
+        None => model
+            .selected()
+            .filter(|_| focused)
+            .map(|ask| asked(ask, width, model.dock_scroll + height + 1)),
+    };
     if let Some(whole) = whole {
         let wanted = whole.len().min(3);
         if height < rows.len() + 1 + wanted {
             hint = None;
         }
         if height < rows.len() + wanted {
-            rows = model
-                .dock
-                .get(at)
-                .filter(|_| height > wanted)
-                .map(|ask| row(at, ask))
+            rows = (at < ids.len() && height > wanted)
+                .then(|| row(at))
                 .into_iter()
                 .collect();
         }
@@ -394,6 +447,12 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
         model.dock_page = room.max(1);
         model.dock_scroll = model.dock_scroll.min(whole.len().saturating_sub(room));
         more = model.dock_scroll + room < whole.len();
+        if let Some(prompt) = &prompt
+            && !more
+            && room > 0
+        {
+            model.shown.insert(prompt.id.clone());
+        }
         body = whole
             .into_iter()
             .skip(model.dock_scroll)
@@ -403,7 +462,12 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
     }
     rows.extend(body);
     rows.extend(hint.map(|hint| Line::from(cut(hint, width))));
-    let mut block = block(format!("needs you ({})", model.dock.len()), focused);
+    let approvals = match model.approvals {
+        Approvals::On => "approvals on",
+        Approvals::Starting => "approvals starting",
+        Approvals::Off(_) => "approvals off",
+    };
+    let mut block = block(format!("needs you ({}) · {approvals}", ids.len()), focused);
     if more {
         block = block.title_bottom(" ↓ more: PgDn ");
     }
@@ -412,11 +476,13 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
 
 fn prompt(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     let (width, _) = inner(area);
+    let deciding = model.focus == Focus::Dock && model.prompt_at().is_some();
     let title = match model.selected().filter(|_| model.focus == Focus::Dock) {
         _ if model.lost => {
             "the request you were typing for left: Tab or an arrow picks where to type".into()
         }
         _ if model.link.is_some() => "not connected: Enter sends nothing".into(),
+        _ if deciding => "a permission prompt: a allows it once, d denies it".into(),
         Some(ask) => format!("reply to {}", ask.from),
         None => format!("to {}", name(orch)),
     };
@@ -424,7 +490,8 @@ fn prompt(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     let room = width.saturating_sub(3);
     let mut shown: Vec<&str> = Vec::new();
     let mut used = 0;
-    for grapheme in model.draft().graphemes(true).rev() {
+    let draft = if deciding { "" } else { model.draft() };
+    for grapheme in draft.graphemes(true).rev() {
         if used + grapheme.width() > room {
             break;
         }
@@ -624,7 +691,7 @@ mod tests {
                 "│                                                ││                            │",
                 "│                                                ││                            │",
                 "└────────────────────────────────────────────────┘│                            │",
-                "┌ needs you (1) ─────────────────────────────────┐│                            │",
+                "┌ needs you (1) · approvals off ─────────────────┐│                            │",
                 "│1 lead: squash or keep commits?                 ││                            │",
                 "│  (Tab to answer)                               ││                            │",
                 "└────────────────────────────────────────────────┘│                            │",

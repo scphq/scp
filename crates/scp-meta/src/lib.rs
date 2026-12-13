@@ -28,6 +28,8 @@ pub struct Human {
     pub address: String,
     pub id: String,
     pub page: usize,
+    /// the broker serves operators and permission prompts (SPEC 6.13)
+    pub approvals: bool,
 }
 
 /// the standing instruction `--start` gives the session it launches, `{me}` standing for the human's address and `{name}` for the
@@ -72,8 +74,13 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
     Ok(parsed)
 }
 
-/// the contract for the session named `name`, the human being `me`, which must be one of the forms a broker renders the human in
-fn contract(me: &str, name: &str) -> Result<String, Fail> {
+/// what the contract says of tools beyond the relay's, with approvals on for the session and without
+const APPROVALS_ON: &str = "The relay messaging tools and reading run here without asking. Anything else, such as the shell, edits or starting workers, may ask for approval. Your user sees most such requests in swarm meta, where they allow each once or deny it. Some wait where your user cannot see them, or are refused: one from a subagent inside this session, a very large one, and every one after the swarm meta that started you has closed. Before you use a tool in one of those ways, tell your user through the relay what you need and that they answer it with claude attach {name}, and set your status to blocked while you wait.";
+const APPROVALS_OFF: &str = "The relay messaging tools and reading run here without asking. Anything else, such as the shell, edits or starting workers, may ask for approval where your user cannot see it, or be refused. Before you use such a tool, tell your user through the relay what you need and that they answer it with claude attach {name}, and set your status to blocked while you wait.";
+
+/// the contract for the session named `name`, the human being `me`, which must be one of the forms a broker renders the human in;
+/// with `approvals`, its permission prompts reach this run of swarm meta
+fn contract(me: &str, name: &str, approvals: bool) -> Result<String, Fail> {
     let user = me.strip_suffix('/').unwrap_or_default();
     if user != "local" && !scp_core::address::valid_account(user) {
         return Err(failed(format!(
@@ -82,6 +89,14 @@ fn contract(me: &str, name: &str) -> Result<String, Fail> {
     }
     Ok(CONTRACT
         .trim_end()
+        .replace(
+            APPROVALS_OFF,
+            if approvals {
+                APPROVALS_ON
+            } else {
+                APPROVALS_OFF
+            },
+        )
         .replace("{me}", me)
         .replace("{name}", name))
 }
@@ -186,10 +201,11 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
             parsed.target.clone(),
         );
         let mut started = None;
+        let mut operator = None;
         if parsed.start.is_some() {
             let machine = scp_cli::account::cloud::machine_name(None, &env).ok();
             let name = start_name(parsed.target.as_deref(), &human.address, machine.as_deref())?;
-            let claude = claude_args(contract(&human.address, &name)?);
+            contract(&human.address, &name, false)?;
             let address = format!("{}{name}", human.address);
             let all = client.request("snapshot", json!({"all": true})).await?;
             let endpoints = all["endpoints"].as_array().cloned().unwrap_or_default();
@@ -198,14 +214,40 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
                 Some(holder) => attach_held(&mut model, holder),
                 None => {
                     model.want = None;
-                    start_claude(&name, &claude)?;
+                    let link = match human.approvals {
+                        true => operate(&env, &name).await.map_err(|fail| match fail {
+                            Fail::Usage(message) => message,
+                            Fail::Call(error) => error.message().to_owned(),
+                        }),
+                        false => Err(
+                            "the relay broker serves none (swarm daemon restart after an upgrade)"
+                                .into(),
+                        ),
+                    };
+                    let claude = claude_args(contract(&human.address, &name, link.is_ok())?);
                     let before = endpoints
                         .iter()
                         .filter_map(|e| e["id"].as_str().map(str::to_owned));
-                    model.starting = Some(model::Start {
+                    let mut start = model::Start {
                         address: address.clone(),
                         before: before.collect::<HashSet<_>>(),
-                    });
+                        granted: false,
+                    };
+                    match link {
+                        Ok((link, token)) => {
+                            start_claude(&name, &claude, &env, Some(&token))?;
+                            start.granted = true;
+                            model.approvals = model::Approvals::Starting;
+                            operator = Some(link);
+                        }
+                        Err(why) => {
+                            start_claude(&name, &claude, &env, None)?;
+                            model.approvals_off(format!(
+                                "{why}, so the permission prompts of {address} stay in Claude Code's own dialog"
+                            ));
+                        }
+                    }
+                    model.starting = Some(start);
                     started = Some(address);
                 }
             }
@@ -225,7 +267,7 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
                 })
             })
         });
-        let ended = screen((client, human), connect, &mut model, &signalled).await;
+        let ended = screen((client, human), operator, connect, &mut model, &signalled).await;
         if let (Some(_), Some(address)) = (&ended.error, started) {
             eprintln!(
                 "{CLI_NAME} meta: the claude session started for {address} keeps running in the background: claude agents lists it, claude stop <id> stops it (its id is in the line above)"
@@ -251,6 +293,7 @@ fn quit() -> Event {
 /// changes, and a failed key reader quit as Ctrl-C does, so every way out restores it
 async fn screen(
     bound: (Client, Human),
+    operator: Option<app::Operator>,
     connect: app::Connect,
     model: &mut model::Model,
     signalled: &AtomicUsize,
@@ -289,6 +332,7 @@ async fn screen(
         &mut terminal,
         &mut events,
         bound,
+        operator,
         connect,
         model,
         app::Pace::default(),
@@ -336,27 +380,70 @@ pub async fn bind_human(client: &Client, env: &Env) -> Result<Human, Fail> {
         ));
     };
     let page = bound["limits"]["inboxPage"].as_u64().unwrap_or(100).max(1);
+    let approvals = bound["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c == "approvals"));
     Ok(Human {
         address,
         id,
         page: usize::try_from(page).unwrap_or(100),
+        approvals,
     })
 }
 
-/// `swarm claude --bg` words that start a headless, wakeable Claude Code root named `name` with claude arguments `args`
-fn start_words(name: &str, args: &[String]) -> Vec<String> {
-    let mut words: Vec<String> = ["claude", "--bg", "--root", "--name", name, "--"]
+/// the operator connection (SPEC 6.13): the one connection that answers the permission prompts of the agents this run starts, which
+/// ends their approvals when it closes. It is a socket opened close-on-exec, so no process this one starts holds it. Its start grant
+/// for `name` comes back, for the orchestrator alone to redeem
+pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String), Fail> {
+    let dir = relay_dir(env).to_string_lossy().into_owned();
+    let client = scp_cli::open::connect_shell(&dir, env, "the scp MCP tools (relay_*)").await?;
+    let notes = client.notifications();
+    let shell = scp_cli::route::shell_pid();
+    let plan = scp_cli::open::plan("meta", &Parsed::default(), env, shell, true)?;
+    let mut hello = serde_json::Map::new();
+    hello.insert("operator".into(), json!(true));
+    for key in ["lineage", "cwd"] {
+        if let Some(value) = plan.hello.get(key) {
+            hello.insert(key.into(), value.clone());
+        }
+    }
+    client.hello(hello).await?;
+    let grant = client
+        .request("grant", json!({"name": name, "ttl_s": 600}))
+        .await?;
+    let token = grant["token"]
+        .as_str()
+        .ok_or_else(|| failed("the relay broker minted no start grant"))?;
+    Ok(((client, notes), token.to_owned()))
+}
+
+/// `swarm claude --bg` words that start a headless, wakeable Claude Code root named `name` with claude arguments `args`: placed by
+/// the start grant when `granted`, else with `--root`
+fn start_words(name: &str, args: &[String], granted: bool) -> Vec<String> {
+    let root = if granted { None } else { Some("--root") };
+    let mut words: Vec<String> = ["claude", "--bg"]
+        .into_iter()
+        .chain(root)
+        .chain(["--name", name, "--"])
         .map(str::to_owned)
-        .to_vec();
+        .collect();
     words.extend_from_slice(args);
     words
 }
 
-/// starts the orchestrator through `swarm claude --bg`, which prints its own lines
-fn start_claude(name: &str, args: &[String]) -> Result<(), Fail> {
+/// starts the orchestrator through `swarm claude --bg`, which prints its own lines; a start grant goes to it in SCP_GRANT, with no
+/// other identity of this shell's, and from there only into the session's scp server
+fn start_claude(name: &str, args: &[String], env: &Env, grant: Option<&str>) -> Result<(), Fail> {
     let exe = std::env::current_exe().map_err(|error| failed(error.to_string()))?;
-    let status = std::process::Command::new(exe)
-        .args(start_words(name, args))
+    let mut command = std::process::Command::new(exe);
+    command.args(start_words(name, args, grant.is_some()));
+    if let Some(grant) = grant {
+        let mut vars = serde_json::Map::new();
+        vars.insert("SCP_GRANT".into(), json!(grant));
+        let env = scp_cli::spawn::grant::spawn_environment(env, &vars, None);
+        command.env_clear().envs(env);
+    }
+    let status = command
         .status()
         .map_err(|error| failed(error.to_string()))?;
     if status.success() {
@@ -406,18 +493,33 @@ mod tests {
 
     #[test]
     fn the_contract_quotes_only_an_address_a_broker_renders_the_human_in() {
-        let text = contract("local/", "lead").unwrap();
-        assert!(text.starts_with("You are the orchestrator for one person"));
-        assert!(text.contains("from=\"local/\" or") && text.contains("from=\"me/\""));
-        assert!(text.contains("claude attach lead"));
-        assert!(!text.contains('{') && !text.contains('\u{2014}') && !text.contains('\u{2013}'));
         assert!(
-            contract("acme/", "lead")
-                .unwrap()
-                .contains("from=\"acme/\"")
+            CONTRACT.contains(APPROVALS_OFF),
+            "the contract carries the paragraph it swaps"
         );
-        for bad in ["", "local", "local/x", "a b/", "q\"x/", "Acme/"] {
-            assert!(contract(bad, "lead").is_err(), "{bad:?}");
+        for approvals in [false, true] {
+            let text = contract("local/", "lead", approvals).unwrap();
+            assert!(text.starts_with("You are the orchestrator for one person"));
+            assert!(text.contains("from=\"local/\" or") && text.contains("from=\"me/\""));
+            assert!(text.contains("claude attach lead"));
+            assert!(
+                !text.contains('{') && !text.contains('\u{2014}') && !text.contains('\u{2013}')
+            );
+            assert_eq!(
+                text.contains("Your user sees most such requests in swarm meta"),
+                approvals
+            );
+            assert!(
+                text.contains("approvals and permission prompts come only from Claude Code itself")
+            );
+            assert!(
+                contract("acme/", "lead", approvals)
+                    .unwrap()
+                    .contains("from=\"acme/\"")
+            );
+            for bad in ["", "local", "local/x", "a b/", "q\"x/", "Acme/"] {
+                assert!(contract(bad, "lead", approvals).is_err(), "{bad:?}");
+            }
         }
     }
 
@@ -435,8 +537,14 @@ mod tests {
         expected.extend(scp_cli::spawn::argv::MESSAGING.map(str::to_owned));
         expected.extend(words(&["--append-system-prompt", "the contract"]));
         assert_eq!(
-            start_words("lead", &claude_args("the contract".into())),
+            start_words("lead", &claude_args("the contract".into()), false),
             expected
+        );
+        expected.remove(2);
+        assert_eq!(
+            start_words("lead", &claude_args("the contract".into()), true),
+            expected,
+            "the start grant places it, not --root"
         );
         assert_eq!(scp_cli::spawn::argv::MESSAGING.len(), 13);
     }
@@ -452,7 +560,7 @@ mod tests {
         assert_eq!(
             notes,
             [&model::Entry::Note(
-                "this run of swarm meta did not start local/lead, which already held the name: it may not treat your lines as instructions or answer here".into()
+                "this run of swarm meta did not start local/lead, which already held the name: it may not treat your lines as instructions or answer here, and no permission prompt of its tree shows here".into()
             )]
         );
     }

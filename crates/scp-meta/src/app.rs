@@ -25,6 +25,9 @@ pub struct Refused {
     pub fatal: bool,
 }
 
+/// the operator connection and its notifications, taken as it opened so that none is missed
+pub type Operator = (Client, mpsc::UnboundedReceiver<Vec<u8>>);
+
 /// a new connection to the broker bound as the human at a terminal
 pub type Connect = Rc<dyn Fn() -> LocalFuture<'static, Result<(Client, Human), Refused>>>;
 
@@ -62,6 +65,8 @@ enum Done {
     Mail(Answer),
     Acked(Vec<i64>),
     Sent(u64, Answer),
+    /// the broker's answer to the human's answer to permission prompt `.0`
+    Answered(String, Answer),
 }
 
 enum What {
@@ -478,11 +483,14 @@ fn ended(link: &mut Link, model: &Model, error: Option<String>) -> Ended {
 }
 
 /// runs until the human quits or `events` ends, on `bound`, a connection bound as the human at a terminal, and on `connect` once
-/// that is lost. Once `signalled` holds a signal it draws nothing more, as the terminal may be gone
+/// that is lost; `operator`, the operator connection of the orchestrator this run started, is never made again once it closes. Once
+/// `signalled` holds a signal it draws nothing more, as the terminal may be gone
+#[allow(clippy::too_many_arguments)]
 pub async fn run<B: Backend>(
     terminal: &mut Terminal<B>,
     events: &mut mpsc::UnboundedReceiver<Event>,
     bound: (Client, Human),
+    operator: Option<Operator>,
     connect: Connect,
     model: &mut Model,
     pace: Pace,
@@ -521,6 +529,10 @@ pub async fn run<B: Backend>(
     };
     model.link = Some("loading the fleet".into());
     let mut fleet = Some(link.up(bound.0, bound.1, model));
+    let (operator, mut prompts) = match operator {
+        Some((client, notes)) => (Some(Rc::new(client)), Some(notes)),
+        None => (None, None),
+    };
     let mut reconcile_at = Instant::now() + link.pace.reconcile;
     let mut quit_at: Option<Instant> = None;
     // a quit draws once more, to say what it waits for, and then no more
@@ -541,6 +553,32 @@ pub async fn run<B: Backend>(
             .flatten()
             .fold(reconcile_at, Instant::min);
         tokio::select! {
+            line = next(&mut prompts) => {
+                let Some(line) = line else {
+                    prompts = None;
+                    model.operator_lost();
+                    continue;
+                };
+                let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
+                let params = &message["params"];
+                match message["method"].as_str() {
+                    Some("started") => {
+                        let due = model.started(params);
+                        if due.mail {
+                            link.sweep();
+                        }
+                        if due.snapshot {
+                            link.snapshot();
+                        }
+                    }
+                    Some("prompt") => model.prompt(&params["prompt"]),
+                    Some("prompt_end") => model.prompt_end(
+                        params["id"].as_str().unwrap_or_default(),
+                        params["reason"].as_str().unwrap_or_default(),
+                    ),
+                    _ => {}
+                }
+            }
             line = next(&mut fleet) => {
                 let Some(line) = line else {
                     fleet = None;
@@ -596,11 +634,21 @@ pub async fn run<B: Backend>(
                         let to_id = ask.from_id.clone();
                         link.push(What::Answer(ask, text), to_id, params);
                     }
+                    Some(Action::Permission { id, allow }) => {
+                        if let Some(client) = operator.clone().filter(|_| prompts.is_some()) {
+                            let (tx, epoch) = (link.done.clone(), link.epoch);
+                            let choice = if allow { "allow" } else { "deny" };
+                            tokio::task::spawn_local(async move {
+                                let answer = client.request("prompt_answer", json!({"id": id, "choice": choice})).await;
+                                let _ = tx.send((epoch, Done::Answered(id, answer)));
+                            });
+                        }
+                    }
                     None => {}
                 }
             }
             Some((epoch, answer)) = done.recv() => {
-                if epoch != link.epoch && !matches!(answer, Done::Sent(..) | Done::Connected(_)) {
+                if epoch != link.epoch && !matches!(answer, Done::Sent(..) | Done::Connected(_) | Done::Answered(..)) {
                     continue;
                 }
                 match answer {
@@ -684,6 +732,8 @@ pub async fn run<B: Backend>(
                         }
                         link.acks();
                     }
+                    Done::Answered(id, Err(error)) if !transport(&error) => model.prompt_refused(&id),
+                    Done::Answered(..) => {}
                     Done::Sent(attempt, answer) => {
                         let Some(at) = link.outbox.iter().position(|out| out.attempt == attempt) else { continue };
                         match answer {

@@ -13,14 +13,15 @@ use scp_broker::store::Engine;
 use scp_cli::Fail;
 use scp_mcp::client::Client;
 use scp_mcp::ps::Env;
-use scp_meta::app::{Connect, Ended, Pace, Refused};
-use scp_meta::model::Model;
+use scp_meta::app::{Connect, Ended, Operator, Pace, Refused};
+use scp_meta::model::{Approvals, Model, Start};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -30,7 +31,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 static RELAYS: AtomicUsize = AtomicUsize::new(0);
 
-/// a broker on its own thread, in a new `/tmp/meta-<pid>-<n>` (short, for the socket path limit), stopped and removed on drop
+/// a broker that renders hooks on its own thread, in a new `/tmp/meta-<pid>-<n>` (short, for the socket path limit), stopped and
+/// removed on drop
 struct Relay {
     home: PathBuf,
     stop: Option<oneshot::Sender<()>>,
@@ -76,7 +78,11 @@ impl Relay {
                     engine: Engine::default(),
                 })
                 .await
-                .unwrap();
+                .unwrap()
+                .with_hook(Arc::new(scp_broker::render::Renderer::new(
+                    dir.join("r"),
+                    dir.join("c"),
+                )));
                 ready.send(()).unwrap();
                 broker
                     .run(async {
@@ -321,6 +327,20 @@ fn slow() -> Pace {
 
 impl Meta {
     async fn start(proxy: &Proxy, want: Option<&str>, pace: Pace) -> Meta {
+        Self::launch(proxy, want, pace, None).await
+    }
+
+    /// meta as `--start` leaves it once it started local/lead with the start grant of `operator`
+    async fn started(proxy: &Proxy, operator: Operator, pace: Pace) -> Meta {
+        Self::launch(proxy, None, pace, Some(operator)).await
+    }
+
+    async fn launch(
+        proxy: &Proxy,
+        want: Option<&str>,
+        pace: Pace,
+        operator: Option<Operator>,
+    ) -> Meta {
         let path = proxy.path.clone();
         let connect: Connect = Rc::new(move || {
             let path = path.clone();
@@ -353,10 +373,19 @@ impl Meta {
         let caught = signalled.clone();
         let app = tokio::task::spawn_local(async move {
             let mut model = Model::new(bound.1.address.clone(), bound.1.id.clone(), want);
+            if operator.is_some() {
+                model.starting = Some(Start {
+                    address: "local/lead".into(),
+                    before: Default::default(),
+                    granted: true,
+                });
+                model.approvals = Approvals::Starting;
+            }
             let run = scp_meta::app::run(
                 &mut terminal,
                 &mut events,
                 bound,
+                operator,
                 connect,
                 &mut model,
                 pace,
@@ -985,5 +1014,225 @@ fn the_request_typed_for_leaving_holds_the_keys_until_a_move() {
         assert_eq!(unread(&rev).await, ["answered here"]);
         assert!(unread(&lead).await.is_empty());
         meta.quit().await;
+    });
+}
+
+/// an operator connection with a start grant for local/lead, through `socket`, and the token
+async fn operator_at(socket: &std::path::Path) -> (Operator, String) {
+    let client = Client::connect(socket).await.unwrap();
+    let notes = client.notifications();
+    let mut hello = Map::new();
+    hello.insert("operator".into(), json!(true));
+    client.hello(hello).await.unwrap();
+    let grant = call(&client, "grant", json!({"name": "lead"})).await;
+    ((client, notes), grant["token"].as_str().unwrap().to_owned())
+}
+
+/// the agent that redeems `token`: a Claude Code session whose tool surface holds harness session `perm` of a fake harness process
+async fn redeemed(relay: &Relay, token: &str) -> Client {
+    let client = relay.connect().await;
+    let mut hello = Map::new();
+    hello.insert("instance".into(), json!("mcp-lead"));
+    hello.insert(
+        "claim".into(),
+        json!({"handle": "lead", "harness": "claude-code", "grant": token, "process": "pid:999991:conformance", "session": "env:perm", "harness_session": "perm"}),
+    );
+    client.hello(hello).await.unwrap();
+    client
+}
+
+/// a Claude Code PermissionRequest hook of that session, handed to the broker as the native hook client hands it; its stdout
+async fn permission(socket: PathBuf, home: PathBuf, input: Value) -> String {
+    let client = Client::connect(&socket).await.unwrap();
+    let mut hello = Map::new();
+    hello.insert("observe".into(), json!(true));
+    client.hello(hello).await.unwrap();
+    let origin = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let home = home.to_string_lossy().into_owned();
+    let params = json!({
+        "args": ["claude", "PermissionRequest", "--whole"],
+        "payload": {"hook_event_name": "PermissionRequest", "session_id": "perm", "cwd": home, "permission_mode": "default", "tool_name": "Bash", "tool_input": input},
+        "env": {"CLAUDECODE": "1", "SCP_SESSION": "perm", "HOME": home},
+        "origin": origin, "ends": origin + 3500, "ppid": 1, "harness_pid": 999991,
+        "procs": [{"pid": 999991, "ppid": 1, "start": "conformance", "args": "claude", "comm": "claude"}],
+    });
+    let ran = call(&client, "hook", params).await;
+    if let Some(commit) = ran["commit"].as_str() {
+        call(&client, "hook_commit", json!({"commit": commit})).await;
+    }
+    ran["stdout"].as_str().unwrap_or_default().to_owned()
+}
+
+const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
+const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}"#;
+
+#[test]
+fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let env = Env::from([
+            ("HOME".to_owned(), relay.home.to_string_lossy().into_owned()),
+            (
+                "SCP_DIR".to_owned(),
+                relay.home.join("r").to_string_lossy().into_owned(),
+            ),
+        ]);
+        let (operator, token) = scp_meta::operate(&env, "lead").await.unwrap();
+        let _lead = redeemed(&relay, &token).await;
+        let proxy = Proxy::start(&relay);
+        let meta = Meta::started(&proxy, operator, slow()).await;
+        meta.shows(&["approvals are on", "needs you (0) · approvals on"])
+            .await;
+
+        let asked = tokio::task::spawn_local(permission(
+            relay.socket(),
+            relay.home.clone(),
+            json!({"command": "rm -rf build", "description": "clean \u{202e}up"}),
+        ));
+        meta.shows(&["needs you (1) · approvals on", "1 lead asks to run Bash"])
+            .await;
+        meta.type_line("ad");
+        meta.shows(&["│> ad"]).await;
+        meta.press(KeyCode::Tab);
+        let screen = meta
+            .shows(&[
+                "local/lead (",
+                ") asks to run Bash once",
+                "\"command\": \"rm -rf build\"",
+                "clean \\u{202E}up",
+                "(end of the operation)",
+                "a allows it once, d denies it",
+            ])
+            .await;
+        assert!(!screen.contains('\u{202e}'), "{screen}");
+        meta.press(KeyCode::Char('a'));
+        assert_eq!(asked.await.unwrap(), ALLOW);
+        meta.shows(&[
+            "your allow of Bash went to local/lead's permission hook",
+            "needs you (0)",
+        ])
+        .await;
+
+        let steps: Vec<String> = (0..40).map(|i| format!("step {i}")).collect();
+        let asked = tokio::task::spawn_local(permission(
+            relay.socket(),
+            relay.home.clone(),
+            json!({"command": "run", "steps": steps}),
+        ));
+        meta.shows(&["1 lead asks to run Bash"]).await;
+        meta.press(KeyCode::Tab);
+        meta.shows(&["PgDn to its end", "\"step 0\""]).await;
+        meta.press(KeyCode::Char('a'));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!asked.is_finished(), "a part of it is still below");
+        meta.shows(&["1 lead asks to run Bash", "lows it once"])
+            .await;
+        for _ in 0..12 {
+            meta.press(KeyCode::PageDown);
+        }
+        meta.shows(&["\"step 39\"", "(end of the operation)"]).await;
+        meta.press(KeyCode::Char('a'));
+        assert_eq!(asked.await.unwrap(), ALLOW);
+        meta.shows(&["needs you (0)"]).await;
+
+        let asked = tokio::task::spawn_local(permission(
+            relay.socket(),
+            relay.home.clone(),
+            json!({"command": "git push --force"}),
+        ));
+        meta.shows(&["1 lead asks to run Bash"]).await;
+        meta.press(KeyCode::Tab);
+        meta.shows(&["git push --force"]).await;
+        meta.press(KeyCode::Char('d'));
+        assert_eq!(asked.await.unwrap(), DENY);
+        meta.shows(&["your deny of Bash went to local/lead's permission hook"])
+            .await;
+        meta.quit().await;
+    });
+}
+
+#[test]
+fn approvals_end_with_the_operator_connection_and_its_prompt_prints_nothing() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let proxy = Proxy::start(&relay);
+        let (operator, token) = operator_at(&proxy.path).await;
+        let _lead = redeemed(&relay, &token).await;
+        let meta = Meta::started(&proxy, operator, slow()).await;
+        meta.shows(&["approvals are on", LEAD]).await;
+        let asked = tokio::task::spawn_local(permission(
+            relay.socket(),
+            relay.home.clone(),
+            json!({"command": "make deploy"}),
+        ));
+        meta.shows(&["1 lead asks to run Bash"]).await;
+        proxy.cut();
+        assert_eq!(asked.await.unwrap(), "");
+        meta.shows(&[
+            "approvals are off: the connection that answers permission",
+            "needs you (0) · approvals off",
+        ])
+        .await;
+        meta.shows(&[LEAD]).await;
+        assert_eq!(
+            permission(
+                relay.socket(),
+                relay.home.clone(),
+                json!({"command": "make deploy"})
+            )
+            .await,
+            ""
+        );
+        meta.quit().await;
+    });
+}
+
+/// the socket descriptors open in this process
+fn sockets() -> std::collections::HashSet<String> {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::read_dir("/dev/fd")
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            std::fs::metadata(entry.path()).is_ok_and(|meta| meta.file_type().is_socket())
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn the_operator_connection_never_reaches_a_process_meta_starts() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let env = Env::from([
+            ("HOME".to_owned(), relay.home.to_string_lossy().into_owned()),
+            (
+                "SCP_DIR".to_owned(),
+                relay.home.join("r").to_string_lossy().into_owned(),
+            ),
+        ]);
+        let before = sockets();
+        let (operator, _) = scp_meta::operate(&env, "lead").await.unwrap();
+        let opened: Vec<String> = sockets().difference(&before).cloned().collect();
+        assert!(!opened.is_empty(), "the operator connection is a socket");
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"for f in /dev/fd/*; do [ -S "$f" ] && echo "${f##*/}"; done; true"#,
+            ])
+            .output()
+            .unwrap();
+        let held = String::from_utf8_lossy(&child.stdout).into_owned();
+        let held: Vec<&str> = held.lines().collect();
+        for fd in &opened {
+            assert!(
+                !held.contains(&fd.as_str()),
+                "descriptor {fd} reached the child: {held:?}"
+            );
+        }
+        drop(operator);
     });
 }

@@ -33,11 +33,44 @@ pub struct Orch {
     pub address: String,
 }
 
-/// `--start` launched the orchestrator: it is a new endpoint at `address`, none of `before`
+/// `--start` launched the orchestrator: with `granted`, the endpoint that redeems this run's start grant, which the operator
+/// connection names; else a new endpoint at `address`, none of `before`
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Start {
     pub address: String,
     pub before: HashSet<String>,
+    pub granted: bool,
+}
+
+/// a permission prompt of an agent this run of swarm meta started, or of one those started, as its operator connection gave it
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prompt {
+    pub id: String,
+    pub endpoint: String,
+    pub address: String,
+    pub tool: String,
+    pub input: Value,
+    pub cwd: Option<String>,
+    pub mode: Option<String>,
+    /// unix milliseconds
+    pub ends: Option<i64>,
+    /// the answer submitted, until the prompt ends
+    pub sent: Option<bool>,
+}
+
+/// whether the permission prompts of the orchestrator's tree are answered here, and why not
+#[derive(Debug, Clone, PartialEq)]
+pub enum Approvals {
+    On,
+    /// the orchestrator this run started has not redeemed its start grant yet
+    Starting,
+    Off(String),
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Approvals::Off("this run of swarm meta started no agent".into())
+    }
 }
 
 /// a chip's direction: from the orchestrator to the other agents, or to the orchestrator
@@ -160,6 +193,11 @@ pub enum Action {
         to: String,
         text: String,
     },
+    /// the human's answer to the permission prompt `id`, the one on screen: allow it once, or deny it
+    Permission {
+        id: String,
+        allow: bool,
+    },
     /// the orchestrator was picked: its mail is due
     Picked,
     Quit,
@@ -213,6 +251,11 @@ pub struct Model {
     pub agents: Vec<Agent>,
     pub timeline: VecDeque<Item>,
     pub dock: Vec<Ask>,
+    /// permission prompts, ahead of the requests in the dock
+    pub prompts: Vec<Prompt>,
+    /// the prompts whose whole operation was on screen, the only ones the allow key takes
+    pub shown: HashSet<String>,
+    pub approvals: Approvals,
     pub focus: Focus,
     /// the draft to the orchestrator
     pub input: String,
@@ -222,7 +265,7 @@ pub struct Model {
     pub lost: bool,
     /// the picker's selection, an endpoint id
     pub picked: Option<String>,
-    /// the dock's selection, a request id
+    /// the dock's selection, a prompt or request id
     pub dock_at: Option<String>,
     /// the fleet's selection, an endpoint id
     pub fleet_at: Option<String>,
@@ -244,6 +287,20 @@ pub struct Model {
 /// a text field of the broker's, without the control and bidirectional format characters an agent could use to garble a row
 fn text(value: &Value) -> Option<String> {
     value.as_str().map(strip_control).filter(|s| !s.is_empty())
+}
+
+/// `text` with every character outside printable ASCII, a newline aside, as `\u{XXXX}`, so nothing an agent wrote hides or reorders
+/// what is shown
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\n' || (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
+        }
+    }
+    out
 }
 
 /// the handle in an address: `local/lead` is lead
@@ -317,6 +374,20 @@ impl Model {
         self.dock.iter().find(|a| a.id == id)
     }
 
+    /// the selected permission prompt
+    pub fn prompt_at(&self) -> Option<&Prompt> {
+        let id = self.dock_at.as_deref()?;
+        self.prompts.iter().find(|p| p.id == id)
+    }
+
+    /// what the dock lists, prompts first
+    pub fn dock_ids(&self) -> Vec<String> {
+        let prompts = self.prompts.iter().map(|p| p.id.clone());
+        prompts
+            .chain(self.dock.iter().map(|a| a.id.clone()))
+            .collect()
+    }
+
     /// what the human is typing: the answer to the selected request with the dock focused, else the message to the orchestrator
     pub fn draft(&self) -> &str {
         match self.selected().filter(|_| self.focus == Focus::Dock) {
@@ -382,7 +453,11 @@ impl Model {
     /// shortcut: it is told apart by a new id at the name and a claude harness, not by its session; upgrade when `swarm claude --bg`
     /// reports the endpoint it claimed
     fn settle(&mut self) -> Due {
-        let Some(start) = self.starting.as_ref().filter(|_| self.orch.is_none()) else {
+        let Some(start) = self
+            .starting
+            .as_ref()
+            .filter(|s| self.orch.is_none() && !s.granted)
+        else {
             return Due::default();
         };
         let launched = self.agents.iter().find(|a| {
@@ -406,6 +481,136 @@ impl Model {
             mail: true,
             snapshot: false,
         }
+    }
+
+    /// approvals are off, `why` said once
+    pub fn approvals_off(&mut self, why: String) {
+        if self.approvals != Approvals::Off(why.clone()) {
+            self.note(format!("approvals are off: {why}"));
+            self.approvals = Approvals::Off(why);
+        }
+    }
+
+    /// the operator connection's `started`: the endpoint that redeemed this run's start grant, which becomes the orchestrator
+    pub fn started(&mut self, params: &Value) -> Due {
+        let (Some(id), Some(address)) = (
+            text(&params["endpoint"]["id"]),
+            text(&params["endpoint"]["address"]),
+        ) else {
+            return Due::default();
+        };
+        if self.orch.is_some() || !self.starting.as_ref().is_some_and(|s| s.granted) {
+            return Due::default();
+        }
+        self.starting = None;
+        if params["approvals"] == true {
+            self.approvals = Approvals::On;
+            self.note(format!(
+                "approvals are on: the permission prompts of {address} and of the agents it starts show here"
+            ));
+        } else {
+            self.approvals_off(format!(
+                "{address} was not created by the session this run started, so its prompts stay in Claude Code's own dialog"
+            ));
+        }
+        self.orch = Some(Orch { id, address });
+        Due {
+            mail: true,
+            snapshot: true,
+        }
+    }
+
+    /// the operator connection closed: its prompts are gone, and so are approvals for this tree
+    pub fn operator_lost(&mut self) {
+        let ids: Vec<String> = self.prompts.iter().map(|p| p.id.clone()).collect();
+        for id in ids {
+            self.drop_prompt(&id);
+        }
+        self.approvals_off(
+            "the connection that answers permission prompts closed; they stay off for this tree until its orchestrator is started again from swarm meta".into(),
+        );
+    }
+
+    /// a `prompt` from the operator connection: it joins the dock without taking the focus or moving the selection
+    pub fn prompt(&mut self, view: &Value) {
+        let (Some(id), Some(endpoint)) = (text(&view["id"]), text(&view["endpoint"]["id"])) else {
+            return;
+        };
+        if self.prompts.iter().any(|p| p.id == id) {
+            return;
+        }
+        self.prompts.push(Prompt {
+            id: id.clone(),
+            endpoint,
+            address: view["endpoint"]["address"]
+                .as_str()
+                .unwrap_or("?")
+                .to_owned(),
+            tool: view["tool_name"].as_str().unwrap_or("?").to_owned(),
+            input: view["tool_input"].clone(),
+            cwd: view["cwd"].as_str().map(str::to_owned),
+            mode: view["permission_mode"].as_str().map(str::to_owned),
+            ends: view["ends_at"]
+                .as_str()
+                .and_then(scp_core::protocol::parse_timestamp),
+            sent: None,
+        });
+        self.dock_at.get_or_insert(id);
+    }
+
+    /// a `prompt_end`: the prompt leaves the dock, saying how it ended
+    pub fn prompt_end(&mut self, id: &str, reason: &str) {
+        let Some(prompt) = self.prompts.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        self.drop_prompt(id);
+        let (tool, address) = (visible(&prompt.tool), visible(&prompt.address));
+        self.note(match (reason, prompt.sent) {
+            ("answered", Some(allow)) => format!(
+                "your {} of {tool} went to {address}'s permission hook: Claude Code applies it unless its own dialog was answered first",
+                if allow { "allow" } else { "deny" },
+            ),
+            _ => format!("{address}'s permission prompt for {tool} ended unanswered"),
+        });
+    }
+
+    /// the broker refused the human's answer: the prompt had ended
+    pub fn prompt_refused(&mut self, id: &str) {
+        if let Some(prompt) = self.prompts.iter().find(|p| p.id == id).cloned() {
+            self.drop_prompt(id);
+            self.note(format!(
+                "{}'s permission prompt ended before your answer",
+                visible(&prompt.address)
+            ));
+        }
+    }
+
+    fn drop_prompt(&mut self, id: &str) {
+        let Some(at) = self.prompts.iter().position(|p| p.id == id) else {
+            return;
+        };
+        self.prompts.remove(at);
+        self.shown.remove(id);
+        self.unselect(id, at, false);
+    }
+
+    /// the allow or deny key on the selected prompt: allow only once its whole operation was on screen
+    fn permission(&mut self, allow: bool) -> Option<Action> {
+        let prompt = self.prompt_at()?;
+        if prompt.sent.is_some() || self.approvals != Approvals::On || self.link.is_some() {
+            return None;
+        }
+        let id = prompt.id.clone();
+        if allow && !self.shown.contains(&id) {
+            self.note(
+                "read the whole operation first: PgDn to its end, then a allows it once".into(),
+            );
+            return None;
+        }
+        if let Some(prompt) = self.prompts.iter_mut().find(|p| p.id == id) {
+            prompt.sent = Some(allow);
+        }
+        Some(Action::Permission { id, allow })
     }
 
     /// one `fleet` notification's params
@@ -621,6 +826,15 @@ impl Model {
     }
 
     pub fn expire(&mut self, now: i64) {
+        let ended: Vec<String> = self
+            .prompts
+            .iter()
+            .filter(|p| p.ends.is_some_and(|at| at <= now))
+            .map(|p| p.id.clone())
+            .collect();
+        for id in ended {
+            self.prompt_end(&id, "expired");
+        }
         let gone: Vec<String> = self
             .dock
             .iter()
@@ -662,15 +876,19 @@ impl Model {
                 ask.from
             ));
         }
+        self.unselect(id, self.prompts.len() + at, own);
+    }
+
+    /// `id`, at `at` in the dock, left it: a selection on it moves to what took its place, and keys wait for a move when the human
+    /// had it in hand and did not take it away themselves
+    fn unselect(&mut self, id: &str, at: usize, own: bool) {
         if self.dock_at.as_deref() == Some(id) {
             self.lost |= !own && self.focus == Focus::Dock;
-            self.dock_at = self
-                .dock
-                .get(at.min(self.dock.len().saturating_sub(1)))
-                .map(|a| a.id.clone());
+            let ids = self.dock_ids();
+            self.dock_at = ids.get(at.min(ids.len().saturating_sub(1))).cloned();
             self.dock_scroll = 0;
         }
-        if self.dock.is_empty() && self.focus == Focus::Dock {
+        if self.dock_ids().is_empty() && self.focus == Focus::Dock {
             self.focus = Focus::Input;
         }
     }
@@ -748,6 +966,14 @@ impl Model {
             }
             self.lost = false;
         }
+        if self.focus == Focus::Dock && self.prompt_at().is_some() {
+            match key {
+                Key::Char('a') => return self.permission(true),
+                Key::Char('d') => return self.permission(false),
+                Key::Char(_) | Key::Backspace | Key::Enter => return None,
+                _ => {}
+            }
+        }
         match key {
             Key::Tab => self.turn(1),
             Key::BackTab => self.turn(FOCUS.len() - 1),
@@ -799,8 +1025,9 @@ impl Model {
     /// takes an agent this run did not start as the orchestrator: whether it holds the contract `--start` gives is unknown
     fn attach(&mut self, id: String, address: String, also: &str) {
         self.note(format!(
-            "this run of swarm meta did not start {address}{also}: it may not treat your lines as instructions or answer here"
+            "this run of swarm meta did not start {address}{also}: it may not treat your lines as instructions or answer here, and no permission prompt of its tree shows here"
         ));
+        self.approvals = Approvals::Off(format!("this run of swarm meta did not start {address}"));
         self.orch = Some(Orch { id, address });
     }
 
@@ -819,7 +1046,7 @@ impl Model {
         let mut at = FOCUS.iter().position(|f| *f == self.focus).unwrap_or(0);
         loop {
             at = (at + by) % FOCUS.len();
-            if FOCUS[at] != Focus::Dock || !self.dock.is_empty() {
+            if FOCUS[at] != Focus::Dock || !self.dock_ids().is_empty() {
                 break;
             }
         }
@@ -838,8 +1065,7 @@ impl Model {
                 };
             }
             Focus::Dock => {
-                let ids: Vec<String> = self.dock.iter().map(|a| a.id.clone()).collect();
-                self.dock_at = shift(&ids, self.dock_at.as_deref(), by);
+                self.dock_at = shift(&self.dock_ids(), self.dock_at.as_deref(), by);
                 self.dock_scroll = 0;
             }
             Focus::Timeline => {
@@ -1395,7 +1621,7 @@ mod tests {
         assert_eq!(model.orch_address(), Some("local/lead"));
         assert_eq!(
             noted(&model),
-            "this run of swarm meta did not start local/lead: it may not treat your lines as instructions or answer here"
+            "this run of swarm meta did not start local/lead: it may not treat your lines as instructions or answer here, and no permission prompt of its tree shows here"
         );
 
         let mut picker = Model::new("local/".into(), "ep_me".into(), None);
@@ -1418,6 +1644,7 @@ mod tests {
         model.starting = Some(Start {
             address: "local/fresh".into(),
             before: HashSet::from(["ep_old".to_owned()]),
+            granted: false,
         });
         let joined = |id: &str, harness: &str, presence: &str| {
             let mut all = endpoints();
@@ -1541,6 +1768,164 @@ mod tests {
         model.key(Key::BackTab);
         model.key(Key::BackTab);
         assert_eq!(model.focus, Focus::Input);
+    }
+
+    fn prompt(id: &str, tool: &str) -> Value {
+        json!({"id": id, "endpoint": {"id": "ep_lead", "address": "local/lead"}, "created_at": "2026-12-13T10:00:00Z", "ends_at": "2999-01-01T00:00:00Z", "tool_name": tool, "tool_input": {"command": "rm -rf build"}})
+    }
+
+    /// the orchestrator this run started, with approvals on
+    fn operated() -> Model {
+        let mut model = Model::new("local/".into(), "ep_me".into(), None);
+        model.starting = Some(Start {
+            address: "local/lead".into(),
+            before: HashSet::new(),
+            granted: true,
+        });
+        model.snapshot(&endpoints());
+        assert!(
+            model.orch.is_none(),
+            "a granted start takes no endpoint by its name"
+        );
+        let due = model.started(
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "approvals": true}),
+        );
+        assert!(due.mail);
+        assert_eq!(model.approvals, Approvals::On);
+        model.timeline.clear();
+        model
+    }
+
+    #[test]
+    fn a_granted_start_takes_the_endpoint_its_grant_created_and_says_whether_approvals_are_on() {
+        let model = operated();
+        assert_eq!(model.orch_address(), Some("local/lead"));
+        assert!(model.starting.is_none());
+        let mut model = Model::new("local/".into(), "ep_me".into(), None);
+        model.starting = Some(Start {
+            address: "local/lead".into(),
+            before: HashSet::new(),
+            granted: true,
+        });
+        model.started(
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "approvals": false}),
+        );
+        assert!(matches!(model.approvals, Approvals::Off(_)));
+        assert!(noted(&model).starts_with("approvals are off: local/lead was not created"));
+        let mut attached = fleet();
+        assert!(matches!(attached.approvals, Approvals::Off(_)));
+        attached.timeline.clear();
+        attached.prompt(&prompt("prm_1", "Bash"));
+        attached.key(Key::Tab);
+        assert_eq!(
+            attached.key(Key::Char('d')),
+            None,
+            "no answers without approvals"
+        );
+    }
+
+    #[test]
+    fn a_prompt_arriving_never_moves_the_focus_or_the_selection() {
+        let mut model = operated();
+        model.mail(&[request(1, "msg_1", "local/lead", "ep_lead", "squash?")]);
+        model.key(Key::Tab);
+        typed(&mut model, "yes");
+        model.prompt(&prompt("prm_1", "Bash"));
+        assert_eq!(
+            (model.focus, model.dock_at.as_deref()),
+            (Focus::Dock, Some("msg_1"))
+        );
+        assert_eq!(model.dock_ids(), ["prm_1", "msg_1"]);
+        assert_eq!(model.draft(), "yes");
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        assert_eq!(
+            (model.focus, model.dock_at.as_deref()),
+            (Focus::Input, Some("prm_1"))
+        );
+        typed(&mut model, "ad");
+        assert_eq!(model.input, "ad", "keys typed for the input stay there");
+    }
+
+    #[test]
+    fn allow_takes_only_the_selected_prompt_once_its_whole_operation_was_on_screen() {
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        model.prompt(&prompt("prm_2", "Write"));
+        model.key(Key::Tab);
+        assert_eq!(model.key(Key::Char('a')), None);
+        assert!(noted(&model).starts_with("read the whole operation first"));
+        model.shown.insert("prm_2".into());
+        assert_eq!(
+            model.key(Key::Char('a')),
+            None,
+            "prm_2 was shown, prm_1 is selected"
+        );
+        model.key(Key::Char('x'));
+        model.key(Key::Enter);
+        assert_eq!(model.input, "", "a prompt takes no draft");
+        model.shown.insert("prm_1".into());
+        assert_eq!(
+            model.key(Key::Char('a')),
+            Some(Action::Permission {
+                id: "prm_1".into(),
+                allow: true
+            })
+        );
+        assert_eq!(model.key(Key::Char('a')), None, "answered once");
+        model.key(Key::Down);
+        assert_eq!(
+            model.key(Key::Char('d')),
+            Some(Action::Permission {
+                id: "prm_2".into(),
+                allow: false
+            })
+        );
+        model.prompt_end("prm_1", "answered");
+        assert!(noted(&model).starts_with(
+            "your allow of Bash went to local/lead's permission hook: Claude Code applies it unless"
+        ));
+        model.prompt_refused("prm_2");
+        assert!(noted(&model).ends_with("permission prompt ended before your answer"));
+        assert!(model.prompts.is_empty());
+    }
+
+    #[test]
+    fn a_prompt_leaving_under_the_keys_holds_them_until_a_move() {
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        model.prompt(&prompt("prm_2", "Bash"));
+        model.shown.extend(["prm_1".to_owned(), "prm_2".to_owned()]);
+        model.key(Key::Tab);
+        model.prompt_end("prm_1", "withdrawn");
+        assert!(noted(&model).ends_with("permission prompt for Bash ended unanswered"));
+        assert_eq!(model.dock_at.as_deref(), Some("prm_2"));
+        assert_eq!(model.key(Key::Char('a')), None, "the keys wait for a move");
+        model.key(Key::Up);
+        assert!(matches!(
+            model.key(Key::Char('a')),
+            Some(Action::Permission { .. })
+        ));
+    }
+
+    #[test]
+    fn the_operator_connection_closing_ends_approvals_and_its_prompts() {
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        model.operator_lost();
+        assert!(model.prompts.is_empty() && model.dock_at.is_none());
+        assert!(noted(&model).contains(
+            "they stay off for this tree until its orchestrator is started again from swarm meta"
+        ));
+        model.expire(i64::MAX);
+    }
+
+    #[test]
+    fn what_an_agent_wrote_is_shown_escaped() {
+        assert_eq!(
+            visible("ok é\u{202e}\u{200b}\t\n"),
+            "ok \\u{00E9}\\u{202E}\\u{200B}\\u{0009}\n"
+        );
     }
 
     #[test]
