@@ -7,8 +7,8 @@ use super::{
 use crate::types::{
     ObjAccess, ObjAgentsEdit, ObjCategory, ObjCycleSettings, ObjSpaceSettings, ObjState,
 };
-use serde_json::{Value, json};
-use std::str::FromStr;
+use serde_json::{Value, json, value::RawValue};
+use std::{collections::BTreeMap, str::FromStr};
 
 fn parse<T: FromStr>(row: &Row, column: &str) -> Res<T> {
     let text = row.str(column)?;
@@ -64,6 +64,23 @@ impl SpaceRow {
             created_by: r.str("created_by")?,
             archived_at: r.opt_int("archived_at")?,
         })
+    }
+
+    fn settings_object(text: &str) -> Res<BTreeMap<String, &RawValue>> {
+        if text.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        serde_json::from_str::<Option<_>>(text)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| storage(format!("space settings: {e}")))
+    }
+
+    pub(super) fn updated_settings(&self, settings: &ObjSpaceSettings) -> Res<String> {
+        let bad = |e| storage(format!("serialize space settings: {e}"));
+        let known = serde_json::to_string(settings).map_err(bad)?;
+        let mut merged = Self::settings_object(&self.settings)?;
+        merged.extend(Self::settings_object(&known)?);
+        serde_json::to_string(&merged).map_err(bad)
     }
 }
 
@@ -187,10 +204,11 @@ impl Space {
             Ok(Value::Object(m)) => m,
             _ => Default::default(),
         };
-        match js_normalize(json_stored(Some(&row.settings), json!({}))?) {
-            Value::Object(stored) => set.extend(stored),
-            Value::Null => {}
-            _ => return Err(storage(format!("space {} settings is no object", row.id))),
+        for (key, raw) in SpaceRow::settings_object(&row.settings)? {
+            if let Some(value) = set.get_mut(&key) {
+                *value =
+                    js_normalize(serde_json::from_str(raw.get()).map_err(|e| bad("settings", e))?);
+            }
         }
         let set = serde_json::from_value(Value::Object(set)).map_err(|e| bad("settings", e))?;
         let cyc = serde_json::from_value(js_normalize(json_stored(
