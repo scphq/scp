@@ -11,23 +11,25 @@
       "pattern": "^[0-9]+:[A-Za-z0-9_-]+$"
     },
     "chat_id": {
-      "description": "a chat id, or @name of a channel",
+      "description": "an integer chat id, as a number or a string, or @ and a channel's name",
       "anyOf": [
         {
           "type": "integer"
         },
         {
           "type": "string",
-          "pattern": "^\\S+$"
+          "pattern": "^(-?[0-9]{1,20}|@[A-Za-z0-9_]{1,32})$"
         }
       ]
     },
     "details": {
       "description": "false sends no text an agent wrote; default true",
-      "type": [
-        "boolean",
-        "null"
-      ]
+      "type": ["boolean", "null"]
+    },
+    "api_url": {
+      "description": "the Bot API's origin in place of https://api.telegram.org: https, or http to localhost",
+      "type": "string",
+      "pattern": "^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])([:/]|$))"
     }
   }
 }

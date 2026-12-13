@@ -31,6 +31,11 @@ impl Temp {
 
     /// `swarm notify-telegram` with only these variables over a loopback API URL, the event on stdin
     fn run(&self, vars: &[(&str, &str)]) -> Output {
+        self.run_with(vars, Some(NOWHERE))
+    }
+
+    /// as [`Temp::run`], `api` given in place of the loopback default: None leaves the API URL to telegram.json
+    fn run_with(&self, vars: &[(&str, &str)], api: Option<&str>) -> Output {
         let event = json!({
             "scp": 1, "event": "decision", "id": "msg_1", "from": "local/worker", "title": "Ship it?",
             "body": "Ship it?\n\nthe release notes are ready\n\nOptions:\n- [yes] Ship\n- [no] Hold",
@@ -43,7 +48,7 @@ impl Temp {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.0)
             .env("SCP_DIR", self.0.join("r"))
-            .env("SCP_TELEGRAM_API_URL", NOWHERE)
+            .envs(api.map(|url| ("SCP_TELEGRAM_API_URL", url)))
             .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -173,7 +178,7 @@ fn details_false_sends_no_agent_text() {
     assert_eq!(body["chat_id"], "42");
     assert_eq!(
         body["text"],
-        "A decision has waited 7 min on mini\nFrom: local/worker\n\nAnswer it at the computer; a reply here does not reach it."
+        "A decision has waited 7 min on mini\n\nAnswer it at the computer; a reply here does not reach it."
     );
     temp.config(
         0o600,
@@ -206,6 +211,11 @@ fn a_refusal_or_an_answer_without_ok_fails_with_its_status_and_no_token() {
         (
             400,
             json!({"ok": false, "description": format!("{}{TOKEN} trailing", "x".repeat(195))}).to_string(),
+            format!("swarm: Telegram refused the message (HTTP 400): {}<toke\n", "x".repeat(195)),
+        ),
+        (
+            400,
+            json!({"ok": false, "description": format!("{}123456:SEC\nRETsecret_-9 trailing", "x".repeat(195))}).to_string(),
             format!("swarm: Telegram refused the message (HTTP 400): {}<toke\n", "x".repeat(195)),
         ),
     ] {
@@ -251,11 +261,15 @@ fn an_unreachable_or_refused_api_url_sends_nothing_and_shows_no_token() {
     assert!(text(&malformed).contains("the Telegram bot token is malformed"));
     assert!(!text(&malformed).contains("SECRET"));
     let plain = temp.run(&[
-        ("SCP_TELEGRAM_API_URL", "http://example.com"),
+        ("SCP_TELEGRAM_API_URL", "http://telegram.invalid"),
         ("SCP_TELEGRAM_BOT_TOKEN", TOKEN),
         ("SCP_TELEGRAM_CHAT_ID", "42"),
     ]);
-    assert!(text(&plain).contains("SCP_TELEGRAM_API_URL must be an absolute https URL"));
+    assert_eq!(plain.status.code(), Some(125));
+    assert_eq!(
+        stderr(&plain),
+        "swarm: SCP_TELEGRAM_API_URL must be an absolute https URL without credentials (http is allowed only for localhost)\n"
+    );
     none_sent(&got);
 }
 
@@ -347,4 +361,43 @@ fn the_frozen_telegram_fixtures_read_as_their_names_say() {
         read += 1;
     }
     assert!(read > 3);
+}
+
+#[test]
+fn telegram_json_names_the_api_and_a_bad_one_is_refused_before_any_request() {
+    let temp = Temp::new();
+    let (url, got) = fake(200, r#"{"ok":true}"#.into());
+    temp.config(
+        0o600,
+        json!({"bot_token": TOKEN, "chat_id": "@scp_alerts", "api_url": url}),
+    );
+    let output = temp.run_with(&[], None);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let (line, body) = got.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(line, format!("POST /bot{TOKEN}/sendMessage HTTP/1.1"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["chat_id"],
+        "@scp_alerts"
+    );
+    let path = temp.config(
+        0o600,
+        json!({"bot_token": TOKEN, "chat_id": 42, "api_url": "http://telegram.invalid"}),
+    );
+    let refused = temp.run_with(&[], None);
+    assert_eq!(refused.status.code(), Some(125));
+    assert_eq!(
+        stderr(&refused),
+        format!(
+            "swarm: api_url in {path} must be an absolute https URL without credentials (http is allowed only for localhost)\n"
+        )
+    );
+    for chat in [json!(1.5), json!(" 42 "), json!("4 2")] {
+        temp.config(
+            0o600,
+            json!({"bot_token": TOKEN, "chat_id": chat, "api_url": url}),
+        );
+        let output = temp.run_with(&[], None);
+        assert_eq!(output.status.code(), Some(125), "{chat}");
+    }
+    none_sent(&got);
 }

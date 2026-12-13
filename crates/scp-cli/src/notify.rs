@@ -38,14 +38,8 @@ fn telegram(call: &Call, words: &[String]) -> Done {
         .filter(|e| e["event"] == "decision" && e["title"].is_string())
         .ok_or_else(|| thrown("stdin is not a decision event".into()))?;
     let settings = settings(call.env)?;
-    let base = check_relay_url(
-        call.env
-            .get("SCP_TELEGRAM_API_URL")
-            .map_or(API, String::as_str),
-        "SCP_TELEGRAM_API_URL",
-    )?;
     let text = message(&event, settings.details);
-    crate::open::block_on(send(&base, &settings.token, &settings.chat, &text))?
+    crate::open::block_on(send(&settings.api, &settings.token, &settings.chat, &text))?
 }
 
 /// a bot token as BotFather gives it, `<digits>:<letters, digits, _ and ->`, so it cannot change the request's path
@@ -60,15 +54,27 @@ fn bot_token(token: &str) -> bool {
     })
 }
 
-/// the JSON object at `path`, None when there is no file: opened once without following a link, and read from that open file only when
-/// it is a regular file of this user that no one else may read or write
-fn private_json(path: &str) -> Result<Option<Value>, Fail> {
+/// a chat id as Telegram takes it: an integer, or `@` and a channel's name
+fn chat_id(chat: &str) -> bool {
+    let digits = chat.strip_prefix('-').unwrap_or(chat);
+    let channel = chat.strip_prefix('@');
+    (!digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+        || channel.is_some_and(|name| {
+            !name.is_empty()
+                && name.len() <= 32
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+/// the file at `path`, None when there is none: opened once without following a link, and kept only when it is a regular file of this
+/// user that no one else may read or write
+fn open_private(path: &str) -> Result<Option<std::fs::File>, Fail> {
     let refused = |why: &str| {
         thrown(format!(
             "{path} {why}, so it is not read: make it a regular file of your own with chmod 600"
         ))
     };
-    let mut file = match std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
@@ -96,13 +102,17 @@ fn private_json(path: &str) -> Result<Option<Value>, Fail> {
             meta.mode() & 0o777
         )));
     }
+    Ok(Some(file))
+}
+
+/// the JSON object in `file`, read from the descriptor [`open_private`] checked
+fn read_object(mut file: std::fs::File, path: &str) -> Result<Value, Fail> {
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|e| thrown(format!("could not read {path}: {e}")))?;
     serde_json::from_str::<Value>(&text)
         .ok()
         .filter(Value::is_object)
-        .map(Some)
         .ok_or_else(|| thrown(format!("{path} must contain a JSON object")))
 }
 
@@ -111,14 +121,18 @@ struct Settings {
     chat: String,
     /// whether the message carries the decision's title and options
     details: bool,
+    api: String,
 }
 
-/// telegram.json in the config directory, read whenever it exists: `bot_token`, `chat_id` and `details` (default true);
-/// `$SCP_TELEGRAM_BOT_TOKEN` and `$SCP_TELEGRAM_CHAT_ID` take the place of the first two
+/// telegram.json in the config directory, read whenever it exists: `bot_token`, `chat_id`, `details` (default true) and `api_url`
+/// (default the Bot API's); `$SCP_TELEGRAM_BOT_TOKEN`, `$SCP_TELEGRAM_CHAT_ID` and `$SCP_TELEGRAM_API_URL` take the place of the first, the
+/// second and the last
 fn settings(env: &Env) -> Result<Settings, Fail> {
     let path = config_file(env, "telegram.json").ok();
     let file = match &path {
-        Some(path) => private_json(path)?,
+        Some(path) => open_private(path)?
+            .map(|file| read_object(file, path))
+            .transpose()?,
         None => None,
     };
     let shown = path.as_deref().unwrap_or("telegram.json");
@@ -128,12 +142,19 @@ fn settings(env: &Env) -> Result<Settings, Fail> {
             .filter(|v| !v.is_empty())
     };
     let field = |key: &str| match file.as_ref().map(|f| &f[key]) {
-        Some(Value::String(s)) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Number(n)) if key == "chat_id" && n.is_i64() => Ok(Some(n.to_string())),
+        Some(_) => Err(thrown(format!("{key} in {shown} has the wrong type"))),
     };
-    let token = var("SCP_TELEGRAM_BOT_TOKEN").or_else(|| field("bot_token"));
-    let chat = var("SCP_TELEGRAM_CHAT_ID").or_else(|| field("chat_id"));
+    let token = match var("SCP_TELEGRAM_BOT_TOKEN") {
+        Some(token) => Some(token),
+        None => field("bot_token")?,
+    };
+    let chat = match var("SCP_TELEGRAM_CHAT_ID") {
+        Some(chat) => Some(chat),
+        None => field("chat_id")?,
+    };
     if file.is_none() && (token.is_none() || chat.is_none()) {
         return Err(thrown(format!(
             "no Telegram credentials: write {shown} with bot_token and chat_id (chmod 600)"
@@ -146,18 +167,34 @@ fn settings(env: &Env) -> Result<Settings, Fail> {
                 .into(),
         ));
     }
-    let chat = chat
-        .filter(|c| !c.chars().any(|c| c.is_whitespace() || c.is_control()))
-        .ok_or_else(|| thrown(format!("{shown} has no chat_id")))?;
+    let chat = chat.ok_or_else(|| thrown(format!("{shown} has no chat_id")))?;
+    if !chat_id(&chat) {
+        return Err(thrown(
+            "the Telegram chat id is malformed: it is an integer, or @ and a channel's name".into(),
+        ));
+    }
     let details = match file.as_ref().map(|f| &f["details"]) {
         None | Some(Value::Null) => true,
         Some(Value::Bool(details)) => *details,
         Some(_) => return Err(thrown(format!("details in {shown} is true or false"))),
     };
+    let (api, what) = match var("SCP_TELEGRAM_API_URL") {
+        Some(api) => (api, "SCP_TELEGRAM_API_URL".to_owned()),
+        None => (
+            field("api_url")?.unwrap_or_else(|| API.to_owned()),
+            format!("api_url in {shown}"),
+        ),
+    };
+    // a refused URL is a setting to fix, not a usage error
+    let api = check_relay_url(&api, &what).map_err(|fail| match fail {
+        Fail::Usage(message) => thrown(message),
+        other => other,
+    })?;
     Ok(Settings {
         token,
         chat,
         details,
+        api,
     })
 }
 
@@ -187,8 +224,8 @@ fn cut(text: &str, max: usize) -> &str {
     }
 }
 
-/// the plain text sent: who asks, how long it waited and on which machine, with `details` the question and its options, and always
-/// where it is answered. The decision's context is never sent; option labels are shortened to fit
+/// the plain text sent: how long the decision waited and on which machine; with `details` who asks, the question and its options; and
+/// always where it is answered. The decision's context is never sent; option labels are shortened to fit
 fn message(event: &Value, details: bool) -> String {
     let field = |key: &str| event[key].as_str().unwrap_or("");
     let machine = match field("machine") {
@@ -200,11 +237,11 @@ fn message(event: &Value, details: bool) -> String {
         from => from,
     };
     let mut text = format!(
-        "A decision has waited {}{machine}\nFrom: {from}",
+        "A decision has waited {}{machine}",
         waited(event["age_s"].as_i64().unwrap_or(0))
     );
     if details {
-        text.push_str(&format!("\n\n{}\n\nOptions:", field("title")));
+        text.push_str(&format!("\nFrom: {from}\n\n{}\n\nOptions:", field("title")));
         let options: Vec<(&str, &str)> = event["options"]
             .as_array()
             .into_iter()
@@ -286,11 +323,8 @@ async fn send(base: &str, token: &str, chat: &str, text: &str) -> Done {
         .as_ref()
         .and_then(|r| r["description"].as_str())
         .map(|d| {
-            let line: String = hide(d, token)
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(200)
-                .collect();
+            let clean: String = d.chars().filter(|c| !c.is_control()).collect();
+            let line: String = hide(&clean, token).chars().take(200).collect();
             format!(": {line}")
         })
         .unwrap_or_default();
@@ -326,7 +360,7 @@ mod tests {
         );
         assert_eq!(
             message(&event, false),
-            "A decision has waited 1 h 2 min on mini\nFrom: local/worker\n\nAnswer it at the computer; a reply here does not reach it."
+            "A decision has waited 1 h 2 min on mini\n\nAnswer it at the computer; a reply here does not reach it."
         );
         assert_eq!(
             [0, 59, 60, 3599, 3600, 3659, 7260].map(waited),
@@ -351,6 +385,47 @@ mod tests {
         let text = message(&long, true);
         assert!(units(&text) <= TEXT_MAX);
         assert!(text.ends_with(TRAILER));
+    }
+
+    #[test]
+    fn chat_ids_are_integers_or_channel_names() {
+        for good in ["42", "-1001234567890", "@scp_alerts"] {
+            assert!(chat_id(good), "{good}");
+        }
+        let long = "9".repeat(21);
+        for bad in [
+            "",
+            "-",
+            " 42",
+            "4 2",
+            "1.5",
+            "@",
+            "@a-b",
+            "@a\n",
+            long.as_str(),
+        ] {
+            assert!(!chat_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_file_is_read_from_the_descriptor_that_was_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("scp-telegram-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("telegram.json");
+        let other = dir.join("other.json");
+        for (file, chat) in [(&path, "1"), (&other, "2")] {
+            std::fs::write(file, format!("{{\"chat_id\": {chat}}}")).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let shown = path.to_string_lossy().into_owned();
+        let opened = open_private(&shown).unwrap().expect("the file");
+        std::fs::rename(&other, &path).unwrap();
+        assert_eq!(read_object(opened, &shown).unwrap()["chat_id"], 1);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(open_private(&shown).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
