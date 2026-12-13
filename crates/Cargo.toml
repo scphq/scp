@@ -33,3 +33,4 @@ zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 indexmap = "=2.14.2"
 ratatui = { version = "=0.30.0", default-features = false, features = ["crossterm"] }
 crossterm = "=0.29.0"
+unicode-width = "=0.2.2"

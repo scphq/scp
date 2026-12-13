@@ -14,8 +14,9 @@ scp-cli = { path = "../scp-cli" }
 scp-core = { package = "scp-dev-core", path = "../scp-core" }
 scp-mcp = { path = "../scp-mcp" }
 serde_json.workspace = true
-tokio = { version = "=1.47.1", features = ["rt", "macros", "sync"] }
+tokio = { version = "=1.47.1", features = ["rt", "macros", "sync", "time", "signal"] }
+unicode-width.workspace = true
 
 [dev-dependencies]
 scp-broker = { path = "../scp-broker" }
-tokio = { version = "=1.47.1", features = ["rt", "macros", "sync", "time"] }
+tokio = { version = "=1.47.1", features = ["rt", "macros", "sync", "time", "net", "io-util"] }
