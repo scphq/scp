@@ -209,7 +209,7 @@ for (const broker of brokers) {
           await a.request("initialize", { protocolVersion: "2025-06-18" })
           await human.hello({ human: true, tty: true })
           const options = [
-            { id: "pg", label: "PostgreSQL", recommended: true },
+            { id: "pg", label: "PostgreSQL", recommended: true as const },
             { id: "sqlite", label: "SQLite" },
           ]
           const pending = textOf(await a.call("relay_decide", { title: "Pick the store", options, wait_s: 0 }))

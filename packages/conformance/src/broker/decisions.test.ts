@@ -210,7 +210,7 @@ brokerSuite("broker decisions", (start) => {
       refusal(answer(first, asked.id, { choice: "pg", client_id: "one" })),
       refusal(answer(second, asked.id, { choice: "sqlite", client_id: "two" })),
     ]);
-    expect(outcomes.sort()).toEqual([undefined, "invalid_params"].sort());
+    expect([...outcomes].sort()).toEqual(["invalid_params", undefined]);
     const replies = (await inbox(a)).filter((m) => m.kind === "reply");
     expect(replies).toHaveLength(1);
     expect((await listed(first)).decisions).toEqual([]);
@@ -290,7 +290,7 @@ brokerSuite("broker decisions", (start) => {
     expect(await reader.request("ack", { seqs: unread.map((m) => m.seq) })).toEqual({ acked: 3 });
     expect((await listed(human)).decisions.map((d) => d.id)).toEqual(ids);
     await answer(human, ids[1]!, { choice: "sqlite" });
-    expect((await listed(human)).decisions.map((d) => d.id)).toEqual([ids[0], ids[2]]);
+    expect((await listed(human)).decisions.map((d) => d.id)).toEqual([ids[0]!, ids[2]!]);
     expect(await refusal(human.request("decisions", { after: 1 }, { unchecked: true }))).toBe("invalid_params");
     expect(await refusal(human.request("decisions", { limit: "2" }, { unchecked: true }))).toBe("invalid_params");
   });
