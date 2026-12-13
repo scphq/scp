@@ -587,9 +587,10 @@ impl Objectives {
                 ("Independent review approval used", None)
             }
             ObjReviewState::Approved => ("Independent review approved", Some(after.requested_by)),
-            ObjReviewState::ChangesRequested => {
-                ("Independent review requested changes", Some(after.requested_by))
-            }
+            ObjReviewState::ChangesRequested => (
+                "Independent review requested changes",
+                Some(after.requested_by),
+            ),
             ObjReviewState::Dismissed => ("Independent review dismissed", None),
         };
         let audience = ReviewAudience {
@@ -719,7 +720,15 @@ impl Objectives {
             return Ok(seq);
         };
         let audience = self
-            .audience(space, item, kind, changes.as_ref(), &actor, mentioned, review)
+            .audience(
+                space,
+                item,
+                kind,
+                changes.as_ref(),
+                &actor,
+                mentioned,
+                review,
+            )
             .await?;
         if audience.is_empty() {
             return Ok(seq);
@@ -749,7 +758,8 @@ impl Objectives {
                 )
                 .await?;
             self.trim_inbox(principal).await?;
-            if (loud || *reason == ObjReason::Mention
+            if (loud
+                || *reason == ObjReason::Mention
                 || review.and_then(|r| r.status) == Some(principal.as_str()))
                 && self
                     .host
@@ -789,9 +799,15 @@ impl Objectives {
     }
 
     pub(super) async fn status_recipient(&self, id: &str, space: &Space) -> Res<bool> {
-        let facts = self.review_facts()?.principal_facts(id).await.map_err(lookup_error)?;
-        Ok(facts.is_some_and(|p| !p.retired && p.view.kind == ObjPrincipalKind::Agent)
-            && self.principal_role(id, space).await?.is_some())
+        let facts = self
+            .review_facts()?
+            .principal_facts(id)
+            .await
+            .map_err(lookup_error)?;
+        Ok(
+            facts.is_some_and(|p| !p.retired && p.view.kind == ObjPrincipalKind::Agent)
+                && self.principal_role(id, space).await?.is_some(),
+        )
     }
 
     pub(super) async fn deliver_checked(&self, ctx: &Ctx, mut d: ObjDelivery) -> Res<()> {
@@ -801,8 +817,13 @@ impl Objectives {
         let item = self.item_fresh(&d.obj.item).await?;
         let space = self.space_fresh(&item.space).await?;
         let related = if d.obj.kind == ObjEventType::Related {
-            Some(&ctx.events.iter().find(|e| e.space == item.space && e.seq == d.obj.seq)
-                .ok_or_else(|| sql::storage("missing relation event"))?.event)
+            Some(
+                &ctx.events
+                    .iter()
+                    .find(|e| e.space == item.space && e.seq == d.obj.seq)
+                    .ok_or_else(|| sql::storage("missing relation event"))?
+                    .event,
+            )
         } else {
             None
         };
@@ -814,7 +835,10 @@ impl Objectives {
             if d.obj.kind == ObjEventType::Updated {
                 let mut status = d.clone();
                 status.to.push(id);
-                self.review_facts()?.deliver_status(status).await.map_err(enlist_error)?;
+                self.review_facts()?
+                    .deliver_status(status)
+                    .await
+                    .map_err(enlist_error)?;
                 continue;
             }
             let text = if let Some(event) = related {
@@ -826,7 +850,14 @@ impl Objectives {
             groups.entry(text).or_default().push(id);
         }
         for (text, to) in groups {
-            self.host.deliver(ObjDelivery { text, to, ..d.clone() }).await.map_err(enlist_error)?;
+            self.host
+                .deliver(ObjDelivery {
+                    text,
+                    to,
+                    ..d.clone()
+                })
+                .await
+                .map_err(enlist_error)?;
         }
         Ok(())
     }
@@ -896,7 +927,11 @@ impl Objectives {
             }
         }
         if let Some(review) = review {
-            let reason = if review.assigned { ObjReason::Assigned } else { ObjReason::Subscribed };
+            let reason = if review.assigned {
+                ObjReason::Assigned
+            } else {
+                ObjReason::Subscribed
+            };
             give(&mut out, Some(review.reviewer), reason);
             give(&mut out, Some(review.requester), ObjReason::Subscribed);
         }

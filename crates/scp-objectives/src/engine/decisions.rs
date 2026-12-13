@@ -1585,7 +1585,11 @@ impl Objectives {
                 .await?
                 .ok_or_else(not_found)?;
             let row = self.item_row(&item.id).await?.ok_or_else(not_found)?;
-            let actor = if review.is_some() { ctx.caller.principal.clone() } else { "system".into() };
+            let actor = if review.is_some() {
+                ctx.caller.principal.clone()
+            } else {
+                "system".into()
+            };
             self.event(
                 ctx,
                 &current,
@@ -1681,8 +1685,13 @@ impl Objectives {
                 Dialect::Sqlite => "rowid AS wake_key",
                 Dialect::Postgres => "ctid::text AS wake_key",
             };
-            let row = sql::one(self.sql(), &format!("{insert} RETURNING {returning}"), &args)
-                .await?.ok_or_else(|| sql::storage("missing wake"))?;
+            let row = sql::one(
+                self.sql(),
+                &format!("{insert} RETURNING {returning}"),
+                &args,
+            )
+            .await?
+            .ok_or_else(|| sql::storage("missing wake"))?;
             let key = match self.sql.dialect() {
                 Dialect::Sqlite => SqlValue::Int(row.int("wake_key")?),
                 Dialect::Postgres => SqlValue::Text(row.str("wake_key")?),
@@ -1756,7 +1765,10 @@ impl Objectives {
         out: &mut Value,
     ) -> Res<()> {
         let emitted = &ctx.events[wake.event];
-        let id = emitted.item.as_deref().ok_or_else(|| sql::storage("missing wake item"))?;
+        let id = emitted
+            .item
+            .as_deref()
+            .ok_or_else(|| sql::storage("missing wake item"))?;
         let item = self.item_fresh(id).await?;
         let space = self.space_fresh(&item.space).await?;
         let target = &wake.target;
@@ -1780,7 +1792,9 @@ impl Objectives {
                 text: format!("{} sent back for changes", self.short_id(&space, &item)),
                 via,
                 obj,
-            }).await.map_err(enlist_error)?
+            })
+            .await
+            .map_err(enlist_error)?
         } else {
             host.request_wake(ObjRequest {
                 actor,
@@ -1796,29 +1810,48 @@ impl Objectives {
                 obj: Some(obj),
                 strict: false,
                 chat: false,
-            }).await.map_err(enlist_error)?
+            })
+            .await
+            .map_err(enlist_error)?
         };
         if sent {
             return Ok(());
         }
         let statement = match self.sql.dialect() {
-            Dialect::Sqlite => "UPDATE obj_wakes SET outcome = 'skipped' WHERE rowid = ? RETURNING item",
-            Dialect::Postgres => "UPDATE obj_wakes SET outcome = 'skipped' WHERE ctid = ?::text::tid RETURNING item",
+            Dialect::Sqlite => {
+                "UPDATE obj_wakes SET outcome = 'skipped' WHERE rowid = ? RETURNING item"
+            }
+            Dialect::Postgres => {
+                "UPDATE obj_wakes SET outcome = 'skipped' WHERE ctid = ?::text::tid RETURNING item"
+            }
         };
         let row = sql::one(self.sql(), statement, std::slice::from_ref(&wake.row))
-            .await?.ok_or_else(|| sql::storage("missing wake row"))?;
+            .await?
+            .ok_or_else(|| sql::storage("missing wake row"))?;
         if row.str("item")? != item.id {
             return Err(sql::storage("wake item changed"));
         }
         let event = &mut ctx.events[wake.event];
-        let changes = event.event.changes.as_mut().ok_or_else(|| sql::storage("missing wake change"))?;
-        let change = changes.get_mut("wake").ok_or_else(|| sql::storage("missing wake change"))?;
+        let changes = event
+            .event
+            .changes
+            .as_mut()
+            .ok_or_else(|| sql::storage("missing wake change"))?;
+        let change = changes
+            .get_mut("wake")
+            .ok_or_else(|| sql::storage("missing wake change"))?;
         change.to["outcome"] = "skipped".into();
         sql::one(
             self.sql(),
             "UPDATE obj_events SET changes = ? WHERE space = ? AND seq = ? RETURNING id",
-            &sql_args![serde_json::to_string(changes).map_err(sql::storage)?, &event.space, event.seq],
-        ).await?.ok_or_else(|| sql::storage("missing wake event"))?;
+            &sql_args![
+                serde_json::to_string(changes).map_err(sql::storage)?,
+                &event.space,
+                event.seq
+            ],
+        )
+        .await?
+        .ok_or_else(|| sql::storage("missing wake event"))?;
         if let Some(results) = out.get_mut("results").and_then(Value::as_array_mut) {
             for result in results {
                 if result["review"]["id"].as_str() == Some(wake.round.as_str()) {
@@ -1833,7 +1866,8 @@ impl Objectives {
                 Some(index) if !*batch => &out["results"][index],
                 _ => &*out,
             };
-            self.repair_result(&ctx.caller.principal, key, result).await?;
+            self.repair_result(&ctx.caller.principal, key, result)
+                .await?;
         }
         Ok(())
     }
@@ -2932,7 +2966,8 @@ impl Objectives {
                     {
                         let write = self.review_write(ctx).map_err(|e| op_error(e, i))?;
                         Box::pin(self.review_handback(&write, ctx, handback, &mut results))
-                            .await.map_err(|e| op_error(e, i))?;
+                            .await
+                            .map_err(|e| op_error(e, i))?;
                     }
                     ctx.delivery_ends.push(ctx.deliveries.len());
                     steps.push(step);
@@ -3001,13 +3036,16 @@ impl Objectives {
         } else {
             self.idempotent(ctx, method, params.clone()).await?
         };
-        Ok((result, BatchStep {
-            method: method.to_owned(),
-            params,
-            index: results.len(),
-            replay: ctx.replayed,
-            events: mark..ctx.events.len(),
-        }))
+        Ok((
+            result,
+            BatchStep {
+                method: method.to_owned(),
+                params,
+                index: results.len(),
+                replay: ctx.replayed,
+                events: mark..ctx.events.len(),
+            },
+        ))
     }
 
     /// Creates upcoming cycles, rolls over ended ones and records today's cycle history; once a day per space.

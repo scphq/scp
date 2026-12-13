@@ -233,7 +233,10 @@ pub(crate) fn item_values(r: &ItemRow) -> Vec<(&'static str, SqlValue)> {
         ("canceled_at", r.canceled_at.into()),
         ("archived_at", r.archived_at.into()),
         ("version", r.version.into()),
-        ("review_contributors", review::contributor_text(&r.review_contributors).into()),
+        (
+            "review_contributors",
+            review::contributor_text(&r.review_contributors).into(),
+        ),
         ("child_epoch", r.child_epoch.into()),
     ]
 }
@@ -920,8 +923,12 @@ impl Objectives {
         if space.review.required() && after.state_cat == ObjCategory::Completed {
             return Err(review::write::required());
         }
-        after.review_contributors = self.add_contributors(&after, ContributionChange::Create).await?;
-        if space.review.required() && let Some(id) = &after.parent {
+        after.review_contributors = self
+            .add_contributors(&after, ContributionChange::Create)
+            .await?;
+        if space.review.required()
+            && let Some(id) = &after.parent
+        {
             Box::pin(self.child_added(ctx, &space, id)).await?;
         }
         let mut subs: IndexSet<String> = [after.owner.clone(), after.agent.clone()]
@@ -1708,10 +1715,12 @@ impl Objectives {
     ) -> Res<()> {
         if delta == ZERO {
             if let Some(parent) = added_to {
-                self.sql.all(
-                    "UPDATE obj_items SET child_epoch = child_epoch + 1 WHERE id = ?",
-                    &sql_args![parent],
-                ).await?;
+                self.sql
+                    .all(
+                        "UPDATE obj_items SET child_epoch = child_epoch + 1 WHERE id = ?",
+                        &sql_args![parent],
+                    )
+                    .await?;
             }
             return Ok(());
         }
@@ -1823,7 +1832,11 @@ impl Objectives {
         skip_state_wake: bool,
     ) -> Res<ItemRow> {
         let state_only = set.len() == 1
-            && set.contains_key(if item.kind == ObjKind::Issue { "state" } else { "status" });
+            && set.contains_key(if item.kind == ObjKind::Issue {
+                "state"
+            } else {
+                "status"
+            });
         let (set, external) = super::external::item_external(set)?;
         let set = &set;
         let (mut after, side) = self
@@ -1906,7 +1919,11 @@ impl Objectives {
             None => None,
         };
         review::check_lifecycle(&space.review, &after)?;
-        review::protect_completed(&space.review, item, item.title != after.title || item.body != after.body)?;
+        review::protect_completed(
+            &space.review,
+            item,
+            item.title != after.title || item.body != after.body,
+        )?;
         if changes.is_empty() && ext.as_ref().is_none_or(|p| p.changes.is_none()) {
             return Ok(item.clone());
         }
@@ -1927,7 +1944,8 @@ impl Objectives {
             .collect();
         args.push(item.id.clone().into());
         let approved = if space.review.required()
-            && item.state_cat != ObjCategory::Completed && after.state_cat == ObjCategory::Completed
+            && item.state_cat != ObjCategory::Completed
+            && after.state_cat == ObjCategory::Completed
         {
             let witness = self.review_write(ctx)?;
             let id = Box::pin(self.require_approval(&witness, item, state_only)).await?;
@@ -2496,13 +2514,17 @@ impl Objectives {
         inside: bool,
     ) -> Res<(Option<Box<dyn ReviewPin>>, Option<u64>)> {
         if inside {
-            let revision = self.host.review_host()
+            let revision = self
+                .host
+                .review_host()
                 .map(|host| host.identity_revision().map_err(lookup_error))
                 .transpose()?;
             return Ok((None, revision));
         }
         let (pin, revision) = self.pin_reviews().await?;
-        if self.reviews_enabled() && let Some(expected) = revision {
+        if self.reviews_enabled()
+            && let Some(expected) = revision
+        {
             Box::pin(self.reconcile_host(expected)).await?;
         }
         Ok((pin, revision))
@@ -2601,7 +2623,10 @@ impl Objectives {
     }
 
     async fn release_run_now(&self, ctx: &mut Ctx, agent: &str, parent: Option<&str>) -> Res<i64> {
-        let write = self.reviews_enabled().then(|| self.review_write(ctx)).transpose()?;
+        let write = self
+            .reviews_enabled()
+            .then(|| self.review_write(ctx))
+            .transpose()?;
         let mut moved = 0;
         let mut cursor = String::new();
         loop {
@@ -2887,13 +2912,9 @@ impl Objectives {
         title: &str,
         granter_item: Option<&str>,
     ) -> Res<Value> {
-        let result = self.sql.transaction(Box::pin(async move {
-            match self.map_into(ctx, endpoint, spec, title, granter_item).await {
-                Ok(v) if !v.is_null() => Ok(v),
-                Err(e) if e.code == ErrorCode::Unavailable => Err(e),
-                _ => Err(err(ErrorCode::ScopeRefused, MAPPING_FAILED)),
-            }
-        })).await;
+        let result = self
+            .sql
+            .transaction(Box::pin(async move {
         match result {
             Err(e) if e.code == ErrorCode::ScopeRefused && e.message == MAPPING_FAILED => {
                 Ok(Value::Null)
