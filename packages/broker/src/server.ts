@@ -421,8 +421,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         .digest("hex")
     : ""
   const providerBinding = () => {
+    if (!objServed) return { target: providerTarget, home: null }
     const home = objProvider?.providerOps?.()?.home
-    return home || !objServed ? { target: providerTarget, home: home ?? null } : undefined
+    return home ? { target: providerTarget, home } : undefined
   }
   let providerJobsRunning = false
   /** a pass was asked for while one ran: the running pass reads the due jobs again before it ends */

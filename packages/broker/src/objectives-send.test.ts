@@ -705,6 +705,17 @@ test("unknown capabilities never expire a pending forget even on a different tar
   expect(s.calls).toEqual([])
 })
 
+test("an expired forget stays in backoff when a provider advertises another home but fails to start", async () => {
+  const s = await pendingForget()
+  const { broker } = await s.start(otherHome, async () => {
+    throw new RelayError("unavailable", "offline")
+  })
+  expect(broker.core.objJobsDue()).toEqual([])
+  s.clock.now++
+  expect(broker.core.objJobLive(s.id)).toBe(true)
+  expect(broker.core.objJobsDue()).toEqual([])
+})
+
 test("a pending forget finishes at its original home when the binding returns before the deadline", async () => {
   const s = await pendingForget()
   const changed = await s.start(otherHome)
