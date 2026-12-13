@@ -5,10 +5,52 @@ use super::*;
 use crate::sql_args;
 use crate::types::{
     ObjChange, ObjEvent, ObjEventRecord, ObjEventType, ObjItemRef, ObjKind, ObjNotification,
-    ObjReason,
+    ObjReason, ObjReviewDismissal, ObjReviewState,
 };
 use indexmap::{IndexMap, IndexSet};
 use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Copy)]
+pub(in crate::engine) struct RoundEvent<'a> {
+    pub id: &'a str,
+    pub reviewer: &'a str,
+    pub requested_by: &'a str,
+    pub state: ObjReviewState,
+    pub used_version: Option<i64>,
+    pub dismissal: Option<ObjReviewDismissal>,
+}
+
+impl<'a> From<&'a ReviewRow> for RoundEvent<'a> {
+    fn from(row: &'a ReviewRow) -> Self {
+        Self {
+            id: &row.id,
+            reviewer: &row.reviewer,
+            requested_by: &row.requested_by,
+            state: row.state,
+            used_version: row.used_version,
+            dismissal: row.dismissal,
+        }
+    }
+}
+
+impl RoundEvent<'_> {
+    fn side(self) -> Value {
+        json!({
+            "id": self.id,
+            "state": self.state,
+            "used_version": self.used_version,
+            "dismissal": self.dismissal,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::engine) struct ReviewAudience<'a> {
+    reviewer: &'a str,
+    requester: &'a str,
+    assigned: bool,
+    status: Option<&'a str>,
+}
 
 const LOUD: &[ObjEventType] = &[
     ObjEventType::Assigned,
@@ -522,9 +564,57 @@ impl Objectives {
         actor: Option<&'b str>,
         mentioned: &'b [String],
     ) -> BoxFuture<'b, Res<()>> {
+        Box::pin(async move {
+            self.event_now(
+                ctx, space, item, kind, changes, record, summary, actor, mentioned, None, None,
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    pub(in crate::engine) async fn review_change(
+        &self,
+        ctx: &mut Ctx,
+        space: &Space,
+        item: &ItemRow,
+        before: Option<&ReviewRow>,
+        after: RoundEvent<'_>,
+    ) -> Res<i64> {
+        let (summary, status) = match after.state {
+            ObjReviewState::Requested => ("Independent review requested", Some(after.reviewer)),
+            ObjReviewState::Approved if after.used_version.is_some() => {
+                ("Independent review approval used", None)
+            }
+            ObjReviewState::Approved => ("Independent review approved", Some(after.requested_by)),
+            ObjReviewState::ChangesRequested => {
+                ("Independent review requested changes", Some(after.requested_by))
+            }
+            ObjReviewState::Dismissed => ("Independent review dismissed", None),
+        };
+        let audience = ReviewAudience {
+            reviewer: after.reviewer,
+            requester: after.requested_by,
+            assigned: after.state == ObjReviewState::Requested,
+            status,
+        };
+        let from = before.map_or(Value::Null, |row| RoundEvent::from(row).side());
+        let mut changes = Map::new();
+        changes.insert("review".into(), spaces::change(from, after.side()));
         Box::pin(self.event_now(
-            ctx, space, item, kind, changes, record, summary, actor, mentioned, None,
+            ctx,
+            space,
+            Some(item),
+            ObjEventType::Updated,
+            Some(changes),
+            None,
+            summary,
+            None,
+            &[],
+            None,
+            Some(audience),
         ))
+        .await
     }
 
     /// keeps a principal's inbox within `objInboxMax`, dropping read notifications first, then the oldest
@@ -562,7 +652,8 @@ impl Objectives {
         actor: Option<&str>,
         mentioned: &[String],
         mut create: Option<&mut creates::Created>,
-    ) -> Res<()> {
+        review: Option<ReviewAudience<'_>>,
+    ) -> Res<i64> {
         let now = self.host.now();
         let actor = actor.map_or_else(|| ctx.caller.principal.clone(), str::to_owned);
         let seq = if let Some(row) = &mut create {
@@ -625,13 +716,13 @@ impl Objectives {
             item: item.map(|i| i.id.clone()),
         });
         let Some(item) = item.filter(|_| !quiet && kind != ObjEventType::External) else {
-            return Ok(());
+            return Ok(seq);
         };
         let audience = self
-            .audience(space, item, kind, changes.as_ref(), &actor, mentioned)
+            .audience(space, item, kind, changes.as_ref(), &actor, mentioned, review)
             .await?;
         if audience.is_empty() {
-            return Ok(());
+            return Ok(seq);
         }
         let short_id = self.short_id(space, item);
         let changes_json = changes_text.unwrap_or_else(|| "null".into());
@@ -658,7 +749,8 @@ impl Objectives {
                 )
                 .await?;
             self.trim_inbox(principal).await?;
-            if (loud || *reason == ObjReason::Mention)
+            if (loud || *reason == ObjReason::Mention
+                || review.and_then(|r| r.status) == Some(principal.as_str()))
                 && self
                     .host
                     .principal(principal)
@@ -693,9 +785,10 @@ impl Objectives {
                 },
             });
         }
-        Ok(())
+        Ok(seq)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn audience(
         &self,
         space: &Space,
@@ -704,6 +797,7 @@ impl Objectives {
         changes: Option<&Map<String, Value>>,
         actor: &str,
         mentioned: &[String],
+        review: Option<ReviewAudience<'_>>,
     ) -> Res<IndexMap<String, ObjReason>> {
         let mut out: IndexMap<String, ObjReason> = IndexMap::new();
         let give = |out: &mut IndexMap<String, ObjReason>, p: Option<&str>, r: ObjReason| {
@@ -757,6 +851,11 @@ impl Objectives {
                     give(&mut out, Some(r.str("owner")?.as_str()), ObjReason::Ancestor);
                 }
             }
+        }
+        if let Some(review) = review {
+            let reason = if review.assigned { ObjReason::Assigned } else { ObjReason::Subscribed };
+            give(&mut out, Some(review.reviewer), reason);
+            give(&mut out, Some(review.requester), ObjReason::Subscribed);
         }
         give(&mut out, item.agent.as_deref(), ObjReason::Agent);
         give(

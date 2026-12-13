@@ -9,7 +9,17 @@ pub const OBJ_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS obj_spaces (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL, access TEXT NOT NULL, timezone TEXT NOT NULL, cycles TEXT, settings TEXT NOT NULL, states TEXT NOT NULL, next_number INTEGER NOT NULL, seq INTEGER NOT NULL, checked_on TEXT, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, archived_at INTEGER)",
     "CREATE TABLE IF NOT EXISTS obj_members (space TEXT NOT NULL, principal TEXT NOT NULL, role TEXT NOT NULL, tree INTEGER NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (space, principal))",
     "CREATE INDEX IF NOT EXISTS obj_members_principal ON obj_members (principal)",
-    "CREATE TABLE IF NOT EXISTS obj_items (id TEXT PRIMARY KEY, space TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT, status TEXT, state_cat TEXT NOT NULL, priority INTEGER NOT NULL, prio_rank INTEGER NOT NULL, estimate REAL, due TEXT, start_on TEXT, target_on TEXT, owner TEXT, agent TEXT, creator TEXT NOT NULL, parent TEXT, project TEXT, path TEXT NOT NULL, depth INTEGER NOT NULL, cycle TEXT, milestone TEXT, members TEXT, rank TEXT NOT NULL, ext_key TEXT, last_agent TEXT, health TEXT, health_at INTEGER, r_issues INTEGER NOT NULL DEFAULT 0, r_completed INTEGER NOT NULL DEFAULT 0, r_started INTEGER NOT NULL DEFAULT 0, r_canceled INTEGER NOT NULL DEFAULT 0, p_total REAL NOT NULL DEFAULT 0, p_completed REAL NOT NULL DEFAULT 0, p_started REAL NOT NULL DEFAULT 0, p_canceled REAL NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, canceled_at INTEGER, archived_at INTEGER, version INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS obj_items (id TEXT PRIMARY KEY, space TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT, status TEXT, state_cat TEXT NOT NULL, priority INTEGER NOT NULL, prio_rank INTEGER NOT NULL, estimate REAL, due TEXT, start_on TEXT, target_on TEXT, owner TEXT, agent TEXT, creator TEXT NOT NULL, parent TEXT, project TEXT, path TEXT NOT NULL, depth INTEGER NOT NULL, cycle TEXT, milestone TEXT, members TEXT, rank TEXT NOT NULL, ext_key TEXT, last_agent TEXT, health TEXT, health_at INTEGER, r_issues INTEGER NOT NULL DEFAULT 0, r_completed INTEGER NOT NULL DEFAULT 0, r_started INTEGER NOT NULL DEFAULT 0, r_canceled INTEGER NOT NULL DEFAULT 0, p_total REAL NOT NULL DEFAULT 0, p_completed REAL NOT NULL DEFAULT 0, p_started REAL NOT NULL DEFAULT 0, p_canceled REAL NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, canceled_at INTEGER, archived_at INTEGER, version INTEGER NOT NULL, review_contributors TEXT NOT NULL DEFAULT '[]', child_epoch INTEGER NOT NULL DEFAULT 0 CHECK(child_epoch >= 0))",
+
+    "CREATE TABLE IF NOT EXISTS obj_review_policy (space TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS obj_review_items (item TEXT PRIMARY KEY, latest_id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS obj_reviews (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, requested_by TEXT NOT NULL, reviewer TEXT NOT NULL, reviewer_controller TEXT NOT NULL, version INTEGER NOT NULL, material TEXT NOT NULL, generation INTEGER NOT NULL, request_seq INTEGER NOT NULL, requested_at INTEGER NOT NULL, request_note TEXT, state TEXT NOT NULL, decided_at INTEGER, decision TEXT, comment TEXT, dismissed_at INTEGER, dismissal TEXT, used_version INTEGER, UNIQUE(space, request_seq))",
+    "CREATE INDEX IF NOT EXISTS obj_reviews_item ON obj_reviews (item, request_seq)",
+    "CREATE INDEX IF NOT EXISTS obj_reviews_reviewer ON obj_reviews (reviewer, state, item)",
+    "CREATE INDEX IF NOT EXISTS obj_reviews_space ON obj_reviews (space, state, item)",
+    "CREATE INDEX IF NOT EXISTS obj_reviews_open ON obj_reviews (item) WHERE used_version IS NULL AND state IN ('requested', 'approved')",
+    "CREATE INDEX IF NOT EXISTS obj_items_last_agent ON obj_items (last_agent) WHERE last_agent IS NOT NULL",
+
     "CREATE UNIQUE INDEX IF NOT EXISTS obj_items_number ON obj_items (space, number)",
     "CREATE UNIQUE INDEX IF NOT EXISTS obj_items_ext ON obj_items (space, ext_key) WHERE ext_key IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS obj_items_updated ON obj_items (space, archived_at, state_cat, updated_at, id)",
@@ -70,6 +80,12 @@ pub const OBJ_SCHEMA: &[&str] = &[
 pub const OBJ_COLUMNS: &[(&str, &str, &str)] = &[
     ("obj_items", "ext_key", "TEXT"),
     ("obj_items", "last_agent", "TEXT"),
+    ("obj_items", "review_contributors", "TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "obj_items",
+        "child_epoch",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(child_epoch >= 0)",
+    ),
     ("obj_comments", "kind", "TEXT NOT NULL DEFAULT 'comment'"),
     ("obj_comments", "error", "TEXT"),
     ("obj_chats", "endpoint_id", "TEXT"),
@@ -131,8 +147,13 @@ pub fn postgres(statement: &str) -> String {
 /// Creates the tables, adds the columns an older store lacks, then the indexes, in one writer transaction, so stores
 /// migrating at once take turns; on PostgreSQL the expression indexes are built concurrently after it.
 pub async fn migrate(sql: &dyn ObjSql) -> Res<()> {
+    migrate_with_guards(sql, false).await
+}
+
+pub(in crate::engine) async fn migrate_with_guards(sql: &dyn ObjSql, opted_in: bool) -> Res<()> {
+    check_guards(sql, opted_in)?;
     sql.transaction(Box::pin(async move {
-        migrate_in(sql).await.map(|()| Value::Null)
+        migrate_in(sql, opted_in).await.map(|()| Value::Null)
     }))
     .await?;
     if sql.dialect() == Dialect::Postgres {
@@ -200,7 +221,78 @@ async fn build_concurrently(sql: &dyn ObjSql, name: &str, index: &str) -> Res<()
     }
 }
 
-async fn migrate_in(sql: &dyn ObjSql) -> Res<()> {
+fn review_guards() -> [(&'static str, String); 3] {
+    const REFUSE: &str = "BEGIN SELECT RAISE(ABORT, 'review required: this store needs an engine with review support'); END";
+    [
+        (
+            "obj_review_guard_v1_settings",
+            r#"BEFORE UPDATE OF settings ON obj_spaces
+    WHEN CASE WHEN json_valid(OLD.settings) THEN json_extract(OLD.settings, '$.review.mode') END = 'required'
+      AND CASE WHEN json_valid(NEW.settings) THEN json_type(NEW.settings, '$.review') END IS NOT 'object'"#,
+        ),
+        (
+            "obj_review_guard_v1_done",
+            r#"BEFORE UPDATE OF state_cat ON obj_items
+    WHEN NEW.state_cat = 'completed' AND OLD.state_cat <> 'completed' AND EXISTS (SELECT 1 FROM obj_spaces WHERE id = NEW.space
+    AND CASE WHEN json_valid(settings) THEN json_extract(settings, '$.review.mode') END = 'required')
+      AND (OLD.state_cat = 'canceled' OR NEW.archived_at IS NOT NULL
+        OR NOT EXISTS (SELECT 1 FROM obj_reviews WHERE item = NEW.id AND state = 'approved'
+          AND (used_version IS NULL OR used_version = NEW.version)))"#,
+        ),
+        (
+            "obj_review_guard_v1_insert",
+            r#"BEFORE INSERT ON obj_items
+    WHEN NEW.state_cat = 'completed' AND EXISTS (SELECT 1 FROM obj_spaces WHERE id = NEW.space
+    AND CASE WHEN json_valid(settings) THEN json_extract(settings, '$.review.mode') END = 'required')"#,
+        ),
+    ]
+    .map(|(name, body)| (name, format!("CREATE TRIGGER {name} {body} {REFUSE}")))
+}
+
+async fn guard_sql(sql: &dyn ObjSql, name: &str) -> Res<Option<String>> {
+    super::sql::one(
+        sql,
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+        &[name.into()],
+    )
+    .await?
+    .map(|r| r.str("sql"))
+    .transpose()
+}
+
+fn check_guards(sql: &dyn ObjSql, opted_in: bool) -> Res<()> {
+    if opted_in && (sql.dialect() != Dialect::Sqlite || !sql.supports_sqlite_review_guards()) {
+        return Err(storage("SQLite review guards unavailable"));
+    }
+    Ok(())
+}
+
+/// The empty space id survives the last policy being disabled. Run under the activating writer.
+pub(in crate::engine) async fn fence_writers(sql: &dyn ObjSql, opted_in: bool) -> Res<()> {
+    check_guards(sql, opted_in)?;
+    sql.all(
+        "INSERT INTO obj_review_policy (space, generation) VALUES ('', 1) ON CONFLICT(space) DO NOTHING",
+        &[],
+    )
+    .await?;
+    if opted_in {
+        for (name, statement) in review_guards() {
+            if let Some(old) = guard_sql(sql, name).await? {
+                if old == statement {
+                    continue;
+                }
+                sql.all(&format!("DROP TRIGGER {name}"), &[]).await?;
+            }
+            sql.all(&statement, &[]).await?;
+            if guard_sql(sql, name).await?.as_deref() != Some(statement.as_str()) {
+                return Err(storage(format!("failed to install {name}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn migrate_in(sql: &dyn ObjSql, opted_in: bool) -> Res<()> {
     let dialect = sql.dialect();
     let form = |s: &str| match dialect {
         Dialect::Sqlite => s.to_owned(),
@@ -251,6 +343,16 @@ async fn migrate_in(sql: &dyn ObjSql) -> Res<()> {
         }
         sql.all(&form(statement), &[]).await?;
     }
+    if super::sql::one(
+        sql,
+        "SELECT 1 FROM obj_review_policy WHERE space = '' OR generation > 0 LIMIT 1",
+        &[],
+    )
+    .await?
+    .is_some()
+    {
+        fence_writers(sql, opted_in).await?;
+    }
     Ok(())
 }
 
@@ -283,4 +385,28 @@ fn index_name(statement: &str) -> Option<&str> {
         .strip_prefix("CREATE INDEX IF NOT EXISTS ")
         .or_else(|| statement.strip_prefix("CREATE UNIQUE INDEX IF NOT EXISTS "))
         .and_then(|rest| rest.split(' ').next())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn review_guard_text_matches_typescript() {
+        let expected = [
+            r#"CREATE TRIGGER obj_review_guard_v1_settings BEFORE UPDATE OF settings ON obj_spaces
+    WHEN CASE WHEN json_valid(OLD.settings) THEN json_extract(OLD.settings, '$.review.mode') END = 'required'
+      AND CASE WHEN json_valid(NEW.settings) THEN json_type(NEW.settings, '$.review') END IS NOT 'object' BEGIN SELECT RAISE(ABORT, 'review required: this store needs an engine with review support'); END"#,
+            r#"CREATE TRIGGER obj_review_guard_v1_done BEFORE UPDATE OF state_cat ON obj_items
+    WHEN NEW.state_cat = 'completed' AND OLD.state_cat <> 'completed' AND EXISTS (SELECT 1 FROM obj_spaces WHERE id = NEW.space
+    AND CASE WHEN json_valid(settings) THEN json_extract(settings, '$.review.mode') END = 'required')
+      AND (OLD.state_cat = 'canceled' OR NEW.archived_at IS NOT NULL
+        OR NOT EXISTS (SELECT 1 FROM obj_reviews WHERE item = NEW.id AND state = 'approved'
+          AND (used_version IS NULL OR used_version = NEW.version))) BEGIN SELECT RAISE(ABORT, 'review required: this store needs an engine with review support'); END"#,
+            r#"CREATE TRIGGER obj_review_guard_v1_insert BEFORE INSERT ON obj_items
+    WHEN NEW.state_cat = 'completed' AND EXISTS (SELECT 1 FROM obj_spaces WHERE id = NEW.space
+    AND CASE WHEN json_valid(settings) THEN json_extract(settings, '$.review.mode') END = 'required') BEGIN SELECT RAISE(ABORT, 'review required: this store needs an engine with review support'); END"#,
+        ];
+        for ((_, statement), literal) in super::review_guards().into_iter().zip(expected) {
+            assert_eq!(statement, literal);
+        }
+    }
 }

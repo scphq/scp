@@ -16,7 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 /// A savepoint rollback that answers null. A receipt reserves this marker for mapping refusals.
 const MAPPING_FAILED: &str = "the objective mapping failed";
 /// Rows a bulk change reads or writes per statement.
-const RELEASE_PAGE: i64 = 200;
+pub(in crate::engine) const RELEASE_PAGE: i64 = 200;
 /// What a guest may set on the issue it files.
 const GUEST_FIELDS: &[&str] = &[
     "kind",
@@ -52,6 +52,8 @@ const DERIVED: &[&str] = &[
     "version",
     "updated_at",
     "last_agent",
+    "review_contributors",
+    "child_epoch",
 ];
 
 /// Active labels in record order. An exact id takes precedence over a name.
@@ -230,6 +232,8 @@ pub(crate) fn item_values(r: &ItemRow) -> Vec<(&'static str, SqlValue)> {
         ("canceled_at", r.canceled_at.into()),
         ("archived_at", r.archived_at.into()),
         ("version", r.version.into()),
+        ("review_contributors", review::contributor_text(&r.review_contributors).into()),
+        ("child_epoch", r.child_epoch.into()),
     ]
 }
 
@@ -783,6 +787,8 @@ impl Objectives {
             canceled_at: None,
             archived_at: None,
             version: 1,
+            review_contributors: IndexSet::new(),
+            child_epoch: 0,
         };
         if kind == ObjKind::Issue {
             let st = if role == ObjRole::Guest {
@@ -943,6 +949,7 @@ impl Objectives {
             None,
             &[],
             Some(&mut row),
+            None,
         ))
         .await?;
         if let Some(agent) = after.agent.clone().filter(|a| *a != ctx.caller.principal) {
@@ -963,6 +970,7 @@ impl Objectives {
                 None,
                 &[],
                 Some(&mut row),
+                None,
             ))
             .await?;
         }

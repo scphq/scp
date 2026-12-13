@@ -2,12 +2,13 @@
 use super::{
     Res, json_stored,
     query::js_normalize,
-    sql::{Row, storage},
+    sql::{Row, SqlValue, storage},
 };
 use crate::types::{
-    ObjAccess, ObjAgentsEdit, ObjCategory, ObjCycleSettings, ObjSpaceSettings, ObjState,
+    ObjAccess, ObjAgentsEdit, ObjCategory, ObjCycleSettings, ObjReview, ObjReviewDecision,
+    ObjReviewDismissal, ObjReviewLatest, ObjReviewPolicy, ObjReviewState, ObjSpaceSettings, ObjState,
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json, value::RawValue};
@@ -114,6 +115,14 @@ impl SpaceRow {
             .map_err(|e| storage(format!("space settings: {e}")))
     }
 
+    #[allow(dead_code)]
+    pub(in crate::engine) fn updated_review(&self, policy: &ObjReviewPolicy) -> Res<String> {
+        let raw = serde_json::value::to_raw_value(policy).map_err(storage)?;
+        let mut stored = Self::settings_object(&self.settings)?;
+        stored.fields.insert("review".into(), &raw);
+        serde_json::to_string(&stored).map_err(storage)
+    }
+
     pub(super) fn updated_settings(&self, settings: &ObjSpaceSettings) -> Res<String> {
         let bad = |e| storage(format!("serialize space settings: {e}"));
         let known = serde_json::to_string(settings).map_err(bad)?;
@@ -127,6 +136,7 @@ impl SpaceRow {
 
 pub fn default_settings() -> ObjSpaceSettings {
     ObjSpaceSettings {
+        review: None,
         agents_edit: ObjAgentsEdit::Own,
         notify_ancestors: true,
         update_stale_days: 14,
@@ -230,6 +240,7 @@ pub struct Space {
     pub row: SpaceRow,
     pub st: Vec<ObjState>,
     pub set: ObjSpaceSettings,
+    pub review: ObjReviewPolicy,
     pub cyc: Option<ObjCycleSettings>,
 }
 
@@ -245,7 +256,15 @@ impl Space {
             Ok(Value::Object(m)) => m,
             _ => Default::default(),
         };
-        for (key, raw) in SpaceRow::settings_object(&row.settings)?.fields {
+        let stored = SpaceRow::settings_object(&row.settings)?;
+        let review = match stored.fields.get("review") {
+            None => ObjReviewPolicy::None,
+            Some(raw) => {
+                let value = serde_json::from_str(raw.get()).map_err(|e| bad("review", e))?;
+                super::review::parse_policy(&value).map_err(|_| storage("invalid review policy"))?
+            }
+        };
+        for (key, raw) in stored.fields {
             if let Some(value) = set.get_mut(&key) {
                 *value =
                     js_normalize(serde_json::from_str(raw.get()).map_err(|e| bad("settings", e))?);
@@ -257,7 +276,13 @@ impl Space {
             Value::Null,
         )?))
         .map_err(|e| bad("cycles", e))?;
-        Ok(Self { row, st, set, cyc })
+        Ok(Self {
+            row,
+            st,
+            set,
+            review,
+            cyc,
+        })
     }
 
     pub fn from_row(r: &Row) -> Res<Self> {
@@ -313,6 +338,23 @@ pub struct ItemRow {
     pub canceled_at: Option<i64>,
     pub archived_at: Option<i64>,
     pub version: i64,
+    pub review_contributors: IndexSet<String>,
+    pub child_epoch: i64,
+}
+
+pub(in crate::engine) fn nonnegative(row: &Row, column: &str) -> Res<i64> {
+    match row.get(column) {
+        SqlValue::Int(n) if *n >= 0 => Ok(*n),
+        _ => Err(storage(format!("invalid {column}"))),
+    }
+}
+
+fn contributors(r: &Row) -> Res<IndexSet<String>> {
+    let ids: Vec<String> = serde_json::from_str(&r.str("review_contributors")?).map_err(storage)?;
+    if ids.iter().any(|id| super::js_trim(id).is_empty() || id.contains('\0')) {
+        return Err(storage("invalid review contributor"));
+    }
+    Ok(ids.into_iter().collect())
 }
 
 impl ItemRow {
@@ -364,6 +406,8 @@ impl ItemRow {
             canceled_at: r.opt_int("canceled_at")?,
             archived_at: r.opt_int("archived_at")?,
             version: r.int("version")?,
+            review_contributors: contributors(r)?,
+            child_epoch: nonnegative(r, "child_epoch")?,
         })
     }
 
@@ -582,5 +626,132 @@ impl NotifRow {
             snoozed_until: r.opt_int("snoozed_until")?,
             archived_at: r.opt_int("archived_at")?,
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::engine) struct ReviewRow {
+    pub id: String,
+    pub space: String,
+    pub item: String,
+    pub requested_by: String,
+    pub reviewer: String,
+    pub reviewer_controller: String,
+    pub version: i64,
+    pub material: String,
+    pub generation: i64,
+    pub request_seq: i64,
+    pub requested_at: i64,
+    pub request_note: Option<String>,
+    pub state: ObjReviewState,
+    pub decided_at: Option<i64>,
+    pub decision: Option<ObjReviewDecision>,
+    pub comment: Option<String>,
+    pub dismissed_at: Option<i64>,
+    pub dismissal: Option<ObjReviewDismissal>,
+    pub used_version: Option<i64>,
+}
+
+impl ReviewRow {
+    pub fn from_row(r: &Row) -> Res<Self> {
+        let optional = |key: &str| match r.0.get(key) {
+            Some(SqlValue::Null) => Ok(None),
+            Some(SqlValue::Int(i)) => Ok(Some(*i)),
+            _ => Err(storage(format!("invalid {key}"))),
+        };
+        let row = Self {
+            id: r.str("id")?,
+            space: r.str("space")?,
+            item: r.str("item")?,
+            requested_by: r.str("requested_by")?,
+            reviewer: r.str("reviewer")?,
+            reviewer_controller: r.str("reviewer_controller")?,
+            version: nonnegative(r, "version")?,
+            material: r.str("material")?,
+            generation: nonnegative(r, "generation")?,
+            request_seq: nonnegative(r, "request_seq")?,
+            requested_at: optional("requested_at")?.ok_or_else(|| storage("missing request time"))?,
+            request_note: r.opt_str("request_note")?,
+            state: parse(r, "state")?,
+            decided_at: optional("decided_at")?,
+            decision: opt_parse(r, "decision")?,
+            comment: r.opt_str("comment")?,
+            dismissed_at: optional("dismissed_at")?,
+            dismissal: opt_parse(r, "dismissal")?,
+            used_version: optional("used_version")?,
+        };
+        let valid_state = match row.state {
+            ObjReviewState::Requested => row.decision.is_none(),
+            ObjReviewState::Approved => row.decision == Some(ObjReviewDecision::Approved),
+            ObjReviewState::ChangesRequested => {
+                row.decision == Some(ObjReviewDecision::ChangesRequested) && row.comment.is_some()
+            }
+            ObjReviewState::Dismissed => row.decision != Some(ObjReviewDecision::ChangesRequested),
+        };
+        let invalid_id = [
+            &row.id,
+            &row.item,
+            &row.space,
+            &row.reviewer,
+            &row.reviewer_controller,
+            &row.requested_by,
+        ]
+        .iter()
+        .any(|id| super::js_trim(id).is_empty());
+        if invalid_id
+            || !valid_state
+            || row.version == 0
+            || !(1..=super::review::MAX_SAFE).contains(&row.request_seq)
+            || !super::review::valid_material(&row.material)
+            || row.decision.is_some() != row.decided_at.is_some()
+            || (row.comment.is_some() && row.decision.is_none())
+            || row.dismissal.is_some() != row.dismissed_at.is_some()
+            || row.dismissal.is_some() != (row.state == ObjReviewState::Dismissed)
+            || row.used_version.is_some_and(|v| {
+                row.state != ObjReviewState::Approved || v <= row.version
+            })
+        {
+            return Err(storage("invalid review round"));
+        }
+        Ok(row)
+    }
+
+    pub fn outstanding(&self) -> bool {
+        self.used_version.is_none()
+            && matches!(self.state, ObjReviewState::Requested | ObjReviewState::Approved)
+    }
+
+    pub fn latest(&self) -> ObjReviewLatest {
+        ObjReviewLatest {
+            id: self.id.clone(),
+            reviewer: self.reviewer.clone(),
+            requested_by: self.requested_by.clone(),
+            version: self.version as u64,
+            material: self.material.clone(),
+            state: self.state,
+            used_version: self.used_version.map(|v| v as u64),
+        }
+    }
+
+    pub fn view(&self) -> ObjReview {
+        ObjReview {
+            id: self.id.clone(),
+            item: self.item.clone(),
+            requested_by: self.requested_by.clone(),
+            reviewer: self.reviewer.clone(),
+            version: self.version as u64,
+            material: self.material.clone(),
+            generation: self.generation as u64,
+            request_seq: self.request_seq as u64,
+            requested_at: super::iso_ms(self.requested_at),
+            request_note: self.request_note.clone(),
+            state: self.state,
+            decided_at: super::iso(self.decided_at),
+            decision: self.decision,
+            comment: self.comment.clone(),
+            dismissed_at: super::iso(self.dismissed_at),
+            dismissal: self.dismissal,
+            used_version: self.used_version.map(|v| v as u64),
+        }
     }
 }

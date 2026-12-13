@@ -351,6 +351,7 @@ impl Objectives {
             archived_at: iso(r.archived_at),
             version: r.version as u64,
             decision_reason: None,
+            review: None,
             extra: Map::new(),
         };
         if body {
@@ -368,7 +369,17 @@ impl Objectives {
         caller: &'b ObjCaller,
         body: bool,
     ) -> BoxFuture<'b, Res<Vec<ObjItemView>>> {
-        Box::pin(self.views_now(rows, caller, body))
+        self.views_with_reviews(rows, caller, body, false)
+    }
+
+    pub(in crate::engine) fn views_with_reviews<'b>(
+        &'b self,
+        rows: &'b [ItemRow],
+        caller: &'b ObjCaller,
+        body: bool,
+        reviews: bool,
+    ) -> BoxFuture<'b, Res<Vec<ObjItemView>>> {
+        Box::pin(self.views_now(rows, caller, body, reviews))
     }
 
     async fn views_now(
@@ -376,6 +387,7 @@ impl Objectives {
         rows: &[ItemRow],
         caller: &ObjCaller,
         body: bool,
+        reviews: bool,
     ) -> Res<Vec<ObjItemView>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -404,12 +416,17 @@ impl Objectives {
                 &ids,
             )
             .await?;
-        let links = self
-            .count_by(
-                "SELECT item AS k, COUNT(*) AS n FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY item",
-                &ids,
-            )
-            .await?;
+        let (links, material_links, latest) = if reviews {
+            (HashMap::new(), self.review_links(&ids).await?, self.latest_reviews(rows).await?)
+        } else {
+            let counts = self
+                .count_by(
+                    "SELECT item AS k, COUNT(*) AS n FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY item",
+                    &ids,
+                )
+                .await?;
+            (counts, HashMap::new(), HashMap::new())
+        };
         let rel_src = self
             .count_by(
                 "SELECT src AS k, COUNT(*) AS n FROM obj_relations WHERE src IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY src",
@@ -463,7 +480,17 @@ impl Objectives {
             view.blocked = blocked.contains(&r.id);
             view.relations_count = (n(&rel_src, &r.id) + n(&rel_dst, &r.id)) as u64;
             view.comments_count = n(&comments, &r.id) as u64;
-            view.links_count = n(&links, &r.id) as u64;
+            if reviews {
+                let live = material_links.get(&r.id).map(Vec::as_slice).unwrap_or_default();
+                view.links_count = live.len() as u64;
+                view.review = Some(crate::types::ObjReviewSummary {
+                    mode: space.review.mode(),
+                    material: review::material_digest(r, live)?,
+                    latest: latest.get(&r.id).map(ReviewRow::latest),
+                });
+            } else {
+                view.links_count = n(&links, &r.id) as u64;
+            }
             if r.kind == ObjKind::Project {
                 view.members = Some(
                     serde_json::from_value(json_stored(r.members.as_deref(), json!([]))?)
@@ -791,6 +818,9 @@ impl Objectives {
             }
             None | Some(Value::Null) => {}
             Some(f) => filters.push(check_filter(f, nodes)?),
+        }
+        for filter in &filters {
+            review::check_review_filter(filter, self.reviews_enabled())?;
         }
         let d = self.sql.dialect();
         let list: Vec<Space> = spaces.iter().map(|(s, _)| s.clone()).collect();
