@@ -736,6 +736,17 @@ impl Core {
             return Ok(true);
         }
         let now = now_ms();
+        if !self
+            .store
+            .all(
+                "SELECT 1 FROM obj_asks WHERE target = ? AND expires_at >= ? LIMIT 1",
+                &[s(tool), SqlValue::Int(now)],
+            )
+            .await?
+            .is_empty()
+        {
+            return Ok(true);
+        }
         if self
             .store
             .all(
@@ -754,7 +765,7 @@ impl Core {
             .all(
                 "SELECT name FROM sqlite_master WHERE type = 'table'
                  AND name IN ('obj_host_idem', 'obj_host_sends', 'obj_host_jobs',
-                              'obj_bridge_grants', 'obj_host_state')",
+                              'obj_bridge_grants', 'obj_host_state', 'judge_holds')",
                 &[],
             )
             .await?;
@@ -822,11 +833,13 @@ impl Core {
             return Ok(false);
         }
         if has("obj_host_state")
+            && has("judge_holds")
             && !self
                 .store
                 .all(
-                    "SELECT 1 FROM obj_host_state WHERE key GLOB 'hold:*' AND json_valid(value)
-                     AND json_extract(value, '$.to') IN (?, ?) LIMIT 1",
+                    "SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
+                     WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
+                       AND json_valid(s.value) AND json_extract(s.value, '$.to') IN (?, ?) LIMIT 1",
                     &[s(tool), s(hook)],
                 )
                 .await?
@@ -1452,9 +1465,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_ask_binds_only_its_target_until_expiry() {
+        let (dir, shared, _, _) = fixture().await;
+        let mut core = shared.lock().await;
+        core.obj.external = None;
+        core.store
+            .all(
+                "INSERT INTO obj_asks (message, item, comment, asker, target, created_at, expires_at)
+                 VALUES ('msg_1', 'obj_1', 'cmt_1', 'b', 'a', 1, ?)",
+                &[SqlValue::Int(now_ms() + 60_000)],
+            )
+            .await
+            .expect("ask");
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        assert!(!core.obj_host_bound("b", "a").await.unwrap());
+        core.store
+            .all("UPDATE obj_asks SET expires_at = 2", &[])
+            .await
+            .expect("expire ask");
+        assert!(!core.obj_host_bound("a", "b").await.unwrap());
+        drop(core);
+        drop(shared);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[tokio::test]
     async fn held_provider_ask_binds_either_target_until_release_or_refusal() {
         let (dir, shared, external, gate) = fixture().await;
         let mut core = shared.lock().await;
+        let expires = now_ms() + 60_000;
+        core.store
+            .all(
+                "INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state)
+                 VALUES ('ask', 'sender', '{}', '{}', '{}', 1, ?, 'held'),
+                        ('next', 'sender', '{}', '{}', '{}', 1, ?, 'held')",
+                &[SqlValue::Int(expires), SqlValue::Int(expires)],
+            )
+            .await
+            .expect("holds");
         let ask = json!({"comment":"cmt_1","to":"a"}).to_string();
         core.obj_state("hold:ask", Some(&ask)).await.unwrap();
         assert!(core.obj_host_bound("a", "b").await.unwrap());
@@ -1463,6 +1511,17 @@ mod tests {
         core.obj.external = None;
         assert!(!core.obj_host_bound("a", "b").await.unwrap());
         core.obj.external = Some(external);
+        for state in ["released", "refused", "expired", "releasing"] {
+            core.store
+                .all(
+                    "UPDATE judge_holds SET state = ? WHERE id = 'ask'",
+                    &[s(state)],
+                )
+                .await
+                .expect("judge transition");
+            let bound = core.obj_host_bound("a", "b").await.unwrap();
+            assert_eq!(bound, state == "releasing", "{state}");
+        }
         gate.resume.notify_one();
         core.obj_hold_released("ask", &json!({"id":"msg_1"}))
             .await

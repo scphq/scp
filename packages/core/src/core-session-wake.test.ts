@@ -510,6 +510,24 @@ test("the tool keeps its open objective until it is finished", () => {
   expect(sql.all("SELECT agent FROM obj_items")).toEqual([{ agent: a }])
 })
 
+test("a local objective ask keeps its tool split after the item closes until answered or expired", () => {
+  for (const answer of [true, false]) {
+    const pair = split()
+    const { core, a, b, clock, repair } = pair
+    core.objCall(human, "obj_space_create", { slug: "work", key: "WORK" })
+    core.objCall(human, "obj_space_member", { space: "work", principal: "local/tool", role: "member" })
+    core.objCall(human, "obj_create", { space: "work", kind: "issue", title: "work", agent: "local/tool" })
+    const { ask } = core.objCall(human, "obj_ask", { item: "WORK-1", text: "status?" }) as { ask: { id: string } }
+    core.objectives.askSent(ask.id, { message: "msg_1", to: a })
+    core.objCall(human, "obj_update", { item: "WORK-1", set: { state: "done" } })
+    clock.now += 7 * 86_400_000
+    expectSplit(pair)
+    if (answer) expect(core.objectives.answered("msg_1", a, "done")).toBe(true)
+    else clock.now++
+    expect(repair().merge?.survivor).toBe(b)
+  }
+})
+
 test("an external objective mapping keeps its tool split", () => {
   const pair = split()
   const { core, a, b, repair } = pair
@@ -710,21 +728,44 @@ test("a provider ask keeps its target split while the send waits for the judge",
   }
 })
 
+function judgeHolds(sql: Sql) {
+  sql.all("CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT, state TEXT NOT NULL)")
+  sql.all("INSERT INTO judge_holds (id, state) VALUES ('ask', 'held'), ('other', 'held'), ('chat', 'held')")
+}
+
 test("a held provider ask keeps either target split until the hold clears", () => {
   for (const side of ["a", "b"] as const) {
     const pair = split()
     const { core, b, repair } = pair
     bindProvider(core)
+    judgeHolds(pair.sql)
     core.objState("hold:ask", JSON.stringify({ comment: "cmt_1", to: pair[side] }))
+    expectSplit(pair)
+    pair.sql.all("UPDATE judge_holds SET state = 'releasing' WHERE id = 'ask'")
     expectSplit(pair)
     core.objState("hold:ask", "")
     core.objState("hold:other", JSON.stringify({ comment: "cmt_2", to: "other" }))
     core.objState("hold:chat", JSON.stringify({ chat: "chat_1", seq: 1 }))
     expect(repair().merge?.survivor).toBe(b)
   }
-  const { core, a, b, repair } = split()
-  core.objState("hold:local", JSON.stringify({ comment: "cmt_1", to: a }))
+  const { core, a, b, sql, repair } = split()
+  judgeHolds(sql)
+  core.objState("hold:ask", JSON.stringify({ comment: "cmt_1", to: a }))
   expect(repair().merge?.survivor).toBe(b)
+})
+
+test("a stale provider ask record does not keep a resolved or missing judge hold split", () => {
+  for (const state of ["released", "refused", "expired", "purged", "no table"]) {
+    const { core, a, b, sql, repair } = split()
+    bindProvider(core)
+    core.objState("hold:ask", JSON.stringify({ comment: "cmt_1", to: a }))
+    if (state !== "no table") {
+      judgeHolds(sql)
+      if (state === "purged") sql.all("DELETE FROM judge_holds WHERE id = 'ask'")
+      else sql.all("UPDATE judge_holds SET state = ? WHERE id = 'ask'", state)
+    }
+    expect(repair().merge?.survivor).toBe(b)
+  }
 })
 
 test("a provider ask registration keeps its target split during the first attempt", async () => {

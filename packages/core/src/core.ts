@@ -2749,6 +2749,7 @@ export class RelayCore {
     const ids = [tool.id, hook.id]
     if (this.objExternal?.busy?.(tool.id, hook.id)) return true
     const now = this.now()
+    if (one(this.sql, `SELECT 1 FROM obj_asks WHERE target = ? AND expires_at >= ? LIMIT 1`, tool.id, now)) return true
     if (
       one(
         this.sql,
@@ -2767,7 +2768,7 @@ export class RelayCore {
     const tables = new Set(
       this.sql
         .all<{ name: string }>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('obj_host_sends', 'obj_host_idem', 'obj_host_state', 'obj_host_jobs')",
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('obj_host_sends', 'obj_host_idem', 'obj_host_state', 'obj_host_jobs', 'judge_holds')",
         )
         .map((r) => r.name),
     )
@@ -2791,7 +2792,14 @@ export class RelayCore {
     if (!this.objExternal) return false
     if (
       tables.has("obj_host_state") &&
-      one(this.sql, `SELECT 1 FROM obj_host_state WHERE key GLOB 'hold:*' AND json_valid(value) AND json_extract(value, '$.to') IN (?, ?) LIMIT 1`, ...ids)
+      tables.has("judge_holds") &&
+      one(
+        this.sql,
+        `SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
+         WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
+           AND json_valid(s.value) AND json_extract(s.value, '$.to') IN (?, ?) LIMIT 1`,
+        ...ids,
+      )
     )
       return true
     // A finish can outlive its local copy, and a spend can outlive the worker's binding.
