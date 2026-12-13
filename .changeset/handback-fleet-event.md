@@ -1,6 +1,7 @@
 ---
 "@scp-dev/cli": patch
+"@scp-dev/core": patch
 "@scp-dev/spec": patch
 ---
 
-The native broker now announces a spawned worker's handback to watchers with the same `fleet` `message` event a send gets, filtered the same way for scoped viewers, so `swarm watch` and a UI that follows the fleet show a worker's final result as it lands. The TypeScript broker already did. SPEC 9.3 now says so.
+The native broker now tells watchers that a spawned worker's handback arrived: a `fleet` `message` event with its id, thread, kind, sender, recipient and hop, never its text, filtered for scoped viewers like a send between the same endpoints, then the worker's `done` status event. A broker linked to a hub also reports the handback as local traffic of kind `handback`, so watchers on other machines and the dashboard see it as well. The TypeScript broker already did all of this. The issuer still reads the output from its inbox. Both brokers now refuse `spawn_exit` with `not_found` for a grant minted without `spawn`, which never hands back.
