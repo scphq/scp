@@ -913,7 +913,9 @@ impl Core {
         self.obj_host_table().await?;
         self.store
             .all(
-                "DELETE FROM obj_host_jobs WHERE kind = ? AND json_extract(payload, '$.caller') = ? AND json_extract(payload, '$.key') = ?",
+                "DELETE FROM obj_host_jobs WHERE kind = ?
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.caller') = ?
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.key') = ?",
                 &[s(kind), s(caller), s(key)],
             )
             .await?;
@@ -926,7 +928,8 @@ impl Core {
         Ok(!self
             .store
             .all(
-                "SELECT 1 AS y FROM obj_host_jobs WHERE kind = 'obj_ask_sent' AND json_extract(payload, '$.message') = ?",
+                "SELECT 1 AS y FROM obj_host_jobs WHERE kind = 'obj_ask_sent'
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.message') = ?",
                 &[s(message)],
             )
             .await?

@@ -643,6 +643,78 @@ async fn due_host_jobs_put_answers_after_the_registrations_they_wait_for() {
     assert_eq!(next, expected);
 }
 
+async fn drop_with_malformed_copy(core: &Core) {
+    core.obj_job_add(
+        "obj_idem_store",
+        &json!({"caller": "ep_h", "key": "k", "result": null}),
+        0,
+    )
+    .await
+    .expect("job");
+    core.store
+        .all(
+            "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES ('obj_idem_store', '{not json', 0, 0)",
+            &[],
+        )
+        .await
+        .expect("malformed job");
+    core.obj_job_drop("obj_idem_store", "ep_h", "k")
+        .await
+        .expect("drop");
+    let rows = core
+        .store
+        .all("SELECT payload FROM obj_host_jobs", &[])
+        .await
+        .expect("remaining jobs");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(text(&rows[0], "payload"), Some("{not json"));
+}
+
+async fn ask_with_malformed_registration(core: &Core) {
+    core.obj_job_add(
+        "obj_ask_sent",
+        &json!({"comment": "cmt_1", "message": "msg_1"}),
+        0,
+    )
+    .await
+    .expect("job");
+    core.store
+        .all(
+            "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES ('obj_ask_sent', '{not json', 0, 0)",
+            &[],
+        )
+        .await
+        .expect("malformed job");
+    assert!(core.obj_ask_registering("msg_1").await.expect("queued"));
+    assert!(!core.obj_ask_registering("msg_2").await.expect("absent"));
+}
+
+#[tokio::test]
+async fn host_jobs_drop_ignores_malformed_copies_on_sqlite() {
+    let (_dir, core) = core().await;
+    drop_with_malformed_copy(&core).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn host_jobs_drop_ignores_malformed_copies_on_turso() {
+    let (_dir, core) = core_with(Engine::Turso).await;
+    drop_with_malformed_copy(&core).await;
+}
+
+#[tokio::test]
+async fn host_jobs_ask_registering_ignores_malformed_registrations_on_sqlite() {
+    let (_dir, core) = core().await;
+    ask_with_malformed_registration(&core).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn host_jobs_ask_registering_ignores_malformed_registrations_on_turso() {
+    let (_dir, core) = core_with(Engine::Turso).await;
+    ask_with_malformed_registration(&core).await;
+}
+
 #[tokio::test]
 async fn host_jobs_back_off_and_idempotent_copies_keep_their_generation() {
     let (_dir, core) = core().await;
