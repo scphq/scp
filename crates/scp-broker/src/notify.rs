@@ -239,7 +239,8 @@ pub async fn pass(core: &SharedCore, now: i64) -> Vec<tokio::task::JoinHandle<()
         .collect()
 }
 
-async fn run(core: SharedCore, job: NoticeJob, now: i64) {
+/// one run: the decision checked open again, the notifier run off the core, its result recorded
+pub async fn run(core: SharedCore, job: NoticeJob, now: i64) {
     let ready = {
         let guard = core.lock().await;
         let event = if guard.state.closing {
@@ -272,7 +273,10 @@ mod tests {
 
     #[test]
     fn parses_notifiers() {
-        let parsed = parse_notifiers(&json!({"telegram": {"command": ["swarm", "notify-telegram"], "other": 1}})).unwrap();
+        let parsed = parse_notifiers(
+            &json!({"telegram": {"command": ["swarm", "notify-telegram"], "other": 1}}),
+        )
+        .unwrap();
         assert_eq!(
             parsed["telegram"],
             NotifierConfig {
@@ -283,10 +287,12 @@ mod tests {
                 after_s: 300
             }
         );
-        let set = parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 60, "timeout_s": 5}})).unwrap();
+        let set = parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 60, "timeout_s": 5}}))
+            .unwrap();
         assert_eq!((set["t"].after_s, set["t"].hook.timeout_s), (60, 5));
         assert_eq!(
-            parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 86400}})).unwrap()["t"].after_s,
+            parse_notifiers(&json!({"t": {"command": ["a"], "after_s": 86400}})).unwrap()["t"]
+                .after_s,
             86400
         );
         for bad in [
@@ -314,7 +320,8 @@ mod tests {
 
     #[test]
     fn a_malformed_file_configures_nothing_until_it_is_fixed() {
-        let dir = std::env::temp_dir().join(format!("scp-notifiers-{:032x}", rand::random::<u128>()));
+        let dir =
+            std::env::temp_dir().join(format!("scp-notifiers-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("notifiers.json");
         let notifiers = Notifiers::new(path.clone());
@@ -335,7 +342,10 @@ mod tests {
     #[test]
     fn child_env_keeps_no_scp_variable_but_the_relay_directory() {
         let env = child_env("/relay");
-        assert!(env.iter().all(|(k, _)| !k.starts_with("SCP_") || k == "SCP_DIR"));
+        assert!(
+            env.iter()
+                .all(|(k, _)| !k.starts_with("SCP_") || k == "SCP_DIR")
+        );
         assert!(env.contains(&("SCP_DIR".into(), "/relay".into())));
     }
 }

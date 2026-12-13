@@ -105,7 +105,11 @@ pub struct ConfigFile<T> {
 }
 
 impl<T: Clone + Default> ConfigFile<T> {
-    pub fn new(path: PathBuf, parse: fn(&Value) -> Result<T, String>, invalid: &'static str) -> Self {
+    pub fn new(
+        path: PathBuf,
+        parse: fn(&Value) -> Result<T, String>,
+        invalid: &'static str,
+    ) -> Self {
         Self {
             path,
             parse,
