@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import { closeSync, linkSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs"
+import { type BigIntStats, closeSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs"
 import { uptime } from "node:os"
 
 export class BrokerRunning extends Error {}
@@ -8,6 +8,15 @@ export class BrokerRunning extends Error {}
 export interface BrokerLock {
   path: string
   content: string
+}
+
+export function sameFile(path: string, file: BigIntStats): boolean {
+  const current = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  return current?.dev === file.dev && current.ino === file.ino
+}
+
+export function ownsBrokerLock(lock: BrokerLock): boolean {
+  return readLock(lock.path) === lock.content
 }
 
 const ATTEMPTS = 8
@@ -72,10 +81,12 @@ export function takeBrokerLock(path: string): BrokerLock {
       clearStale(path, holder)
       continue
     }
+    let file: BigIntStats | undefined
     try {
+      file = fstatSync(fd, { bigint: true })
       writeSync(fd, content, 0)
     } catch (error) {
-      unlinkSync(path)
+      if (file && sameFile(path, file)) unlinkSync(path)
       throw error
     } finally {
       closeSync(fd)
@@ -108,6 +119,6 @@ export function brokerLockHeld(path: string): boolean | undefined {
 export function releaseBrokerLock(lock: BrokerLock): void {
   if (!held.delete(lock)) return
   try {
-    if (readLock(lock.path) === lock.content) unlinkSync(lock.path)
+    if (ownsBrokerLock(lock)) unlinkSync(lock.path)
   } catch {}
 }

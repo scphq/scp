@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BrokerRunning, brokerLockHeld, releaseBrokerLock, takeBrokerLock } from "./lock"
+import { BrokerRunning, brokerLockHeld, ownsBrokerLock, releaseBrokerLock, takeBrokerLock } from "./lock"
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -63,5 +63,15 @@ describe("broker lock", () => {
     writeFileSync(path, `${process.pid}:${now() + 1}`)
     releaseBrokerLock(lock)
     expect(existsSync(path)).toBe(true)
+  })
+
+  test("a rewritten lock with the same pid and start second is still ours", () => {
+    const path = lockPath()
+    const lock = takeBrokerLock(path)
+    writeFileSync(`${path}.next`, lock.content)
+    renameSync(`${path}.next`, path)
+    expect(ownsBrokerLock(lock)).toBe(true)
+    releaseBrokerLock(lock)
+    expect(existsSync(path)).toBe(false)
   })
 })

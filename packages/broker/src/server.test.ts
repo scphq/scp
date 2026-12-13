@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { Server } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { LIMITS, RelayError, type StopNudge } from "@scp-dev/core"
-import { BrokerUnavailable, connectBroker, RETRY_MAX_MS, RelayClient } from "./client"
+import { BrokerUnavailable, connectBroker, type Hello, RETRY_MAX_MS, RelayClient } from "./client"
 import { BrokerRunning, releaseBrokerLock, takeBrokerLock } from "./lock"
 import { LineReader, LineWriter } from "./ndjson"
 import { privateDir, socketPath } from "./paths"
@@ -411,6 +412,76 @@ describe("broker", () => {
 })
 
 describe("broker, state ownership", () => {
+  test("startup clears only stray sockets with the broker's temporary bind name", async () => {
+    const root = mkdtempSync(join(tmpdir(), "relay-bind-"))
+    const dir = join(root, "d".repeat(100))
+    const parent = privateDir(dirname(socketPath(dir)))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }))
+    const source = join(parent, "old.sock")
+    const listener = Bun.listen({ unix: source, socket: { data() {} } })
+    const stray = join(parent, ".scp-A_z9-")
+    const keep = ["A_z9ab-1Zg", ".scp-A_z9", ".scp-A_z9ab", ".scp-A.z9a", "xscp-A_z9a"]
+    try {
+      for (const path of [stray, ...keep.map((name) => join(parent, name))]) linkSync(source, path)
+    } finally {
+      listener.stop(true)
+    }
+    writeFileSync(join(parent, ".scp-abcde"), "")
+    symlinkSync(join(parent, keep[0]!), join(parent, ".scp-01234"))
+    const broker = await startBroker({ dir, policyPath: join(root, "none.json"), idleMs: 0 })
+    cleanups.push(() => broker.stop())
+    for (const name of [...keep, ".scp-abcde", ".scp-01234"]) expect(existsSync(join(parent, name)), name).toBe(true)
+    expect(existsSync(stray)).toBe(false)
+  })
+
+  for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
+    test(`the broker binds directly when linking the socket fails with ${code}`, async () => {
+      const link = spyOn(fs, "linkSync").mockImplementation(() => {
+        throw Object.assign(new Error(code), { code })
+      })
+      try {
+        const { broker } = await setup()
+        expect(link).toHaveBeenCalledTimes(1)
+        expect(link.mock.calls[0]![0]).toMatch(/\/\.scp-[A-Za-z0-9_-]{5}$/)
+        expect(statSync(broker.socket).mode & 0o777).toBe(0o600)
+        expect((await agent(broker, "a")).hello.endpoint!.address).toBe("local/a")
+        await broker.stop()
+        expect(existsSync(broker.socket)).toBe(false)
+      } finally {
+        link.mockRestore()
+      }
+    })
+  }
+
+  test("a directly bound listener leaves a replacement socket in place", async () => {
+    const link = spyOn(fs, "linkSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("no links"), { code: "EPERM" })
+    })
+    let previous: Server | undefined
+    const unref = spyOn(Server.prototype, "unref").mockImplementation(function (this: Server) {
+      previous = this
+      return this
+    })
+    try {
+      const { broker } = await setup()
+      const next = join(dirname(broker.socket), "next.sock")
+      const listener = Bun.listen({ unix: next, socket: { data() {} } })
+      try {
+        fs.renameSync(next, broker.socket)
+        await broker.stop()
+        expect(existsSync(broker.socket)).toBe(true)
+        expect(previous).toBeDefined()
+      } finally {
+        listener.stop(true)
+      }
+    } finally {
+      link.mockRestore()
+      unref.mockRestore()
+      previous?.close()
+    }
+  })
+
   test("a broker whose state directory was wiped stops", async () => {
     const { root, broker } = await setup({ ownershipEveryMs: 20 })
     rmSync(join(root, "state"), { recursive: true, force: true })
@@ -541,7 +612,7 @@ describe("broker, framing and connection limits", () => {
   })
 
   /** a broker whose connection `b` stopped reading with an inbox reply of over 1 MB and a second reply queued for it */
-  async function stuckReader(extra: Partial<BrokerOptions> = {}) {
+  async function stuckReader(extra: Partial<BrokerOptions> = {}, hello: Hello = { claim: { handle: "b", harness: "claude-code" } }) {
     const root = mkdtempSync(join(tmpdir(), "relay-broker-"))
     cleanups.push(() => rmSync(root, { recursive: true, force: true }))
     const options = { env: { XDG_CONFIG_HOME: join(root, "config") }, dir: join(root, "state"), idleMs: 0, policyPath: join(root, "none.json"), ...extra }
@@ -550,7 +621,7 @@ describe("broker, framing and connection limits", () => {
     const a = await agent(broker, "a")
     const b = await raw(broker.socket)
     const line = (id: number, method: string, params: unknown = {}) => `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`
-    b.socket.write(line(1, "hello", { protocol: "scp/1", claim: { handle: "b", harness: "claude-code" } }))
+    b.socket.write(line(1, "hello", { protocol: "scp/1", ...hello }))
     expect(await b.until(() => b.lines().some((reply) => reply.id === 1))).toBe(true)
     const body = "x".repeat(16_000)
     for (let i = 0; i < 100; i++) await a.client.request("send", { to: "b", body })
@@ -562,6 +633,38 @@ describe("broker, framing and connection limits", () => {
     expect(await b.until(() => large() >= 0 && pushed.mock.calls.length > large() + 1)).toBe(true)
     return { broker, b, dir: options.dir }
   }
+
+  test("a session superseded during pending grace gets its queued replies and the notice last", async () => {
+    const key = `pid:${process.pid}:start`
+    const claim = { handle: "b", harness: "claude-code", process: key, session: key, harness_session: "session", derived: true }
+    const connected = Promise.withResolvers<RelayClient>()
+    const release = Promise.withResolvers<void>()
+    const { broker, b } = await stuckReader(
+      {
+        hook: async (_params, context) => {
+          connected.resolve(await context.connect())
+          await release.promise
+          return { exit: 0 }
+        },
+      },
+      { instance: "first", claim },
+    )
+    const observer = await RelayClient.connect(broker.socket)
+    cleanups.push(() => observer.close())
+    await observer.hello({ observe: true })
+    const call = observer.request("hook", { args: [], payload: {}, env: {}, origin: Date.now(), ends: Date.now() + 15_000, ppid: process.pid, procs: [] })
+    const next = await connected.promise
+    const stopping = broker.stop()
+    try {
+      await next.hello({ instance: "second", claim })
+    } finally {
+      release.resolve()
+      b.socket.resume()
+    }
+    await Promise.all([stopping, call])
+    expect(await b.until(() => b.state.closed)).toBe(true)
+    expect(b.lines().map((reply) => reply.id ?? reply.method)).toEqual([1, 2, 3, "superseded"])
+  }, 20_000)
 
   test("a stop sends a stuck reader everything queued for it before it resolves", async () => {
     const { broker, b } = await stuckReader()
