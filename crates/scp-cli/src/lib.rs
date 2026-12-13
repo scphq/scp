@@ -94,8 +94,10 @@ const META: &[Verb] = &[Verb {
 }];
 
 fn meta(call: &Call, words: &[String]) -> Done {
-    if words.iter().any(|word| word == "--help" || word == "-h") {
-        return help::show("meta", words.iter().any(|word| word == "--all"));
+    // the words after `--` are the started claude's
+    let own: Vec<&String> = words.iter().take_while(|word| *word != "--").collect();
+    if own.iter().any(|word| *word == "--help" || *word == "-h") {
+        return help::show("meta", own.iter().any(|word| *word == "--all"));
     }
     Ok((call.host.meta)(words))
 }

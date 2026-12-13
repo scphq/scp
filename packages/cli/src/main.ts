@@ -841,8 +841,9 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
   if (verb === "obj-chat") return (await import("./obj-chat")).objChatCommand()
   if (verb === "dashboard") return (await import("./dashboard")).dashboardCommand(rest)
   if (verb === "meta") {
-    if (rest.includes("--help") || rest.includes("-h")) {
-      out(rest.includes("--all") ? RELAY_HELP : verbHelp("meta")!)
+    const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
+    if (own.includes("--help") || own.includes("-h")) {
+      out(own.includes("--all") ? RELAY_HELP : verbHelp("meta")!)
       return 0
     }
     note(`${CLI_NAME} meta runs on the native ${CLI_NAME} only: install @scp-dev/cli with the native package of this platform, and leave SCP_NATIVE unset`)

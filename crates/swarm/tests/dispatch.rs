@@ -176,6 +176,15 @@ fn meta_help_routes_to_its_entry_and_meta_needs_a_terminal() {
     assert!(!stderr.contains("for usage"), "{stderr}");
     let stray = output(temp.swarm(&["meta", "lead", "--", "--model", "x"]));
     assert!(text(&stray.stderr).contains("add --start claude"));
+    for claudes in [
+        &["meta", "--start", "claude", "--", "--help"][..],
+        &["meta", "--start", "claude", "--", "-h"],
+    ] {
+        let passed = output(temp.swarm(claudes));
+        assert!(!passed.status.success(), "{claudes:?} is not meta's help");
+        assert!(text(&passed.stdout).is_empty(), "{claudes:?}");
+        assert!(text(&passed.stderr).contains("swarm meta needs a terminal"));
+    }
 }
 
 #[test]
