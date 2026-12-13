@@ -1099,6 +1099,24 @@ test("a malformed bridge rename record does not interrupt a claim", () => {
   expect(repair().merge?.survivor).toBe(b)
 })
 
+test("malformed bridge spend and host records do not interrupt a claim", () => {
+  const { core, sql, clock, a, b, repair } = split()
+  bindProvider(core)
+  sql.all(
+    `INSERT INTO obj_bridge_grants (op_id, worker, holder, target, spend, next_at, expires_at)
+     VALUES ('op_1', 'worker', 'holder', 'desk', ?, 0, ?)`,
+    `{"granter":"${a}"`,
+    clock.now + 60_000,
+  )
+  core.objProviderSend(a, "key")
+  sql.all("INSERT INTO obj_host_sends VALUES (?, 'key', ?)", a, `{"expires":${clock.now + 60_000}`)
+  judgeHolds(sql)
+  core.objState("hold:ask", `{"to":"${a}"`)
+  const job = core.objJobAdd("obj_idem_store", { caller: a })
+  sql.all("UPDATE obj_host_jobs SET payload = ? WHERE id = ?", `{"caller":"${a}"`, job)
+  expect(repair().merge).toMatchObject({ retired: a, survivor: b })
+})
+
 test("a bridge rename keeps the tool split until the hub acknowledges its old handle", () => {
   const pair = split()
   const { core, a, b, repair } = pair

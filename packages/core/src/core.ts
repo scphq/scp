@@ -2759,7 +2759,7 @@ export class RelayCore {
            SELECT worker AS id FROM obj_bridge_grants
            UNION ALL SELECT issuer FROM grants WHERE (obj_bridge IS NOT NULL OR obj_provider IS NOT NULL)
              AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ?
-           UNION ALL SELECT json_extract(spend, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
+           UNION ALL SELECT json_extract(CASE WHEN json_valid(spend) THEN spend END, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
          ) WHERE id IN (?, ?) LIMIT 1`,
         now,
         ...ids,
@@ -2776,7 +2776,7 @@ export class RelayCore {
     )
     if (
       tables.has("obj_host_sends") &&
-      one(this.sql, `SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_valid(value) AND json_extract(value, '$.expires') > ? LIMIT 1`, ...ids, now)
+      one(this.sql, `SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_extract(${HOST_SEND_JSON}, '$.expires') > ? LIMIT 1`, ...ids, now)
     )
       return true
     if (
@@ -2799,7 +2799,7 @@ export class RelayCore {
         this.sql,
         `SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
          WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-           AND json_valid(s.value) AND json_extract(s.value, '$.to') IN (?, ?) LIMIT 1`,
+           AND json_extract(CASE WHEN json_valid(s.value) THEN s.value END, '$.to') IN (?, ?) LIMIT 1`,
         ...ids,
       )
     )
@@ -2809,8 +2809,9 @@ export class RelayCore {
       tables.has("obj_host_jobs") &&
       !!one(
         this.sql,
-        `WITH pair(tool, hook) AS (VALUES (?, ?))
-         SELECT 1 FROM pair, obj_host_jobs WHERE json_valid(payload) AND (
+        `WITH pair(tool, hook) AS (VALUES (?, ?)),
+         jobs AS (SELECT kind, CASE WHEN json_valid(payload) THEN payload END AS payload FROM obj_host_jobs)
+         SELECT 1 FROM pair, jobs WHERE (
            (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
            OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
            OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))

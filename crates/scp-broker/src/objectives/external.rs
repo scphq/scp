@@ -775,7 +775,7 @@ impl Core {
                 .store
                 .all(
                     "SELECT 1 FROM obj_bridge_grants WHERE worker IN (?, ?)
-                     OR (json_valid(spend) AND json_extract(spend, '$.granter') IN (?, ?)) LIMIT 1",
+                     OR json_extract(CASE WHEN json_valid(spend) THEN spend END, '$.granter') IN (?, ?) LIMIT 1",
                     &[s(tool), s(hook), s(tool), s(hook)],
                 )
                 .await?
@@ -820,8 +820,8 @@ impl Core {
             && !self
                 .store
                 .all(
-                    "SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_valid(value)
-                     AND json_extract(value, '$.expires') > ? LIMIT 1",
+                    "SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?)
+                     AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.expires') > ? LIMIT 1",
                     &[s(tool), s(hook), SqlValue::Int(now)],
                 )
                 .await?
@@ -839,7 +839,7 @@ impl Core {
                 .all(
                     "SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
                      WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-                       AND json_valid(s.value) AND json_extract(s.value, '$.to') IN (?, ?) LIMIT 1",
+                       AND json_extract(CASE WHEN json_valid(s.value) THEN s.value END, '$.to') IN (?, ?) LIMIT 1",
                     &[s(tool), s(hook)],
                 )
                 .await?
@@ -853,8 +853,9 @@ impl Core {
         Ok(!self
             .store
             .all(
-                "WITH pair(tool, hook) AS (VALUES (?, ?))
-                 SELECT 1 FROM pair, obj_host_jobs WHERE json_valid(payload) AND (
+                "WITH pair(tool, hook) AS (VALUES (?, ?)),
+                 jobs AS (SELECT kind, CASE WHEN json_valid(payload) THEN payload END AS payload FROM obj_host_jobs)
+                 SELECT 1 FROM pair, jobs WHERE (
                    (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
                    OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
                    OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))

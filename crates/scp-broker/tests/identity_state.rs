@@ -1,3 +1,6 @@
+#[path = "fixtures/store_support.rs"]
+mod support;
+
 use scp_broker::{
     core::Core,
     paths::Paths,
@@ -2728,6 +2731,46 @@ async fn pending_host_job(kind: &str, payload: Value) {
     assert_host_repair(&mut core, tool).await;
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn malformed_bridge_spend_and_host_records_do_not_interrupt_resume() {
+    let temp = support::TempStore::new().await;
+    let mut core = Core::new(
+        temp.store.clone(),
+        Limits::default(),
+        Paths::new(temp.dir.clone()),
+        temp.dir.join("policy.json"),
+    )
+    .await
+    .expect("core");
+    let token = seed_split(&core).await;
+    configure_provider(&mut core, &temp.dir).await;
+    seed_host_job(&core, "obj_idem_store", json!({"caller":"a"})).await;
+    for sql in [
+        r#"UPDATE obj_host_jobs SET payload = '{"caller":"a"' WHERE kind = 'obj_idem_store'"#,
+        "CREATE TABLE obj_bridge_grants (worker TEXT, spend TEXT)",
+        r#"INSERT INTO obj_bridge_grants VALUES ('worker', '{"granter":"a"')"#,
+        "CREATE TABLE obj_host_sends (caller TEXT NOT NULL, key TEXT NOT NULL,
+         value TEXT NOT NULL, PRIMARY KEY (caller, key))",
+        r#"INSERT INTO obj_host_sends VALUES ('a', 'key', '{"expires":9000000000000')"#,
+        "INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state)
+         VALUES ('ask', 'sender', '{}', '{}', '{}', 1, 9000000000000, 'held')",
+        "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        r#"INSERT INTO obj_host_state VALUES ('hold:ask', '{"to":"a"')"#,
+    ] {
+        core.store.all(sql, &[]).await.expect("host records");
+    }
+    let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(resumed["endpoint"]["id"], "b");
+    let merges = core
+        .store
+        .all("SELECT endpoint FROM audit WHERE event = 'merge'", &[])
+        .await
+        .expect("merges");
+    assert_eq!(support::json_rows(merges), json!([{"endpoint":"b"}]));
+    drop(core);
+    temp.close().await;
 }
 
 #[tokio::test]
