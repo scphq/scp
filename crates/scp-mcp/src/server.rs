@@ -2129,7 +2129,7 @@ mod tests {
         ));
         assert_eq!(out[0]["result"]["protocolVersion"], MCP_PROTOCOLS[0]);
         assert_eq!(out[0]["result"]["instructions"], INSTRUCTIONS.as_str());
-        assert_eq!(out[1]["result"]["tools"].as_array().map(Vec::len), Some(23));
+        assert_eq!(out[1]["result"]["tools"].as_array().map(Vec::len), Some(24));
         assert_eq!(out[2]["error"]["message"], "unknown tool \"relay_spawn\"");
         let by_id = |id: i64| {
             out.iter()
