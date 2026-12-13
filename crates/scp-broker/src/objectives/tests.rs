@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use scp_core::protocol::ErrorCode;
+use scp_objectives::engine::OBJ_MUTATING;
 use scp_objectives::engine::sql::{ObjSql, SqlValue as ObjValue};
 use serde_json::{Value, json};
 
@@ -1304,6 +1306,141 @@ fn params(value: Value) -> serde_json::Map<String, Value> {
         Value::Object(map) => map,
         _ => serde_json::Map::new(),
     }
+}
+
+#[tokio::test]
+async fn review_fence_on_sqlite() {
+    review_fence(Engine::Sqlite).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn review_fence_on_turso() {
+    review_fence(Engine::Turso).await;
+}
+
+async fn review_fence(engine: Engine) {
+    let (_dir, mut core) = core_with(engine).await;
+    let store = core.store.clone();
+    let human = core.human_id().await.expect("human").expect("human id");
+    let conn = core.state.connect();
+    core.state
+        .bind(conn, Some(human), crate::state::Mode::Human { tty: true });
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    let call = async |method: &str, args: Value| {
+        let guard = shared.clone().lock_owned().await;
+        Box::pin(Core::execute(
+            shared.clone(),
+            guard,
+            conn,
+            method.to_owned(),
+            params(args),
+        ))
+        .await
+    };
+    let refused = async |method: &str, args: Value| {
+        let error = call(method, args).await.expect_err(method);
+        let code = error.data.expect("code").code;
+        assert_eq!(code, ErrorCode::Unavailable, "{method}");
+        assert_eq!(error.message, "this home requires review support", "{method}");
+    };
+
+    let space = call("obj_space_create", json!({"slug": "alpha", "key": "ALP"}))
+        .await
+        .expect("write without a policy table");
+    store
+        .all(
+            "CREATE TABLE obj_review_policy (space TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)",
+            &[],
+        )
+        .await
+        .expect("policy table");
+    let space_id = space["id"].as_str().expect("space id");
+    store
+        .all(
+            "INSERT INTO obj_review_policy (space, generation) VALUES (?, 1)",
+            &[SqlValue::Text(space_id.into())],
+        )
+        .await
+        .expect("space policy");
+    store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_alice', 'alice', 'agent', 'codex', 1, '{}')",
+            &[],
+        )
+        .await
+        .expect("agent");
+    call(
+        "obj_space_member",
+        json!({"space": "alpha", "principal": "local/alice", "role": "member"}),
+    )
+    .await
+    .expect("write with only a space policy");
+    let item = call(
+        "obj_create",
+        json!({"space": "alpha", "kind": "issue", "title": "work", "agent": "local/alice"}),
+    )
+    .await
+    .expect("item");
+    store
+        .all("INSERT INTO obj_review_policy (space) VALUES ('')", &[])
+        .await
+        .expect("home marker");
+
+    let update = json!({"item": item["id"], "set": {"state": "done"}});
+    for &method in OBJ_MUTATING {
+        let args = match method {
+            "obj_update" => update.clone(),
+            "obj_batch" => json!({"ops": [{"method": "obj_update", "params": update}]}),
+            "obj_release" => json!({"agent": "local/alice"}),
+            "obj_subscribe" => json!({"item": item["id"], "on": false}),
+            "obj_inbox_mark" => json!({"all": true, "read": true}),
+            _ => json!({}),
+        };
+        refused(method, args).await;
+    }
+    for method in ["subscribe", "unsubscribe", "mute"] {
+        let args = json!({"topic": "local/#obj.alpha.1", "muted": true});
+        refused(method, args).await;
+    }
+    call("obj_spaces", json!({})).await.expect("spaces");
+    call("obj_items", json!({"space": "alpha"}))
+        .await
+        .expect("items");
+    let target = json!({"item": item["id"]});
+    call("obj_context", target.clone()).await.expect("context");
+    let after = call("obj_get", target).await.expect("item");
+    assert_eq!(after["state"], item["state"]);
+    assert_eq!(after["version"], item["version"]);
+
+    shared
+        .lock()
+        .await
+        .obj_release("ep_alice")
+        .await
+        .expect("release");
+    let rows = store
+        .all("SELECT agent, last_agent FROM obj_items", &[])
+        .await
+        .expect("released item");
+    assert_eq!(rows[0]["agent"], SqlValue::Null);
+    assert_eq!(text(&rows[0], "last_agent"), Some("ep_alice"));
+
+    store
+        .all("DELETE FROM obj_review_policy WHERE space = ''", &[])
+        .await
+        .expect("remove marker");
+    refused("obj_update", update).await;
+
+    let org = call("obj_space_create", json!({"home": "org"}))
+        .await
+        .expect_err("no linked hub");
+    assert_eq!(org.data.expect("code").code, ErrorCode::NotFound);
+    let external = super::external::External::new(fake(), None);
+    shared.lock().await.obj.external = Some(Arc::new(external));
+    call("obj_space_create", json!({"slug": "beta", "key": "BET"}))
+        .await
+        .expect("provider write");
 }
 
 #[tokio::test]
