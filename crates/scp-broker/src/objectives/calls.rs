@@ -886,8 +886,8 @@ async fn judged_send_held(
         Mode::Human { tty } => Origin {
             tty: Some(tty),
             unverified: !tty,
-            link: None,
             objectives: true,
+            ..Origin::default()
         },
         _ => Origin {
             objectives: true,

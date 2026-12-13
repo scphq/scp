@@ -353,6 +353,12 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
         &columns(store, "messages").await?,
     )
     .await?;
+    store
+        .all(
+            "CREATE INDEX IF NOT EXISTS messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL",
+            &[],
+        )
+        .await?;
     migrate_objectives(store).await?;
     let endpoints = columns(store, "endpoints").await?;
     add_columns(

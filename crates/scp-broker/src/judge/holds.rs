@@ -102,7 +102,10 @@ impl Core {
         let row = rows.first().ok_or_else(|| no_hold(id))?;
         let from = text(row, "from_ep").ok_or_else(RpcError::internal)?;
         let params = stored(row, "params")?;
-        let original = params.as_object().ok_or_else(RpcError::internal)?;
+        let mut original = params.as_object().ok_or_else(RpcError::internal)?.clone();
+        // a hold from before decisions may keep these members: never a checked decision or choice
+        original.remove("decision");
+        original.remove("choice");
         let verdict = stored(row, "verdict")?;
         let mut sent = original.clone();
         let mut redactions = None;
@@ -135,6 +138,7 @@ impl Core {
                     unverified: origin["unverified"] == true,
                     link: origin["link"].as_str().map(|_| "session"),
                     objectives: origin["objectives"] == true,
+                    ..crate::messages::Origin::default()
                 },
             )
             .await;
@@ -153,7 +157,13 @@ impl Core {
         if let Some(redactions) = &redactions {
             result["redacted"] = redactions.clone();
         }
-        self.judge_remember(from, original, &result).await?;
+        self.judge_remember(
+            from,
+            &original,
+            &result,
+            &crate::messages::Origin::default(),
+        )
+        .await?;
         let by = self
             .address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
             .await?;

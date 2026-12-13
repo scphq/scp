@@ -42,7 +42,7 @@ fn required<'a>(params: &'a Map<String, Value>, key: &str) -> Result<&'a str, Rp
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RpcError::invalid_params(format!("{key} is required")))
 }
-fn fingerprint(params: &Map<String, Value>, default_ttl: u64) -> String {
+fn fingerprint(params: &Map<String, Value>, default_ttl: u64, origin: &Origin<'_>) -> String {
     let mut to = recipients(params);
     to.sort();
     let mut paths: Vec<_> = params
@@ -66,12 +66,7 @@ fn fingerprint(params: &Map<String, Value>, default_ttl: u64) -> String {
         get("ttl_s", json!(default_ttl)),
         get("require_reply", Value::Null),
     ];
-    if let Some(decision) = params.get("decision").filter(|d| d.is_object()) {
-        print.push(json!(["decision", crate::messages::decision_key(decision)]));
-    }
-    if let Some(choice) = params.get("choice").and_then(Value::as_str) {
-        print.push(json!(["choice", choice]));
-    }
+    print.extend(crate::messages::decided_key(origin));
     hash(&Value::Array(print).to_string())
 }
 fn recipients(params: &Map<String, Value>) -> Vec<String> {
@@ -128,7 +123,7 @@ impl Core {
         let parent = match params.get("reply_to") {
             Some(id) if params.get("kind").and_then(Value::as_str) == Some("reply") => {
                 let from = text(sender, "id").ok_or_else(RpcError::internal)?;
-                Some(self.reply_parent(from, id).await?)
+                Some(self.reply_parent(from, id, true).await?)
             }
             _ => None,
         };
@@ -245,7 +240,7 @@ impl Core {
         let groups = self.judge_boundaries(&policy, &sender, &targets).await?;
         if groups.is_empty() {
             if topic_of(params.get("to")).is_some()
-                && let Some(result) = self.judge_seen(endpoint, params).await?
+                && let Some(result) = self.judge_seen(endpoint, params, &origin).await?
             {
                 return Ok(result);
             }
@@ -259,7 +254,7 @@ impl Core {
                 .filter(|ttl| *ttl >= 1 && *ttl <= self.limits.get("ttlMaxS").unwrap_or(2592000))
                 .ok_or_else(|| RpcError::invalid_params("ttl_s must be 1 to 2592000"))?,
         };
-        if let Some(result) = self.judge_seen(endpoint, params).await? {
+        if let Some(result) = self.judge_seen(endpoint, params, &origin).await? {
             return Ok(result);
         }
         let waiting=self.store.all("SELECT COUNT(*) AS n FROM judge_holds WHERE from_ep = ? AND state IN ('held','releasing')",&[string(endpoint)]).await?;
@@ -285,9 +280,7 @@ impl Core {
         }
         let mut detail = about(params, judge_detail(&verdict, body, &groups));
         // shortcut: a decision or choice the judge would hold or redact is refused instead; upgrade to reviewable holds that show and purge the decision
-        let decided = ["decision", "choice"]
-            .iter()
-            .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+        let decided = origin.decision.is_some() || origin.choice.is_some();
         match if decided && verdict.verdict != "pass" {
             "refuse"
         } else {
@@ -357,7 +350,8 @@ impl Core {
                     )
                     .await?;
                 }
-                self.judge_remember(endpoint, params, &result).await?;
+                self.judge_remember(endpoint, params, &result, &origin)
+                    .await?;
                 Ok(result)
             }
         }
@@ -394,6 +388,7 @@ impl Core {
         &self,
         from: &str,
         params: &Map<String, Value>,
+        origin: &Origin<'_>,
     ) -> Result<Option<Value>, RpcError> {
         let Some(client_id) = params.get("client_id").and_then(Value::as_str) else {
             return Ok(None);
@@ -405,7 +400,8 @@ impl Core {
             if fingerprint(
                 before.as_object().ok_or_else(RpcError::internal)?,
                 default_ttl,
-            ) != fingerprint(params, default_ttl)
+                &Origin::default(),
+            ) != fingerprint(params, default_ttl, origin)
             {
                 return Err(RpcError::invalid_params(format!(
                     "client_id {client_id} was already used for a different message"
@@ -415,7 +411,8 @@ impl Core {
         }
         let sent=self.store.all("SELECT fingerprint,result FROM judge_sent WHERE from_ep = ? AND client_id = ? AND created_at > ?",&[string(from),string(client_id),SqlValue::Int(now_ms()-self.limits.get("idempotencyS").unwrap_or(86400) as i64*1000)]).await?;
         if let Some(sent) = sent.first() {
-            if text(sent, "fingerprint") != Some(fingerprint(params, default_ttl).as_str()) {
+            if text(sent, "fingerprint") != Some(fingerprint(params, default_ttl, origin).as_str())
+            {
                 return Err(RpcError::invalid_params(format!(
                     "client_id {client_id} was already used for a different message"
                 )));
@@ -432,11 +429,12 @@ impl Core {
         from: &str,
         params: &Map<String, Value>,
         result: &Value,
+        origin: &Origin<'_>,
     ) -> Result<(), RpcError> {
         if let Some(client_id) = params.get("client_id").and_then(Value::as_str)
             && result["duplicate"] != true
         {
-            self.store.all("INSERT OR REPLACE INTO judge_sent (from_ep,client_id,fingerprint,result,created_at) VALUES (?,?,?,?,?)",&[string(from),string(client_id),string(fingerprint(params,self.limits.get("ttlDefaultS").unwrap_or(604800))),string(result.to_string()),SqlValue::Int(now_ms())]).await?;
+            self.store.all("INSERT OR REPLACE INTO judge_sent (from_ep,client_id,fingerprint,result,created_at) VALUES (?,?,?,?,?)",&[string(from),string(client_id),string(fingerprint(params,self.limits.get("ttlDefaultS").unwrap_or(604800),origin)),string(result.to_string()),SqlValue::Int(now_ms())]).await?;
         }
         Ok(())
     }

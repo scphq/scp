@@ -212,6 +212,9 @@ impl Core {
         if integer(row, "reset_at").is_some_and(|reset| created <= reset) {
             return Ok(false);
         }
+        if Self::asked_human(message, row) {
+            return Ok(true);
+        }
         if text(message, "via").is_some()
             && text(row, "remote").is_some_and(|remote| !crate::bridge::is_foreign(remote))
         {

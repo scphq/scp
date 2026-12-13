@@ -1406,7 +1406,7 @@ mod tests {
     #[test]
     fn budgets_size_a_decision_and_a_choice_as_the_renderer_shows_them() {
         let decision = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"request","data_class":"public","seq":7,"attachments":[],"from":{"address":"local/a","auth":"local-uid","claims":{"harness":"claude-code"}},"body":{"text":"Pick"},"decision":{"title":"Pick","options":[]}});
-        let choice = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"reply","reply_to":"msg_x","choice":"a","data_class":"public","seq":7,"attachments":[],"from":{"address":"local/","auth":"local-uid","claims":{"harness":"human"}},"body":{"text":"a: A"}});
+        let choice = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"reply","reply_to":"msg_x","choice":"a","data_class":"public","seq":7,"attachments":[],"from":{"address":"local/","auth":"local-uid","claims":{"harness":"human"}},"body":{"text":"[a] A"}});
         for message in [decision, choice] {
             assert_eq!(
                 wrap_message(&message),

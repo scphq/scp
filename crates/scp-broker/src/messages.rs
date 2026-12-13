@@ -119,6 +119,28 @@ pub struct Origin<'a> {
     pub link: Option<&'a str>,
     /// an objectives ask or chat turn, which may continue its item's or chat's thread whoever wrote there first
     pub objectives: bool,
+    /// the decision `decided` checked at the send's entry; storage never takes one from the params
+    pub decision: Option<&'a Value>,
+    /// the choice `decided` checked at the send's entry; storage never takes one from the params
+    pub choice: Option<&'a str>,
+}
+
+/// a send's decision or choice as `decided` checked it (SPEC 7.14)
+#[derive(Default)]
+pub struct Decided {
+    pub decision: Option<Value>,
+    pub choice: Option<String>,
+}
+
+impl Decided {
+    /// `origin` carrying this decision or choice on to storage
+    pub fn onto<'a>(&'a self, origin: Origin<'a>) -> Origin<'a> {
+        Origin {
+            decision: self.decision.as_ref(),
+            choice: self.choice.as_deref(),
+            ..origin
+        }
+    }
 }
 
 /// a send's or publish's own fields, checked
@@ -303,7 +325,12 @@ impl Core {
     }
 
     /// the message a reply names: one in a thread the sender is in
-    pub(crate) async fn reply_parent(&self, from: &str, id: &Value) -> Result<Row, RpcError> {
+    pub(crate) async fn reply_parent(
+        &self,
+        from: &str,
+        id: &Value,
+        reply: bool,
+    ) -> Result<Row, RpcError> {
         let name = match id {
             Value::String(value) => value.clone(),
             other => other.to_string(),
@@ -319,8 +346,11 @@ impl Core {
                 if self
                     .thread_member(text(&parent, "thread").unwrap_or(""), from)
                     .await?
-                    // the human may answer a decision after the sweep dropped the delivery it acknowledged
-                    || (text(&parent, "decision").is_some()
+                    // the human may answer an open decision after the sweep dropped the delivery it acknowledged
+                    || (reply
+                        && text(&parent, "decision").is_some()
+                        && integer(&parent, "answered_at").is_none()
+                        && optional_ms(&parent, "expires_at") > now_ms()
                         && self.human_id().await?.as_deref() == Some(from)) =>
             {
                 Ok(parent)
@@ -482,7 +512,7 @@ impl Core {
         if method == "ask" {
             send.insert("kind".into(), json!("request"));
         }
-        self.decided(&endpoint, &mut send).await?;
+        let decided = self.decided(&endpoint, &mut send).await?;
         let origin = match connection.mode {
             Mode::Human { tty } => Origin {
                 tty: Some(tty),
@@ -491,7 +521,9 @@ impl Core {
             },
             _ => Origin::default(),
         };
-        let sent = self.judged_send(&endpoint, &send, origin).await?;
+        let sent = self
+            .judged_send(&endpoint, &send, decided.onto(origin))
+            .await?;
         if method == "send" || sent.get("held").is_some() {
             return Ok(sent);
         }
@@ -510,12 +542,27 @@ impl Core {
 
     /// a send's `decision` or `choice` (SPEC 7.14), checked where the send enters, before the judge or any routing: a decision goes from an
     /// agent of this machine to its human alone and gets the body the broker writes for it; a choice answers such a decision, from that human
-    /// to the decision's sender, its body `<id>: <label>` and then the human's note. Null members are dropped
-    pub async fn decided(&self, from: &str, send: &mut Map<String, Value>) -> Result<(), RpcError> {
+    /// to the decision's sender, its body `[<id>] <label>` and then the human's note. `send` comes back without either member, which only
+    /// the returned [`Decided`] carries on to storage
+    pub async fn decided(
+        &self,
+        from: &str,
+        send: &mut Map<String, Value>,
+    ) -> Result<Decided, RpcError> {
         let decision = send.remove("decision").filter(|v| !v.is_null());
         let choice = send.remove("choice").filter(|v| !v.is_null());
         if decision.is_none() && choice.is_none() {
-            return Ok(());
+            return Ok(Decided::default());
+        }
+        let note = choice.as_ref().and(send.get("body"));
+        if [decision.as_ref(), choice.as_ref(), note]
+            .into_iter()
+            .flatten()
+            .any(holds_nul)
+        {
+            return Err(RpcError::invalid_params(
+                "a decision or choice holds U+0000 or an unpaired surrogate",
+            ));
         }
         let sender = self.must_endpoint(from).await?;
         let kind = send
@@ -567,13 +614,11 @@ impl Core {
                 strings.extend([&option["id"], &option["label"], &option["effect"]]);
             }
             strings.extend(stored["refs"].as_array().into_iter().flatten());
-            let joined = strings
+            if let Some(secret) = strings
                 .iter()
                 .filter_map(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(secret) = find_secret(&joined) {
+                .find_map(find_secret)
+            {
                 return Err(self
                     .refuse(
                         from,
@@ -585,8 +630,10 @@ impl Core {
                     .await?);
             }
             send.insert("body".into(), json!(decision_body(&stored)));
-            send.insert("decision".into(), stored);
-            return Ok(());
+            return Ok(Decided {
+                decision: Some(stored),
+                choice: None,
+            });
         }
         let choice = choice
             .as_ref()
@@ -606,7 +653,7 @@ impl Core {
             Some(Value::String(note)) => note.clone(),
             Some(_) => return Err(RpcError::invalid_params("body must be a string")),
         };
-        let parent = self.reply_parent(from, &reply_to).await?;
+        let parent = self.reply_parent(from, &reply_to, true).await?;
         let label = text(&parent, "decision")
             .and_then(|d| serde_json::from_str::<Value>(d).ok())
             .and_then(|d| {
@@ -632,13 +679,22 @@ impl Core {
             ));
         }
         let body = if note.is_empty() {
-            format!("{choice}: {label}")
+            format!("[{choice}] {label}")
         } else {
-            format!("{choice}: {label}\n\n{note}")
+            format!("[{choice}] {label}\n\n{note}")
         };
         send.insert("body".into(), json!(body));
-        send.insert("choice".into(), json!(choice));
-        Ok(())
+        Ok(Decided {
+            decision: None,
+            choice: Some(choice),
+        })
+    }
+
+    /// whether `row` is the human a stored decision `message` asked: decisions go to this machine's human alone
+    pub(crate) fn asked_human(message: &Row, row: &Row) -> bool {
+        text(message, "decision").is_some()
+            && text(row, "kind") == Some("human")
+            && Self::is_local_row(row)
     }
 
     /// the open decisions addressed to `endpoint`, oldest first, after the decision id `after`: stored, unanswered and unexpired, whatever
@@ -904,7 +960,7 @@ impl Core {
         }
         let parent = match params.get("reply_to") {
             None => None,
-            Some(id) => Some(self.reply_parent(from, id).await?),
+            Some(id) => Some(self.reply_parent(from, id, kind == "reply").await?),
         };
         let reply_scope = if kind == "reply" {
             parent.as_ref()
@@ -1045,12 +1101,7 @@ impl Core {
         if let Some(link) = origin.link {
             payload.push(json!(link));
         }
-        if let Some(decision) = params.get("decision").filter(|d| d.is_object()) {
-            payload.push(json!(["decision", decision_key(decision)]));
-        }
-        if let Some(choice) = params.get("choice").and_then(Value::as_str) {
-            payload.push(json!(["choice", choice]));
-        }
+        payload.extend(decided_key(&origin));
         let payload_hash = crate::claims::hash(&Value::Array(payload).to_string());
         if let Some(client_id) = &client_id
             && let Some(mut earlier) = self.repeated(from, client_id, &payload_hash, now).await?
@@ -1123,7 +1174,8 @@ impl Core {
                     .is_some_and(|p| text(p, "from_ep") == Some(to))
                 && {
                     let parent_id = parent.as_ref().and_then(|p| text(p, "id")).unwrap_or("");
-                    !self.store.all("SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?", &[string(parent_id), string(from)]).await?.is_empty()
+                    (parent.as_ref().is_some_and(|p| Self::asked_human(p, &sender))
+                        || !self.store.all("SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?", &[string(parent_id), string(from)]).await?.is_empty())
                         && self.store.all("SELECT 1 FROM messages WHERE reply_to = ? AND from_ep = ? AND kind = 'reply'", &[string(parent_id), string(from)]).await?.is_empty()
                 };
             if first_reply {
@@ -1163,20 +1215,29 @@ impl Core {
         )
         .to_string();
         let result = crate::store::transaction(self.store.clone(), async {
-            if let Some(parent) = parent.as_ref().filter(|p| {
-                kind == "reply"
-                    && text(p, "decision").is_some()
-                    && text(&sender, "kind") == Some("human")
-                    && Self::is_local_row(&sender)
-            }) {
+            if let Some(parent) = parent
+                .as_ref()
+                .filter(|p| kind == "reply" && text(p, "decision").is_some())
+            {
                 let parent_id = text(parent, "id").unwrap_or("");
-                let answered = self.store.all("UPDATE messages SET answered_at = ? WHERE id = ? AND answered_at IS NULL AND expires_at > ? RETURNING id", &[SqlValue::Int(now), string(parent_id), SqlValue::Int(now)]).await?;
-                if answered.is_empty() {
-                    return Err(if optional_ms(parent, "expires_at") <= now {
-                        RpcError::new(ErrorCode::NotFound, format!("the decision {parent_id} expired"))
-                    } else {
-                        RpcError::invalid_params("this decision is already answered")
-                    });
+                if !pending.is_empty()
+                    || recipients.len() != 1
+                    || text(&recipients[0], "id") != text(parent, "from_ep")
+                {
+                    return Err(RpcError::invalid_params(
+                        "a reply to a decision goes to the decision's sender alone",
+                    ));
+                }
+                if optional_ms(parent, "expires_at") <= now {
+                    return Err(RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("the decision {parent_id} expired"),
+                    ));
+                }
+                if Self::asked_human(parent, &sender)
+                    && self.store.all("UPDATE messages SET answered_at = ? WHERE id = ? AND answered_at IS NULL RETURNING id", &[SqlValue::Int(now), string(parent_id)]).await?.is_empty()
+                {
+                    return Err(RpcError::invalid_params("this decision is already answered"));
                 }
             }
             self.store.all("INSERT INTO messages (id,thread,reply_to,kind,from_ep,to_addr,body,mime,data_class,attachments,hop,created_at,expires_at,sender_tty,require_reply,link_parent,decision,choice) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", &[
@@ -1184,8 +1245,8 @@ impl Core {
                 sender_tty.map_or(SqlValue::Null, SqlValue::Int),
                 if require_reply { SqlValue::Int(1) } else { SqlValue::Null },
                 if origin.link.is_some() { string(address(&sender)) } else { SqlValue::Null },
-                params.get("decision").filter(|d| d.is_object()).map_or(SqlValue::Null, |d| string(d.to_string())),
-                params.get("choice").and_then(Value::as_str).map_or(SqlValue::Null, string),
+                origin.decision.map_or(SqlValue::Null, |d| string(d.to_string())),
+                origin.choice.map_or(SqlValue::Null, string),
             ]).await?;
             if let Some(parent_id) = parent.as_ref().and_then(|p| text(p, "id")) {
                 self.store.all("UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL", &[SqlValue::Int(now), string(parent_id), string(from)]).await?;
@@ -1619,9 +1680,15 @@ impl Core {
 
     /// the first reply to a request this endpoint sent, from one of the request's recipients; reading it counts as receiving
     async fn reply_to(&self, endpoint: &str, request: &str) -> Result<Option<Value>, RpcError> {
-        self.own_request(endpoint, request).await?;
+        let asked = self.own_request(endpoint, request).await?;
         let now = now_ms();
-        let rows = self.store.all("SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND (m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to)) ORDER BY d.seq LIMIT 1", &[string(request), string(endpoint), SqlValue::Int(now)]).await?;
+        // a decision is answered by the human it asked, whatever became of its delivery
+        let rows = if text(&asked, "decision").is_some() {
+            let human = self.human_id().await?.unwrap_or_default();
+            self.store.all("SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND m.from_ep = ? ORDER BY d.seq LIMIT 1", &[string(request), string(endpoint), SqlValue::Int(now), string(human)]).await?
+        } else {
+            self.store.all("SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND (m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to)) ORDER BY d.seq LIMIT 1", &[string(request), string(endpoint), SqlValue::Int(now)]).await?
+        };
         let Some(row) = rows.first() else {
             return Ok(None);
         };
@@ -2051,7 +2118,7 @@ pub(crate) fn decision_body(d: &Value) -> String {
     }
     let mut options = vec!["Options:".to_owned()];
     for o in d["options"].as_array().into_iter().flatten() {
-        let mut line = format!("- {}: {}", s(&o["id"]), s(&o["label"]));
+        let mut line = format!("- [{}] {}", s(&o["id"]), s(&o["label"]));
         if o["recommended"] == true {
             line.push_str(" (recommended)");
         }
@@ -2068,6 +2135,30 @@ pub(crate) fn decision_body(d: &Value) -> String {
     }
     blocks.push("Answer with one option's id, or in your own words.".into());
     blocks.join("\n\n")
+}
+
+/// the idempotency and fingerprint members of a decided send; none for any other, so its key stays as it was
+pub(crate) fn decided_key(origin: &Origin<'_>) -> Vec<Value> {
+    let mut members = Vec::new();
+    if let Some(decision) = origin.decision {
+        members.push(json!(["decision", decision_key(decision)]));
+    }
+    if let Some(choice) = origin.choice {
+        members.push(json!(["choice", choice]));
+    }
+    members
+}
+
+/// whether a string of `value`, keys too, holds U+0000: what an unpaired surrogate escape reads as once the frame is mended
+fn holds_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(holds_nul),
+        Value::Object(members) => members
+            .iter()
+            .any(|(key, member)| key.contains('\0') || holds_nul(member)),
+        _ => false,
+    }
 }
 
 /// a stored decision as idempotency keys and judge fingerprints compare it, in an order no JSON member order changes

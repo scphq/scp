@@ -437,6 +437,12 @@ impl Core {
         id: &str,
         retired: &str,
     ) -> Result<(), RpcError> {
+        self.store
+            .all(
+                "UPDATE messages SET from_ep = ? WHERE from_ep = ? AND decision IS NOT NULL AND answered_at IS NULL AND expires_at > ?",
+                &[opt(Some(id)), opt(Some(retired)), SqlValue::Int(now_ms())],
+            )
+            .await?;
         for column in ["issuer", "under", "used_by"] {
             self.store
                 .all(

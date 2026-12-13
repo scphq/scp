@@ -394,8 +394,8 @@ pub struct Request {
     pub params: Map<String, Value>,
 }
 
-/// a line whose unpaired surrogate escapes, which JSON allows and serde refuses, read as U+0000, so the objectives engine refuses the
-/// string as invalid_params; pairs are kept
+/// a line whose unpaired surrogate escapes, which JSON allows and serde refuses, read as U+0000, so the objectives engine or a send's
+/// decision or choice refuses the string as invalid_params; pairs are kept
 fn mend_surrogates(line: &str) -> Option<String> {
     let hex = |at: usize| {
         line.get(at..at + 6)
@@ -467,7 +467,15 @@ pub fn parse_request(line: &str) -> Result<Request, Value> {
     let parsed = serde_json::from_str::<Value>(line).or_else(|error| {
         mend_surrogates(line)
             .and_then(|mended| serde_json::from_str::<Value>(&mended).ok())
-            .filter(|v| v["method"].as_str().is_some_and(|m| m.starts_with("obj_")))
+            .filter(|v| {
+                v["method"].as_str().is_some_and(|m| {
+                    m.starts_with("obj_")
+                        || (matches!(m, "send" | "ask")
+                            && ["decision", "choice"]
+                                .iter()
+                                .any(|k| v["params"].get(k).is_some()))
+                })
+            })
             .ok_or(error)
     });
     let value: Value = parsed.map_err(|error| unparsable(line, &error))?;

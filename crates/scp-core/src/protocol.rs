@@ -824,6 +824,7 @@ pub struct StopNudge {
     pub unread: bool,
 }
 
+/// Like `via` and `obj`, a decision's `decision` and `choice` (SPEC 7.14) are not typed here: the broker handles them as JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,6 +947,7 @@ pub struct StopWaitResult {
     pub brief: bool,
 }
 
+/// A plain send: one carrying a decision or a choice (SPEC 7.14), which may lack `body`, is handled as JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SendParams {
     pub to: SendTo,
