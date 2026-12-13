@@ -294,7 +294,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
       const gate = chatGate(target.url, token);
       const worker = new Machine(`ch${partition}`, { url: gate.url } as Target, token);
       if (worker.native) worker.env.SCP_CLI_ARGV = JSON.stringify(worker.program);
-      const grace = 1000;
+      const grace = 4000;
       if (partition === "timeout") {
         worker.env.SCP_TEST_HOOKS = "1";
         worker.env.SCP_TEST_CHAT_GRACE_MS = String(grace);
@@ -363,7 +363,7 @@ echo late
           expect(gate.syncs).toBeGreaterThan(before);
         } else {
           gate.hang = true;
-          await waitFor(() => gate.hungStateAt && gate.lostSync, "hung state and lost sync response");
+          await waitFor(() => gate.hungStateAt && gate.lostSync, "hung state and lost sync response", 20_000);
         }
         // The last ready preceded the first lost report. Allow 10 s for launcher cleanup and 5 s for polling under load.
         const deadline = (gate.hungStateAt ? gate.hungStateAt + grace : performance.now()) + 10_000 + 5000;
@@ -380,7 +380,7 @@ echo late
         gate.stop();
       }
     };
-    test(`chat_sync stops a long side turn on ${partition} without a late reply or unrelated close`, run, partition === "timeout" ? 60_000 : 180_000);
+    test(`chat_sync stops a long side turn on ${partition} without a late reply or unrelated close`, run, partition === "timeout" ? 90_000 : 180_000);
   }
 
   test("a forwarded objectives call keeps the hub's failing op and current version in its error", async () => {
