@@ -880,6 +880,12 @@ pub fn session_start(args: &[String], payload: &Value, env: &HashMap<String, Str
     {
         return false;
     }
+    event_of(args, payload) == "sessionstart"
+}
+
+/// the event a hook runs for, as the broker's renderer reads it: the payload's name, else the second positional word; its ASCII
+/// letters, lowercase
+pub fn event_of(args: &[String], payload: &Value) -> String {
     let positional: Vec<_> = args
         .iter()
         .enumerate()
@@ -913,7 +919,17 @@ pub fn session_start(args: &[String], payload: &Value, env: &HashMap<String, Str
         .chars()
         .filter(|c| c.is_ascii_alphabetic())
         .collect::<String>()
-        .eq_ignore_ascii_case("sessionstart")
+        .to_ascii_lowercase()
+}
+
+/// the hook frame of a permission request: its payload never shrunk and `--whole` added to its args, or None when that line would
+/// be over the limit, as then no request is sent (SPEC 8.10)
+pub fn whole_frame(mut params: Value) -> Option<Value> {
+    if let Some(args) = params["args"].as_array_mut() {
+        args.push(json!("--whole"));
+    }
+    let frame = json!({"jsonrpc":"2.0","id":2,"method":"hook","params":params});
+    (encoded_len(&frame) <= LINE_LIMIT).then_some(frame)
 }
 
 fn run_rpc(
@@ -925,6 +941,7 @@ fn run_rpc(
     env: &HashMap<String, String>,
     deadline: &Deadline,
 ) -> io::Result<()> {
+    let raw_len = raw.len();
     let mut payload: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
     if !payload.is_object() {
         payload = json!({});
@@ -962,7 +979,16 @@ fn run_rpc(
     {
         params["cwd"] = json!(cwd);
     }
-    rpc.send(&hook_frame(params))?;
+    let frame = if event_of(args, &params["payload"]) == "permissionrequest" {
+        let complete = (raw_len as u64) < STDIN_CAP;
+        match whole_frame(params).filter(|_| complete) {
+            Some(frame) => frame,
+            None => return Ok(()),
+        }
+    } else {
+        hook_frame(params)
+    };
+    rpc.send(&frame)?;
     let result = rpc.response(2)?;
     if let Some(stderr) = result["stderr"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(io::stderr(), "{}", stderr.lines().next().unwrap_or(""));
@@ -984,7 +1010,90 @@ fn run_rpc(
 
 #[cfg(test)]
 mod tests {
-    use super::DAEMON_ENV;
+    use super::*;
+
+    fn params(payload: Value) -> Value {
+        json!({"args": ["claude", "PermissionRequest"], "payload": payload, "env": {}, "origin": 1, "ends": 2, "ppid": 3, "procs": []})
+    }
+
+    /// a request whose line is `size` bytes, newline included
+    fn sized(size: usize) -> Value {
+        let line = |fill: usize| {
+            let payload = json!({"hook_event_name": "PermissionRequest", "tool_input": {"command": "x".repeat(fill)}});
+            encoded_len(&whole_frame(params(payload)).unwrap_or(json!({}))).max(1)
+        };
+        let fill = size - (line(10) - 10);
+        let payload = json!({"hook_event_name": "PermissionRequest", "tool_input": {"command": "x".repeat(fill)}});
+        params(payload)
+    }
+
+    #[test]
+    fn a_permission_request_goes_whole_or_not_at_all() {
+        let frame = whole_frame(sized(LINE_LIMIT)).unwrap();
+        assert_eq!(encoded_len(&frame), LINE_LIMIT);
+        assert_eq!(
+            frame["params"]["args"],
+            json!(["claude", "PermissionRequest", "--whole"])
+        );
+        assert_eq!(frame["params"]["payload"], sized(LINE_LIMIT)["payload"]);
+        assert!(
+            whole_frame(sized(LINE_LIMIT + 1)).is_none(),
+            "one byte over"
+        );
+        let items: Vec<Value> = (0..65).map(|i| json!(i)).collect();
+        let wide = whole_frame(params(json!({"tool_input": {"edits": items}}))).unwrap();
+        assert_eq!(
+            wide["params"]["payload"]["tool_input"]["edits"]
+                .as_array()
+                .unwrap()
+                .len(),
+            65
+        );
+        let mut deep = params(json!({"tool_input": {}}));
+        deep["procs"] = json!([{"pid": 1, "ppid": 0, "start": null, "args": "y".repeat(LINE_LIMIT), "comm": "z"}]);
+        assert!(
+            whole_frame(deep).is_none(),
+            "the frame, not only the payload, is measured"
+        );
+        let mut big = params(json!({"tool_input": {}}));
+        big["env"] = json!({"HOME": "h".repeat(LINE_LIMIT)});
+        assert!(whole_frame(big).is_none());
+        let shrunk = hook_frame(sized(LINE_LIMIT + 1));
+        assert!(
+            shrunk["params"]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a != "--whole"),
+            "other events still shrink"
+        );
+    }
+
+    #[test]
+    fn the_event_is_read_as_the_renderer_reads_it() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            event_of(
+                &args(&["claude"]),
+                &json!({"hook_event_name": " PermissionRequest "})
+            ),
+            "permissionrequest"
+        );
+        assert_eq!(
+            event_of(
+                &args(&["claude", "--no-inject", "PermissionRequest"]),
+                &json!({})
+            ),
+            "permissionrequest"
+        );
+        assert_eq!(
+            event_of(
+                &args(&["claude", "Stop"]),
+                &json!({"hookEventName": "SessionStart"})
+            ),
+            "sessionstart"
+        );
+    }
 
     #[test]
     fn a_started_broker_keeps_the_native_mode_and_store() {
