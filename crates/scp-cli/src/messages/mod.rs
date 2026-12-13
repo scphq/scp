@@ -6,6 +6,7 @@ mod text;
 use crate::fleet::json::Json;
 use crate::fleet::result_of;
 use crate::open::Opened;
+use crate::spawn::text::random_uuid;
 use crate::term::{note, out};
 use crate::{Call, Done, Fail, Run, Verb, usage};
 use body::{body_text, js_number};
@@ -289,6 +290,7 @@ fn send<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             None => None,
         };
         let mut params = Map::new();
+        params.insert("client_id".into(), Value::from(random_uuid()));
         params.insert("to".into(), Value::from(to.as_str()));
         let body = read_body(words.get(1).map(String::as_str)).await?;
         params.insert("body".into(), Value::from(body));
@@ -351,6 +353,7 @@ fn reply<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
         let message = message.to_value();
         let from = get(&message, "from").and_then(|f| get(f, "address"));
         let mut params = Map::new();
+        params.insert("client_id".into(), Value::from(random_uuid()));
         if let Some(from) = from {
             params.insert("to".into(), from.clone());
         }
@@ -552,8 +555,10 @@ fn ack<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             }
             acked += ack_seqs(opened, &seqs).await?;
         }
+        let lost = opened.client.lost_ack();
         if parsed.on("json") {
-            let mut entries = vec![("acked", Json::from(&number(acked)))];
+            let count = if lost { Value::Null } else { number(acked) };
+            let mut entries = vec![("acked", Json::from(&count))];
             if !resolved.is_empty() {
                 let messages = resolved
                     .iter()
@@ -569,7 +574,11 @@ fn ack<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             }
             out(&Json::object(entries).pretty());
         } else {
-            let mut lines = vec![format!("{} acked", js_num(acked))];
+            let mut lines = vec![if lost {
+                "acked (count unknown after retry)".to_owned()
+            } else {
+                format!("{} acked", js_num(acked))
+            }];
             lines.extend(resolved.iter().map(|(id, short, from)| {
                 format!(
                     "  {} from {} ({})",
