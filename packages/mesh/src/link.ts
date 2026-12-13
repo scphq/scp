@@ -314,6 +314,9 @@ export function startMesh(options: MeshOptions): MeshLink {
     for (const field of SERVER_FIELDS) if (field in inner) throw new RelayError("invalid_params", `${field} is set by the relay, not the sender`)
     delete inner.attachments
     delete inner.wait_s
+    // decisions stay on one broker
+    delete inner.decision
+    delete inner.choice
     const name = link.cert!.machine
     const record = records.get(name)
     const carried = record?.endpoints.some((value) => {
