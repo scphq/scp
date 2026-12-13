@@ -473,7 +473,7 @@ pub fn parse_request(line: &str) -> Result<Request, Value> {
                         || (matches!(m, "send" | "ask")
                             && ["decision", "choice"]
                                 .iter()
-                                .any(|k| v["params"].get(k).is_some()))
+                                .any(|k| v["params"].get(k).is_some_and(|v| !v.is_null())))
                 })
             })
             .ok_or(error)
