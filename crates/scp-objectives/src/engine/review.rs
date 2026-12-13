@@ -381,7 +381,7 @@ mod tests {
         assert!(w.obj.host().serve_reviews());
         assert!(w.obj.sql().snapshots());
         assert_eq!(w.obj.sql().in_write_transaction(), Some(false));
-        w.obj.review_ready.store(true, Ordering::Release);
+        assert!(w.obj.reviews_enabled());
         let peer = w.member("mb_peer");
         let mut create = json!({"slug":"scp", "key":"SCP", "access":"org_write"});
         if required {
@@ -528,6 +528,49 @@ mod tests {
         assert_eq!(w.obj.item_fresh(&item.id).await.unwrap().child_epoch, 0);
         assert_eq!(w.state.lock().unwrap().emitted.len(), emitted);
         assert_eq!(w.journal().await, journal);
+    }
+
+    #[tokio::test]
+    async fn review_ready_latch() {
+        use crate::{LocalObjectivesProvider, ObjectivesProvider, store::SqliteObjStore};
+
+        for (serve, guards, facts, ready) in [
+            (true, true, true, true),
+            (false, true, true, false),
+            (true, false, true, false),
+            (true, true, false, false),
+        ] {
+            let sql = Arc::new(SqliteObjStore::open(":memory:").await.unwrap());
+            let state = Arc::new(Mutex::new(support::State {
+                serve,
+                guards,
+                facts,
+                journal: Some(sql.clone()),
+                ..Default::default()
+            }));
+            let host = Arc::new(support::Host(state.clone()));
+            let provider = LocalObjectivesProvider::new(Objectives::new(sql, host, None));
+            let obj = provider.engine();
+            let advertised = || {
+                provider
+                    .capabilities()
+                    .iter()
+                    .any(|p| p == "objectives.reviews")
+            };
+            assert!(!obj.reviews_enabled());
+            assert!(!advertised());
+            obj.migrate().await.unwrap();
+            assert_eq!(
+                obj.reviews_enabled(),
+                ready,
+                "serve={serve} guards={guards} facts={facts}"
+            );
+            assert_eq!(advertised(), ready);
+
+            state.lock().unwrap().serve = !serve;
+            obj.migrate().await.unwrap();
+            assert_eq!(obj.reviews_enabled(), ready);
+        }
     }
 
     #[tokio::test]

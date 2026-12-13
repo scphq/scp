@@ -29,13 +29,11 @@ use rand::RngCore;
 use scp_core::protocol::{ErrorCode, RelayError};
 pub(crate) use serde_json::{Map, Value, json};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, Once,
     atomic::{AtomicBool, Ordering},
 };
 
 use review::facts::{Scope, lookup_error};
-
-const REVIEW_DISPATCH_READY: bool = false;
 
 pub type Params = Map<String, Value>;
 pub type Res<T> = Result<T, RelayError>;
@@ -354,6 +352,7 @@ pub struct Objectives {
     committing: Mutex<Option<ObjOutbox>>,
     /// how many drains in a row the host refused the queue's head
     refusals: Mutex<u32>,
+    review_init: Once,
     review_ready: AtomicBool,
     review_required: AtomicBool,
     reconciled_revision: Mutex<Option<u64>>,
@@ -776,6 +775,7 @@ impl Objectives {
             draining: tokio::sync::Mutex::new(()),
             committing: Mutex::new(None),
             refusals: Mutex::new(0),
+            review_init: Once::new(),
             review_ready: AtomicBool::new(false),
             review_required: AtomicBool::new(false),
             reconciled_revision: Mutex::new(None),
@@ -802,7 +802,7 @@ impl Objectives {
     pub async fn migrate(&self) -> Res<()> {
         let guards = self.host.sqlite_review_guards();
         schema::migrate_with_guards(self.sql(), guards).await?;
-        if REVIEW_DISPATCH_READY {
+        self.review_init.call_once(|| {
             let ready = self.host.serve_reviews()
                 && self.host.review_host().is_some()
                 && self.sql.snapshots()
@@ -810,7 +810,7 @@ impl Objectives {
                 && self.sql.in_transaction().is_some()
                 && (self.sql.dialect() == Dialect::Postgres || guards);
             self.review_ready.store(ready, Ordering::Release);
-        }
+        });
         Ok(())
     }
 
