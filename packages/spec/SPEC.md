@@ -15,6 +15,7 @@ The Swarm Communication Protocol lets autonomous agents running in heterogeneous
 - **Testing** (Appendix J): a portable suite runs against any implementation.
 - The error code `conflict` (Appendix C), the `obj` envelope field and the `obj` and `obj_chat` notifications (Appendix B) belong to objectives.
 - **Request limits** (section 5.2): a request nests at most 127 deep and holds only finite numbers; anything else is `invalid_params` under the request's `id`, not a parse error.
+- **Operators and permission prompts** (sections 6.13 and 8.11): a local broker that lists `approvals` lets the one connection that started an agent's tree allow once or deny that tree's Claude Code permission prompts. No other connection can.
 
 ---
 
@@ -217,7 +218,7 @@ Validation of a received line, in order:
 Every connection MUST begin with `hello`. Any other method on a connection that has not completed `hello` is refused `unauthorized` ("call hello first"), including unknown methods. A second `hello` is `invalid_params`.
 
 - `params.protocol` MUST equal `scp/1`. A broker MUST refuse any other value with `invalid_params`. There is no version negotiation: a peer that speaks another version is refused.
-- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10). A broker or hub that serves topics lists `topics` (section 20). A broker or hub that serves objectives lists `objectives` (section 21). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
+- The result advertises `capabilities`, the features the server implements. Version 1 defines `inbox.wait` (long-poll inbox), `ask` (send and wait for a reply), `scopes` (rules, caps, `why`) and `groups`, which every broker and hub lists. A local broker also lists `peek` (section 13), `judge` (section 15) and `holds` (hold review, section 15.7), which a hub does not serve. A local broker with a hook handler also lists `hook` (section 8.10), and with it `approvals` when it serves operators and permission prompts (sections 6.13 and 8.11). A broker or hub that serves topics lists `topics` (section 20). A broker or hub that serves objectives lists `objectives` (section 21). A client MUST NOT use a feature the server does not list. The server ignores any capabilities a client sends, except `local_addresses` (section 6.3.1).
 
 Result of every `hello`:
 
@@ -240,6 +241,8 @@ The binding modes and the parameters that select them are specified in section 6
 A connection running `hook` MAY receive `hook_deadline {ends}` notifications, where `ends` is its revised deadline in epoch milliseconds (section 8.10).
 
 A tool surface that a newer one of its harness session superseded (section 6.4 rule 1) receives `superseded {endpoint}`, the address of the endpoint it held, as its last frame before the broker closes it. Its integration MUST then stop for good: it makes no further broker connection and refuses its tools with code `superseded`, saying that a newer server of the session holds the endpoint. It never reconnects or claims again, so the two never take the endpoint from each other in turn.
+
+An operator connection (section 6.13) receives `started {endpoint: {id, address}, approvals}` once a claim presents its start grant, `prompt {prompt}` (a PromptView, Appendix B) when a permission prompt of one of its endpoints opens, and `prompt_end {id, reason}`, `reason` being `answered`, `withdrawn` or `expired`, when one ends (section 8.11). A broker closes an operator connection whose output it cannot keep up with, which withdraws its prompts.
 
 A connection that called `watch` receives `fleet` notifications. For a scoped viewer the broker filters events to endpoints the viewer can see and trims a message's recipient list to those.
 
@@ -412,10 +415,11 @@ The broker merges the pair atomically. The hook endpoint keeps its place in the 
 
 ### 6.6 Binding a connection
 
-`hello` parameters: `claim?`, `resume?`, `session?`, `process?`, `human?`, `tty?`, `transient?`, `join?` (with `transient`, section 6.12), `brief?`, `observe?`, `lineage?`, `self?`, `grant?`, `ticket?`, `harness_session?`, `instance?`, `cwd?`. With `instance` on a claim or a resume (not a hook's), the connection is a tool surface (section 6.4 rule 1): `instance` is the integration process's own id, the same on each of its hellos, at most 128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit (anything else is `invalid_params`), and it declares that the integration honours `superseded` (section 5.4). The broker records with it the claim's harness-instance key and `harness_session`, or for a resume the endpoint's harness-instance key and the hello's `harness_session`; an exact claim, a subagent's and a human hello record none. A hello whose `instance` the broker superseded is refused `superseded`. With `self` or `lineage`, `harness_session` (the caller's harness session id) picks, among several endpoints the nearest placing key holds (the threads one harness instance serves), the one whose hooks reported that id, else the first whose hooks reported none, else none; without one, the first. The broker selects the first mode that applies:
+`hello` parameters: `claim?`, `resume?`, `session?`, `process?`, `human?`, `tty?`, `transient?`, `join?` (with `transient`, section 6.12), `brief?`, `observe?`, `lineage?`, `self?`, `grant?`, `ticket?`, `harness_session?`, `instance?`, `cwd?`, `operator?` (section 6.13). With `instance` on a claim or a resume (not a hook's), the connection is a tool surface (section 6.4 rule 1): `instance` is the integration process's own id, the same on each of its hellos, at most 128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit (anything else is `invalid_params`), and it declares that the integration honours `superseded` (section 5.4). The broker records with it the claim's harness-instance key and `harness_session`, or for a resume the endpoint's harness-instance key and the hello's `harness_session`; an exact claim, a subagent's and a human hello record none. A hello whose `instance` the broker superseded is refused `superseded`. With `self` or `lineage`, `harness_session` (the caller's harness session id) picks, among several endpoints the nearest placing key holds (the threads one harness instance serves), the one whose hooks reported that id, else the first whose hooks reported none, else none; without one, the first. The broker selects the first mode that applies:
 
 | Mode | Trigger | Binding | Auth level |
 | --- | --- | --- | --- |
+| Operator | `operator`, with only `lineage`, `cwd` and `capabilities` (section 6.13) | None. | operator |
 | Hook | `transient` with `claim` (combining with `human`, `observe` or `resume` is `invalid_params`) | Claim processed as a hook; no token. | hook |
 | Observer with wake ticket | `observe` and `ticket` | The endpoint whose broker wake's waker run in flight got that ticket (section 19.2), else `unauthorized`. | self |
 | Observer with grant | `observe` and `grant` | The grant MUST bind to the endpoint `self` places (the spender or a descendant), else `unauthorized`. | self |
@@ -443,6 +447,7 @@ Auth levels and their powers:
 | human, tty | The human at a terminal. | Sees everything, is exempt from scopes, may review judge holds, may grant admins, may lift inherited caps. Its sends are hop 0 and exempt from the daily cap. |
 | human, no tty | The human without a terminal. | Sends as an unverified human (section 10.4); may only narrow; may not set caps, grants, groups or admins (`scope_refused` "no terminal"). |
 | hook | A transient hook connection. | Only `event`, `status`, `whoami`, `inject`, `injected`, `peek_turn`, `stop_wait`, `prompted`, `title_infer`, `subagent_title`, `wake`. Scope methods are `scope_refused`; anything else is `unauthorized`. Never counted as connected. |
+| operator | An operator connection (section 6.13). | Only `grant` (its start grant) and `prompt_answer`. Never counted as connected, never watches, no scope. Anything else is `unauthorized`. |
 | observer | An unbound observer. | Only `list`, `snapshot`, `watch`, `log`, `policy`, `policy_check`, `cloud_status`, `bridge_relink`, `why`, and, when advertised, `hook` and `hook_commit` on a plain observer; scope methods only with a `lineage`. Anything else is `unauthorized` ("this connection only observes"). |
 
 - Lineage-bound connections are brief (they never count as connected).
@@ -490,6 +495,7 @@ A takeover of an existing row by a different harness instance is an incarnation,
 - An incarnation through a grant also drops the row's rules, all caps except those set by the human, its status, title and all deliveries (the dropped count is audited), sets `spawned_at`, and places the row afresh.
 - Groups the earlier holder owned pass to the grant's issuer when that issuer is the human or an ancestor, else to the human.
 - Messages sent by the row before `reset_at` lose their relation (section 7.2) and their reply grant (section 10.4).
+- Every incarnation ends the row's approvals (section 6.13).
 
 ### 6.11 Message short ids
 
@@ -517,6 +523,16 @@ A session can work off the relay and join on demand.
 - **Session markers.** After a join, rename, repair or leave the broker records, per session key (not for subagent sessions), whether the session is joined and its handle, where every integration of the host can read it without a broker round trip (on Unix, Appendix E.6). An integration reads it before claiming: a session that left, or that never joined in manual mode, makes no claim and no broker round trip, and a renamed session claims its own handle, over any handle the integration would otherwise claim, so its claims never rename it back or fork a row of the old handle. The endpoint rows stay the source of truth.
 
 ---
+
+### 6.13 Operators
+
+An operator is the client that starts an agent and alone answers the harness permission prompts of that agent and of the agents it starts (section 8.11). The reference operator is `swarm meta --start claude`. A broker that serves operators lists `approvals` (section 5.3). A client MUST NOT send `operator` to a broker that did not list it, and a broker that serves none refuses it with `invalid_params`.
+
+- **Connection.** `hello {operator: true, lineage?, cwd?}`, whose `capabilities` MUST include `local_addresses` so that no tool input it is shown is rewritten (section 6.3.1); any other parameter or value is `invalid_params`. A `lineage` that lands on an agent is `unauthorized`: an agent's shell is never an operator. The connection binds no endpoint and may call only `grant` and `prompt_answer`. Its client MUST open it close-on-exec, so no process the client starts holds it.
+- **Start grant.** `grant {name, ttl_s?}` on an operator connection, with no other parameter (`ttl_s` 1 to 600, default 600), mints a `krt_` grant for `name` stored as issued by and under the human endpoint, which no other grant can be (section 9.1). It places the claim it names as a root with no caps, and only a claim no lineage places: under lineage it is ignored. It is spent like any other grant.
+- **Members.** For each operator connection the broker keeps, in memory only, the start grants it minted that no claim presented yet and the set of endpoints that belong to it. An endpoint joins a set only as its row is created: by the first claim to present that operator's start grant, when the grant placed it, or with a grant issued by an endpoint already in the set. The first claim to present a start grant spends it for membership whether it joins or not, and the operator connection hears `started` naming the endpoint the claim bound, with `approvals` true only when it joined. Nothing else adds to a set: no lineage placement, subagent claim, link, adopt or join under.
+- **Leaving.** An endpoint leaves every set, and its open prompts are withdrawn, at an incarnation (section 6.10), a takeover by rename, background hand-off or relink (section 6.12), a session repair (section 6.4.1), a hook of another harness instance taking it over (section 6.6), and any later claim of it but a resume or a wake ticket's, one that presents its spent grant again included.
+- **End.** When the operator connection closes, or the broker stops, its set and its start grants are dropped and its prompts are withdrawn: approvals end for that tree. No other connection, a later one of the same client included, takes its place.
 
 ## 7. Messages
 
@@ -921,6 +937,8 @@ Malformed params are `invalid_params`. The broker derives the harness pid, keys 
 
 The result is `{stdout?: string, stderr?: string, exit: 0, commit?: string}`. The client writes non-empty stdout followed by a newline, and stderr as at most one line followed by a newline. Only after the entire stdout write succeeds and before the deadline may it send `hook_commit {commit}`. The result of `hook_commit` is `{}`, after bounded confirmation work completes. Unknown, expired or other-connection tokens return `{}`. Closing the connection or passing the deadline before commit counts as not printed: messages MUST NOT be confirmed. Exit status is always 0; an agy client printing nothing emits `{}` and a newline.
 
+A client MAY append `--whole` to `args` to state that `payload` is the harness's payload unchanged, and MUST NOT append it to a payload it shrank. A client relaying a permission request (section 8.11) never shrinks it: when its request line with `--whole` would exceed 245760 bytes, or the client could not read all of stdin, it makes no `hook` call and prints nothing.
+
 Payload shrink is deterministic. Measure the UTF-8 byte length of the encoded request line, including its newline. At most 245760 bytes is sent unchanged. Otherwise try cuts of 8192, 1024, then 128 Unicode code points: recursively cut every longer string value (keys unchanged), and every array to its first 64 elements. Each candidate starts from the original payload. Send the first fitting candidate. If none fits, retain only top-level numbers, booleans, null and strings of at most 128 code points.
 
 HOOK_ENV is the JSON array in `schema/broker/hook-env.json`:
@@ -929,13 +947,24 @@ HOOK_ENV is the JSON array in `schema/broker/hook-env.json`:
 ["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_BG_SOURCE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_IS_COWORK", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_KIND", "CLAUDE_CODE_WORKSPACE_HOST_PATHS", "CLAUDE_CONFIG_DIR", "CLAUDE_PID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "GROK_HOOK_EVENT", "GROK_SESSION_ID", "HOME", "MUSE_SESSION_ID", "OPENCODE", "OPENCODE_PID", "PATH", "PWD", "SCP_AGY_CONVERSATION_FILE", "SCP_CODEX_THREAD", "SCP_DIR", "SCP_GRANT", "SCP_HARNESS", "SCP_HARNESS_DETECT", "SCP_HARNESS_PID", "SCP_HOOK_DEADLINE_MS", "SCP_HOOK_ORIGIN", "SCP_LABELS", "SCP_NAME", "SCP_PARENT", "SCP_PUSH_WAIT", "SCP_SESSION", "SCP_SHIM_BINDING", "SCP_TLDR_EVERY", "SCP_TRANSPORT", "SCP_UNDER", "SCP_WAKE", "XDG_CONFIG_HOME", "XDG_STATE_HOME"]
 ```
 
-This RPC grants nothing beyond a transient hook claim with the same derived data (sections 6.6 and 17.2). The outer observer remains unbound. Paths supplied by the client may be read only as regular files owned by the broker's uid. Writes MUST stay inside the broker's own state or configuration directories.
+This RPC grants nothing beyond a transient hook claim with the same derived data (sections 6.6 and 17.2), except a permission prompt (section 8.11), whose call claims nothing and gives its caller only the printed answer. The outer observer remains unbound. Paths supplied by the client may be read only as regular files owned by the broker's uid. Writes MUST stay inside the broker's own state or configuration directories.
+
+### 8.11 Permission prompts
+
+A broker that lists `approvals` relays a Claude Code `PermissionRequest` hook to the operator of the agent that raised it (section 6.13), and the operator's answer back. A prompt is a live object in broker memory for one `hook` call, never a message: it is not stored, judged, credential-scanned, forwarded, or audited with its input.
+
+- **Opening.** The broker's hook handler opens a prompt only for a call with `--whole` (section 8.10) from Claude Code's own hook (harness `claude-code`) of a main session (no `agent_id`), whose payload has a `tool_name` of 1 to 256 characters other than `AskUserQuestion`, `ExitPlanMode` and `Monitor`, a `tool_input` object of at most 65536 encoded bytes whose numbers are all integers within plus or minus 2^53 - 1, and a `permission_mode` other than `dontAsk`. From the call's process table and payload it derives the harness-instance key and harness session id (Appendix E) and looks them up, read only: the one endpoint that a live tool surface (section 6.4 rule 1) holds with that key and session, a member of a connected operator. The call claims, resumes and replaces nothing. At most 4 prompts are open per endpoint, 32 per operator and 64 per broker. Otherwise the hook prints nothing.
+- **Deadline.** A prompt ends at the earlier of the call's `origin` and the broker's clock, plus 570 seconds. The broker moves the call's deadline past it (`hook_deadline`) before it waits.
+- **Shown.** The operator connection receives `prompt {prompt: PromptView}`: `id` (`prm_` and 16 hex digits), `endpoint {id, address}`, `created_at`, `ends_at`, `tool_name`, `tool_input`, and the payload's `cwd` and `permission_mode` when they are strings. A client MUST show all of `tool_input`, escaped so that nothing in it hides or reorders what is shown, before it lets the human allow it, and MUST tie an allow to the prompt id shown.
+- **Answer.** `prompt_answer {id, choice}`, `choice` being `allow` or `deny`, is accepted only on the operator connection that holds the prompt: on any other connection it is `unauthorized`, and an id that connection does not hold is `not_found`. Under one lock the broker settles a prompt once, for that operator, while the call runs, before the deadline by its own clock and while the endpoint is still a member; otherwise the prompt is withdrawn and the answer is `not_found`. The operator hears `prompt_end`: `answered`, `withdrawn` (the call ended, the endpoint left the set, or the answer came when it could no longer count) or `expired`.
+- **Output.** For an allow the hook prints exactly `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`, for a deny `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}`, and otherwise nothing, which leaves the decision to the harness's own dialog. It never prints `updatedInput`, `updatedPermissions` or any text of the answer: an allow is for that one call.
+- A broker that does not list `approvals` never escalates a permission request.
 
 ## 9. Spawn and supervision
 
 ### 9.1 Grants
 
-`grant` mints a single-use bearer token that places a new endpoint. An observer session that names a lineage but binds no endpoint only reads, and issues none: its `grant` is `unauthorized`.
+`grant` mints a single-use bearer token that places a new endpoint. An observer session that names a lineage but binds no endpoint only reads, and issues none: its `grant` is `unauthorized`. An operator connection mints only its start grant (section 6.13), the one grant stored under the human.
 
 | Parameter | Meaning |
 | --- | --- |
@@ -1647,6 +1676,8 @@ SCP assumes models can be manipulated by content they read, agents can be compro
 
 The broker's local transport is reachable only by the local user (on Unix: directory 0700, socket 0600 and ownership checks, Appendix E). The broker does not verify peer credentials: harness-instance keys, lineage, `self` attestations and the human's terminal flag are asserted by the client. Any process of the user can therefore act as any endpoint or as the human at a terminal. Scopes, the steer key and the stop holds organise cooperating agents; they are not a sandbox against the user's own processes.
 
+Permission prompts (section 8.11) are the exception for what they decide: an allow counts only on the operator connection that started the agent's tree, one live socket its client opened close-on-exec, so no other connection, and no process the operator started, can allow a prompt. Which endpoints belong to an operator still rests on grants and placement, which are client-asserted: a process that runs code of its own choosing, or starts a harness with an environment or arguments of its choosing, can put an endpoint in an operator's tree (for example by redeeming the start grant, which the session it starts keeps in a file, before that session does) and so show prompts in that operator's view, though it cannot answer one. The guarantee holds against agents that cannot do that without their user's approval: `swarm meta --start claude` allows its orchestrator only the 13 relay messaging tools of the headless worker preset and leaves every other tool to approval. Allowing a tool that starts a process, such as a shell command, `relay_spawn`, `swarm spawn`, a harness launcher, `swarm daemon` or an interpreter, removes the guarantee for that agent and the agents it starts.
+
 ### 17.3 Prompt injection
 
 - Bodies are untrusted data. The framing (section 7.9) states so at every injection, escapes markup so a body cannot close or forge a block, and strips invisible and bidirectional characters.
@@ -1708,6 +1739,7 @@ A conforming broker:
 - [ ] Never writes message bodies to the audit log.
 - [ ] Where it lists `topics`: implements local topics, their access, subscriptions, cursors, retention and caps, and publishes with per-subscriber refusals (section 20), and routes global topics to its hub (section 20.8).
 - [ ] Where it lists `objectives`: implements local spaces, items, records, roles, filters, rollups, cycles, events, notifications and grant objectives (section 21), and forwards org calls to its hub (section 21.9).
+- [ ] Where it lists `approvals`: implements operators and permission prompts as sections 6.13 and 8.11 say, adds an endpoint to an operator's set only as its row is created, and accepts an answer only on the prompt's operator connection.
 
 ### 18.2 Hub
 
@@ -1743,6 +1775,7 @@ A conforming integration:
 - [ ] Never fails its host, surfaces errors to it, or blocks it beyond a bounded deadline (section 8.2).
 - [ ] Derives harness-instance keys, session keys and attestations as the host's binding fixes them (Appendix E on Unix), so that its keys are byte-identical to every other integration's on the host.
 - [ ] Keeps the steer note and the `relation` and `key` attributes intact.
+- [ ] Relays a permission request only unshrunk, with `--whole`, and prints the harness's allow or deny only as section 8.11 says.
 
 An integration with push capability additionally:
 
@@ -2497,6 +2530,7 @@ The results of `cloud_status` and `bridge_relink`, and the `file` members of the
 | `hook` | section 8.10 | `{stdout?, stderr?, exit: 0, commit?}` | `invalid_params`, `unauthorized` | plain obs, when advertised |
 | `hook_commit` | `commit` | `{}` | `invalid_params`, `unauthorized` | plain obs, same connection |
 | `hello` | section 6.6; `join` with `transient` (section 6.12) | section 5.3 | `invalid_params`, `too_large`, `unauthorized`, `secret_refused`, `not_found`, `scope_refused`, `superseded` | any, once |
+| `prompt_answer` | `id`, `choice` (`allow` or `deny`) | `{}` | `invalid_params`, `not_found`, `unauthorized` | operator (section 8.11) |
 | `whoami` | | EndpointView, plus `peek` and `peeked_by`, and `link_pending {under, code, message}` while a claim's link under a parent is refused (section 6.4 rule 7) (not for hooks) | | ep, hook |
 | `send` | SendParams | SendResult | section 7.3 | ep |
 | `ask` | SendParams, `wait_s` | AskResult merged with SendResult | as `send` | ep |
@@ -2537,7 +2571,7 @@ The results of `cloud_status` and `bridge_relink`, and the `file` members of the
 | `rules_set` | `endpoint?`, `in?`, `out?`, `scope?`, `allow?` | ScopeView | `invalid_params`, `scope_refused`, `not_found` | ep, lineage obs |
 | `rules_widen` | `endpoint`, `in?`, `out?` | ScopeChange | as `rules_set` | ep, lineage obs |
 | `rules_lift` | `endpoint`, `cap` | ScopeView | as `rules_set` | ep, lineage obs |
-| `grant` | section 9.1 | `{token, steer?}`, plus any binding fields (section 9.1) | `invalid_params`, `not_found`, `scope_refused`, `secret_refused` | ep, lineage obs |
+| `grant` | section 9.1; an operator's `name`, `ttl_s?` (section 6.13) | `{token, steer?}`, plus any binding fields (section 9.1) | `invalid_params`, `not_found`, `scope_refused`, `secret_refused` | ep, lineage obs, operator |
 | `group` | `action` (`create`, `add`, `remove`, `rules`, `ls`, `show`, `drop`, `pin`, `unpin`), `name?`, `endpoint?`, `in?`, `out?`, `rules?` | per action | `invalid_params`, `not_found`, `scope_refused` | ep, lineage obs |
 | `admin` | `action` (`grant`, `revoke`, `ls`), `subject?`, `tree?` or `group?` | per action | `invalid_params`, `not_found`, `scope_refused` | tty (`ls`: ep) |
 | `peers` | `all?`, `historic?` | `{peers}` | | ep, lineage obs |
@@ -2596,6 +2630,8 @@ Hub methods: client `hello`, `whoami`, `send`, `ask`, `ask_wait`, `inbox`, `ack`
 ```
 
 A server sends a `fleet` notification as `Notification`. A server that lists `objectives` also sends `ObjNotification` and `ObjChatNotification` (section 21.7) to connections that called `obj_watch`. The Envelope's optional `obj` field is `{space, item, seq, type, chat?}` (sections 21.7 and 21.10).
+
+A broker that lists `approvals` sends its operator connections `started`, `prompt` and `prompt_end` (sections 5.4, 6.13 and 8.11). Their frames and PromptView are in `schema/broker/frames.schema.json` and `schema/broker/types.schema.json`.
 
 **Envelope.**
 
@@ -2702,6 +2738,8 @@ A server sends a `fleet` notification as `Notification`. A server that lists `ob
 | `endpointRetireMax` | 1000 | `historicAfterS` | 3600 |
 
 **Other local values.** Line 256 KiB; partial line 30 s; 32 concurrent requests per connection; 4 MiB output buffer (the last three are defaults an embedding MAY change at broker start); title 64 characters; labels 16; `client_id` 128 characters; mime 64 characters; selectors per list 64; message short id 6 characters, suffix references at least 4.
+
+**Permission prompts** (sections 6.13 and 8.11). 4 open per endpoint, 32 per operator, 64 per broker; `tool_input` at most 65536 bytes encoded; a prompt ends 570 s after its hook started; a start grant lives at most 600 s. These are fixed, not `LIMITS` keys.
 
 **Topics** (section 20). A broker or hub that lists `topics` reports these in `limits` too, each configurable: `topicPerMinute` null (off), `topicSubscribers` 1000 per topic, `topicsMax` 256 per broker or account, `topicRetainMax` 100.
 
