@@ -476,7 +476,7 @@ impl Core {
         moved: &[i64],
     ) -> Result<(), RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
-        self.state.unmember(&[id]);
+        self.state.retire(&[id], "incarnation");
         let now = now_ms();
         let groups: Vec<Value> = self
             .store

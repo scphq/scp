@@ -154,7 +154,10 @@ impl Core {
             return self.hello(conn, params).await;
         }
         let connection = self.admit_call(conn, method).await?;
-        self.route_call(conn, method, params, connection).await
+        let result = self.route_call(conn, method, params, connection).await;
+        // a takeover a method's own transaction did not settle ends its approvals, failing safe
+        self.state.settle(true);
+        result
     }
 
     /// checks that the connection may call `method` and notes the caller's endpoint as seen
@@ -167,14 +170,7 @@ impl Core {
         if !connection.bound() {
             return Err(RpcError::new(ErrorCode::Unauthorized, "call hello first"));
         }
-        let operator = connection.mode == Mode::Operator;
-        if operator && !matches!(method, "grant" | "prompt_answer") {
-            return Err(RpcError::new(
-                ErrorCode::Unauthorized,
-                "an operator connection only starts agents and answers their permission prompts",
-            ));
-        }
-        if !operator && method == "prompt_answer" {
+        if connection.mode != Mode::Operator && method == "prompt_answer" {
             return Err(RpcError::new(
                 ErrorCode::Unauthorized,
                 "only the operator that started an agent answers its permission prompts",
@@ -439,6 +435,12 @@ impl Core {
         if params.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
             return Err(RpcError::invalid_params("this broker speaks scp/1"));
         }
+        if params
+            .get("resume")
+            .is_some_and(|resume| !resume.is_string())
+        {
+            return Err(RpcError::invalid_params("resume is a token"));
+        }
         if params.contains_key("operator") {
             return self.operator_hello(conn, params).await;
         }
@@ -616,6 +618,19 @@ impl Core {
         params: Map<String, Value>,
     ) -> Result<Value, RpcError> {
         took(&method);
+        // before any dispatch of its own, objectives' included: an operator connection only grants and answers
+        if !matches!(method.as_str(), "hello" | "grant" | "prompt_answer")
+            && guard
+                .state
+                .connections
+                .get(&conn)
+                .is_some_and(|c| c.mode == Mode::Operator)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "an operator connection only starts agents and answers their permission prompts",
+            ));
+        }
         if OFF_CORE_METHODS.contains(&method.as_str()) {
             return Self::read_off_core(shared, guard, conn, &method, &params).await;
         }

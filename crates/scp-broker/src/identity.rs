@@ -72,7 +72,7 @@ impl Core {
                 "only a local agent endpoint can be renamed",
             ));
         }
-        crate::store::transaction(
+        let renamed = crate::store::transaction(
             self.store.clone(),
             self.rename_row(
                 &target,
@@ -81,7 +81,9 @@ impl Core {
                 params.get("take_over") == Some(&Value::Bool(true)),
             ),
         )
-        .await?;
+        .await;
+        self.state.settle(renamed.is_ok());
+        renamed?;
         self.view(
             &self
                 .must_endpoint(text(&target, "id").unwrap_or(""))
@@ -366,13 +368,13 @@ impl Core {
     pub async fn take_over(&self, row: &Row, held: &Row, by: &str) -> Result<String, RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
         let retired = text(held, "id").ok_or_else(RpcError::internal)?;
-        self.state.unmember(&[id, retired]);
         if self.ancestors(row).await?.iter().any(|v| v == retired) {
             return Err(RpcError::new(
                 ErrorCode::ScopeRefused,
                 "an endpoint cannot take over its own ancestor",
             ));
         }
+        self.state.retire(&[id, retired], "takeover");
         if text(row, "parent_ep").is_none() && text(row, "parent_addr").is_none() {
             let parent = match text(held, "parent_ep") {
                 Some(parent) => self.by_id(parent).await?,
@@ -1021,10 +1023,11 @@ impl Core {
             if params.get("dry_run") != Some(&Value::Bool(true))
                 && (!live || params.get("live") == Some(&Value::Bool(true)))
             {
-                if let Err(error) =
+                let retaken =
                     crate::store::transaction(self.store.clone(), self.retake(&row, &held, true))
-                        .await
-                {
+                        .await;
+                self.state.settle(retaken.is_ok());
+                if let Err(error) = retaken {
                     let Some(data) = error.data else {
                         return Err(error);
                     };

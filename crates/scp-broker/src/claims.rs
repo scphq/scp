@@ -159,6 +159,8 @@ struct Claimed {
     created: bool,
     /// the grant that placed the endpoint this claim created
     placed: Option<Row>,
+    /// the claim took its row back with the row's resume token or a wake ticket
+    kept: bool,
     subagent: bool,
     superseded: bool,
     /// the claim joined, rehomed or handed off its session, whose marker then follows the row once the claim commits
@@ -432,18 +434,25 @@ impl Core {
         let handle = exclude
             .and_then(|r| text(r, "handle"))
             .unwrap_or(&scope.handle);
-        // only an operator mints a grant under the human (SPEC 6.13): it places a root, and only a claim no lineage places
+        // only an operator mints a grant under the human (SPEC 6.13): while its operator is connected and no claim presented it, it
+        // places a root, and only a claim no lineage places; otherwise it places nothing
         if under.as_ref().and_then(|r| text(r, "kind")) == Some("human")
             && text(&grant, "issuer") == text(&grant, "under")
         {
-            if integer(&grant, "expires_at").unwrap_or(0) <= now_ms()
+            let live =
+                text(&grant, "token_hash").is_some_and(|h| self.state.approvals().outstanding(h));
+            if !live
+                || integer(&grant, "expires_at").unwrap_or(0) <= now_ms()
                 || integer(&grant, "revoked_at").is_some()
+                || text(&grant, "used_by").is_some()
                 || lineage.is_some()
             {
-                return Ok(stale("grant invalid", lineage));
-            }
-            if text(&grant, "used_by").is_some() {
-                return Ok(stale("grant used", lineage));
+                return Ok(Placement {
+                    parent: lineage,
+                    grant: None,
+                    refused: None,
+                    ignored: Some("grant invalid"),
+                });
             }
             if text(&grant, "name").is_some_and(|name| name != handle) {
                 return Ok(refused("grant for another name", lineage));
@@ -1568,6 +1577,7 @@ impl Core {
             retired,
             created,
             placed,
+            kept: ticketed.is_some(),
             subagent: scope.subagent.is_some(),
             superseded,
         })
@@ -2414,8 +2424,12 @@ pub async fn hello_claim(
     })
     .await
     {
-        Ok(claimed) => claimed,
+        Ok(claimed) => {
+            core.state.settle(true);
+            claimed
+        }
         Err(error) => {
+            core.state.settle(false);
             core.state.addresses = addresses;
             if let Some((endpoint, detail)) = core.state.deferred.take() {
                 core.audit("scope_refused", endpoint.as_deref(), None, detail)
@@ -2446,18 +2460,20 @@ pub async fn hello_claim(
         Mode::Agent
     };
     core.state.bind(conn, Some(id.clone()), mode);
-    if !transient {
-        let claim = params.get("claim");
-        let presented = claim
-            .and_then(|c| c.get("grant"))
-            .and_then(Value::as_str)
-            .map(hash);
-        let keeps =
-            params.contains_key("resume") || claim.is_some_and(|c| c.get("ticket").is_some());
-        let created_by = claimed.placed.as_ref().filter(|_| !repaired);
-        core.state
-            .claimed(&id, &address(&row), created_by, presented.as_deref(), keeps);
-    }
+    let presented = params
+        .get("claim")
+        .and_then(|c| c.get("grant"))
+        .and_then(Value::as_str)
+        .map(hash);
+    // a hook's claim never adds to a set nor takes one away, but presenting a start grant spends it
+    let created_by = claimed.placed.as_ref().filter(|_| !repaired && !transient);
+    core.state.claimed(
+        &id,
+        &address(&row),
+        created_by,
+        presented.as_deref(),
+        claimed.kept || transient,
+    );
     if let Some(instance) = instance.and_then(Value::as_str)
         && text(&row, "kind") == Some("agent")
     {
@@ -2692,6 +2708,7 @@ async fn hello_transaction(
                 retired: None,
                 created: false,
                 placed: None,
+                kept: true,
                 subagent: false,
                 superseded: false,
                 membership: false,
@@ -2707,6 +2724,7 @@ async fn hello_transaction(
                 retired: None,
                 created: false,
                 placed: None,
+                kept: false,
                 subagent: false,
                 superseded: false,
                 membership: false,

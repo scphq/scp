@@ -1253,6 +1253,12 @@ async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_
         case(request(json!({})), &whole, None).run().await.reply,
         None
     );
+    let mcp = case(
+        request(json!({"tool_name": "mcp__github__merge"})),
+        &whole,
+        Some(true),
+    );
+    assert!(mcp.run().await.reply.is_some(), "an MCP tool is known");
     let big = "x".repeat(65_536);
     for (payload, words) in [
         (request(json!({})), &["claude", "PermissionRequest"][..]),
@@ -1264,6 +1270,11 @@ async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_
         (request(json!({"tool_name": "AskUserQuestion"})), &whole),
         (request(json!({"tool_name": "ExitPlanMode"})), &whole),
         (request(json!({"tool_name": "Monitor"})), &whole),
+        (request(json!({"tool_name": "Frobnicate"})), &whole),
+        (request(json!({"tool_name": "mcp__"})), &whole),
+        (request(json!({"agent_id": null})), &whole),
+        (request(json!({"session_id": null})), &whole),
+        (request(json!({"session_id": "-bad"})), &whole),
         (request(json!({"tool_name": "x".repeat(257)})), &whole),
         (request(json!({"tool_input": "rm -rf build"})), &whole),
         (request(json!({"tool_input": {"ratio": 0.5}})), &whole),

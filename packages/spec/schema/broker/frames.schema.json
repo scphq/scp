@@ -99,6 +99,9 @@
         },
         {
           "$ref": "#/$defs/PromptEndNotification"
+        },
+        {
+          "$ref": "#/$defs/MemberEndNotification"
         }
       ]
     },
@@ -469,6 +472,61 @@
           },
           "required": [
             "id",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "MemberEndNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "member_end"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "address": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "address"
+              ],
+              "additionalProperties": false
+            },
+            "reason": {
+              "enum": [
+                "reclaim",
+                "takeover",
+                "incarnation",
+                "repair",
+                "process"
+              ]
+            }
+          },
+          "required": [
+            "endpoint",
             "reason"
           ],
           "additionalProperties": false

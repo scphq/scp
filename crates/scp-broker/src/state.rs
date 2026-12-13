@@ -318,7 +318,7 @@ impl State {
                 count += 1;
             }
         }
-        self.unmember(&[old, id]);
+        self.unmember(&[old, id], "repair");
         let prefix = format!("{old} ");
         for (key, _) in &mut self.subagent_titles {
             if let Some(sub) = key.strip_prefix(&prefix) {

@@ -385,6 +385,22 @@ fn has(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+/// the Claude Code tools whose permission request the dock shows as one operation to run once; any other but an MCP tool's stays in
+/// Claude Code's own dialog
+const KNOWN_TOOLS: [&str; 11] = [
+    "Bash",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+];
+
 /// whether every number in `value` is an integer within ±(2^53 - 1), which every JSON reader reads the same
 fn exact_numbers(value: &Value) -> bool {
     const MAX_SAFE: u64 = 9_007_199_254_740_991;
@@ -413,7 +429,10 @@ pub async fn permission_hook(
         .get("tool_name")
         .and_then(Value::as_str)
         .filter(|t| (1..=256).contains(&t.chars().count()))
-        .filter(|t| !matches!(*t, "AskUserQuestion" | "ExitPlanMode" | "Monitor"))?;
+        .filter(|t| !matches!(*t, "AskUserQuestion" | "ExitPlanMode" | "Monitor"))
+        .filter(|t| {
+            KNOWN_TOOLS.contains(t) || t.strip_prefix("mcp__").is_some_and(|rest| !rest.is_empty())
+        })?;
     let input = payload.get("tool_input").filter(|input| {
         input.is_object()
             && exact_numbers(input)
@@ -423,7 +442,8 @@ pub async fn permission_hook(
     if !has(&hook.args, WHOLE)
         || harness != "claude-code"
         || env.get("SCP_TRANSPORT").map(String::as_str) == Some("cloud")
-        || field(payload, &["agent_id", "agentId"]).is_some()
+        || payload.contains_key("agent_id")
+        || payload.contains_key("agentId")
         || text_of("permission_mode") == Some("dontAsk")
     {
         return None;
@@ -439,7 +459,10 @@ pub async fn permission_hook(
         return None;
     }
     let process = claim.get("process").and_then(Value::as_str)?;
-    let session = claim.get("harness_session").and_then(Value::as_str)?;
+    let session = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| crate::claims::harness_session(s))?;
     let mut fields = Json::new();
     fields.insert("tool_name".into(), json!(tool));
     fields.insert("tool_input".into(), input.clone());

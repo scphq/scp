@@ -26,6 +26,8 @@ pub const GRANT_TTL_S: i64 = 600;
 pub struct Approvals {
     operators: HashMap<ConnectionId, Operator>,
     prompts: HashMap<String, Prompt>,
+    /// the endpoints a takeover or an incarnation still being decided would take out of their sets, with why
+    retiring: Vec<(String, &'static str)>,
 }
 
 #[derive(Default)]
@@ -66,6 +68,11 @@ impl Approvals {
         self.operators.remove(&conn);
         self.prompts.retain(|_, p| p.operator != conn);
     }
+
+    /// whether `hash` is a start grant a connected operator minted that no claim presented yet
+    pub fn outstanding(&self, hash: &str) -> bool {
+        self.operators.values().any(|o| o.grants.contains(hash))
+    }
 }
 
 fn frame(method: &str, params: Value) -> Value {
@@ -90,54 +97,74 @@ impl State {
         self.approvals().operators.insert(conn, Operator::default());
     }
 
-    /// a committed claim on `endpoint`: the first claim to present an operator's start grant spends it, joining the operator's set
-    /// only when it created the endpoint with that grant; an endpoint created with a member's grant joins the member's set; any other
-    /// claim of a member's endpoint, but a wake ticket's or a resume, ends its approvals
+    /// a committed claim on `endpoint`, `kept` when the claim was a resume with the endpoint's token or a wake ticket's. The first
+    /// claim to present an operator's start grant spends it, joining the operator's set only when it created the endpoint with that
+    /// grant; an endpoint created with a member's grant joins the member's set. Any other claim of a member's endpoint, but a kept
+    /// one that presents no start grant, ends its approvals first
     pub fn claimed(
         &self,
         endpoint: &str,
         address: &str,
         created_by: Option<&Row>,
         presented: Option<&str>,
-        keeps: bool,
+        kept: bool,
     ) {
-        let mut approvals = self.approvals();
         let starter = presented.and_then(|hash| {
-            approvals
+            self.approvals()
                 .operators
                 .iter_mut()
                 .find_map(|(conn, o)| o.grants.remove(hash).then_some(*conn))
         });
+        let leaves = created_by.is_none() && (!kept || starter.is_some());
+        if leaves && self.approvals().member_of(endpoint).is_some() {
+            self.unmember(&[endpoint], "reclaim");
+        }
         let by = created_by.and_then(|g| text(g, "token_hash"));
         if let Some(conn) = starter {
             let member = by.is_some() && by == presented;
-            if member && let Some(operator) = approvals.operators.get_mut(&conn) {
+            if member && let Some(operator) = self.approvals().operators.get_mut(&conn) {
                 operator.members.insert(endpoint.to_owned());
             }
-            drop(approvals);
             let view =
                 json!({"endpoint": {"id": endpoint, "address": address}, "approvals": member});
             return self.tell(conn, "started", view);
         }
+        let mut approvals = self.approvals();
         if let Some(issuer) = created_by.and_then(|g| text(g, "issuer"))
             && let Some(conn) = approvals.member_of(issuer)
             && let Some(operator) = approvals.operators.get_mut(&conn)
         {
             operator.members.insert(endpoint.to_owned());
-            return;
-        }
-        if created_by.is_none() && !keeps && approvals.member_of(endpoint).is_some() {
-            drop(approvals);
-            self.unmember(&[endpoint]);
         }
     }
 
-    /// `ids` leave every operator's set and their prompts are withdrawn
-    pub fn unmember(&self, ids: &[&str]) {
+    /// `ids` leave their sets once the takeover or incarnation that retires them commits (`settle`)
+    pub fn retire(&self, ids: &[&str], why: &'static str) {
         let mut approvals = self.approvals();
-        for operator in approvals.operators.values_mut() {
+        approvals
+            .retiring
+            .extend(ids.iter().map(|id| ((*id).to_owned(), why)));
+    }
+
+    /// what `retire` held: taken out of their sets when the change `committed`, else kept
+    pub fn settle(&self, committed: bool) {
+        let retiring = std::mem::take(&mut self.approvals().retiring);
+        if committed {
+            for (id, why) in retiring {
+                self.unmember(&[id.as_str()], why);
+            }
+        }
+    }
+
+    /// `ids` leave every operator's set, their operators hear it with `why`, and their prompts are withdrawn
+    pub fn unmember(&self, ids: &[&str], why: &str) {
+        let mut approvals = self.approvals();
+        let mut left = Vec::new();
+        for (conn, operator) in approvals.operators.iter_mut() {
             for id in ids {
-                operator.members.remove(*id);
+                if operator.members.remove(*id) {
+                    left.push((*conn, (*id).to_owned()));
+                }
             }
         }
         let gone: Vec<String> = approvals
@@ -153,6 +180,14 @@ impl State {
         drop(approvals);
         for (conn, id) in ended {
             self.tell(conn, "prompt_end", json!({"id": id, "reason": "withdrawn"}));
+        }
+        for (conn, id) in left {
+            let endpoint = json!({"id": id, "address": self.addresses.get(&id)});
+            self.tell(
+                conn,
+                "member_end",
+                json!({"endpoint": endpoint, "reason": why}),
+            );
         }
     }
 
@@ -517,6 +552,57 @@ mod tests {
     }
 
     #[test]
+    fn another_operators_start_grant_on_a_member_takes_it_out_first() {
+        let mut f = fixture();
+        let (_, waiting) = f.state.open_prompt(ask("s1")).unwrap();
+        let other = f.state.connect();
+        let (tx, mut heard) = mpsc::unbounded_channel();
+        f.state.connections.get_mut(&other).unwrap().events = Some(tx);
+        f.state.operate(other);
+        f.state
+            .approvals()
+            .operators
+            .get_mut(&other)
+            .unwrap()
+            .grants
+            .insert("g9".into());
+        f.state
+            .claimed("ep_lead", "local/lead", None, Some("g9"), true);
+        assert_eq!(f.state.approvals().member_of("ep_lead"), None);
+        assert!(waiting.blocking_recv().is_err(), "its prompt was withdrawn");
+        assert_eq!(
+            methods(&mut f.notes),
+            ["started", "prompt", "prompt_end", "member_end"]
+        );
+        let started = heard.try_recv().unwrap();
+        assert_eq!(started["params"]["approvals"], false);
+    }
+
+    #[test]
+    fn a_takeover_takes_members_out_only_once_it_commits() {
+        let mut f = fixture();
+        let (id, waiting) = f.state.open_prompt(ask("s1")).unwrap();
+        f.state.retire(&["ep_lead"], "takeover");
+        f.state.settle(false);
+        assert!(
+            f.state.approvals().member_of("ep_lead").is_some(),
+            "rolled back"
+        );
+        f.state.answer_prompt(f.operator, &id, true).unwrap();
+        assert_eq!(waiting.blocking_recv(), Ok(true), "still answerable");
+        f.state.retire(&["ep_lead"], "takeover");
+        f.state.settle(true);
+        assert_eq!(f.state.approvals().member_of("ep_lead"), None);
+        let notes: Vec<Value> = std::iter::from_fn(|| f.notes.try_recv().ok()).collect();
+        let ended = notes.last().unwrap();
+        assert_eq!(ended["method"], "member_end");
+        assert_eq!(
+            ended["params"],
+            json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "takeover"})
+        );
+    }
+
+    #[test]
     fn a_start_grant_presented_by_a_claim_it_did_not_create_is_spent_without_approvals() {
         let mut state = State::default();
         let operator = state.connect();
@@ -588,7 +674,7 @@ mod tests {
         assert!(f.state.answer_prompt(f.operator, &id, true).is_err());
         assert!(waiting.blocking_recv().is_err(), "its hook call ended");
         let (id, waiting) = f.state.open_prompt(ask("s1")).unwrap();
-        f.state.unmember(&["ep_lead"]);
+        f.state.unmember(&["ep_lead"], "takeover");
         assert!(f.state.answer_prompt(f.operator, &id, true).is_err());
         assert!(
             waiting.blocking_recv().is_err(),
