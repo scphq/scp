@@ -73,7 +73,7 @@ import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
-import { agyRules, agySettingsFile, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, strayAgyRules, strayText, whichOnPath } from "./setup"
+import { agyRules, agySettingsFile, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, whichOnPath } from "./setup"
 import { SELF, note } from "./term"
 
 export { SPAWN_HELP } from "./help-spawn"
@@ -676,12 +676,15 @@ export function agyNote(command: string[], env: Env, verb = "spawn"): string | n
   try {
     allow = (JSON.parse(readFileSync(agySettingsFile(env), "utf8")) as { permissions?: { allow?: unknown } } | null)?.permissions?.allow
   } catch {}
-  if (!Array.isArray(allow) || !agyRules().every((rule) => allow.includes(rule)))
-    return `${CLI_NAME} ${verb}: headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${agySettingsFile(env)}; run ${CLI_NAME} setup`
-  const stray = strayAgyRules(allow)
-  return stray.length
-    ? `${CLI_NAME} ${verb}: ${agySettingsFile(env)} still allows ${strayText(stray)}; run ${CLI_NAME} setup --write, which removes the rules an older setup added and names the rest`
-    : null
+  const list = Array.isArray(allow) ? allow : []
+  const spawn = spawnRules(list)
+  const notes = [
+    ...(agyRules().every((rule) => list.includes(rule))
+      ? []
+      : [`headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${agySettingsFile(env)}; run ${CLI_NAME} setup`]),
+    ...(spawn.length ? [`${spawn.join(" ")} lets agy run any command without a prompt: remove it from ${agySettingsFile(env)} unless you added it`] : []),
+  ]
+  return notes.length ? `${CLI_NAME} ${verb}: ${notes.join("; ")}` : null
 }
 
 const FORWARDED = ["SIGINT", "SIGQUIT", "SIGTERM", "SIGHUP"] as const

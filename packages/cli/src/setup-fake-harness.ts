@@ -125,9 +125,18 @@ switch (name) {
           .map((server) => `${server}  stdio  enabled  ${[servers[server].command, ...servers[server].args].join(" ")}\n`)
           .join("") || "No MCP servers configured.\n",
       )
-    if (args[1] === "add")
+    if (args[1] === "add") {
       servers[SERVER] = { args: command.slice(1), command: command[0], disabled: false, ...(Object.keys(vars).length ? { env: vars } : {}) }
-    else delete servers[SERVER]
+      // what may change between setup's plan and its next step: a directory where a write of setup's puts its temporary file
+      // (<pid> is setup's), and a rule the user adds to agy's settings
+      if (env.FAKE_BLOCK) mkdirSync(join(home, env.FAKE_BLOCK.replace("<pid>", String(process.ppid))), { recursive: true })
+      if (env.FAKE_ALLOW) {
+        const file = join(home, ".gemini", "antigravity-cli", "settings.json")
+        const rules = readJson(file)
+        rules.permissions.allow.push(env.FAKE_ALLOW)
+        write(file, JSON.stringify(rules))
+      }
+    } else delete servers[SERVER]
     write(files.agy, `${JSON.stringify(settings, null, 2)}\n`)
     chmodSync(files.agy, 0o644)
     finish(0)

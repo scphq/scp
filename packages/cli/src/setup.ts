@@ -333,13 +333,31 @@ export function agyRules(): string[] {
   return MESSAGING_TOOLS.map((tool) => `mcp(${SERVER}/${tool})`)
 }
 
-/** the relay rules in an agy allow list beyond the messaging tools, each once */
-export function strayAgyRules(allow: unknown[]): string[] {
-  return [...new Set(allow.filter((rule): rule is string => typeof rule === "string" && rule.startsWith(`mcp(${SERVER}/`) && !agyRules().includes(rule)))]
+/** what agy's settings allow now, empty when they cannot be read */
+function agyAllow(env: Env): unknown[] {
+  try {
+    const allow = (readJson(agySettingsFile(env))?.permissions as Json | undefined)?.allow
+    return Array.isArray(allow) ? allow : []
+  } catch {
+    return []
+  }
 }
 
-export const strayText = (rules: string[]): string =>
-  `${rules.join(" ")} beyond the messaging tools${rules.includes(`mcp(${SERVER}/relay_spawn)`) ? " (relay_spawn lets agy run any command without a prompt)" : ""}`
+/** the documented agy allow rules that cover relay_spawn */
+const SPAWNERS = [`mcp(${SERVER}/relay_spawn)`, `mcp(${SERVER}/*)`, "mcp(*)"]
+
+/** the rules in an agy allow list that allow relay tools beyond the messaging ones, each once */
+export function strayAgyRules(allow: unknown[]): string[] {
+  const stray = (rule: unknown): rule is string =>
+    typeof rule === "string" && (rule === "mcp(*)" || (rule.startsWith(`mcp(${SERVER}/`) && !agyRules().includes(rule)))
+  return [...new Set(allow.filter(stray))]
+}
+
+/** those of `rules` that allow relay_spawn */
+export const spawnRules = (rules: unknown[]): string[] => [...new Set(rules.filter((rule): rule is string => SPAWNERS.includes(rule as string)))]
+
+export const strayText = (rules: string[], tail = ""): string =>
+  `${rules.join(" ")} beyond the messaging tools${tail}${spawnRules(rules).length ? " (relay_spawn lets agy run any command without a prompt)" : ""}`
 
 function shellWord(word: string): string {
   return /^[A-Za-z0-9._/=@:<>-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
@@ -505,12 +523,12 @@ export function readManifest(env: Env): Added[] {
   const config = readJson(manifestFile(env))
   if (config === undefined) return []
   if (!Array.isArray(config.added)) throw new Error("its added key is not a list")
-  const added = config.added.filter(
+  for (const [at, item] of config.added.entries())
+    if (isObject(item) && item.rules !== undefined && !(Array.isArray(item.rules) && item.rules.every((rule) => typeof rule === "string")))
+      throw new Error(`its added key holds rules for ${typeof item.file === "string" ? item.file : `item ${at}`} that are not a list of strings`)
+  return config.added.filter(
     (item): item is Added => isObject(item) && typeof item.harness === "string" && typeof item.kind === "string" && typeof item.file === "string",
   )
-  const bad = added.find((item) => item.rules !== undefined && !(Array.isArray(item.rules) && item.rules.every((rule) => typeof rule === "string")))
-  if (bad) throw new Error(`its added key holds rules for ${bad.file} that are not a list of strings`)
-  return added
 }
 
 const sameItem = (a: Added, b: Added) => a.harness === b.harness && a.kind === b.kind && a.file === b.file
@@ -554,6 +572,8 @@ interface Plan {
   steps: Step[]
   lines: { harness: SetupHarness; text?: string; step?: Step }[]
   problems: number
+  /** rules setup names but leaves alone */
+  warnings: number
   hooks: Map<SetupHarness, HookTarget>
 }
 
@@ -578,6 +598,12 @@ function note(plan: Plan, harness: SetupHarness, text: string) {
 /** a note for something setup could not do: the run then exits non-zero */
 function problem(plan: Plan, harness: SetupHarness, text: string) {
   plan.problems++
+  note(plan, harness, `! ${text}`)
+}
+
+/** a note for something setup leaves to the user: the run still exits zero */
+function warn(plan: Plan, harness: SetupHarness, text: string) {
+  plan.warnings++
   note(plan, harness, `! ${text}`)
 }
 
@@ -772,75 +798,101 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
   }
 }
 
-/** the manifest with the rules setup owns in `item.file` changed; the item goes when it owns none */
-const owning = (item: Added, change: (rules: string[]) => string[]) => (list: Added[]) => {
-  const rules = change(list.find((other) => sameItem(other, item))?.rules ?? [])
-  return rules.length ? remember({ ...item, rules })(list) : forget(item)(list)
+/** the manifest with `rules` as what setup owns in `item.file`; the item goes when it owns none */
+const owning = (item: Added, rules: string[]) => (list: Added[]) => (rules.length ? remember({ ...item, rules })(list) : forget(item)(list))
+
+type AgyMode = "write" | "prune" | "undo"
+
+/** setup's edit of agy's settings: their new text, if any, and the rules it removes, adds and owns after it */
+interface AgyEdit {
+  content: string | undefined
+  removed: string[]
+  added: string[]
+  owned: string[]
+  /** rules recorded as setup's that the file no longer holds */
+  gone: number
+  stray: string[]
+  kept: number
 }
 
-/** write: add the messaging rules; prune: only drop what setup no longer writes, agy not found; undo: drop all setup added */
-function planAgyRules(plan: Plan, ctx: Ctx, mode: "write" | "prune" | "undo") {
-  const file = agySettingsFile(ctx.env)
-  const item: Added = { harness: "agy", kind: "rules", file }
-  const recorded = ctx.added.find((other) => sameItem(other, item))
-  if (mode === "prune" && !recorded) return
-  const ours = recorded?.rules ?? []
+/** the edit of agy's settings `file` as they are now, `ours` the rules the manifest says setup added there */
+function agyEdit(file: string, ours: string[], mode: AgyMode): AgyEdit {
+  const result: AgyEdit = { content: undefined, removed: [], added: [], owned: [], gone: 0, stray: [], kept: 0 }
+  const target = resolved(file)
+  if (existsSync(target))
+    try {
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(target))
+    } catch {
+      throw new Error("it is not valid UTF-8, which reading it as text would change")
+    }
   const wanted = mode === "undo" ? [] : agyRules()
-  // what setup added and no longer writes: all of it on --undo, else what left the list, such as an older setup's relay_spawn
-  const drop = ours.filter((rule) => !wanted.includes(rule))
-  const blocked = linkProblem(file, false)
-  if (blocked) {
-    problem(plan, "agy", `permissions: skipped, ${blocked}`)
-    return
-  }
-  let removed: string[] = []
-  let added: string[] = []
-  let stray: string[] = []
-  let kept = 0
-  const edit = (config: Json): Json | undefined => {
-    removed = []
-    added = []
-    stray = []
-    kept = 0
-    if (mode !== "write" && config.permissions === undefined) return undefined
+  result.content = editedJson(file, (config) => {
     const permissions = config.permissions ?? {}
     if (!isObject(permissions)) throw new Error("its permissions key is not an object")
     const allow = permissions.allow ?? []
     if (!Array.isArray(allow)) throw new Error("its permissions.allow is not a list")
-    // as many of each rule as the manifest records: an identical entry beyond those is the user's
-    const left = new Map<string, number>()
-    for (const rule of drop) left.set(rule, (left.get(rule) ?? 0) + 1)
+    // setup owns only the copies still there: one per copy it recorded, so an identical entry beyond those is the user's
+    const copies = new Map<string, number>()
+    for (const rule of allow) if (typeof rule === "string") copies.set(rule, (copies.get(rule) ?? 0) + 1)
+    const held = ours.filter((rule) => {
+      const left = copies.get(rule) ?? 0
+      copies.set(rule, left - 1)
+      return left > 0
+    })
+    result.gone = ours.length - held.length
+    // what setup added and no longer writes: all of it on --undo, else what left the list, such as an older setup's relay_spawn
+    const drop = new Map<string, number>()
+    for (const rule of held) if (!wanted.includes(rule)) drop.set(rule, (drop.get(rule) ?? 0) + 1)
     const next = allow.filter((rule) => {
-      if (typeof rule !== "string" || !left.get(rule)) return true
-      left.set(rule, left.get(rule)! - 1)
-      removed.push(rule)
+      if (typeof rule !== "string" || !drop.get(rule)) return true
+      drop.set(rule, drop.get(rule)! - 1)
+      result.removed.push(rule)
       return false
     })
-    if (mode === "write") added = wanted.filter((rule) => !allow.includes(rule))
-    next.push(...added)
-    if (mode === "undo") kept = next.filter((rule) => typeof rule === "string" && agyRules().includes(rule)).length
-    stray = strayAgyRules(next)
-    return removed.length || added.length ? { ...config, permissions: { ...permissions, allow: next } } : undefined
-  }
-  let planned: string | undefined
-  try {
-    planned = editedJson(file, edit)
-  } catch (error) {
-    problem(plan, "agy", `permissions: skipped, ${file}: ${message(error)}`)
+    if (mode === "write") result.added = wanted.filter((rule) => !allow.includes(rule))
+    next.push(...result.added)
+    result.owned = [...held.filter((rule) => wanted.includes(rule)), ...result.added]
+    if (mode === "undo") result.kept = next.filter((rule) => typeof rule === "string" && agyRules().includes(rule)).length
+    result.stray = strayAgyRules(next)
+    return result.removed.length || result.added.length ? { ...config, permissions: { ...permissions, allow: next } } : undefined
+  })
+  return result
+}
+
+/** write: add the messaging rules; prune: agy not found, only drop what setup no longer writes; undo: drop all setup added */
+function planAgyRules(plan: Plan, ctx: Ctx, mode: AgyMode) {
+  const file = agySettingsFile(ctx.env)
+  const item: Added = { harness: "agy", kind: "rules", file }
+  const recorded = (list: Added[]) => list.find((other) => sameItem(other, item))?.rules ?? []
+  if (mode === "prune" && !ctx.added.some((other) => sameItem(other, item)) && !existsSync(file)) return
+  // a harness setup did not find is no reason to fail
+  const report = mode === "prune" ? note : problem
+  const blocked = linkProblem(file, false)
+  if (blocked) {
+    report(plan, "agy", `permissions: skipped, ${blocked}`)
     return
   }
+  let planned: AgyEdit
+  try {
+    planned = agyEdit(file, recorded(ctx.added), mode)
+  } catch (error) {
+    report(plan, "agy", `permissions: skipped, ${file}: ${message(error)}`)
+    return
+  }
+  const { content, removed, added, gone, stray, kept } = planned
   if (kept) note(plan, "agy", `permissions: keeps ${kept} relay tool rule${kept === 1 ? "" : "s"} in ${file} that setup did not add`)
   if (stray.length)
-    problem(plan, "agy", `permissions: ${file} allows ${strayText(stray)}, which setup has no record of adding: remove what you did not add yourself`)
-  if (planned === undefined && mode === "write") note(plan, "agy", `permissions: ${wanted.length} relay tool rules already in ${file}`)
-  if (planned === undefined && !drop.length) return
+    warn(plan, "agy", `permissions: ${file} allows ${strayText(stray, ", which setup has no record of adding: remove what you did not add yourself")}`)
+  if (content === undefined && mode === "write") note(plan, "agy", `permissions: ${agyRules().length} relay tool rules already in ${file}`)
+  if (content === undefined && !gone) return
+  let applied: AgyEdit | undefined
   addStep(plan, {
     harness: "agy",
     label: "permissions",
     file,
     plan:
-      planned === undefined
-        ? [`forget ${drop.length} rules setup added to ${file} that are gone`]
+      content === undefined
+        ? [`forget ${gone} rules setup added to ${file} that are gone`]
         : [
             ...(added.length ? [`add ${added.length} permissions.allow rules to ${file} (headless agy denies MCP tools without them)`, added.join(" ")] : []),
             ...(removed.length
@@ -850,19 +902,13 @@ function planAgyRules(plan: Plan, ctx: Ctx, mode: "write" | "prune" | "undo") {
                 ]
               : []),
           ],
+    // from the manifest and the settings as they are now; the settings are written first and the manifest after, so a failed removal
+    // stays recorded for the next run, a removal whose record fails is forgotten as gone then, and a rule is recorded only once written
     apply: () => {
-      const content = planned === undefined ? undefined : editedJson(file, edit)
-      // setup stops owning a rule before the file loses it, so a failed write leaves it the user's, never owned and gone
-      if (drop.length)
-        writeManifest(
-          ctx.env,
-          ctx.now,
-          owning(item, (rules) => rules.filter((rule) => !drop.includes(rule))),
-        )
-      return content === undefined ? undefined : writeFile(file, content, ctx.now)
+      applied = agyEdit(file, recorded(readManifest(ctx.env)), mode)
+      return applied.content === undefined ? undefined : writeFile(file, applied.content, ctx.now)
     },
-    // and owns a rule only once written: what the edit that ran added
-    manifest: owning(item, (rules) => [...rules, ...added.filter((rule) => !rules.includes(rule))]),
+    manifest: (list) => owning(item, applied?.owned ?? recorded(list))(list),
   })
 }
 
@@ -1460,7 +1506,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       `T3 Code (${t3}): its codex and Claude Code sessions use those harnesses' mounts and hooks below, so it needs no setup of its own; ${CLI_NAME} t3code --thread <id> wakes a thread`,
     )
 
-  const plan: Plan = { steps: [], lines: [], problems: 0, hooks: new Map() }
+  const plan: Plan = { steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() }
   const ctx: Ctx = {
     env,
     cwd: deps.cwd,
@@ -1497,7 +1543,14 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   }
   unresolved += plan.problems
   out("")
-  if (!plan.steps.length) out(options.undo ? "nothing to remove" : "everything is in place; nothing to do")
+  if (!plan.steps.length)
+    out(
+      options.undo
+        ? "nothing to remove"
+        : plan.warnings
+          ? "nothing to change; the rules marked ! stay until you remove them"
+          : "everything is in place; nothing to do",
+    )
   else if (!options.write) out(`${plan.steps.length} change${plan.steps.length === 1 ? "" : "s"} planned; rerun with --write to apply`)
   if (unresolved) out(`${unresolved} item${unresolved === 1 ? "" : "s"} marked ! ${options.write ? "need" : "will need"} a fix by hand or a rerun`)
   if (!options.write) return 0
@@ -1550,14 +1603,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       const result = verifyMount(harness, cli, env, runNeutral, setupMount(harness, mounts.argv, nativeServer, env))
       check(result.ok, `${harness}: ${result.line}`)
       if (harness === "agy") {
-        let allow: unknown
-        try {
-          allow = (readJson(agySettingsFile(env))?.permissions as Json | undefined)?.allow
-        } catch {}
-        const present = agyRules().filter((rule) => Array.isArray(allow) && allow.includes(rule)).length
+        const present = agyRules().filter((rule) => agyAllow(env).includes(rule)).length
         check(present === agyRules().length, `agy permissions: ${present} of ${agyRules().length} relay tool rules in ${agySettingsFile(env)}`)
-        const stray = Array.isArray(allow) ? strayAgyRules(allow) : []
-        if (stray.length) check(false, `! agy permissions: ${agySettingsFile(env)} still allows ${strayText(stray)}`)
       }
       const target = plan.hooks.get(harness)
       if (!target) continue
@@ -1575,6 +1622,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
+  const stray = wanted.includes("agy") ? strayAgyRules(agyAllow(env)) : []
+  if (stray.length) out(`  ! agy permissions: ${agySettingsFile(env)} still allows ${strayText(stray)}`)
   if (plan.steps.some((step) => step.label === "hooks" && applied.has(step))) {
     out("")
     out("restart sessions started before setup: harnesses read hooks only at session start")

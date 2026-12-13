@@ -500,7 +500,17 @@ pub fn read_manifest(env: &Env) -> Result<Vec<Json>, String> {
     let Some(Json::Arr(added)) = config.get("added") else {
         return Err("its added key is not a list".into());
     };
-    let added: Vec<Json> = added
+    let strings = |rules: &Json| matches!(rules, Json::Arr(items) if items.iter().all(|rule| matches!(rule, Json::Str(_))));
+    for (at, item) in added.iter().enumerate() {
+        if is_object(item) && item.get("rules").is_some_and(|rules| !strings(rules)) {
+            let whose =
+                item_field(item, "file").map_or_else(|| format!("item {at}"), str::to_owned);
+            return Err(format!(
+                "its added key holds rules for {whose} that are not a list of strings"
+            ));
+        }
+    }
+    Ok(added
         .iter()
         .filter(|item| {
             is_object(item)
@@ -509,18 +519,7 @@ pub fn read_manifest(env: &Env) -> Result<Vec<Json>, String> {
                     .all(|key| item_field(item, key).is_some())
         })
         .cloned()
-        .collect();
-    let strings = |rules: &Json| matches!(rules, Json::Arr(items) if items.iter().all(|rule| matches!(rule, Json::Str(_))));
-    if let Some(bad) = added
-        .iter()
-        .find(|item| item.get("rules").is_some_and(|rules| !strings(rules)))
-    {
-        return Err(format!(
-            "its added key holds rules for {} that are not a list of strings",
-            item_file(bad)
-        ));
-    }
-    Ok(added)
+        .collect())
 }
 
 /// the rules setup owns in `item`'s file
@@ -540,20 +539,17 @@ pub fn owned_rules(added: &[Json], item: &Json) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// the manifest with the rules setup owns in `item`'s file changed; the item goes when it owns none
-pub fn owning(item: Json, change: impl Fn(Vec<String>) -> Vec<String> + 'static) -> Change {
-    Rc::new(move |added| {
-        let rules = change(owned_rules(&added, &item));
-        if rules.is_empty() {
-            return forget(item.clone())(added);
-        }
-        let mut with_rules = item.clone();
-        with_rules.set(
-            "rules",
-            Json::Arr(rules.iter().map(|rule| Json::str(rule.as_str())).collect()),
-        );
-        remember(with_rules)(added)
-    })
+/// the manifest with `rules` as what setup owns in `item`'s file; the item goes when it owns none
+pub fn owning(item: &Json, rules: &[String]) -> Change {
+    if rules.is_empty() {
+        return forget(item.clone());
+    }
+    let mut with_rules = item.clone();
+    with_rules.set(
+        "rules",
+        Json::Arr(rules.iter().map(|rule| Json::str(rule.as_str())).collect()),
+    );
+    remember(with_rules)
 }
 
 pub fn same_item(a: &Json, b: &Json) -> bool {

@@ -8,8 +8,8 @@ use super::harness::{
     Change, HOOKED, REMOTE_KEYS, RunResult, SERVER, added_item, agy_rules, agy_settings_file,
     entry_enabled, entry_right, entry_vars, env_key, forget, is_object, item_file, item_harness,
     item_kind, last_line, local_type, mounted_entry, muse_installed_file, native_vars, owned_rules,
-    owning, redacted, remember, run_command, same_item, shell_words, shown, stray_agy_rules,
-    stray_text, without_remote, write_manifest,
+    owning, read_manifest, redacted, remember, run_command, same_item, shell_words, shown,
+    stray_agy_rules, stray_text, without_remote,
 };
 use super::hook_cmd::{AGY_HOOK_SET, BLOCK_STOP, HookLaunch, has_our_hooks, merge_hooks};
 use super::hooks_install::{
@@ -61,6 +61,8 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub lines: Vec<(&'static str, Line)>,
     pub problems: usize,
+    /// rules setup names but leaves alone
+    pub warnings: usize,
     pub hooks: HashMap<&'static str, HookTarget>,
 }
 
@@ -72,6 +74,12 @@ impl Plan {
     /// a note for something setup could not do: the run then exits non-zero
     fn problem(&mut self, harness: &'static str, text: impl AsRef<str>) {
         self.problems += 1;
+        self.note(harness, format!("! {}", text.as_ref()));
+    }
+
+    /// a note for something setup leaves to the user: the run still exits zero
+    fn warn(&mut self, harness: &'static str, text: impl AsRef<str>) {
+        self.warnings += 1;
         self.note(harness, format!("! {}", text.as_ref()));
     }
 
@@ -607,53 +615,39 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
 pub enum AgyRules {
     /// add the messaging rules and drop what setup no longer writes
     Write,
-    /// only drop what setup no longer writes: agy is not found, yet `$SCP_AGY_BIN` can still run it
+    /// agy not found, yet `$SCP_AGY_BIN` can still run it: only drop what setup no longer writes
     Prune,
     /// drop all setup added
     Undo,
 }
 
-/// what the agy rules edit did when it last ran
+/// setup's edit of agy's settings: their new text, if any, and the rules it removes, adds and owns after it
 #[derive(Default)]
-struct RulesRun {
+struct AgyEdit {
+    content: Option<String>,
     removed: Vec<String>,
     added: Vec<String>,
+    owned: Vec<String>,
+    /// rules recorded as setup's that the file no longer holds
+    gone: usize,
     stray: Vec<String>,
     kept: usize,
 }
 
-pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
-    let file = agy_settings_file(&ctx.env);
-    let item = added_item("agy", "rules", &file);
-    if mode == AgyRules::Prune && !ctx.added.iter().any(|other| same_item(other, &item)) {
-        return;
-    }
-    let ours = owned_rules(&ctx.added, &item);
-    let all = agy_rules();
-    let wanted = if mode == AgyRules::Undo {
-        Vec::new()
-    } else {
-        all.clone()
-    };
-    // what setup added and no longer writes: all of it on --undo, else what left the list, such as an older setup's relay_spawn
-    let drop: Vec<String> = ours
-        .iter()
-        .filter(|rule| !wanted.contains(rule))
-        .cloned()
-        .collect();
-    if let Some(blocked) = link_problem(&file, false) {
-        plan.problem("agy", format!("permissions: skipped, {blocked}"));
-        return;
-    }
-    let last: Rc<RefCell<RulesRun>> = Rc::default();
+/// the edit of agy's settings `file` as they are now, `ours` the rules the manifest says setup added there
+fn agy_edit(file: &str, ours: &[String], mode: AgyRules) -> Result<AgyEdit, String> {
+    let result: Rc<RefCell<AgyEdit>> = Rc::default();
     let edit: Edit = {
-        let (last, wanted, drop) = (last.clone(), wanted.clone(), drop.clone());
+        let (result, ours) = (result.clone(), ours.to_vec());
+        let all = agy_rules();
+        let wanted = if mode == AgyRules::Undo {
+            Vec::new()
+        } else {
+            all.clone()
+        };
         Rc::new(move |config: &Json| {
-            let mut run = last.borrow_mut();
-            *run = RulesRun::default();
-            if mode != AgyRules::Write && config.get("permissions").is_none() {
-                return Ok(None);
-            }
+            let mut run = result.borrow_mut();
+            *run = AgyEdit::default();
             let permissions = match config.get("permissions") {
                 None | Some(Json::Null) => Json::Obj(Vec::new()),
                 Some(found) => found.clone(),
@@ -666,16 +660,33 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
                 Some(Json::Arr(items)) => items.clone(),
                 Some(_) => return Err("its permissions.allow is not a list".into()),
             };
-            // as many of each rule as the manifest records: an identical entry beyond those is the user's
-            let mut left: HashMap<&str, usize> = HashMap::new();
-            for rule in &drop {
-                *left.entry(rule.as_str()).or_default() += 1;
+            // setup owns only the copies still there: one per copy it recorded, so an identical entry beyond those is the user's
+            let mut copies: HashMap<&str, usize> = HashMap::new();
+            for rule in allow.iter().filter_map(Json::as_str) {
+                *copies.entry(rule).or_default() += 1;
+            }
+            let held: Vec<String> = ours
+                .iter()
+                .filter(|rule| match copies.get_mut(rule.as_str()) {
+                    Some(left) if *left > 0 => {
+                        *left -= 1;
+                        true
+                    }
+                    _ => false,
+                })
+                .cloned()
+                .collect();
+            run.gone = ours.len() - held.len();
+            // what setup added and no longer writes: all of it on --undo, else what left the list, such as an older setup's relay_spawn
+            let mut drop: HashMap<&str, usize> = HashMap::new();
+            for rule in held.iter().filter(|rule| !wanted.contains(rule)) {
+                *drop.entry(rule.as_str()).or_default() += 1;
             }
             let mut next: Vec<Json> = Vec::new();
             for rule in &allow {
-                match rule.as_str().and_then(|text| left.get_mut(text)) {
-                    Some(count) if *count > 0 => {
-                        *count -= 1;
+                match rule.as_str().and_then(|text| drop.get_mut(text)) {
+                    Some(left) if *left > 0 => {
+                        *left -= 1;
                         run.removed
                             .push(rule.as_str().unwrap_or_default().to_owned());
                     }
@@ -694,6 +705,13 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
                     .collect();
                 next.extend(run.added.iter().map(|rule| Json::str(rule.as_str())));
             }
+            let owned: Vec<String> = held
+                .iter()
+                .filter(|rule| wanted.contains(rule))
+                .chain(&run.added)
+                .cloned()
+                .collect();
+            run.owned = owned;
             if mode == AgyRules::Undo {
                 run.kept = next
                     .iter()
@@ -714,22 +732,49 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
             Ok(Some(config))
         })
     };
-    let planned = match edited_json(&file, &edit) {
+    let content = edited_json(file, &edit)?;
+    let mut done = std::mem::take(&mut *result.borrow_mut());
+    done.content = content;
+    Ok(done)
+}
+
+pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
+    let file = agy_settings_file(&ctx.env);
+    let item = added_item("agy", "rules", &file);
+    if mode == AgyRules::Prune
+        && !ctx.added.iter().any(|other| same_item(other, &item))
+        && !exists(&file)
+    {
+        return;
+    }
+    // a harness setup did not find is no reason to fail
+    let report = |plan: &mut Plan, text: String| {
+        if mode == AgyRules::Prune {
+            plan.note("agy", text);
+        } else {
+            plan.problem("agy", text);
+        }
+    };
+    if let Some(blocked) = link_problem(&file, false) {
+        report(plan, format!("permissions: skipped, {blocked}"));
+        return;
+    }
+    let planned = match agy_edit(&file, &owned_rules(&ctx.added, &item), mode) {
         Ok(planned) => planned,
         Err(error) => {
-            plan.problem("agy", format!("permissions: skipped, {file}: {error}"));
+            report(plan, format!("permissions: skipped, {file}: {error}"));
             return;
         }
     };
-    let (removed, added, stray, kept) = {
-        let run = last.borrow();
-        (
-            run.removed.clone(),
-            run.added.clone(),
-            run.stray.clone(),
-            run.kept,
-        )
-    };
+    let AgyEdit {
+        content,
+        removed,
+        added,
+        gone,
+        stray,
+        kept,
+        ..
+    } = planned;
     if kept > 0 {
         plan.note(
             "agy",
@@ -740,31 +785,33 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         );
     }
     if !stray.is_empty() {
-        plan.problem(
+        plan.warn(
             "agy",
             format!(
-                "permissions: {file} allows {}, which setup has no record of adding: remove what you did not add yourself",
-                stray_text(&stray)
+                "permissions: {file} allows {}",
+                stray_text(
+                    &stray,
+                    ", which setup has no record of adding: remove what you did not add yourself"
+                )
             ),
         );
     }
-    if planned.is_none() && mode == AgyRules::Write {
+    if content.is_none() && mode == AgyRules::Write {
         plan.note(
             "agy",
             format!(
                 "permissions: {} relay tool rules already in {file}",
-                wanted.len()
+                agy_rules().len()
             ),
         );
     }
-    if planned.is_none() && drop.is_empty() {
+    if content.is_none() && gone == 0 {
         return;
     }
     let mut lines = Vec::new();
-    if planned.is_none() {
+    if content.is_none() {
         lines.push(format!(
-            "forget {} rules setup added to {file} that are gone",
-            drop.len()
+            "forget {gone} rules setup added to {file} that are gone"
         ));
     }
     if !added.is_empty() {
@@ -791,41 +838,22 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         ));
         lines.push(removed.join(" "));
     }
+    let owned: Rc<RefCell<Vec<String>>> = Rc::default();
+    // from the manifest and the settings as they are now; the settings are written first and the manifest after, so a failed removal
+    // stays recorded for the next run, a removal whose record fails is forgotten as gone then, and a rule is recorded only once written
     let apply: Apply = {
-        let (file, env, item, drop) = (file.clone(), ctx.env.clone(), item.clone(), drop.clone());
-        let (now_s, edits) = (ctx.now_s, planned.is_some());
+        let (file, env, item, owned) = (file.clone(), ctx.env.clone(), item.clone(), owned.clone());
+        let now_s = ctx.now_s;
         Box::new(move || {
-            let content = if edits {
-                edited_json(&file, &edit)?
-            } else {
-                None
-            };
-            // setup stops owning a rule before the file loses it, so a failed write leaves it the user's, never owned and gone
-            if !drop.is_empty() {
-                let drop = drop.clone();
-                let disown = move |rules: Vec<String>| -> Vec<String> {
-                    rules
-                        .into_iter()
-                        .filter(|rule| !drop.contains(rule))
-                        .collect()
-                };
-                write_manifest(&env, now_s, &owning(item.clone(), disown))?;
-            }
-            match content {
+            let applied = agy_edit(&file, &owned_rules(&read_manifest(&env)?, &item), mode)?;
+            *owned.borrow_mut() = applied.owned;
+            match applied.content {
                 Some(content) => write_file(&file, &content, now_s, WriteOptions::default()),
                 None => Ok(None),
             }
         })
     };
-    // and owns a rule only once written: what the edit that ran added
-    let manifest = owning(item, move |mut rules: Vec<String>| {
-        for rule in &last.borrow().added {
-            if !rules.contains(rule) {
-                rules.push(rule.clone());
-            }
-        }
-        rules
-    });
+    let manifest: Change = Rc::new(move |added| owning(&item, &owned.borrow())(added));
     plan.add(Step {
         harness: "agy",
         label: "permissions",

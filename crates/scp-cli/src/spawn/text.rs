@@ -173,13 +173,16 @@ pub fn agy_rules() -> Vec<String> {
         .collect()
 }
 
-/// the relay rules in an agy allow list beyond the messaging tools, each once
+/// the documented agy allow rules that cover relay_spawn
+const SPAWNERS: [&str; 3] = ["mcp(scp/relay_spawn)", "mcp(scp/*)", "mcp(*)"];
+
+/// the rules in an agy allow list that allow relay tools beyond the messaging ones, each once
 pub fn stray_agy_rules<'a>(allow: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let rules = agy_rules();
     let mut stray: Vec<String> = Vec::new();
     for rule in allow {
-        if rule.starts_with("mcp(scp/")
-            && !rules.iter().any(|known| known == rule)
+        if (rule == "mcp(*)"
+            || (rule.starts_with("mcp(scp/") && !rules.iter().any(|known| known == rule)))
             && !stray.iter().any(|seen| seen == rule)
         {
             stray.push(rule.to_owned());
@@ -188,10 +191,21 @@ pub fn stray_agy_rules<'a>(allow: impl IntoIterator<Item = &'a str>) -> Vec<Stri
     stray
 }
 
-pub fn stray_text(rules: &[String]) -> String {
-    let spawn = rules.iter().any(|rule| rule == "mcp(scp/relay_spawn)");
+/// those of `rules` that allow relay_spawn, each once
+pub fn spawn_rules<'a>(rules: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut spawn: Vec<String> = Vec::new();
+    for rule in rules {
+        if SPAWNERS.contains(&rule) && !spawn.iter().any(|seen| seen == rule) {
+            spawn.push(rule.to_owned());
+        }
+    }
+    spawn
+}
+
+pub fn stray_text(rules: &[String], tail: &str) -> String {
+    let spawn = !spawn_rules(rules.iter().map(String::as_str)).is_empty();
     format!(
-        "{} beyond the messaging tools{}",
+        "{} beyond the messaging tools{tail}{}",
         rules.join(" "),
         if spawn {
             " (relay_spawn lets agy run any command without a prompt)"
@@ -201,7 +215,7 @@ pub fn stray_text(rules: &[String]) -> String {
     )
 }
 
-/// a note for a headless agy whose settings lack the permission rules `swarm setup` writes, or still allow more relay tools
+/// a note for a headless agy whose settings lack the permission rules `swarm setup` writes, or allow relay_spawn
 pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
     let at = program_at(command);
     let args = command.get(at + 1..).unwrap_or(&[]);
@@ -215,26 +229,29 @@ pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
     let settings = std::fs::read(&file).ok().and_then(|bytes| {
         serde_json::from_str::<Value>(&well_formed(&String::from_utf8_lossy(&bytes))).ok()
     });
-    let allow = settings
+    let allow: Vec<&str> = settings
         .as_ref()
         .and_then(|s| s.as_object()?.get("permissions")?.as_object()?.get("allow"))
-        .and_then(Value::as_array);
-    let Some(allow) = allow.filter(|allow| {
-        agy_rules()
-            .iter()
-            .all(|rule| allow.iter().any(|v| v.as_str() == Some(rule)))
-    }) else {
-        return Some(format!(
-            "{CLI_NAME} {verb}: headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
+        .and_then(Value::as_array)
+        .map(|allow| allow.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut notes = Vec::new();
+    if !agy_rules()
+        .iter()
+        .all(|rule| allow.contains(&rule.as_str()))
+    {
+        notes.push(format!(
+            "headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
         ));
-    };
-    let stray = stray_agy_rules(allow.iter().filter_map(Value::as_str));
-    (!stray.is_empty()).then(|| {
-        format!(
-            "{CLI_NAME} {verb}: {file} still allows {}; run {CLI_NAME} setup --write, which removes the rules an older setup added and names the rest",
-            stray_text(&stray)
-        )
-    })
+    }
+    let spawn = spawn_rules(allow);
+    if !spawn.is_empty() {
+        notes.push(format!(
+            "{} lets agy run any command without a prompt: remove it from {file} unless you added it",
+            spawn.join(" ")
+        ));
+    }
+    (!notes.is_empty()).then(|| format!("{CLI_NAME} {verb}: {}", notes.join("; ")))
 }
 
 #[cfg(test)]

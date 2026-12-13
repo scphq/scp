@@ -532,6 +532,8 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     if count == 0 {
         out(if options.undo {
             "nothing to remove"
+        } else if plan.warnings > 0 {
+            "nothing to change; the rules marked ! stay until you remove them"
         } else {
             "everything is in place; nothing to do"
         });
@@ -632,16 +634,6 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
                         rules.len()
                     ),
                 );
-                let stray = stray_agy_rules(allow.iter().map(String::as_str));
-                if !stray.is_empty() {
-                    check(
-                        false,
-                        &format!(
-                            "! agy permissions: {file} still allows {}",
-                            stray_text(&stray)
-                        ),
-                    );
-                }
             }
             let Some(target) = plan.hooks.get(harness) else {
                 continue;
@@ -672,6 +664,16 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     verified.map_err(io)?;
+    if wanted.contains(&"agy") {
+        let file = agy_settings_file(&env);
+        let stray = stray_agy_rules(agy_allow(&file).iter().map(String::as_str));
+        if !stray.is_empty() {
+            out(&format!(
+                "  ! agy permissions: {file} still allows {}",
+                stray_text(&stray, "")
+            ));
+        }
+    }
     if (0..count).any(|at| applied[at] && plan.steps[at].label == "hooks") {
         out("");
         out("restart sessions started before setup: harnesses read hooks only at session start");

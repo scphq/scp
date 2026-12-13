@@ -157,7 +157,9 @@ const FILES: Record<string, Fixture> = {
   "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(1) } })}\n`,
   "agy/surrogate/.gemini/antigravity-cli/settings.json": `{"note":"\\ud83d","permissions":${JSON.stringify({ allow: agyRules() })}}\n`,
   "agy/scalar/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: "mcp(scp/relay_send)" } })}\n`,
-  "agy/stale/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_spawn)", "mcp(scp/relay_group)", "mcp(scp/relay_spawn)"] } })}\n`,
+  "agy/stale/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_spawn)", "mcp(scp/relay_group)", "mcp(*)", "mcp(scp/relay_spawn)"] } })}\n`,
+  "agy/partial-spawn/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules().slice(2), "mcp(scp/*)"] } })}\n`,
+  "agy/group/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_group)"] } })}\n`,
   "agy/invalid/.gemini/antigravity-cli/settings.json": `\ufeff${JSON.stringify({ permissions: { allow: agyRules() } })}\n`,
   "agy/array/.gemini/antigravity-cli/settings.json": "[]\n",
   "agy/null/.gemini/antigravity-cli/settings.json": "null\n",
@@ -762,7 +764,7 @@ for (const values of DEFAULTS)
 each("handbackBytes", "value", ["1", "16384", "16385", "0", "", "007", "12a", " 5", "5\n", "-1", "1.5", "1e3", "99999999999999999999999", "٣"]);
 
 const AGY = ["agy", "-p", "x"];
-for (const home of ["full", "partial", "surrogate", "scalar", "stale", "invalid", "array", "null", "missing"])
+for (const home of ["full", "partial", "partial-spawn", "surrogate", "scalar", "stale", "group", "invalid", "array", "null", "missing"])
   add("agyNote", { command: AGY, env: { HOME: `${F}/agy/${home}` } });
 for (const command of [
   ["agy"],

@@ -1399,9 +1399,14 @@ describe("harness argv and environment", () => {
     expect(agyNote(["agy", "-p", "x"], env)).toContain("swarm setup")
     writeFileSync(file, JSON.stringify({ permissions: { allow: agyRules() } }))
     expect(agyNote(["agy", "-p", "x"], env)).toBeNull()
+    writeFileSync(file, JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_group)"] } }))
+    expect(agyNote(["agy", "-p", "x"], env)).toBeNull()
+    const spawn = `mcp(scp/relay_spawn) lets agy run any command without a prompt: remove it from ${file} unless you added it`
     writeFileSync(file, JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_spawn)"] } }))
+    expect(agyNote(["agy", "-p", "x"], env)).toBe(`swarm spawn: ${spawn}`)
+    writeFileSync(file, JSON.stringify({ permissions: { allow: [...agyRules().slice(1), "mcp(scp/relay_spawn)"] } }))
     expect(agyNote(["agy", "-p", "x"], env)).toBe(
-      `swarm spawn: ${file} still allows mcp(scp/relay_spawn) beyond the messaging tools (relay_spawn lets agy run any command without a prompt); run swarm setup --write, which removes the rules an older setup added and names the rest`,
+      `swarm spawn: headless agy denies the relay tools without the permission rules swarm setup writes to ${file}; run swarm setup; ${spawn}`,
     )
   })
 
