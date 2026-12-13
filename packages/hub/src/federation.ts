@@ -361,7 +361,8 @@ export class FederatedCore extends RelayCore {
     this.topicMachines = options.topics ?? null
     this.objHub = options.objectivesHub === true
     this.authoritativeDirectory = !!options.authoritativeDirectory
-    this.reviewReady = !!options.transaction && !!options.objBinder && options.reviews !== false
+    this.reviewGuards = options.reviews !== false
+    this.reviewReady = !!options.transaction && !!options.objBinder && this.reviewGuards
     this.objBinder = options.objBinder ?? (() => undefined)
     this.objLimitsSet = options.objLimits ?? {}
   }
@@ -373,6 +374,7 @@ export class FederatedCore extends RelayCore {
   }
 
   private readonly objHub: boolean
+  private readonly reviewGuards: boolean
   private readonly reviewReady: boolean
   private readonly authoritativeDirectory: boolean
   private readonly objBinder: (machine: string) => { actor: string | null } | undefined
@@ -387,6 +389,10 @@ export class FederatedCore extends RelayCore {
 
   protected override objReviews(): boolean {
     return this.objHub ? this.reviewReady : super.objReviews()
+  }
+
+  protected override sqliteReviewGuards(): boolean {
+    return this.reviewGuards
   }
 
   protected override objHumanCount(): number {
@@ -544,8 +550,9 @@ export class FederatedCore extends RelayCore {
     const ended = new Set<string>()
     for (const m of updates) {
       const old = prior.get(m.id)
-      if (old?.role !== m.role || old.since !== m.since) affected.add(m.id)
-      if (old && old.role !== MEMBER_ENDED && (m.role === MEMBER_ENDED || old.since !== m.since)) ended.add(m.id)
+      const rejoined = old?.since != null && old.since !== m.since
+      if (old?.role !== m.role || rejoined) affected.add(m.id)
+      if (old && old.role !== MEMBER_ENDED && (m.role === MEMBER_ENDED || rejoined)) ended.add(m.id)
     }
     const ids = [...affected]
     const lost: string[] = []
@@ -2217,12 +2224,24 @@ export class FederatedCore extends RelayCore {
     return { ...(JSON.parse(seen.result) as SendResult), duplicate: true }
   }
 
+  private objectiveSpace(message: Pick<Envelope, "thread" | "obj">): string | undefined {
+    const item = message.obj?.item ?? (message.thread.startsWith("obj:") ? message.thread.slice(4) : null)
+    return item ? one<{ space: string }>(this.sql, "SELECT space FROM obj_items WHERE id = ?", item)?.space : undefined
+  }
+
+  isObjectiveMessage(message: Pick<Envelope, "thread" | "obj">): boolean {
+    return this.objHub && (!!message.obj || !!this.objectiveSpace(message))
+  }
+
   canReceiveObjective(id: string, message: Pick<Envelope, "thread" | "obj">): boolean {
     if (!this.objHub || message.obj?.chat) return true
-    const item = message.obj?.item ?? (message.thread.startsWith("obj:") ? message.thread.slice(4) : null)
-    if (!item) return true
-    const space = one<{ space: string }>(this.sql, "SELECT space FROM obj_items WHERE id = ?", item)
-    return !!space && !!this.objPrincipal(id) && this.objectives.sees({ principal: id, kind: "agent", steward: false }, space.space)
+    const space = this.objectiveSpace(message)
+    if (!space) return !message.obj
+    if (this.byId(id)?.kind === "human") {
+      const member = this.objController(id)
+      return !!member && !!this.objPrincipal(member) && this.objectives.sees({ principal: member, kind: "member", steward: this.objSteward(member) }, space)
+    }
+    return !!this.objPrincipal(id) && this.objectives.sees({ principal: id, kind: "agent", steward: false }, space)
   }
 
   /** one delivery as the hub pushes it, or null when it is gone, acked or expired */

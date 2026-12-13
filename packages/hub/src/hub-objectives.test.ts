@@ -40,7 +40,7 @@ function setup(
     render: Parameters<NonNullable<HubDeps["objDashboard"]>>[2]
   }[] = []
   const clock = { now: START }
-  const hub = new RelayHub({
+  const deps: HubDeps = {
     sql,
     objectives,
     hash: (v) => new Bun.CryptoHasher("sha256").update(v).digest("hex"),
@@ -55,7 +55,8 @@ function setup(
       beforeEmit?.(frame)
       frames.push({ frame, sees, render })
     },
-  })
+  }
+  const hub = new RelayHub(deps)
   hub.init({ user: "ada" })
   let id = 1
   const connect = (tokenId: string, actorId: string | null, extra: Partial<HubGrant> = {}) => {
@@ -103,7 +104,7 @@ function setup(
       return (e as { code?: string }).code
     }
   }
-  return { hub, ok, rpc, connect, bridge, member, call, code, frames, clock, db, sql, logs }
+  return { hub, deps, ok, rpc, connect, bridge, member, call, code, frames, clock, db, sql, logs }
 }
 
 test("members are principals: an owner creates org spaces, a scoped session only reads, a non-member sees nothing of a private space", async () => {
@@ -155,7 +156,6 @@ function publications() {
   // biome-ignore-start lint/complexity/useLiteralKeys: replay private host callbacks and interrupt publication
   const core = hub["relay"]
   const host = core["objHost"]()
-  const deps = hub["deps"]
   // biome-ignore-end lint/complexity/useLiteralKeys: replay private host callbacks and interrupt publication
   const create = async (slug: string) => {
     await call(owner, "obj_space_create", { slug, key: slug.toUpperCase() })
@@ -164,7 +164,7 @@ function publications() {
     return core.takeObjOutbox().events[0]!
   }
   const chat = (chat: string, message: Record<string, unknown>) => host.chatMessage({ chat, owner: owner.member, space: "one", message })
-  return { ...fixture, owner, core, host, deps, create, chat }
+  return { ...fixture, owner, core, host, create, chat }
 }
 
 test("a dashboard sees a committed event once per space and a turn once per chat", async () => {
@@ -1676,6 +1676,71 @@ test("hub review placement follows cross-machine workers, rejects dangling and c
   expect((await request(other.id, "ada/z/impl")).state).toBe("requested")
 })
 
+test("item replies reach a machine human through its member until that member loses access", async () => {
+  const { link, create, asM, ok } = await reviewHub("private")
+  const laptop = await link("laptop", "n")
+  const server = await link("server", "m")
+  for (const principal of ["mb_n", "ada/server/impl"]) await asM("obj_space_member", { space: "work", principal, role: "member" })
+  const { id } = await create({ agent: "ada/server/impl" })
+  const ask = async () => {
+    const result = await ok(laptop, "obj_forward", { from: "", method: "obj_ask", params: { item: id, text: "A or B?" } })
+    return server.pushes("deliver").find((d) => d.message.id === result.message).message
+  }
+  const reply = (message: any) => ok(server, "forward", { from: "impl", params: { to: message.from.address, kind: "reply", reply_to: message.id, body: "B" } })
+  const first = await reply(await ask())
+  const delivered = () => laptop.pushes("deliver").filter((d) => d.message.kind === "reply")
+  expect(delivered()).toMatchObject([{ endpoint: "laptop/", message: { id: first.id, thread: `obj:${id}` } }])
+  laptop.frames.length = 0
+  await ok(laptop, "subscribe")
+  expect(delivered()).toHaveLength(1)
+  const second = await ask()
+  await asM("obj_space_member", { space: "work", principal: "mb_n", remove: true })
+  laptop.frames.length = 0
+  await reply(second)
+  await ok(laptop, "subscribe")
+  expect(delivered()).toEqual([])
+})
+
+test("an obj-prefixed thread without an item remains ordinary agent mail", async () => {
+  const { link, ok, connect } = await reviewHub()
+  const x = await link("x", "m")
+  const y = connect("client", "n")
+  await ok(y, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  const { id } = await ok(x, "forward", { from: "impl", params: { to: "desk/lead", body: "plain", thread: "obj:planning" } })
+  expect((await ok(y, "inbox")).messages).toMatchObject([{ id, thread: "obj:planning" }])
+  expect((await ok(y, "message", { id })).message.id).toBe(id)
+})
+
+test("a stale bridge cannot interrupt an ask to the current bridge", async () => {
+  const { connect, link, create, asM } = await reviewHub()
+  const stale = connect("obsolete", "m")
+  const server = await link("server", "n")
+  const { id } = await create({ agent: "ada/server/impl" })
+  Object.assign(stale.conn, { ...server.conn, id: stale.conn.id, grant: stale.conn.grant })
+  const result = await asM("obj_ask", { item: id, text: "A or B?" })
+  expect(result.message).toEqual(expect.any(String))
+  expect(stale.pushes("deliver")).toEqual([])
+  expect(server.pushes("deliver").filter((d) => d.message.id === result.message)).toHaveLength(1)
+})
+
+test("adopting an unknown membership incarnation preserves rounds and mail until a real rejoin", async () => {
+  const { link, create, request, sql, members, asM } = await reviewHub()
+  await link("z", "n")
+  const { id } = await create()
+  const round = await request(id, "ada/z/impl")
+  const mail = () => sql.all("SELECT seq FROM deliveries WHERE endpoint = ? AND acked_at IS NULL", round.reviewer)
+  const queued = mail()
+  expect(queued.length).toBeGreaterThan(0)
+  sql.all("UPDATE obj_member_names SET since = NULL WHERE id = 'mb_n'")
+  const history = async () => (await asM("obj_reviews", { item: id })).reviews[0]
+  expect(await history()).toMatchObject({ state: "requested" })
+  expect(sql.all("SELECT since FROM obj_member_names WHERE id = 'mb_n'")).toEqual([{ since: members[1]!.since }])
+  expect(mail()).toEqual(queued)
+  members[1]!.since++
+  expect(await history()).toMatchObject({ state: "dismissed", dismissal: "ineligible" })
+  expect(mail()).toEqual([])
+})
+
 test("P12 hub directory incarnation dismisses pending and approved rounds across an unseen removal", async () => {
   const { members, create, link, asM, request, approve } = await reviewHub()
   await link("z", "n")
@@ -1694,12 +1759,111 @@ test("P12 hub directory incarnation dismisses pending and approved rounds across
   }
 })
 
+test("overlapping objectives calls share a directory read and refresh again on the next call", async () => {
+  const { hub, deps, m, members, asM } = await reviewHub()
+  const pending = Promise.withResolvers<typeof members>()
+  let reads = 0
+  deps.objDirectory = () => {
+    reads++
+    return pending.promise
+  }
+  const calls = [hub.objBootstrap(m), asM("obj_spaces")]
+  pending.resolve(members)
+  await Promise.all(calls)
+  expect(reads).toBe(1)
+  await asM("obj_spaces")
+  expect(reads).toBe(2)
+})
+
+test("overlapping mirrors share the directory without reversing holder replacements", async () => {
+  const { deps, link, ok, sql, members } = await reviewHub()
+  const z = await link("z", "n")
+  const pending = Promise.withResolvers<typeof members>()
+  let reads = 0
+  deps.objDirectory = () => {
+    reads++
+    return pending.promise
+  }
+  const mirror = (incarnation: string) => ok(z, "mirror", { endpoints: [{ ...rootView("impl"), incarnation }] })
+  const calls = [mirror("first.0"), mirror("next.0")]
+  pending.resolve(members)
+  await Promise.all(calls)
+  expect(reads).toBe(1)
+  expect(sql.all("SELECT incarnation FROM endpoints WHERE remote = 'z/impl'")).toEqual([{ incarnation: "next.0" }])
+})
+
+test("out-of-order directory reads across a revocation both use the newer membership", async () => {
+  const { hub, deps, m, members, sql } = await reviewHub()
+  const pending = Promise.withResolvers<typeof members>()
+  deps.objDirectory = () => pending.promise
+  const first = hub.objBootstrap(m)
+  hub.revoke({ actorId: "n" })
+  deps.objDirectory = () => [{ ...members[0]!, name: "New" }]
+  const second = await hub.objBootstrap(m)
+  pending.resolve(members)
+  for (const result of [await first, second]) expect(result).toMatchObject({ member: { name: "New" } })
+  expect(sql.all("SELECT role FROM obj_member_names WHERE id = 'mb_n'")).toEqual([{ role: "ended" }])
+})
+
+test("a directory outage still lets the alarm expire idle machines and re-arm", async () => {
+  const { hub, deps, clock, connect, ok, sql } = await reviewHub()
+  const socket = connect("grant", "m")
+  await ok(socket, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  socket.close()
+  hub.closed(socket)
+  clock.now += HUB_LIMITS.clientMachineIdleS * 1000
+  let reads = 0
+  deps.objDirectory = () => {
+    reads++
+    throw new Error("offline")
+  }
+  const next = await hub.alarm(async () => true)
+  expect(reads).toBe(1)
+  expect(sql.all("SELECT name FROM machines")).toEqual([])
+  expect(next).toBeGreaterThan(clock.now)
+  expect(next).toBe(hub.nextAlarm())
+})
+
+test("plain inbox, message and subscribe need no directory even on a hub with objectives", async () => {
+  const { deps, connect, ok, link } = await reviewHub()
+  const x = await link("x", "m")
+  const y = connect("client", "n")
+  await ok(y, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  const { id } = await ok(x, "forward", { from: "impl", params: { to: "desk/lead", body: "plain" } })
+  x.conn.subscribed = false
+  const back = await ok(y, "send", { to: "x/impl", body: "back" })
+  let reads = 0
+  deps.objDirectory = () => {
+    reads++
+    throw new Error("offline")
+  }
+  expect((await ok(y, "inbox")).messages).toMatchObject([{ id }])
+  expect((await ok(y, "message", { id })).message.id).toBe(id)
+  expect((await ok(x, "subscribe")).replayed).toBe(1)
+  expect(x.pushes("deliver").at(-1).message.id).toBe(back.id)
+  expect(reads).toBe(0)
+})
+
+test("mirror reconciles a replacement during a directory outage but holds publication until recovery", async () => {
+  const { deps, ok, link, create, request, frames, members, asM } = await reviewHub()
+  const z = await link("z", "n")
+  const mirror = (incarnation: string) => ok(z, "mirror", { endpoints: [{ ...rootView("impl"), incarnation }] })
+  await mirror("old.0")
+  const item = await create()
+  await request(item.id, "ada/z/impl")
+  frames.length = 0
+  deps.objDirectory = () => Promise.reject(new Error("offline"))
+  await mirror("new.0")
+  expect(frames).toEqual([])
+  deps.objDirectory = () => members
+  expect((await asM("obj_reviews", { item: item.id })).reviews[0].dismissal).toBe("ineligible")
+  expect(frames.map((f) => (f.frame.event as any).actor)).toEqual(["system"])
+})
+
 test("hub directory failure and truncation never erase the last membership", async () => {
-  const { hub, create, request, members, asM } = await reviewHub()
+  const { deps, create, request, members, asM } = await reviewHub()
   const { id } = await create()
   await request(id, "mb_n")
-  // biome-ignore lint/complexity/useLiteralKeys: interrupt the directory callback
-  const deps = hub["deps"]
   for (const read of [() => Promise.reject(new Error("offline")), () => Array(10_000).fill(members[0])]) {
     deps.objDirectory = read
     await expect(asM("obj_reviews", { item: id })).rejects.toMatchObject({ code: "unavailable" })
@@ -1710,7 +1874,7 @@ test("hub directory failure and truncation never erase the last membership", asy
 
 for (const removed of ["space", "org"]) {
   test(`B2/B3 hub review revocation from the ${removed} blocks replay, frames, inbox and wake for just that reader`, async () => {
-    const { request, create, link, ok, rpc, asM, n, call, code, decide, frames, members, hub, sql } = await reviewHub("private")
+    const { request, create, link, ok, rpc, asM, n, call, code, decide, frames, members, hub, deps, sql } = await reviewHub("private")
     const z = await link("z", "n")
     for (const principal of ["mb_n", "ada/z/impl"]) await asM("obj_space_member", { space: "work", principal, role: "member" })
     const { id } = await create()
@@ -1750,7 +1914,7 @@ for (const removed of ["space", "org"]) {
     expect(z.pushes("deliver")).toEqual([])
     // biome-ignore-start lint/complexity/useLiteralKeys: replay the same deferred delivery after revocation
     let wakes = 0
-    hub["deps"].machineWake = async () => {
+    deps.machineWake = async () => {
       wakes++
       return { ok: true, status: 200 }
     }
@@ -1761,6 +1925,17 @@ for (const removed of ["space", "org"]) {
     expect(wakes).toBe(0)
   })
 }
+
+test("a direct claim records its new controller and precedes its binding in the audit log", async () => {
+  const { connect, rpc, ok, sql } = await reviewHub()
+  const socket = connect("grant", "n")
+  const hello = { protocol: PROTOCOL, machine: "desk" }
+  expect((await rpc(socket, "hello", { ...hello, claim: { handle: "/" } })).error.data.code).toBe("invalid_params")
+  expect(sql.all("SELECT name FROM machines")).toEqual([])
+  await ok(socket, "hello", { ...hello, claim: { handle: "lead" } })
+  expect(sql.all("SELECT obj_controller FROM endpoints WHERE remote = 'desk/lead'")).toEqual([{ obj_controller: "mb_n" }])
+  expect(sql.all("SELECT event FROM audit WHERE event IN ('claim', 'machine_bind') ORDER BY id")).toEqual([{ event: "claim" }, { event: "machine_bind" }])
+})
 
 test("hub review direct grant survives disconnect and becomes ineligible on leave", async () => {
   const { connect, create, hub, ok, request, asM } = await reviewHub()
@@ -1869,7 +2044,7 @@ test("hub review guards follow stored mode, malformed settings and audited re-en
 })
 
 test("hub review guards commit with the policy and marker, then repair on reopen", async () => {
-  const { db, member, call, sql, hub } = setup()
+  const { db, member, call, sql, deps } = setup()
   const m = member("m", "owner")
   const guards = () => sql.all("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'obj_review_guard_v1_*'")
   const enable = () => call(m, "obj_space_create", { slug: "work", key: "W", settings: { review: required } })
@@ -1881,8 +2056,7 @@ test("hub review guards commit with the policy and marker, then repair on reopen
   await enable()
   expect(guards()).toHaveLength(3)
   for (const row of guards()) db.run(`DROP TRIGGER ${row.name}`)
-  // biome-ignore lint/complexity/useLiteralKeys: reopen the fixture's SQLite store
-  const reopen = () => new RelayHub(hub["deps"]).init({ user: "ada" })
+  const reopen = () => new RelayHub(deps).init({ user: "ada" })
   reopen()
   expect(guards()).toHaveLength(3)
   db.run("DROP TRIGGER obj_review_guard_v1_settings")
@@ -1894,21 +2068,40 @@ test("hub review guards commit with the policy and marker, then repair on reopen
   expect(() => db.run("UPDATE obj_spaces SET settings = '{}'")).toThrow(guardError)
 })
 
+test("a failed SQLite probe leaves existing guards untouched and a marked hub read-only", async () => {
+  const { deps, db, sql, create, m } = await reviewHub()
+  const { id } = await create()
+  db.run("DROP TRIGGER obj_review_guard_v1_insert")
+  db.run("CREATE TRIGGER obj_review_guard_v1_insert BEFORE INSERT ON obj_items BEGIN SELECT RAISE(ABORT, 'older guard'); END")
+  db.run("DROP TRIGGER obj_review_guard_v1_settings")
+  const guards = () => sql.all("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+  const before = guards()
+  const logged: string[] = []
+  const reopened = new RelayHub({ ...deps, reviews: false, log: (event) => logged.push(event) })
+  reopened.init({ user: "ada" })
+  expect(logged).toContain("relay_obj_review_guards_unavailable")
+  expect(guards()).toEqual(before)
+  expect((await reopened.objBootstrap(m)).capabilities).not.toContain("objectives.reviews")
+  const rpc = (method: string, params: object) => reopened.objRpc(m, { jsonrpc: "2.0", id: 1, method, params })
+  expect(await rpc("obj_get", { item: id })).toMatchObject({ result: { id } })
+  expect(await rpc("obj_update", { item: id, set: { title: "edit" } })).toMatchObject({ error: { data: { code: "unavailable" } } })
+  expect(() => db.run(legacy.close, id)).toThrow(guardError)
+  expect(guards()).toEqual(before)
+})
+
 test("hub review rechecks the grant and mirrored holder after waiting for the directory", async () => {
-  const { hub, link, create, request, rpc, ok, decide, members, asM } = await reviewHub()
+  const { deps, link, create, request, rpc, ok, decide, members, asM } = await reviewHub()
   const z = await link("z", "n")
   await ok(z, "mirror", { endpoints: [{ ...rootView("impl"), incarnation: "old.0" }] })
   const item = await create()
   const r = await request(item.id, "ada/z/impl")
-  // biome-ignore lint/complexity/useLiteralKeys: pause one directory read
-  const deps = hub["deps"]
   const pause = Promise.withResolvers<typeof members>()
   deps.objDirectory = () => pause.promise
   const vote = rpc(z, "obj_forward", { from: "impl", method: "obj_review_decide", params: decide(r) })
   deps.objDirectory = () => members
   await ok(z, "mirror", { endpoints: [{ ...rootView("impl"), incarnation: "next.0" }] })
   pause.resolve(members)
-  expect((await vote).error.data.code).toBe("unavailable")
+  expect((await vote).error.data.code).toBe("unauthorized")
   expect((await asM("obj_reviews", { item: item.id })).reviews[0]).toMatchObject({ decision: null, dismissal: "ineligible" })
 })
 

@@ -845,7 +845,7 @@ scenario(
     } finally {
       resume();
     }
-    await refused(vote, "unauthorized");
+    await expect(vote).rejects.toMatchObject({ data: { code: expect.stringMatching(/^(unauthorized|unavailable)$/) } });
     expect((await owner.reviews(item.id)).reviews[0]!.decision).toBeNull();
   },
   embeddedOnly,

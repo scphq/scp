@@ -135,7 +135,12 @@ function supportsReviewGuards(storage: DurableObjectStorage): boolean {
       throw new Error("review probe passed an unsafe write");
     });
   } catch (e) {
-    return inserting && String(e).includes("review probe refused") && !sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'obj_review_probe'").toArray().length;
+    if (!inserting || !String(e).includes("review probe refused")) return false;
+    try {
+      return !sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'obj_review_probe'").toArray().length;
+    } catch {
+      return false;
+    }
   }
   return false;
 }

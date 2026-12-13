@@ -1,7 +1,52 @@
-import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { expect, mock, test } from "bun:test";
 import { join } from "node:path";
 import { startRelay } from "./harness";
 import { reviewObject, reviewPolicy, seedReviewMembers } from "./review-fixture";
+
+test("the hosted guard probe disables review if even the rollback check fails", async () => {
+  mock.module("cloudflare:workers", () => ({
+    DurableObject: class {
+      constructor(
+        public ctx: DurableObjectState,
+        public env: unknown,
+      ) {}
+    },
+  }));
+  const path = "../src/hub/object";
+  const { OrgHub } = (await import(path)) as { OrgHub: new (ctx: unknown, env: unknown) => { fetch(request: Request): Promise<Response> } };
+  const db = new Database(":memory:");
+  const member = { id: "m", name: "M", role: "owner", since: 1 };
+  const DB = { prepare: () => ({ bind: () => ({ all: () => ({ success: true, results: [member] }) }) }) };
+  const bootstrap = async (fail: boolean) => {
+    const storage = {
+      get: (key: string) => (key === "hub:org" ? "ada" : false),
+      transactionSync: (run: () => unknown) => db.transaction(run)(),
+      sql: {
+        exec(query: string, ...args: (string | number | null)[]) {
+          if (fail && query.includes("sqlite_master") && query.includes("obj_review_probe")) throw new Error("inspection failed");
+          const rows = db.query(query).all(...args);
+          return { toArray: () => rows };
+        },
+      },
+    };
+    const hub = new OrgHub({ storage, getWebSockets: () => [] }, { DB });
+    const headers = { "x-scp-obj-caller": JSON.stringify({ member: "mb_m", name: "M", role: "owner", scoped: false }) };
+    const response = await hub.fetch(new Request("https://hub.internal/obj/bootstrap", { headers }));
+    return ((await response.json()) as { capabilities: string[] }).capabilities;
+  };
+  try {
+    expect(await bootstrap(false)).toContain("objectives.reviews");
+    db.run("INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)");
+    const guards = () => db.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'obj_review_guard_v1_*'").all();
+    expect(await bootstrap(true)).not.toContain("objectives.reviews");
+    expect(guards()).toHaveLength(0);
+    expect(await bootstrap(false)).toContain("objectives.reviews");
+    expect(guards()).toHaveLength(3);
+  } finally {
+    db.close();
+  }
+});
 
 test("Durable Object SQLite enforces hub review guards and rolls back transactionSync", async () => {
   const relay = await startRelay({ entry: join(import.meta.dir, "worker/obj-guards-entry.ts") });

@@ -533,6 +533,7 @@ export class RelayHub {
   private readonly gone = new Set<string>()
   private directoryRead = 0
   private directoryApplied = 0
+  private directoryPending: Promise<void> | null = null
   private directoryUnavailable = false
   /** the credentials of objectives calls over HTTP still running, each with whether it has since been revoked */
   private readonly objCredentials = new Set<{ credential: string; ended: boolean }>()
@@ -587,6 +588,7 @@ export class RelayHub {
   /** idempotent: migrates and records the account handle (the address user part, e.g. "ada"); call before handling each request */
   init(account: { user: string }): void {
     if (this.core && this.account === account.user) return
+    if (this.deps.reviews === false) this.deps.log?.("relay_obj_review_guards_unavailable", { account: account.user })
     const core = new FederatedCore(this.deps.sql, {
       user: account.user,
       limits: this.limits,
@@ -1022,6 +1024,7 @@ export class RelayHub {
     this.relay.identityTransaction(() => {
       if (match.actorId !== undefined && match.tokenId === undefined && this.deps.objectives !== false) {
         this.directoryApplied = ++this.directoryRead
+        this.directoryPending = null
         this.relay.endMember(`mb_${match.actorId}`)
       }
       const values = columns.map(([, value]) => value!)
@@ -1111,7 +1114,8 @@ export class RelayHub {
     this.setState("last_validated", now)
     const retry = this.objRetryAt !== null && this.objRetryAt <= now
     if (retry) this.objRetryAt = null
-    if (this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives()) await this.objListMembers()
+    if (this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives()) await this.tryObjDirectory()
+    if (retry && this.directoryUnavailable) this.objRetryAt ??= this.now() + FederatedCore.OBJ_RETRY_MS
     if (now - (this.state("last_sweep") ?? 0) >= SWEEP_MS) {
       this.relay.sweep()
       if (this.deps.objectives !== false) {
@@ -1430,6 +1434,7 @@ export class RelayHub {
       }
       core.identityTransaction(() => {
         this.bind(machine, conn.grant, "bridge", held)
+        if (!held) this.recordBinding(machine, "bridge")
         core.adoptClaimed(machine)
       })
       conn.role = "bridge"
@@ -1478,9 +1483,12 @@ export class RelayHub {
     }
     const { endpoint, token } = core.identityTransaction(() => {
       this.bind(machine, conn.grant, "client", held)
-      if (typeof params.resume === "string")
-        return { endpoint: core.resumeOn(machine, params.resume, conn.grant.labels ? (own) => grantLabels(conn.grant, own) : undefined), token: undefined }
-      return core.claimOn(machine, claim, "account")
+      const result =
+        typeof params.resume === "string"
+          ? { endpoint: core.resumeOn(machine, params.resume, conn.grant.labels ? (own) => grantLabels(conn.grant, own) : undefined), token: undefined }
+          : core.claimOn(machine, claim, "account")
+      if (!held) this.recordBinding(machine, "client")
+      return result
     })
     conn.grantBinding = this.binding(machine)
     conn.role = "client"
@@ -1526,7 +1534,6 @@ export class RelayHub {
   }
 
   private writeBinding(machine: string, grant: HubGrant, kind: "bridge" | "client", held: boolean): void {
-    const core = this.relay
     const now = this.now()
     if (held) {
       this.deps.sql.all(
@@ -1556,7 +1563,10 @@ export class RelayHub {
     )
     this.deps.sql.all(`DELETE FROM machine_tombstones WHERE name = ?`, machine)
     this.deps.sql.all(`DELETE FROM hub_state WHERE key = 'idle_since'`)
-    core.record("machine_bind", null, machine, { machine, kind })
+  }
+
+  private recordBinding(machine: string, kind: "bridge" | "client"): void {
+    this.relay.record("machine_bind", null, machine, { machine, kind })
     this.deps.log?.("relay_action", { account: this.account, machine, method: "machine_bind", code: "ok" })
   }
 
@@ -1615,9 +1625,14 @@ export class RelayHub {
       case "receipts":
         return core.receipts(me, params.id)
       case "message": {
-        await this.objListMembers()
         this.checkBinding(socket)
-        const message = core.delivered(me, params.id) ?? (params.member === true ? core.threadMessage(me, params.id) : null)
+        const read = () => core.delivered(me, params.id) ?? (params.member === true ? core.threadMessage(me, params.id) : null)
+        let message = read()
+        if (this.deps.objDirectory && message && core.isObjectiveMessage(message)) {
+          await this.objListMembers()
+          this.checkBinding(socket)
+          message = read()
+        }
         return { message: message && core.canReceiveObjective(me, message) ? message : null }
       }
       case "peers":
@@ -1678,13 +1693,19 @@ export class RelayHub {
         const query = { after: params.after as number | undefined, limit: params.limit as number | undefined }
         const deadline = Date.now() + this.waitMs(socket, params.wait_s)
         const read = async () => {
-          await this.objListMembers()
           this.checkBinding(socket)
           const messages: Envelope[] = []
           let after = query.after
+          let listed = !this.deps.objDirectory
           do {
             const page = core.inbox(me, { ...query, after })
             if (!page.length) break
+            if (!listed && page.some((m) => core.isObjectiveMessage(m))) {
+              await this.objListMembers()
+              this.checkBinding(socket)
+              listed = true
+              continue
+            }
             after = page.at(-1)!.seq
             messages.push(...page.filter((m) => core.canReceiveObjective(me, m)))
           } while (!messages.length)
@@ -1723,33 +1744,22 @@ export class RelayHub {
     this.checkBinding(socket, conn.grantBinding !== undefined)
     switch (method) {
       case "mirror": {
-        if (this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives()) {
-          await this.objListMembers()
-          this.checkBinding(socket)
-        }
+        // Apply holders in frame order, even while the old holder awaits the directory.
+        const refresh = this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives()
+        if (refresh && !conn.grantBinding) this.checkBinding(socket)
         const sync = syncPart(params.sync)
-        if (!sync) {
-          const full = params.full === true
-          const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), {
-            full,
-            auth: "account+bridge",
-            seen: new Set(),
-            syncEndpoints: SYNC_ENDPOINTS,
-          })
-          if (full) this.handshakes.delete(conn.id)
-          this.announce(machine, changes, full)
-          return { changed: changes.length }
-        }
-        const taken = this.syncs.take(machine, sync)
+        const taken = sync ? this.syncs.take(machine, sync) : null
+        const full = taken?.closing ?? params.full === true
         const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), {
-          full: taken.closing,
+          full,
           auth: "account+bridge",
           syncEndpoints: SYNC_ENDPOINTS,
-          ...(taken.seen ? { seen: taken.seen } : {}),
+          ...(taken?.seen ? { seen: taken.seen } : {}),
         })
-        taken.commit()
-        if (taken.closing) this.handshakes.delete(conn.id)
-        this.announce(machine, changes, taken.closing)
+        taken?.commit()
+        if (full) this.handshakes.delete(conn.id)
+        this.announce(machine, changes, full)
+        if (refresh && !this.directoryPending) await this.tryObjDirectory()
         return { changed: changes.length }
       }
       case "forward": {
@@ -1816,16 +1826,18 @@ export class RelayHub {
         const after = params.after ?? 0
         if (!Number.isInteger(after) || (after as number) < 0) throw new RelayError("invalid_params", "after is a seq")
         if (this.deps.crossAccount) core.xsenders(await this.xinbound())
-        if (conn.grantBinding) {
-          await this.objListMembers()
-          this.checkBinding(socket)
-        }
-        conn.subscribed = true
-        this.save(socket)
+        if (conn.grantBinding) this.checkBinding(socket)
+        let listed = !this.deps.objDirectory
         let cursor = 0
         let replayed = 0
         for (;;) {
           const page = core.pending(machine, Math.max(cursor, after as number), 200, cursor)
+          if (!listed && page.some((d) => core.isObjectiveMessage(d.message))) {
+            await this.objListMembers()
+            this.checkBinding(socket)
+            listed = true
+            continue
+          }
           const serves = this.objMachine(machine)
           for (const delivery of page) {
             if ((!serves && delivery.message.obj) || !core.canReceiveObjective(delivery.recipient, delivery.message)) continue
@@ -1842,6 +1854,8 @@ export class RelayHub {
           if (page.length) cursor = page[page.length - 1]!.seq
           if (page.length < 200) break
         }
+        conn.subscribed = true
+        this.save(socket)
         return { replayed, next: Math.max(cursor, after as number) }
       }
       case "ack":
@@ -2670,13 +2684,34 @@ export class RelayHub {
     return result
   }
 
-  /** reads the account's members from the host, when it lists them, for the objectives call about to run */
+  /** Maintenance can use the last directory. Hold publication until a complete read succeeds. */
+  private async tryObjDirectory(): Promise<void> {
+    try {
+      await this.objListMembers()
+    } catch {
+      this.deps.log?.("relay_obj_directory_unavailable", { account: this.account })
+    }
+  }
+
   private async objListMembers(): Promise<void> {
     if (!this.deps.objDirectory) return
-    const revision = ++this.directoryRead
+    if (this.directoryPending) return this.directoryPending
+    const pending = this.readDirectory(this.deps.objDirectory, ++this.directoryRead)
+    this.directoryPending = pending
     try {
-      const members = await this.deps.objDirectory()
-      if (revision < this.directoryApplied) throw new RelayError("unavailable", "stale objectives directory")
+      await pending
+    } finally {
+      if (this.directoryPending === pending) {
+        this.directoryPending = null
+        this.objFlush()
+      }
+    }
+  }
+
+  private async readDirectory(read: NonNullable<HubDeps["objDirectory"]>, revision: number): Promise<void> {
+    try {
+      const members = await read()
+      if (revision < this.directoryApplied) return
       this.relay.setObjDirectory(members)
       this.directoryApplied = revision
       this.directoryUnavailable = false
@@ -2684,7 +2719,6 @@ export class RelayHub {
       if (revision >= this.directoryApplied) this.directoryUnavailable = true
       throw new RelayError("unavailable", "objectives directory unavailable")
     }
-    this.objFlush()
   }
 
   /** a waiting caller as it stands now: a member's role read again, and a member whose membership ended, or a retired endpoint, ends the wait */
@@ -2754,7 +2788,7 @@ export class RelayHub {
 
   /** routes objectives messages to machines that serve objectives, tells dashboards of events and chats, and starts chats on their machines */
   objFlush(): void {
-    if (this.directoryUnavailable) return
+    if (this.directoryUnavailable || this.directoryPending) return
     let retry = true
     try {
       retry = this.objDrain()
@@ -3337,7 +3371,14 @@ export class RelayHub {
     let pushed = false
     for (const socket of this.deps.sockets()) {
       if (socket.conn.role === "bridge" && socket.conn.subscribed && socket.conn.machine === machine) {
-        if (delivery.message.obj) this.checkBinding(socket)
+        if (this.relay.isObjectiveMessage(delivery.message)) {
+          try {
+            this.checkBinding(socket)
+          } catch (error) {
+            if (error instanceof RelayError && error.code === "unauthorized") continue
+            throw error
+          }
+        }
         this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: delivery.endpoint, message: delivery.message } })
         pushed = true
       }
