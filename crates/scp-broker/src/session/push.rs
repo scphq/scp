@@ -1543,7 +1543,7 @@ pub(crate) mod tests {
                 .inject(main, &map(json!({"stop":true,"push_now":true})))
                 .await
                 .unwrap();
-            assert_eq!(texts(&first), [body.clone()]);
+            assert_eq!(texts(&first), std::slice::from_ref(&body));
             let receipt = map(json!({"seqs":[],"hold":null,"pending_stop":{
                 "session_id":"one","seqs":first["offered"],"read":first["offered"],
                 "hold":first["hold"],"push":true

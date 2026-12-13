@@ -1110,7 +1110,10 @@ mod tests {
             assert!(!codex_shell(&env(&[kimi, explicit]), Some("kimi")));
             assert!(codex_shell(&env(&[kimi]), Some(harness)));
             assert!(codex_shell(&env(&[kimi, disabled]), Some(harness)));
-            assert!(!codex_shell(&env(&[kimi, explicit, disabled]), Some("kimi")));
+            assert!(!codex_shell(
+                &env(&[kimi, explicit, disabled]),
+                Some("kimi")
+            ));
             assert!(codex_shell(&env(&[kimi, explicit, disabled]), None));
         }
     }
