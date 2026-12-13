@@ -184,7 +184,13 @@ export class JudgeGate {
   async send(from: string, params: SendParams, origin: Origin, deliver: Deliver): Promise<SendResult> {
     const policy = this.policy
     const body = params.body
-    if (!policy || policy.mode === "off" || typeof body !== "string" || new TextEncoder().encode(body).length > LIMITS.bodyBytes || findSecret(body))
+    if (
+      !policy ||
+      policy.mode === "off" ||
+      typeof body !== "string" ||
+      new TextEncoder().encode(body).length > LIMITS.bodyBytes ||
+      (!origin.decided && findSecret(body))
+    )
       return deliver(from, params, origin)
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.some((to) => this.o.core.foreignAccount(to) !== null)) {
@@ -371,7 +377,8 @@ export class JudgeGate {
     )
     if (!row) throw new RelayError("not_found", `no held message ${id}`)
     // a hold from before decisions may keep these members: never a checked decision or choice
-    const { decision: _decision, choice: _choice, ...params } = JSON.parse(row.params) as SendParams
+    const { decision: _decision, choice: _choice, ...kept } = JSON.parse(row.params) as SendParams
+    const params = kept as SendParams
     const { decided: _decided, ...origin } = JSON.parse(row.origin) as Origin
     const verdict = JSON.parse(row.verdict) as StoredVerdict
     let sent = params
@@ -492,7 +499,9 @@ export class JudgeGate {
   private hold(from: string, params: SendParams, origin: Origin, verdict: Verdict, groups: Map<string, string[]>, detail: JudgeAuditDetail): SendResult {
     const now = this.o.now()
     const id = newId("hold", now)
-    const stored: SendParams = { ...params, client_id: params.client_id ?? id }
+    // a hold never keeps a decision or choice: only decided hands them on, and the judge refuses those it would hold
+    const { decision: _decision, choice: _choice, ...kept } = params
+    const stored = { ...kept, client_id: params.client_id ?? id } as SendParams
     const to = [...groups.values()].flat()
     const record: StoredVerdict = { ...verdict, boundary: [...groups.keys()].join(" | "), to }
     this.o.sql.all(

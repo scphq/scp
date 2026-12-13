@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { type AdoptResult, type AuditRow, type Envelope, FakeJudgeClient, RelayError, type SendResult } from "@scp-dev/core"
+import { type AdoptResult, type AuditRow, type Envelope, FakeJudgeClient, RelayError, type SendParams, type SendResult } from "@scp-dev/core"
 import { RelayClient } from "./client"
 import { type Broker, type BrokerOptions, startBroker } from "./server"
 
@@ -94,12 +94,15 @@ describe("judge gate", () => {
       JSON.stringify({ title: "Pick", options: [{ id: "x", label: "X" }] }),
     )
     db.close()
-    const reviewer = await human(broker)
-    const sent = await reviewer.client.request<SendResult>("hold_release", { id: held.held!.hold_id })
+    const handed: SendParams[] = []
+    const sent = await broker.judge.release(held.held!.hold_id, { by: "owner" }, async (from, params, origin) => {
+      handed.push(params)
+      return broker.core.send(from, params, origin)
+    })
+    expect(handed).toEqual([{ to: "b", body: "held for review", client_id: expect.any(String) }])
     const [message] = await inbox(b)
     expect(message).toMatchObject({ id: sent.id, body: { text: "held for review" } })
     expect(message).not.toHaveProperty("decision")
-    expect(message).not.toHaveProperty("choice")
   })
 
   test("an adopt request passes through judging and a held request keeps its trusted marker on release", async () => {
