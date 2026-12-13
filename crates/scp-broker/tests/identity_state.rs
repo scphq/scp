@@ -2873,7 +2873,9 @@ async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled()
                answer = '{"endpoint":"ep_hub","mapping":{"item":"obj_1","short_id":"W-1","address":"acme/work/W-1"}}'"#,
         ),
         (
-            Some("CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"),
+            Some(
+                "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            ),
             r#"INSERT INTO obj_host_state VALUES ('renames:grant_maps:desk', '{"handles":{"a":"tool"}}')"#,
             "DELETE FROM obj_host_state",
         ),
