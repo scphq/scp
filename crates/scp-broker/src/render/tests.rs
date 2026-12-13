@@ -1046,7 +1046,7 @@ async fn kimi_never_waits_for_workers_and_only_spends_the_unread_hold_at_print()
 #[tokio::test]
 async fn kimi_delivers_workers_and_directives_once_on_continuation_or_the_next_prompt() {
     for parent in [false, true] {
-        for continued in [false, true] {
+        for outcome in ["dropped", "honoured", "steered"] {
             let (mut core, main, worker) = crate::session::worker_pair().await;
             let (sender, recipient, to) = if parent {
                 (main, worker, "w1")
@@ -1062,7 +1062,9 @@ async fn kimi_delivers_workers_and_directives_once_on_continuation_or_the_next_p
                 Case {
                     payload: json!({
                         "hook_event_name":event,"session_id":session,
-                        "stop_hook_active":active,"prompt":"go on","tool_name":"Read"
+                        "stop_hook_active":event == "Stop" && active,
+                        "is_steer":event == "UserPromptSubmit" && active,
+                        "prompt":"go on","tool_name":"Read"
                     }),
                     ..Case::stop(&["kimi"], json!({}), vec![])
                 }
@@ -1093,8 +1095,19 @@ async fn kimi_delivers_workers_and_directives_once_on_continuation_or_the_next_p
             assert!(run("Stop", "two", true).await.reply.is_none());
             run("PostToolUse", "one", false).await;
             assert!(receipt().await["read_at"].is_null());
-            if continued {
+            let continued = outcome != "dropped";
+            if outcome == "honoured" {
                 assert!(run("Stop", "one", true).await.reply.is_none());
+            } else if outcome == "steered" {
+                core.lock()
+                    .await
+                    .dispatch(sender, "send", &obj(json!({"to":to,"body":"result-43"})))
+                    .await
+                    .unwrap();
+                let steer = run("UserPromptSubmit", "one", true).await;
+                let reply = steer.reply.unwrap_or_default();
+                assert!(!reply.contains("result-42"));
+                assert!(reply.contains("result-43"));
             }
             let before = receipt().await;
             assert_eq!(before["read_at"].is_string(), continued);

@@ -21,9 +21,30 @@ const FEDERATED: [(&str, &str); 8] = [
     ("mirrored_active", "INTEGER"),
 ];
 
-fn expected_schema() -> Value {
+const TS_ONLY_TABLES: [&str; 2] = ["obj_bridge_grants", "obj_grant_receipts"];
+const TS_ONLY_COLUMNS: [(&str, &str); 3] = [
+    ("endpoints", ", obj_spend TEXT, obj_provider TEXT"),
+    ("grants", ", obj_provider TEXT, obj_bridge TEXT"),
+    ("obj_idem", ", op_id TEXT, send_state TEXT"),
+];
+
+fn fresh_schema() -> Vec<Value> {
     let mut rows: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("schema fixture");
+    rows.retain(|row| !TS_ONLY_TABLES.contains(&row["tbl_name"].as_str().expect("table")));
+    for (table, columns) in TS_ONLY_COLUMNS {
+        let row = rows
+            .iter_mut()
+            .find(|row| row["type"] == "table" && row["name"] == table)
+            .expect("table");
+        let sql = row["sql"].as_str().expect("table sql");
+        assert!(sql.contains(columns));
+        row["sql"] = json!(sql.replacen(columns, "", 1));
+    }
+    rows
+}
+
+fn expected_schema(mut rows: Vec<Value>) -> Value {
     for (name, sql) in [
         (
             "broker_chat_launches",
@@ -151,7 +172,7 @@ fn normalize(mut rows: Value) -> Value {
 async fn fresh_schema_matches_reference_with_judge_tables() {
     let temp = TempStore::new().await;
     migrate(temp.store.as_ref(), NOW).await.expect("migrate");
-    let expected = engine_schema(expected_schema());
+    let expected = engine_schema(expected_schema(fresh_schema()));
     assert_eq!(
         engine_schema(json_rows(
             temp.store.read(MASTER, &[]).await.expect("schema")
@@ -239,7 +260,7 @@ async fn reference_database_adds_judge_tables_without_changing_rows() {
         Value::Object(result)
     };
     let mut before = snapshot(0).await;
-    before["schema"] = engine_schema(expected_schema());
+    before["schema"] = engine_schema(expected_schema(schema.clone()));
     for row in before["endpoints"].as_array_mut().expect("endpoint rows") {
         for (column, _) in FEDERATED {
             row[column] = Value::Null;
@@ -323,6 +344,7 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
     }
     for (table, column) in [
         ("endpoints", "process"),
+        ("endpoints", "pending_stop"),
         ("messages", "link_parent"),
         ("grants", "bound_process"),
         ("deliveries", "restated_at"),
@@ -348,11 +370,25 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
         .expect("drop trigger");
     temp.store.all("CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'old trigger'); END", &[]).await.expect("old trigger");
     migrate(temp.store.as_ref(), NOW).await.expect("upgrade");
+    let columns = temp
+        .store
+        .all("PRAGMA table_info(endpoints)", &[])
+        .await
+        .expect("endpoint columns");
+    let added = columns.last().expect("appended column");
+    assert_eq!(added["name"], SqlValue::Text("pending_stop".into()));
+    assert_eq!(added["type"], SqlValue::Text("TEXT".into()));
+    let legacy = temp
+        .store
+        .read(
+            "SELECT process, pending_stop FROM endpoints WHERE id = 'ep_legacy'",
+            &[],
+        )
+        .await
+        .expect("legacy endpoint");
+    assert_eq!(legacy[0]["pending_stop"], SqlValue::Null);
     assert_eq!(
-        temp.store
-            .read("SELECT process FROM endpoints WHERE id = 'ep_legacy'", &[])
-            .await
-            .expect("process")[0]["process"],
+        legacy[0]["process"],
         SqlValue::Text("pid:42:Thu-Oct-9-10:00:00-2026".into())
     );
     let groups = temp

@@ -773,6 +773,12 @@ export interface StopWaitResult {
   brief?: true
 }
 
+export interface PromptedParams {
+  tldr_every?: number
+  steer?: boolean
+  session_id?: string
+}
+
 export interface InjectParams {
   stop?: boolean
   count?: boolean

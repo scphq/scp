@@ -450,21 +450,27 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     let hello = client
         .hello(map(json!({"transient": true, "claim": claim})))
         .await;
-    let every = tldr_every(env);
-    let prompted = if event.kind == "prompt" && named == "userpromptsubmit" {
-        let params = if every > 0 {
-            map(json!({"tldr_every": every}))
-        } else {
-            Json::new()
-        };
-        Some(client.request("prompted", params).await)
-    } else {
-        None
-    };
     let session = if event.agent.is_some() {
         None
     } else {
         as_string(field(payload, &["session_id", "sessionId"]))
+    };
+    let every = tldr_every(env);
+    let prompted = if event.kind == "prompt" && named == "userpromptsubmit" {
+        let mut params = Json::new();
+        if every > 0 {
+            params.insert("tldr_every".into(), json!(every));
+        }
+        if format == "kimi"
+            && payload.get("is_steer") == Some(&Value::Bool(true))
+            && let Some(id) = session
+        {
+            params.insert("steer".into(), json!(true));
+            params.insert("session_id".into(), json!(id));
+        }
+        Some(client.request("prompted", params).await)
+    } else {
+        None
     };
     if event.kind != "prompt" {
         let transcript = session

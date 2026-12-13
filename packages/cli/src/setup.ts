@@ -64,11 +64,11 @@ export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [
   the ${CLI_NAME} PATH finds (by that path) or --bin, and installs the relay hooks at user scope (Muse's as a plugin). Prints
   the plan; --write applies it (each file backed up next to itself as <file>.bak-<time>, its mode kept), then checks
   each harness's own MCP listing. Rerunning changes nothing.
-  The hooks report activity and deliver messages where the harness accepts them. A stop names each request
-  not yet answered once, and is held while a require_reply request waits. --block-stop-on-unread also holds it while
-  messages are unread; without it a hooks file keeps the stop hook it has. ${CLI_NAME} spawn returns at once from an
-  agent's shell. Claude Code, Codex, Grok and Muse can wait up to 600 s at a stop for worker messages or handbacks
-  (hooks install --push-wait). Only interactive Kimi sessions continue a held stop, once per turn.
+  The hooks report activity and hand the model new messages after tools and with prompts (with prompts only for Kimi).
+  A stop names each unanswered request once and is held while a require_reply request waits. --block-stop-on-unread
+  also holds it while messages are unread. Without it a hooks file keeps the stop hook it has. ${CLI_NAME} spawn returns
+  at once from an agent's shell. Claude Code, Codex, Grok and Muse can wait up to 600 s at a stop for worker messages
+  or handbacks (hooks install --push-wait). Only interactive Kimi sessions continue a held stop, once per turn.
   In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.
   Kimi stops never wait for workers. The hook cannot tell the modes apart and a wait would hang kimi -p.
   --no-hooks mounts the MCP shim only.

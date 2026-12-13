@@ -107,7 +107,7 @@ for (const mode of hookModes)
       args: string[],
       inject: Record<string, unknown>,
       waits: StopWaitResult[] = [],
-      options: { env?: Record<string, string>; payload?: Record<string, unknown> } = {},
+      options: { env?: Record<string, string>; payload?: Record<string, unknown>; failPrompted?: boolean } = {},
     ) {
       const calls: Call[] = []
       const deadlines: number[] = []
@@ -116,6 +116,7 @@ for (const mode of hookModes)
         hello: async () => ({ endpoint: { title: "t" } }),
         request: async (method: string, params: Record<string, unknown>) => {
           calls.push([method, params])
+          if (method === "prompted" && options.failPrompted) throw new Error("prompted failed")
           if (method === "inject") return { messages: [], offered: [], hold: null, more: 0, unread: 0, block: false, ...inject }
           if (method === "stop_wait") return waits.length > 1 ? waits.shift() : waits[0]
           return {}
@@ -304,6 +305,16 @@ for (const mode of hookModes)
         expect(sent("injected")).toEqual([{ seqs: [], hold: null, stop: true }])
       })
 
+      test("Kimi still delivers available messages when prompted fails", async () => {
+        const { reply, sent } = await stop(["kimi"], { messages: [DONE], offered: [12], hold: "hld_1" }, [], {
+          payload: { hook_event_name: "UserPromptSubmit", session_id: "one", prompt: "go", is_steer: "true" },
+          failPrompted: true,
+        })
+        expect(sent("prompted")).toEqual([{ tldr_every: 10 }])
+        expect(reply ?? "").toContain("done-42")
+        expect(sent("injected")).toHaveLength(1)
+      })
+
       test("Kimi never waits on workers, even with an installed push wait", async () => {
         for (const args of [["kimi"], ["kimi", PUSH_WAIT, "570"]]) {
           const { sent, reply, deadlines } = await stop(args, { workers: 1 }, [{ ...EMPTY, workers: [] }], {
@@ -348,8 +359,8 @@ for (const mode of hookModes)
     })
 
     for (const source of ["worker", "parent"] as const) {
-      for (const continued of [false, true]) {
-        test(`Kimi delivers a ${source} message once when a denied stop is ${continued ? "honoured" : "dropped"}`, async () => {
+      for (const outcome of ["dropped", "honoured", "steered"]) {
+        test(`Kimi delivers a ${source} message once when a denied stop is ${outcome}`, async () => {
           const root = mkdtempSync(join(tmpdir(), "hook-kimi-"))
           const dir = join(root, "state")
           const broker = await startBroker({ dir, policyPath: join(root, "policy.json"), idleMs: 0 })
@@ -370,7 +381,7 @@ for (const mode of hookModes)
           const sender = source === "worker" ? worker : parent
           const { id } = await sender.request<{ id: string }>("send", { to: target, body: "result-42" })
           const receipt = async () => (await sender.request<MessageReceipts>("receipts", { id })).recipients[0]!
-          const run = (event: string, session = "session_k", active = false) =>
+          const run = (event: string, session = "session_k", extra: Record<string, unknown> = {}) =>
             runHook(["kimi"], {
               env: cleanEnv({ HOME: root, SCP_DIR: dir, SCP_SESSION: "kimi-stop", SCP_NAME: target }),
               cwd: root,
@@ -378,7 +389,8 @@ for (const mode of hookModes)
                 JSON.stringify({
                   hook_event_name: event,
                   session_id: session,
-                  ...(event === "Stop" ? { stop_hook_active: active } : event === "PostToolUse" ? { tool_name: "Read" } : { prompt: "go on" }),
+                  ...(event === "Stop" ? { stop_hook_active: false } : event === "PostToolUse" ? { tool_name: "Read" } : { prompt: "go on" }),
+                  ...extra,
                 }),
               ]),
               connect: () => RelayClient.connect(broker.socket),
@@ -390,10 +402,17 @@ for (const mode of hookModes)
             permissionDecisionReason: expect.stringContaining("result-42"),
           })
           expect(await receipt()).toMatchObject({ read_at: null, shown_at: null })
-          expect(await run("Stop", "other", true)).toBeUndefined()
+          expect(await run("Stop", "other", { stop_hook_active: true })).toBeUndefined()
           await run("PostToolUse")
           expect(await receipt()).toMatchObject({ read_at: null, shown_at: null })
-          if (continued) expect(await run("Stop", "session_k", true)).toBeUndefined()
+          const continued = outcome !== "dropped"
+          if (outcome === "honoured") expect(await run("Stop", "session_k", { stop_hook_active: true })).toBeUndefined()
+          if (outcome === "steered") {
+            await sender.request("send", { to: target, body: "result-43" })
+            const steer = await run("UserPromptSubmit", "session_k", { is_steer: true })
+            expect(steer ?? "").not.toContain("result-42")
+            expect(steer).toContain("result-43")
+          }
           const before = await receipt()
           expect(before.read_at !== null).toBe(continued)
           const prompt = await run("UserPromptSubmit", "other")
@@ -402,7 +421,7 @@ for (const mode of hookModes)
           const after = await receipt()
           expect(after.read_at).not.toBeNull()
           if (continued) expect(after).toEqual(before)
-          expect(await run("Stop", "session_k", true)).toBeUndefined()
+          expect(await run("Stop", "session_k", { stop_hook_active: true })).toBeUndefined()
           expect((await run("UserPromptSubmit")) ?? "").not.toContain("result-42")
           expect((await run("Stop")) ?? "").not.toContain("result-42")
           expect(await receipt()).toEqual(after)

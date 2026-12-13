@@ -946,6 +946,16 @@ pub struct StopWaitResult {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptedParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tldr_every: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InjectParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop: bool,

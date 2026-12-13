@@ -4862,7 +4862,7 @@ export class RelayCore {
    * `directive_seqs`. Any call says `brief` once the session was shown the full preamble ({@link briefed}), and one that is no stop names in
    * `intro` the spawner of an endpoint a `swarm spawn` grant placed, with the grant's steer key in `intro_key`, until a hook showed it
    * ({@link introduced}). A hook of another process than the one holding the endpoint (a child that inherited the session key) gets nothing.
-   * A wake also offers live workers' messages.
+   * A wake or a prompt with `promptOnly` also offers live workers' messages. The latter uses `LIMITS.pushBytes`.
    */
   inject(
     endpoint: string,
@@ -5155,10 +5155,10 @@ export class RelayCore {
   }
 
   /** a hook saw the user submit a prompt: the push budget starts over and a stop waiting on workers ends; whether it counted */
-  prompted(endpoint: string, options: { transient?: boolean; process?: string } = {}): boolean {
+  prompted(endpoint: string, options: { transient?: boolean; process?: string; steerSession?: string } = {}): boolean {
     const me = this.mustEndpoint(endpoint)
     if (!this.holds(me, options)) return false
-    this.finishStop(me)
+    this.finishStop(me, options.steerSession ? { kind: "steer", session: options.steerSession } : undefined)
     this.sql.all(`UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0 WHERE id = ?`, endpoint)
     this.turnRuns(endpoint)
     this.settle(endpoint)
@@ -5294,12 +5294,13 @@ export class RelayCore {
     this.sql.all(`UPDATE endpoints SET pending_stop = ? WHERE id = ?`, JSON.stringify(pending), endpoint)
   }
 
-  private finishStop(me: EndpointRow, continued?: string): void {
+  private finishStop(me: EndpointRow, signal?: { kind: "stop" | "session_end" | "steer"; session: string }): void {
     if (!me.pending_stop) return
     const pending = JSON.parse(me.pending_stop) as PendingStop
-    if (continued !== undefined && pending.session_id !== continued) return
+    const same = signal?.session === pending.session_id
+    if (signal && signal.kind !== "steer" && !same) return
     const { seqs, hold, read, restated, nudged, push, preamble } = pending
-    if (continued === undefined) {
+    if (!same || signal?.kind === "session_end") {
       if (hold) this.sql.all(`UPDATE deliveries SET offered_hold = NULL, offered_until = NULL WHERE endpoint = ? AND offered_hold = ?`, me.id, hold)
     } else {
       const current = new Set(
@@ -5951,9 +5952,6 @@ export class RelayCore {
     this.sql.all(`DELETE FROM activity WHERE id <= ?`, row.id - LIMITS.activityKeep)
     const me = this.mustEndpoint(endpoint)
     const own = this.holds(me, options)
-    if (own && !agent && params.kind === "stop" && params.stop_hook_active === true && typeof params.session_id === "string")
-      this.finishStop(me, params.session_id)
-    if (own && !agent && params.kind === "session_end") this.finishStop(me)
     if (own && !agent && options.transient && options.probe && params.kind !== "session_end") {
       const current = this.mustEndpoint(endpoint)
       if (current.harness === "claude-code" && current.process === options.process)
@@ -5970,6 +5968,8 @@ export class RelayCore {
       this.turnRuns(endpoint)
     }
     if (own && !agent && typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id)) {
+      if (params.kind === "session_end" || (params.kind === "stop" && params.stop_hook_active === true))
+        this.finishStop(me, { kind: params.kind, session: params.session_id })
       this.sql.all(
         `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
         params.session_id,

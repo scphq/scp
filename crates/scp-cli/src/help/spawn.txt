@@ -18,7 +18,8 @@ The command starts after -- or at the first word that is not one of these flags.
 
 It returns at once, printing the worker's name and its runner's pid: do not background it (no &, no
 run_in_background). A failure before the harness starts (bad flags, a refused grant, no such harness) fails the
-spawn itself. Your stop waits for the worker's messages (hooks install --push-wait, default 600 s).
+spawn itself. On harnesses that wait for workers, hooks install --push-wait sets the wait (default 600 s).
+Kimi stops only offer results already available.
 Handback: when the harness exits you get its exit code and its reply, cleaned and redacted (a claude -p worker:
 all its replies since its prompt, from its transcript; other harnesses: their final output), and each of your
 messages it never applied as steer not applied: <text>. A worker that never joined, exited non-zero or left no

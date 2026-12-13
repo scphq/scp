@@ -1958,7 +1958,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return { ...rest, messages: [], offered: [], hold: null, more: workerResults(result), others: result.others + others_shown }
       }
       case "prompted": {
-        const prompted = core.prompted(me, hookOf(s))
+        const prompted = core.prompted(me, {
+          ...hookOf(s),
+          ...(params.steer === true && typeof params.session_id === "string" ? { steerSession: params.session_id } : {}),
+        })
         if (prompted) wake(me)
         const tldr = prompted && typeof params.tldr_every === "number" && core.tldrDue(me, params.tldr_every)
         return { prompted, ...(tldr ? { tldr } : {}) }

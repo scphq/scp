@@ -16,6 +16,7 @@ import {
   PEEK,
   PREAMBLE,
   PREAMBLE_BRIEF,
+  type PromptedParams,
   RelayError,
   redactSecrets,
   shortId,
@@ -789,7 +790,12 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     const posted: Promise<unknown>[] = [client.hello({ transient: true, claim })]
     const every = tldrEvery(options.env)
     const prompted =
-      event.kind === "prompt" && named === "userpromptsubmit" ? client.request<{ tldr?: boolean }>("prompted", every ? { tldr_every: every } : {}) : undefined
+      event.kind === "prompt" && named === "userpromptsubmit"
+        ? client.request<{ tldr?: boolean }>("prompted", {
+            ...(every ? { tldr_every: every } : {}),
+            ...(format === "kimi" && payload.is_steer === true && harnessSession ? { steer: true, session_id: harnessSession } : {}),
+          } satisfies PromptedParams)
+        : undefined
     if (prompted) posted.push(prompted)
     if (event.kind !== "prompt") {
       const session = event.agent ? undefined : asString(field(payload, "session_id", "sessionId"))
@@ -819,7 +825,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
       ...(format === "kimi" ? { prompt_only: true, ...(stop && waits !== undefined ? { push_now: true } : {}) } : {}),
     }
     const offer = () => client.request<Injected>("inject", params)
-    const injected = !inject ? undefined : format === "kimi" && prompted ? prompted.then(offer) : offer()
+    const injected = !inject ? undefined : format === "kimi" && prompted ? prompted.then(offer, offer) : offer()
     const [result, hello] = await Promise.allSettled([injected, ...posted])
     const ended = async () => {
       if (stop && hello?.status === "fulfilled") await queueWake(client, claim, format, (hello.value as HelloResult).endpoint, options.env)

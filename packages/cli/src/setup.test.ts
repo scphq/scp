@@ -27,6 +27,7 @@ import {
   relaySetup,
   type RunResult,
   SETUP_HARNESSES,
+  SETUP_HELP,
   type SetupOptions,
   verifyMount,
   verifyMusePlugin,
@@ -402,6 +403,10 @@ describe("relay setup", () => {
     expect(readJson(f.files.kimi)).toEqual({ mcpServers: { [SERVER]: { command: f.swarm, args: ["mcp", "--harness", "kimi"], deferred: false } } })
     expect(mode(f.files.kimi)).toBe(0o600)
     expect(text).toContain("kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)")
+  })
+
+  test("setup help distinguishes Kimi prompt delivery from after-tool delivery", () => {
+    expect(SETUP_HELP).toContain("hand the model new messages after tools and with prompts (with prompts only for Kimi)")
   })
 
   test("Kimi hooks follow the first line break and leave a CRLF config intact on uninstall", () => {

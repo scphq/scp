@@ -10,6 +10,13 @@ use crate::scrub::{find_secret, redact_secrets, strip_control};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
 
+enum StopSignal<'a> {
+    Release,
+    Steer(&'a str),
+    Active(&'a str),
+    End(&'a str),
+}
+
 pub fn js_whitespace(c: char) -> bool {
     matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
 }
@@ -274,7 +281,12 @@ impl Core {
         if !self.holds(&me, hook).await? {
             return Ok(json!({"prompted":false}));
         }
-        self.finish_stop(&me, None).await?;
+        let signal = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|_| flag(params, "steer"))
+            .map_or(StopSignal::Release, StopSignal::Steer);
+        self.finish_stop(&me, signal).await?;
         self.store
             .all(
                 "UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0 WHERE id = ?",
@@ -829,7 +841,10 @@ impl Core {
         Ok(out)
     }
 
-    /// An unblocked stop with push_now can take worker messages in the initial offer.
+    /// Offers unseen unread deliveries oldest first, held from other hooks until confirmed or expired.
+    /// A count reports unread totals. A stop also checks whether to block and, with `push_now`,
+    /// offers ready worker messages if unblocked. A `prompt_only` prompt includes live workers
+    /// and uses the push byte budget.
     pub async fn inject(
         &mut self,
         conn: ConnectionId,
@@ -1155,7 +1170,7 @@ impl Core {
                 seq_list(Some(seqs), self.cap("inboxPage", 100))?;
             }
         }
-        self.finish_stop(&me, None).await?;
+        self.finish_stop(&me, StopSignal::Release).await?;
         self.store
             .all(
                 "UPDATE endpoints SET pending_stop = ? WHERE id = ?",
@@ -1165,17 +1180,21 @@ impl Core {
         Ok(())
     }
 
-    async fn finish_stop(&mut self, me: &Row, continued: Option<&str>) -> Result<(), RpcError> {
+    async fn finish_stop(&mut self, me: &Row, signal: StopSignal<'_>) -> Result<(), RpcError> {
         let Some(raw) = text(me, "pending_stop") else {
             return Ok(());
         };
         let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
         let pending: PendingStop = serde_json::from_str(raw).map_err(|_| RpcError::internal())?;
-        if continued.is_some_and(|session| session != pending.session_id) {
-            return Ok(());
-        }
+        let confirm = match signal {
+            StopSignal::Release => false,
+            StopSignal::Steer(session) => session == pending.session_id,
+            StopSignal::Active(session) if session == pending.session_id => true,
+            StopSignal::End(session) if session == pending.session_id => false,
+            _ => return Ok(()),
+        };
         let mut receipt = pending.receipt;
-        if continued.is_none() {
+        if !confirm {
             if let Some(hold) = receipt.hold {
                 self.store.all("UPDATE deliveries SET offered_hold = NULL, offered_until = NULL WHERE endpoint = ? AND offered_hold = ?", &[sv(endpoint), sv(hold)]).await?;
             }
@@ -1436,13 +1455,6 @@ impl Core {
         } else {
             None
         };
-        if own && agent.is_none() {
-            if kind == "stop" && flag(params, "stop_hook_active") && reported.is_some() {
-                self.finish_stop(&me, reported).await?;
-            } else if kind == "session_end" {
-                self.finish_stop(&me, None).await?;
-            }
-        }
         if own && agent.is_none() && kind == "tool" {
             self.settle(id).await?;
             self.turn_runs(id).await?;
@@ -1451,6 +1463,11 @@ impl Core {
             && agent.is_none()
             && let Some(session) = reported
         {
+            if kind == "stop" && flag(params, "stop_hook_active") {
+                self.finish_stop(&me, StopSignal::Active(session)).await?;
+            } else if kind == "session_end" {
+                self.finish_stop(&me, StopSignal::End(session)).await?;
+            }
             let transcript = params
                 .get("transcript_path")
                 .and_then(Value::as_str)

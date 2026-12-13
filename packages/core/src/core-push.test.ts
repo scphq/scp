@@ -45,6 +45,43 @@ function setup() {
 }
 
 describe("pending stops", () => {
+  test("migration appends a nullable pending stop to existing endpoints", () => {
+    const { core, db, main } = setup()
+    db.exec("ALTER TABLE endpoints DROP COLUMN pending_stop")
+    core.migrate()
+    core.migrate()
+    expect(db.query("PRAGMA table_info(endpoints)").all().at(-1)).toMatchObject({ name: "pending_stop", type: "TEXT", notnull: 0 })
+    expect(db.query("SELECT pending_stop FROM endpoints WHERE id = ?").get(main.id)).toEqual({ pending_stop: null })
+  })
+
+  test("a steer confirms only its own session's pending stop", () => {
+    for (const session of ["one", "two"]) {
+      const { core, main, spawn } = setup()
+      const worker = spawn("w1", 10).endpoint!
+      core.send(worker.id, { to: "main", body: "result" })
+      const offer = core.inject(main.id, { stop: true, pushNow: true })
+      core.pendingStop(main.id, { session_id: "one", hold: offer.hold, seqs: offer.offered, read: offer.offered, push: true })
+      core.prompted(main.id, { steerSession: session })
+      const next = core.inject(main.id, { promptOnly: true })
+      expect(next.offered).toEqual(session === "one" ? [] : offer.offered)
+      expect(next.unread).toBe(session === "one" ? 0 : 1)
+      expect(core.stopWait(main.id).pushes_left).toBe(LIMITS.pushes)
+    }
+  })
+
+  test("a session end needs the pending session id to release the hold", () => {
+    const { core, main, spawn } = setup()
+    const worker = spawn("w1", 10).endpoint!
+    core.send(worker.id, { to: "main", body: "result" })
+    const offer = core.inject(main.id, { stop: true, pushNow: true })
+    core.pendingStop(main.id, { session_id: "one", hold: offer.hold, seqs: offer.offered, read: offer.offered })
+    core.event(main.id, { kind: "session_end", session_id: "two" })
+    core.event(main.id, { kind: "session_end" })
+    expect(core.inject(main.id, { promptOnly: true }).offered).toEqual([])
+    core.event(main.id, { kind: "stop", session_id: "one", stop_hook_active: true })
+    expect(core.inbox(main.id)).toHaveLength(0)
+  })
+
   test("a prompt or session end releases the original hold immediately, even for a result larger than a normal injection", () => {
     for (const end of [false, true]) {
       const { core, main, spawn } = setup()

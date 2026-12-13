@@ -3,11 +3,14 @@ swarm setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join a
   the swarm PATH finds (by that path) or --bin, and installs the relay hooks at user scope (Muse's as a plugin). Prints
   the plan; --write applies it (each file backed up next to itself as <file>.bak-<time>, its mode kept), then checks
   each harness's own MCP listing. Rerunning changes nothing.
-  The hooks report activity and hand the model new messages after tools and with prompts; a stop names each request
-  not yet answered once, and is held while a require_reply request waits. --block-stop-on-unread also holds it while
-  messages are unread; without it a hooks file keeps the stop hook it has. swarm spawn returns at once from an
-  agent's shell; while the workers it started run, a stop waits up to 600 s for their next message or handback (hooks
-  install --push-wait), so results arrive by themselves. --no-hooks mounts the MCP shim only.
+  The hooks report activity and hand the model new messages after tools and with prompts (with prompts only for Kimi).
+  A stop names each unanswered request once and is held while a require_reply request waits. --block-stop-on-unread
+  also holds it while messages are unread. Without it a hooks file keeps the stop hook it has. swarm spawn returns
+  at once from an agent's shell. Claude Code, Codex, Grok and Muse can wait up to 600 s at a stop for worker messages
+  or handbacks (hooks install --push-wait). Only interactive Kimi sessions continue a held stop, once per turn.
+  In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.
+  Kimi stops never wait for workers. The hook cannot tell the modes apart and a wait would hang kimi -p.
+  --no-hooks mounts the MCP shim only.
   --join auto (the default) puts every hooked session on the relay when it starts; --join manual keeps a session off it
   until it runs swarm join <name> (or calls relay_join); saved in ~/.config/scp/config.json with --write.
   --engine auto uses a matching native hook client when installed; ts forces Node, native requires it.

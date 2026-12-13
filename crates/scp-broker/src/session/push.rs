@@ -1505,6 +1505,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_steer_confirms_only_its_own_sessions_pending_stop() {
+        for session in ["one", "two"] {
+            let (mut core, main, worker) = worker_pair().await;
+            send(&mut core, worker, "main", "result").await;
+            let first = core
+                .inject(main, &map(json!({"stop":true,"push_now":true})))
+                .await
+                .unwrap();
+            let receipt = map(json!({"seqs":[],"hold":null,"pending_stop":{
+                "session_id":"one","seqs":first["offered"],"read":first["offered"],
+                "hold":first["hold"],"push":true
+            }}));
+            core.injected_rpc(main, &receipt).await.unwrap();
+            let steer = map(json!({"steer":true,"session_id":session}));
+            core.prompted_rpc(main, &steer).await.unwrap();
+            let prompt = map(json!({"prompt_only":true}));
+            let next = core.inject(main, &prompt).await.unwrap();
+            if session == "one" {
+                assert_eq!(next["unread"], 0);
+                assert!(texts(&next).is_empty());
+            } else {
+                assert_eq!(next["unread"], 1);
+                assert_eq!(texts(&next), ["result"]);
+            }
+            assert_eq!(stop(&mut core, main, true).await["pushes_left"], 20);
+        }
+    }
+
+    #[tokio::test]
     async fn a_prompt_or_session_end_releases_a_pending_stop_without_spending_a_push() {
         for end in [false, true] {
             let (mut core, main, worker) = worker_pair().await;
@@ -1524,6 +1553,13 @@ pub(crate) mod tests {
             let prompt = map(json!({"prompt_only":true}));
             assert!(texts(&core.inject(main, &prompt).await.unwrap()).is_empty());
             if end {
+                for other in [
+                    json!({"kind":"session_end","session_id":"two"}),
+                    json!({"kind":"session_end"}),
+                ] {
+                    core.event(main, &map(other)).await.unwrap();
+                    assert!(texts(&core.inject(main, &prompt).await.unwrap()).is_empty());
+                }
                 core.event(main, &map(json!({"kind":"session_end","session_id":"one"})))
                     .await
                     .unwrap();

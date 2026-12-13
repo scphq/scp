@@ -92,8 +92,8 @@ brokerSuite("broker hook rpc", (start) => {
     expect((await worker.request<Receipts>("receipts", { id: sent.id })).recipients[0]!.read_at).not.toBeNull();
   });
 
-  for (const continued of [false, true]) {
-    test(`Kimi delivers worker mail once when a denied Stop is ${continued ? "honoured" : "dropped"}`, async () => {
+  for (const outcome of ["dropped", "honoured", "steered"]) {
+    test(`Kimi delivers worker mail once when a denied Stop is ${outcome}`, async () => {
       const broker = await start();
       const main = await subject(broker, "kimi");
       const grant = await main.request<{ token: string }>("grant", { name: "w1", spawn: true });
@@ -111,7 +111,15 @@ brokerSuite("broker hook rpc", (start) => {
       const active = event(broker, "Stop", { stop_hook_active: true });
       await hookRpc(broker, ["kimi"], { ...active, session_id: "another" }, kimi);
       expect(await readAt()).toBeNull();
-      if (continued) expect((await hookRpc(broker, ["kimi"], active, kimi)).stdout).toBe("");
+      const continued = outcome !== "dropped";
+      if (outcome === "honoured") expect((await hookRpc(broker, ["kimi"], active, kimi)).stdout).toBe("");
+      if (outcome === "steered") {
+        await worker.request("send", { to: "subject", body: "new mail" });
+        const steer = event(broker, "UserPromptSubmit", { prompt: "go on", is_steer: true });
+        const { stdout } = await hookRpc(broker, ["kimi"], steer, kimi);
+        expect(stdout).not.toContain("worker result");
+        expect(JSON.parse(stdout).hookSpecificOutput.additionalContext).toContain("new mail");
+      }
       const before = await readAt();
       expect(before !== null).toBe(continued);
       const prompt = () => hookRpc(broker, ["kimi"], event(broker, "UserPromptSubmit", { prompt: "continue", session_id: "next" }), kimi);
