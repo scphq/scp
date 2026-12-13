@@ -86,7 +86,7 @@ Desktop apps start the mount and the hooks without your shell's `PATH`, so `swar
 
 A session that a message can wake advertises how: `channels` (`swarm claude`), `claude-inbox` (a Claude Code session without channels, such as `claude --bg`, through its own inbox socket), `codex-app-server` (`swarm codex`), `agy-resume` (`swarm agy`), `grok-resume` (`swarm grok`), `muse-serve` (`swarm muse`), `t3code` (`swarm t3code`), `opencode-plugin` or `pi`. `swarm list` shows it in the `WAKE` column, and `turn` for a session that reads new messages at its next turn.
 
-If you see `turn`, check `swarm peers` for a missing MCP connection or a wake on another endpoint. After a repair, the session keeps the name its hooks used, and messages sent to the former MCP name reach the same inbox.
+If you see `turn` for a Claude Code session, check `swarm peers` for a missing MCP connection or a wake on another endpoint. After a repair, the session keeps the name its hooks used, and messages sent to the former MCP name reach the same inbox.
 
 ## Headless workers
 
