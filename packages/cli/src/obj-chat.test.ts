@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RelayUsage } from "./common"
@@ -9,10 +9,12 @@ import { BrokerUnavailable } from "@scp-dev/broker"
 import { RelayError } from "@scp-dev/core"
 import {
   CHAT_RULES,
+  type ChatDeps,
   chatEnvironment,
   chatInput,
   type ChatState,
   chatTurn,
+  codexHeaders,
   RECONNECT_MS,
   PROMPT_BYTES,
   runChat,
@@ -134,6 +136,19 @@ describe("the side-chat launcher", () => {
     expect(prompt).toContain("9 earlier turns")
     expect(prompt).toEndWith(`Person: ${"last?".repeat(3200)}`)
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(PROMPT_BYTES)
+  })
+
+  test("a resumed turn skips the digest and a rebuild restores it with only bounded chat history", async () => {
+    const large = { err: header(fresh), out: "🐝".repeat(16_384) }
+    const { argv } = await conversation("codex", [large, large, large, { code: 1 }, {}], { ...launch, peek_digest: digest })
+    expect(argv[0]!.at(-1)).toContain(JSON.stringify(turn.text))
+    for (let i = 1; i <= 3; i++) expect(argv[i]).toEqual(["exec", "resume", "--skip-git-repo-check", fresh, `Person: question ${i}`])
+    const rebuilt = argv[4]!.at(-1)!
+    expect(Buffer.byteLength(rebuilt)).toBeLessThanOrEqual(PROMPT_BYTES)
+    expect(rebuilt).toContain(JSON.stringify(turn.text))
+    expect(rebuilt).toContain("2 earlier turns of this chat are left out")
+    expect(rebuilt).toContain("Person: question 2")
+    expect(rebuilt).toEndWith("Person: question 4")
   })
 
   test("a harness gets the digest but launcher diagnostics and broker requests do not", async () => {
@@ -313,6 +328,236 @@ function fakeClient(answer: (method: string, params: Record<string, unknown>) =>
   }
   return client
 }
+
+const source = "10447f74-4016-4130-98c4-a10bd45ecabd"
+const fresh = "22098bda-57cf-46cc-a32e-0badeb443f9f"
+const other = "4adb870b-4059-4bab-8ba3-ce31186782c2"
+const sessionLine = (id: string) => `session id: ${id}\n`
+const header = (...ids: string[]) => `${ids.map(sessionLine).join("")}--------\n`
+type Output = { out?: string; err?: string; code?: number; trap?: boolean }
+
+/** A stand-in harness with one scripted result per process. */
+async function conversation(harness: string, outputs: Output[], fields: Record<string, unknown> = {}, questions = outputs.map((_, i) => `question ${i}`)) {
+  const dir = mkdtempSync(join(tmpdir(), "obj-chat-session-"))
+  try {
+    const launch = line({ harness, session: source, cwd: dir, seed: "original decision", ...fields })
+    const input = chatInput(launch)
+    const program = harness === "claude-code" ? "claude" : harness
+    writeFileSync(
+      join(dir, program),
+      `#!${process.execPath}
+import { appendFileSync, existsSync, readFileSync } from "node:fs"
+const n = existsSync("runs") ? readFileSync("runs", "utf8").trim().split("\\n").length : 0
+const argv = process.argv.slice(2)
+appendFileSync("runs", JSON.stringify(argv) + "\\n")
+if (process.env.SCP_OBJ_CHAT !== "${input.chat}" || process.env.SCP_NAME) process.exit(8)
+const { out = "answer", err = "", code = 0, trap } = ${JSON.stringify(outputs)}[n] ?? {}
+const id = argv[0] === "-s" || argv[0] === "--resume" ? argv[1] : argv[2]
+process.stderr.write(err)
+process.stdout.write(out.replaceAll("@id@", id))
+process.exitCode = code
+if (trap) {
+  process.on("SIGTERM", () => {
+    appendFileSync("terminated", "yes")
+    process.exit(0)
+  })
+  appendFileSync("ready", "yes")
+  setTimeout(() => process.exit(1), 30000)
+}
+`,
+      { mode: 0o755 },
+    )
+    const calls: [string, Record<string, unknown>][] = []
+    const logs: string[] = []
+    const messages = questions.map((text, i) => ({
+      id: `m${i}`,
+      seq: i + 1,
+      thread: `chat:${input.chat}`,
+      obj: { ...turnTag, chat: input.chat },
+      body: { text },
+    }))
+    let sent = false
+    const client = fakeClient((method) => {
+      if (method === "obj_chat_state") return { state: sent ? "ended" : "ready" }
+      if (method === "inbox") {
+        sent = true
+        return { messages, next: messages.length }
+      }
+    }, calls)
+    const deps: ChatDeps = {
+      connect: async () => client as never,
+      env: { PATH: dir, SCP_NAME: "parent" },
+      log: (msg) => logs.push(msg),
+    }
+    if (outputs.some((o) => o.trap)) {
+      deps.turnTimeout = (expire) => {
+        const timer = setInterval(() => {
+          if (!existsSync(join(dir, "ready")) || existsSync(join(dir, "terminated"))) return
+          clearInterval(timer)
+          expire()
+        }, 10)
+        return () => clearInterval(timer)
+      }
+    }
+    expect(await runChat(input, deps)).toBe("ended")
+    const argv = readFileSync(join(dir, "runs"), "utf8")
+      .trim()
+      .split("\n")
+      .map((row) => JSON.parse(row) as string[])
+    const replies = calls.filter(([method]) => method === "obj_chat_reply").map(([, p]) => p.text)
+    expect(argv).toHaveLength(outputs.length)
+    expect(replies).toHaveLength(questions.length)
+    if (outputs.some((o) => o.trap)) expect(readFileSync(join(dir, "terminated"), "utf8")).toBe("yes")
+    const frames = JSON.stringify({ launch, calls, logs })
+    expect(frames).not.toContain("private diagnostic")
+    return { argv, replies, frames }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+describe("side chat sessions", () => {
+  const prompt = `${CHAT_RULES}\n\nContext:\noriginal decision\n\nPerson: question 0`
+  const ask = "Person: question 1"
+  const codex = ["exec", "--skip-git-repo-check"]
+  const resumed = ["exec", "resume", "--skip-git-repo-check", fresh, ask]
+  const opened = { err: header(fresh) }
+
+  test("Codex drains stderr and resumes only its own header, even with quoted headers in the prompt and answer", async () => {
+    const { argv, frames } = await conversation("codex", [
+      {
+        err: `private diagnostic\nOpenAI Codex\n--------\n${header(fresh)}user\n${sessionLine(other)}${"x".repeat(256000)}`,
+        out: `session id: ${other}\nanswer ${fresh}`,
+      },
+      { err: header(fresh), out: `answer ${fresh.toUpperCase()}` },
+      {},
+    ])
+    expect(argv[0]).toEqual([...codex, prompt])
+    expect(argv[1]).toEqual(resumed)
+    expect(argv[2]).toEqual([...resumed.slice(0, -1), "Person: question 2"])
+    expect(frames.toLowerCase()).not.toContain(fresh)
+  })
+
+  for (const harness of ["grok", "muse"]) {
+    test(`${harness} assigns a private UUID per chat on the same source, and resumes with just the question`, async () => {
+      const { argv, frames } = await conversation(harness, [{ out: "answer @id@" }, { out: "again @id@" }], { chat: "chat_a" })
+      const id = argv[0]![harness === "grok" ? 1 : 2]!
+      expect(id).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)
+      expect(id).not.toBe(source)
+      const second = chatInput(line({ harness, chat: "chat_b", session: source }))
+      const next = chatTurn(second, { forked: null, turns: [] }, "", "question 0")
+      expect(next.id).toBeDefined()
+      expect(next.id).not.toBe(id)
+      expect(argv).toEqual(
+        harness === "grok"
+          ? [
+              ["-s", id, "-p", prompt],
+              ["--resume", id, "-p", ask],
+            ]
+          : [
+              ["exec", "--session-id", id, prompt],
+              ["exec", "--session-id", id, ask],
+            ],
+      )
+      expect(frames).not.toContain(id)
+    })
+  }
+
+  test("only a closed leading Codex header within 8 KiB can select a session", () => {
+    const turn = chatTurn(chatInput(line({ harness: "codex" })), { forked: null, turns: [] }, "", "question")
+    const prose = sessionLine(other).trim()
+    const exact = `workdir: ${"x".repeat(8192 - header(fresh).length - 10)}\n${header(fresh)}`
+    expect(Buffer.byteLength(exact)).toBe(8192)
+    const banner = "Reading additional input from stdin...\nOpenAI Codex v0.1\n--------\nworkdir: /w\n"
+    for (const [err, session] of [
+      [`${prompt}\n${sessionLine(fresh)}`, null],
+      [`${prompt}\n${header(fresh)}`, null],
+      [`plain prompt text\n${header(fresh)}`, null],
+      [`${sessionLine(fresh)}${banner}--------\n`, null],
+      [`${banner}--------\n${header(fresh)}`, null],
+      [`user\n${prompt}\n${header(fresh)}`, null],
+      [`${sessionLine(fresh)}user\n${prompt}\n${header(other)}`, fresh],
+      [`${banner}${header(fresh)}user\n${prompt}\n${header(other)}`.replaceAll("\n", "\r\n"), fresh],
+      [`${exact}trailing`, fresh],
+      [`x${exact}trailing`, null],
+      [`${"x".repeat(8192)}\n${header(fresh)}`, null],
+      ["", null],
+      [sessionLine(fresh), null],
+      [header("bad"), null],
+      [header(fresh, source), null],
+      [header(fresh, fresh), null],
+      [header(fresh, "bad"), null],
+    ] as const) {
+      const bytes = Buffer.from(err)
+      const headers = codexHeaders(bytes.subarray(0, 8192).toString(), bytes.length > 8192)
+      expect(turnReply(turn, prose, headers)).toEqual({ reply: prose, session })
+    }
+  })
+
+  test("Codex rejects the source session and rebuilds with the answer", async () => {
+    const prose = sessionLine(other).trim()
+    const { argv, replies } = await conversation("codex", [{ err: header(source.toUpperCase()), out: prose }, {}])
+    expect(replies[0]).toBe(prose)
+    expect(argv[1]).toEqual([...codex, expect.stringContaining(`Person: question 0\n\nYou: ${prose}`)])
+  })
+
+  test("a timed out resume fails once even when the harness traps SIGTERM and exits successfully", async () => {
+    const { argv, replies } = await conversation("codex", [opened, { ...opened, trap: true, out: "late answer" }, {}])
+    expect(argv[1]).toEqual(resumed)
+    expect(replies).toEqual(["answer", "The chat could not answer this turn.", "answer"])
+    expect(argv[2]).toEqual([...codex, expect.stringContaining("Person: question 2")])
+  })
+
+  test("a NUL in a question fails spawn once and the next question works", async () => {
+    const { argv, replies } = await conversation("codex", [opened, {}], {}, ["first", "invalid\0question", "next"])
+    expect(replies).toEqual(["answer", "The chat could not answer this turn.", "answer"])
+    expect(argv[1]).toEqual([...codex, expect.stringContaining("Person: next")])
+  })
+
+  for (const [failure, result] of [
+    ["failure", { code: 1, out: "private error", err: header(fresh) }],
+    ["empty answer", { out: " " }],
+    ["conflicting id", { err: header(other), out: `answer ${other}` }],
+    ["ambiguous id", { err: header(fresh, other) }],
+    ["lost header", {}],
+  ] as const) {
+    test(`Codex resume with ${failure} runs once and disables further resumes`, async () => {
+      const { argv, replies, frames } = await conversation("codex", [opened, result, opened, {}])
+      expect(argv[1]).toEqual(resumed)
+      if (failure === "failure" || failure === "empty answer") expect(replies[1]).toBe("The chat could not answer this turn.")
+      expect(argv[2]).toEqual([...codex, expect.stringContaining("Person: question 1\n\nYou: ")])
+      expect(argv[3]).toEqual([...codex, expect.stringContaining("Person: question 2\n\nYou: answer")])
+      for (const secret of [fresh, other, "private error"]) expect(frames).not.toContain(secret)
+    })
+  }
+
+  for (const harness of ["pi", "opencode", "agy", "claude-code"]) {
+    test(`seeded ${harness} rebuilds with recent turns`, async () => {
+      const { argv } = await conversation(harness, [opened, {}], { mode: "seeded" })
+      const flag = harness === "opencode" ? "run" : "-p"
+      expect(argv).toEqual([
+        [flag, prompt],
+        [flag, `${prompt}\n\nYou: answer\n\n${ask}`],
+      ])
+    })
+  }
+
+  test("Claude forks once and keeps only its distinct fork id, never a conflicting report", async () => {
+    const result = (session_id: string) => ({ out: JSON.stringify({ result: `reply ${session_id}`, session_id }) })
+    const { argv, frames } = await conversation("claude-code", [result(fresh), result(other), {}])
+    expect(argv[0]).toEqual(["-p", "--resume", source, "--fork-session", "--output-format", "json", `${CHAT_RULES}\n\nquestion 0`])
+    expect(argv[1]).toEqual(["-p", "--resume", fresh, "--output-format", "json", "question 1"])
+    expect(argv[2]).toEqual(["-p", expect.stringContaining("Person: question 2")])
+    for (const id of [fresh, other]) expect(frames).not.toContain(id)
+  })
+
+  for (const id of [source, "--bad", "x".repeat(129)]) {
+    test(`Claude rebuilds after a rejected fork id (${id.slice(0, 8)})`, async () => {
+      const fallback = await conversation("claude-code", [{ out: JSON.stringify({ result: "reply", session_id: id }) }, {}])
+      expect(fallback.argv[1]).toEqual(["-p", expect.stringContaining(ask)])
+    })
+  }
+})
 
 describe("the side-chat launcher's lifetime", () => {
   const input = chatInput(line({ harness: "codex", seed: "ctx" }))
@@ -515,7 +760,7 @@ describe("the side-chat launcher's lifetime", () => {
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-turns-"))
     const runs = join(dir, "runs")
     const harness = join(dir, "harness")
-    writeFileSync(harness, `#!/bin/sh\necho run >> ${runs}\necho "the answer"\n`, { mode: 0o755 })
+    writeFileSync(harness, `#!/bin/sh\necho "$2" >> ${runs}\necho "the answer"\n`, { mode: 0o755 })
     const calls: [string, Record<string, unknown>][] = []
     const message = { id: "m7", seq: 7, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "why?" }, from: { address: "local/" } }
     let replies = 0
@@ -527,11 +772,12 @@ describe("the side-chat launcher's lifetime", () => {
         return new Error("closed")
       }
     }, calls)
+    const followup = { ...message, seq: 8, id: "m8", body: { text: "next?" } }
     let inboxes = 0
     const second = fakeClient((method, params) => {
-      if (method === "inbox") return ++inboxes === 1 ? { messages: [message], next: 7 } : { messages: [], next: params.after }
+      if (method === "inbox") return ++inboxes <= 2 ? { messages: [followup], next: 8 } : { messages: [], next: params.after }
       if (method === "obj_chat_reply") replies++
-      if (method === "obj_chat_state") return { state: inboxes > 1 ? "ended" : "ready" }
+      if (method === "obj_chat_state") return { state: inboxes > 2 ? "ended" : "ready" }
     }, calls)
     const connects = [first, second]
     expect(
@@ -540,13 +786,19 @@ describe("the side-chat launcher's lifetime", () => {
         deps(async () => connects.shift()!),
       ),
     ).toBe("ended")
-    expect(readFileSync(runs, "utf8")).toBe("run\n")
-    expect(replies).toBe(2)
+    const prompts = readFileSync(runs, "utf8")
+    expect(prompts.split(CHAT_RULES)).toHaveLength(3)
+    expect(prompts.match(/Person: why\?\n\nYou: the answer/g)).toHaveLength(1)
+    expect(replies).toBe(3)
     expect(calls.filter(([method]) => method === "obj_chat_reply").map(([, params]) => [params.text, params.client_id])).toEqual([
       ["the answer", "chat_0123456789abcdef:m7"],
       ["the answer", "chat_0123456789abcdef:m7"],
+      ["the answer", "chat_0123456789abcdef:m8"],
     ])
-    expect(calls.filter(([method]) => method === "ack")).toEqual([["ack", { seqs: [7] }]])
+    expect(calls.filter(([method]) => method === "ack")).toEqual([
+      ["ack", { seqs: [7] }],
+      ["ack", { seqs: [8] }],
+    ])
   })
 
   test("a broker lost during a turn stops the turn's harness, a child that ignores SIGTERM included, before the launcher ends", async () => {

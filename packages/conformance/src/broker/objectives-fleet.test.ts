@@ -75,13 +75,16 @@ function alive(pid: number): boolean {
 }
 
 /** a ready side chat on a codex agent's item; its stand-in codex answers from the seeded context and records the launcher's pid */
-async function sideChat(start: Start) {
+async function sideChat(start: Start, session?: string) {
   const dir = mkdtempSync(join(tmpdir(), "scp-obj-chat-"));
   const programs = bin({
     codex: `#!/bin/sh
 echo $PPID > ${dir}/launcher
 echo run >> ${dir}/runs
-case "$3" in *"Person: and then?") echo "then nothing";; *"pick a token"*"which one?"*) echo "the vault token, from the context";; *) echo "no context";; esac
+printf '%s\\0' "$@" >> ${dir}/argv
+${session ? `printf '%s\\n' 'OpenAI Codex' '--------' 'session id: ${session}' '--------' >&2` : ""}
+for prompt do :; done
+case "$prompt" in *"Person: and then?") echo "then nothing";; *"pick a token"*"which one?"*) echo "the vault token, from the context";; *) echo "no context";; esac
 `,
   });
   const broker = await start({ env: { PATH: `${programs}:${process.env.PATH}` } });
@@ -108,7 +111,8 @@ case "$3" in *"Person: and then?") echo "then nothing";; *"pick a token"*"which 
   };
   /** how many harness turns the launcher ran */
   const runs = () => (existsSync(join(dir, "runs")) ? readFileSync(join(dir, "runs"), "utf8").split("\n").filter(Boolean).length : 0);
-  return { broker, human, chat, launcher, runs, programs: [dir, programs] };
+  const argv = () => readFileSync(join(dir, "argv"), "utf8").split("\0").slice(0, -1);
+  return { broker, human, chat, launcher, runs, argv, programs: [dir, programs] };
 }
 
 brokerSuite("broker objectives fleet", (start) => {
@@ -253,21 +257,37 @@ echo "backgrounded · 3f2a9c1e"
     rmSync(programs, { recursive: true, force: true });
   });
 
-  test("a side chat runs a seeded turn of the agent's harness through the launcher, and the launcher exits when the chat ends", async () => {
-    const { broker, human, chat, launcher, programs } = await sideChat(start);
-    await human.request("obj_chat_send", { chat: chat.id, text: "which one?" });
-    const said = await waitFor(
-      async () => (await human.request<Said>("obj_chat_messages", { chat: chat.id })).messages.find((m) => m.from === "chat"),
-      "the chat's reply",
-      15_000,
-    );
-    expect(said.text).toBe("the vault token, from the context");
-    const pid = await launcher();
-    await human.request("obj_chat_end", { chat: chat.id });
-    await waitFor(() => !alive(pid), "the launcher's exit", 15_000);
-    await broker.closeWires();
-    for (const path of programs) rmSync(path, { recursive: true, force: true });
-  });
+  for (const session of [undefined, "3f2a9c1e-7b4d-4e8f-9a01-23456789abcd"]) {
+    test(`a seeded side chat ${session ? "resumes its own Codex session after broker restart" : "rebuilds without a Codex header"} and exits when ended`, async () => {
+      const { broker, human, chat, launcher, argv, programs } = await sideChat(start, session);
+      await human.request("obj_chat_send", { chat: chat.id, text: "which one?" });
+      const said = await waitFor(
+        async () => (await human.request<Said>("obj_chat_messages", { chat: chat.id })).messages.find((m) => m.from === "chat"),
+        "the chat's reply",
+        15_000,
+      );
+      expect(said.text).toBe("the vault token, from the context");
+      const pid = await launcher();
+      const first = argv();
+      expect(first).toEqual(["exec", "--skip-git-repo-check", expect.stringContaining("Person: which one?")]);
+      if (session) await broker.restart();
+      const owner = session ? await broker.human() : human;
+      await owner.request("obj_chat_send", { chat: chat.id, text: "and then?" });
+      const second = await waitFor(
+        async () => (await owner.request<Said>("obj_chat_messages", { chat: chat.id })).messages.filter((m) => m.from === "chat")[1],
+        "the second reply",
+        15_000,
+      );
+      expect(second.text).toBe("then nothing");
+      await owner.request("obj_chat_end", { chat: chat.id });
+      await waitFor(() => !alive(pid), "the launcher's exit", 15_000);
+      const later = argv().slice(first.length);
+      await broker.closeWires();
+      for (const path of programs) rmSync(path, { recursive: true, force: true });
+      if (session) expect(later).toEqual(["exec", "resume", "--skip-git-repo-check", session, "Person: and then?"]);
+      else expect(later).toEqual(["exec", "--skip-git-repo-check", expect.stringContaining(`Person: which one?\n\nYou: ${said.text}\n\nPerson: and then?`)]);
+    });
+  }
 
   test("a message on a side chat's thread that obj_chat_send did not send runs no turn, a client-set obj tag included", async () => {
     const { broker, human, chat, runs, programs } = await sideChat(start);

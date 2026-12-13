@@ -405,6 +405,8 @@ With `--channels`, the server advertises the `claude/channel` experimental capab
 
 ## Harness bindings
 
+In seeded side chats, Codex, Grok and Muse resume only the session the launcher created for that chat. For pi, OpenCode and agy, the launcher rebuilds each prompt from the seed and a bounded history of recent turns until a headless run can reliably capture a new session ID and resume that session by explicit ID.
+
 All hooks run `swarm hook <harness> [event] [--block-stop-on-unread] [--push-wait <s>] [--no-inject] [--subagent] [--wake <s>]` with the harness's JSON payload on standard input (at most 8 MiB). The event is read from the payload (`hook_event_name` or `hookEventName`), else from the argument. With `--wake <s>` the hook is a waiter: it sends `wake {via: "opencode-plugin"}`, waits up to `<s>` seconds (at most `LIMITS.waitMaxS`) with `inject {wait_s}`, and prints what it is offered as a prompt-submit reply.
 
 The Wake column is the `wake` value the endpoint advertises (SPEC section 11.1); with none, an idle session reads new messages at its next turn.

@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import { text as readAll } from "node:stream/consumers"
 import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
@@ -17,6 +18,7 @@ import {
 } from "@scp-dev/core"
 import { RelayUsage, spawnEnvironment } from "./common"
 import { cutBytes, OBJ_TEXT_BYTES } from "./obj-fleet"
+import { museFirstRun, museResumeBase, resumeArgv } from "./spawn"
 
 /** what a broker hands `swarm obj-chat` on stdin (SPEC 1.2 section 21.10): one side chat to run */
 export type ChatInput = {
@@ -37,10 +39,19 @@ export type ChatInput = {
   peek_digest?: PeekDigest
 }
 
-/** what the launcher keeps between turns: the fork's own session, and the turns so far for a seeded chat */
-export type ChatState = { forked: string | null; turns: { human: string; chat: string }[] }
+type SeededFamily = "codex" | "grok" | "muse"
 
-export type ChatTurn = { argv: string[]; json: boolean }
+/** Private to one launcher, its chat and its working directory. */
+export type ChatState = {
+  forked: string | null
+  seededSession?: { family: SeededFamily; id: string } | null
+  disabled?: boolean
+  turns: { human: string; chat: string }[]
+  bytes?: number
+  omitted?: number
+}
+
+export type ChatTurn = { argv: string[]; json: boolean; adapter?: SeededFamily; id?: string }
 
 export const TRANSCRIPT_BYTES = 64 * 1024
 const TURN_TIMEOUT_MS = 15 * 60_000
@@ -167,16 +178,18 @@ export function seededPrompt(input: ChatInput, tail: string, state: ChatState, t
   const ask = cutBytes(`Person: ${text}`, available)
   let room = available - size(ask)
   const omission = (n: number) => (n ? `(${n} earlier turns of this chat are left out.)` : "")
+  const omitted = state.omitted ?? 0
   const turns: string[] = []
   for (let at = state.turns.length - 1; at >= 0; at--) {
     const turn = `Person: ${state.turns[at]!.human}\n\nYou: ${state.turns[at]!.chat}`
-    const budget = room - 2 - (at ? size(omission(at)) + 2 : 0)
+    const older = omitted + at
+    const budget = room - 2 - (older ? size(omission(older)) + 2 : 0)
     if (budget <= 0 || (turns.length && size(turn) > budget)) break
     const fits = cutBytes(turn, budget)
     turns.unshift(fits)
     room -= size(fits) + 2
   }
-  const left = state.turns.length - turns.length
+  const left = omitted + state.turns.length - turns.length
   const note = left && size(omission(left)) + 2 <= room ? omission(left) : ""
   room -= note ? size(note) + 2 : 0
   const label = "The working agent's transcript, its last part (read-only, redacted):\n"
@@ -184,14 +197,26 @@ export function seededPrompt(input: ChatInput, tail: string, state: ChatState, t
   return [...head, kept ? `${label}${kept}` : "", note, ...turns, ask].filter(Boolean).join("\n\n")
 }
 
-/**
- * one turn's harness command. Claude forks the agent's session once (`--resume <session> --fork-session`) and then resumes the fork. Every
- * other harness runs a fresh headless session seeded with the context, the transcript's tail and the turns so far.
- */
+function remember(state: ChatState, text: string, answer: string) {
+  const human = cutBytes(text.replaceAll("\0", "\uFFFD"), PROMPT_BYTES)
+  const chat = cutBytes(answer, PROMPT_BYTES - size(human))
+  state.turns.push({ human, chat })
+  state.bytes = (state.bytes ?? 0) + size(human) + size(chat)
+  while (state.bytes > PROMPT_BYTES) {
+    const oldest = state.turns.shift()!
+    state.bytes -= size(oldest.human) + size(oldest.chat)
+    state.omitted = (state.omitted ?? 0) + 1
+  }
+}
+
+const SESSION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+
+/** Only a new run gets the seed. A resume names the chat's own session explicitly. */
 export function chatTurn(input: ChatInput, state: ChatState, tail: string, text: string): ChatTurn {
   const family = harnessFamily(input.harness ?? "")
-  if (input.mode === "fork" && family === "claude") {
-    const from = state.forked ?? input.session!
+  if (!state.disabled && input.mode === "fork" && family === "claude" && input.session && SESSION.test(input.session)) {
+    const from = state.forked ?? input.session
     return {
       argv: [
         "claude",
@@ -204,24 +229,96 @@ export function chatTurn(input: ChatInput, state: ChatState, tail: string, text:
         state.forked ? text : `${CHAT_RULES}\n\n${text}`,
       ],
       json: true,
+      ...(state.forked ? { id: state.forked } : {}),
     }
   }
   const headless = HEADLESS[family] ?? ((prompt: string) => [input.harness ?? family, "-p", prompt])
-  return { argv: headless(seededPrompt(input, tail, state, text)), json: false }
+  const saved = state.seededSession
+  if (!state.disabled && saved && saved.family === family) {
+    const { id, family: adapter } = saved
+    const question = cutBytes(`Person: ${text}`, PROMPT_BYTES)
+    if (adapter === "grok") return { argv: ["grok", "--resume", id, "-p", question], json: false, adapter, id }
+    if (adapter === "codex") {
+      const argv = resumeArgv(headless(question), id, question)
+      if (argv) return { argv, json: false, adapter, id }
+    } else {
+      const base = museResumeBase(headless(question), id)
+      if (base) return { argv: [...base, question], json: false, adapter, id }
+    }
+  }
+  const prompt = seededPrompt(input, tail, state, text)
+  const argv = headless(prompt)
+  if (state.disabled || saved) return { argv, json: false }
+  if (family === "codex") return { argv, json: false, adapter: family }
+  if (family === "grok" || family === "muse") {
+    const id = randomUUID()
+    if (id !== input.session?.toLowerCase()) {
+      if (family === "grok") return { argv: ["grok", "-s", id, "-p", prompt], json: false, adapter: family, id }
+      const first = museFirstRun(argv, () => id)
+      if (first?.session === id) return { argv: first.command, json: false, adapter: family, id }
+    }
+  }
+  return { argv, json: false }
 }
 
-/** a turn's reply, cleaned and redacted on this machine as a hand-back is, and, for a fork, its session id */
-export function turnReply(turn: ChatTurn, stdout: string): { reply: string; session: string | null } {
-  if (!turn.json) return { reply: handbackOutput(stdout, false, Number.MAX_SAFE_INTEGER), session: null }
-  try {
-    const parsed = JSON.parse(stdout) as { result?: unknown; session_id?: unknown }
-    return {
-      reply: typeof parsed.result === "string" ? handbackOutput(parsed.result, false, Number.MAX_SAFE_INTEGER) : "",
-      session: typeof parsed.session_id === "string" ? parsed.session_id : null,
+/** Only the header precedes Codex's echo of the prompt and the model's output. */
+export function codexHeaders(head: string, truncated: boolean): string[] {
+  const lines = head.split(/\r?\n/)
+  if (truncated) lines.pop()
+  let start = 0
+  for (const [at, line] of lines.entries()) {
+    if (/^(assistant|codex|thinking|exec)$/.test(line) || line.startsWith(CHAT_RULES) || line.startsWith("Person:")) return []
+    if (line !== "--------" && line !== "user") continue
+    if (start === 0 && line === "--------" && /^OpenAI Codex(?: |$)/.test(lines[at - 1] ?? "")) {
+      start = at + 1
+      continue
     }
-  } catch {
-    return { reply: handbackOutput(stdout, false, Number.MAX_SAFE_INTEGER), session: null }
+    const ids: string[] = []
+    for (const field of lines.slice(start, at)) {
+      if (!/^[a-z][a-z _-]*:/.test(field)) return []
+      if (field.startsWith("session id:")) ids.push(field.startsWith("session id: ") ? field.slice("session id: ".length) : "")
+    }
+    return ids
   }
+  return []
+}
+
+/** Clean the answer separately from the harness's report of its session. */
+export function turnReply(turn: ChatTurn, stdout: string, headers: string[] = []): { reply: string; session: string | null } {
+  let result = stdout
+  let session = turn.id ?? null
+  if (turn.json) {
+    try {
+      const parsed = JSON.parse(stdout) as { result?: unknown; session_id?: unknown }
+      result = typeof parsed.result === "string" ? parsed.result : ""
+      session = typeof parsed.session_id === "string" ? parsed.session_id : null
+    } catch {
+      return { reply: "", session: null }
+    }
+  } else if (turn.adapter === "codex") {
+    session = headers.length === 1 && UUID.test(headers[0]!) ? headers[0]!.toLowerCase() : null
+  }
+  let reply = handbackOutput(result, false, Number.MAX_SAFE_INTEGER)
+  for (const id of new Set([turn.id, session, ...headers])) {
+    if (!id) continue
+    if (UUID.test(id)) reply = reply.replace(new RegExp(id, "gi"), "[redacted]")
+    else reply = reply.replaceAll(id, "[redacted]")
+  }
+  return { reply, session }
+}
+
+function finishTurn(state: ChatState, input: ChatInput, turn: ChatTurn, run: TurnResult): string {
+  const { reply, session } = turnReply(turn, run.stdout, run.headers)
+  const ok = run.code === 0 && !run.timedOut && !!reply.trim()
+  const valid = ok && session && SESSION.test(session) && session.toLowerCase() !== input.session?.toLowerCase() && (!turn.id || session === turn.id)
+  if (turn.json && valid) state.forked = session
+  else if (turn.adapter && valid) state.seededSession = { family: turn.adapter, id: session }
+  else {
+    state.forked = null
+    state.seededSession = null
+    state.disabled = true
+  }
+  return ok ? cutBytes(reply.trim(), OBJ_TEXT_BYTES) : "The chat could not answer this turn."
 }
 
 /** the time of the event a seed is as of: its `at_seq` event in the seed's activity; null when the seed does not carry it */
@@ -312,6 +409,8 @@ function over(error: unknown): boolean {
 
 const KILL_GRACE_MS = 5_000
 const WATCH_MS = 1_000
+const HEADER_BYTES = 8192
+type TurnResult = { stdout: string; headers: string[]; code: number | null; timedOut: boolean; aborted: boolean; error?: unknown }
 /** how many watch ticks of a running turn pass between checks that the chat still runs */
 const STATE_TICKS = 5
 
@@ -350,6 +449,11 @@ export function stopTurn(child: ChildProcess, graceMs = KILL_GRACE_MS): Promise<
   })
 }
 
+function turnTimeout(expire: () => void) {
+  const timer = setTimeout(expire, TURN_TIMEOUT_MS)
+  return () => clearTimeout(timer)
+}
+
 /**
  * runs one turn's harness in its own process group, stopped when it outlives the turn timeout or when `abort` says the launcher is over;
  * `abort` is asked every second while the turn runs
@@ -357,26 +461,45 @@ export function stopTurn(child: ChildProcess, graceMs = KILL_GRACE_MS): Promise<
 function runTurn(
   turn: ChatTurn,
   input: ChatInput,
-  env: NodeJS.ProcessEnv,
+  deps: ChatDeps,
   running: { child: ChildProcess | null },
   abort: () => Promise<boolean>,
-): Promise<{ stdout: string; code: number | null; aborted: boolean; error?: unknown }> {
+): Promise<TurnResult> {
   return new Promise((resolve) => {
     let stdout = ""
+    const head = turn.adapter === "codex" ? Buffer.alloc(HEADER_BYTES) : null
+    let used = 0
+    let truncated = false
+    let timedOut = false
     let aborted = false
     let failure: { error: unknown } | undefined
     let stopping: Promise<void> | undefined
     const halt = () => {
       stopping ??= stopTurn(child)
     }
-    const child = spawn(turn.argv[0]!, turn.argv.slice(1), {
-      cwd: input.cwd ?? undefined,
-      stdio: ["ignore", "pipe", "ignore"],
-      env: chatEnvironment(env, input.chat),
-      detached: true,
-    })
+    let child: ChildProcess
+    try {
+      child = spawn(turn.argv[0]!, turn.argv.slice(1), {
+        cwd: input.cwd ?? undefined,
+        stdio: ["ignore", "pipe", head ? "pipe" : "ignore"],
+        env: chatEnvironment(deps.env, input.chat),
+        detached: true,
+      })
+    } catch {
+      resolve({ stdout: "", headers: [], code: null, timedOut: false, aborted: false })
+      return
+    }
     running.child = child
-    const timer = setTimeout(halt, TURN_TIMEOUT_MS)
+    const cancelTimeout = (deps.turnTimeout ?? turnTimeout)(() => {
+      timedOut = true
+      halt()
+    })
+    if (head)
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const copied = chunk.copy(head, used)
+        used += copied
+        if (copied < chunk.length) truncated = true
+      })
     let asking = false
     const watch = setInterval(() => {
       if (asking || aborted) return
@@ -406,11 +529,12 @@ function runTurn(
     const done = (code: number | null) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cancelTimeout()
       clearInterval(watch)
       void (stopping ?? Promise.resolve()).then(() => {
         running.child = null
-        resolve({ stdout, code, aborted, ...(failure ? { error: failure.error } : {}) })
+        const headers = head ? codexHeaders(head.toString("utf8", 0, used), truncated) : []
+        resolve({ stdout, headers, code, timedOut, aborted, ...(failure ? { error: failure.error } : {}) })
       })
     }
     child.on("error", () => done(null))
@@ -449,6 +573,7 @@ export type ChatDeps = {
   env: NodeJS.ProcessEnv
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  turnTimeout?: typeof turnTimeout
   /** stop the running turn's harness and exit when the broker stops the launcher */
   signals?: boolean
   log?: (line: string) => void
@@ -536,10 +661,12 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     return true
   }
   const tail = input.mode === "seeded" ? transcriptTail(input.transcript, TRANSCRIPT_BYTES, seedTime(input.seed)) : ""
-  const turns: ChatState = { forked: null, turns: [] }
+  const turns: ChatState = { forked: null, seededSession: null, turns: [] }
   const running: { child: ChildProcess | null } = { child: null }
   const thread = `chat:${input.chat}`
+  let stopped = false
   const stop = () => {
+    stopped = true
     client.close()
     const child = running.child
     void (child ? stopTurn(child) : Promise.resolve()).then(() => process.exit(0))
@@ -573,8 +700,6 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     if (exit) return exit
   }
   let finished = null as ChatExit | null
-  /** a reply whose sending the connection lost, kept for the turn's message until it is sent */
-  let pending: { seq: number | undefined; text: string } | null = null
   let after: number | undefined
   try {
     for (;;) {
@@ -596,39 +721,36 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
         if (over(error)) return "retired"
         throw error
       }
-      let handled = true
       for (const message of messages) {
+        if (typeof message.seq === "number" && after !== undefined && message.seq <= after) continue
         const text = message.body?.text ?? ""
-        const turn = message.thread === thread && text.trim() !== ""
+        const onThread = message.thread === thread && text.trim() !== ""
         const tagged = message.obj?.type === "chat" && message.obj.chat === input.chat
-        if (turn && !tagged) log(`obj-chat ${input.chat}: message ${message.id} on the chat's thread is not a turn the server sent, ignored`)
-        if (turn && tagged) {
-          let answer: string | null = pending && pending.seq === message.seq ? pending.text : null
-          if (answer === null) {
-            const turn = chatTurn(input, turns, tail, text)
-            let ticks = 0
-            const run = await runTurn(turn, input, deps.env, running, async () => {
-              if (!client.closed) return ++ticks % STATE_TICKS === 0 && !(await chatRuns().catch(() => true))
-              finished = await recover()
-              return finished !== null
-            })
-            if (run.error !== undefined) throw run.error
-            if (finished) return finished
-            if (run.aborted) return "ended"
-            const { reply, session } = turnReply(turn, run.stdout)
-            if (session) turns.forked = session
-            answer = cutBytes(reply.trim() || `the ${input.harness} turn ended with no reply (exit ${run.code ?? "signal"})`, OBJ_TEXT_BYTES)
-            turns.turns.push({ human: text, chat: answer })
-          }
-          try {
-            await client.request("obj_chat_reply", { chat: input.chat, text: answer, client_id: `${input.chat}:${message.id}` })
-            pending = null
-          } catch (error) {
-            if (over(error)) return "ended"
-            if (!gone(error)) throw error
-            pending = { seq: message.seq, text: answer }
-            handled = false
-            break
+        if (onThread && !tagged) log(`obj-chat ${input.chat}: message ${message.id} on the chat's thread is not a turn the server sent, ignored`)
+        if (onThread && tagged) {
+          const turn = chatTurn(input, turns, tail, text)
+          let ticks = 0
+          const run = await runTurn(turn, input, deps, running, async () => {
+            if (!client.closed) return ++ticks % STATE_TICKS === 0 && !(await chatRuns().catch(() => true))
+            finished = await recover()
+            return finished !== null
+          })
+          if (run.error !== undefined) throw run.error
+          if (finished) return finished
+          if (stopped || run.aborted) return "ended"
+          const answer = finishTurn(turns, input, turn, run)
+          remember(turns, text, answer)
+          const prepared = { chat: input.chat, text: answer, client_id: `${input.chat}:${message.id}` }
+          for (;;) {
+            try {
+              await client.request("obj_chat_reply", prepared)
+              break
+            } catch (error) {
+              if (over(error) || stopped) return "ended"
+              if (!gone(error)) throw error
+              const exit = await recover()
+              if (exit) return exit
+            }
           }
         }
         if (typeof message.seq === "number") {
@@ -636,8 +758,8 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
           after = message.seq
         }
       }
-      if (handled && typeof next === "number") after = next
-      if (!handled || client.closed) {
+      if (typeof next === "number" && (after === undefined || next > after)) after = next
+      if (client.closed) {
         const exit = await recover()
         if (exit) return exit
         continue
