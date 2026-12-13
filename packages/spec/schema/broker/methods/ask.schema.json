@@ -108,12 +108,22 @@
         {
           "required": [
             "decision"
-          ]
+          ],
+          "properties": {
+            "decision": {
+              "$ref": "../types.schema.json#/$defs/DecisionInput"
+            }
+          }
         },
         {
           "required": [
             "choice"
-          ]
+          ],
+          "properties": {
+            "choice": {
+              "type": "string"
+            }
+          }
         }
       ]
     },

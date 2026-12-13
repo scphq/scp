@@ -798,10 +798,8 @@ export interface StopWaitResult {
   brief?: true
 }
 
-export interface SendParams {
+interface SendFields {
   to: string | string[]
-  /** absent with a decision and optional with a choice: the broker writes those bodies */
-  body?: string
   kind?: MessageKind
   thread?: string
   reply_to?: string
@@ -814,11 +812,18 @@ export interface SendParams {
   require_reply?: boolean
   /** refuse `not_live`, queueing nothing, when an agent recipient has no live session */
   live?: boolean
-  /** a request to the local human only: the broker writes the body from it */
-  decision?: DecisionInput | null
-  /** a reply to a decision only: the option it picks */
-  choice?: string | null
 }
+
+/**
+ * a send: a body, else a decision (a request to the local human only, whose body the broker writes) or a choice (a reply to a decision,
+ * the option it picks, its body the human's optional note)
+ */
+export type SendParams = SendFields &
+  (
+    | { body: string; decision?: DecisionInput | null; choice?: string | null }
+    | { body?: string; decision: DecisionInput; choice?: string | null }
+    | { body?: string; decision?: DecisionInput | null; choice: string }
+  )
 
 /** what ask and ask_wait answer: the reply; or pending, with `ended` once every recipient present at the send went offline without replying; or expired */
 export interface AskResult {

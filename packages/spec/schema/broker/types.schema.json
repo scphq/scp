@@ -1252,12 +1252,22 @@
         {
           "required": [
             "decision"
-          ]
+          ],
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/DecisionInput"
+            }
+          }
         },
         {
           "required": [
             "choice"
-          ]
+          ],
+          "properties": {
+            "choice": {
+              "type": "string"
+            }
+          }
         }
       ]
     },

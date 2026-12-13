@@ -41,14 +41,13 @@ function tsShapes(names: string[]) {
   ts.forEachChild(source, (node) => {
     if (!(ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) || !names.includes(node.name.text)) return;
     const type = checker.getTypeAtLocation(node.name);
-    if (type.isUnion()) return;
-    const properties = checker.getPropertiesOfType(type);
+    // a union of object shapes mirrors one schema: every member's keys, required where every member requires them
+    const members = type.isUnion() ? type.types : [type];
+    const each = members.map((member) => checker.getPropertiesOfType(member));
+    const keys = [...new Set(each.flat().map((symbol) => symbol.name))].sort();
     shapes.set(node.name.text, {
-      keys: properties.map((symbol) => symbol.name).sort(),
-      required: properties
-        .filter((symbol) => !(symbol.flags & ts.SymbolFlags.Optional))
-        .map((symbol) => symbol.name)
-        .sort(),
+      keys,
+      required: keys.filter((key) => each.every((properties) => properties.some((p) => p.name === key && !(p.flags & ts.SymbolFlags.Optional)))),
     });
   });
   return shapes;
@@ -92,6 +91,14 @@ describe("broker wire schemas", () => {
     const schema = { $ref: "../types.schema.json#/$defs/Timestamp" };
     expect(validateSchema(schema, "2024-02-29T00:00:00Z", "methods/hello.schema.json")).toEqual([]);
     expect(validateSchema(schema, "2026-02-30T00:00:00Z", "methods/hello.schema.json").length).toBeGreaterThan(0);
+  });
+
+  test("a send without a body needs a decision or a choice that is not null", () => {
+    const decision = { title: "Pick", options: [{ id: "x", label: "X" }] };
+    for (const ref of ["types.schema.json#/$defs/SendParams", "methods/send.schema.json#/$defs/Params", "methods/ask.schema.json#/$defs/Params"]) {
+      for (const params of [{ body: "b" }, { decision }, { choice: "x" }]) expect(validate(ref, { to: "local/", ...params }), ref).toEqual([]);
+      for (const params of [{}, { decision: null }, { choice: null }]) expect(validate(ref, { to: "local/", ...params }).length, ref).toBeGreaterThan(0);
+    }
   });
 
   test("a chat reply takes a client_id", () => {
