@@ -1,5 +1,18 @@
 # @scp-dev/core
 
+## 0.25.0
+
+### Minor Changes
+
+- b43bc68: Spawn grants for an org objective now assign the worker on the hub and show the confirmed objective on the worker. A broker and hub that both support the mapping can retry it for up to a day without creating duplicate children. Claims still succeed when the hub is offline or the assignment is denied.
+
+### Patch Changes
+
+- 6c9d032: With an upgraded HTTP objectives provider, separate grants spent by the same worker now map independently. Retries survive a broker restart, and a delayed reply or update can no longer replace a newer ask or chat turn that reused the same key. Grants issued before the upgrade still map, and changing providers no longer blocks reuse of a completed send's key. If the provider changes or is downgraded while a failed turn awaits cleanup, the broker releases the key at its original deadline and records the expiry in the audit log.
+- ff1ea2b: Bun loaded TypeScript sources from npm, so `@scp-dev/broker` failed under Bun starting in 0.8.0 with `Cannot find module '../../spec/schema/broker/hook-env.json'`. This also broke `swarm` under Bun starting with `@scp-dev/cli` 0.13.0. The published packages now load their built files from `dist` on every runtime and no longer ship `src`.
+- a2eb55a: Claude Code sessions keep their address and inbox wake across broker restarts. After repair, messages sent to the former address also reach the session.
+- ed2ddbd: Seeded side chats missed the working agent's recent peek turns. When local peek access allows it, the launcher now includes up to ten redacted turns through the decision time, within an 8 KiB limit. For chats started by a hub or external provider, the machine operator must also set `SCP_OBJ_CHAT_REMOTE_PEEK=1` on the broker.
+
 ## 0.24.0
 
 ### Minor Changes

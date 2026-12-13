@@ -1,5 +1,19 @@
 # @scp-dev/spec
 
+## 0.12.0
+
+### Minor Changes
+
+- 6e223bd: A side chat could keep working when its machine missed an end notification. With a hub that supports `chat_sync`, the broker now checks for missed stops when it reconnects. The launcher waits for confirmation before each turn and reply, and stops a running turn after a minute without confirmation.
+- f1b6e8a: A bridge could miss a side chat's end while disconnected. Bridges that negotiate `chat_sync` can now check launchers against the hub's committed chat state on reconnect. The hub reports a stop for 24 hours after a chat ends or fails.
+- b43bc68: Spawn grants for an org objective now assign the worker on the hub and show the confirmed objective on the worker. A broker and hub that both support the mapping can retry it for up to a day without creating duplicate children. Claims still succeed when the hub is offline or the assignment is denied.
+
+### Patch Changes
+
+- a2eb55a: Claude Code sessions keep their address and inbox wake across broker restarts. After repair, messages sent to the former address also reach the session.
+- ed2ddbd: Seeded side chats missed the working agent's recent peek turns. When local peek access allows it, the launcher now includes up to ten redacted turns through the decision time, within an 8 KiB limit. For chats started by a hub or external provider, the machine operator must also set `SCP_OBJ_CHAT_REMOTE_PEEK=1` on the broker.
+- 9db055e: Long side chats could lose earlier exchanges when each question rebuilt the prompt. Codex, Grok and Muse now resume the chat's own session when available. If a resume fails, the next question uses the original seed and recent turns. Reconnecting to send a reply never runs the question twice.
+
 ## 0.11.0
 
 ### Minor Changes
