@@ -412,6 +412,19 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   let db!: Database
   let core!: FederatedCore
   let judge!: JudgeGate
+  const objProvider = options.objectivesProvider
+  /** whether the broker serves objectives now: its own engine, or an external provider that answered its capabilities */
+  let objServed = !objProvider?.start
+  const providerTarget = objProvider
+    ? createHash("sha256")
+        .update(objProvider.destination ?? objProvider.name)
+        .digest("hex")
+    : ""
+  const providerBinding = () => {
+    if (!objServed) return { target: providerTarget, home: null }
+    const home = objProvider?.providerOps?.()?.home
+    return home ? { target: providerTarget, home } : undefined
+  }
   let providerJobsRunning = false
   /** a pass was asked for while one ran: the running pass reads the due jobs again before it ends */
   let providerJobsAgain = false
@@ -484,6 +497,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     core.resetConnections()
     if (options.objectivesProvider)
       core.objExternal = {
+        binding: providerBinding,
         mapGrant: (d) => core.objJobAdd("obj_grant_map", { ...d, client_id: `grant:${d.endpoint}` }, 0),
         release: (agent, parent) => core.objJobAdd("obj_release", { agent, to: parent ?? "none" }, 0),
         answered: (message, from, body) => core.objJobAdd("obj_answered", { message, from, body }, 0),
@@ -655,9 +669,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   if (options.bridge)
     bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now, grantRetryMs: options.objectivesRetryMs })
   else if (options.link) bridge = options.link({ core, hooks: remoteHooks, send: (from, params, origin) => judge.send(from, params, origin, deliver) })
-  const objProvider = options.objectivesProvider
-  /** whether the broker serves objectives now: its own engine, or an external provider that answered its capabilities */
-  let objServed = !objProvider?.start
   const objStart = async () => {
     if (objServed || !objProvider?.start) return
     await objProvider.start().then(
@@ -715,6 +726,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   if (objProvider) {
     const system = { principal: "system", kind: "human" as const, name: "relay", steward: true, read_only: false }
     core.objExternal = {
+      binding: providerBinding,
+      drain: () => {
+        if (!closing) void providerJobs()
+      },
       mapGrant: (d) => {
         const job = { ...d, client_id: `grant:${d.endpoint}` }
         void principalsFresh()
@@ -1958,13 +1973,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return target
   }
 
-  /** an `obj_*` method as the connection's actor; then the agents it messaged are woken and the watchers told */
+  type ProviderSend = NonNullable<ReturnType<FederatedCore["objProviderSend"]>>
+  type ProviderGrant = Parameters<FederatedCore["objProviderGrantLive"]>[0]
+  type Finish = { target: string; home: string; caller: string; key: string; expected_op: string; result: unknown }
   /** where an objectives send reports back: the local engine, or the external provider through its host methods */
-  function objSink(): {
+  function objSink(operation?: ProviderSend): {
     askSent(comment: string, r: { message: string; to?: string | undefined } | { error: string }): Promise<unknown> | undefined
     chatUnsend(chat: string, seq: number): Promise<unknown> | undefined
     chatSent(chat: string, seq: number): Promise<unknown> | undefined
-    idemStore(caller: string, clientId: unknown, result: unknown): void
+    idemStore(caller: string, clientId: unknown, result: Record<string, unknown> | null): void
   } {
     if (!options.objectivesProvider)
       return {
@@ -1988,6 +2005,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       chatSent: (chat, seq) => providerJob("obj_chat_sent", { chat, seq }),
       idemStore: (caller, clientId, result) => {
         if (typeof clientId !== "string") return
+        if (operation) {
+          core.objQueueFinish(caller, clientId, operation, result)
+          void providerJobs()
+          return
+        }
         core.objIdemLocal(caller, clientId, result === null ? "forgotten" : { result })
         core.objJobDrop("obj_idem_store", caller, clientId)
         void providerJob("obj_idem_store", { caller, key: clientId, result, gen: idemGen(caller, clientId, true) })
@@ -2005,6 +2027,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     result: Record<string, unknown>,
     params: Record<string, unknown>,
     caller: string,
+    operation?: ProviderSend,
   ): Promise<Record<string, unknown>> {
     if (result.duplicate) {
       const { duplicate: _, send: __, ...cached } = result
@@ -2016,7 +2039,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       else core.objIdemLocal(caller, params.client_id, { result: final })
       return final
     }
-    const sink = objSink()
+    const sink = objSink(operation)
     const { send: spec, ...out } = result as {
       send?: { to?: string; address: string | null; text: string; thread: string; via?: string; obj?: unknown; comment?: string }
     }
@@ -2070,6 +2093,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** a provider's grant mapping becomes the endpoint's objective */
   async function grantMapped(endpoint: string, mapped: unknown): Promise<void> {
+    const objective = await checkGrant(endpoint, mapped)
+    if (!closing && objective) core.objSetObjective(endpoint, objective)
+  }
+
+  async function checkGrant(endpoint: string, mapped: unknown): Promise<EndpointView["objective"]> {
     if (!mapped || typeof mapped !== "object" || typeof (mapped as { item?: unknown }).item !== "string") return
     const objective = mapped as { item: string; short_id: string; address: string }
     const caller = core.objProviderCaller({ kind: "endpoint", id: endpoint, auth: "session" })
@@ -2086,8 +2114,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       } | null
       if (closing) return
       if (marks() !== before) continue
-      if (now?.agent === endpoint && now.state_category !== "completed" && now.state_category !== "canceled" && !now.archived_at)
-        core.objSetObjective(endpoint, objective)
+      if (now?.agent === endpoint && now.state_category !== "completed" && now.state_category !== "canceled" && !now.archived_at) return objective
       return
     }
     throw new RelayError("unavailable", `${objective.short_id} kept changing while its mapping was checked`)
@@ -2166,6 +2193,96 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return id(kept) !== undefined && id(kept) === id(cached)
   }
 
+  type BindingChange = "binding_changed" | "downgraded"
+
+  function bindingChange(target: string, home: string): BindingChange | undefined {
+    if (target !== providerTarget) return "binding_changed"
+    if (!objServed) return
+    const ops = objProvider?.providerOps?.()
+    if (!ops) return "downgraded"
+    if (home !== ops.home) return "binding_changed"
+  }
+
+  function requireBinding(target: string, home: string): void {
+    if (!objServed || bindingChange(target, home)) throw new RelayError("unavailable", "the original provider binding is not available")
+  }
+
+  function expireProviderForget(id: number, caller: string, key: string, op: string, reason: BindingChange): boolean {
+    if (!objServed || !core.objFinishDone(id, caller, key, op, "expired", reason)) return false
+    log(`relay broker: pending provider forget expired (${reason})`)
+    return true
+  }
+
+  function priorProviderSend(caller: string, key: string): ProviderSend | null {
+    const prior = core.objProviderSend(caller, key)
+    if (!prior) return null
+    if (prior.state === "forget") {
+      if (prior.expires <= (options.now ?? Date.now)()) {
+        if (!prior.job) return core.objProviderSend(caller, key, null)
+        const change = bindingChange(prior.target, prior.home)
+        if (change && prior.op_id && expireProviderForget(prior.job, caller, key, prior.op_id, change)) return null
+      }
+      requireBinding(prior.target, prior.home)
+    } else if (bindingChange(prior.target, prior.home)) {
+      if (prior.job && prior.op_id) core.objFinishDone(prior.job, caller, key, prior.op_id, "stale")
+      else core.objProviderSend(caller, key, null)
+      return null
+    }
+    return prior
+  }
+
+  async function finishProvider(provider: ObjectivesProvider, id: number, job: Finish): Promise<void> {
+    const { target, ...params } = job
+    requireBinding(target, params.home)
+    const { caller, key, expected_op, result } = params
+    try {
+      const answer = (await provider.call(OBJ_SYSTEM, "provider_idem_store", params)) as { status?: string } | null
+      const status = answer?.status
+      if (status !== "stale" && status !== (result === null ? "forgotten" : "stored"))
+        throw new RelayError("unavailable", "invalid acknowledgement for provider finish")
+      if (!closing) core.objFinishDone(id, caller, key, expected_op, status)
+    } catch (error) {
+      if (error instanceof RelayError && error.code === "method_not_found") throw new RelayError("unavailable", "provider finish unavailable")
+      if (!closing && error instanceof RelayError && error.code !== "unavailable") {
+        core.objFinishDone(id, caller, key, expected_op, "refused")
+        log(`relay broker: provider refused a send finish (${error.code})`)
+      }
+      throw error
+    }
+  }
+
+  async function mapProviderGrant(provider: ObjectivesProvider, id: number, job: ProviderGrant): Promise<void> {
+    const { target, endpoint, op_id, spend } = job
+    if (!core.objProviderGrantLive(job)) return core.objProviderGrantDone(id, job)
+    if (target !== providerTarget || !objServed) throw new RelayError("unavailable", "waiting for the original provider")
+    if (!job.home) {
+      const home = provider.providerOps?.()?.home
+      if (!home) {
+        db.transaction(() => {
+          core.objProviderGrantDone(id, job)
+          core.objJobAdd("obj_grant_map", { ...spend, ...job.legacy, endpoint, client_id: `grant:${endpoint}` }, 0)
+        })
+        return
+      }
+      job.home = home
+      core.objProviderGrantSave(id, job)
+    }
+    requireBinding(target, job.home)
+    if (!job.mapping) {
+      const answer = (await provider.call(OBJ_SYSTEM, "provider_grant_map", { home: job.home, op_id, endpoint, ...spend })) as {
+        mapping: ProviderGrant["mapping"] | null
+      }
+      if (closing) return
+      if (answer?.mapping === undefined) throw new RelayError("unavailable", "invalid grant answer")
+      if (!answer.mapping) return core.objProviderGrantDone(id, job)
+      job.mapping = answer.mapping
+      core.objProviderGrantSave(id, job)
+    }
+    if (!core.objProviderGrantLive(job)) return core.objProviderGrantDone(id, job)
+    const objective = await checkGrant(endpoint, job.mapping)
+    if (!closing) core.objProviderGrantDone(id, job, !!objective)
+  }
+
   /** retries the provider jobs that are due */
   async function providerJobs(): Promise<void> {
     const provider = options.objectivesProvider
@@ -2184,11 +2301,31 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   async function providerJobsDue(provider: ObjectivesProvider): Promise<void> {
+    if (closing) return
+    await objStart()
+    if (closing) return
     for (const job of core.objJobsDue()) {
       if (closing) return
       try {
+        const finish = job.kind === "provider_idem_store" ? (job.payload as Finish) : null
+        const change = finish && bindingChange(finish.target, finish.home)
+        if (finish && change) {
+          if (finish.result !== null) core.objFinishDone(job.id, finish.caller, finish.key, finish.expected_op, "stale")
+          else if (!expireProviderForget(job.id, finish.caller, finish.key, finish.expected_op, change))
+            core.objJobDone(job.id, true, job.attempts, options.objectivesRetryMs)
+          continue
+        }
         await principalsFresh()
-        if (!core.objJobLive(job.id)) continue
+        if (closing || !core.objJobLive(job.id)) continue
+        if (finish) {
+          await finishProvider(provider, job.id, finish)
+          continue
+        }
+        if (job.kind === "provider_grant_map") {
+          await mapProviderGrant(provider, job.id, job.payload as ProviderGrant)
+          providerJobsAgain = true
+          continue
+        }
         if (job.kind === "obj_answered") {
           const message = String((job.payload as { message?: unknown }).message)
           if (asksRegistering.has(message) || core.objAskRegistering(message)) continue
@@ -2202,7 +2339,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (job.kind === "obj_grant_map" && typeof payload.endpoint === "string") await grantMapped(payload.endpoint, answer)
         if (!closing) core.objJobDone(job.id, false, job.attempts)
       } catch (error) {
-        if (!closing) core.objJobDone(job.id, !(error instanceof RelayError) || error.code === "unavailable", job.attempts, options.objectivesRetryMs)
+        if (closing) return
+        const retry = !(error instanceof RelayError) || error.code === "unavailable" || (job.kind === "provider_grant_map" && error.code === "method_not_found")
+        if (job.kind === "provider_grant_map" && (!retry || !core.objProviderGrantLive(job.payload as ProviderGrant))) {
+          core.objProviderGrantDone(job.id, job.payload as ProviderGrant)
+          providerJobsAgain = true
+        } else core.objJobDone(job.id, retry, job.attempts, options.objectivesRetryMs)
       }
     }
   }
@@ -2237,6 +2379,64 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       else throw unconfirmed()
     }
     return result
+  }
+
+  async function keyedProviderSend(
+    s: Conn<Connection>,
+    provider: ObjectivesProvider,
+    actor: ReturnType<FederatedCore["objProviderCaller"]>,
+    method: string,
+    params: Record<string, unknown>,
+    key: string,
+    home: string,
+  ): Promise<Record<string, unknown>> {
+    const caller = actor.principal
+    const busy = `${caller}\0${key}`
+    if (objSending.has(busy)) throw new RelayError("unavailable", `the first call with client_id ${key} is still running`, 1)
+    objSending.add(busy)
+    try {
+      const prior = priorProviderSend(caller, key)
+      if (prior?.state === "forget") {
+        if (!prior.job || !prior.op_id) throw new RelayError("unavailable", "the provider refused to forget this turn")
+        await finishProvider(provider, prior.job, { target: prior.target, home, caller, key, expected_op: prior.op_id, result: null })
+      } else if (!prior && core.objIdemLocal(caller, key) === "forgotten") {
+        await provider.call(OBJ_SYSTEM, "obj_idem_store", { caller, key, result: null })
+        core.objJobDrop("obj_idem_store", caller, key)
+        idemGen(caller, key, true)
+        core.objIdemLocal(caller, key, null)
+      }
+      if (!prior || prior.state === "forget")
+        core.objProviderSend(caller, key, {
+          target: providerTarget,
+          home,
+          state: "planning",
+          expires: (options.now ?? Date.now)() + LIMITS.idempotencyS * 1000,
+        })
+      const answer = (await provider.call(actor, "provider_send", { home, method, params })) as {
+        op_id: string | null
+        state: "planned" | "stored" | "legacy"
+        expires_at: string
+        result: Record<string, unknown>
+      }
+      if (answer.state === "legacy" && answer.op_id === null && answer.result.duplicate === true) {
+        core.objProviderSend(caller, key, null)
+        idemGen(caller, key, true)
+        return objSend(s, method, answer.result, params, caller)
+      }
+      if (!answer.op_id || answer.state === "legacy") throw new RelayError("unavailable", "missing provider operation")
+      const op: ProviderSend = { target: providerTarget, home, op_id: answer.op_id, state: answer.state, expires: Date.parse(answer.expires_at) }
+      if (answer.result.duplicate) {
+        const { send: _, duplicate: __, ...cached } = answer.result
+        if (prior?.op_id === op.op_id && prior?.result) {
+          for (const field of ["message", "pending", "held", "error", "id"]) if (field in prior.result) cached[field] = prior.result[field]
+        } else core.objProviderSend(caller, key, op)
+        return cached
+      }
+      core.objProviderSend(caller, key, op)
+      return await objSend(s, method, answer.result, params, caller, op)
+    } finally {
+      objSending.delete(busy)
+    }
   }
 
   async function objectives(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -2293,34 +2493,44 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       await principalsFresh()
       const pcaller = core.objProviderCaller(actor)
       const key = (method === "obj_ask" || method === "obj_chat_send") && typeof params.client_id === "string" ? params.client_id : null
-      if (key !== null) {
-        const kept = core.objIdemLocal(pcaller.principal, key)
-        if (kept && kept !== "forgotten" && kept.result === null && kept.boot === BOOT)
-          throw new RelayError("unavailable", `the first call with client_id ${key} is still running`, 1)
-        const prior = kept && kept !== "forgotten" && kept.result !== null ? kept.result : undefined
-        core.objIdemLocal(pcaller.principal, key, { result: null, boot: BOOT, ...(prior !== undefined ? { prior } : {}) })
-        if (kept === "forgotten") {
-          try {
-            await provider.call(OBJ_SYSTEM, "obj_idem_store", { caller: pcaller.principal, key, result: null })
-          } catch (error) {
-            core.objIdemLocal(pcaller.principal, key, "forgotten")
-            throw error
-          }
-          core.objJobDrop("obj_idem_store", pcaller.principal, key)
-          idemGen(pcaller.principal, key, true)
-        }
+      if (key !== null && !objServed) {
+        await objStart()
+        if (!objServed) throw new RelayError("unavailable", "provider capabilities unavailable")
       }
+      const home = provider.providerOps?.()?.home
       let out: Record<string, unknown>
-      try {
-        out = (await provider.call(pcaller, method, local)) as Record<string, unknown>
-      } catch (error) {
-        const pending = key === null ? null : core.objIdemLocal(pcaller.principal, key)
-        if (key !== null && pending && pending !== "forgotten" && pending.result === null)
-          core.objIdemLocal(pcaller.principal, key, pending.prior !== undefined ? { result: pending.prior } : null)
-        throw error
+      if (key !== null && home) out = await keyedProviderSend(s, provider, pcaller, method, local, key, home)
+      else {
+        if (key !== null) {
+          priorProviderSend(pcaller.principal, key)
+          const kept = core.objIdemLocal(pcaller.principal, key)
+          if (kept && kept !== "forgotten" && kept.result === null && kept.boot === BOOT)
+            throw new RelayError("unavailable", `the first call with client_id ${key} is still running`, 1)
+          const prior = kept && kept !== "forgotten" && kept.result !== null ? kept.result : undefined
+          core.objIdemLocal(pcaller.principal, key, { result: null, boot: BOOT, ...(prior !== undefined ? { prior } : {}) })
+          if (kept === "forgotten") {
+            try {
+              await provider.call(OBJ_SYSTEM, "obj_idem_store", { caller: pcaller.principal, key, result: null })
+            } catch (error) {
+              core.objIdemLocal(pcaller.principal, key, "forgotten")
+              throw error
+            }
+            core.objJobDrop("obj_idem_store", pcaller.principal, key)
+            idemGen(pcaller.principal, key, true)
+          }
+        }
+        try {
+          out = (await provider.call(pcaller, method, local)) as Record<string, unknown>
+        } catch (error) {
+          const pending = key === null ? null : core.objIdemLocal(pcaller.principal, key)
+          if (key !== null && pending && pending !== "forgotten" && pending.result === null)
+            core.objIdemLocal(pcaller.principal, key, pending.prior !== undefined ? { result: pending.prior } : null)
+          throw error
+        }
+        if (key !== null) idemGen(pcaller.principal, key, true)
+        if ((method === "obj_ask" || method === "obj_chat_send") && out && typeof out === "object")
+          out = await objSend(s, method, out, params, pcaller.principal)
       }
-      if (key !== null) idemGen(pcaller.principal, key, true)
-      if ((method === "obj_ask" || method === "obj_chat_send") && out && typeof out === "object") out = await objSend(s, method, out, params, pcaller.principal)
       objFlush()
       const waitS = Math.min(Number(params.wait_s ?? 0) || 0, LIMITS.waitMaxS)
       if (waitS > 0 && method === "obj_ask" && out.pending && typeof out.message === "string") {

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import { expect, spyOn, test } from "bun:test"
 import { ObjectivesClient } from "./obj-client"
@@ -6,7 +9,7 @@ import { cut, encodeCursor, parseObjQuery, rankAfter, rankBetween, todayIn } fro
 import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
 import { doSql } from "./do-sql"
 import { RelayError } from "./protocol"
-import type { Sql } from "./sql"
+import type { Sql, SqlValue } from "./sql"
 
 interface World {
   sql: Sql
@@ -31,8 +34,7 @@ interface World {
   call: (caller: ObjCaller, method: string, params: Record<string, unknown>) => any
 }
 
-function world(wrap: (sql: Sql) => Sql = (sql) => sql): World {
-  const db = new Database(":memory:")
+function world(wrap: (sql: Sql) => Sql = (sql) => sql, db = new Database(":memory:")): World {
   const clock = { now: Date.parse("2026-12-09T12:00:00Z") }
   const principals = new Map<string, ObjPrincipalView>([
     ["ep_human", { id: "ep_human", kind: "human", address: "local/", name: "human" }],
@@ -777,7 +779,16 @@ test("a removed link restored past the cap is refused, and an older store gains 
   const db = new Database(":memory:")
   db.run(`CREATE TABLE obj_links (id TEXT PRIMARY KEY, space TEXT NOT NULL, item TEXT NOT NULL, url TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
     meta TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
+  db.run(`CREATE TABLE obj_idem (caller TEXT, client_id TEXT, payload_hash TEXT, result TEXT, created_at INTEGER, spaces TEXT, PRIMARY KEY (caller,client_id))`)
+  db.run(`INSERT INTO obj_idem VALUES ('ep_c','old','hash','{}',1,'[]')`)
   migrateObjectives({ all: <T>(q: string, ...p: (string | number | null)[]) => db.query(q).all(...p) as T[] })
+  expect(db.query(`SELECT op_id,send_state,payload_hash,created_at,spaces FROM obj_idem`).get()).toEqual({
+    op_id: null,
+    send_state: null,
+    payload_hash: "hash",
+    created_at: 1,
+    spaces: "[]",
+  })
   expect((db.query(`PRAGMA table_info(obj_links)`).all() as { name: string }[]).map((c) => c.name)).toContain("removed_at")
 })
 
@@ -2886,3 +2897,220 @@ test("a failed receipt write rolls back the child and events, a refused mapping 
   expect(effects()).toEqual(before)
   expect(map(op(w.clock.now + 1)).mapping?.short_id).toBe("SCP-2")
 })
+
+const providerHome = `h_${"1".repeat(32)}`
+const system: ObjCaller = { principal: "system", kind: "human", steward: true }
+type Plan = { op_id: string; expires_at: string; state: string; result: { ask: { id: string }; seq: number } }
+function binding(w: World) {
+  const call = (caller: ObjCaller, method: string, params: Record<string, unknown>) =>
+    w.obj.providerCall(providerHome, caller, method, { home: providerHome, ...params })
+  const send = (method: string, params: Record<string, unknown>) => call(w.human, "provider_send", { method, params }) as Plan
+  const finish = (op: string, params: Record<string, unknown>) =>
+    call(system, "provider_idem_store", { expected_op: op, caller: "ep_human", key: "k", ...params })
+  const rows = () => w.sql.all("SELECT * FROM obj_idem")
+  return { call, send, finish, rows }
+}
+
+test("provider send and finish isolate marked, unmarked and expired generations", () => {
+  const { w, item } = lane()
+  const { send, finish, rows, call } = binding(w)
+  const params = { item: item.id, text: "ready?", client_id: "k" }
+  const plan = send("obj_ask", params)
+  expect(plan.op_id).toMatch(/^s_[0-9a-f]{32}$/)
+  expect(plan.state).toBe("planned")
+  const final = { ask: plan.result.ask, answer: null, pending: true, message: "msg_1" }
+  const before = rows()
+  expect(w.call(w.human, "obj_ask", params)).toMatchObject({ duplicate: true, ask: plan.result.ask })
+  expect(w.call(w.human, "obj_ask", params)).not.toHaveProperty("op_id")
+  for (const result of [null, final]) {
+    expect(w.call(system, "obj_idem_store", { caller: "ep_human", key: "k", result })).toEqual({ ok: true })
+    expect(rows()).toEqual(before)
+    for (const mismatch of [{ caller: "ep_bob" }, { key: "other" }, { expected_op: `s_${"f".repeat(32)}` }]) {
+      expect(finish(plan.op_id, { result, ...mismatch })).toEqual({ status: "stale" })
+      expect(rows()).toEqual(before)
+    }
+  }
+  for (const wrong of [
+    {},
+    { result: null },
+    { result: {} },
+    { result: final, expected_op: "bad" },
+    { result: { ...final, ask: { id: "cmt_other" } } },
+    { result: { ...final, duplicate: true } },
+    { result: { ...final, send: {} } },
+  ])
+    expect(err(() => finish(plan.op_id, wrong))).toBe("invalid_params")
+  expect(err(() => call(w.human, "provider_idem_store", {}))).toBe("unauthorized")
+  expect(err(() => call(system, "provider_grant_map", { home: "other" }))).toBe("unauthorized")
+  for (const bad of [
+    { method: "obj_create", params },
+    { method: "obj_ask", params: {} },
+    { method: "obj_ask", params: { ...params, home: "org" } },
+    { method: "obj_ask", params: { ...params, wait_s: 2 } },
+  ])
+    expect(err(() => call(w.human, "provider_send", bad))).toBe("invalid_params")
+  expect(err(() => call({ ...w.human, readOnly: true }, "provider_send", { method: "obj_ask", params }))).toBe("unauthorized")
+  expect(err(() => w.call(system, "provider_send", {}))).toBe("method_not_found")
+  expect(rows()).toEqual(before)
+  w.clock.now += 86_399_999
+  expect(send("obj_ask", params)).toMatchObject({ op_id: plan.op_id, expires_at: plan.expires_at, result: { duplicate: true } })
+  expect(finish(plan.op_id, { result: final })).toEqual({ status: "stored" })
+  w.sql.all("CREATE TRIGGER no_repeat BEFORE UPDATE ON obj_idem BEGIN SELECT RAISE(ABORT, 'second write'); END")
+  expect(finish(plan.op_id, { result: Object.fromEntries(Object.entries(final).reverse()) })).toEqual({ status: "stored" })
+  expect(err(() => finish(plan.op_id, { result: { ...final, message: "msg_2" } }))).toBe("invalid_params")
+  expect(err(() => finish(plan.op_id, { result: null }))).toBe("invalid_params")
+  expect(send("obj_ask", params)).toMatchObject({ state: "stored", expires_at: plan.expires_at, result: final })
+  const stored = rows()
+  w.clock.now++
+  expect(finish(plan.op_id, { result: final })).toEqual({ status: "stale" })
+  expect(rows()).toEqual(stored)
+  w.sql.all("DROP TRIGGER no_repeat")
+  w.call(w.human, "obj_ask", params)
+  expect(send("obj_ask", params)).toMatchObject({ state: "legacy", op_id: null, result: { duplicate: true } })
+  const legacy = rows()
+  expect(finish(plan.op_id, { result: final })).toEqual({ status: "stale" })
+  expect(rows()).toEqual(legacy)
+  w.obj.idemStore("ep_human", "k", null)
+  expect(rows()).toEqual([])
+  const next = send("obj_ask", params)
+  expect(next.op_id).not.toBe(plan.op_id)
+  w.clock.now += 86_400_000
+  w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "other", client_id: "k" })
+  expect(rows()).toMatchObject([{ op_id: null, send_state: null }])
+})
+
+test("a conditional forget deletes only a turn plan and a failed finish rolls back", () => {
+  const { w, item } = lane()
+  const { send, finish, rows } = binding(w)
+  const chat = w.call(w.human, "obj_chat_start", { item: item.id })
+  const launcher = w.agent(`ep_${chat.endpoint}`)
+  w.endpoints.set(launcher.principal, ep())
+  w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted[0]!.token })
+  const params = { chat: chat.id, text: "turn", client_id: "k" }
+  const a = send("obj_chat_send", params)
+  const before = rows()
+  expect(err(() => finish(a.op_id, { result: { id: "msg_1", seq: 2 } }))).toBe("invalid_params")
+  w.sql.all("CREATE TRIGGER fail_finish BEFORE UPDATE ON obj_idem BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+  expect(() => finish(a.op_id, { result: { id: "msg_1", seq: 1 } })).toThrow("disk full")
+  expect(rows()).toEqual(before)
+  w.obj.chatUnsend(chat.id, 1)
+  expect(finish(a.op_id, { result: null })).toEqual({ status: "forgotten" })
+  expect(finish(a.op_id, { result: null })).toEqual({ status: "stale" })
+  expect(send("obj_chat_send", params).op_id).not.toBe(a.op_id)
+  const replacement = rows()
+  expect(finish(a.op_id, { result: null })).toEqual({ status: "stale" })
+  expect(rows()).toEqual(replacement)
+})
+
+test("two provider connections serialize a spend and a finish racing a replacement", () => {
+  const dir = mkdtempSync(join(tmpdir(), "provider-ops-"))
+  const db = new Database(join(dir, "obj.db"))
+  const other = new Database(join(dir, "obj.db"))
+  try {
+    db.exec("PRAGMA journal_mode=WAL")
+    other.exec("PRAGMA busy_timeout=0")
+    const w = world(undefined, db)
+    const second = world(undefined, other)
+    for (const world of [w, second]) world.agent("ep_worker")
+    w.call(w.human, "obj_space_create", { slug: "scp", key: "SCP" })
+    w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_worker", role: "member" })
+    const parent = w.call(w.human, "obj_create", { space: "scp", kind: "project", title: "work" })
+    const spend = {
+      op_id: `g_${w.clock.now}_${"b".repeat(32)}`,
+      granter: "ep_human",
+      endpoint: "ep_worker",
+      title: "test",
+      objective: { kind: "issue", item: parent.id },
+    }
+    const map = (world: World, extra = {}) => binding(world).call(system, "provider_grant_map", { ...spend, ...extra })
+    const answer = db.transaction(() => {
+      const first = map(w)
+      expect(() => map(second)).toThrow(/locked|busy/)
+      return first
+    })()
+    expect(answer).toMatchObject({ mapping: { short_id: "SCP-2" } })
+    expect(map(second)).toEqual(answer)
+    expect(err(() => map(second, { title: "other" }))).toBe("invalid_params")
+    expect(second.emitted).toBe(0)
+    expect(second.delivered).toHaveLength(0)
+    expect(w.sql.all("SELECT * FROM obj_grant_receipts")).toHaveLength(1)
+    expect(w.sql.all("SELECT * FROM obj_items")).toHaveLength(2)
+    const { send, rows } = binding(w)
+    const { finish } = binding(second)
+    const params = { item: "SCP-2", text: "ready?", client_id: "k" }
+    const a = send("obj_ask", params)
+    const result = { ask: a.result.ask, message: "msg_a", pending: true, answer: null }
+    w.clock.now += 86_400_000
+    db.transaction(() => {
+      expect(send("obj_ask", params).op_id).not.toBe(a.op_id)
+      expect(() => finish(a.op_id, { result })).toThrow(/locked|busy/)
+    })()
+    const before = rows()
+    expect(finish(a.op_id, { result })).toEqual({ status: "stale" })
+    expect(rows()).toEqual(before)
+    expect(map(w)).toEqual({ mapping: null })
+    expect(map(w)).toEqual({ mapping: null })
+    expect(w.sql.all("SELECT * FROM obj_grant_receipts")).toHaveLength(0)
+    expect(w.sql.all("SELECT * FROM obj_items")).toHaveLength(2)
+  } finally {
+    db.close()
+    other.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("provider grant denial, rollback and replay retain one receipt per home and spend", () => {
+  const { w, input, op, parent, effects, sql } = grantReceipt()
+  const { call } = binding(w)
+  const map = (op_id = op()) =>
+    call(system, "provider_grant_map", {
+      op_id,
+      granter: input.from,
+      endpoint: input.child,
+      objective: input.objective,
+      title: input.title,
+      granter_item: input.granter_item,
+    })
+  const before = effects()
+  sql.all("CREATE TRIGGER fail_provider_receipt BEFORE UPDATE ON obj_grant_receipts BEGIN SELECT RAISE(ABORT,'disk full'); END")
+  expect(() => map()).toThrow("disk full")
+  expect(sql.all("SELECT * FROM obj_grant_receipts")).toHaveLength(0)
+  expect(sql.all("SELECT * FROM obj_items")).toHaveLength(1)
+  expect(effects()).toEqual(before)
+  sql.all("DROP TRIGGER fail_provider_receipt")
+  w.call(w.human, "obj_update", { item: parent.id, set: { agent: null } })
+  expect(map()).toEqual({ mapping: null })
+  w.call(w.human, "obj_update", { item: parent.id, set: { agent: input.from } })
+  const restored = effects()
+  expect(map()).toEqual({ mapping: null })
+  expect(effects()).toEqual(restored)
+  expect(sql.all("SELECT * FROM obj_grant_receipts")).toHaveLength(1)
+  expect(map(op(w.clock.now + 1))).toMatchObject({ mapping: { short_id: "SCP-2" } })
+  expect(sql.all("SELECT * FROM obj_grant_receipts")).toHaveLength(2)
+})
+
+for (const action of ["store", "forget"])
+  for (const change of ["op_id", "send_state"])
+    test(`provider ${action} checks ${change} on the write after reading the plan`, () => {
+      const { w, item } = lane()
+      const { send, finish } = binding(w)
+      const chat = w.call(w.human, "obj_chat_start", { item: item.id })
+      const launcher = w.agent(`ep_${chat.endpoint}`)
+      w.endpoints.set(launcher.principal, ep())
+      w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted[0]!.token })
+      const plan = send("obj_chat_send", { chat: chat.id, text: "turn", client_id: "k" })
+      const result = action === "store" ? { seq: 1, id: "msg_1" } : null
+      const all = w.sql.all.bind(w.sql)
+      let matched: number | undefined
+      w.sql.all = <T>(query: string, ...params: SqlValue[]) => {
+        if (!/^(UPDATE|DELETE FROM) obj_idem /.test(query)) return all<T>(query, ...params)
+        if (change === "op_id") all("UPDATE obj_idem SET op_id = ?", `s_${"2".repeat(32)}`)
+        else all("UPDATE obj_idem SET send_state = 'stored', result = ?", JSON.stringify({ seq: 1, id: "msg_other" }))
+        const written = all<T>(query, ...params)
+        matched = written.length
+        return written
+      }
+      if (change === "op_id") expect(finish(plan.op_id, { result })).toEqual({ status: "stale" })
+      else expect(err(() => finish(plan.op_id, { result }))).toBe("invalid_params")
+      expect(matched).toBe(0)
+    })

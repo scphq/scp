@@ -138,3 +138,51 @@ test("a provider's redirect is never followed: the call stays on the provider's 
     redirecting.stop(true)
   }
 })
+
+const home = `h_${"1".repeat(32)}`
+function binding(ops: unknown, answer = { error: { data: { code: "method_not_found" } } } as Record<string, unknown>) {
+  const calls: { method: string; id: number }[] = []
+  const p = new HttpObjectivesProvider({
+    url: "https://provider.test/store",
+    secret: () => "test",
+    fetch: (async (input: string, init: RequestInit) => {
+      if (input.endsWith("/capabilities")) return Response.json({ capabilities: ["objectives.ask"], provider_ops: ops })
+      calls.push(JSON.parse(String(init.body)))
+      return reply(init, answer)
+    }) as unknown as typeof fetch,
+  })
+  return { p, calls }
+}
+
+test("provider operations are private and negotiated as a unit", async () => {
+  for (const ops of [undefined, { version: 2 }]) {
+    const { p, calls } = binding(ops)
+    await p.start()
+    expect(p.providerOps()).toBeUndefined()
+    expect(await code(p.call(CALLER, "provider_send", { home }))).toBe("unavailable")
+    expect(calls).toEqual([])
+  }
+  for (const ops of [null, {}, { version: "1", home }, { version: 1 }, { version: 1, home: "h_x" }, { version: 1, home: `h_${"A".repeat(32)}` }])
+    expect(await code(binding(ops).p.start())).toBe("unavailable")
+  const { p, calls } = binding({ version: 1, home })
+  await p.start()
+  expect(p.providerOps()).toEqual({ version: 1, home })
+  expect(p.capabilities()).toEqual(["objectives.ask"])
+  for (const method of ["provider_send", "provider_idem_store", "provider_grant_map"]) expect(await code(p.call(CALLER, method, { home }))).toBe("unavailable")
+  expect(calls.map((c) => c.method)).toEqual(["provider_send", "provider_idem_store", "provider_grant_map"])
+  expect(new Set(calls.map((c) => c.id)).size).toBe(3)
+  const restarted = binding({ version: 1, home: `h_${"2".repeat(32)}` })
+  expect(await code(restarted.p.call(CALLER, "provider_idem_store", { home }))).toBe("unavailable")
+  expect(restarted.calls).toEqual([])
+})
+
+test("a malformed provider operation answer or an acknowledgement for the opposite finish is unavailable", async () => {
+  for (const [method, result] of [
+    ["provider_send", { state: "stored", op_id: "s_bad", result: {} }],
+    ["provider_send", { state: "planned", op_id: `s_${"a".repeat(32)}`, expires_at: new Date().toISOString(), result: { seq: 1 } }],
+    ["provider_grant_map", { mapping: { item: "obj_1" } }],
+    ["provider_idem_store", { status: "stored" }],
+    ["provider_idem_store", { status: "stale", op_id: "secret" }],
+  ] as const)
+    expect(await code(binding({ version: 1, home }, { result }).p.call(CALLER, method, { home, result: null }))).toBe("unavailable")
+})

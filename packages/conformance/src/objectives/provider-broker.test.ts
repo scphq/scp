@@ -1,6 +1,6 @@
 /** a broker in front of the reference objectives provider, in process (SPEC Appendix I): the host calls, frames and waits */
 import { Database } from "bun:sqlite";
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,15 +18,20 @@ afterEach(async () => {
 type Item = { id: string; short_id: string };
 
 async function setup(
-  extra: Partial<BrokerOptions> & { policy?: unknown; wrap?: (provider: ObjectivesProvider) => ObjectivesProvider } = {},
+  extra: Partial<BrokerOptions> & { providerOps?: boolean; policy?: unknown; wrap?: (provider: ObjectivesProvider) => ObjectivesProvider } = {},
   limits?: Record<string, number>,
 ) {
   const root = mkdtempSync(join(tmpdir(), "obj-provider-broker-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const clock = { now: Date.now() };
-  const provider = startReferenceProvider({ secret: `ref-${crypto.randomUUID()}`, now: () => clock.now, ...(limits ? { limits } : {}) });
+  const provider = startReferenceProvider({
+    secret: `ref-${crypto.randomUUID()}`,
+    providerOps: extra.providerOps ?? false,
+    now: () => clock.now,
+    ...(limits ? { limits } : {}),
+  });
   cleanups.push(() => provider.stop());
-  const { policy, wrap, ...brokerExtra } = extra;
+  const { policy, wrap, providerOps: _, ...brokerExtra } = extra;
   if (policy !== undefined) writeFileSync(join(root, "policy.json"), JSON.stringify(policy));
   const broker = await startBroker({
     dir: join(root, "state"),
@@ -549,4 +554,220 @@ test("a retry the provider refuses keeps the generation of the stored result sti
   const job = queued();
   expect(job).toBeDefined();
   expect(s.broker.core.objIdemGen(job!.caller, job!.key)).toBe(job!.gen);
+});
+
+async function turns() {
+  const hostNow = Date.now();
+  const s = await setup({ providerOps: true, now: () => hostNow });
+  const { lead, item } = await lane(s, "session-1");
+  s.provider.holdFrames = true;
+  const db = s.provider.db;
+  const chat = async () => {
+    const { id } = await s.call<{ id: string }>(s.human, "obj_chat_start", { item: item.id });
+    db.query("UPDATE obj_chats SET state='ready',endpoint_id=? WHERE id=?").run(lead.id, id);
+    return id;
+  };
+  const host = new Database(join(s.root, "state", "relay.db"));
+  cleanups.push(() => host.close());
+  const a = await chat();
+  const b = await chat();
+  const send = (id: string, text: string) => s.call<{ id: string; seq: number }>(s.human, "obj_chat_send", { chat: id, text, client_id: "turn" });
+  const row = () => db.query("SELECT * FROM obj_idem WHERE client_id='turn'").get() as { op_id: string; result: string; send_state: string };
+  const jobs = () => host.query("SELECT payload FROM obj_host_jobs WHERE kind='provider_idem_store'").all();
+  const messages = (id: string) => host.query("SELECT id FROM messages WHERE thread=?").all(`chat:${id}`);
+  return { ...s, lead, a, b, send, row, db, jobs, messages };
+}
+
+for (const forget of [true, false])
+  test(`a delayed provider ${forget ? "forget" : "store"} cannot change a later turn or drop its finish`, async () => {
+    const s = await turns();
+    const { db, a, b, send, row, jobs, messages } = s;
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    cleanups.push(() => resume.resolve());
+    const operations: string[] = [];
+    const statuses: string[] = [];
+    s.provider.barriers.before = async ({ method, params }) => {
+      if (method !== "provider_idem_store") return;
+      operations.push(String(params.expected_op));
+      if (operations.length === 1) {
+        paused.resolve();
+        await resume.promise;
+      }
+    };
+    s.provider.barriers.after = ({ method }, result) => {
+      if (method === "provider_idem_store") statuses.push((result as { status: string }).status);
+      return undefined;
+    };
+    if (forget) {
+      db.query("UPDATE obj_chats SET endpoint_id='ep_missing' WHERE id=?").run(a);
+      expect(await code(send(a, "A"))).toBe("not_found");
+    } else expect(await send(a, "A")).toMatchObject({ seq: 1 });
+    const first = row();
+    expect(first.op_id).toMatch(/^s_/);
+    await paused.promise;
+    if (!forget) s.clock.now += 86_400_000;
+    const sent = await send(b, "B");
+    expect(sent).toEqual({ id: expect.any(String), seq: 1 });
+    const next = row();
+    expect(next.op_id).not.toBe(first.op_id);
+    expect(jobs().some((j) => JSON.parse((j as { payload: string }).payload).expected_op === next.op_id)).toBe(true);
+    const allowStore = Promise.withResolvers<void>();
+    cleanups.push(() => allowStore.resolve());
+    const bStarted = Promise.withResolvers<void>();
+    s.provider.barriers.before = async ({ method, params }) => {
+      if (method !== "provider_idem_store") return;
+      operations.push(String(params.expected_op));
+      bStarted.resolve();
+      await allowStore.promise;
+    };
+    resume.resolve();
+    await bStarted.promise;
+    expect(statuses).toEqual(forget ? ["forgotten", "stale"] : ["stale"]);
+    expect(row()).toEqual(next);
+    expect(jobs()).toHaveLength(1);
+    expect(await send(b, "B")).toEqual(sent);
+    allowStore.resolve();
+    await waitFor(() => jobs().length === 0, "B's finish");
+    expect(operations).toEqual([first.op_id, ...(forget ? [first.op_id] : []), next.op_id]);
+    expect(JSON.parse(row().result)).toEqual(sent);
+    expect(await send(b, "B")).toEqual(sent);
+    expect(messages(b)).toEqual([{ id: sent.id }]);
+    expect(messages(a)).toHaveLength(forget ? 0 : 1);
+    expect(db.query("SELECT * FROM obj_chat_messages WHERE chat=? AND from_kind='human'").all(b)).toHaveLength(1);
+  });
+
+test("a lost plan for a second sequence-one chat never inherits the first chat's message", async () => {
+  const s = await turns();
+  const first = await s.send(s.a, "A");
+  await waitFor(() => s.jobs().length === 0, "first finish");
+  expect(await s.send(s.a, "A")).toEqual(first);
+  s.clock.now += 86_400_000;
+  let drop = true;
+  s.provider.barriers.after = ({ method }) => {
+    if (drop && (method === "provider_send" || method === "obj_chat_send")) {
+      drop = false;
+      return "drop";
+    }
+  };
+  expect(await code(s.send(s.b, "B"))).toBe("unavailable");
+  expect<unknown>(await s.send(s.b, "B")).toEqual({ seq: 1 });
+  expect(s.row().send_state).toBe("planned");
+  expect(s.row().result).not.toContain(first.id);
+  expect(s.messages(s.a)).toEqual([{ id: first.id }]);
+  expect(s.messages(s.b)).toEqual([]);
+  expect(s.db.query("SELECT seq FROM obj_chat_messages WHERE chat=?").all(s.b)).toEqual([{ seq: 1 }]);
+  expect(s.jobs()).toEqual([]);
+});
+
+test("a legacy provider receives the original keyed calls and endpoint grant key", async () => {
+  const s = await setup();
+  const { lead, item } = await lane(s);
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  s.provider.barriers.before = ({ method, params }) => {
+    calls.push({ method, params });
+  };
+  const params = { item: item.id, text: "ok?", client_id: "legacy" };
+  const first = await s.call(s.human, "obj_ask", params);
+  expect(await s.call(s.human, "obj_ask", params)).toEqual(first);
+  const { token } = await s.call<{ token: string }>(lead, "grant", { name: "worker", objective: { item: item.id, kind: "issue" } });
+  const worker = await s.connect({ claim: { handle: "worker", harness: "codex", grant: token } as never });
+  await waitFor(() => calls.some((c) => c.method === "obj_grant_map"), "legacy grant");
+  expect(calls.filter((c) => c.method === "obj_ask")).toHaveLength(2);
+  expect(calls.some((c) => c.method.startsWith("provider_"))).toBe(false);
+  expect(calls.find((c) => c.method === "obj_grant_map")?.params.client_id).toBe(`grant:${worker.id}`);
+  expect(calls.find((c) => c.method === "obj_idem_store")?.params).toMatchObject({ key: "legacy", result: first });
+  expect(s.provider.db.query("SELECT op_id,send_state FROM obj_idem WHERE client_id='legacy'").get()).toEqual({ op_id: null, send_state: null });
+});
+
+test("a v1 replay merges only host fields into the provider's current view", async () => {
+  const s = await setup({ providerOps: true });
+  const { item } = await lane(s);
+  const params = { item: item.id, text: "private", client_id: "redact" };
+  const first = await s.call<{ message: string }>(s.human, "obj_ask", params);
+  s.provider.barriers.after = ({ method }, result) => {
+    if (method === "provider_send") (result as { result: { ask: { body: string } } }).result.ask.body = "redacted";
+    return undefined;
+  };
+  const again = await s.call(s.human, "obj_ask", params);
+  expect(again).toMatchObject({ message: first.message, ask: { body: "redacted" } });
+  for (const key of ["send", "duplicate", "op_id", "state", "expires_at"]) expect(again).not.toHaveProperty(key);
+  expect(s.human.hello.capabilities).not.toContain("provider_ops");
+  expect(s.provider.db.query("SELECT * FROM obj_comments WHERE kind='ask'").all()).toHaveLength(1);
+});
+
+async function negotiatingProvider() {
+  let ready = false;
+  const s = await setup({
+    wrap: (inner) => ({
+      name: inner.name,
+      capabilities: () => inner.capabilities(),
+      limits: () => inner.limits(),
+      async start() {
+        if (!ready) throw new RelayError("unavailable", "negotiating");
+        await inner.start?.();
+      },
+      syncPrincipals: (records) => inner.syncPrincipals!(records),
+      call: (caller, method, params) => {
+        if (method === "obj_grant_map" && !ready) throw new RelayError("unavailable", "negotiating");
+        return inner.call(caller, method, params);
+      },
+    }),
+  });
+  return {
+    s,
+    resume: () => {
+      ready = true;
+    },
+  };
+}
+
+for (const mode of ["v1", "starting legacy"])
+  test(`a pre-upgrade grant uses the legacy mapping with a ${mode} provider`, async () => {
+    const { s, resume } = mode === "v1" ? { s: await setup({ providerOps: true }), resume: () => {} } : await negotiatingProvider();
+    const { lead, item } = await lane(s);
+    const db = new Database(join(s.root, "state", "relay.db"));
+    cleanups.push(() => db.close());
+    const calls: string[] = [];
+    s.provider.barriers.before = ({ method }) => {
+      if (method.endsWith("grant_map")) calls.push(method);
+    };
+    const { token } = await s.call<{ token: string }>(lead, "grant", { name: "worker", objective: { item: item.id, kind: "issue" } });
+    db.exec("UPDATE grants SET obj_provider=NULL");
+    const legacy = spyOn(s.broker.core.objExternal!, "mapGrant");
+    const worker = await s.connect({ claim: { handle: "worker", harness: "codex", grant: token } });
+    expect(legacy).toHaveBeenCalledTimes(1);
+    if (mode === "starting legacy") await waitFor(() => db.query("SELECT id FROM obj_host_jobs WHERE kind='obj_grant_map'").get(), "the legacy retry");
+    resume();
+    const mapped = () => db.query("SELECT objective FROM endpoints WHERE id=? AND objective IS NOT NULL").get(worker.id);
+    await waitFor(mapped, "the pre-upgrade grant mapping");
+    expect(calls).toEqual(["obj_grant_map"]);
+    expect(s.provider.db.query("SELECT * FROM obj_items WHERE kind='issue'").all()).toHaveLength(1);
+  });
+
+test("a grant converted after startup has the same payload as a direct legacy mapping", async () => {
+  const { s, resume } = await negotiatingProvider();
+  const { lead, item } = await lane(s);
+  const db = new Database(join(s.root, "state", "relay.db"));
+  cleanups.push(() => db.close());
+  const calls: Record<string, unknown>[] = [];
+  s.provider.barriers.before = ({ method, params }) => {
+    if (method === "obj_grant_map") calls.push(params);
+  };
+  const claim = { handle: "worker", harness: "codex", session: "worker-session", process: "pid:200:Thu-Oct-15-10:00:00-2026" };
+  const worker = await s.connect({ claim });
+  const objective = { item: item.id, kind: "issue" };
+  const redeem = async () => {
+    db.query("UPDATE endpoints SET title=NULL WHERE id=?").run(worker.id);
+    s.broker.core.objSetObjective(lead.id, { item: item.id, short_id: item.short_id, address: `local/scp/${item.short_id}` });
+    const { token } = await s.call<{ token: string }>(lead, "grant", { name: "worker", title: "grant title", objective });
+    expect((await s.connect({ claim: { ...claim, grant: token } })).id).toBe(worker.id);
+  };
+  await redeem();
+  resume();
+  await waitFor(() => calls.length === 1 && !db.query("SELECT id FROM obj_host_jobs").get(), "the converted grant");
+  await redeem();
+  await waitFor(() => calls.length === 2, "the direct grant");
+  expect(calls[1]).toMatchObject({ title: "worker", granter_item: item.id, objective, client_id: `grant:${worker.id}` });
+  expect(calls[0]).toEqual(calls[1]);
 });

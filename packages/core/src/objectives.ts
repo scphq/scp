@@ -1,3 +1,4 @@
+import { finalSend } from "./obj-provider"
 import {
   addDays,
   checkFilter,
@@ -225,6 +226,8 @@ const OBJ_COLUMNS: [string, string, string][] = [
   ["obj_relations", "removed_at", "INTEGER"],
   ["obj_links", "removed_at", "INTEGER"],
   ["obj_idem", "spaces", "TEXT"],
+  ["obj_idem", "op_id", "TEXT"],
+  ["obj_idem", "send_state", "TEXT"],
 ]
 
 /** creates the objectives tables, adds columns an older store lacks, then the indexes */
@@ -358,7 +361,7 @@ interface GrantInputs {
   from: string
   from_holder?: string
   child: string
-  child_holder: string
+  child_holder?: string
   objective: { item?: string; kind?: "issue" | "project"; brief?: string }
   title: string
   granter_item?: string
@@ -608,6 +611,12 @@ interface Ctx {
   deliveryMark?: number
 }
 
+function equalJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v, i) => equalJson(v, b[i]))
+  return isObj(a) && isObj(b) && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => Object.hasOwn(b, k) && equalJson(a[k], b[k]))
+}
+
 function randomToken(): string {
   const bytes = new Uint8Array(32)
   crypto.getRandomValues(bytes)
@@ -743,6 +752,80 @@ export class Objectives {
 
   /** runs one `obj_*` method for `caller` */
   call(caller: ObjCaller, method: string, params: Params): unknown {
+    return this.run(caller, method, params, false)
+  }
+
+  /** Only the authenticated HTTP binding selects these methods and supplies the expected home. */
+  providerCall(home: string, caller: ObjCaller, method: string, p: Params): unknown {
+    if (!isObj(p) || p.home !== home || !/^h_[0-9a-f]{32}$/.test(home)) throw new RelayError("unauthorized", "wrong provider home")
+    if (!wellFormed(p)) throw new RelayError("invalid_params", "invalid provider parameters")
+    const only = (...names: string[]) => Object.keys(p).every((k) => k === "home" || names.includes(k))
+    if (method === "provider_send") {
+      if (caller.principal === "system") throw new RelayError("unauthorized", "a send requires its caller")
+      if (
+        !only("method", "params") ||
+        (p.method !== "obj_ask" && p.method !== "obj_chat_send") ||
+        !isObj(p.params) ||
+        typeof p.params.client_id !== "string" ||
+        "home" in p.params ||
+        "wait_s" in p.params
+      )
+        throw new RelayError("invalid_params", "expected a keyed ask or chat send")
+      return this.run(caller, p.method, p.params, true)
+    }
+    if (caller.principal !== "system" || !caller.steward || caller.readOnly)
+      throw new RelayError("unauthorized", "only the host may finish a send or map a grant")
+    if (method === "provider_idem_store") {
+      if (
+        !only("caller", "key", "expected_op", "result") ||
+        typeof p.caller !== "string" ||
+        !p.caller ||
+        typeof p.key !== "string" ||
+        !p.key ||
+        p.key.length > 128 ||
+        typeof p.expected_op !== "string" ||
+        !/^s_[0-9a-f]{32}$/.test(p.expected_op) ||
+        (p.result !== null && !finalSend(p.result))
+      )
+        throw new RelayError("invalid_params", "invalid send finish")
+      return this.finishSend(p.caller, p.key, p.expected_op, p.result)
+    }
+    if (method === "provider_grant_map") {
+      const o = p.objective
+      const granter = typeof p.granter === "string" ? this.host.principal(p.granter) : null
+      if (
+        !only("op_id", "granter", "endpoint", "objective", "title", "granter_item") ||
+        !granter ||
+        granter.kind === "system" ||
+        typeof p.endpoint !== "string" ||
+        this.host.principal(p.endpoint)?.kind !== "agent" ||
+        typeof p.op_id !== "string" ||
+        typeof p.title !== "string" ||
+        !isObj(o) ||
+        Object.keys(o).some((k) => !["item", "kind", "brief"].includes(k)) ||
+        (o.item === undefined && o.kind === undefined) ||
+        (o.item !== undefined && (typeof o.item !== "string" || !o.item.trim() || o.item.length > 512)) ||
+        (o.kind !== undefined && o.kind !== "issue" && o.kind !== "project") ||
+        (o.brief !== undefined && (typeof o.brief !== "string" || bytes(o.brief) > BODY_BYTES)) ||
+        (p.granter_item !== undefined && (typeof p.granter_item !== "string" || !p.granter_item || o.item !== undefined))
+      )
+        throw new RelayError("invalid_params", "invalid grant mapping")
+      const { mapping } = this.mapGrantReceipt(
+        `provider:${home}`,
+        p.op_id,
+        {
+          principal: granter.id,
+          kind: granter.kind,
+          steward: granter.kind !== "agent" && this.host.steward(granter.id),
+        },
+        { from: granter.id, child: p.endpoint, objective: o, title: p.title, ...(p.granter_item ? { granter_item: p.granter_item } : {}) },
+      )
+      return { mapping }
+    }
+    throw new RelayError("method_not_found", "unknown provider operation")
+  }
+
+  private run(caller: ObjCaller, method: string, params: Params, providerSend: boolean): unknown {
     if (!OBJ_METHODS.has(method)) throw new RelayError("method_not_found", `unknown method ${method}`)
     if (!isObj(params)) throw new RelayError("invalid_params", "params is an object")
     if (!wellFormed(params)) throw new RelayError("invalid_params", "a string holds U+0000 or an unpaired surrogate")
@@ -757,7 +840,7 @@ export class Objectives {
     }
     ctx.inTx = true
     const result = this.tx(() => {
-      const out = this.idempotent(ctx, method, params)
+      const out = this.idempotent(ctx, method, params, providerSend)
       this.deliver(ctx)
       return out
     })
@@ -766,16 +849,16 @@ export class Objectives {
   }
 
   /** a mutating method under its caller's `client_id`: a repeat within a day answers the first result */
-  private idempotent(ctx: Ctx, method: string, params: Params): unknown {
+  private idempotent(ctx: Ctx, method: string, params: Params, providerSend = false): unknown {
     const clientId = params.client_id
     if (clientId === undefined) return this.dispatch(ctx, method, params)
     if (typeof clientId !== "string" || !clientId || clientId.length > 128) throw new RelayError("invalid_params", "client_id is 1 to 128 characters")
     const { client_id: _, ...rest } = params
     const hash = this.host.hash(JSON.stringify([method, rest]))
     const now = this.host.now()
-    const seen = one<{ payload_hash: string; result: string; created_at: number; spaces: string | null }>(
+    const seen = one<{ payload_hash: string; result: string; created_at: number; spaces: string | null; op_id: string | null; send_state: string | null }>(
       this.sql,
-      `SELECT payload_hash, result, created_at, spaces FROM obj_idem WHERE caller = ? AND client_id = ?`,
+      `SELECT payload_hash, result, created_at, spaces, op_id, send_state FROM obj_idem WHERE caller = ? AND client_id = ?`,
       ctx.caller.principal,
       clientId,
     )
@@ -790,7 +873,8 @@ export class Objectives {
       const cached = JSON.parse(seen.result) as unknown
       if (ctx.caller.principal !== "system") this.readerReplay(ctx.caller, cached)
       if (checked) for (const chat of new Set([...namedIds(rest, "chat"), ...namedIds(cached, "chat")])) this.chatRow(ctx, chat, true)
-      return method === "obj_ask" || method === "obj_chat_send" ? { ...(cached as Params), duplicate: true } : cached
+      const result = method === "obj_ask" || method === "obj_chat_send" ? { ...(cached as Params), duplicate: true } : cached
+      return providerSend ? { op_id: seen.op_id, state: seen.send_state ?? "legacy", expires_at: iso(seen.created_at + IDEMPOTENCY_MS), result } : result
     }
     const eventsMark = ctx.events.length
     const outer = ctx.touched
@@ -806,16 +890,19 @@ export class Objectives {
     for (const space of this.spacesNamed(result, ctx.caller)) spaces.add(space)
     for (const space of spaces) outer?.add(space)
     ctx.touched = outer
+    const op = providerSend ? `s_${randomToken().slice(0, 32)}` : null
     this.sql.all(
-      `INSERT OR REPLACE INTO obj_idem (caller, client_id, payload_hash, result, created_at, spaces) VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO obj_idem (caller, client_id, payload_hash, result, created_at, spaces, op_id, send_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       ctx.caller.principal,
       clientId,
       hash,
       JSON.stringify(result),
       now,
       idemSpacesText([...spaces]),
+      op,
+      op ? "planned" : null,
     )
-    return result
+    return providerSend ? { op_id: op, expires_at: iso(now + IDEMPOTENCY_MS), state: "planned", result } : result
   }
 
   /** the spaces of every item, space, chat, comment, relation, link, notification and record a value names by id: what a cached result depends on */
@@ -2323,7 +2410,7 @@ export class Objectives {
     }
   }
 
-  /** One authenticated bridge spend. Handles have already been resolved to this home's endpoint ids. */
+  /** One authenticated bridge or provider spend with principals resolved in this home. */
   mapGrantReceipt(scope: string, opId: string, caller: ObjCaller, input: GrantInputs): GrantAnswer {
     const spent = Number(/^g_(0|[1-9]\d*)_[0-9a-f]{32}$/.exec(opId)?.[1])
     if (!Number.isSafeInteger(spent) || !wellFormed(input)) throw new RelayError("invalid_params", "invalid grant spend")
@@ -4925,17 +5012,67 @@ export class Objectives {
     }
   }
 
+  private finishSend(caller: string, key: string, op: string, result: Params | null): { status: string } {
+    return this.tx(() => {
+      const cutoff = this.host.now() - IDEMPOTENCY_MS
+      const match = `caller = ? AND client_id = ? AND op_id = ? AND created_at > ?`
+      const args = [caller, key, op, cutoff]
+      const read = () =>
+        one<{ send_state: string; result: string; spaces: string | null }>(this.sql, `SELECT send_state, result, spaces FROM obj_idem WHERE ${match}`, ...args)
+      const seen = read()
+      if (!seen) return { status: "stale" }
+      const saved = json<Params>(seen.result, {})
+      const conflict = () => new RelayError("invalid_params", "the finish does not match the saved send")
+      if (seen.send_state === "stored") {
+        if (!equalJson(saved, result)) throw conflict()
+        return { status: "stored" }
+      }
+      const planned = `${match} AND send_state = 'planned' RETURNING op_id`
+      if (result === null) {
+        if (!("seq" in saved)) throw conflict()
+        if (one(this.sql, `DELETE FROM obj_idem WHERE ${planned}`, ...args)) return { status: "forgotten" }
+      } else {
+        if (isObj(saved.ask) ? !isObj(result.ask) || saved.ask.id !== result.ask.id : saved.seq !== result.seq) throw conflict()
+        if (
+          one(
+            this.sql,
+            `UPDATE obj_idem SET send_state = 'stored', result = ?, spaces = ? WHERE ${planned}`,
+            JSON.stringify(result),
+            this.finishSpaces(seen.spaces, result),
+            ...args,
+          )
+        )
+          return { status: "stored" }
+      }
+      const current = read()
+      if (!current) return { status: "stale" }
+      if (current.send_state === "stored" && equalJson(json(current.result, null), result)) return { status: "stored" }
+      throw conflict()
+    })
+  }
+
+  private finishSpaces(spaces: string | null, result: unknown): string | null {
+    const known = idemSpaces(spaces)
+    return known ? idemSpacesText([...new Set([...known, ...this.spacesNamed(result)])]) : spaces
+  }
+
   /** replaces the result a caller's `client_id` answers with, once the host finished the call (an ask or chat turn it sent); null forgets it */
   idemStore(caller: string, clientId: unknown, result: unknown): void {
     if (typeof clientId !== "string") return
     if (result === null) {
-      this.sql.all(`DELETE FROM obj_idem WHERE caller = ? AND client_id = ?`, caller, clientId)
+      this.sql.all(`DELETE FROM obj_idem WHERE caller = ? AND client_id = ? AND op_id IS NULL`, caller, clientId)
       return
     }
-    const seen = one<{ spaces: string | null }>(this.sql, `SELECT spaces FROM obj_idem WHERE caller = ? AND client_id = ?`, caller, clientId)
-    const known = idemSpaces(seen?.spaces ?? null)
-    const spaces = known ? idemSpacesText([...new Set([...known, ...this.spacesNamed(result)])]) : (seen?.spaces ?? null)
-    this.sql.all(`UPDATE obj_idem SET result = ?, spaces = ? WHERE caller = ? AND client_id = ?`, JSON.stringify(result), spaces, caller, clientId)
+    const seen = one<{ spaces: string | null }>(this.sql, `SELECT spaces FROM obj_idem WHERE caller = ? AND client_id = ? AND op_id IS NULL`, caller, clientId)
+    if (!seen) return
+    const spaces = this.finishSpaces(seen.spaces, result)
+    this.sql.all(
+      `UPDATE obj_idem SET result = ?, spaces = ? WHERE caller = ? AND client_id = ? AND op_id IS NULL`,
+      JSON.stringify(result),
+      spaces,
+      caller,
+      clientId,
+    )
   }
 
   /** whether an ask already has its answer */

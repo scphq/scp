@@ -85,12 +85,79 @@ export interface ObjProviderPurge {
 
 export type ObjProviderFrame = ObjProviderEvent | ObjProviderMessage | ObjProviderChat | ObjProviderChatMessage | ObjProviderPurge
 
+type ProviderOps = { version: 1; home: string }
+const PRIVATE_METHODS = new Set(["provider_send", "provider_idem_store", "provider_grant_map"])
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
+const nonempty = (v: unknown): v is string => typeof v === "string" && v.length > 0
+
+function binding(value: unknown): ProviderOps | undefined {
+  if (value === undefined) return
+  if (record(value) && Number.isSafeInteger(value.version)) {
+    if (value.version !== 1) return
+    if (typeof value.home === "string" && /^h_[0-9a-f]{32}$/.test(value.home)) return { version: 1, home: value.home }
+  }
+  throw new RelayError("unavailable", "invalid provider_ops advertisement")
+}
+
+export function finalSend(value: unknown): value is Record<string, unknown> {
+  if (!record(value)) return false
+  if ("seq" in value) return Number.isSafeInteger(value.seq) && Number(value.seq) > 0 && nonempty(value.id) && Object.keys(value).length === 2
+  if (
+    !record(value.ask) ||
+    !nonempty(value.ask.id) ||
+    value.answer !== null ||
+    Object.keys(value).some((k) => !["ask", "message", "answer", "pending", "error", "held"].includes(k))
+  )
+    return false
+  if (nonempty(value.message)) return value.pending === true && !("held" in value || "error" in value)
+  return value.message === null && value.pending === false && ((value.held === true && !("error" in value)) || (nonempty(value.error) && !("held" in value)))
+}
+
+function validAnswer(method: string, params: Record<string, unknown>, value: unknown): boolean {
+  if (!record(value)) return false
+  if (method === "provider_idem_store")
+    return Object.keys(value).length === 1 && (value.status === "stale" || value.status === (params.result === null ? "forgotten" : "stored"))
+  if (method === "provider_grant_map") {
+    const m = value.mapping
+    return m === null || (record(m) && nonempty(m.item) && nonempty(m.short_id) && nonempty(m.address))
+  }
+  const { op_id, state, expires_at, result } = value
+  if (
+    typeof expires_at !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(expires_at) ||
+    !Number.isFinite(Date.parse(expires_at)) ||
+    !record(result)
+  )
+    return false
+  const { duplicate, send, ...out } = result
+  const ask = params.method === "obj_ask"
+  if (ask ? !record(out.ask) || !nonempty(out.ask.id) : !Number.isSafeInteger(out.seq) || Number(out.seq) < 1) return false
+  if (state === "legacy") {
+    if (op_id !== null || duplicate !== true) return false
+  } else if (typeof op_id !== "string" || !/^s_[0-9a-f]{32}$/.test(op_id) || (state !== "planned" && state !== "stored")) return false
+  if (state === "stored" || (state === "legacy" && send === undefined)) return duplicate === true && send === undefined && finalSend(out)
+  return (
+    (duplicate === undefined || duplicate === true) &&
+    record(send) &&
+    nonempty(send.to) &&
+    (send.address === null || nonempty(send.address)) &&
+    nonempty(send.text) &&
+    nonempty(send.thread) &&
+    (ask
+      ? send.comment === (out.ask as { id: string }).id && out.answer === null && out.pending === true && Object.keys(out).length === 3
+      : Object.keys(out).length === 1)
+  )
+}
+
 /**
  * where a broker or hub sends every `obj_*` call. The provider enforces permissions from the authenticated caller it is given; the host never
  * forwards the caller's own credentials. A provider that cannot answer fails calls `unavailable`, and the host never falls back to another store
  */
 export interface ObjectivesProvider {
   readonly name: string
+  /** The configured destination, including the path, used to pin work before startup. */
+  readonly destination?: string
+  providerOps?(): ProviderOps | undefined
   /** the optional parts it serves, of {@link OBJ_PARTS} */
   capabilities(): readonly string[]
   /** its limits, reported in `hello` beside the host's */
@@ -124,6 +191,8 @@ const CALLER_HEADER = "x-scp-obj-caller"
  */
 export class HttpObjectivesProvider implements ObjectivesProvider {
   readonly name: string
+  readonly destination: string
+  private ops: ProviderOps | undefined
   private parts: string[] = []
   private providerLimits: Record<string, number> = {}
   private ready: Promise<void> | null = null
@@ -135,6 +204,7 @@ export class HttpObjectivesProvider implements ObjectivesProvider {
     const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]"
     if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
       throw new Error("an objectives provider is reached over https, or http on this machine only")
+    this.destination = this.base("")
     this.name = `http ${url.origin}`
     this.fetchFn = options.fetch ?? fetch
   }
@@ -163,9 +233,10 @@ export class HttpObjectivesProvider implements ObjectivesProvider {
     this.ready ??= (async () => {
       const res = await this.request("/capabilities")
       if (!res.ok) throw new RelayError("unavailable", `the objectives provider answered ${res.status}`, 5)
-      const body = (await res.json().catch(() => null)) as { capabilities?: unknown; limits?: unknown } | null
+      const body = (await res.json().catch(() => null)) as { capabilities?: unknown; limits?: unknown; provider_ops?: unknown } | null
       if (!body || typeof body !== "object") throw new RelayError("unavailable", "the objectives provider's capabilities are not JSON", 5)
-      this.parts = Array.isArray(body.capabilities) ? body.capabilities.filter((c): c is string => typeof c === "string") : []
+      this.ops = binding(body.provider_ops)
+      this.parts = Array.isArray(body.capabilities) ? body.capabilities.filter((c): c is string => typeof c === "string" && c !== "provider_ops") : []
       this.providerLimits =
         body.limits && typeof body.limits === "object"
           ? Object.fromEntries(Object.entries(body.limits as Record<string, unknown>).filter((e): e is [string, number] => typeof e[1] === "number"))
@@ -175,6 +246,10 @@ export class HttpObjectivesProvider implements ObjectivesProvider {
       throw error
     })
     return this.ready
+  }
+
+  providerOps(): ProviderOps | undefined {
+    return this.ops
   }
 
   capabilities(): readonly string[] {
@@ -187,6 +262,8 @@ export class HttpObjectivesProvider implements ObjectivesProvider {
 
   async call(caller: ObjProviderCaller, method: string, params: Record<string, unknown>): Promise<unknown> {
     await this.start()
+    const operation = PRIVATE_METHODS.has(method)
+    if (operation && (!this.ops || params.home !== this.ops.home)) throw new RelayError("unavailable", "the provider binding changed")
     const wait = typeof params.wait_s === "number" && params.wait_s > 0 ? Math.min(params.wait_s, 60) * 1000 : 0
     const id = ++this.nextId
     const res = await this.request(
@@ -214,6 +291,7 @@ export class HttpObjectivesProvider implements ObjectivesProvider {
     if ("error" in body) {
       if (!body.error || typeof body.error !== "object" || Array.isArray(body.error)) throw invalid()
       const { code, retry_after: retry, ...detail } = body.error.data ?? {}
+      if (operation && code === "method_not_found") throw new RelayError("unavailable", "the advertised provider operation is missing")
       throw new RelayError(
         (typeof code === "string" && ERROR_CODES.has(code) ? code : "unavailable") as ErrorCode,
         typeof body.error.message === "string" ? body.error.message.slice(0, 500) : "the objectives provider refused the call",
@@ -221,6 +299,7 @@ export class HttpObjectivesProvider implements ObjectivesProvider {
         detail,
       )
     }
+    if (operation && !validAnswer(method, params, body.result)) throw new RelayError("unavailable", "invalid provider operation answer")
     return body.result
   }
 

@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { FakeJudgeClient, type ObjProviderFrame, RelayError } from "@scp-dev/core"
+import { FakeJudgeClient, type ObjectivesProvider, type ObjProviderFrame, RelayError } from "@scp-dev/core"
 import { startBridge } from "./bridge"
 import { RelayClient } from "./client"
 import { type Broker, type BrokerOptions, startBroker } from "./server"
@@ -446,4 +446,391 @@ test("a broker restarted after a side chat went idle ends the chat at startup an
   await again.hello({ human: true, tty: true })
   const { chats } = await again.request<{ chats: { id: string; state: string }[] }>("obj_chats", { item: item.id })
   expect(chats.find((c) => c.id === chat.id)?.state).toBe("ended")
+})
+
+const home = `h_${"1".repeat(32)}`
+const a = `s_${"1".repeat(32)}`
+const b = `s_${"2".repeat(32)}`
+
+async function providerTurns(call: ObjectivesProvider["call"]) {
+  const root = mkdtempSync(join(tmpdir(), "broker-provider-"))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const clock = { now: Date.now() }
+  const start = async (binding: string | null = home, startup?: () => Promise<void>) => {
+    const broker = await startBroker({
+      dir: root,
+      policyPath: join(root, "policy.json"),
+      idleMs: 0,
+      now: () => clock.now,
+      objectivesRetryMs: 100,
+      objectivesProvider: {
+        name: "test",
+        ...(startup && { start: startup }),
+        capabilities: () => ["objectives.chat"],
+        limits: () => ({}),
+        providerOps: () => (binding ? { version: 1, home: binding } : undefined),
+        call,
+      },
+    })
+    cleanups.push(() => broker.stop())
+    const human = await RelayClient.connect(broker.socket)
+    cleanups.push(() => human.close())
+    await human.hello({ human: true, tty: true })
+    const send = () => human.request<{ id: string; seq: number }>("obj_chat_send", { chat: "chat_test", text: "turn", client_id: "key" })
+    return { broker, send }
+  }
+  const first = await start()
+  const lead = await RelayClient.connect(first.broker.socket)
+  cleanups.push(() => lead.close())
+  await lead.hello({ claim: { handle: "lead", harness: "codex" } })
+  return { ...first, clock, start, root }
+}
+
+function plan(op_id: string, address: string | null = "local/lead") {
+  return {
+    op_id,
+    state: "planned",
+    expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+    result: { seq: 1, send: { to: "ep_lead", address, text: "turn", thread: "chat:chat_test" } },
+  }
+}
+
+test("a refused replay cannot see the host copy and a stale acknowledgement keeps the replacement job", async () => {
+  const pause = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  const next = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  cleanups.push(() => {
+    pause.resolve()
+    release.resolve()
+  })
+  let request = 0
+  const finishes: unknown[] = []
+  const s = await providerTurns(async (_, method, p) => {
+    if (method === "provider_send") {
+      request++
+      if (request === 2) throw new RelayError("not_found", "read revoked")
+      return plan(request === 1 ? a : b)
+    }
+    if (method === "provider_idem_store") {
+      finishes.push(p.expected_op)
+      if (p.expected_op === a) {
+        started.resolve()
+        await pause.promise
+        return { status: "stale" }
+      }
+      next.resolve()
+      await release.promise
+      return { status: "stored" }
+    }
+    if (method === "obj_chat_sent") return { ok: true }
+    throw new RelayError("method_not_found", method)
+  })
+  const first = await s.send()
+  await started.promise
+  await expect(s.send()).rejects.toMatchObject({ code: "not_found" })
+  const core = s.broker.core
+  expect(core.objProviderSend(core.humanId(), "key")?.result).toEqual(first)
+  s.clock.now += 86_400_000
+  const second = await s.send()
+  expect(second.id).not.toBe(first.id)
+  expect(core.objJobsDue()).toHaveLength(2)
+  pause.resolve()
+  await next.promise
+  expect(core.objJobsDue()).toMatchObject([{ payload: { expected_op: b, result: second } }])
+  expect(core.objProviderSend(core.humanId(), "key")?.result).toEqual(second)
+  expect(finishes).toEqual([a, b])
+  release.resolve()
+})
+
+test("a failed synchronous forget survives a two-day clock jump and restart on an unreachable original binding", async () => {
+  const paused = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  cleanups.push(() => release.resolve())
+  const calls: string[] = []
+  let forgotten = false
+  const s = await providerTurns(async (_, method, p) => {
+    calls.push(method)
+    if (method === "provider_send") return forgotten ? plan(b) : plan(a, null)
+    if (method === "obj_chat_unsend" || method === "obj_chat_sent") return { ok: true }
+    if (method === "provider_idem_store") {
+      if (p.expected_op === b) return { status: "stored" }
+      expect(p.expected_op).toBe(a)
+      expect(p.result).toBeNull()
+      const tries = calls.filter((c) => c === method).length
+      if (tries === 1) {
+        paused.resolve()
+        await release.promise
+      }
+      if (tries < 4) throw new RelayError("unavailable", "offline")
+      forgotten = true
+      return { status: "forgotten" }
+    }
+    throw new RelayError("method_not_found", method)
+  })
+  await expect(s.send()).rejects.toMatchObject({ code: "not_found" })
+  await paused.promise
+  await expect(s.send()).rejects.toMatchObject({ code: "unavailable" })
+  const core = s.broker.core
+  const caller = core.humanId()
+  const id = core.objProviderSend(caller, "key")!.job!
+  s.clock.now += 2 * 86_400_000
+  await expect(s.send()).rejects.toMatchObject({ code: "unavailable" })
+  expect(core.objJobLive(id)).toBe(true)
+  expect(core.objProviderSend(caller, "key")).toMatchObject({ state: "forget", job: id, op_id: a })
+  expect(expiryRows(s.broker)).toEqual([])
+  await s.broker.stop()
+  release.resolve()
+  expect(calls).toEqual(["provider_send", "obj_chat_unsend", "provider_idem_store", "provider_idem_store", "provider_idem_store"])
+  const reboot = await s.start()
+  expect(await reboot.send()).toMatchObject({ id: expect.any(String) })
+  expect(forgotten).toBe(true)
+  expect(calls.slice(5, 7)).toEqual(["provider_idem_store", "provider_send"])
+})
+
+const otherHome = `h_${"2".repeat(32)}`
+
+function expiryRows(broker: Broker) {
+  return broker.core.log().filter((row) => row.event === "provider_forget_expired")
+}
+
+async function pendingForget(oldTarget?: string) {
+  const calls: unknown[] = []
+  const s = await providerTurns(async (_, method, p) => {
+    if (method === "provider_send" || method === "obj_chat_send") {
+      calls.push({ rpc: method, ...p })
+      return method === "provider_send" ? plan(b) : plan(b).result
+    }
+    if (method === "provider_idem_store") {
+      if (p.result !== null) return { status: "stored" }
+      calls.push({ rpc: method, ...p })
+      return { status: "forgotten" }
+    }
+    if (method === "obj_chat_sent" || method === "obj_idem_store") return { ok: true }
+    throw new RelayError("method_not_found", method)
+  })
+  const core = s.broker.core
+  const caller = core.humanId()
+  const target = oldTarget ?? core.objExternal!.binding!()!.target
+  const expires = s.clock.now + 42_000
+  core.objQueueFinish(caller, "key", { target, home, op_id: a, state: "planned", expires }, null)
+  const id = core.objProviderSend(caller, "key")!.job!
+  await s.broker.stop()
+  s.clock.now = expires - 1
+  return { ...s, caller, expires, id, calls }
+}
+
+for (const binding of [otherHome, null])
+  test(`key reuse expires a pending forget at the deadline after ${binding ? "a home change" : "downgrade to legacy"}`, async () => {
+    const s = await pendingForget()
+    const { broker, send } = await s.start(binding)
+    const core = broker.core
+    core.objJobsDue = () => []
+    await expect(send()).rejects.toMatchObject({ code: "unavailable" })
+    expect(core.objJobLive(s.id)).toBe(true)
+    expect(core.objProviderSend(s.caller, "key")).toMatchObject({ state: "forget", job: s.id, expires: s.expires })
+    expect(expiryRows(broker)).toEqual([])
+    expect(s.calls).toEqual([])
+
+    s.clock.now++
+    expect(await send()).toMatchObject({ id: expect.any(String) })
+    expect(core.objJobLive(s.id)).toBe(false)
+    const copy = core.objProviderSend(s.caller, "key")
+    if (binding) expect(copy).toMatchObject({ home: binding, op_id: b, state: "stored" })
+    else expect(copy).toBeNull()
+    const rows = expiryRows(broker)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ endpoint: null, ref: null, at: new Date(s.expires).toISOString() })
+    expect(rows[0]!.detail).toEqual({ home, op_id: a, key: "key", reason: binding ? "binding_changed" : "downgraded" })
+    const params = { chat: "chat_test", text: "turn", client_id: "key" }
+    expect(s.calls).toEqual([binding ? { rpc: "provider_send", method: "obj_chat_send", home: binding, params } : { rpc: "obj_chat_send", ...params }])
+  })
+
+for (const [change, binding, oldTarget] of [
+  ["new target", home, "old"],
+  ["new home", otherHome],
+  ["downgrade", null],
+] as const)
+  test(`the job loop expires a pending forget at the deadline even during backoff (${change})`, async () => {
+    const s = await pendingForget(oldTarget)
+    const before = await s.start(binding)
+    expect(before.broker.core.objJobLive(s.id)).toBe(true)
+    expect(before.broker.core.objJobsDue()).toEqual([])
+    await before.broker.stop()
+    s.clock.now++
+    const { broker, send } = await s.start(binding)
+    expect(broker.core.objJobLive(s.id)).toBe(false)
+    expect(broker.core.objProviderSend(s.caller, "key")).toBeNull()
+    expect(s.calls).toEqual([])
+    const reason = binding ? "binding_changed" : "downgraded"
+    expect(expiryRows(broker).map((row) => row.detail)).toEqual([{ home, op_id: a, key: "key", reason }])
+    expect(await send()).toMatchObject({ id: expect.any(String) })
+    expect(expiryRows(broker)).toHaveLength(1)
+  })
+
+test("forget expiry rolls back with its audit row and a late retry leaves the replacement alone", async () => {
+  const s = await pendingForget()
+  const { broker, send } = await s.start(otherHome)
+  const core = broker.core
+  core.objJobsDue = () => []
+  const db = new Database(join(s.root, "relay.db"))
+  cleanups.push(() => db.close())
+  db.exec("CREATE TRIGGER no_expiry BEFORE INSERT ON audit WHEN NEW.event = 'provider_forget_expired' BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END")
+  s.clock.now++
+  const expire = () => core.objFinishDone(s.id, s.caller, "key", a, "expired", "binding_changed")
+  expect(expire).toThrow("audit unavailable")
+  expect(core.objJobLive(s.id)).toBe(true)
+  expect(core.objProviderSend(s.caller, "key")).toMatchObject({ state: "forget", job: s.id, op_id: a })
+  expect(expiryRows(broker)).toEqual([])
+
+  db.exec("DROP TRIGGER no_expiry")
+  const result = await send()
+  expect(expire()).toBe(false)
+  const copy = core.objProviderSend(s.caller, "key")
+  expect(copy).toMatchObject({ op_id: b, result })
+  expect(core.objJobLive(copy!.job!)).toBe(true)
+  expect(expiryRows(broker)).toHaveLength(1)
+})
+
+test("unknown capabilities never expire a pending forget even on a different target", async () => {
+  const s = await pendingForget("old")
+  s.clock.now++
+  const { broker, send } = await s.start(null, async () => {
+    throw new RelayError("unavailable", "offline")
+  })
+  await expect(send()).rejects.toMatchObject({ code: "unavailable" })
+  expect(broker.core.objJobLive(s.id)).toBe(true)
+  expect(broker.core.objProviderSend(s.caller, "key")?.job).toBe(s.id)
+  expect(expiryRows(broker)).toEqual([])
+  expect(s.calls).toEqual([])
+})
+
+test("an expired forget stays in backoff when a provider advertises another home but fails to start", async () => {
+  const s = await pendingForget()
+  const { broker } = await s.start(otherHome, async () => {
+    throw new RelayError("unavailable", "offline")
+  })
+  expect(broker.core.objJobsDue()).toEqual([])
+  s.clock.now++
+  expect(broker.core.objJobLive(s.id)).toBe(true)
+  expect(broker.core.objJobsDue()).toEqual([])
+})
+
+test("a pending forget finishes at its original home when the binding returns before the deadline", async () => {
+  const s = await pendingForget()
+  const changed = await s.start(otherHome)
+  await expect(changed.send()).rejects.toMatchObject({ code: "unavailable" })
+  await changed.broker.stop()
+  const { broker, send } = await s.start()
+  expect(await send()).toMatchObject({ id: expect.any(String) })
+  expect(s.calls[0]).toEqual({ rpc: "provider_idem_store", home, caller: s.caller, key: "key", expected_op: a, result: null })
+  expect(s.calls).toHaveLength(2)
+  expect(broker.core.objJobLive(s.id)).toBe(false)
+  expect(expiryRows(broker)).toEqual([])
+})
+
+for (const binding of [otherHome, null])
+  test(`a stored copy releases the key on ${binding ? "a home change" : "downgrade to legacy"}`, async () => {
+    const s = await providerTurns(async (_, method, p) => {
+      if (method === "provider_send") {
+        if (p.home === home) return plan(a)
+        return { ...plan(a), state: "stored", result: { seq: 1, id: "msg_other", duplicate: true } }
+      }
+      if (method === "obj_chat_send") return { seq: 1, id: "msg_other", duplicate: true }
+      if (method === "provider_idem_store") return { status: "stored" }
+      if (method === "obj_chat_sent") return { ok: true }
+      throw new RelayError("method_not_found", method)
+    })
+    const first = await s.send()
+    const caller = s.broker.core.humanId()
+    const copy = s.broker.core.objProviderSend(caller, "key")
+    expect(copy).toMatchObject({ state: "stored", result: first })
+    expect(copy?.job).toBeUndefined()
+    await s.broker.stop()
+    const reboot = await s.start(binding)
+    expect(await reboot.send()).toEqual({ seq: 1, id: "msg_other" })
+    expect(reboot.broker.core.objProviderSend(caller, "key")?.home ?? null).toBe(binding)
+  })
+
+test("a new provider target ignores old copies even when the home and operation IDs match", async () => {
+  const s = await providerTurns(async (_, method) => {
+    if (method === "provider_send") return { ...plan(a), state: "stored", result: { seq: 1, id: "msg_new", duplicate: true } }
+    throw new RelayError("method_not_found", method)
+  })
+  const core = s.broker.core
+  for (const state of ["planning", "planned", "stored"] as const) {
+    core.objProviderSend(core.humanId(), "key", {
+      target: "old",
+      home,
+      state,
+      expires: s.clock.now + 86_400_000,
+      ...(state === "planning" ? {} : { op_id: a }),
+      ...(state === "stored" ? { result: { seq: 1, id: "msg_old" } } : {}),
+    })
+    expect(await s.send()).toEqual({ seq: 1, id: "msg_new" })
+  }
+})
+
+test("a store job for an old home retires without dispatch", async () => {
+  const finishes: unknown[] = []
+  const s = await providerTurns(async (_, method, p) => {
+    if (method === "provider_idem_store") finishes.push(p)
+    throw new RelayError("unavailable", method)
+  })
+  const core = s.broker.core
+  const caller = core.humanId()
+  const target = core.objExternal!.binding!()!.target
+  core.objQueueFinish(caller, "key", { target, home, op_id: a, state: "planned", expires: s.clock.now + 86_400_000 }, { seq: 1, id: "msg_a" })
+  const id = core.objProviderSend(caller, "key")!.job!
+  await s.broker.stop()
+  const reboot = await s.start(otherHome)
+  expect(reboot.broker.core.objJobLive(id)).toBe(false)
+  expect(reboot.broker.core.objProviderSend(caller, "key")).toBeNull()
+  expect(finishes).toEqual([])
+})
+
+test("a refused forget blocks reuse only until the recorded provider deadline", async () => {
+  let sends = 0
+  const expires = Date.now() + 42_000
+  const s = await providerTurns(async (_, method, p) => {
+    if (method === "provider_send") return ++sends === 1 ? { ...plan(a, null), expires_at: new Date(expires).toISOString() } : plan(b)
+    if (method === "provider_idem_store") {
+      if (p.result === null) throw new RelayError("invalid_params", "conflict")
+      return { status: "stored" }
+    }
+    if (method === "obj_chat_unsend" || method === "obj_chat_sent") return { ok: true }
+    throw new RelayError("method_not_found", method)
+  })
+  await expect(s.send()).rejects.toMatchObject({ code: "not_found" })
+  const copy = s.broker.core.objProviderSend(s.broker.core.humanId(), "key")
+  expect(copy).toMatchObject({ state: "forget", expires })
+  expect(copy?.job).toBeUndefined()
+  s.clock.now = expires - 1
+  await expect(s.send()).rejects.toMatchObject({ code: "unavailable" })
+  expect(sends).toBe(1)
+  s.clock.now++
+  expect(await s.send()).toMatchObject({ id: expect.any(String) })
+  expect(sends).toBe(2)
+})
+
+test("a later plan proves expiry of a pending forget only on its original binding", async () => {
+  const s = await providerTurns(async () => {
+    throw new RelayError("unavailable", "offline")
+  })
+  const core = s.broker.core
+  const caller = core.humanId()
+  const target = core.objExternal!.binding!()!.target
+  const expires = s.clock.now + 86_400_000
+  core.objQueueFinish(caller, "key", { target, home, op_id: a, state: "planned", expires }, null)
+  const id = core.objProviderSend(caller, "key")!.job!
+  const observe = (home: string, now: number, destination = target) =>
+    core.objProviderSend(caller, "other", { target: destination, home, op_id: b, state: "planned", expires: now + 86_400_000 })
+  observe(otherHome, expires)
+  observe(home, expires, "other")
+  observe(home, expires - 1)
+  expect(core.objJobLive(id)).toBe(true)
+  expect(core.objProviderSend(caller, "key")?.job).toBe(id)
+  observe(home, expires)
+  expect(core.objJobLive(id)).toBe(false)
+  expect(core.objProviderSend(caller, "key")).toBeNull()
 })
