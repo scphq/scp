@@ -1109,9 +1109,16 @@ fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once()
             .await;
         assert!(!screen.contains('\u{202e}'), "{screen}");
         meta.press(KeyCode::Char('a'));
+        meta.shows(&["did not pick"]).await;
+        assert!(
+            !asked.is_finished(),
+            "a prompt that took the selection by itself"
+        );
+        meta.press(KeyCode::Down);
+        meta.press(KeyCode::Char('a'));
         assert_eq!(asked.await.unwrap(), ALLOW);
         meta.shows(&[
-            "your allow of Bash went to local/lead's permission hook",
+            "the broker accepted your allow of Bash for local/lead",
             "needs you (0)",
         ])
         .await;
@@ -1124,7 +1131,7 @@ fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once()
         ));
         meta.shows(&["1 lead asks to run Bash"]).await;
         meta.press(KeyCode::Tab);
-        meta.shows(&["PgDn to its end", "\"step 0\""]).await;
+        meta.shows(&["an arrow key picks it", "\"step 0\""]).await;
         meta.press(KeyCode::Char('a'));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!asked.is_finished(), "a part of it is still below");
@@ -1146,9 +1153,10 @@ fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once()
         meta.shows(&["1 lead asks to run Bash"]).await;
         meta.press(KeyCode::Tab);
         meta.shows(&["git push --force"]).await;
+        meta.press(KeyCode::Down);
         meta.press(KeyCode::Char('d'));
         assert_eq!(asked.await.unwrap(), DENY);
-        meta.shows(&["your deny of Bash went to local/lead's permission hook"])
+        meta.shows(&["the broker accepted your deny of Bash for local/lead"])
             .await;
         meta.quit().await;
     });
@@ -1160,7 +1168,7 @@ fn approvals_end_with_the_operator_connection_and_its_prompt_prints_nothing() {
     local(async {
         let proxy = Proxy::start(&relay);
         let (operator, token) = operator_at(&proxy.path).await;
-        let _lead = redeemed(&relay, &token).await;
+        let lead = redeemed(&relay, &token).await;
         let meta = Meta::started(&proxy, operator, slow()).await;
         meta.shows(&["approvals are on", LEAD]).await;
         let asked = tokio::task::spawn_local(permission(
@@ -1186,6 +1194,16 @@ fn approvals_end_with_the_operator_connection_and_its_prompt_prints_nothing() {
             .await,
             ""
         );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let told = "Permission prompts of your session no longer show in swarm meta.";
+        while !unread(&lead)
+            .await
+            .iter()
+            .any(|line| line.starts_with(told))
+        {
+            assert!(Instant::now() < deadline, "the orchestrator never heard it");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         meta.quit().await;
     });
 }

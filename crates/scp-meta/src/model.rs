@@ -58,6 +58,15 @@ pub struct Prompt {
     pub sent: Option<bool>,
 }
 
+/// how far the human read the selected prompt's operation at one width: every wrapped line before `upto` was on screen, in order
+#[derive(Debug, Clone, PartialEq)]
+pub struct Read {
+    pub id: String,
+    pub width: usize,
+    pub upto: usize,
+    pub whole: bool,
+}
+
 /// whether the permission prompts of the orchestrator's tree are answered here, and why not
 #[derive(Debug, Clone, PartialEq)]
 pub enum Approvals {
@@ -253,9 +262,13 @@ pub struct Model {
     pub dock: Vec<Ask>,
     /// permission prompts, ahead of the requests in the dock
     pub prompts: Vec<Prompt>,
-    /// the prompts whose whole operation was on screen, the only ones the allow key takes
-    pub shown: HashSet<String>,
+    /// the selected prompt's reading, which the allow key needs whole
+    pub read: Option<Read>,
+    /// the prompt the human chose with a navigation key in the dock: the only one `a` and `d` answer
+    pub chosen: Option<String>,
     pub approvals: Approvals,
+    /// a line to send the orchestrator: permission prompts no longer show here
+    pub relay: Option<String>,
     pub focus: Focus,
     /// the draft to the orchestrator
     pub input: String,
@@ -483,11 +496,34 @@ impl Model {
         }
     }
 
-    /// approvals are off, `why` said once
+    /// approvals are off, `why` said once; an orchestrator this run started with them on hears that they ended
     pub fn approvals_off(&mut self, why: String) {
-        if self.approvals != Approvals::Off(why.clone()) {
-            self.note(format!("approvals are off: {why}"));
-            self.approvals = Approvals::Off(why);
+        if self.approvals == Approvals::Off(why.clone()) {
+            return;
+        }
+        let was = std::mem::replace(&mut self.approvals, Approvals::Off(why.clone()));
+        self.note(format!("approvals are off: {why}"));
+        if let (Approvals::On | Approvals::Starting, Some(orch)) = (was, &self.orch) {
+            self.relay = Some(format!(
+                "Permission prompts of your session no longer show in swarm meta. Before you use a tool that may ask for approval, tell me what you need and that I answer it with claude attach {}, and set your status to blocked while you wait.",
+                name(&orch.address)
+            ));
+        }
+    }
+
+    /// the operator connection's `member_end`: an endpoint of this run's tree no longer belongs to it
+    pub fn member_end(&mut self, params: &Value) {
+        let id = text(&params["endpoint"]["id"]).unwrap_or_default();
+        let address = text(&params["endpoint"]["address"]).unwrap_or_else(|| id.clone());
+        let reason = text(&params["reason"]).unwrap_or_default();
+        if self.orch.as_ref().is_some_and(|o| o.id == id) {
+            self.approvals_off(format!(
+                "{address} no longer belongs to this run's approvals ({reason}), so its prompts stay in Claude Code's own dialog"
+            ));
+        } else {
+            self.note(format!(
+                "approvals ended for {address} ({reason}): its permission prompts stay in Claude Code's own dialog"
+            ));
         }
     }
 
@@ -503,6 +539,10 @@ impl Model {
             return Due::default();
         }
         self.starting = None;
+        self.orch = Some(Orch {
+            id,
+            address: address.clone(),
+        });
         if params["approvals"] == true {
             self.approvals = Approvals::On;
             self.note(format!(
@@ -513,18 +553,31 @@ impl Model {
                 "{address} was not created by the session this run started, so its prompts stay in Claude Code's own dialog"
             ));
         }
-        self.orch = Some(Orch { id, address });
         Due {
             mail: true,
             snapshot: true,
         }
     }
 
-    /// the operator connection closed: its prompts are gone, and so are approvals for this tree
+    /// the operator connection closed: its prompts are gone, and so are approvals for this tree; a start it had not confirmed is
+    /// given up for the picker
     pub fn operator_lost(&mut self) {
-        let ids: Vec<String> = self.prompts.iter().map(|p| p.id.clone()).collect();
-        for id in ids {
-            self.drop_prompt(&id);
+        for prompt in std::mem::take(&mut self.prompts) {
+            if prompt.sent == Some(true) {
+                self.note(format!(
+                    "your allow of {} for {} may have reached its permission hook before the connection closed",
+                    visible(&prompt.tool),
+                    visible(&prompt.address)
+                ));
+            }
+            self.unselect(&prompt.id, 0, false);
+        }
+        self.read = None;
+        if let Some(start) = self.starting.take_if(|s| s.granted && self.orch.is_none()) {
+            self.note(format!(
+                "the connection that answers permission prompts closed before {} took its start grant: pick the orchestrator once it is online",
+                start.address
+            ));
         }
         self.approvals_off(
             "the connection that answers permission prompts closed; they stay off for this tree until its orchestrator is started again from swarm meta".into(),
@@ -567,7 +620,7 @@ impl Model {
         let (tool, address) = (visible(&prompt.tool), visible(&prompt.address));
         self.note(match (reason, prompt.sent) {
             ("answered", Some(allow)) => format!(
-                "your {} of {tool} went to {address}'s permission hook: Claude Code applies it unless its own dialog was answered first",
+                "the broker accepted your {} of {tool} for {address}",
                 if allow { "allow" } else { "deny" },
             ),
             _ => format!("{address}'s permission prompt for {tool} ended unanswered"),
@@ -590,18 +643,25 @@ impl Model {
             return;
         };
         self.prompts.remove(at);
-        self.shown.remove(id);
         self.unselect(id, at, false);
     }
 
-    /// the allow or deny key on the selected prompt: allow only once its whole operation was on screen
+    /// the allow or deny key on the selected prompt: only one the human picked with a navigation key, and allow only once its whole
+    /// operation was on screen at the width it is shown at
     fn permission(&mut self, allow: bool) -> Option<Action> {
         let prompt = self.prompt_at()?;
         if prompt.sent.is_some() || self.approvals != Approvals::On || self.link.is_some() {
             return None;
         }
         let id = prompt.id.clone();
-        if allow && !self.shown.contains(&id) {
+        if self.chosen.as_deref() != Some(id.as_str()) {
+            self.note(
+                "a permission prompt is selected that you did not pick: press an arrow key to pick it, then a or d".into(),
+            );
+            return None;
+        }
+        let whole = self.read.as_ref().is_some_and(|r| r.id == id && r.whole);
+        if allow && !whole {
             self.note(
                 "read the whole operation first: PgDn to its end, then a allows it once".into(),
             );
@@ -978,10 +1038,17 @@ impl Model {
             Key::Tab => self.turn(1),
             Key::BackTab => self.turn(FOCUS.len() - 1),
             Key::Esc => self.focus(Focus::Input),
-            Key::Up => self.step(-1, false),
-            Key::Down => self.step(1, false),
-            Key::PageUp => self.step(-1, true),
-            Key::PageDown => self.step(1, true),
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
+                let by = if matches!(key, Key::Up | Key::PageUp) {
+                    -1
+                } else {
+                    1
+                };
+                self.step(by, matches!(key, Key::PageUp | Key::PageDown));
+                if self.focus == Focus::Dock {
+                    self.chosen = self.dock_at.clone();
+                }
+            }
             Key::Enter => return self.enter(),
             Key::Backspace => {
                 if let Some(draft) = self.draft_mut() {
@@ -1793,6 +1860,7 @@ mod tests {
         assert!(due.mail);
         assert_eq!(model.approvals, Approvals::On);
         model.timeline.clear();
+        model.relay = None;
         model
     }
 
@@ -1853,18 +1921,22 @@ mod tests {
         model.prompt(&prompt("prm_1", "Bash"));
         model.prompt(&prompt("prm_2", "Write"));
         model.key(Key::Tab);
-        assert_eq!(model.key(Key::Char('a')), None);
+        assert_eq!(model.key(Key::Char('a')), None, "not picked");
+        assert!(noted(&model).starts_with("a permission prompt is selected that you did not pick"));
+        model.key(Key::Down);
+        model.key(Key::Up);
+        assert_eq!(model.key(Key::Char('a')), None, "picked, not read");
         assert!(noted(&model).starts_with("read the whole operation first"));
-        model.shown.insert("prm_2".into());
+        model.read = Some(read("prm_2"));
         assert_eq!(
             model.key(Key::Char('a')),
             None,
-            "prm_2 was shown, prm_1 is selected"
+            "prm_2 was read, prm_1 is selected"
         );
         model.key(Key::Char('x'));
         model.key(Key::Enter);
         assert_eq!(model.input, "", "a prompt takes no draft");
-        model.shown.insert("prm_1".into());
+        model.read = Some(read("prm_1"));
         assert_eq!(
             model.key(Key::Char('a')),
             Some(Action::Permission {
@@ -1879,28 +1951,74 @@ mod tests {
             Some(Action::Permission {
                 id: "prm_2".into(),
                 allow: false
-            })
+            }),
+            "a deny needs no reading"
         );
         model.prompt_end("prm_1", "answered");
-        assert!(noted(&model).starts_with(
-            "your allow of Bash went to local/lead's permission hook: Claude Code applies it unless"
-        ));
+        assert_eq!(
+            noted(&model),
+            "the broker accepted your allow of Bash for local/lead"
+        );
         model.prompt_refused("prm_2");
         assert!(noted(&model).ends_with("permission prompt ended before your answer"));
         assert!(model.prompts.is_empty());
     }
 
+    /// a read of the whole operation of `id`
+    fn read(id: &str) -> Read {
+        Read {
+            id: id.into(),
+            width: 60,
+            upto: 99,
+            whole: true,
+        }
+    }
+
     #[test]
-    fn a_prompt_leaving_under_the_keys_holds_them_until_a_move() {
+    fn answering_the_last_request_never_hands_the_keys_to_a_prompt() {
+        let mut model = operated();
+        model.mail(&[request(1, "msg_1", "local/lead", "ep_lead", "deploy?")]);
+        model.prompt(&prompt("prm_1", "Bash"));
+        assert_eq!(model.dock_ids(), ["prm_1", "msg_1"]);
+        assert_eq!(model.dock_at.as_deref(), Some("msg_1"));
+        model.key(Key::Tab);
+        typed(&mut model, "yes");
+        let Some(Action::Reply { ask, .. }) = model.key(Key::Enter) else {
+            panic!("the answer goes out")
+        };
+        typed(&mut model, "a");
+        model.answered(&ask.id, "local/lead", "yes".into());
+        assert_eq!(
+            (model.focus, model.dock_at.as_deref()),
+            (Focus::Dock, Some("prm_1"))
+        );
+        model.read = Some(read("prm_1"));
+        assert_eq!(model.key(Key::Char('a')), None, "typed on after the answer");
+        assert_eq!(model.key(Key::Char('d')), None);
+        model.key(Key::Down);
+        assert!(matches!(
+            model.key(Key::Char('a')),
+            Some(Action::Permission { allow: true, .. })
+        ));
+    }
+
+    #[test]
+    fn a_prompt_the_selection_lands_on_by_itself_waits_for_a_move() {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
-        model.prompt(&prompt("prm_2", "Bash"));
-        model.shown.extend(["prm_1".to_owned(), "prm_2".to_owned()]);
+        model.read = Some(read("prm_1"));
         model.key(Key::Tab);
+        assert_eq!(model.key(Key::Char('a')), None, "selected by its arrival");
+        model.prompt(&prompt("prm_2", "Bash"));
+        model.key(Key::Down);
+        model.key(Key::Up);
+        assert_eq!(model.dock_at.as_deref(), Some("prm_1"));
         model.prompt_end("prm_1", "withdrawn");
         assert!(noted(&model).ends_with("permission prompt for Bash ended unanswered"));
         assert_eq!(model.dock_at.as_deref(), Some("prm_2"));
+        model.read = Some(read("prm_2"));
         assert_eq!(model.key(Key::Char('a')), None, "the keys wait for a move");
+        assert_eq!(model.key(Key::Char('a')), None, "still");
         model.key(Key::Up);
         assert!(matches!(
             model.key(Key::Char('a')),
@@ -1912,12 +2030,87 @@ mod tests {
     fn the_operator_connection_closing_ends_approvals_and_its_prompts() {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
+        model.prompt(&prompt("prm_2", "Write"));
+        model.read = Some(read("prm_1"));
+        model.key(Key::Tab);
+        model.key(Key::Down);
+        model.key(Key::Up);
+        assert!(model.key(Key::Char('a')).is_some());
         model.operator_lost();
         assert!(model.prompts.is_empty() && model.dock_at.is_none());
+        let notes: Vec<&Entry> = entries(&model);
+        assert!(notes.contains(&&Entry::Note(
+            "your allow of Bash for local/lead may have reached its permission hook before the connection closed".into()
+        )));
         assert!(noted(&model).contains(
             "they stay off for this tree until its orchestrator is started again from swarm meta"
         ));
+        assert!(
+            model
+                .relay
+                .take()
+                .is_some_and(|line| line.contains("claude attach lead"))
+        );
         model.expire(i64::MAX);
+    }
+
+    #[test]
+    fn losing_the_operator_before_its_start_gives_the_picker_back() {
+        let mut model = Model::new("local/".into(), "ep_me".into(), None);
+        model.starting = Some(Start {
+            address: "local/lead".into(),
+            before: HashSet::new(),
+            granted: true,
+        });
+        model.approvals = Approvals::Starting;
+        model.snapshot(&endpoints());
+        model.operator_lost();
+        assert!(model.starting.is_none() && model.orch.is_none());
+        assert!(matches!(model.approvals, Approvals::Off(_)));
+        assert!(model.relay.is_none(), "no orchestrator to tell");
+        assert_eq!(
+            model.key(Key::Enter),
+            Some(Action::Picked),
+            "the picker takes Enter"
+        );
+    }
+
+    #[test]
+    fn membership_ending_turns_approvals_off_and_tells_the_orchestrator_once() {
+        let mut model = operated();
+        model.member_end(
+            &json!({"endpoint": {"id": "ep_impl", "address": "local/impl"}, "reason": "takeover"}),
+        );
+        assert_eq!(
+            model.approvals,
+            Approvals::On,
+            "a worker's end leaves the tree on"
+        );
+        assert!(noted(&model).starts_with("approvals ended for local/impl (takeover)"));
+        model.member_end(
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "reclaim"}),
+        );
+        assert!(matches!(model.approvals, Approvals::Off(_)));
+        let line = model.relay.take().unwrap();
+        assert!(
+            line.starts_with("Permission prompts of your session no longer show in swarm meta.")
+        );
+        model.operator_lost();
+        assert!(model.relay.is_none(), "said once");
+        let mut refused = Model::new("local/".into(), "ep_me".into(), None);
+        refused.starting = Some(Start {
+            address: "local/lead".into(),
+            before: HashSet::new(),
+            granted: true,
+        });
+        refused.approvals = Approvals::Starting;
+        refused.started(
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "approvals": false}),
+        );
+        assert!(
+            refused.relay.is_some(),
+            "its contract said approvals were on"
+        );
     }
 
     #[test]

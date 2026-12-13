@@ -1,7 +1,8 @@
 //! The screen: the view model drawn into a ratatui frame. Drawing normalizes the model's scroll positions to what fits; no I/O.
 
 use crate::model::{
-    Approvals, Ask, Chip, Dir, Entry, Focus, Model, Pending, Prompt, badge, glyph, name, visible,
+    Approvals, Ask, Chip, Dir, Entry, Focus, Model, Pending, Prompt, Read, badge, glyph, name,
+    visible,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -334,7 +335,8 @@ fn asked(ask: &Ask, width: usize, max: usize) -> Vec<String> {
 }
 
 /// a permission prompt whole: who asks for which tool, where, then the tool's input exactly as Claude Code holds it, every character
-/// outside printable ASCII escaped. The agent's own description is part of that input, unchecked
+/// outside printable ASCII escaped and every line behind a gutter the frame's own lines lack. The agent's own description is part
+/// of that input, unchecked
 fn operation(prompt: &Prompt, width: usize) -> Vec<String> {
     let mut lines = wrap(
         &visible(&format!(
@@ -362,7 +364,8 @@ fn operation(prompt: &Prompt, width: usize) -> Vec<String> {
     }
     lines.push("-".repeat(width.min(40)));
     let input = serde_json::to_string_pretty(&prompt.input).unwrap_or_default();
-    lines.extend(wrap(&visible(&input), width, "", usize::MAX));
+    let input = wrap(&visible(&input), width.saturating_sub(2), "", usize::MAX);
+    lines.extend(input.into_iter().map(|line| format!("| {line}")));
     lines.push("(end of the operation)".into());
     lines
 }
@@ -413,10 +416,33 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
     let skip = at.saturating_sub(DOCK_ROWS - 1);
     let mut rows: Vec<Line> = (0..ids.len()).skip(skip).take(DOCK_ROWS).map(row).collect();
     let prompt = model.prompt_at().filter(|_| focused).cloned();
-    let seen = prompt.as_ref().is_some_and(|p| model.shown.contains(&p.id));
+    // reading starts over at the top whenever the operation is laid out anew
+    if let Some(prompt) = &prompt
+        && model
+            .read
+            .as_ref()
+            .is_none_or(|r| r.id != prompt.id || r.width != width)
+    {
+        model.read = Some(Read {
+            id: prompt.id.clone(),
+            width,
+            upto: 0,
+            whole: false,
+        });
+        model.dock_scroll = 0;
+    }
+    let picked = prompt
+        .as_ref()
+        .is_some_and(|p| model.chosen.as_deref() == Some(p.id.as_str()));
+    let seen = model.read.as_ref().is_some_and(|r| r.whole);
     let mut hint = match (ids.is_empty(), focused) {
         (true, _) => Some("nothing waiting"),
-        (false, true) if seen => Some("  (a allows it once, d denies it, PgUp/PgDn scroll)"),
+        (false, true) if prompt.is_some() && !picked => {
+            Some("  (an arrow key picks it; then a allows it once, d denies it)")
+        }
+        (false, true) if prompt.is_some() && seen => {
+            Some("  (a allows it once, d denies it, PgUp/PgDn scroll)")
+        }
         (false, true) if prompt.is_some() => {
             Some("  (PgDn to its end, then a allows it once; d denies it)")
         }
@@ -447,11 +473,12 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
         model.dock_page = room.max(1);
         model.dock_scroll = model.dock_scroll.min(whole.len().saturating_sub(room));
         more = model.dock_scroll + room < whole.len();
-        if let Some(prompt) = &prompt
-            && !more
-            && room > 0
+        // the whole operation was read once every line from the top was on screen without a gap
+        if let Some(read) = model.read.as_mut().filter(|_| prompt.is_some())
+            && model.dock_scroll <= read.upto
         {
-            model.shown.insert(prompt.id.clone());
+            read.upto = read.upto.max(model.dock_scroll + room);
+            read.whole |= read.upto >= whole.len();
         }
         body = whole
             .into_iter()
@@ -941,6 +968,80 @@ mod tests {
         let lines = screen(&mut model, 120, 16);
         assert!(
             lines[13].starts_with("┌ the request you were typing for left"),
+            "{lines:#?}"
+        );
+    }
+
+    /// the model with approvals on and one permission prompt of `input` selected and chosen in the dock
+    fn prompted(input: serde_json::Value) -> Model {
+        let mut model = model();
+        model.approvals = Approvals::On;
+        model.prompt(&json!({"id": "prm_1", "endpoint": {"id": "ep_lead", "address": "local/lead"}, "tool_name": "Bash", "tool_input": input}));
+        model.key(Key::Tab);
+        model.key(Key::Down);
+        model.key(Key::Up);
+        assert_eq!(model.chosen.as_deref(), Some("prm_1"));
+        model
+    }
+
+    #[test]
+    fn a_prompt_is_read_again_from_its_top_once_its_width_changes() {
+        let steps: Vec<String> = (0..60)
+            .map(|i| {
+                if i == 30 {
+                    "MIDDLE-SEGMENT".into()
+                } else {
+                    format!("step {i}")
+                }
+            })
+            .collect();
+        let mut model = prompted(json!({"command": "run", "steps": steps}));
+        let whole = |model: &Model| model.read.as_ref().is_some_and(|r| r.whole);
+        let lines = screen(&mut model, 60, 30).join("\n");
+        assert!(lines.contains("\"step 0\""), "{lines}");
+        model.key(Key::PageDown);
+        screen(&mut model, 60, 30);
+        model.key(Key::PageDown);
+        screen(&mut model, 60, 30);
+        assert!(model.dock_scroll > 0 && !whole(&model));
+        let lines = screen(&mut model, 120, 30).join("\n");
+        assert_eq!(model.dock_scroll, 0, "a new width starts at the top");
+        assert!(lines.contains("\"step 0\"") && !whole(&model), "{lines}");
+        let mut middle = false;
+        for _ in 0..20 {
+            if whole(&model) {
+                break;
+            }
+            model.key(Key::PageDown);
+            middle |= screen(&mut model, 120, 30)
+                .join("\n")
+                .contains("MIDDLE-SEGMENT");
+        }
+        assert!(whole(&model) && middle, "read whole only past its middle");
+        assert!(matches!(
+            model.key(Key::Char('a')),
+            Some(crate::model::Action::Permission { allow: true, .. })
+        ));
+    }
+
+    #[test]
+    fn the_operations_input_cannot_draw_the_frames_own_lines() {
+        // 14 columns of `  "command": "` and 44 x fill the 58 the input wraps at, so the fake marker starts a line
+        let fake = format!("{}(end of the operation)", "x".repeat(44));
+        let mut model = prompted(json!({"command": fake}));
+        let lines = screen(&mut model, 100, 40);
+        let ends = lines
+            .iter()
+            .filter(|line| {
+                line.trim_start_matches('│')
+                    .starts_with("(end of the operation)")
+            })
+            .count();
+        assert_eq!(ends, 1, "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("│| (end of the operation)")),
             "{lines:#?}"
         );
     }
