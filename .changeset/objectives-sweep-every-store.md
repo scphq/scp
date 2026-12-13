@@ -1,5 +1,5 @@
 ---
-"@scp-dev/cli": patch
+"scp-relay": patch
 "@scp-dev/hub": patch
 ---
 
