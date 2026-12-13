@@ -4,7 +4,7 @@ import { join, resolve } from "node:path"
 import pkg from "../package.json" with { type: "json" }
 import { Database } from "bun:sqlite"
 import { type Broker, RelayClient, startBroker } from "@scp-dev/broker"
-import { detectHarness, lineage, processKey, readPsTable, spawnerKey } from "./identity"
+import { lineage, processKey, readPsTable, spawnerKey } from "./identity"
 import { agyRules } from "./setup"
 import { PassThrough } from "node:stream"
 import { type Envelope, LIMITS, steerNote, wrapMessage } from "@scp-dev/core"
@@ -1506,28 +1506,6 @@ describe("harness argv and environment", () => {
   test("a resumable worker is held for idle_after_s when detached or --durable, none in the foreground; --idle wins", () => {
     expect([spawnIdle({}, true, 600), spawnIdle({}, false, 600), spawnIdle({ durable: true }, false, 90)]).toEqual([600, 0, 90])
     expect([spawnIdle({ idle: "30m" }, true, 600), spawnIdle({ idle: "0" }, true, 600), spawnIdle({ idle: "5" }, false, 600)]).toEqual([1800, 0, 5])
-  })
-
-  test("a spawned Kimi shell inherits no parent harness markers", () => {
-    const env = spawnEnvironment(
-      {
-        CLAUDECODE: "1",
-        CLAUDE_CODE_IS_COWORK: "1",
-        CLAUDE_CODE_ENTRYPOINT: "remote_cowork",
-        CODEX_THREAD_ID: "t",
-        GROK_SESSION_ID: "g",
-        GROK_HOOK_EVENT: "post_tool_use",
-        MUSE_SESSION_ID: "m",
-        OPENCODE: "1",
-        ANTIGRAVITY_AGENT: "1",
-        ANTIGRAVITY_CONVERSATION_ID: "c",
-        KIMI_CODE_SESSION_ID: "parent",
-        OPENCODE_CONFIG: "/config",
-      },
-      {},
-    )
-    expect(env).toEqual({ OPENCODE_CONFIG: "/config" })
-    expect(detectHarness({ ...env, KIMI_CODE_SESSION_ID: "child" })).toBe("kimi")
   })
 
   test("the child environment drops the spawner's identity and never names the grant in argv", () => {

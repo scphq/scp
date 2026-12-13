@@ -605,14 +605,6 @@ export const CLAUDE_SESSION_ENV = [
 /** the spawner's own identity, which the harness it starts must not inherit */
 const SPAWNER_IDENTITY = [
   ...CLAUDE_SESSION_ENV,
-  "CLAUDECODE",
-  "CODEX_THREAD_ID",
-  "GROK_SESSION_ID",
-  "GROK_HOOK_EVENT",
-  "MUSE_SESSION_ID",
-  "OPENCODE",
-  "ANTIGRAVITY_AGENT",
-  "ANTIGRAVITY_CONVERSATION_ID",
   "SCP_NAME",
   "SCP_SESSION",
   "SCP_GRANT",
