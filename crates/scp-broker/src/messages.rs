@@ -1545,7 +1545,10 @@ impl Core {
         }
         let deadline = Instant::now() + wait;
         let request = result["id"].as_str().unwrap_or("").to_owned();
-        let present = (method == "ask").then(|| present(&result)).flatten();
+        let recipients = (method == "ask")
+            .then(|| present(&result))
+            .flatten()
+            .map(|ids| guard.state.track_ask(ids));
         let sent = (method == "ask").then(|| {
             let mut sent = result.clone();
             if let Some(object) = sent.as_object_mut() {
@@ -1593,6 +1596,7 @@ impl Core {
             if gone || !guard.state.connections.contains_key(&conn) {
                 return Ok(result);
             }
+            let present = recipients.as_ref().map(|ids| ids.borrow().clone());
             if method == "inbox" {
                 result = guard.dispatch(conn, method, params).await?;
                 if finished(method, &result) {

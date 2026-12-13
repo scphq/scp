@@ -662,6 +662,9 @@ pub(crate) async fn serve_connection(
             read = reader.read(&mut chunk), if !too_large => {
                 let size = match read { Ok(0) | Err(_) => break, Ok(size) => size };
                 let (batch, over_cap) = lines.push(&chunk[..size]);
+                if over_cap && let Some(c) = core.lock().await.state.connections.get_mut(&conn) {
+                    c.ended = true;
+                }
                 if lines.buffered() == 0 || !batch.is_empty() { partial_since = None; }
                 if lines.buffered() > 0 && partial_since.is_none() { partial_since = Some(Instant::now()); }
                 for line in batch {
@@ -726,18 +729,16 @@ pub(crate) async fn serve_connection(
     if let Some(calls) = &hooks {
         calls.close();
     }
-    let farewell = core
-        .lock()
-        .await
-        .state
-        .connections
-        .get_mut(&conn)
-        .and_then(|c| c.farewell.take());
-    if let Some(frame) = farewell {
-        output.seal(frame);
-    }
     {
         let mut core = core.lock().await;
+        if let Some(frame) = core
+            .state
+            .connections
+            .get_mut(&conn)
+            .and_then(|c| c.farewell.take())
+        {
+            output.seal(frame);
+        }
         core.state.closing |= *stopping.borrow();
         core.disconnect(conn).await;
     }

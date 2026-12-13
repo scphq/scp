@@ -1252,7 +1252,7 @@ impl Core {
     async fn session_cohort(&self, process: &str) -> Result<Vec<Row>, RpcError> {
         let mut rows = self.store.all("SELECT * FROM endpoints WHERE process = ? AND harness = 'claude-code' AND kind = 'agent' AND remote IS NULL", &[opt(Some(process))]).await?;
         let mut counts = std::collections::HashMap::<&str, (i64, i64)>::new();
-        for c in self.state.connections.values() {
+        for c in self.state.connections.values().filter(|c| !c.ended) {
             if c.counts_presence()
                 && let Some(id) = c.endpoint.as_deref()
             {
@@ -1666,6 +1666,15 @@ impl Core {
         &self,
         pair: &SessionPair,
     ) -> Result<Option<(MergeGraph, crate::world::World)>, RpcError> {
+        // A draining socket still owes its original row a disconnect.
+        if self.state.connections.values().any(|c| {
+            c.ended
+                && ((c.counts_presence()
+                    && c.endpoint.as_deref().is_some_and(|id| pair.includes(id)))
+                    || c.waker.as_deref().is_some_and(|id| pair.includes(id)))
+        }) {
+            return Ok(None);
+        }
         let world = self.world().await?;
         Ok(self
             .session_tree(&world)
@@ -1758,6 +1767,22 @@ impl Core {
                 .await?;
         }
         self.merge_mail(old, id).await?;
+        if !self
+            .store
+            .all(
+                "SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'judge_holds'",
+                &[],
+            )
+            .await?
+            .is_empty()
+        {
+            self.store
+                .all(
+                    "UPDATE judge_holds SET from_ep = ? WHERE from_ep = ?",
+                    &redirect,
+                )
+                .await?;
+        }
         self.transfer_references(a, id, old).await?;
         self.store
             .all("UPDATE topics SET owner = ? WHERE owner = ?", &redirect)

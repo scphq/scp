@@ -1,9 +1,11 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
+import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { type EndpointRow, type EndpointView, type Envelope, LIMITS, PROTOCOL, type SendResult } from "@scp-dev/core"
+import { createInterface } from "node:readline"
+import { type EndpointRow, type EndpointView, type Envelope, type JudgeClient, LIMITS, LOCAL_ADDRESSES, PROTOCOL, type SendResult } from "@scp-dev/core"
 import { type Hello, type HelloResult, RelayClient } from "./client"
 import { startBroker } from "./server"
 import { readSessionMarker } from "./sessions"
@@ -24,13 +26,22 @@ async function until(done: () => boolean) {
   expect(done()).toBe(true)
 }
 
-async function setup() {
+async function setup(judge?: JudgeClient) {
   const root = mkdtempSync(join(tmpdir(), "scp-wake-"))
   cleanups.push(() => rmSync(root, { force: true, recursive: true }))
   const dir = join(root, "state")
   const policyPath = join(root, "policy.json")
   const clock = { now: Date.now() }
-  const boot = () => startBroker({ dir, policyPath, idleMs: 0, log: () => {}, now: () => clock.now, startOf: () => "fixture" })
+  const boot = () =>
+    startBroker({
+      dir,
+      policyPath,
+      idleMs: 0,
+      log: () => {},
+      now: () => clock.now,
+      startOf: () => "fixture",
+      ...(judge && { env: { TEST_KEY: "test" }, judgeClient: () => judge }),
+    })
   let broker = await boot()
   cleanups.push(() => broker.stop())
   const db = new Database(join(dir, "relay.db"))
@@ -55,6 +66,9 @@ async function setup() {
     clock,
     merges,
     policyPath,
+    get socket() {
+      return broker.socket
+    },
     marker: () => readSessionMarker(dir, session),
     get core() {
       return broker.core
@@ -65,6 +79,103 @@ async function setup() {
     },
   }
 }
+
+async function judging() {
+  const entered = Promise.withResolvers<void>()
+  const proceed = Promise.withResolvers<void>()
+  const s = await setup({
+    async judge() {
+      entered.resolve()
+      await proceed.promise
+      return { text: JSON.stringify({ verdict: "pass", categories: [], reason: "ok", redactions: [] }) }
+    },
+  })
+  cleanups.push(proceed.resolve)
+  const judge = { mode: "enforce", boundaries: [{}], model: { id: "openai/test-judge", key_env: "TEST_KEY" } }
+  await Bun.write(s.policyPath, JSON.stringify({ rules: [], judge }))
+  const peer = await s.hello({ claim: { handle: "peer", harness: "codex" } })
+  return { s, peer, entered: entered.promise, proceed: proceed.resolve }
+}
+
+test("a hook cannot repair onto a tool draining a pending reply after EOF", async () => {
+  const { s, entered, proceed } = await judging()
+  const socket = createConnection(s.socket)
+  cleanups.push(() => {
+    socket.destroy()
+  })
+  const lines = createInterface({ input: socket })[Symbol.asyncIterator]()
+  const read = async () => JSON.parse((await lines.next()).value!)
+  const write = (id: number, method: string, params: object) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+  write(1, "hello", { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES], claim: tool, instance: "mcp" })
+  const { endpoint, token } = (await read()).result as HelloResult
+  const a = endpoint!.id
+  write(2, "wake", wake)
+  expect((await read()).id).toBe(2)
+  const b = s.core.joinSession(hook, hook.handle)
+  write(3, "send", { to: "peer", body: "question" })
+  await entered
+  write(4, "inbox", { wait_s: 30 })
+  socket.end()
+  // EOF wakes the inbox while the judge still holds the send.
+  expect(await read()).toMatchObject({ id: 4, result: { messages: [] } })
+  expect(s.row(a)).toMatchObject({ connections: 1, wakers: 1 })
+  expect((await s.hello({ claim: hook, transient: true })).id).toBe(b.id)
+  expect(s.merges()).toEqual([])
+  proceed()
+  expect(await read()).toMatchObject({ id: 3, result: { deliveries: [{ address: "local/peer" }] } })
+  await until(() => !s.row(a).connections)
+  expect(s.row(a)).toMatchObject({ handle: "tool", wakers: 0, wake: null })
+  expect(s.row(b.id)).toMatchObject({ connections: 0, wakers: 0, wake: null, token_hash: null })
+  expect((await s.hello({ resume: token! })).id).toBe(b.id)
+})
+
+test("a judged ask follows the sender repaired during the verdict", async () => {
+  const { s, peer, entered, proceed } = await judging()
+  const a = await s.hello({ claim: tool })
+  const b = s.core.joinSession(hook, hook.handle)
+  const asking = a.client.request("ask", { to: "peer", body: "question", wait_s: 3 })
+  const incoming = peer.client.request<{ messages: Envelope[] }>("inbox", { wait_s: 2 })
+  await entered
+  expect((await s.hello({ claim: hook, transient: true })).id).toBe(b.id)
+  proceed()
+  const [message] = (await incoming).messages
+  expect(message?.from).toMatchObject({ endpoint: b.id, address: b.address })
+  const sent = await peer.client.request<SendResult>("send", { to: "tool", kind: "reply", body: "answer", reply_to: message!.id })
+  expect(await asking).toMatchObject({ id: message!.id, reply: { id: sent.id } })
+})
+
+test("a failed repair leaves a pending verdict with its original sender", async () => {
+  const { s, peer, entered, proceed } = await judging()
+  const a = await s.hello({ claim: tool })
+  s.core.joinSession(hook, hook.handle)
+  const sending = a.client.request<SendResult>("send", { to: "peer", body: "question" })
+  await entered
+  s.db.exec("CREATE TRIGGER reject_merge BEFORE INSERT ON audit WHEN NEW.event='merge' BEGIN SELECT RAISE(ABORT,'late'); END")
+  await expect(s.hello({ claim: hook, transient: true })).rejects.toThrow("internal error")
+  proceed()
+  const sent = await sending
+  expect(s.core.inbox(peer.id)[0]).toMatchObject({ id: sent.id, from: { endpoint: a.id, address: "local/tool" } })
+})
+
+test("ask and ask_wait report the repaired recipient ending without a reply", async () => {
+  const s = await setup()
+  const a = await s.hello({ claim: tool })
+  const peer = await s.hello({ claim: { handle: "peer", harness: "codex" } })
+  const b = s.core.joinSession(hook, hook.handle)
+  const asking = peer.client.request("ask", { to: "tool", body: "question", wait_s: 2 })
+  const { messages } = await a.client.request<{ messages: Envelope[] }>("inbox", { wait_s: 1 })
+  const id = messages[0]!.id
+  const waiting = peer.client.request("ask_wait", { id, wait_s: 2 })
+  await peer.client.request("whoami")
+  const owner = await s.hello({ claim: hook, transient: true })
+  expect(owner.id).toBe(b.id)
+  await owner.client.request("event", { kind: "session_end" })
+  a.client.close()
+  await until(() => !s.row(b.id).connections)
+  const ended = { id, pending: true, ended: [{ address: b.address, state: null }] }
+  expect(await waiting).toMatchObject(ended)
+  expect(await asking).toMatchObject(ended)
+})
 
 test("drain differs from EOF", async () => {
   const state = await setup()

@@ -693,6 +693,7 @@ export interface SessionPresence {
   connections: number
   wakers: number
   sessions: string[]
+  draining?: boolean
 }
 
 interface SessionPair {
@@ -866,6 +867,7 @@ export class RelayCore {
   private passMemo: PassMemo | null = null
   /** subagent titles from their parents' hooks, by `<parent id> <subagent id>`, until the subagent's first claim */
   private readonly subagentTitles = new Map<string, string>()
+  private readonly pendingMail = new Set<string[]>()
   private readonly deferred = new WeakMap<RelayError, { endpoint: string | null; detail: Record<string, unknown>; once?: boolean }>()
   private readonly noise = new Map<string, number>()
 
@@ -2554,6 +2556,12 @@ export class RelayCore {
     return this.view(this.byId(human.id)!)
   }
 
+  /** Keep a pending send's or wait's endpoint ids current until the caller unregisters them. */
+  trackMailEndpoints(ids: string[]): () => void {
+    this.pendingMail.add(ids)
+    return () => this.pendingMail.delete(ids)
+  }
+
   /** The broker binds sockets only after the operation and its optional repair have committed. */
   sessionOperation<T extends { endpoint: EndpointView }>(
     snapshot: SessionProbe["snapshot"],
@@ -2568,6 +2576,9 @@ export class RelayCore {
     })
     if (result.merge) {
       const { retired, survivor } = result.merge
+      for (const ids of this.pendingMail) {
+        for (const [i, id] of ids.entries()) if (id === retired) ids[i] = survivor
+      }
       for (const [key, title] of this.subagentTitles) {
         if (!key.startsWith(`${retired} `)) continue
         this.subagentTitles.delete(key)
@@ -2863,6 +2874,8 @@ export class RelayCore {
     }
     this.sql.all(`UPDATE deliveries SET endpoint = ? WHERE endpoint = ?`, to, from)
     this.sql.all(`UPDATE messages SET from_ep = ? WHERE from_ep = ?`, to, from)
+    if (one(this.sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_holds'`))
+      this.sql.all(`UPDATE judge_holds SET from_ep = ? WHERE from_ep = ?`, to, from)
     this.sql.all(`UPDATE OR IGNORE idempotency SET from_ep = ? WHERE from_ep = ?`, to, from)
     this.sql.all(`DELETE FROM idempotency WHERE from_ep = ?`, from)
   }
@@ -10336,6 +10349,8 @@ function sessionPair(rows: EndpointRow[], live: Map<string, SessionPresence>, ow
   const tool = cohort.find(toolHolder)
   const hook = cohort.find((row) => !toolHolder(row))
   if (!tool || !hook || !tool.process || !PROCESS_KEY.test(tool.process) || tool.process !== hook.process) return
+  // A token alone still qualifies, but a draining socket owes its original row a disconnect.
+  if (live.get(tool.id)?.draining || live.get(hook.id)?.draining) return
   if (hook.wakers || (owner !== undefined ? owner !== hook.id : hook.hook_seen === null)) return
   const key = hook.session ?? hook.session_key
   if (!key || (attempt?.session && attempt.session !== key)) return

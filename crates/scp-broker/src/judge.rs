@@ -162,6 +162,23 @@ impl Core {
         params: &Map<String, Value>,
         origin: Origin<'_>,
     ) -> Result<Value, RpcError> {
+        // An objectives ask or chat retries with the sender it captured before the model call.
+        let rebound = if origin.objectives {
+            self.state
+                .connections
+                .values()
+                .find(|c| c.previous_senders.iter().any(|id| id == endpoint))
+                .and_then(|c| c.lineage.as_ref().or(c.endpoint.as_ref()))
+                .cloned()
+        } else {
+            None
+        };
+        let endpoint = rebound.as_deref().unwrap_or(endpoint);
+        let sender = self
+            .endpoint(endpoint)
+            .await?
+            .filter(|row| !crate::world::is_gone(row))
+            .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "endpoint released"))?;
         let Some(policy) = self.judge.policy.clone().filter(|p| p["mode"] != "off") else {
             return self.send_message(endpoint, params, origin).await;
         };
@@ -180,7 +197,6 @@ impl Core {
             return self.send_message(endpoint, params, origin).await;
         }
         self.judge_sweep().await?;
-        let sender = self.must_endpoint(endpoint).await?;
         if policy["mode"] == "shadow" {
             let result = self.send_message(endpoint, params, origin).await?;
             let targets = self

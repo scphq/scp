@@ -960,9 +960,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       return entry
     }
-    for (const { data } of connections) {
-      if (data.endpoint && !data.transient && !data.lineage && !data.observer) {
-        const presence = of(data.endpoint)
+    for (const s of connections) {
+      const { data } = s
+      const endpoint = !data.transient && !data.lineage && !data.observer && data.endpoint
+      if (inputEnded(s)) {
+        if (endpoint) of(endpoint).draining = true
+        if (data.waker) of(data.waker).draining = true
+        continue
+      }
+      if (endpoint) {
+        const presence = of(endpoint)
         presence.connections++
         if (data.harnessSession) presence.sessions.push(data.harnessSession)
       }
@@ -3346,20 +3353,25 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   async function awaitReply(s: Conn<Connection>, request: string, ms: number, sent?: SendResult): Promise<unknown> {
     const deadline = Date.now() + ms
     const present = sent?.deliveries.filter((d) => !d.offline).map((d) => d.endpoint)
-    for (;;) {
-      if (inputEnded(s)) return { ...sent, id: request, pending: true }
-      if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
-      const me = s.data.endpoint!
-      const reply = core.replyTo(me, request)
-      if (reply) {
-        core.ack(me, [reply.seq])
-        return { ...sent, id: request, reply }
+    const untrack = present && core.trackMailEndpoints(present)
+    try {
+      for (;;) {
+        if (inputEnded(s)) return { ...sent, id: request, pending: true }
+        if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
+        const me = s.data.endpoint!
+        const reply = core.replyTo(me, request)
+        if (reply) {
+          core.ack(me, [reply.seq])
+          return { ...sent, id: request, reply }
+        }
+        if (core.requestExpired(request)) return { ...sent, id: request, expired: true }
+        const ended = core.requestEnded(me, request, present)
+        if (ended) return { ...sent, id: request, pending: true, ended }
+        if (Date.now() >= deadline) return { ...sent, id: request, pending: true }
+        await waiter(s, Math.min(ASK_RECHECK_MS, deadline - Date.now()), me).promise
       }
-      if (core.requestExpired(request)) return { ...sent, id: request, expired: true }
-      const ended = core.requestEnded(me, request, present)
-      if (ended) return { ...sent, id: request, pending: true, ended }
-      if (Date.now() >= deadline) return { ...sent, id: request, pending: true }
-      await waiter(s, Math.min(ASK_RECHECK_MS, deadline - Date.now()), me).promise
+    } finally {
+      untrack?.()
     }
   }
 

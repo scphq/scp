@@ -23,6 +23,8 @@ pub enum Mode {
 pub struct Connection {
     pub id: ConnectionId,
     pub endpoint: Option<String>,
+    /// sender ids this connection held before session repair
+    pub(crate) previous_senders: Vec<String>,
     pub mode: Mode,
     pub lineage: Option<String>,
     pub lineage_keys: Vec<String>,
@@ -43,7 +45,7 @@ pub struct Connection {
     pub holder: bool,
     /// the wake ticket a broker wake's run bound this connection with
     pub ticket: Option<String>,
-    /// ended by the broker: the connection closes
+    /// input ended, accepted requests are still draining
     pub ended: bool,
     /// the broker's own task process, matched by peer pid at accept
     pub task: bool,
@@ -114,6 +116,7 @@ pub struct State {
     pub presence: HashMap<String, usize>,
     pub addresses: Addresses,
     pub waiters: HashMap<String, Arc<Notify>>,
+    ask_recipients: Vec<tokio::sync::watch::Sender<Vec<String>>>,
     pub closing: bool,
     pub stopping: Arc<Notify>,
     pub subagent_titles: VecDeque<(String, String)>,
@@ -247,7 +250,7 @@ impl State {
         for c in self
             .connections
             .values()
-            .filter(|c| c.counts_presence() && c.mode == Mode::Agent)
+            .filter(|c| !c.ended && c.counts_presence() && c.mode == Mode::Agent)
         {
             if let (Some(id), Some(session)) = (
                 &c.endpoint,
@@ -265,9 +268,32 @@ impl State {
         sessions
     }
 
+    pub(crate) fn track_ask(
+        &mut self,
+        recipients: Vec<String>,
+    ) -> tokio::sync::watch::Receiver<Vec<String>> {
+        let (tx, rx) = tokio::sync::watch::channel(recipients);
+        self.ask_recipients.retain(|ask| !ask.is_closed());
+        self.ask_recipients.push(tx);
+        rx
+    }
+
     pub(crate) fn rebind(&mut self, old: &str, id: &str, address: String) {
+        self.ask_recipients.retain(|ask| !ask.is_closed());
+        for ask in &self.ask_recipients {
+            ask.send_modify(|recipients| {
+                for recipient in recipients {
+                    if recipient.as_str() == old {
+                        *recipient = id.to_owned();
+                    }
+                }
+            });
+        }
         let mut count = 0;
         for c in self.connections.values_mut() {
+            if c.lineage.as_deref().or(c.endpoint.as_deref()) == Some(old) {
+                c.previous_senders.push(old.to_owned());
+            }
             for binding in [&mut c.endpoint, &mut c.lineage, &mut c.waker] {
                 if binding.as_deref() == Some(old) {
                     *binding = Some(id.to_owned());
