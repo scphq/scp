@@ -1187,7 +1187,7 @@ export class RelayHub {
       HUMAN_HANDLE,
       SYSTEM_HANDLE,
     )!.held
-    if (!held) return null
+    if (!held && !this.holdsObjectives()) return null
     const expiry = one<{ at: number | null }>(sql, `SELECT MIN(expires_at) AS at FROM deliveries WHERE acked_at IS NULL`)!.at
     return Math.max(now + MIN_ALARM_MS, Math.min(expiry ?? Number.POSITIVE_INFINITY, now + DAY_MS))
   }

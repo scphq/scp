@@ -1,10 +1,15 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
 pub type ConnectionId = u64;
+#[derive(Clone, Default)]
+pub(crate) struct SurfaceSessions {
+    pub(crate) ids: HashMap<String, HashSet<String>>,
+    pub(crate) draining: HashSet<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -22,12 +27,15 @@ pub enum Mode {
 pub struct Connection {
     pub id: ConnectionId,
     pub endpoint: Option<String>,
+    /// sender ids this connection held before session repair
+    pub(crate) previous_senders: Vec<String>,
     pub mode: Mode,
     pub lineage: Option<String>,
     pub lineage_keys: Vec<String>,
     pub self_keys: Vec<String>,
     pub harness_session: Option<String>,
     pub brief: bool,
+    pub(crate) session_hook: bool,
     pub own: bool,
     pub process: Option<String>,
     pub terminal: bool,
@@ -41,7 +49,7 @@ pub struct Connection {
     pub holder: bool,
     /// the wake ticket a broker wake's run bound this connection with
     pub ticket: Option<String>,
-    /// ended by the broker: the connection closes
+    /// input ended, accepted requests are still draining
     pub ended: bool,
     /// the broker's own task process, matched by peer pid at accept
     pub task: bool,
@@ -108,9 +116,11 @@ impl Addresses {
 #[derive(Default)]
 pub struct State {
     pub connections: HashMap<ConnectionId, Connection>,
+    pub(crate) frozen_sessions: Option<SurfaceSessions>,
     pub presence: HashMap<String, usize>,
     pub addresses: Addresses,
     pub waiters: HashMap<String, Arc<Notify>>,
+    ask_recipients: Vec<tokio::sync::watch::Sender<Vec<String>>>,
     pub closing: bool,
     pub stopping: Arc<Notify>,
     pub subagent_titles: VecDeque<(String, String)>,
@@ -237,6 +247,90 @@ impl State {
                 connection.closed.notify_waiters();
             }
         }
+    }
+
+    pub(crate) fn surface_sessions(&self) -> SurfaceSessions {
+        let mut sessions = SurfaceSessions::default();
+        for c in self.connections.values() {
+            if c.ended {
+                // A draining socket still owes its original row a disconnect.
+                if c.counts_presence() {
+                    sessions.draining.extend(c.endpoint.iter().cloned());
+                }
+                sessions.draining.extend(c.waker.iter().cloned());
+                continue;
+            }
+            if !c.counts_presence() || c.mode != Mode::Agent {
+                continue;
+            }
+            if let (Some(id), Some(session)) = (
+                &c.endpoint,
+                c.surface
+                    .as_ref()
+                    .and_then(|s| s.harness_session.as_ref())
+                    .or(c.harness_session.as_ref()),
+            ) {
+                sessions
+                    .ids
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(session.clone());
+            }
+        }
+        sessions
+    }
+
+    pub(crate) fn track_ask(
+        &mut self,
+        recipients: Vec<String>,
+    ) -> tokio::sync::watch::Receiver<Vec<String>> {
+        let (tx, rx) = tokio::sync::watch::channel(recipients);
+        self.ask_recipients.retain(|ask| !ask.is_closed());
+        self.ask_recipients.push(tx);
+        rx
+    }
+
+    pub(crate) fn rebind(&mut self, old: &str, id: &str, address: String) {
+        self.ask_recipients.retain(|ask| !ask.is_closed());
+        for ask in &self.ask_recipients {
+            ask.send_modify(|recipients| {
+                for recipient in recipients {
+                    if recipient.as_str() == old {
+                        *recipient = id.to_owned();
+                    }
+                }
+            });
+        }
+        let mut count = 0;
+        for c in self.connections.values_mut() {
+            if c.lineage.as_deref().or(c.endpoint.as_deref()) == Some(old) {
+                c.previous_senders.push(old.to_owned());
+            }
+            for binding in [&mut c.endpoint, &mut c.lineage, &mut c.waker] {
+                if binding.as_deref() == Some(old) {
+                    *binding = Some(id.to_owned());
+                }
+            }
+            if c.endpoint.as_deref() == Some(id) && c.counts_presence() {
+                count += 1;
+            }
+        }
+        let prefix = format!("{old} ");
+        for (key, _) in &mut self.subagent_titles {
+            if let Some(sub) = key.strip_prefix(&prefix) {
+                *key = format!("{id} {sub}");
+            }
+        }
+        self.presence.remove(old);
+        self.presence.insert(id.to_owned(), count);
+        self.addresses.remove(old);
+        self.addresses.insert(id.to_owned(), address);
+        self.known.remove(old);
+        self.known.remove(id);
+        if let Some(waiter) = self.waiters.remove(old) {
+            waiter.notify_waiters();
+        }
+        self.wake(id);
     }
 
     pub fn disconnect(&mut self, id: ConnectionId) -> Option<Connection> {

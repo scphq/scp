@@ -48,9 +48,9 @@ fn toml_string(text: &str) -> String {
     out
 }
 
-fn table(rule: &KimiRule) -> String {
+fn table(rule: &KimiRule, eol: &str) -> String {
     format!(
-        "[[hooks]]\nevent = {}\ncommand = {}\ntimeout = {}\n",
+        "[[hooks]]{eol}event = {}{eol}command = {}{eol}timeout = {}{eol}",
         toml_string(rule.event),
         toml_string(&rule.command),
         rule.timeout
@@ -113,6 +113,8 @@ pub fn kimi_hooks_toml(
     let before = document(existing)?;
     let had = hooks_of(&before)?;
     let lines: Vec<&str> = existing.split('\n').collect();
+    let crlf = lines.len() > 1 && lines[0].ends_with('\r');
+    let eol = if crlf { "\r\n" } else { "\n" };
     let mut kept: Vec<&str> = Vec::new();
     let mut removed = 0;
     let mut at = 0;
@@ -135,23 +137,28 @@ pub fn kimi_hooks_toml(
         });
         if mine {
             removed += 1;
+            if crlf && kept.last() == Some(&"\r") {
+                kept.pop();
+            }
         }
         kept.extend_from_slice(&lines[if mine { last } else { at }..end]);
         at = end;
     }
     let kept = kept.join("\n");
-    let rest = if removed > 0 { kept.as_str() } else { existing }.trim_end_matches(js_space);
-    let tables: Vec<String> = rules.iter().map(table).collect();
-    let tables = tables.join("\n");
-    let parts: Vec<&str> = [rest, tables.trim_end_matches(js_space)]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect();
-    let next = if parts.is_empty() {
-        String::new()
+    let mut next = if crlf {
+        kept
     } else {
-        format!("{}\n", parts.join("\n\n"))
+        kept.trim_end_matches(js_space).to_owned()
     };
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push_str(if next.ends_with('\r') { "\n" } else { eol });
+    }
+    for rule in rules {
+        if !next.is_empty() {
+            next.push_str(eol);
+        }
+        next.push_str(&table(rule, eol));
+    }
     let mut hooks = Vec::new();
     let empty = before.get("hooks").is_some() && had.is_empty();
     for rule in had {
@@ -212,6 +219,31 @@ mod tests {
         );
         assert_eq!(rules[3].command, "swarm hook kimi --push-wait 570");
         assert_eq!(rules[3].timeout, 600);
+    }
+
+    #[test]
+    fn hooks_follow_the_first_line_break_and_leave_a_crlf_config_intact() {
+        let rules = kimi_hook_rules(&HookOptions::default());
+        let (tables, _) = kimi_hooks_toml(None, &rules, &[]).unwrap();
+        let tables = tables.replace('\n', "\r\n");
+        for config in [
+            CONFIG.replace('\n', "\r\n"),
+            "# keep  \r\n\r\n".to_owned(),
+            "# first\r\n# second\n# last\r\n".to_owned(),
+        ] {
+            let (text, _) = kimi_hooks_toml(Some(&config), &rules, &[]).unwrap();
+            assert_eq!(text, format!("{config}\r\n{tables}"));
+            assert_eq!(kimi_hooks_toml(Some(&text), &rules, &[]).unwrap().0, text);
+            let unterminated = text.trim_end();
+            assert_eq!(
+                kimi_hooks_toml(Some(unterminated), &[], &[]).unwrap().0,
+                config
+            );
+            assert_eq!(
+                kimi_hooks_toml(Some(&text), &[], &[]).unwrap(),
+                (config, rules.len())
+            );
+        }
     }
 
     #[test]

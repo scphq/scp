@@ -15,6 +15,12 @@
         "resume": {
           "type": "string"
         },
+        "session": {
+          "type": "string"
+        },
+        "process": {
+          "type": "string"
+        },
         "human": {
           "type": "boolean"
         },

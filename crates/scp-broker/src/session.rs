@@ -1226,6 +1226,38 @@ impl Core {
         conn: ConnectionId,
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
+        let session_hook = self
+            .state
+            .connections
+            .get(&conn)
+            .is_some_and(|c| c.session_hook);
+        if session_hook {
+            self.load_policy().await?;
+        }
+        let (result, merged) = crate::store::transaction(
+            self.store.clone(),
+            Box::pin(self.event_transaction(conn, params, session_hook)),
+        )
+        .await?;
+        if let Some(merged) = merged {
+            self.apply_merge(&merged);
+            self.report_merge(text(&merged.row, "id").ok_or_else(RpcError::internal)?)
+                .await?;
+        }
+        let mut event = json!({"type":"activity"});
+        if let (Some(event), Some(row)) = (event.as_object_mut(), result.as_object()) {
+            event.extend(row.clone());
+        }
+        self.notify_watchers(event).await;
+        Ok(result)
+    }
+
+    async fn event_transaction(
+        &mut self,
+        conn: ConnectionId,
+        params: &Map<String, Value>,
+        session_hook: bool,
+    ) -> Result<(Value, Option<crate::identity::SessionMerge>), RpcError> {
         let kinds = ["session_start", "tool", "stop", "note", "session_end"];
         let kind = params
             .get("kind")
@@ -1260,16 +1292,34 @@ impl Core {
             .await?;
         let me = self.must_endpoint(id).await?;
         let own = self.holds(&me, &hook).await?;
+        let reported = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|v| crate::claims::harness_session(v));
+        let proof = if own
+            && agent.is_none()
+            && kind != "session_end"
+            && hook.transient
+            && session_hook
+            && text(&me, "harness") == Some("claude-code")
+        {
+            self.session_proof(
+                crate::identity::SessionCall::Hook,
+                hook.process.as_deref(),
+                crate::identity::session_key(&me),
+                reported,
+            )
+            .await?
+        } else {
+            None
+        };
         if own && agent.is_none() && kind == "tool" {
             self.settle(id).await?;
             self.turn_runs(id).await?;
         }
         if own
             && agent.is_none()
-            && let Some(session) = params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .filter(|v| crate::claims::harness_session(v))
+            && let Some(session) = reported
         {
             let transcript = params
                 .get("transcript_path")
@@ -1312,12 +1362,13 @@ impl Core {
         }
         self.touch(id).await?;
         let result = json!({"id":activity,"at":crate::core::timestamp(now),"endpoint":crate::views::address(&me),"kind":kind,"tool":tool.as_deref().map(redact_secrets),"summary":stored_summary,"agent":agent.as_deref().map(redact_secrets)});
-        let mut event = json!({"type":"activity"});
-        if let (Some(event), Some(row)) = (event.as_object_mut(), result.as_object()) {
-            event.extend(row.clone());
-        }
-        self.notify_watchers(event).await;
-        Ok(result)
+        let merged = match proof {
+            Some(proof) => {
+                Box::pin(self.reconcile(proof, &mut self.must_endpoint(id).await?)).await?
+            }
+            None => None,
+        };
+        Ok((result, merged))
     }
 }
 

@@ -1,6 +1,26 @@
 import { describe, expect, test } from "bun:test"
 import type { Envelope, PeekResult } from "./protocol"
-import { clock, depthText, presenceText, reachLines, receiptLines, shortId, steerNote, stripSteerNote, wakeText, wrapMessage, wrapPeek } from "./render"
+import {
+  clock,
+  depthText,
+  peerPresenceText,
+  presenceText,
+  reachLines,
+  receiptLines,
+  shortId,
+  steerNote,
+  stripSteerNote,
+  wakeText,
+  wrapMessage,
+  wrapPeek,
+} from "./render"
+
+test("peer wake suffixes", () => {
+  expect(peerPresenceText({ presence: "idle", wake_note: "split", wake_on: "local/tool" })).toBe("idle (turn, wake on local/tool)")
+  expect(peerPresenceText({ presence: "online", wake_note: "split" })).toBe("online (turn, split)")
+  expect(peerPresenceText({ presence: "idle", wake_note: "no_tool_surface" })).toBe("idle (turn, no MCP)")
+  expect(peerPresenceText({ presence: "offline" })).toBe("offline")
+})
 
 const base: Envelope = {
   seq: 7,

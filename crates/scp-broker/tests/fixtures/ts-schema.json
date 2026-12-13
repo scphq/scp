@@ -79,6 +79,12 @@
   },
   {
     "type": "index",
+    "name": "endpoints_session_key",
+    "tbl_name": "endpoints",
+    "sql": "CREATE INDEX endpoints_session_key ON endpoints (session_key)"
+  },
+  {
+    "type": "index",
     "name": "endpoints_status",
     "tbl_name": "endpoints",
     "sql": "CREATE INDEX endpoints_status ON endpoints (status_state) WHERE status_state IS NOT NULL"
@@ -379,6 +385,12 @@
   },
   {
     "type": "index",
+    "name": "sqlite_autoindex_aliases_1",
+    "tbl_name": "aliases",
+    "sql": null
+  },
+  {
+    "type": "index",
     "name": "sqlite_autoindex_blocks_1",
     "tbl_name": "blocks",
     "sql": null
@@ -637,6 +649,12 @@
   },
   {
     "type": "table",
+    "name": "aliases",
+    "tbl_name": "aliases",
+    "sql": "CREATE TABLE aliases (handle TEXT PRIMARY KEY, endpoint TEXT NOT NULL, created_at INTEGER NOT NULL)"
+  },
+  {
+    "type": "table",
     "name": "audit",
     "tbl_name": "audit",
     "sql": "CREATE TABLE audit (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    at INTEGER NOT NULL,\n    event TEXT NOT NULL,\n    endpoint TEXT,\n    ref TEXT,\n    detail TEXT NOT NULL DEFAULT '{}'\n  )"
@@ -657,7 +675,7 @@
     "type": "table",
     "name": "endpoints",
     "tbl_name": "endpoints",
-    "sql": "CREATE TABLE endpoints (\n    id TEXT PRIMARY KEY,\n    handle TEXT NOT NULL UNIQUE,\n    kind TEXT NOT NULL,\n    harness TEXT,\n    model TEXT,\n    cwd TEXT,\n    parent TEXT,\n    labels TEXT NOT NULL DEFAULT '{}',\n    status_state TEXT,\n    status_note TEXT,\n    token_hash TEXT,\n    connections INTEGER NOT NULL DEFAULT 0,\n    last_seen INTEGER,\n    last_received_at INTEGER,\n    last_received_hop INTEGER,\n    created_at INTEGER NOT NULL,\n    session TEXT,\n    hook_seen INTEGER,\n    hook_ended INTEGER,\n    process TEXT,\n    stop_blocks INTEGER\n  , tree TEXT, parent_ep TEXT, parent_addr TEXT, link_under TEXT, surface TEXT, depth INTEGER, rules TEXT, caps TEXT, title TEXT, reset_at INTEGER, spawned_at INTEGER, peek TEXT, pushes INTEGER, prompts INTEGER, briefed INTEGER, introduced INTEGER, directive_holds INTEGER, harness_session TEXT, harness_origin TEXT, harness_transcript TEXT, title_auto TEXT, title_turn INTEGER, tldr_turn INTEGER, named INTEGER, linked INTEGER, wake TEXT, wakers INTEGER NOT NULL DEFAULT 0, waker_left INTEGER, hibernate TEXT, wake_ref TEXT, hibernated_at INTEGER, wake_tried INTEGER, wake_fails INTEGER NOT NULL DEFAULT 0, wake_note TEXT, wake_eta INTEGER, wake_declined TEXT, declined_message TEXT, declined_from TEXT, hold_ref TEXT, wake_ticket TEXT, wake_tickets TEXT, mail_at INTEGER, revive TEXT, objective TEXT)"
+    "sql": "CREATE TABLE endpoints (\n    id TEXT PRIMARY KEY,\n    handle TEXT NOT NULL UNIQUE,\n    kind TEXT NOT NULL,\n    harness TEXT,\n    model TEXT,\n    cwd TEXT,\n    parent TEXT,\n    labels TEXT NOT NULL DEFAULT '{}',\n    status_state TEXT,\n    status_note TEXT,\n    token_hash TEXT,\n    connections INTEGER NOT NULL DEFAULT 0,\n    last_seen INTEGER,\n    last_received_at INTEGER,\n    last_received_hop INTEGER,\n    created_at INTEGER NOT NULL,\n    session TEXT,\n    hook_seen INTEGER,\n    hook_ended INTEGER,\n    process TEXT,\n    stop_blocks INTEGER\n  , tree TEXT, parent_ep TEXT, parent_addr TEXT, link_under TEXT, surface TEXT, depth INTEGER, rules TEXT, caps TEXT, title TEXT, reset_at INTEGER, spawned_at INTEGER, peek TEXT, pushes INTEGER, prompts INTEGER, briefed INTEGER, introduced INTEGER, directive_holds INTEGER, harness_session TEXT, harness_origin TEXT, harness_transcript TEXT, title_auto TEXT, title_turn INTEGER, tldr_turn INTEGER, named INTEGER, linked INTEGER, wake TEXT, wakers INTEGER NOT NULL DEFAULT 0, waker_left INTEGER, hibernate TEXT, wake_ref TEXT, hibernated_at INTEGER, wake_tried INTEGER, wake_fails INTEGER NOT NULL DEFAULT 0, wake_note TEXT, wake_eta INTEGER, wake_declined TEXT, declined_message TEXT, declined_from TEXT, hold_ref TEXT, wake_ticket TEXT, wake_tickets TEXT, mail_at INTEGER, revive TEXT, objective TEXT, session_key TEXT)"
   },
   {
     "type": "table",

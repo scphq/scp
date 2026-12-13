@@ -1004,6 +1004,86 @@ async fn a_stop_passes_without_workers_budget_or_wait() {
 }
 
 #[tokio::test]
+async fn kimi_holds_unread_mail_or_waits_for_workers_only_on_the_first_stop() {
+    let stop = |active: bool, inject: Value| Case {
+        payload: json!({"hook_event_name": "Stop", "stop_hook_active": active}),
+        ..Case::stop(
+            &["kimi", BLOCK_STOP, PUSH_WAIT, "570"],
+            inject,
+            vec![with(
+                empty_wait(),
+                json!({"messages": [done()], "offered": [12], "hold": "hld_1"}),
+            )],
+        )
+    };
+    let mail = json!({"unread": 1, "block": true, "forced": true});
+    let workers = json!({"workers": 1});
+    for inject in [mail.clone(), workers.clone()] {
+        let active = stop(true, inject).run().await;
+        assert_eq!(active.reply, None);
+        assert!(active.sent("inject").is_empty());
+        assert!(active.sent("stop_wait").is_empty());
+    }
+
+    let held = stop(false, mail).run().await;
+    assert_eq!(
+        serde_json::from_str::<Value>(held.reply.as_ref().unwrap()).unwrap(),
+        json!({"hookSpecificOutput": {
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "You have 1 unread relay message; call relay_inbox, or run swarm inbox from a shell, to read it."
+        }})
+    );
+    assert!(held.sent("stop_wait").is_empty());
+
+    let pushed = stop(false, workers).run().await;
+    assert_eq!(pushed.sent("stop_wait").len(), 1);
+    let reply: Value = serde_json::from_str(pushed.reply.as_ref().unwrap()).unwrap();
+    let output = &reply["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny");
+    assert!(
+        output["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("done-42")
+    );
+}
+
+#[tokio::test]
+async fn kimi_infers_titles_and_records_peek_turns_from_prompt_parts_and_stop_fields() {
+    let run = |payload| Case {
+        payload,
+        ..Case::stop(&["kimi"], json!({}), vec![])
+    };
+    let user = run(json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": [{"text": " "}, {"type": "image"}, {"text": "Fix the build"}, {"text": "Run tests"}]
+    }))
+    .run()
+    .await;
+    assert_eq!(
+        user.sent("title_infer"),
+        vec![json!({"from": "prompt", "text": "Fix the build"})]
+    );
+    assert_eq!(
+        user.sent("peek_turn"),
+        vec![json!({"role": "user", "text": "Fix the build\nRun tests"})]
+    );
+    let assistant = run(json!({
+        "hook_event_name": "Stop", "session_title": "Build fixes", "response_text": "Tests passed"
+    }))
+    .run()
+    .await;
+    assert_eq!(
+        assistant.sent("title_infer"),
+        vec![json!({"from": "summary", "text": "Build fixes"})]
+    );
+    assert_eq!(
+        assistant.sent("peek_turn"),
+        vec![json!({"role": "assistant", "text": "Tests passed"})]
+    );
+}
+
+#[tokio::test]
 async fn a_stop_holds_with_nudges_and_confirms_them() {
     let nudge = json!([{"seq": 5, "from": "local/lead", "id": "msg_00000lead1", "unread": true}]);
     let ran = Case::stop(

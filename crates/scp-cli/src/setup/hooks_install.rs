@@ -1,10 +1,11 @@
 //! `swarm hooks install`: where each harness keeps its hooks, the content written there, the atomic write with its backup, and the hook
 //! files setup brings up to date.
 
+use super::files::{read_bytes, read_text};
 use super::hook_cmd::{
-    AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, PUSH_WAIT,
-    PUSH_WAIT_DEFAULT_S, agy_hook_set, has_our_hooks, hook_entries, kimi_hook_rules, merge_hooks,
-    muse_plugin, opencode_plugin, shell_quote,
+    AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, KIMI_PUSH_WAIT_MAX_S,
+    PUSH_WAIT, PUSH_WAIT_DEFAULT_S, agy_hook_set, has_our_hooks, hook_entries, kimi_hook_rules,
+    merge_hooks, muse_plugin, opencode_plugin, shell_quote,
 };
 use super::kimi::kimi_hooks_toml;
 use crate::fleet::json::Json;
@@ -431,7 +432,11 @@ pub fn desired_hooks(
 ) -> Result<Option<String>, HookError> {
     let file = resolved(target)?;
     let existing = if exists(&file) {
-        let bytes = std::fs::read(&file).map_err(io("open", &file))?;
+        let bytes = if kind == "kimi" {
+            read_bytes(&file)?
+        } else {
+            std::fs::read(&file).map_err(io("open", &file))?
+        };
         Some(utf8_text(bytes)?)
     } else {
         None
@@ -505,16 +510,8 @@ pub fn install_hooks(
         "muse" => json_text(&muse_plugin(&hook_options)),
         "kimi" => {
             let existing = (options.write && exists(&target))
-                .then(|| {
-                    std::fs::read(&target).map_err(|error| node_fs_error(&error, "open", &target))
-                })
-                .transpose()
-                .and_then(|bytes| {
-                    bytes
-                        .map(String::from_utf8)
-                        .transpose()
-                        .map_err(|_| NOT_UTF8.to_owned())
-                });
+                .then(|| read_text(&target))
+                .transpose();
             existing
                 .and_then(|text| {
                     kimi_hooks_toml(text.as_deref(), &kimi_hook_rules(&hook_options), &[])
@@ -529,13 +526,7 @@ pub fn install_hooks(
         _ => {
             let mut settings = Json::Obj(Vec::new());
             if options.write && exists(&target) {
-                let read = std::fs::read(&target)
-                    .map_err(|error| match error.raw_os_error() {
-                        Some(libc::EISDIR) => {
-                            "EISDIR: illegal operation on a directory, read".to_owned()
-                        }
-                        _ => node_fs_error(&error, "open", &target),
-                    })
+                let read = read_bytes(&target)
                     .map_err(HookError::Thrown)
                     .and_then(|bytes| {
                         let settings = read_settings(&utf8_text(bytes)?)?;
@@ -636,6 +627,11 @@ fn injection_notes(
     } else {
         format!("{stop}; add {BLOCK_STOP} to also hold it while messages are unread")
     };
+    let wait = if harness == "kimi" {
+        wait.min(KIMI_PUSH_WAIT_MAX_S)
+    } else {
+        wait
+    };
     let pushed = if wait > 0 {
         format!(
             "while workers you started with {CLI_NAME} spawn still run, a stop waits up to {wait} s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; {PUSH_WAIT} 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it"
@@ -675,7 +671,7 @@ fn injection_notes(
             format!(
                 "Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; {held}"
             ),
-            format!("{pushed}; Kimi continues a held stop once a turn, and caps the wait at 570 s"),
+            format!("{pushed}; Kimi continues a held stop once a turn"),
         ],
         _ => vec![
             format!(

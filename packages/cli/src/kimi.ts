@@ -15,7 +15,8 @@ const KEYS = new Set(["event", "matcher", "command", "timeout"])
 const tomlString = (text: string): string =>
   `"${text.replace(/[\\"\u0000-\u001f\u007f]/g, (c) => (c === "\\" || c === '"' ? `\\${c}` : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`))}"`
 
-const table = (rule: KimiRule): string => `[[hooks]]\nevent = ${tomlString(rule.event)}\ncommand = ${tomlString(rule.command)}\ntimeout = ${rule.timeout}\n`
+const table = (rule: KimiRule, eol: string): string =>
+  ["[[hooks]]", `event = ${tomlString(rule.event)}`, `command = ${tomlString(rule.command)}`, `timeout = ${rule.timeout}`, ""].join(eol)
 
 /** `value` with every object's keys sorted, so two parses compare whatever their key order */
 const sorted = (value: unknown): unknown =>
@@ -60,6 +61,8 @@ export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], p
   const before = document(existing ?? "")
   const had = hooksOf(before)
   const lines = (existing ?? "").split("\n")
+  const crlf = lines.length > 1 && lines[0]!.endsWith("\r")
+  const eol = crlf ? "\r\n" : "\n"
   const kept: string[] = []
   let removed = 0
   for (let at = 0; at < lines.length; ) {
@@ -76,13 +79,18 @@ export function kimiHooksToml(existing: string | undefined, rules: KimiRule[], p
       const found = kimiHooks(`${lines.slice(at, last).join("\n")}\n`)
       cut = found.length > 0 && found.every((rule) => kimiOurs(rule, prefixes))
     } catch {}
-    if (cut) removed++
+    if (cut) {
+      removed++
+      if (crlf && kept.at(-1) === "\r") kept.pop()
+    }
     kept.push(...lines.slice(cut ? last : at, end))
     at = end
   }
-  const rest = removed ? kept.join("\n").trimEnd() : (existing ?? "").trimEnd()
-  const text = [rest, rules.map(table).join("\n").trimEnd()].filter(Boolean).join("\n\n")
-  const next = text ? `${text}\n` : ""
+  let rest = removed ? kept.join("\n") : (existing ?? "")
+  if (!crlf) rest = rest.trimEnd()
+  if (rest && !rest.endsWith("\n")) rest += rest.endsWith("\r") ? "\n" : eol
+  const tables = rules.map((rule) => table(rule, eol)).join(eol)
+  const next = [rest, tables].filter(Boolean).join(eol)
   const hooks = [...had.filter((rule) => !kimiOurs(rule, prefixes)), ...rules]
   const { hooks: _had, ...others } = before
   const wanted = hooks.length || (before.hooks !== undefined && !had.length) ? { ...others, hooks } : others

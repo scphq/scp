@@ -28,6 +28,8 @@ type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => vo
 export interface Hello {
   claim?: Claim
   resume?: string
+  session?: string
+  process?: string
   /** the human inbox local/; `tty` says whether a terminal is attached, and is recorded on what it sends */
   human?: boolean
   tty?: boolean

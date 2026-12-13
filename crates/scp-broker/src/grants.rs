@@ -75,6 +75,13 @@ impl Core {
         if name.as_ref().is_some_and(|v| !valid_handle(v)) {
             return Err(RpcError::invalid_params("name is not a valid handle"));
         }
+        if let Some(name) = name.as_deref()
+            && self.alias_target(name).await?.is_some()
+        {
+            return Err(RpcError::invalid_params(
+                "handle is held by another endpoint",
+            ));
+        }
         let labels = clean_labels(params.get("labels"))?;
         if let Some(found) = crate::scrub::find_secret(&labels.to_string()) {
             return Err(RpcError::new(
@@ -510,9 +517,9 @@ impl Core {
             .collect();
         let stored = (!caps.is_empty()).then(|| json!({"caps": caps, "allow": {}}).to_string());
         if kind == "process" {
-            self.store.all("UPDATE endpoints SET caps = ?,reset_at = ?,peek = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),opt(Some(id))]).await?;
+            self.store.all("UPDATE endpoints SET caps = ?,reset_at = ?,session_key = NULL,peek = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),opt(Some(id))]).await?;
         } else {
-            self.store.all("UPDATE endpoints SET rules = NULL,caps = ?,status_state = NULL,status_note = NULL,title = NULL,reset_at = ?,spawned_at = ?,peek = NULL,harness_session = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),SqlValue::Int(now),opt(Some(id))]).await?;
+            self.store.all("UPDATE endpoints SET rules = NULL,caps = ?,status_state = NULL,status_note = NULL,title = NULL,reset_at = ?,spawned_at = ?,session_key = NULL,peek = NULL,harness_session = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),SqlValue::Int(now),opt(Some(id))]).await?;
         }
         self.store
             .all(

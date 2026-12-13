@@ -210,7 +210,16 @@ export class JudgeGate {
     if (waiting >= this.limits.heldPerSender)
       throw new RelayError("rate_limited", `${waiting} of your messages wait for review by your human; send more once they released or refused some`, 3600)
     this.spend(policy, from, tree)
-    const verdict = await this.judge(policy, from, body, groups)
+    const sender = [from]
+    const untrack = this.o.core.trackMailEndpoints(sender)
+    let verdict: Verdict
+    try {
+      verdict = await this.judge(policy, from, body, groups)
+    } finally {
+      untrack()
+    }
+    from = sender[0]!
+    if (!this.o.core.objEndpointLive(from)) throw new RelayError("unauthorized", "endpoint released")
     const detail = this.detail(verdict, params, groups)
     switch (verdict.verdict) {
       case "refuse":

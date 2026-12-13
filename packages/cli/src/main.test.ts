@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { LIMITS, PREAMBLE } from "@scp-dev/core"
+import { LIMITS, type PeerView, PREAMBLE } from "@scp-dev/core"
 import { accountHome, type Broker, RelayClient, relayDir, socketPath, startBroker } from "@scp-dev/broker"
 import { cliVersion, RELAY_BRIEF, RELAY_HELP, verbHelp } from "./main"
 import { claimHarness, grantParams, localHandle, RelayUsage, selectorList, terminalAttached } from "./common"
@@ -207,6 +207,13 @@ describe("swarm help", () => {
     expect((await swarm(["--help", "--all"])).stdout).toBe(`${RELAY_HELP}\n`)
     expect((await swarm(["help", "send"])).stdout).toBe(`${verbHelp("send")}\n`)
     expect((await swarm(["help", "frobnicate"])).stderr).toContain('unknown command "frobnicate"')
+  })
+
+  test("Kimi help distinguishes prompt delivery and the stop limits", () => {
+    const help = RELAY_HELP.replace(/\s+/g, " ")
+    expect(help).toContain("with prompts only for kimi")
+    expect(help).toContain("swarm caps --push-wait at 570 s in the stop hook it writes for Kimi")
+    expect(help).toContain("Kimi continues a held stop once a turn")
   })
 
   test("a verb's --help prints its entries of the full reference, with the notes after them and the placeholders they use", async () => {
@@ -737,6 +744,43 @@ describe("swarm", () => {
       lone.close()
       lead.close()
       kid.close()
+    }
+  })
+
+  test("peers text and JSON preserve reasons", async () => {
+    const base = { kind: "agent", presence: "idle", title: null, status: null, reason: "tree:children" } as const
+    const peers: PeerView[] = [
+      { ...base, address: "local/one", wake_note: "split", wake_on: "local/tool" },
+      { ...base, address: "local/two", wake_note: "split" },
+      { ...base, address: "local/three", wake_note: "no_tool_surface" },
+      { ...base, address: "local/four" },
+    ]
+    const endpoints = peers.map(({ reason: _, ...peer }) => ({
+      ...peer,
+      id: peer.address.slice(6),
+      harness: "claude-code",
+      model: null,
+      cwd: null,
+      labels: {},
+      last_seen: null,
+      wake: null,
+    }))
+    const original = { peers: broker.core.peers, list: broker.core.list }
+    broker.core.peers = () => peers
+    broker.core.list = () => endpoints
+    try {
+      const read = async (verb: string, option: string) => (await swarm([verb, option, "--as", "wake-viewer"])).stdout
+      const table = await read("peers", "--roots")
+      expect(table).toMatch(/^ADDRESS +KIND +PRESENCE +TITLE +STATUS +ADMITTED BY$/m)
+      expect(table).toMatch(/^local\/one +agent +idle \(turn, wake on local\/tool\) +- +tree:children$/m)
+      expect(table).toMatch(/^local\/two +agent +idle \(turn, split\) +- +tree:children$/m)
+      expect(table).toMatch(/^local\/three +agent +idle \(turn, no MCP\) +- +tree:children$/m)
+      expect(table).toMatch(/^local\/four +agent +idle +- +tree:children$/m)
+      expect(JSON.parse(await read("peers", "--json"))).toEqual({ peers })
+      expect(JSON.parse(await read("list", "--json"))).toEqual({ endpoints })
+      expect(await read("list", "--roots")).toMatch(/local\/one +.*idle \(next turn\) +turn +/)
+    } finally {
+      Object.assign(broker.core, original)
     }
   })
 

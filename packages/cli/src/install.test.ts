@@ -20,7 +20,7 @@ describe("swarm hooks install", () => {
     mkdirSync(join(project, ".git"), { recursive: true })
     const env = { HOME: root, CLAUDE_CONFIG_DIR: join(root, ".claude"), CODEX_HOME: join(root, ".codex"), XDG_CONFIG_HOME: join(root, ".config") }
     const lines: string[] = []
-    const install = (options: { harness: string; scope?: string; write?: boolean; blockStop?: boolean }) =>
+    const install = (options: { harness: string; scope?: string; write?: boolean; blockStop?: boolean; pushWait?: number }) =>
       installHooks({ ...options, env, cwd: join(project), out: (line) => lines.push(line) })
     return { root, project, env, lines, install }
   }
@@ -42,6 +42,21 @@ describe("swarm hooks install", () => {
     install({ harness: "opencode", scope: "user" })
     expect(lines.join("\n")).toContain(join(root, ".config", "opencode", "plugin", "scp.ts"))
     expect(existsSync(join(root, ".config"))).toBe(false)
+  })
+
+  test("Kimi reports the installed wait and the single continuation per turn", () => {
+    for (const [pushWait, effective] of [
+      [3600, 570],
+      [15, 15],
+      [0, 0],
+    ] as const) {
+      const { lines, install } = setup()
+      install({ harness: "kimi", pushWait })
+      expect(lines.join("\n")).toContain(`swarm hook kimi --push-wait ${effective}`)
+      expect(lines.at(-1)).toContain(effective ? `waits up to ${effective} s` : "never waits")
+      expect(lines.at(-1)).toContain("Kimi continues a held stop once a turn")
+      expect(lines.at(-1)).not.toContain("caps the wait")
+    }
   })
 
   test("the per-person Claude install warns when the shared project file already runs the hooks", () => {

@@ -336,6 +336,68 @@ fn group_selectors(policy: &Value) -> Vec<String> {
     sels
 }
 
+#[derive(Default)]
+pub(crate) struct SessionSelectors {
+    pub(crate) ordinary: Vec<String>,
+    pub(crate) judge: Vec<String>,
+    pub(crate) placement: SessionPlacement,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionPlacement {
+    pub(crate) tree_relations: bool,
+    pub(crate) named_fleet: bool,
+}
+
+impl SessionPlacement {
+    fn include(&mut self, sel: &str) {
+        self.tree_relations |= sel.starts_with("tree:");
+        self.named_fleet |= sel.starts_with("fleet:") && sel != "fleet:*";
+    }
+
+    pub(crate) fn include_rules(&mut self, node: &scp_core::scope::ScopeNode) {
+        for list in [&node.rules.r#in, &node.rules.out].into_iter().flatten() {
+            for sel in list {
+                self.include(sel);
+            }
+        }
+        for group in &node.groups {
+            for list in [&group.r#in, &group.out].into_iter().flatten() {
+                for entry in list {
+                    self.include(&entry.sel);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn session_selectors(policy: &Value) -> SessionSelectors {
+    let ordinary = group_selectors(policy);
+    let mut judge = Vec::new();
+    let mut placement = SessionPlacement::default();
+    if let Some(boundaries) = policy
+        .pointer("/judge/boundaries")
+        .and_then(Value::as_array)
+    {
+        for boundary in boundaries {
+            placement.tree_relations |= boundary["across"] == "tree";
+            for key in ["from", "to"] {
+                if let Some(sel) = boundary.get(key).and_then(Value::as_str) {
+                    judge.push(sel.to_owned());
+                }
+            }
+        }
+    }
+    for sel in ordinary.iter().chain(&judge) {
+        placement.include(sel);
+    }
+    SessionSelectors {
+        ordinary,
+        judge,
+        placement,
+    }
+}
+
 /// `SCP_TEST_JUDGE_URL` (with `SCP_TEST_HOOKS=1`): a test's stand-in for the judge model's API base (http on a loopback host)
 fn test_judge_url() -> Option<&'static str> {
     static URL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

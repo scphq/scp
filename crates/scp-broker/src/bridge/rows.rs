@@ -687,7 +687,7 @@ impl Core {
         let row = if handle.is_empty() {
             self.by_handle(HUMAN_HANDLE).await?
         } else if valid_handle(handle) {
-            self.by_handle(handle).await?
+            self.mail_handle(handle).await?
         } else {
             None
         };

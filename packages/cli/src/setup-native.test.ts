@@ -472,6 +472,17 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     }
   })
 
+  test("a directory at Kimi's config.toml reports the read error on both engines", () => {
+    const runs = (["ts", "native"] as const).map((engine) => {
+      const dir = home(["kimi"])
+      mkdirSync(join(dir, ".kimi-code", "config.toml"), { recursive: true })
+      const result = swarm(engine, dir, ["setup", "--harness", "kimi"])
+      expect(result.stdout + result.stderr).toContain("config.toml is unreadable (EISDIR: illegal operation on a directory, read)")
+      return result
+    })
+    expect(runs[1]).toEqual(runs[0]!)
+  })
+
   test("what JSON.parse refuses is left alone with the same line", () => {
     for (const text of ["{x", "null", "[]", "1", '{"a": 1} // trailing', '{\n  // comment\n  "a": 1,\n}\n', '"text"']) {
       const targets = [...Object.values(SETTINGS), ".claude.json", ".config/opencode/opencode.jsonc"]

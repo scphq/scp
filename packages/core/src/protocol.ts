@@ -574,6 +574,8 @@ export interface ScopeChange {
 }
 
 export interface PeerView {
+  wake_note?: "split" | "no_tool_surface"
+  wake_on?: string
   address: string
   kind: EndpointKind
   presence: Presence
@@ -606,6 +608,8 @@ export interface RunnerView {
 }
 
 export interface EndpointView {
+  wake_note?: "split" | "no_tool_surface"
+  wake_on?: string
   runner?: RunnerView
   id: string
   address: string

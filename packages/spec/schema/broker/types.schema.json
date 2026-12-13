@@ -417,6 +417,15 @@
             }
           ]
         },
+        "wake_note": {
+          "enum": [
+            "split",
+            "no_tool_surface"
+          ]
+        },
+        "wake_on": {
+          "type": "string"
+        },
         "wake_failed": {
           "type": "string"
         },
@@ -769,6 +778,15 @@
         },
         "presence": {
           "$ref": "#/$defs/Presence"
+        },
+        "wake_note": {
+          "enum": [
+            "split",
+            "no_tool_surface"
+          ]
+        },
+        "wake_on": {
+          "type": "string"
         },
         "title": {
           "type": [

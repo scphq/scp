@@ -675,6 +675,7 @@ export class FederatedCore extends RelayCore {
     super.migrateSchema()
     const columns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!columns.includes("remote")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN remote TEXT`)
+    this.hasRemote = true
     if (!columns.includes("auth")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN auth TEXT`)
     if (!columns.includes("incarnation")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN incarnation TEXT`)
     if (!columns.includes("scope_epoch")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN scope_epoch INTEGER`)
@@ -863,7 +864,7 @@ export class FederatedCore extends RelayCore {
     if (typeof target !== "string" || !REMOTE.test(target) || machinePart(target) !== this.machine)
       throw new RelayError("not_found", `no endpoint ${String(target)} on this machine`)
     const handle = handlePart(target)
-    const row = handle === "" ? this.byHandle(HUMAN_HANDLE) : validHandle(handle) ? this.byHandle(handle) : undefined
+    const row = this.localHandle(handle, true)
     if (!row) throw new RelayError("not_found", `no endpoint ${target} on this machine`)
     return row.id
   }
@@ -950,11 +951,11 @@ export class FederatedCore extends RelayCore {
     return { machine, handle }
   }
 
-  protected override resolve(address: unknown): EndpointRow {
+  protected override resolve(address: unknown, message = false): EndpointRow {
     const { machine, handle } = this.locate(address)
     const text = String(address).trim()
     if (machine === null) {
-      const row = handle === "" ? this.byHandle(HUMAN_HANDLE) : validHandle(handle) ? this.byHandle(handle) : undefined
+      const row = this.localHandle(handle, message)
       if (!row) throw unreachable(text)
       return row
     }

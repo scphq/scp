@@ -546,6 +546,9 @@ impl Core {
 
     pub async fn disconnect(&mut self, conn: ConnectionId) {
         let connection = self.state.disconnect(conn);
+        if self.state.closing {
+            return;
+        }
         if let Some(waker) = connection.as_ref().and_then(|c| c.waker.clone()) {
             let transient = connection
                 .as_ref()
@@ -837,7 +840,7 @@ impl Core {
         match method {
             "list" => {
                 let viewer = self.viewer_of(conn);
-                self.list_endpoints(params, viewer.as_deref()).await
+                self.list_views(params, viewer.as_deref(), true).await
             }
             "peers" => self.peers(conn, params).await,
             _ => self.agents(conn).await,
@@ -874,6 +877,7 @@ impl Core {
             state.connections.insert(conn, connection.clone());
         }
         state.addresses = self.state.addresses.clone();
+        state.frozen_sessions = Some(self.state.surface_sessions());
         let federation = crate::bridge::Federation {
             machine: self.federation.machine.clone(),
             account: self.federation.account.clone(),

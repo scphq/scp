@@ -132,6 +132,7 @@ pub struct KimiRule {
 
 /// the longest timeout Kimi gives a hook, in seconds
 const KIMI_TIMEOUT_MAX_S: u32 = 600;
+pub const KIMI_PUSH_WAIT_MAX_S: u32 = KIMI_TIMEOUT_MAX_S - PUSH_TIMEOUT_MARGIN_S;
 
 /// Kimi awaits every hook and takes nothing from one after a tool, which so offers none; its stop's push wait is cut so its timeout stays within Kimi's 600 s.
 pub fn kimi_hook_rules(options: &HookOptions) -> Vec<KimiRule> {
@@ -143,7 +144,7 @@ pub fn kimi_hook_rules(options: &HookOptions) -> Vec<KimiRule> {
     let wait = options
         .push_wait
         .unwrap_or(PUSH_WAIT_DEFAULT_S)
-        .min(KIMI_TIMEOUT_MAX_S - PUSH_TIMEOUT_MARGIN_S);
+        .min(KIMI_PUSH_WAIT_MAX_S);
     let (stop, timeout, _) = stop_args(options.block_stop, Some(wait));
     let rule = |event, command, timeout| KimiRule {
         event,

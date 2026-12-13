@@ -294,6 +294,7 @@ impl Core {
                         ("peek_turns", "endpoint"),
                         ("activity", "endpoint"),
                         ("idempotency", "from_ep"),
+                        ("aliases", "endpoint"),
                         ("endpoints", "id"),
                     ] {
                         store
@@ -336,6 +337,12 @@ impl Core {
                 for id in chunk {
                     Box::pin(this.obj_release(id)).await?;
                 }
+                store
+                    .all(
+                        &format!("DELETE FROM aliases WHERE endpoint IN ({marks})"),
+                        &values,
+                    )
+                    .await?;
                 store
                     .all(
                         &format!("DELETE FROM endpoints WHERE id IN ({marks})"),

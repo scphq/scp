@@ -50,7 +50,7 @@ swarm hooks install --harness claude --write    # merge them in, with a backup
 swarm mcp install --harness claude              # print the command that mounts the MCP server
 ```
 
-`hooks install` takes `claude`, `codex`, `opencode`, `agy`, `muse` or `kimi`, and `--scope project|user|local`. Claude Code defaults to `local` (`.claude/settings.local.json`). `swarm setup --undo` removes what setup added. See [Harnesses](/docs/harnesses) for what each integration does.
+`hooks install` takes `claude`, `codex`, `opencode`, `agy`, `muse` or `kimi`, and `--scope project|user|local`. Only Claude Code accepts `local`, its default (`.claude/settings.local.json`). Muse defaults to `user` and also accepts `project`. Kimi Code accepts only `user`. `swarm setup --undo` removes what setup added. See [Harnesses](/docs/harnesses) for what each integration does.
 
 ## A first swarm
 

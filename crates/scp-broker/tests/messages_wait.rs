@@ -109,3 +109,159 @@ async fn inbox_wait_honors_configured_cap_and_disconnect() {
     .close()
     .await;
 }
+
+#[tokio::test]
+async fn waiters_follow_rebound_connections() {
+    use scp_broker::core::{integer, now_ms};
+    use scp_broker::messages::Origin;
+    use scp_broker::store::{SqlValue, Storage};
+    for (method, idle) in [
+        ("inbox", false),
+        ("inject", false),
+        ("ask", false),
+        ("ask", true),
+    ] {
+        let mut test = TestCore::new().await;
+        let process = format!("pid:{}:surface", std::process::id());
+        let token = scp_broker::claims::token("kre");
+        test.store.all("UPDATE endpoints SET harness = 'claude-code',process = ? WHERE id IN ('sender','recipient')",&[SqlValue::Text(process.clone())]).await.expect("process");
+        test.store
+            .all(
+                "UPDATE endpoints SET token_hash = ?,wake = 'claude-inbox' WHERE id = 'sender'",
+                &[SqlValue::Text(scp_broker::claims::hash(&token))],
+            )
+            .await
+            .expect("tool");
+        test.store.all("UPDATE endpoints SET connections = 0,hook_seen = ?,named = 1,session = 'key' WHERE id = 'recipient'",&[SqlValue::Int(now_ms())]).await.expect("hook");
+        let conn = test.core.state.connect();
+        test.core
+            .state
+            .bind(conn, Some("sender".into()), Mode::Agent);
+        let lineage = test.core.state.connect();
+        let c = test
+            .core
+            .state
+            .connections
+            .get_mut(&lineage)
+            .expect("lineage");
+        c.mode = Mode::Agent;
+        c.endpoint = Some("sender".into());
+        c.lineage = Some("sender".into());
+        c.own = true;
+        for socket in [conn, lineage] {
+            test.core
+                .set_waker(socket, Some("sender".into()))
+                .await
+                .expect("wake");
+        }
+        let shared = Arc::new(Mutex::new(test.core));
+        let guard = shared.clone().lock_owned().await;
+        let request = match method {
+            "ask" => json!({"wait_s":if idle {1} else {5},"to":"outsider","body":"hello?"}),
+            "inbox" => json!({"wait_s":5,"offer":true}),
+            _ => json!({"wait_s":5}),
+        };
+        let started = tokio::time::Instant::now();
+        let waiting = tokio::spawn(Core::execute(
+            shared.clone(),
+            guard,
+            conn,
+            method.into(),
+            params(request),
+        ));
+        let mut core = tokio::time::timeout(Duration::from_secs(2), shared.lock())
+            .await
+            .expect("waiting");
+        assert!(core.state.waiters.contains_key("sender"));
+        if idle {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        }
+        let hook = core.state.connect();
+        core.dispatch(hook,"hello",&params(json!({"protocol":"scp/1","transient":true,"claim":{"harness":"claude-code","session":"key","process":process}}))).await.expect("repair");
+        assert_eq!(
+            core.connection(lineage).expect("shell").lineage.as_deref(),
+            Some("recipient")
+        );
+        assert!(!core.state.waiters.contains_key("sender"));
+        let survivor = core.must_endpoint("recipient").await.expect("rebound");
+        assert_eq!(integer(&survivor, "connections"), Some(1));
+        assert_eq!(integer(&survivor, "wakers"), Some(2));
+        let mut send = json!({"to":"recipient","body":"hello"});
+        if method == "ask" {
+            let requests = test
+                .store
+                .all(
+                    "SELECT id FROM messages WHERE from_ep = 'recipient' AND kind = 'request'",
+                    &[],
+                )
+                .await
+                .expect("requests");
+            assert_eq!(requests.len(), 1);
+            send["kind"] = json!("reply");
+            send["reply_to"] = json!(scp_broker::core::text(&requests[0], "id"));
+        }
+        let request_id = send["reply_to"].clone();
+        if !idle {
+            core.send_message("outsider", &params(send), Origin::default())
+                .await
+                .expect("delivery");
+        }
+        drop(core);
+        let remaining = if idle {
+            Duration::from_millis(850)
+        } else {
+            Duration::from_secs(2)
+        };
+        let out = tokio::time::timeout(remaining, waiting)
+            .await
+            .expect("prompt wake")
+            .expect("task")
+            .expect("response");
+        if idle {
+            assert!(started.elapsed() >= Duration::from_millis(950));
+            assert_eq!(out["pending"], true);
+            assert_eq!(out["id"], request_id);
+        } else if method == "ask" {
+            assert_eq!(out["reply"]["body"]["text"], "hello");
+        } else {
+            assert_eq!(out["messages"][0]["body"]["text"], "hello");
+            assert!(out["hold"].is_string());
+        }
+        let mut core = Arc::try_unwrap(shared)
+            .ok()
+            .expect("sole core")
+            .into_inner();
+        core.disconnect(lineage).await;
+        let row = core.must_endpoint("recipient").await.expect("one waker");
+        assert_eq!(integer(&row, "connections"), Some(1));
+        assert_eq!(integer(&row, "wakers"), Some(1));
+        core.disconnect(conn).await;
+        let row = core.must_endpoint("recipient").await.expect("closed");
+        assert_eq!(integer(&row, "connections"), Some(0));
+        assert_eq!(integer(&row, "wakers"), Some(0));
+        drop(core);
+        for _ in 0..2 {
+            let mut reopened = Core::new(
+                test.store.clone(),
+                Default::default(),
+                scp_broker::paths::Paths::new(test.dir.clone()),
+                test.dir.join("policy.json"),
+            )
+            .await
+            .expect("restart");
+            let socket = reopened.state.connect();
+            let resumed = reopened
+                .dispatch(
+                    socket,
+                    "hello",
+                    &params(json!({"protocol":"scp/1","resume":token})),
+                )
+                .await
+                .expect("legacy resume");
+            assert_eq!(resumed["endpoint"]["id"], "recipient");
+            reopened.disconnect(socket).await;
+        }
+        drop(test.store);
+        tokio::fs::remove_dir_all(test.dir).await.expect("cleanup");
+    }
+}
