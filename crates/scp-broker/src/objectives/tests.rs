@@ -3955,6 +3955,13 @@ async fn an_embedded_mapping_stays_local_with_a_known_hub() {
     )
     .await
     .unwrap();
+    core.obj_call(
+        &caller,
+        "obj_space_member",
+        params(json!({"space": "work", "principal": "local/lead", "role": "member", "tree": true})),
+    )
+    .await
+    .unwrap();
     let item = core
         .obj_call(
             &caller,
