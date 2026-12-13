@@ -583,6 +583,7 @@ mod tests {
         let mut model = Model::new("local/".into(), "ep_me".into(), Some("lead".into()));
         model.resolved(Some(&fleet["endpoints"][1]));
         model.snapshot(&fleet);
+        model.timeline.clear();
         model.sent("ship the kimi harness".into());
         model.mail(&[json!({"seq": 1, "id": "m1", "kind": "message", "thread": "t0", "from": {"address": "local/lead"}, "body": {"text": "plan is 3 workers, starting now"}})]);
         let message = |id: &str, from: &str, to: &str, thread: &str, kind: &str| json!({"type": "message", "id": id, "from": from, "to": [to], "thread": thread, "kind": kind});

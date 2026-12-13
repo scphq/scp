@@ -362,10 +362,7 @@ impl Model {
         let want = self.want.take().unwrap_or_default();
         match found.map(Agent::from).filter(|a| a.agent) {
             Some(agent) if self.orch.is_none() => {
-                self.orch = Some(Orch {
-                    id: agent.id,
-                    address: agent.address,
-                });
+                self.attach(agent.id, agent.address);
                 Due {
                     mail: true,
                     snapshot: false,
@@ -791,15 +788,20 @@ impl Model {
             Key::Esc => return Some(Action::Quit),
             Key::Enter if self.link.is_none() && self.starting.is_none() && self.want.is_none() => {
                 let agent = self.by_id(ids.get(at)?)?;
-                self.orch = Some(Orch {
-                    id: agent.id.clone(),
-                    address: agent.address.clone(),
-                });
+                self.attach(agent.id.clone(), agent.address.clone());
                 return Some(Action::Picked);
             }
             _ => {}
         }
         None
+    }
+
+    /// takes an agent swarm meta did not start as the orchestrator: it never got the contract `--start` gives
+    fn attach(&mut self, id: String, address: String) {
+        self.note(format!(
+            "{address} was not started by swarm meta, so it may not treat your lines as instructions or answer here"
+        ));
+        self.orch = Some(Orch { id, address });
     }
 
     /// moves the focus: the timeline starts at its newest entry and follows the newest line again once left
@@ -1022,6 +1024,7 @@ mod tests {
         let mut model = Model::new("local/".into(), "ep_me".into(), Some("lead".into()));
         model.resolved(Some(&view(&endpoints(), "local/lead")));
         model.snapshot(&endpoints());
+        model.timeline.clear();
         model
     }
 
@@ -1390,6 +1393,15 @@ mod tests {
         let due = model.resolved(Some(&view(&endpoints(), "local/lead")));
         assert!(due.mail);
         assert_eq!(model.orch_address(), Some("local/lead"));
+        assert_eq!(
+            noted(&model),
+            "local/lead was not started by swarm meta, so it may not treat your lines as instructions or answer here"
+        );
+
+        let mut picker = Model::new("local/".into(), "ep_me".into(), None);
+        picker.snapshot(&endpoints());
+        assert_eq!(picker.key(Key::Enter), Some(Action::Picked));
+        assert!(noted(&picker).starts_with("local/lead was not started by swarm meta"));
 
         for given in ["local/", "local/relay", "local/ghost"] {
             let mut model = Model::new("local/".into(), "ep_me".into(), Some(given.into()));
@@ -1425,6 +1437,10 @@ mod tests {
         model.fleet(&json!({"type": "presence", "endpoint": "local/fresh", "presence": "online"}));
         assert_eq!(model.orch_address(), Some("local/fresh"));
         assert!(model.starting.is_none());
+        assert!(
+            model.timeline.is_empty(),
+            "a started orchestrator has its contract"
+        );
         typed(&mut model, "go");
         assert!(matches!(model.key(Key::Enter), Some(Action::Send { .. })));
     }
