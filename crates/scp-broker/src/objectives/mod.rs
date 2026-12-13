@@ -863,13 +863,13 @@ impl Core {
                 .and_then(|o| serde_json::from_str::<Value>(o).ok())
                 .and_then(|o| o["item"].as_str().map(str::to_owned));
             let org_parent = text(&granter, "obj_spend").is_some();
-            let org = match spec.get("item") {
+            let org = match spec.get("item").filter(|v| !v.is_null()) {
                 Some(item) => calls::ref_home(self, Some(item)).await? == Some(calls::Home::Org),
                 None => org_parent,
             };
             if org {
                 return self
-                    .obj_queue_grant(grant, &granter, &row, &spec, granter_item.as_deref())
+                    .obj_queue_grant(grant, &granter, &row, spec, granter_item.as_deref())
                     .await;
             }
             let title = text(&row, "title")

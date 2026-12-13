@@ -185,6 +185,40 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn corrupt_queue_heads_do_not_block_the_same_or_another_worker() {
+    let both = SqlValue::Text(answer().to_string());
+    for (worker, spend, reply) in [
+        ("w1", SqlValue::Null, SqlValue::Null),
+        ("lead", SqlValue::Text("{".into()), SqlValue::Null),
+        ("w1", SqlValue::Null, SqlValue::Text("{".into())),
+        ("lead", SqlValue::Text("{}".into()), both),
+    ] {
+        let mut rig = Rig::new(false, &["*"]).await;
+        rig.core
+            .lock()
+            .await
+            .store
+            .all(
+                "INSERT INTO obj_bridge_grants
+                 (op_id, worker, holder, target, spend, answer, next_at, expires_at)
+                 VALUES ('bad', ?, 'holder', 'target', ?, ?, 0, ?)",
+                &[
+                    SqlValue::Text(worker.into()),
+                    spend,
+                    reply,
+                    SqlValue::Int(AT as i64 + 60_000),
+                ],
+            )
+            .await
+            .unwrap();
+        rig.confirm().await;
+        let jobs = rig.jobs().await;
+        assert_eq!(jobs.len(), 1);
+        assert_ne!(text(&jobs[0], "op_id"), Some("bad"));
+    }
+}
+
+#[tokio::test]
 async fn each_confirmation_needs_placement_and_a_live_holder_and_expires_at_sixty_seconds() {
     let mut rig = Rig::new(false, &["*"]).await;
     rig.confirm().await;
@@ -248,6 +282,99 @@ async fn every_ancestor_batch_is_acknowledged_before_spending_or_reading() {
         let frame = rig.frame(method).await;
         rig.reply(&frame, json!({"result": result}));
     }
+    drain.await.unwrap();
+    assert!(rig.view().await.is_some());
+}
+
+#[tokio::test]
+async fn an_incomplete_or_outdated_mirror_retries_before_confirming() {
+    let mut rig = Rig::new(false, &["*"]).await;
+    rig.queue().await;
+    let drain = rig.drain();
+    let map = rig.map().await;
+    rig.core
+        .lock()
+        .await
+        .store
+        .all("UPDATE endpoints SET labels = '{' WHERE id = 'root'", &[])
+        .await
+        .unwrap();
+    rig.reply(&map, json!({"result": answer()}));
+    drain.await.unwrap();
+    assert!(rig.sent.is_empty());
+    assert!(rig.view().await.is_none());
+    assert_eq!(integer(&rig.jobs().await[0], "next_at"), Some(AT as i64 + 1000));
+
+    rig.core
+        .lock()
+        .await
+        .store
+        .all("UPDATE endpoints SET labels = '{}' WHERE id = 'root'", &[])
+        .await
+        .unwrap();
+    rig.clock(1000);
+    let drain = rig.drain();
+    let mirror = rig.frame("mirror").await;
+    assert_eq!(mirror["params"]["endpoints"].as_array().unwrap().len(), 3);
+    rig.core
+        .lock()
+        .await
+        .store
+        .all("UPDATE endpoints SET parent_ep = NULL WHERE id = 'lead'", &[])
+        .await
+        .unwrap();
+    rig.reply(&mirror, json!({"result": {"changed": 1}}));
+    drain.await.unwrap();
+    assert!(rig.sent.is_empty());
+    assert!(rig.view().await.is_none());
+    assert_eq!(integer(&rig.jobs().await[0], "next_at"), Some(AT as i64 + 3000));
+
+    rig.clock(3000);
+    let drain = rig.drain();
+    let mirror = rig.frame("mirror").await;
+    let rows = mirror["params"]["endpoints"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["address"], "local/lead");
+    assert_eq!(rows[1]["address"], "local/w1");
+    rig.reply(&mirror, json!({"result": {"changed": 1}}));
+    let read = rig.frame("obj_forward").await;
+    rig.reply(&read, json!({"result": item()}));
+    drain.await.unwrap();
+    assert!(rig.view().await.is_some());
+}
+
+#[tokio::test]
+async fn malformed_and_wrong_account_answers_retry_the_original_spend() {
+    let mut rig = Rig::new(false, &["*"]).await;
+    rig.queue().await;
+    let mut malformed = answer();
+    malformed["mapping"]["item"] = Value::Null;
+    let mut foreign = answer();
+    foreign["mapping"]["address"] = json!("acme2/work/W-1");
+    let mut original = None;
+    for (at, result, next) in [(0, malformed, 1000), (1000, foreign, 3000)] {
+        rig.clock(at);
+        let drain = rig.drain();
+        let map = rig.map().await;
+        let params = original.get_or_insert_with(|| map["params"].clone());
+        assert_eq!(map["params"], *params);
+        rig.reply(&map, json!({"result": result}));
+        drain.await.unwrap();
+        assert!(rig.sent.is_empty());
+        assert!(rig.view().await.is_none());
+        let jobs = rig.jobs().await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["answer"], SqlValue::Null);
+        assert!(text(&jobs[0], "spend").is_some());
+        assert_eq!(integer(&jobs[0], "next_at"), Some(AT as i64 + next));
+    }
+    rig.clock(3000);
+    let drain = rig.drain();
+    let map = rig.map().await;
+    assert_eq!(map["params"], original.unwrap());
+    rig.reply(&map, json!({"result": answer()}));
+    let read = rig.read().await;
+    rig.reply(&read, json!({"result": item()}));
     drain.await.unwrap();
     assert!(rig.view().await.is_some());
 }
@@ -509,6 +636,15 @@ async fn a_stale_hello_cannot_replace_the_target_while_waiting_for_the_core() {
 
 #[tokio::test]
 async fn a_kind_only_spend_freezes_the_granters_org_item() {
+    check_implicit_parent(json!({"kind": "issue"})).await;
+}
+
+#[tokio::test]
+async fn a_stored_null_item_also_freezes_the_granters_org_item() {
+    check_implicit_parent(json!({"kind": "issue", "item": null})).await;
+}
+
+async fn check_implicit_parent(objective: Value) {
     let mut rig = Rig::new(false, &["*"]).await;
     rig.confirm().await;
     {
@@ -522,10 +658,7 @@ async fn a_kind_only_spend_freezes_the_granters_org_item() {
                 "obj_bridge".into(),
                 SqlValue::Text(json!([target, Core::mirror_holder(&row)]).to_string()),
             ),
-            (
-                "objective".into(),
-                SqlValue::Text(json!({"kind": "issue"}).to_string()),
-            ),
+            ("objective".into(), SqlValue::Text(objective.to_string())),
         ]);
         core.obj_map_grant(&grant, "w2").await.unwrap();
         core.store
@@ -533,11 +666,13 @@ async fn a_kind_only_spend_freezes_the_granters_org_item() {
             .await
             .unwrap();
     }
+    assert_eq!(rig.jobs().await.len(), 2);
     let drain = rig.drain();
     let placement = rig.frame("mirror").await;
     assert_eq!(placement["params"]["endpoints"][3]["address"], "local/w2");
     rig.reply(&placement, json!({"result": {}}));
     let map = rig.frame("bridge_grant_map").await;
+    assert_eq!(map["params"]["objective"], json!({"kind": "issue"}));
     assert_eq!(map["params"]["granter_item"], "obj_1");
     assert_eq!(map["params"]["from"], "w1");
     assert_eq!(map["params"]["child"], "w2");

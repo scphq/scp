@@ -424,7 +424,7 @@ async fn tree_preset_rewrite_and_audits_match_reference() {
 }
 
 #[tokio::test]
-async fn bridge_grants_upgrade_without_binding_existing_grants_or_hiding_local_views() {
+async fn bridge_grants_upgrade_preserves_objectives_and_leaves_existing_grants_unbound() {
     let temp = TempStore::new().await;
     let schema: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("schema");

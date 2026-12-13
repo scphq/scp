@@ -85,7 +85,7 @@ impl Core {
         grant: &Row,
         granter: &Row,
         row: &Row,
-        spec: &Map<String, Value>,
+        mut spec: Map<String, Value>,
         parent: Option<&str>,
     ) -> Result<(), RpcError> {
         let (Some(bridge), Some(holder)) = (self.bridge(), Self::mirror_holder(row)) else {
@@ -99,9 +99,10 @@ impl Core {
         if text(grant, "obj_bridge") != Some(issued.as_str()) {
             return Ok(());
         }
-        let granter_item = if spec.contains_key("item") {
+        let granter_item = if spec.get("item").filter(|v| !v.is_null()).is_some() {
             None
         } else {
+            spec.remove("item");
             let (Some(item), Some(id), Some(from)) =
                 (parent, text(granter, "obj_spend"), from_holder.as_deref())
             else {
@@ -136,7 +137,7 @@ impl Core {
                 .ok_or_else(RpcError::internal)?
                 .to_owned(),
             from_holder,
-            objective: spec.clone(),
+            objective: spec,
             title: title.to_owned(),
             granter_item,
         };
@@ -207,19 +208,37 @@ impl Core {
 
     /// An earlier spend blocks its worker even during backoff.
     pub(crate) async fn obj_grant_due(&self, now: i64) -> Result<Vec<GrantJob>, RpcError> {
-        self.store
-            .all(
-                "SELECT op_id, worker, holder, target, attempts, expires_at, spend, answer
-                 FROM obj_bridge_grants AS j WHERE next_at <= ? AND NOT EXISTS (
-                     SELECT 1 FROM obj_bridge_grants AS earlier
-                     WHERE earlier.worker = j.worker AND earlier.id < j.id)
-                 ORDER BY next_at, id LIMIT 50",
-                &[SqlValue::Int(now)],
-            )
-            .await?
-            .iter()
-            .map(GrantJob::read)
-            .collect()
+        loop {
+            let rows = self
+                .store
+                .all(
+                    "SELECT id, op_id, worker, holder, target, attempts, expires_at, spend, answer
+                     FROM obj_bridge_grants AS j WHERE next_at <= ? AND NOT EXISTS (
+                         SELECT 1 FROM obj_bridge_grants AS earlier
+                         WHERE earlier.worker = j.worker AND earlier.id < j.id)
+                     ORDER BY next_at, id LIMIT 50",
+                    &[SqlValue::Int(now)],
+                )
+                .await?;
+            let mut jobs = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let Ok(job) = GrantJob::read(row) {
+                    jobs.push(job);
+                    continue;
+                }
+                let id = integer(row, "id").ok_or_else(RpcError::internal)?;
+                self.obj_drop_grant(
+                    text(row, "worker").ok_or_else(RpcError::internal)?,
+                    text(row, "op_id").ok_or_else(RpcError::internal)?,
+                )
+                .await?;
+                tracing::warn!(id, "objectives: dropped undecodable bridge grant");
+            }
+            // Removing every head may have unblocked more work for the same workers.
+            if rows.is_empty() || !jobs.is_empty() {
+                return Ok(jobs);
+            }
+        }
     }
 
     pub(crate) async fn obj_grant_answered(

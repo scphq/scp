@@ -73,7 +73,7 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
         if (frame.result?.grant_maps) {
           if (faults.stale) {
             frame.result.account = "stale";
-            if (!native) faults.offline = true;
+            faults.offline = true;
             deliver();
             this.dispatchEvent(new Event("close"));
             return this.link.close();
@@ -119,13 +119,11 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
   // The process broker connects through the same fault-injecting Link as the in-process broker.
   function nativeTarget() {
     const upstream = new URL("/v1/relay/ws", target.url).href.replace(/^http/, "ws");
-    let refresh: () => Promise<boolean>;
-    let closingStale = false;
     const proxy = Bun.serve<{ link: Link; queued: string[] }>({
       hostname: "127.0.0.1",
       port: 0,
       fetch(request, server) {
-        if (faults.offline || closingStale || request.headers.get("authorization") !== `Bearer ${token}`) return new Response(null, { status: 503 });
+        if (faults.offline || request.headers.get("authorization") !== `Bearer ${token}`) return new Response(null, { status: 503 });
         const link = new Link(upstream, { headers: { Authorization: `Bearer ${token}` } });
         if (server.upgrade(request, { data: { link, queued: [] } })) return;
         link.close();
@@ -137,18 +135,8 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
           link.addEventListener("open", () => {
             for (const data of queued.splice(0)) link.send(data);
           });
-          link.addEventListener("message", (e) => {
-            const data = String((e as MessageEvent).data);
-            if (!faults.stale || !JSON.parse(data).result?.grant_maps) return peer.send(data);
-            closingStale = true;
-            peer.cork(() => {
-              peer.send(data);
-              peer.close(1000);
-            });
-          });
-          link.addEventListener("close", () => {
-            if (!closingStale) peer.close(1000);
-          });
+          link.addEventListener("message", (e) => peer.send(String((e as MessageEvent).data)));
+          link.addEventListener("close", () => peer.close(1000));
           link.addEventListener("error", () => peer.close(1011));
         },
         message(peer, data) {
@@ -156,12 +144,8 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
           if (link.readyState === WebSocket.OPEN) link.send(String(data));
           else queued.push(String(data));
         },
-        async close(peer) {
+        close(peer) {
           peer.data.link.close();
-          if (closingStale) {
-            await refresh();
-            faults.offline = true;
-          }
         },
       },
     });
@@ -189,7 +173,6 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
         last = await status();
         return last.connected;
       };
-      refresh = connected;
       await waitFor(connected, "native bridge ready");
       // The fixture's synchronous queue probes use the shared SQLite schema.
       const db = new Database(join(process.dir, "relay.db"));
@@ -471,16 +454,22 @@ describe.each(targets)("%s hub spawn grants", (name) => {
     15000,
   );
 
-  test("a socket replaced as hello resolves cannot change the account or binding", async () => {
-    const s = await setup(name);
-    const target = s.broker.core.objBridge!.target;
-    await s.disconnect();
-    s.faults.stale = true;
-    s.faults.offline = false;
-    await waitFor(() => s.faults.offline, "hello socket closed");
-    expect(s.broker.bridge!.status().account).toBe("acme");
-    expect(s.broker.core.objBridge!.target).toBe(target);
-  }, 15000);
+  // A WebSocket cannot deliver data after close. Native coverage is in
+  // a_stale_hello_cannot_replace_the_target_while_waiting_for_the_core.
+  test.skipIf(name.startsWith("rust@"))(
+    "a socket replaced as hello resolves cannot change the account or binding",
+    async () => {
+      const s = await setup(name);
+      const target = s.broker.core.objBridge!.target;
+      await s.disconnect();
+      s.faults.stale = true;
+      s.faults.offline = false;
+      await waitFor(() => s.faults.offline, "hello socket closed");
+      expect(s.broker.bridge!.status().account).toBe("acme");
+      expect(s.broker.core.objBridge!.target).toBe(target);
+    },
+    15000,
+  );
 
   test("the human issuing a grant under a lead acts as the member who bound the machine", async () => {
     const s = await setup(name);
