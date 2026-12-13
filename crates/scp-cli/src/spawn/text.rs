@@ -173,7 +173,35 @@ pub fn agy_rules() -> Vec<String> {
         .collect()
 }
 
-/// a note for a headless agy whose settings lack the permission rules `swarm setup` writes: it denies the relay tools without them
+/// the relay rules in an agy allow list beyond the messaging tools, each once
+pub fn stray_agy_rules<'a>(allow: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let rules = agy_rules();
+    let mut stray: Vec<String> = Vec::new();
+    for rule in allow {
+        if rule.starts_with("mcp(scp/")
+            && !rules.iter().any(|known| known == rule)
+            && !stray.iter().any(|seen| seen == rule)
+        {
+            stray.push(rule.to_owned());
+        }
+    }
+    stray
+}
+
+pub fn stray_text(rules: &[String]) -> String {
+    let spawn = rules.iter().any(|rule| rule == "mcp(scp/relay_spawn)");
+    format!(
+        "{} beyond the messaging tools{}",
+        rules.join(" "),
+        if spawn {
+            " (relay_spawn lets agy run any command without a prompt)"
+        } else {
+            ""
+        }
+    )
+}
+
+/// a note for a headless agy whose settings lack the permission rules `swarm setup` writes, or still allow more relay tools
 pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
     let at = program_at(command);
     let args = command.get(at + 1..).unwrap_or(&[]);
@@ -191,14 +219,34 @@ pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
         .as_ref()
         .and_then(|s| s.as_object()?.get("permissions")?.as_object()?.get("allow"))
         .and_then(Value::as_array);
-    if let Some(allow) = allow
-        && agy_rules()
+    let Some(allow) = allow.filter(|allow| {
+        agy_rules()
             .iter()
             .all(|rule| allow.iter().any(|v| v.as_str() == Some(rule)))
-    {
-        return None;
+    }) else {
+        return Some(format!(
+            "{CLI_NAME} {verb}: headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
+        ));
+    };
+    let stray = stray_agy_rules(allow.iter().filter_map(Value::as_str));
+    (!stray.is_empty()).then(|| {
+        format!(
+            "{CLI_NAME} {verb}: {file} still allows {}; run {CLI_NAME} setup --write, which removes the rules an older setup added and names the rest",
+            stray_text(&stray)
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_messaging_tool_is_a_relay_tool() {
+        let names = scp_mcp::tools::tool_names(true);
+        for rule in MESSAGING {
+            let tool = rule.trim_start_matches("mcp__scp__");
+            assert!(names.iter().any(|name| name == tool), "{tool}");
+        }
     }
-    Some(format!(
-        "{CLI_NAME} {verb}: headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
-    ))
 }

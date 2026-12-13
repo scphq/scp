@@ -502,23 +502,34 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
         ["setup", "--harness", "agy", "--undo", "--write"],
       ],
     )
+    const spawn = "mcp(scp/relay_spawn)"
+    const agyHome = (allow: unknown[], rules?: unknown) => (dir: string) => {
+      const file = join(dir, ".gemini", "antigravity-cli", "settings.json")
+      put(file, JSON.stringify({ permissions: { allow } }))
+      if (rules !== undefined)
+        put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
+    }
+    const agySteps = [
+      ["setup", "--harness", "agy"],
+      ["setup", "--harness", "agy", "--write"],
+      ["setup", "--harness", "agy", "--undo", "--write"],
+    ]
+    const owned = ["mcp(scp/relay_send)", spawn, "mcp(scp/relay_peek)"]
     for (const allow of [
-      ["mcp(scp/relay_send)", "mcp(scp/relay_spawn)", "mcp(scp/relay_group)"],
+      ["mcp(scp/relay_send)", spawn, "mcp(scp/relay_group)"],
       ["mcp(scp/relay_send)", "mcp(scp/relay_group)"],
+      [spawn, "mcp(scp/relay_send)", spawn],
     ])
-      same(
-        (dir) => {
-          const file = join(dir, ".gemini", "antigravity-cli", "settings.json")
-          put(file, JSON.stringify({ permissions: { allow } }))
-          const rules = ["mcp(scp/relay_send)", "mcp(scp/relay_spawn)", "mcp(scp/relay_peek)"]
-          put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
-        },
-        [
-          ["setup", "--harness", "agy"],
-          ["setup", "--harness", "agy", "--write"],
-          ["setup", "--harness", "agy", "--undo", "--write"],
-        ],
-      )
+      same(agyHome(allow, owned), agySteps)
+    same(agyHome(["mcp(scp/relay_send)", spawn, "mcp(scp/relay_group)"]), agySteps)
+    same(agyHome(["mcp(scp/relay_send)", spawn], owned), agySteps, { installed: HARNESSES.filter((harness) => harness !== "agy") })
+    for (const rules of [spawn, { a: 1 }, [spawn, 1], null]) {
+      const [write] = same(agyHome([spawn], rules), [
+        ["setup", "--harness", "agy", "--write"],
+        ["setup", "--undo", "--write"],
+      ])
+      expect(write!.stderr).toContain("that are not a list of strings); fix or remove it")
+    }
   })
 
   test("TOML: dates, inline tables, comments and what neither parser takes", () => {

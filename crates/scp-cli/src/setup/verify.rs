@@ -305,24 +305,21 @@ pub fn cache_claude_version(cli: &str, env: &Env, run: &dyn Fn(&[String]) -> Run
     }
 }
 
-/// how many of the agy rules `file` allows
-pub fn agy_rules_present(file: &str, rules: &[String]) -> usize {
+/// the rules agy's settings `file` allows, empty when it holds no list
+pub fn agy_allow(file: &str) -> Vec<String> {
     let config = read_json(file).ok().flatten();
     let allow = config
         .as_ref()
         .and_then(|c| c.get("permissions"))
         .and_then(|p| p.get("allow"));
     let Some(Json::Arr(allow)) = allow else {
-        return 0;
+        return Vec::new();
     };
-    rules
+    allow
         .iter()
-        .filter(|rule| {
-            allow
-                .iter()
-                .any(|item| item.as_str() == Some(rule.as_str()))
-        })
-        .count()
+        .filter_map(Json::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]

@@ -5,15 +5,16 @@ use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
 use super::harness::{
     SETUP_HARNESSES, agy_rules, agy_settings_file, detect_harnesses, detect_t3, manifest_file,
-    read_manifest, run_command, setup_mount, shell_words, tilde, write_manifest,
+    read_manifest, run_command, setup_mount, shell_words, stray_agy_rules, stray_text, tilde,
+    write_manifest,
 };
 use super::hook_cmd::BLOCK_STOP;
 use super::hooks_install::{desired_hooks, resolved};
 use super::plan::{
-    Ctx, Line, Plan, Step, plan_agy_rules, plan_hooks, plan_mount, plan_unhooks, plan_unmount,
-    plugin_dir,
+    AgyRules, Ctx, Line, Plan, Step, plan_agy_rules, plan_hooks, plan_mount, plan_unhooks,
+    plan_unmount, plugin_dir,
 };
-use super::verify::{agy_rules_present, cache_claude_version, verify_mount, verify_muse_plugin};
+use super::verify::{agy_allow, cache_claude_version, verify_mount, verify_muse_plugin};
 use crate::account::relay::{config_file, read_object, write_private_json};
 use crate::args::{Opt, Options, parse_flags};
 use crate::fleet::json::Json;
@@ -470,7 +471,12 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
             plan_mount(&mut plan, harness, &mount, &ctx).map_err(io)?;
         }
         if *harness == "agy" {
-            plan_agy_rules(&mut plan, &ctx, options.undo);
+            let mode = if options.undo {
+                AgyRules::Undo
+            } else {
+                AgyRules::Write
+            };
+            plan_agy_rules(&mut plan, &ctx, mode);
         }
         if hooks {
             if options.undo {
@@ -479,6 +485,10 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
                 plan_hooks(&mut plan, harness, &ctx).map_err(io)?;
             }
         }
+    }
+    // $SCP_AGY_BIN can still run an agy this PATH does not find
+    if !options.undo && wanted.contains(&"agy") && !found.contains_key("agy") {
+        plan_agy_rules(&mut plan, &ctx, AgyRules::Prune);
     }
     for harness in &wanted {
         let mine: Vec<&Line> = plan
@@ -613,7 +623,8 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
             if *harness == "agy" {
                 let rules = agy_rules();
                 let file = agy_settings_file(&env);
-                let present = agy_rules_present(&file, &rules);
+                let allow = agy_allow(&file);
+                let present = rules.iter().filter(|rule| allow.contains(rule)).count();
                 check(
                     present == rules.len(),
                     &format!(
@@ -621,6 +632,16 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
                         rules.len()
                     ),
                 );
+                let stray = stray_agy_rules(allow.iter().map(String::as_str));
+                if !stray.is_empty() {
+                    check(
+                        false,
+                        &format!(
+                            "! agy permissions: {file} still allows {}",
+                            stray_text(&stray)
+                        ),
+                    );
+                }
             }
             let Some(target) = plan.hooks.get(harness) else {
                 continue;

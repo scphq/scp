@@ -244,7 +244,7 @@ pub type Edit = Rc<dyn Fn(&Json) -> Result<Option<Json>, String>>;
 pub type Apply = Box<dyn Fn() -> Result<Option<String>, String>>;
 
 /// the new text of a JSON file after `edit`, or None when it would not change
-fn edited_json(file: &str, edit: &Edit) -> Result<Option<String>, String> {
+pub fn edited_json(file: &str, edit: &Edit) -> Result<Option<String>, String> {
     let target = resolved(file)?;
     let original = if exists(&target) {
         Some(rewritable_text(&target)?)

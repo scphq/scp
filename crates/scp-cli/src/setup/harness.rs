@@ -230,7 +230,7 @@ pub fn tools() -> Vec<(String, String)> {
         .collect()
 }
 
-pub use crate::spawn::text::agy_rules;
+pub use crate::spawn::text::{agy_rules, stray_agy_rules, stray_text};
 
 /// a word as the plan prints it: `/^[A-Za-z0-9._/=@:<>-]+$/` plain, else quoted
 pub fn shell_word(word: &str) -> String {
@@ -500,7 +500,7 @@ pub fn read_manifest(env: &Env) -> Result<Vec<Json>, String> {
     let Some(Json::Arr(added)) = config.get("added") else {
         return Err("its added key is not a list".into());
     };
-    Ok(added
+    let added: Vec<Json> = added
         .iter()
         .filter(|item| {
             is_object(item)
@@ -509,7 +509,51 @@ pub fn read_manifest(env: &Env) -> Result<Vec<Json>, String> {
                     .all(|key| item_field(item, key).is_some())
         })
         .cloned()
-        .collect())
+        .collect();
+    let strings = |rules: &Json| matches!(rules, Json::Arr(items) if items.iter().all(|rule| matches!(rule, Json::Str(_))));
+    if let Some(bad) = added
+        .iter()
+        .find(|item| item.get("rules").is_some_and(|rules| !strings(rules)))
+    {
+        return Err(format!(
+            "its added key holds rules for {} that are not a list of strings",
+            item_file(bad)
+        ));
+    }
+    Ok(added)
+}
+
+/// the rules setup owns in `item`'s file
+pub fn owned_rules(added: &[Json], item: &Json) -> Vec<String> {
+    added
+        .iter()
+        .find(|other| same_item(other, item))
+        .and_then(|found| found.get("rules"))
+        .map(|rules| {
+            rules
+                .items()
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// the manifest with the rules setup owns in `item`'s file changed; the item goes when it owns none
+pub fn owning(item: Json, change: impl Fn(Vec<String>) -> Vec<String> + 'static) -> Change {
+    Rc::new(move |added| {
+        let rules = change(owned_rules(&added, &item));
+        if rules.is_empty() {
+            return forget(item.clone())(added);
+        }
+        let mut with_rules = item.clone();
+        with_rules.set(
+            "rules",
+            Json::Arr(rules.iter().map(|rule| Json::str(rule.as_str())).collect()),
+        );
+        remember(with_rules)(added)
+    })
 }
 
 pub fn same_item(a: &Json, b: &Json) -> bool {
